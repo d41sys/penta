@@ -63,8 +63,10 @@ static MEASURE_CACHE: LazyLock<Mutex<HashMap<MeasureKey, f32>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn measure(words: &str, family: &str, size: f32, tabular: bool) -> f32 {
+    let clean = text::sanitize_display(words);
+    let words = clean.as_str();
     let mono = family == "ui-monospace";
-    let key = (words.to_string(), mono, size.to_bits(), tabular);
+    let key = (clean.clone(), mono, size.to_bits(), tabular);
     if let Ok(cache) = MEASURE_CACHE.lock()
         && let Some(&w) = cache.get(&key)
     {

@@ -79,6 +79,8 @@ pub struct App {
     /// Headless runs (scripts, `--snap`) finish each host call before the handler returns, so a
     /// script sees its result after one frame instead of at a wall-clock moment.
     inline: bool,
+    /// Incremented on every workspace switch so stale async callbacks from an old host are ignored.
+    workspace_epoch: u64,
 }
 
 impl App {
@@ -148,12 +150,13 @@ impl App {
             privacy: privacy::State::default(),
             policy_grc: policy_grc::State::default(),
             inline,
+            workspace_epoch: 0,
         }
     }
 
     /// Show `msg` as a toast and keep it in the notification history.
     pub fn toast(&mut self, tone: Tone, msg: impl Into<String>) {
-        let msg = msg.into();
+        let msg = ui::text::sanitize_display(msg);
         self.shell.push_note(tone, msg.clone());
         let mut toast = Toast::new(tone, msg);
         if !matches!(tone, Tone::Warning | Tone::Danger) {
@@ -172,15 +175,24 @@ impl App {
         let (Some(host), Some(ui)) = (&self.host, &self.ui) else {
             return;
         };
+        let epoch = self.workspace_epoch;
         if self.inline {
             let out = host.runtime().block_on(fut);
-            ui.send(move |app: &mut App, act| done(app, act, out));
+            ui.send(move |app: &mut App, act| {
+                if app.workspace_epoch == epoch {
+                    done(app, act, out);
+                }
+            });
             return;
         }
         let ui = ui.clone();
         host.runtime().spawn(async move {
             let out = fut.await;
-            ui.send(move |app: &mut App, act| done(app, act, out));
+            ui.send(move |app: &mut App, act| {
+                if app.workspace_epoch == epoch {
+                    done(app, act, out);
+                }
+            });
         });
     }
 
@@ -277,6 +289,7 @@ impl App {
         }
 
         let new_name = new_host.name().to_owned();
+        self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
         self.host = Some(Arc::clone(&new_host));
         self.open_error = None;
         self.proxy_addr = None;
@@ -477,13 +490,22 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             panes::on_file_choice(app, act, choice);
         }
     });
-    // A Repeater edit still waiting out its save delay is saved before the window goes.
+    // Flush pending Repeater edits and cleanly shut down background services (proxy, lab, PTY,
+    // ACP agents, REST API) before the window exits.
     rt.on_close_request(|app: &mut App, _| {
         panes::repeater::flush_and_wait(app);
+        if let Some(old_host) = app.host.take() {
+            agent::shutdown(&mut app.agent, &old_host);
+            shutdown_host_services(old_host);
+        }
         true
     });
     rt.on_quit(|app: &mut App, _, _| {
         panes::repeater::flush_and_wait(app);
+        if let Some(old_host) = app.host.take() {
+            agent::shutdown(&mut app.agent, &old_host);
+            shutdown_host_services(old_host);
+        }
         true
     });
     let ui = rt.proxy();

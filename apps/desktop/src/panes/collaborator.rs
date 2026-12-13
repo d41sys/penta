@@ -1222,32 +1222,34 @@ fn catchers_section(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .gap(tk.gap)
         .align(Align::Center)
-        .child(
+        .child(ui::labeled_field(
+            cx,
+            "Bind",
             ui::field(
                 cx,
                 "collaborator-http-bind",
                 "HTTP bind address",
                 &s.bind_address,
             )
-            .prefix("Bind")
             .placeholder("127.0.0.1")
             .on_change(|app: &mut App, _, v: String| {
                 app.collaborator.confirm_network = false;
                 app.collaborator.bind_address = v.trim().to_string();
             })
             .build(cx)
-            .w(180.0),
-        )
-        .child(
+            .w(140.0),
+        ))
+        .child(ui::labeled_field(
+            cx,
+            "Port",
             ui::field(cx, "collaborator-http-port", "HTTP port", &s.port_text)
-                .prefix("Port")
                 .placeholder("8799")
                 .on_change(|app: &mut App, _, v: String| {
                     app.collaborator.port_text = v.trim().to_string();
                 })
                 .build(cx)
-                .w(120.0),
-        )
+                .w(84.0),
+        ))
         .child(
             ui::chip_toggle(
                 cx,
@@ -1294,20 +1296,26 @@ fn catchers_section(app: &App, cx: &Cx) -> El<App> {
         .gap(tk.gap)
         .align(Align::Center)
         .child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "collaborator-public-base",
-                "Public base URL",
-                &s.public_base,
+                "Public base",
+                ui::field(
+                    cx,
+                    "collaborator-public-base",
+                    "Public base URL",
+                    &s.public_base,
+                )
+                .placeholder("https://callbacks.example.test")
+                .on_change(|app: &mut App, _, v: String| {
+                    app.collaborator.public_base = v;
+                })
+                .build(cx)
+                .w(0.0)
+                .min_w(220.0)
+                .grow(1.0),
             )
-            .prefix("Public base")
-            .placeholder("https://callbacks.example.test")
-            .on_change(|app: &mut App, _, v: String| {
-                app.collaborator.public_base = v;
-            })
-            .build(cx)
-            .w(320.0)
-            .min_w(200.0)
+            .w(360.0)
+            .min_w(300.0)
             .grow(1.0),
         )
         .child(
@@ -1328,53 +1336,62 @@ fn catchers_section(app: &App, cx: &Cx) -> El<App> {
         .gap(tk.gap)
         .align(Align::Center)
         .child(
-            ui::field(cx, "collaborator-dns-zone", "DNS zone", &s.dns_zone)
-                .prefix("Zone")
-                .placeholder("oast.example.com")
-                .on_change(|app: &mut App, _, v: String| {
-                    app.collaborator.dns_zone = v.trim().to_string();
-                })
-                .build(cx)
-                .w(220.0)
-                .min_w(160.0)
-                .grow(1.0),
+            ui::labeled_field(
+                cx,
+                "Zone",
+                ui::field(cx, "collaborator-dns-zone", "DNS zone", &s.dns_zone)
+                    .placeholder("oast.example.com")
+                    .on_change(|app: &mut App, _, v: String| {
+                        app.collaborator.dns_zone = v.trim().to_string();
+                    })
+                    .build(cx)
+                    .w(0.0)
+                    .min_w(150.0)
+                    .grow(1.0),
+            )
+            .w(220.0)
+            .min_w(196.0)
+            .grow(1.0),
         )
-        .child(
+        .child(ui::labeled_field(
+            cx,
+            "Bind",
             ui::field(cx, "collaborator-dns-bind", "DNS bind address", &s.dns_bind)
-                .prefix("Bind")
                 .placeholder("127.0.0.1")
                 .on_change(|app: &mut App, _, v: String| {
                     app.collaborator.confirm_dns_network = false;
                     app.collaborator.dns_bind = v.trim().to_string();
                 })
                 .build(cx)
-                .w(170.0),
-        )
-        .child(
+                .w(130.0),
+        ))
+        .child(ui::labeled_field(
+            cx,
+            "Port",
             ui::field(cx, "collaborator-dns-port", "DNS port", &s.dns_port_text)
-                .prefix("Port")
                 .placeholder("8853")
                 .on_change(|app: &mut App, _, v: String| {
                     app.collaborator.dns_port_text = v.trim().to_string();
                 })
                 .build(cx)
-                .w(116.0),
-        )
-        .child(
+                .w(84.0),
+        ))
+        .child(ui::labeled_field(
+            cx,
+            "Answer IP",
             ui::field(
                 cx,
                 "collaborator-dns-answer",
                 "DNS answer IP",
                 &s.dns_answer_ip,
             )
-            .prefix("Answer IP")
             .placeholder("auto")
             .on_change(|app: &mut App, _, v: String| {
                 app.collaborator.dns_answer_ip = v.trim().to_string();
             })
             .build(cx)
-            .w(170.0),
-        )
+            .w(120.0),
+        ))
         .child(
             ui::chip_toggle(
                 cx,
@@ -1520,10 +1537,13 @@ fn catchers_section(app: &App, cx: &Cx) -> El<App> {
                     ),
             )
             .child(dns_controls)
-            .child(role::caption(
-                t,
-                "Answers lookups for <identifier>.<zone>. Loopback on port 8853 is for local testing; internet lookups require delegating the zone (NS) to UDP port 53.",
-            )),
+            .child(
+                role::body(
+                    t,
+                    "Answers lookups for <identifier>.<zone>. Loopback on port 8853 is for local testing; internet lookups require delegating the zone (NS) to UDP port 53.",
+                )
+                .color(t.colors.text_muted),
+            ),
     );
 
     if s.confirm_dns_network {
@@ -1602,21 +1622,22 @@ fn payloads_section(app: &App, cx: &Cx, size: Size) -> El<App> {
         .pad_xy(tk.inset, tk.block)
         .gap(tk.gap)
         .align(Align::Center)
-        .child(
+        .child(ui::labeled_field(
+            cx,
+            "Count",
             ui::field(
                 cx,
                 "collaborator-gen-count",
                 "Payload count (1..100)",
                 &s.count_text,
             )
-            .prefix("Count")
             .placeholder("1")
             .on_change(|app: &mut App, _, v: String| {
                 app.collaborator.count_text = v.trim().to_string();
             })
             .build(cx)
-            .w(120.0),
-        )
+            .w(72.0),
+        ))
         .child(
             ui::button(
                 cx,
@@ -1662,13 +1683,13 @@ fn payloads_section(app: &App, cx: &Cx, size: Size) -> El<App> {
 
     if identifiers.is_empty() {
         return section.child(
-            row()
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .child(role::label(
+            row().w_full().pad_xy(tk.inset, space::SM).child(
+                role::body(
                     t,
                     "Generate unique payload identifiers to embed in requests; incoming callbacks are attributed here.",
-                )),
+                )
+                .color(t.colors.text_muted),
+            ),
         );
     }
 
@@ -1821,10 +1842,10 @@ fn interactions_section(app: &App, cx: &Cx, size: Size) -> El<App> {
         .or_else(|| visible.first().copied());
 
     let filter_field = ui::field(cx, "collaborator-filter", "Filter interactions", &s.filter)
-        .placeholder("Filter by identifier, method, path, IP…")
+        .placeholder("Filter identifier, path, IP…")
         .on_change(|app: &mut App, _, v: String| app.collaborator.filter = v)
         .build(cx)
-        .w(if size == Size::Compact { 180.0 } else { 260.0 });
+        .w(if size == Size::Compact { 200.0 } else { 260.0 });
 
     let header = ui::section_header(
         cx,
@@ -2118,7 +2139,7 @@ fn interaction_detail(cx: &Cx, hit: &CollaboratorInteraction, size: Size) -> El<
     let body_text = if hit.record.body_preview.is_empty() {
         "(empty body)".to_string()
     } else {
-        hit.record.body_preview.clone()
+        role::sanitize_display(hit.record.body_preview.clone())
     };
     let body_panel = col()
         .key("collaborator-detail-body-panel")

@@ -1463,22 +1463,24 @@ fn view_luau_scripts(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .language("json")
                 .read_only(true),
             )),
-        None => row()
+        None => col()
             .key("extensions-script-out-idle")
             .shrink(0.0)
             .w_full()
+            .align(Align::Start)
             .pad_xy(tk.inset, space::SM)
-            .child(role::caption(
-                t,
-                "Output appears here. Scripts run sandboxed (no OS/network access) with a hard instruction budget.",
-            )),
+            .child(
+                role::body(
+                    t,
+                    "Output appears here. Scripts run sandboxed (no OS/network access) with a hard instruction budget.",
+                )
+                .color(t.colors.text_muted),
+            ),
     };
 
     let right_pane = col()
         .key("extensions-scripts-right")
         .grow(1.0)
-        .h(0.0)
-        .w_full()
         .child(name_bar)
         .child(ui::divider(t))
         .child(editor)
@@ -1486,6 +1488,11 @@ fn view_luau_scripts(app: &App, cx: &Cx, size: Size) -> El<App> {
         .child(run_bar)
         .child(ui::divider(t))
         .child(output_panel);
+    let right_pane = if size == Size::Compact {
+        right_pane.h(0.0).w_full()
+    } else {
+        right_pane.w(0.0).min_w(0.0).h_full()
+    };
 
     if size == Size::Compact {
         col()
@@ -1528,10 +1535,16 @@ fn view_yaml_templates(app: &App, cx: &Cx, size: Size) -> El<App> {
     ));
 
     if app.extensions.templates.is_empty() {
-        list_col = list_col.child(row().pad_xy(tk.inset, tk.block).child(role::caption(
-            t,
-            "No YAML templates saved yet. Load a sample and save.",
-        )));
+        list_col = list_col.child(
+            col()
+                .w_full()
+                .align(Align::Start)
+                .pad_xy(tk.inset, tk.block)
+                .child(
+                    role::body(t, "No YAML templates saved yet. Load a sample and save.")
+                        .color(t.colors.text_muted),
+                ),
+        );
     } else {
         for tpl in &app.extensions.templates {
             let selected = app.extensions.selected_template_id.as_deref() == Some(tpl.id.as_str());
@@ -1667,34 +1680,40 @@ fn view_yaml_templates(app: &App, cx: &Cx, size: Size) -> El<App> {
             } else {
                 "Passive (runs offline over history)"
             };
-            row()
+            let summary = format!(
+                "id: {} — name: {} — severity: {} — {}",
+                parsed.id, parsed.name, parsed.severity, mode
+            );
+            col()
+                .key("extensions-yaml-valid")
                 .shrink(0.0)
                 .w_full()
-                .pad_xy(tk.inset, space::XS)
+                .align(Align::Start)
+                .pad_xy(tk.inset, space::SM)
+                .gap(space::XS)
                 .child(
-                    Banner::callout(
-                        "extensions-yaml-valid",
-                        Tone::Success,
-                        format!(
-                            "id: {} · name: {} · severity: {} · {}",
-                            parsed.id, parsed.name, parsed.severity, mode
+                    row()
+                        .w_full()
+                        .gap(space::SM)
+                        .align(Align::Center)
+                        .child(ui::tag(cx, "YAML valid", Tone::Success))
+                        .child(
+                            role::data_muted(t, parsed.id.as_str())
+                                .min_w(0.0)
+                                .tooltip(parsed.id.clone()),
                         ),
-                    )
-                    .title("YAML valid")
-                    .build(cx)
-                    .w_full(),
                 )
+                .child(role::body(t, summary).color(t.colors.text_muted))
         }
-        Err(err) => row()
+        Err(err) => col()
+            .key("extensions-yaml-invalid")
             .shrink(0.0)
             .w_full()
-            .pad_xy(tk.inset, space::XS)
-            .child(
-                Banner::callout("extensions-yaml-invalid", Tone::Danger, err.clone())
-                    .title("YAML syntax / schema error")
-                    .build(cx)
-                    .w_full(),
-            ),
+            .align(Align::Start)
+            .pad_xy(tk.inset, space::SM)
+            .gap(space::XS)
+            .child(ui::tag(cx, "YAML syntax / schema error", Tone::Danger))
+            .child(role::body(t, err.as_str()).color(t.colors.danger)),
     };
 
     let yaml_editor = ui::code_editor(
@@ -1712,12 +1731,15 @@ fn view_yaml_templates(app: &App, cx: &Cx, size: Size) -> El<App> {
     let right_pane = col()
         .key("extensions-tpl-right")
         .grow(1.0)
-        .h(0.0)
-        .w_full()
         .child(action_bar)
         .child(validation_banner)
         .child(ui::divider(t))
         .child(yaml_editor);
+    let right_pane = if size == Size::Compact {
+        right_pane.h(0.0).w_full()
+    } else {
+        right_pane.w(0.0).min_w(0.0).h_full()
+    };
 
     if size == Size::Compact {
         col()
@@ -1753,14 +1775,17 @@ fn view_check_runs(app: &App, cx: &Cx, size: Size) -> El<App> {
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block);
 
-    let mut tpl_box = col().w_full().gap(space::XS);
+    let mut tpl_box = col().w_full().align(Align::Start).gap(space::XS);
     tpl_box = tpl_box.child(role::body_strong(t, "Passive YAML Templates"));
     let passive = app.extensions.passive_templates();
     if passive.is_empty() {
-        tpl_box = tpl_box.child(role::caption(
-            t,
-            "No passive templates saved. Create one under YAML Templates.",
-        ));
+        tpl_box = tpl_box.child(
+            role::body(
+                t,
+                "No passive templates saved. Create one under YAML Templates.",
+            )
+            .color(t.colors.text_muted),
+        );
     } else {
         for tpl in passive {
             let checked = app.extensions.chosen_templates.contains(&tpl.id);
@@ -1859,10 +1884,15 @@ fn view_check_runs(app: &App, cx: &Cx, size: Size) -> El<App> {
         .child(host_box)
         .child(ui::divider(t))
         .child(run_controls)
-        .child(role::caption(
-            t,
-            "Evaluates stored responses offline — zero network traffic is sent.",
-        ));
+        .child(
+            col().w_full().align(Align::Start).child(
+                role::body(
+                    t,
+                    "Evaluates stored responses offline — zero network traffic is sent.",
+                )
+                .color(t.colors.text_muted),
+            ),
+        );
 
     let left_pane = if size == Size::Compact {
         col()
@@ -1962,8 +1992,6 @@ fn view_check_runs(app: &App, cx: &Cx, size: Size) -> El<App> {
     let right_pane = col()
         .key("extensions-runs-right")
         .grow(1.0)
-        .h(0.0)
-        .w_full()
         .child(matches_head)
         .child(
             col()
@@ -1973,6 +2001,11 @@ fn view_check_runs(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .scroll_y()
                 .child(matches_list),
         );
+    let right_pane = if size == Size::Compact {
+        right_pane.h(0.0).w_full()
+    } else {
+        right_pane.w(0.0).min_w(0.0).h_full()
+    };
 
     if size == Size::Compact {
         col()

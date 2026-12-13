@@ -602,14 +602,26 @@ fn asset_graph_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             .w_full()
             .shrink(0.0)
             .pad_xy(tk.inset, space::SM)
-            .gap(space::SM)
+            .gap(tk.inset)
             .align(Align::Center)
-            .child(dsl_field.min_w(0.0).grow(1.0))
-            .child(dsl_btn)
-            .children(dsl_clear)
-            .child(ui::vdivider(t).h(tk.control_h))
-            .child(enrich_field.w(210.0).shrink(0.0))
-            .child(enrich_btn)
+            .child(
+                row()
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .gap(space::SM)
+                    .align(Align::Center)
+                    .child(dsl_field.min_w(0.0).grow(1.0))
+                    .child(dsl_btn)
+                    .children(dsl_clear),
+            )
+            .child(
+                row()
+                    .shrink(0.0)
+                    .gap(space::SM)
+                    .align(Align::Center)
+                    .child(enrich_field.w(210.0).shrink(0.0))
+                    .child(enrich_btn),
+            )
     };
 
     let visible_nodes = g.visible_asset_nodes();

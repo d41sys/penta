@@ -397,9 +397,54 @@ pub fn query_knowledge_base(query: &str, framework_chip: &str) -> Vec<KnowledgeE
     }
 }
 
+fn notes_prose() -> weft::Prose {
+    let mut p = weft::Theme::penta_dark().prose;
+    p.gap = space::MD;
+    p.gap_tight = space::XS;
+    p.indent = 0.0;
+    p.h1 = weft::TextSize {
+        size: 22.0,
+        line: 28.0,
+    };
+    p.h2 = weft::TextSize {
+        size: 17.0,
+        line: 24.0,
+    };
+    p.h3 = weft::TextSize {
+        size: 15.0,
+        line: 20.0,
+    };
+    p.h4 = weft::TextSize {
+        size: 13.0,
+        line: 18.0,
+    };
+    p.h5 = weft::TextSize {
+        size: 13.0,
+        line: 18.0,
+    };
+    p.h6 = weft::TextSize {
+        size: 12.0,
+        line: 16.0,
+    };
+    p.heading_weight = ui::tokens::SEMIBOLD;
+    p.quote_pad_x = space::MD;
+    p.quote_pad_y = space::MD;
+    p.code_pad_x = space::MD;
+    p.code_pad_y = space::MD;
+    p.cell_pad = weft::Edges::xy(space::SM, space::XS);
+    p
+}
+
 fn new_markdown_doc(key: &str, source: &str) -> Markdown<App> {
-    let mut md = Mdx::<App>::kit().apply(Markdown::new().key(key).wrap_code(true));
-    md.set(source);
+    let clean = ui::text::sanitize_display(source);
+    let mut md = Mdx::<App>::kit().apply(
+        Markdown::new()
+            .key(key)
+            .wrap_code(true)
+            .prose(notes_prose())
+            .ease(false),
+    );
+    md.set(&clean);
     md
 }
 
@@ -448,7 +493,7 @@ impl Default for State {
         let selected_skill_id = skills.first().map(|s| s.id.clone());
         let skill_draft = skills
             .first()
-            .map(|s| s.markdown.clone())
+            .map(|s| ui::text::sanitize_display(s.markdown.as_str()))
             .unwrap_or_default();
         let skill_md = new_markdown_doc("notes-skill-md-preview", &skill_draft);
         Self {
@@ -505,7 +550,7 @@ fn load_engagement_notes(app: &mut App) {
         },
         |app, _, res| match res {
             Ok(content) => {
-                app.notes.notes_text = content;
+                app.notes.notes_text = ui::text::sanitize_display(content);
                 app.notes.notes_md.set(&app.notes.notes_text);
                 app.notes.notes_dirty = false;
                 app.notes.notes_status = "Loaded notes.md".to_string();
@@ -597,7 +642,7 @@ fn open_workspace_file(app: &mut App, rel_path: String) {
             }
             match res {
                 Ok(content) => {
-                    app.notes.file_content = content;
+                    app.notes.file_content = ui::text::sanitize_display(content);
                     app.notes.file_dirty = false;
                     app.notes.file_error = None;
                 }
@@ -741,7 +786,7 @@ fn apply_loaded_skills(app: &mut App, skills: Vec<PlaybookSkill>) {
     if !keep {
         app.notes.selected_skill_id = skills.first().map(|s| s.id.clone());
         if let Some(first) = skills.first() {
-            app.notes.skill_draft = first.markdown.clone();
+            app.notes.skill_draft = ui::text::sanitize_display(first.markdown.as_str());
             app.notes.skill_md.set(&app.notes.skill_draft);
         }
     }
@@ -773,7 +818,7 @@ fn create_new_playbook_skill(app: &mut App) {
             Ok(saved) => {
                 app.notes.new_skill_id.clear();
                 app.notes.selected_skill_id = Some(saved.id.clone());
-                app.notes.skill_draft = saved.markdown.clone();
+                app.notes.skill_draft = ui::text::sanitize_display(saved.markdown.as_str());
                 app.notes.skill_md.set(&app.notes.skill_draft);
                 app.toast(
                     Tone::Success,
@@ -991,33 +1036,49 @@ fn view_engagement_notes(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .pad_xy(tk.inset, tk.block)
+        .child(ui::section_header(cx, "notes-editor-head", "Markdown", []))
         .child(
-            Textarea::new(
-                "notes-markdown-input",
-                "Engagement notes markdown",
-                st.notes_text.clone(),
-            )
-            .min_height(260.0)
-            .on_change(|s: &mut App, _, v| {
-                s.notes.notes_text = v;
-                s.notes.notes_dirty = true;
-                s.notes.notes_status = "Unsaved changes".to_string();
-                s.notes.notes_md.set(&s.notes.notes_text);
-            })
-            .build(cx)
-            .grow(1.0),
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .scroll_y()
+                .pad_xy(tk.inset, tk.block)
+                .child(
+                    Textarea::new(
+                        "notes-markdown-input",
+                        "Engagement notes markdown",
+                        st.notes_text.clone(),
+                    )
+                    .min_height(260.0)
+                    .on_change(|s: &mut App, _, v| {
+                        s.notes.notes_text = ui::text::sanitize_display(v);
+                        s.notes.notes_dirty = true;
+                        s.notes.notes_status = "Unsaved changes".to_string();
+                        s.notes.notes_md.set(&s.notes.notes_text);
+                    })
+                    .build(cx)
+                    .grow(1.0),
+                ),
         );
 
     let preview_pane = col()
-        .key("notes-preview-scroll")
+        .key("notes-preview-col")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .fill(ui::color::well(t))
-        .pad_xy(tk.inset, tk.block)
-        .child(st.notes_md.view(cx));
+        .child(ui::section_header(cx, "notes-preview-head", "Preview", []))
+        .child(
+            col()
+                .key("notes-preview-scroll")
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .scroll_y()
+                .fill(ui::color::well(t))
+                .pad_xy(tk.inset, tk.block)
+                .child(st.notes_md.view(cx)),
+        );
 
     let content = match st.notes_mode {
         EditorMode::Edit => editor_pane,
@@ -1064,18 +1125,20 @@ fn view_workspace_files(app: &App, cx: &Cx, size: Size) -> El<App> {
         .pad_xy(tk.inset, space::SM)
         .gap(space::SM)
         .align(Align::Center)
-        .child(
+        .child(ui::labeled_field(
+            cx,
+            "New file",
             ui::field(
                 cx,
                 "notes-new-file-input",
-                "scope-notes.txt or reports/summary.md",
+                "New file path",
                 st.new_file_name.clone(),
             )
-            .prefix("New file")
+            .placeholder("reports/summary.md")
             .on_change(|s: &mut App, _, v| s.notes.new_file_name = v)
             .build(cx)
-            .w(280.0),
-        )
+            .w(240.0),
+        ))
         .child(
             ui::button(cx, "notes-new-file-btn", "Create File", Kind::Quiet)
                 .icon(Builtin::Plus)
@@ -1204,7 +1267,7 @@ fn view_workspace_files(app: &App, cx: &Cx, size: Size) -> El<App> {
                         )
                         .min_height(260.0)
                         .on_change(|s: &mut App, _, v| {
-                            s.notes.file_content = v;
+                            s.notes.file_content = ui::text::sanitize_display(v);
                             s.notes.file_dirty = true;
                         })
                         .build(cx)
@@ -1330,6 +1393,7 @@ fn view_knowledge_base(app: &App, cx: &Cx, size: Size) -> El<App> {
                         .selected(is_sel)
                         .focusable()
                         .w_full()
+                        .align(Align::Start)
                         .pad_xy(tk.inset, space::SM)
                         .gap(space::XS)
                         .fill(if is_sel {
@@ -1423,7 +1487,9 @@ fn view_knowledge_base(app: &App, cx: &Cx, size: Size) -> El<App> {
                         .pad_xy(tk.inset, tk.block)
                         .gap(tk.block)
                         .child(
-                            ui::text::title(t, entry.title.as_str()).tooltip(entry.title.clone()),
+                            ui::text::title(t, entry.title.as_str())
+                                .align_self(Align::Start)
+                                .tooltip(entry.title.clone()),
                         )
                         .child(tags)
                         .child(
@@ -1431,20 +1497,21 @@ fn view_knowledge_base(app: &App, cx: &Cx, size: Size) -> El<App> {
                                 .w_full()
                                 .gap(space::XS)
                                 .child(ui::text::body_strong(t, "Summary"))
-                                .child(ui::text::body(t, entry.summary.as_str())),
+                                .child(
+                                    ui::text::body(t, entry.summary.as_str())
+                                        .align_self(Align::Start),
+                                ),
                         )
                         .child(
                             col()
+                                .key("notes-kb-verify")
                                 .w_full()
                                 .gap(space::XS)
                                 .child(ui::text::body_strong(t, "Verification Focus"))
                                 .child(
-                                    Banner::callout(
-                                        "notes-kb-verify",
-                                        Tone::Accent,
-                                        entry.verification_focus.clone(),
-                                    )
-                                    .build(cx),
+                                    ui::text::body(t, entry.verification_focus.as_str())
+                                        .color(t.colors.text_muted)
+                                        .align_self(Align::Start),
                                 ),
                         )
                         .child(
@@ -1458,7 +1525,10 @@ fn view_knowledge_base(app: &App, cx: &Cx, size: Size) -> El<App> {
                                         .pad_xy(space::MD, space::SM)
                                         .fill(ui::color::well(t))
                                         .radius(tk.radius.control)
-                                        .child(ui::text::body(t, entry.remediation.as_str())),
+                                        .child(
+                                            ui::text::body(t, entry.remediation.as_str())
+                                                .align_self(Align::Start),
+                                        ),
                                 ),
                         ),
                 )
@@ -1520,18 +1590,20 @@ fn view_playbook_skills(app: &App, cx: &Cx, size: Size) -> El<App> {
         .pad_xy(tk.inset, space::SM)
         .gap(space::SM)
         .align(Align::Center)
-        .child(
+        .child(ui::labeled_field(
+            cx,
+            "New SKILL",
             ui::field(
                 cx,
                 "notes-skill-new-id",
-                "new-playbook-id (lowercase, hyphens)",
+                "New playbook ID",
                 st.new_skill_id.clone(),
             )
-            .prefix("New SKILL")
+            .placeholder("custom-api-check")
             .on_change(|s: &mut App, _, v| s.notes.new_skill_id = v)
             .build(cx)
-            .w(280.0),
-        )
+            .w(220.0),
+        ))
         .child(
             ui::button(cx, "notes-skill-create", "New Playbook", Kind::Quiet)
                 .icon(Builtin::Plus)
@@ -1579,7 +1651,7 @@ fn view_playbook_skills(app: &App, cx: &Cx, size: Size) -> El<App> {
                     })
                     .on_press(move |s: &mut App| {
                         s.notes.selected_skill_id = Some(sid.clone());
-                        s.notes.skill_draft = md_src.clone();
+                        s.notes.skill_draft = ui::text::sanitize_display(md_src.as_str());
                         s.notes.skill_md.set(&s.notes.skill_draft);
                     })
                     .child(
@@ -1637,31 +1709,57 @@ fn view_playbook_skills(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .pad_xy(tk.inset, tk.block)
+        .child(ui::section_header(
+            cx,
+            "notes-skill-editor-head",
+            "Markdown",
+            [],
+        ))
         .child(
-            Textarea::new(
-                "notes-skill-textarea",
-                "Playbook SKILL.md markdown",
-                st.skill_draft.clone(),
-            )
-            .min_height(240.0)
-            .on_change(|s: &mut App, _, v| {
-                s.notes.skill_draft = v;
-                s.notes.skill_md.set(&s.notes.skill_draft);
-            })
-            .build(cx)
-            .grow(1.0),
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .scroll_y()
+                .pad_xy(tk.inset, tk.block)
+                .child(
+                    Textarea::new(
+                        "notes-skill-textarea",
+                        "Playbook SKILL.md markdown",
+                        st.skill_draft.clone(),
+                    )
+                    .min_height(240.0)
+                    .on_change(|s: &mut App, _, v| {
+                        s.notes.skill_draft = ui::text::sanitize_display(v);
+                        s.notes.skill_md.set(&s.notes.skill_draft);
+                    })
+                    .build(cx)
+                    .grow(1.0),
+                ),
         );
 
     let skill_preview = col()
-        .key("notes-skill-preview-scroll")
+        .key("notes-skill-preview-col")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .fill(ui::color::well(t))
-        .pad_xy(tk.inset, tk.block)
-        .child(st.skill_md.view(cx));
+        .child(ui::section_header(
+            cx,
+            "notes-skill-preview-head",
+            "Preview",
+            [],
+        ))
+        .child(
+            col()
+                .key("notes-skill-preview-scroll")
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .scroll_y()
+                .fill(ui::color::well(t))
+                .pad_xy(tk.inset, tk.block)
+                .child(st.skill_md.view(cx)),
+        );
 
     let right_body = match st.skill_mode {
         EditorMode::Edit => skill_editor,

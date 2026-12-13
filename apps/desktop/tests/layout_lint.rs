@@ -1067,7 +1067,8 @@ impl Lint<'_> {
                 let words = label.text.as_deref().unwrap_or("");
                 let content = self.content_width(label, words);
                 let room = seg.b.w - content;
-                if room > 2.0 * SEGMENT_PAD + 2.0 {
+                // Sub-pixel tolerance (`0.01` px) avoids f32 ULP drift on SegmentTrack's exact 26 px padding.
+                if room > 2.0 * SEGMENT_PAD + 2.0 + 0.01 {
                     self.report(
                         ctx,
                         Rule::Stretch,

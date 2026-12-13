@@ -1848,10 +1848,13 @@ fn view_crypto_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                             .build(cx),
                         ),
                 )
-                .child(ui::text::caption(
-                    t,
-                    "OAuthFlowSample JSON checked against RFC 9700 (PKCE S256, state/nonce reuse, exact redirect_uri, JWT alg).",
-                ))
+                .child(
+                    ui::text::body(
+                        t,
+                        "OAuthFlowSample JSON checked against RFC 9700 (PKCE S256, state/nonce reuse, exact redirect_uri, JWT alg).",
+                    )
+                    .color(t.colors.text_muted),
+                )
                 .child(
                     Textarea::new(
                         "blue-crypto-oauth-input",
@@ -1896,10 +1899,13 @@ fn view_crypto_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                             .build(cx),
                         ),
                 )
-                .child(ui::text::caption(
-                    t,
-                    "Bounded SAML 2.0 XML inspector (XXE/DTD, missing Signature, multi-Assertion XSW, NameID comments, SHA-1).",
-                ))
+                .child(
+                    ui::text::body(
+                        t,
+                        "Bounded SAML 2.0 XML inspector (XXE/DTD, missing Signature, multi-Assertion XSW, NameID comments, SHA-1).",
+                    )
+                    .color(t.colors.text_muted),
+                )
                 .child(
                     Textarea::new(
                         "blue-crypto-saml-input",
@@ -1968,27 +1974,37 @@ fn view_crypto_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                         ),
                 )
                 .child(
-                    ui::field(
+                    ui::labeled_field(
                         cx,
-                        "blue-crypto-timing-baseline",
-                        "Baseline timing (ns, CSV)",
-                        st.timing_baseline_input.clone(),
+                        "Base ns",
+                        ui::field(
+                            cx,
+                            "blue-crypto-timing-baseline",
+                            "Baseline timing (ns, CSV)",
+                            st.timing_baseline_input.clone(),
+                        )
+                        .on_change(|s: &mut App, _, v| s.blue_crypto.timing_baseline_input = v)
+                        .build(cx)
+                        .grow(1.0)
+                        .min_w(0.0),
                     )
-                    .prefix("Base ns")
-                    .on_change(|s: &mut App, _, v| s.blue_crypto.timing_baseline_input = v)
-                    .build(cx)
                     .w_full(),
                 )
                 .child(
-                    ui::field(
+                    ui::labeled_field(
                         cx,
-                        "blue-crypto-timing-candidate",
-                        "Candidate timing (ns, CSV)",
-                        st.timing_candidate_input.clone(),
+                        "Cand ns",
+                        ui::field(
+                            cx,
+                            "blue-crypto-timing-candidate",
+                            "Candidate timing (ns, CSV)",
+                            st.timing_candidate_input.clone(),
+                        )
+                        .on_change(|s: &mut App, _, v| s.blue_crypto.timing_candidate_input = v)
+                        .build(cx)
+                        .grow(1.0)
+                        .min_w(0.0),
                     )
-                    .prefix("Cand ns")
-                    .on_change(|s: &mut App, _, v| s.blue_crypto.timing_candidate_input = v)
-                    .build(cx)
                     .w_full(),
                 );
         }
@@ -2025,10 +2041,13 @@ fn view_crypto_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                             .build(cx),
                         ),
                 )
-                .child(ui::text::caption(
-                    t,
-                    "Static source scanner flagging secret/key buffers missing Zeroize/explicit_bzero or using elidable memset.",
-                ))
+                .child(
+                    ui::text::body(
+                        t,
+                        "Static source scanner flagging secret/key buffers missing Zeroize/explicit_bzero or using elidable memset.",
+                    )
+                    .color(t.colors.text_muted),
+                )
                 .child(
                     Textarea::new(
                         "blue-crypto-zeroize-input",
@@ -2363,9 +2382,8 @@ fn view_crypto_finding_card(cx: &Cx, idx: usize, finding: &CryptoAuditFinding) -
         )
         .child(ui::text::body(t, finding.detail.as_str()))
         .child(
-            ui::text::caption(t, format!("Remediation: {}", finding.remediation))
-                .min_w(0.0)
-                .tooltip(finding.remediation.clone()),
+            ui::text::body(t, format!("Remediation: {}", finding.remediation))
+                .color(t.colors.text_muted),
         )
 }
 
@@ -2912,10 +2930,13 @@ fn view_cti_forensics_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 
     if let Some(corr) = &st.cti_report {
         if corr.matched_findings.is_empty() && corr.matched_assets.is_empty() {
-            right_scroll = right_scroll.child(ui::text::caption(
-                t,
-                "No workspace assets or findings currently match the ingested KEV CVEs / STIX IOCs (toggle Include Sample Target to test priority boosts).",
-            ));
+            right_scroll = right_scroll.child(
+                ui::text::body(
+                    t,
+                    "No workspace assets or findings currently match the ingested KEV CVEs / STIX IOCs (toggle Include Sample Target to test priority boosts).",
+                )
+                .color(t.colors.text_muted),
+            );
         } else {
             for (idx, mf) in corr.matched_findings.iter().enumerate() {
                 right_scroll = right_scroll.child(
@@ -3059,12 +3080,8 @@ fn view_cti_forensics_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     )
                     .child(ui::text::body(t, cf.summary.as_str()))
                     .child(
-                        ui::text::caption(
-                            t,
-                            format!("Containment: {}", cf.recommended_containment),
-                        )
-                        .min_w(0.0)
-                        .tooltip(cf.recommended_containment.clone()),
+                        ui::text::body(t, format!("Containment: {}", cf.recommended_containment))
+                            .color(t.colors.text_muted),
                     ),
             );
         }
@@ -3213,6 +3230,16 @@ fn view_cti_forensics_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 
 // ---- Tab 4: IR Tabletop Simulator (NIST SP 800-61r3) --------------------------------------
 
+fn tabletop_scenario_short_label(scenario: &TabletopScenario) -> String {
+    match scenario.id.as_str() {
+        "ransomware-ad-compromise" => "Ransomware & AD Takeover".to_string(),
+        "oauth-supply-chain-token-leak" => "OAuth Supply-Chain Leak".to_string(),
+        "cloud-iam-escalation" => "Cloud IAM Privilege Pivot".to_string(),
+        "genai-prompt-injection-exfil" => "GenAI Prompt Exfiltration".to_string(),
+        _ => truncate_chars(&scenario.title, 28),
+    }
+}
+
 fn view_tabletop_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -3221,7 +3248,7 @@ fn view_tabletop_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
     let scenario_titles: Vec<String> = st
         .tabletop_scenarios
         .iter()
-        .map(|s| s.title.clone())
+        .map(tabletop_scenario_short_label)
         .collect();
 
     let scenario_select = ui::select("blue-crypto-tt-scenario", "Tabletop scenario")
@@ -3241,7 +3268,7 @@ fn view_tabletop_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .scroll_y()
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
-        .child(scenario_select);
+        .child(row().w_full().align(Align::Center).child(scenario_select));
 
     if let Some(session) = &st.tabletop_session {
         let scenario = session.scenario();
@@ -3266,6 +3293,13 @@ fn view_tabletop_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         }
 
         left_scroll = left_scroll
+            .child(
+                row().w_full().align(Align::Center).child(
+                    ui::text::body_strong(t, scenario.title.as_str())
+                        .min_w(0.0)
+                        .tooltip(scenario.title.clone()),
+                ),
+            )
             .child(header_tags)
             .child(ui::text::body(t, scenario.summary.as_str()))
             .child(ui::divider(t));
@@ -3518,7 +3552,9 @@ fn view_tabletop_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 format!("Missed Controls ({})", missed.len()),
             ));
         if missed.is_empty() {
-            missed_col = missed_col.child(ui::text::caption(t, "No missed controls recorded yet."));
+            missed_col = missed_col.child(
+                ui::text::body(t, "No missed controls recorded yet.").color(t.colors.text_muted),
+            );
         } else {
             for ctrl in &missed {
                 missed_col = missed_col.child(ui::text::body(t, format!("• {ctrl}")));

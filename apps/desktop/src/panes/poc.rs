@@ -34,12 +34,12 @@ const MAX_RECENT_TRAFFIC: usize = 40;
 const METHODS: [&str; 6] = ["POST", "GET", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 const TECHNIQUE_LABELS: [&str; 6] = [
-    "Auto",
-    "HTML Form (urlencoded)",
-    "HTML Form (text/plain)",
-    "HTML Form (multipart)",
-    "Fetch (credentials: include)",
-    "XHR (withCredentials)",
+    "Auto (detect)",
+    "Form (urlencoded)",
+    "Form (text/plain)",
+    "Form (multipart)",
+    "Fetch (include)",
+    "XHR (credentials)",
 ];
 
 const DEFAULT_RAW_REQUEST: &str = "POST /account/email HTTP/1.1\n\
@@ -1536,7 +1536,8 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                     })
                     .max_w(120.0)
                     .build(cx),
-            );
+            )
+            .align(Align::Start);
             let url_field = labeled_field(
                 cx,
                 "Target URL",
@@ -1598,9 +1599,9 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                 app.poc.edited_html = None;
                 app.poc.open = None;
             })
-            .max_w(260.0)
             .build(cx),
-    );
+    )
+    .align(Align::Start);
 
     let title_field = labeled_field(
         cx,

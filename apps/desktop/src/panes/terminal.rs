@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use penta_policy::PolicyDecision;
 use penta_pty::{PtyConfig, PtySession, Utf8Stream, validate_command_for_review};
-use weft::kit::{Banner, MenuOption, Terminal, TerminalLine, TerminalModel, Tone};
-use weft::{Act, Align, Builtin, Cx, El, Proxy, col, row};
+use weft::kit::{Banner, MenuOption, TerminalLine, TerminalModel, Tone};
+use weft::{Act, Align, Builtin, Cx, El, Family, KeyEvent, Proxy, Role, col, row, text};
 
 use crate::App;
 use crate::backend::approval_gate;
@@ -83,7 +83,7 @@ impl AnsiLineBuffer {
                         self.resolve_pending_cr();
                         self.pending.push_str("    ");
                     }
-                    c if c.is_control() => {}
+                    c if c.is_control() || c == '\u{feff}' => {}
                     c => {
                         self.resolve_pending_cr();
                         self.pending.push(c);
@@ -178,7 +178,8 @@ pub fn validate_write_size(len: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn push_line_bounded(model: &mut TerminalModel, line: TerminalLine) {
+fn push_line_bounded(model: &mut TerminalModel, mut line: TerminalLine) {
+    line.text = ui::text::sanitize_display(line.text);
     if model.lines().len() >= MAX_TRANSCRIPT_LINES {
         let kept: Vec<TerminalLine> = model
             .lines()
@@ -225,7 +226,7 @@ impl TerminalTab {
         let mut model = TerminalModel::new();
         model.push(TerminalLine::toned(
             Tone::Accent,
-            format!("Starting {title} in {working_dir}…"),
+            ui::text::sanitize_display(format!("Starting {title} in {working_dir}…")),
         ));
         Self {
             id,
@@ -571,7 +572,8 @@ async fn spawn_pty_session_on_host(
                             tab.shell_in_foreground = shell_fg;
                         }
                         if !decoded.is_empty() {
-                            let lines = tab.buffer.push_str(&decoded);
+                            let clean = ui::text::sanitize_display(decoded);
+                            let lines = tab.buffer.push_str(&clean);
                             for line in lines {
                                 push_line_bounded(&mut tab.model, TerminalLine::output(line));
                             }
@@ -585,7 +587,7 @@ async fn spawn_pty_session_on_host(
             let sid_ui = sid_reader.clone();
             ui_proxy.send(move |app: &mut App, _act| {
                 if let Some(tab) = app.terminal.tab_by_id_mut(&sid_ui) {
-                    let tail = tab.buffer.current_line().to_string();
+                    let tail = ui::text::sanitize_display(tab.buffer.current_line());
                     if !tail.is_empty() {
                         push_line_bounded(&mut tab.model, TerminalLine::output(tail));
                     }
@@ -829,8 +831,7 @@ fn send_raw_stdin(app: &mut App) {
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let (body_w, body_h) =
-        crate::shell::pane_body_size(app, cx, Pane::Terminal).unwrap_or((900.0, 520.0));
+    let body_w = crate::shell::pane_body_size(app, cx, Pane::Terminal).map_or(900.0, |(w, _)| w);
     let size = Size::of(body_w);
 
     // Top session toolbar
@@ -909,10 +910,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .shrink(0.0)
         .w_full()
         .gap(space::SM);
-    let mut banner_h = 0.0_f32;
 
     if let Some(ref msg) = app.terminal.blocked_banner {
-        banner_h += 56.0;
         banners = banners.child(
             row()
                 .pad_xy(tk.inset, space::XS)
@@ -934,7 +933,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     }
 
     if let Some(ref pending) = app.terminal.pending_approval {
-        banner_h += 64.0;
         let desc = format!("{} — `{}`", pending.reason, pending.command);
         let approve_label = if pending.execute {
             "Approve & Run"
@@ -971,22 +969,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         );
     }
 
-    // Estimate available height for the Terminal transcript so nothing clips at 900x600.
-    // Overhead: toolbar (48) + status (32) + raw bar (48) + terminal chrome header+prompt (70) + padding (32) + banners.
-    let terminal_h = (body_h - 236.0 - banner_h).max(160.0);
-    let console = Terminal::new(
-        "terminal-console",
-        tab.title.clone(),
-        &tab.model,
-        active_model_mut,
-    )
-    .prompt(format!("{} $", tab.title))
-    .placeholder("Type command and press Enter (policy-checked)…")
-    .height(terminal_h)
-    .on_command(|app, _act, cmd| {
-        submit_command(app, cmd);
-    })
-    .build(cx);
+    let console = build_console(cx, tab);
 
     // Raw stdin bar for direct keystrokes / interactive prompts
     let active_sid_ctrlc = tab.id.clone();
@@ -1046,17 +1029,124 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .child(status_bar)
         .child(ui::divider(t))
         .child(banners)
-        .child(
-            col()
-                .key("terminal-body")
-                .grow(1.0)
-                .h(0.0)
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .child(console),
-        )
+        .child(console)
         .child(ui::divider(t))
         .child(raw_bar)
+}
+
+fn build_console(cx: &Cx, tab: &TerminalTab) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let prompt_label = format!("{} $", tab.title);
+
+    let mut transcript = col()
+        .key("terminal-transcript")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .scroll_y()
+        .fill(ui::color::well(t))
+        .pad_xy(tk.inset, tk.block)
+        .gap(space::XS);
+
+    for line in tab.model.lines() {
+        let clean = ui::text::sanitize_display(line.text.as_str());
+        if line.is_command {
+            transcript = transcript.child(
+                row()
+                    .w_full()
+                    .gap(space::SM)
+                    .align(Align::Start)
+                    .child(
+                        role::data(t, prompt_label.as_str())
+                            .weight(ui::tokens::SEMIBOLD)
+                            .color(t.colors.accent)
+                            .shrink(0.0),
+                    )
+                    .child(
+                        text(clean)
+                            .family(Family::Mono)
+                            .font_size(tk.text.label.size)
+                            .line_height(tk.text.label.line)
+                            .color(t.colors.text_strong)
+                            .min_w(0.0)
+                            .grow(1.0),
+                    ),
+            );
+        } else {
+            let ink = match line.tone {
+                Tone::Neutral => t.colors.text_body,
+                Tone::Accent => t.colors.accent,
+                Tone::Success => t.colors.success,
+                Tone::Warning => t.colors.warning,
+                Tone::Danger => t.colors.danger,
+            };
+            transcript = transcript.child(
+                text(clean)
+                    .family(Family::Mono)
+                    .font_size(tk.text.label.size)
+                    .line_height(tk.text.label.line)
+                    .color(ink),
+            );
+        }
+    }
+
+    let cmd_input = ui::field(
+        cx,
+        "terminal-console:input",
+        "Terminal command",
+        tab.model.input(),
+    )
+    .placeholder("Type command and press Enter (policy-checked)…")
+    .on_change(|app: &mut App, _, v| {
+        active_model_mut(app).set_input(ui::text::sanitize_display(v));
+    })
+    .on_submit(|app: &mut App, _| {
+        if let Some(cmd) = active_model_mut(app).submit() {
+            submit_command(app, cmd);
+        }
+    })
+    .build(cx)
+    .on_key_with(|app: &mut App, _, ev: &KeyEvent| match ev.key.as_str() {
+        "ArrowUp" => {
+            active_model_mut(app).history_prev();
+            true
+        }
+        "ArrowDown" => {
+            active_model_mut(app).history_next();
+            true
+        }
+        _ => false,
+    })
+    .grow(1.0)
+    .min_w(0.0);
+
+    let prompt_row = row()
+        .key("terminal-prompt-bar")
+        .shrink(0.0)
+        .w_full()
+        .h(tk.control_h + 2.0 * space::SM)
+        .pad_xy(tk.inset, 0.0)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            role::data(t, prompt_label)
+                .weight(ui::tokens::SEMIBOLD)
+                .color(t.colors.accent)
+                .shrink(0.0),
+        )
+        .child(cmd_input);
+
+    col()
+        .key("terminal-console")
+        .role(Role::Region)
+        .label(tab.title.clone())
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .child(transcript)
+        .child(ui::divider(t))
+        .child(prompt_row)
 }
 
 fn build_toolbar(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {

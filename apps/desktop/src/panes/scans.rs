@@ -371,17 +371,21 @@ fn task_list_panel(app: &App, cx: &Cx) -> El<App> {
         } else {
             "No scan tasks match the current filter."
         };
-        ui::empty_state(
-            cx,
-            "scans-list-empty",
-            if s.tasks.is_empty() {
-                "No scans yet"
-            } else {
-                "No matching scans"
-            },
-            Some(msg),
-            None,
-        )
+        col()
+            .key("scans-list-empty")
+            .w_full()
+            .grow(1.0)
+            .pad_xy(tk.inset, tk.block)
+            .gap(space::XS)
+            .child(role::body_strong(
+                t,
+                if s.tasks.is_empty() {
+                    "No scans yet"
+                } else {
+                    "No matching scans"
+                },
+            ))
+            .child(role::body(t, msg).color(t.colors.text_muted))
     } else {
         let mut rows = col()
             .key("scans-task-rows")

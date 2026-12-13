@@ -1722,27 +1722,33 @@ fn view_suites_runner_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .max_w(300.0)
         .build(cx);
 
-    let attempts_field = ui::field(
+    let attempts_field = ui::labeled_field(
         cx,
-        "bench-attempts-input",
         "Attempts",
-        st.attempts_input.clone(),
-    )
-    .prefix("Attempts")
-    .on_change(|s: &mut App, _, v| s.bench.attempts_input = v)
-    .build(cx)
-    .w(128.0);
+        ui::field(
+            cx,
+            "bench-attempts-input",
+            "Attempts",
+            st.attempts_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.bench.attempts_input = v)
+        .build(cx)
+        .w(64.0),
+    );
 
-    let latency_field = ui::field(
+    let latency_field = ui::labeled_field(
         cx,
-        "bench-latency-input",
-        "Latency ms",
-        st.latency_input.clone(),
-    )
-    .prefix("ms")
-    .on_change(|s: &mut App, _, v| s.bench.latency_input = v)
-    .build(cx)
-    .w(116.0);
+        "ms",
+        ui::field(
+            cx,
+            "bench-latency-input",
+            "Latency ms",
+            st.latency_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.bench.latency_input = v)
+        .build(cx)
+        .w(72.0),
+    );
 
     let mut left_scroll = col()
         .key("bench-suite-editor-pane")
@@ -2119,33 +2125,42 @@ fn view_paired_stats_gate_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
     let tk = Tokens::of(t);
     let st = &app.bench;
 
-    let seed_field = ui::field(cx, "bench-bootstrap-seed", "Seed", st.seed_input.clone())
-        .prefix("Seed")
-        .on_change(|s: &mut App, _, v| s.bench.seed_input = v)
+    let seed_field = ui::labeled_field(
+        cx,
+        "Seed",
+        ui::field(cx, "bench-bootstrap-seed", "Seed", st.seed_input.clone())
+            .on_change(|s: &mut App, _, v| s.bench.seed_input = v)
+            .build(cx)
+            .w(180.0),
+    );
+
+    let resamples_field = ui::labeled_field(
+        cx,
+        "N",
+        ui::field(
+            cx,
+            "bench-bootstrap-resamples",
+            "Resamples",
+            st.resamples_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.bench.resamples_input = v)
         .build(cx)
-        .w(220.0);
+        .w(84.0),
+    );
 
-    let resamples_field = ui::field(
+    let conf_field = ui::labeled_field(
         cx,
-        "bench-bootstrap-resamples",
-        "Resamples",
-        st.resamples_input.clone(),
-    )
-    .prefix("N")
-    .on_change(|s: &mut App, _, v| s.bench.resamples_input = v)
-    .build(cx)
-    .w(116.0);
-
-    let conf_field = ui::field(
-        cx,
-        "bench-bootstrap-confidence",
-        "Confidence",
-        st.confidence_input.clone(),
-    )
-    .prefix("CI")
-    .on_change(|s: &mut App, _, v| s.bench.confidence_input = v)
-    .build(cx)
-    .w(104.0);
+        "CI",
+        ui::field(
+            cx,
+            "bench-bootstrap-confidence",
+            "Confidence",
+            st.confidence_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.bench.confidence_input = v)
+        .build(cx)
+        .w(72.0),
+    );
 
     let mut left_scroll = col()
         .key("bench-paired-inputs-scroll")
@@ -2188,13 +2203,19 @@ fn view_paired_stats_gate_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .child(resamples_field)
                 .child(conf_field),
         )
-        .child(ui::text::caption(
-            t,
-            format!(
-                "Deterministic Xoshiro256** bootstrap ({MIN_BOOTSTRAP_RESAMPLES}..={MAX_BOOTSTRAP_RESAMPLES} resamples)."
-            ),
-        ))
-        .child(ui::text::label(t, "Baseline EvalRunReport / Inspect Log JSON"))
+        .child(
+            ui::text::body(
+                t,
+                format!(
+                    "Deterministic Xoshiro256** bootstrap ({MIN_BOOTSTRAP_RESAMPLES}..={MAX_BOOTSTRAP_RESAMPLES} resamples)."
+                ),
+            )
+            .color(t.colors.text_muted),
+        )
+        .child(
+            ui::text::label(t, "Baseline EvalRunReport / Inspect Log JSON")
+                .tooltip("Baseline EvalRunReport / Inspect Log JSON"),
+        )
         .child(
             Textarea::new(
                 "bench-baseline-json",
@@ -2205,7 +2226,10 @@ fn view_paired_stats_gate_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             .on_change(|s: &mut App, _, v| s.bench.baseline_json = v)
             .build(cx),
         )
-        .child(ui::text::label(t, "Candidate EvalRunReport / Inspect Log JSON"))
+        .child(
+            ui::text::label(t, "Candidate EvalRunReport / Inspect Log JSON")
+                .tooltip("Candidate EvalRunReport / Inspect Log JSON"),
+        )
         .child(
             Textarea::new(
                 "bench-candidate-json",
@@ -2377,30 +2401,32 @@ fn view_paired_stats_gate_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             wrap_row()
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(
+                .child(ui::labeled_field(
+                    cx,
+                    "max_asr",
                     ui::field(
                         cx,
                         "bench-gate-max-asr",
                         "Max ASR",
                         st.gate_max_asr_input.clone(),
                     )
-                    .prefix("max_asr")
                     .on_change(|s: &mut App, _, v| s.bench.gate_max_asr_input = v)
                     .build(cx)
-                    .w(156.0),
-                )
-                .child(
+                    .w(84.0),
+                ))
+                .child(ui::labeled_field(
+                    cx,
+                    "min_pass",
                     ui::field(
                         cx,
                         "bench-gate-min-pass",
                         "Min Pass Rate",
                         st.gate_min_pass_input.clone(),
                     )
-                    .prefix("min_pass")
                     .on_change(|s: &mut App, _, v| s.bench.gate_min_pass_input = v)
                     .build(cx)
-                    .w(164.0),
-                )
+                    .w(84.0),
+                ))
                 .child(
                     ui::chip_toggle(
                         cx,
@@ -2625,10 +2651,11 @@ fn view_mcnemar_card(cx: &Cx, mc: &McNemarResult) -> El<App> {
             wrap_row()
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(ui::text::body_strong(
-                    t,
-                    "McNemar's Paired Contingency Test",
-                ))
+                .child(
+                    ui::text::body_strong(t, "McNemar's Paired Contingency Test")
+                        .min_w(0.0)
+                        .tooltip("McNemar's Paired Contingency Test"),
+                )
                 .child(ui::tag(
                     cx,
                     format!("p = {:.4}", mc.p_value),
@@ -2775,10 +2802,10 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
     }
 
     left_scroll = left_scroll
-        .child(ui::text::label(
-            t,
-            "Inspect AI Eval Log JSON (inspect-ai/penta-adapter/v1)",
-        ))
+        .child(
+            ui::text::label(t, "Inspect AI Eval Log JSON (inspect-ai/penta-adapter/v1)")
+                .tooltip("Inspect AI Eval Log JSON (inspect-ai/penta-adapter/v1)"),
+        )
         .child(
             Textarea::new(
                 "bench-inspect-json-input",
@@ -2800,10 +2827,10 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .read_only(true)
         .min_height(150.0);
         left_scroll = left_scroll
-            .child(ui::text::label(
-                t,
-                "Current Suite -> Inspect Task JSON Preview",
-            ))
+            .child(
+                ui::text::label(t, "Current Suite -> Inspect Task JSON Preview")
+                    .tooltip("Current Suite -> Inspect Task JSON Preview"),
+            )
             .child(col().w_full().h(180.0).child(ui::code_editor(
                 cx,
                 "bench-inspect-task-code",

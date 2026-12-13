@@ -1011,13 +1011,13 @@ fn audit_severity_label(sev: AuditSeverity) -> &'static str {
 
 fn linddun_label(cat: LineageLinddunCategory) -> &'static str {
     match cat {
-        LineageLinddunCategory::Linkability => "L · Linkability",
-        LineageLinddunCategory::Identifiability => "I · Identifiability",
-        LineageLinddunCategory::NonRepudiation => "N · Non-Repudiation",
-        LineageLinddunCategory::Detectability => "D · Detectability",
-        LineageLinddunCategory::DisclosureOfInformation => "D · Disclosure",
-        LineageLinddunCategory::Unawareness => "U · Unawareness",
-        LineageLinddunCategory::NonCompliance => "N · Non-Compliance",
+        LineageLinddunCategory::Linkability => "L — Linkability",
+        LineageLinddunCategory::Identifiability => "I — Identifiability",
+        LineageLinddunCategory::NonRepudiation => "N — Non-Repudiation",
+        LineageLinddunCategory::Detectability => "D — Detectability",
+        LineageLinddunCategory::DisclosureOfInformation => "D — Disclosure",
+        LineageLinddunCategory::Unawareness => "U — Unawareness",
+        LineageLinddunCategory::NonCompliance => "N — Non-Compliance",
     }
 }
 
@@ -1355,10 +1355,13 @@ fn view_lineage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .build(cx),
                 ),
         )
-        .child(ui::text::caption(
-            t,
-            "Multi-surface JSON covering SQL DDL, S3, BigQuery, Snowflake, AI training datasets, SourceArtifact, and HTTP/LLM payloads (raw PII values are never echoed).",
-        ))
+        .child(
+            ui::text::body(
+                t,
+                "Multi-surface JSON covering SQL DDL, S3, BigQuery, Snowflake, AI training datasets, SourceArtifact, and HTTP/LLM payloads (raw PII values are never echoed).",
+            )
+            .color(t.colors.text_muted),
+        )
         .child(
             Textarea::new(
                 "privacy-lineage-input",
@@ -1450,40 +1453,36 @@ fn view_lineage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         );
 
         // 7-Category LINDDUN Threat Matrix
-        let mut matrix_row = wrap_row()
-            .key("privacy-linddun-matrix")
-            .gap(space::XS)
-            .align(Align::Center);
+        let mut matrix_col = col().key("privacy-linddun-matrix").w_full();
         for (idx, item) in report.linddun_matrix.iter().enumerate() {
             let tone = item
                 .max_severity
                 .map_or(Tone::Success, lineage_severity_tone);
             let sev_suffix = item.max_severity.map_or("clean", lineage_severity_label);
-            matrix_row = matrix_row.child(
-                col()
+            let label = linddun_label(item.category);
+            if idx > 0 {
+                matrix_col = matrix_col.child(ui::divider(t));
+            }
+            matrix_col = matrix_col.child(
+                row()
                     .key(format!("privacy-linddun-cell-{idx}"))
-                    .min_w(132.0)
-                    .pad_xy(space::SM, space::XS)
-                    .gap(space::XXS)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
+                    .w_full()
+                    .pad_xy(0.0, space::XS)
+                    .gap(space::SM)
+                    .align(Align::Center)
                     .child(
-                        ui::text::label(t, linddun_label(item.category))
+                        ui::text::label(t, label)
+                            .grow(1.0)
                             .min_w(0.0)
-                            .tooltip(linddun_label(item.category).to_string()),
+                            .tooltip(label.to_string()),
                     )
-                    .child(
-                        row()
-                            .gap(space::XS)
-                            .align(Align::Center)
-                            .child(ui::tag(cx, format!("{} hit(s)", item.finding_count), tone))
-                            .child(ui::text::caption(t, sev_suffix)),
-                    ),
+                    .child(ui::tag(cx, format!("{} hit(s)", item.finding_count), tone))
+                    .child(ui::text::caption(t, sev_suffix).shrink(0.0)),
             );
         }
         right_scroll = right_scroll
             .child(ui::text::body_strong(t, "7-Category LINDDUN Threat Matrix"))
-            .child(matrix_row);
+            .child(matrix_col);
 
         // AI Training-Data Governance Alerts
         let ai_alerts = ai_governance_alerts(report);
@@ -1534,10 +1533,10 @@ fn view_lineage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                                 ),
                         )
                         .child(ui::text::body(t, alert.summary.as_str()))
-                        .child(ui::text::caption(
-                            t,
-                            format!("Remediation: {}", alert.remediation),
-                        )),
+                        .child(
+                            ui::text::body(t, format!("Remediation: {}", alert.remediation))
+                                .color(t.colors.text_muted),
+                        ),
                 );
             }
         }
@@ -1551,10 +1550,13 @@ fn view_lineage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 format!("PII Data-Flow Lineage Edges ({})", report.flows.len()),
             ));
         if report.flows.is_empty() {
-            right_scroll = right_scroll.child(ui::text::caption(
-                t,
-                "No unmasked PII data-flow edges detected across the analyzed surfaces.",
-            ));
+            right_scroll = right_scroll.child(
+                ui::text::body(
+                    t,
+                    "No unmasked PII data-flow edges detected across the analyzed surfaces.",
+                )
+                .color(t.colors.text_muted),
+            );
         } else {
             for (idx, flow) in report.flows.iter().enumerate() {
                 let mut flow_tags = wrap_row()
@@ -1648,10 +1650,15 @@ fn view_lineage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                                 .tooltip(finding.title.clone()),
                         )
                         .child(ui::text::body(t, finding.summary.as_str()))
-                        .child(ui::text::caption(
-                            t,
-                            format!("{} — {}", finding.location, finding.remediation),
-                        )),
+                        .child(
+                            ui::text::data_muted(t, finding.location.as_str())
+                                .min_w(0.0)
+                                .tooltip(finding.location.clone()),
+                        )
+                        .child(
+                            ui::text::body(t, format!("Remediation: {}", finding.remediation))
+                                .color(t.colors.text_muted),
+                        ),
                 );
             }
         }
@@ -1761,10 +1768,11 @@ fn view_trackers_dsar_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .scroll_y()
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
-        .child(ui::text::body_strong(
-            t,
-            "Pre-Consent Tracker, Cookie & Cross-Context PII Auditor",
-        ))
+        .child(
+            ui::text::body_strong(t, "Pre-Consent Tracker, Cookie & Cross-Context PII Auditor")
+                .min_w(0.0)
+                .tooltip("Pre-Consent Tracker, Cookie & Cross-Context PII Auditor"),
+        )
         .child(
             wrap_row()
                 .gap(space::XS)
@@ -1815,48 +1823,67 @@ fn view_trackers_dsar_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 
     left_scroll = left_scroll
         .child(ui::divider(t))
-        .child(ui::text::body_strong(
-            t,
-            "Live Scoped DSAR Right-to-Erasure Verifier",
-        ))
-        .child(ui::text::caption(
-            t,
-            "Strictly enforces workspace ScopePolicy + PinnedResolver SSRF pinning and passive_only_lock fail-closed before any network I/O.",
-        ))
         .child(
-            ui::field(
-                cx,
-                "privacy-dsar-subject",
-                "Subject ID",
-                st.dsar_subject_id.clone(),
+            ui::text::body_strong(t, "Live Scoped DSAR Right-to-Erasure Verifier")
+                .min_w(0.0)
+                .tooltip("Live Scoped DSAR Right-to-Erasure Verifier"),
+        )
+        .child(
+            ui::text::body(
+                t,
+                "Strictly enforces workspace ScopePolicy + PinnedResolver SSRF pinning and passive_only_lock fail-closed before any network I/O.",
             )
-            .prefix("Subject")
-            .on_change(|s: &mut App, _, v| s.privacy.dsar_subject_id = v)
-            .build(cx)
+            .color(t.colors.text_muted),
+        )
+        .child(
+            ui::labeled_field(
+                cx,
+                "Subject",
+                ui::field(
+                    cx,
+                    "privacy-dsar-subject",
+                    "Subject ID",
+                    st.dsar_subject_id.clone(),
+                )
+                .on_change(|s: &mut App, _, v| s.privacy.dsar_subject_id = v)
+                .build(cx)
+                .grow(1.0)
+                .min_w(0.0),
+            )
             .w_full(),
         )
         .child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "privacy-dsar-canary",
-                "Synthetic canary marker",
-                st.dsar_canary_marker.clone(),
+                "Canary",
+                ui::field(
+                    cx,
+                    "privacy-dsar-canary",
+                    "Synthetic canary marker",
+                    st.dsar_canary_marker.clone(),
+                )
+                .on_change(|s: &mut App, _, v| s.privacy.dsar_canary_marker = v)
+                .build(cx)
+                .grow(1.0)
+                .min_w(0.0),
             )
-            .prefix("Canary")
-            .on_change(|s: &mut App, _, v| s.privacy.dsar_canary_marker = v)
-            .build(cx)
             .w_full(),
         )
         .child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "privacy-dsar-extra",
-                "Extra canaries (CSV, optional)",
-                st.dsar_extra_canaries.clone(),
+                "Extra",
+                ui::field(
+                    cx,
+                    "privacy-dsar-extra",
+                    "Extra canaries (CSV, optional)",
+                    st.dsar_extra_canaries.clone(),
+                )
+                .on_change(|s: &mut App, _, v| s.privacy.dsar_extra_canaries = v)
+                .build(cx)
+                .grow(1.0)
+                .min_w(0.0),
             )
-            .prefix("Extra")
-            .on_change(|s: &mut App, _, v| s.privacy.dsar_extra_canaries = v)
-            .build(cx)
             .w_full(),
         )
         .child(
@@ -1866,23 +1893,31 @@ fn view_trackers_dsar_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .align(Align::Center)
                 .child(method_select)
                 .child(
-                    ui::field(
+                    ui::labeled_field(
                         cx,
-                        "privacy-dsar-url",
-                        "Scoped erasure endpoint URL",
-                        st.dsar_erasure_url.clone(),
+                        "Erase URL",
+                        ui::field(
+                            cx,
+                            "privacy-dsar-url",
+                            "Scoped erasure endpoint URL",
+                            st.dsar_erasure_url.clone(),
+                        )
+                        .on_change(|s: &mut App, _, v| s.privacy.dsar_erasure_url = v)
+                        .build(cx)
+                        .grow(1.0)
+                        .min_w(0.0),
                     )
-                    .prefix("Erase URL")
-                    .on_change(|s: &mut App, _, v| s.privacy.dsar_erasure_url = v)
-                    .build(cx)
                     .grow(1.0)
                     .min_w(0.0),
                 ),
         )
-        .child(ui::text::caption(
-            t,
-            "Verification URLs (one scoped URL per line, queried before & after erasure):",
-        ))
+        .child(
+            ui::text::body(
+                t,
+                "Verification URLs (one scoped URL per line, queried before & after erasure):",
+            )
+            .color(t.colors.text_muted),
+        )
         .child(
             Textarea::new(
                 "privacy-dsar-verify-urls",
@@ -2020,6 +2055,7 @@ fn view_trackers_dsar_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     col()
                         .key(format!("privacy-preconsent-finding-{idx}"))
                         .w_full()
+                        .align(Align::Start)
                         .pad_xy(space::MD, space::XS)
                         .gap(space::XXS)
                         .fill(ui::color::well(t))
@@ -2050,7 +2086,7 @@ fn view_trackers_dsar_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                                 .min_w(0.0)
                                 .tooltip(finding.evidence_redacted.clone()),
                         )
-                        .child(ui::text::body(t, finding.detail.as_str()))
+                        .child(ui::text::body(t, finding.detail.as_str()).align_self(Align::Start))
                         .child(
                             ui::text::caption(t, finding.url.as_str())
                                 .min_w(0.0)
@@ -2222,14 +2258,22 @@ fn view_trackers_dsar_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                             .min_w(0.0)
                             .tooltip(ep.url.clone()),
                     )
-                    .child(ui::text::caption(t, status_line)),
+                    .child(
+                        ui::text::caption(t, status_line.clone())
+                            .min_w(0.0)
+                            .tooltip(status_line),
+                    ),
             );
         }
     } else if !st.dsar_running && st.dsar_error.is_none() {
-        dsar_col = dsar_col.child(ui::text::caption(
-            t,
-            "Configure a scoped erasure URL + verification URLs (e.g. bundled lab-05-privacy-dsar) and click Verify DSAR Erasure to produce a BLAKE3 verification receipt.",
-        ));
+        dsar_col = dsar_col.child(
+            ui::text::body(
+                t,
+                "Configure a scoped erasure URL + verification URLs (e.g. bundled lab-05-privacy-dsar) and click Verify DSAR Erasure to produce a BLAKE3 verification receipt.",
+            )
+            .color(t.colors.text_muted)
+            .align_self(Align::Start),
+        );
     }
 
     right_scroll = right_scroll.child(ui::divider(t)).child(dsar_col);
@@ -2311,20 +2355,26 @@ fn view_exports_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .build(cx),
                 ),
         )
-        .child(ui::text::caption(
-            t,
-            "Interactive GDPR Art. 30 ROPA & GDPR Art. 35 / LINDDUN DPIA JSON. Every export runs through Penta's mandatory redaction gate before emission.",
-        ))
         .child(
-            Textarea::new(
+            ui::text::body(
+                t,
+                "Interactive GDPR Art. 30 ROPA & GDPR Art. 35 / LINDDUN DPIA JSON. Every export runs through Penta's mandatory redaction gate before emission.",
+            )
+            .color(t.colors.text_muted),
+        )
+        .child(col().w_full().h(320.0).child(ui::code_editor(
+            cx,
+            "privacy-export-input-code",
+            CodeEditor::new(
                 "privacy-export-input",
                 "PrivacyEvidencePackInput JSON",
                 st.export_input.clone(),
             )
-            .min_height(320.0)
-            .on_change(|s: &mut App, _, v| s.privacy.export_input = v)
-            .build(cx),
-        );
+            .language("json")
+            .line_numbers(false)
+            .min_height(280.0)
+            .on_change(|s: &mut App, _, v| s.privacy.export_input = v),
+        )));
 
     if let Some(err) = &st.export_error {
         left_scroll = left_scroll
@@ -2421,6 +2471,7 @@ fn view_exports_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         )
         .language(st.export_format.language())
         .read_only(true)
+        .line_numbers(false)
         .min_height(220.0);
 
         right_scroll = right_scroll.child(
@@ -2428,7 +2479,11 @@ fn view_exports_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .key("privacy-export-panel")
                 .w_full()
                 .gap(space::XS)
-                .child(ui::text::body_strong(t, st.export_format.title()))
+                .child(
+                    ui::text::body_strong(t, st.export_format.title())
+                        .min_w(0.0)
+                        .tooltip(st.export_format.title().to_string()),
+                )
                 .child(col().w_full().h(240.0).child(ui::code_editor(
                     cx,
                     "privacy-export-preview-code",
@@ -2452,20 +2507,20 @@ fn view_exports_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         let mut ctrl_col = col()
             .key("privacy-export-controls")
             .w_full()
-            .gap(space::XS)
+            .gap(space::SM)
             .child(ui::text::body_strong(
                 t,
                 format!("Regulatory Control Mappings ({})", st.export_controls.len()),
             ));
         for (idx, ctrl) in st.export_controls.iter().enumerate() {
+            if idx > 0 {
+                ctrl_col = ctrl_col.child(ui::divider(t));
+            }
             ctrl_col = ctrl_col.child(
                 col()
                     .key(format!("privacy-ctrl-{idx}"))
                     .w_full()
-                    .pad_xy(space::MD, space::XS)
                     .gap(space::XXS)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
                     .child(
                         wrap_row()
                             .gap(space::XS)
@@ -2482,7 +2537,11 @@ fn view_exports_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                                     .tooltip(ctrl.control_title.clone()),
                             ),
                     )
-                    .child(ui::text::caption(t, ctrl.evidence_summary.as_str())),
+                    .child(
+                        ui::text::body(t, ctrl.evidence_summary.as_str())
+                            .color(t.colors.text_muted)
+                            .align_self(Align::Start),
+                    ),
             );
         }
         right_scroll = right_scroll.child(ui::divider(t)).child(ctrl_col);
@@ -2493,20 +2552,24 @@ fn view_exports_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         let mut wf_col = col()
             .key("privacy-w18-dag")
             .w_full()
-            .gap(space::XS)
+            .gap(space::SM)
             .child(
                 ui::text::body_strong(t, wf.name.as_str())
                     .min_w(0.0)
                     .tooltip(wf.name.clone()),
             )
-            .child(ui::text::caption(
-                t,
-                format!(
-                    "Workflow ID: {} · {} DAG stages (Approval-gated Active DSAR Erasure Verification)",
-                    wf.id,
-                    wf.nodes.len()
-                ),
-            ));
+            .child(
+                ui::text::body(
+                    t,
+                    format!(
+                        "Workflow ID: {} — {} DAG stages (Approval-gated Active DSAR Erasure Verification)",
+                        wf.id,
+                        wf.nodes.len()
+                    ),
+                )
+                .color(t.colors.text_muted)
+                .align_self(Align::Start),
+            );
 
         if !wf.standards.is_empty() {
             let mut std_row = wrap_row().gap(space::XS).align(Align::Center);
@@ -2517,6 +2580,9 @@ fn view_exports_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         }
 
         for (idx, node) in wf.nodes.iter().enumerate() {
+            if idx > 0 {
+                wf_col = wf_col.child(ui::divider(t));
+            }
             let next_str = if node.next.is_empty() {
                 "terminal".to_string()
             } else {
@@ -2526,10 +2592,7 @@ fn view_exports_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 col()
                     .key(format!("privacy-w18-node-{idx}"))
                     .w_full()
-                    .pad_xy(space::MD, space::XS)
                     .gap(space::XXS)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
                     .child(
                         wrap_row()
                             .gap(space::XS)
@@ -2545,9 +2608,14 @@ fn view_exports_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .child(
                         ui::text::body(t, node.title.as_str())
                             .min_w(0.0)
+                            .align_self(Align::Start)
                             .tooltip(node.title.clone()),
                     )
-                    .child(ui::text::caption(t, next_str)),
+                    .child(
+                        ui::text::caption(t, next_str.clone())
+                            .min_w(0.0)
+                            .tooltip(next_str),
+                    ),
             );
         }
 

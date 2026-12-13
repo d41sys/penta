@@ -74,10 +74,20 @@ pub fn chip_toggle(cx: &Cx, key: &str, label: &str, on: bool) -> Toggle<App> {
         .variant(ButtonVariant::Ghost)
 }
 
-/// A one-line text field of the pane body's height. `.prefix(..)` puts a label inside its
-/// frame, with no second border.
+/// A one-line text field of the pane body's height (`control_h`, 32 px).
+/// Place labels beside it with [`labeled_field`] rather than `TextInput::prefix`, which
+/// shrinks the inner input below `control_h` and uses an off-scale 11.5 px prefix label.
 pub fn field(cx: &Cx, key: &str, label: &str, value: impl Into<String>) -> TextInput<App> {
-    TextInput::new(key, label, value).size(input_size(cx.theme()))
+    TextInput::new(key, label, text::sanitize_display(value)).size(input_size(cx.theme()))
+}
+
+/// A field paired with an inline 12 px [`text::label`] on the left, centred on one row.
+pub fn labeled_field(cx: &Cx, label: &str, input: El<App>) -> El<App> {
+    row()
+        .gap(super::tokens::space::SM)
+        .align(Align::Center)
+        .child(text::label(cx.theme(), label).shrink(0.0))
+        .child(input)
 }
 
 /// A state or a count beside other words, 20 px.

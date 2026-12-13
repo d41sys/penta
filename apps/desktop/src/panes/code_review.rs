@@ -779,7 +779,9 @@ fn open_repo_action(app: &mut App) {
                 let first_content = files.first().map(|first| {
                     (
                         first.clone(),
-                        repo.read_file_to_string(first).map_err(|e| e.to_string()),
+                        repo.read_file_to_string(first)
+                            .map(ui::text::sanitize_display)
+                            .map_err(|e| e.to_string()),
                     )
                 });
                 Ok::<_, String>((root, files, first_content))
@@ -843,6 +845,7 @@ fn select_repo_file(app: &mut App, rel_path: String) {
             tokio::task::spawn_blocking(move || {
                 let repo = ConfinedRepo::open(&root).map_err(|e| e.to_string())?;
                 repo.read_file_to_string(&rel_path)
+                    .map(ui::text::sanitize_display)
                     .map_err(|e| e.to_string())
             })
             .await
@@ -1751,19 +1754,26 @@ fn view_repo_diff(app: &App, cx: &Cx, size: Size) -> El<App> {
         .gap(space::SM)
         .align(Align::Center)
         .child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "code-review-repo-path",
-                "Confined repository root path",
-                st.repo_path.clone(),
+                "Repo",
+                ui::field(
+                    cx,
+                    "code-review-repo-path",
+                    "Confined repository root path",
+                    st.repo_path.clone(),
+                )
+                .on_change(|s: &mut App, _, v| {
+                    s.code_review.repo_path = v;
+                })
+                .build(cx)
+                .w(0.0)
+                .min_w(0.0)
+                .grow(1.0),
             )
-            .prefix("Repo")
-            .on_change(|s: &mut App, _, v| {
-                s.code_review.repo_path = v;
-            })
-            .build(cx)
-            .grow(1.0)
-            .min_w(0.0),
+            .w(0.0)
+            .min_w(0.0)
+            .grow(1.0),
         )
         .child(
             ui::field(
@@ -1991,7 +2001,7 @@ fn view_repo_diff(app: &App, cx: &Cx, size: Size) -> El<App> {
                 let editor = CodeEditor::new(
                     "code-review-file-editor",
                     "Selected source file content",
-                    content.clone(),
+                    ui::text::sanitize_display(content.clone()),
                 )
                 .language(lang)
                 .read_only(true)
@@ -2075,30 +2085,32 @@ fn view_unified_diff_panel(app: &App, cx: &Cx, _size: Size, right_view_toggle: E
     let controls_row = wrap_row()
         .gap(space::SM)
         .align(Align::Center)
-        .child(
+        .child(ui::labeled_field(
+            cx,
+            "Base",
             ui::field(
                 cx,
                 "code-review-diff-base",
                 "Base git ref",
                 st.diff_base_ref.clone(),
             )
-            .prefix("Base")
             .on_change(|s: &mut App, _, v| s.code_review.diff_base_ref = v)
             .build(cx)
-            .w(140.0),
-        )
-        .child(
+            .w(104.0),
+        ))
+        .child(ui::labeled_field(
+            cx,
+            "Head",
             ui::field(
                 cx,
                 "code-review-diff-head-ref",
                 "Head git ref",
                 st.diff_head_ref.clone(),
             )
-            .prefix("Head")
             .on_change(|s: &mut App, _, v| s.code_review.diff_head_ref = v)
             .build(cx)
-            .w(140.0),
-        )
+            .w(104.0),
+        ))
         .child(
             ui::button(cx, "code-review-git-diff", "Run Git Diff", Kind::Quiet)
                 .icon(Builtin::GitFork)
@@ -2404,45 +2416,53 @@ fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
         .pad_xy(tk.inset, tk.block)
         .gap(space::SM)
         .child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "code-review-ann-file",
-                "Repository-relative file path",
-                st.ann_file_path.clone(),
+                "File",
+                ui::field(
+                    cx,
+                    "code-review-ann-file",
+                    "Repository-relative file path",
+                    st.ann_file_path.clone(),
+                )
+                .on_change(|s: &mut App, _, v| s.code_review.ann_file_path = v)
+                .build(cx)
+                .w(0.0)
+                .min_w(0.0)
+                .grow(1.0),
             )
-            .prefix("File")
-            .on_change(|s: &mut App, _, v| s.code_review.ann_file_path = v)
-            .build(cx)
             .w_full(),
         )
         .child(
             wrap_row()
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(
+                .child(ui::labeled_field(
+                    cx,
+                    "L1",
                     ui::field(
                         cx,
                         "code-review-ann-start",
                         "Start line",
                         st.ann_line_start.clone(),
                     )
-                    .prefix("L1")
                     .on_change(|s: &mut App, _, v| s.code_review.ann_line_start = v)
                     .build(cx)
-                    .w(104.0),
-                )
-                .child(
+                    .w(72.0),
+                ))
+                .child(ui::labeled_field(
+                    cx,
+                    "L2",
                     ui::field(
                         cx,
                         "code-review-ann-end",
                         "End line",
                         st.ann_line_end.clone(),
                     )
-                    .prefix("L2")
                     .on_change(|s: &mut App, _, v| s.code_review.ann_line_end = v)
                     .build(cx)
-                    .w(104.0),
-                )
+                    .w(72.0),
+                ))
                 .child(
                     ui::select("code-review-ann-severity", "Severity")
                         .options(SEVERITY_OPTIONS)
@@ -2452,18 +2472,19 @@ fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
                         .on_choose(|s, idx| s.code_review.ann_severity_idx = idx)
                         .build(cx),
                 )
-                .child(
+                .child(ui::labeled_field(
+                    cx,
+                    "Cat",
                     ui::field(
                         cx,
                         "code-review-ann-category",
                         "Category",
                         st.ann_category.clone(),
                     )
-                    .prefix("Cat")
                     .on_change(|s: &mut App, _, v| s.code_review.ann_category = v)
                     .build(cx)
-                    .w(140.0),
-                ),
+                    .w(112.0),
+                )),
         )
         .child(
             Textarea::new(
@@ -2763,18 +2784,19 @@ fn view_routes_variants(app: &App, cx: &Cx, size: Size) -> El<App> {
             wrap_row()
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(
+                .child(ui::labeled_field(
+                    cx,
+                    "ID",
                     ui::field(
                         cx,
                         "code-review-variant-id",
                         "Finding ID",
                         st.variant_finding_id.clone(),
                     )
-                    .prefix("ID")
                     .on_change(|s: &mut App, _, v| s.code_review.variant_finding_id = v)
                     .build(cx)
-                    .w(150.0),
-                )
+                    .w(120.0),
+                ))
                 .child(
                     ui::select("code-review-variant-sink", "Sink family")
                         .options(SINK_KIND_OPTIONS)
@@ -2798,53 +2820,62 @@ fn view_routes_variants(app: &App, cx: &Cx, size: Size) -> El<App> {
             wrap_row()
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(
+                .child(ui::labeled_field(
+                    cx,
+                    "Title",
                     ui::field(
                         cx,
                         "code-review-variant-title",
                         "Finding title",
                         st.variant_title.clone(),
                     )
-                    .prefix("Title")
                     .on_change(|s: &mut App, _, v| s.code_review.variant_title = v)
                     .build(cx)
-                    .w(240.0),
-                )
-                .child(
+                    .w(200.0),
+                ))
+                .child(ui::labeled_field(
+                    cx,
+                    "File",
                     ui::field(
                         cx,
                         "code-review-variant-file",
                         "Origin file path",
                         st.variant_file_path.clone(),
                     )
-                    .prefix("File")
                     .on_change(|s: &mut App, _, v| s.code_review.variant_file_path = v)
                     .build(cx)
-                    .w(180.0),
-                )
-                .child(
+                    .w(156.0),
+                ))
+                .child(ui::labeled_field(
+                    cx,
+                    "Line",
                     ui::field(
                         cx,
                         "code-review-variant-line",
                         "Origin line",
                         st.variant_line.clone(),
                     )
-                    .prefix("Line")
                     .on_change(|s: &mut App, _, v| s.code_review.variant_line = v)
                     .build(cx)
-                    .w(104.0),
-                ),
+                    .w(72.0),
+                )),
         )
         .child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "code-review-variant-snippet",
-                "Sink code snippet",
-                st.variant_snippet.clone(),
+                "Sink",
+                ui::field(
+                    cx,
+                    "code-review-variant-snippet",
+                    "Sink code snippet",
+                    st.variant_snippet.clone(),
+                )
+                .on_change(|s: &mut App, _, v| s.code_review.variant_snippet = v)
+                .build(cx)
+                .w(0.0)
+                .min_w(0.0)
+                .grow(1.0),
             )
-            .prefix("Sink")
-            .on_change(|s: &mut App, _, v| s.code_review.variant_snippet = v)
-            .build(cx)
             .w_full(),
         )
         .child(
@@ -3639,11 +3670,12 @@ fn view_atlas_card(cx: &Cx, idx: usize, item: &AtlasThreatItem) -> El<App> {
                 ))
                 .child(ui::tag(cx, item.component_id.clone(), Tone::Neutral)),
         )
-        .child(
-            ui::text::body_strong(t, format!("{} — {}", item.technique_name, item.title))
+        .child({
+            let atlas_title = format!("{} — {}", item.technique_name, item.title);
+            ui::text::body_strong(t, atlas_title.as_str())
                 .min_w(0.0)
-                .tooltip(item.title.clone()),
-        )
+                .tooltip(atlas_title)
+        })
         .child(ui::text::body(t, item.rationale.as_str()))
         .child(
             ui::text::caption(t, format!("Mitigation: {}", item.mitigation))

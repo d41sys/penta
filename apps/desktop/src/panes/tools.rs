@@ -1937,13 +1937,12 @@ fn view_plugins(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         }
     }
 
-    let list_pane = col()
-        .key("tools-plugins-left")
-        .grow(if size == Size::Compact { 0.0 } else { 0.44 })
-        .h(if size == Size::Compact { 200.0 } else { 0.0 })
-        .w_full()
-        .scroll_y()
-        .child(list_rows);
+    let mut list_pane = col().key("tools-plugins-left").scroll_y().child(list_rows);
+    list_pane = if size == Size::Compact {
+        list_pane.w_full().h(200.0).shrink(0.0)
+    } else {
+        list_pane.grow(0.44).w(0.0).min_w(0.0).h_full()
+    };
 
     // Right guide + gated command preview pane
     let right_pane = if let Some(sel) = selected {
@@ -2088,30 +2087,34 @@ fn view_plugins(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
             .pad_xy(tk.inset, tk.block)
             .child(app.tools.guide_md.view(cx));
 
-        col()
+        let right = col()
             .key("tools-plugins-right")
-            .grow(if size == Size::Compact { 1.0 } else { 0.56 })
-            .h(0.0)
-            .w_full()
             .child(guide_head)
             .child(guide_scroll)
             .children((!sel.example_commands.is_empty()).then(|| ui::divider(t)))
             .children((!sel.example_commands.is_empty()).then_some(quick_examples))
             .child(ui::divider(t))
-            .child(cmd_bar)
+            .child(cmd_bar);
+        if size == Size::Compact {
+            right.grow(1.0).h(0.0).w_full()
+        } else {
+            right.grow(0.56).w(0.0).min_w(0.0).h_full()
+        }
     } else {
-        col()
+        let right = col()
             .key("tools-plugins-right")
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
             .child(ui::empty_state(
                 cx,
                 "tools-guide-empty",
                 "Select a plugin",
                 Some("Choose a tool from the registry to inspect its beginner guide and paste gated commands into Terminal."),
                 None,
-            ))
+            ));
+        if size == Size::Compact {
+            right.grow(1.0).h(0.0).w_full()
+        } else {
+            right.grow(0.56).w(0.0).min_w(0.0).h_full()
+        }
     };
 
     let split = if size == Size::Compact {
@@ -2583,7 +2586,8 @@ fn view_remote_mcp(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .placeholder("Server name")
                     .on_change(|app, _, v| app.tools.mcp_name = v)
                     .build(cx)
-                    .w(180.0),
+                    .w(180.0)
+                    .shrink(0.0),
                 )
                 .child(
                     ui::field(
@@ -2599,38 +2603,51 @@ fn view_remote_mcp(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .min_w(0.0),
                 )
         })
-        .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    ui::field(
-                        cx,
-                        "tools-mcp-auth",
-                        "Auth header (optional)",
-                        app.tools.mcp_auth_header.as_str(),
+        .child({
+            let auth_field = ui::field(
+                cx,
+                "tools-mcp-auth",
+                "Auth header (optional)",
+                app.tools.mcp_auth_header.as_str(),
+            )
+            .placeholder("Optional Authorization header value (e.g. Bearer …)")
+            .on_change(|app, _, v| app.tools.mcp_auth_header = v)
+            .build(cx);
+            let local_cb = Checkbox::new("tools-mcp-local", "Allow local")
+                .state(app.tools.mcp_allow_local)
+                .on_change(|app: &mut App, _, c| app.tools.mcp_allow_local = c.is_on())
+                .build(cx)
+                .shrink(0.0);
+            let add_btn = ui::button(cx, "tools-mcp-add-btn", "Add Server", Kind::Primary)
+                .icon(Builtin::Plus)
+                .disabled(app.tools.mcp_url.trim().is_empty())
+                .on_press(|app, _| add_mcp_server(app))
+                .build(cx)
+                .shrink(0.0);
+            if size == Size::Compact {
+                col()
+                    .w_full()
+                    .gap(space::SM)
+                    .child(auth_field.w_full())
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(tk.gap)
+                            .align(Align::Center)
+                            .child(local_cb)
+                            .child(el().grow(1.0))
+                            .child(add_btn),
                     )
-                    .placeholder("Optional Authorization header value (e.g. Bearer …)")
-                    .on_change(|app, _, v| app.tools.mcp_auth_header = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    Checkbox::new("tools-mcp-local", "Allow local")
-                        .state(app.tools.mcp_allow_local)
-                        .on_change(|app: &mut App, _, c| app.tools.mcp_allow_local = c.is_on())
-                        .build(cx),
-                )
-                .child(
-                    ui::button(cx, "tools-mcp-add-btn", "Add Server", Kind::Primary)
-                        .icon(Builtin::Plus)
-                        .disabled(app.tools.mcp_url.trim().is_empty())
-                        .on_press(|app, _| add_mcp_server(app))
-                        .build(cx),
-                ),
-        );
+            } else {
+                row()
+                    .w_full()
+                    .gap(tk.gap)
+                    .align(Align::Center)
+                    .child(auth_field.grow(1.0).min_w(0.0))
+                    .child(local_cb)
+                    .child(add_btn)
+            }
+        });
 
     // Server list
     let mut servers_col = col().key("tools-mcp-servers").w_full();
@@ -2751,62 +2768,74 @@ fn view_remote_mcp(app: &App, cx: &Cx, size: Size) -> El<App> {
             .build(cx)
     });
 
+    let tool_name_field = ui::field(
+        cx,
+        "tools-mcp-tool-name",
+        "Tool name",
+        app.tools.mcp_call_tool_name.as_str(),
+    )
+    .placeholder("Tool name (lookup_cve)")
+    .on_change(|app, _, v| app.tools.mcp_call_tool_name = v)
+    .build(cx);
+    let tool_args_field = ui::field(
+        cx,
+        "tools-mcp-tool-args",
+        "JSON arguments",
+        app.tools.mcp_call_args.as_str(),
+    )
+    .placeholder("{\"id\":\"CVE-2025-0001\"}")
+    .on_change(|app, _, v| app.tools.mcp_call_args = v)
+    .build(cx);
+    let call_tool_btn = ui::button(
+        cx,
+        "tools-mcp-call-btn",
+        if app.tools.mcp_call_busy {
+            "Calling…"
+        } else {
+            "Call Tool"
+        },
+        Kind::Quiet,
+    )
+    .disabled(
+        app.tools.mcp_call_busy
+            || app.tools.mcp_servers.is_empty()
+            || app.tools.mcp_call_tool_name.trim().is_empty(),
+    )
+    .on_press(|app, _| call_selected_mcp_tool(app))
+    .build(cx)
+    .shrink(0.0);
+
+    let invoke_controls = if size == Size::Compact {
+        col()
+            .w_full()
+            .gap(space::SM)
+            .children(tool_picker)
+            .child(tool_name_field.w_full())
+            .child(
+                row()
+                    .w_full()
+                    .gap(tk.gap)
+                    .align(Align::Center)
+                    .child(tool_args_field.grow(1.0).min_w(0.0))
+                    .child(call_tool_btn),
+            )
+    } else {
+        row()
+            .w_full()
+            .gap(tk.gap)
+            .align(Align::Center)
+            .children(tool_picker)
+            .child(tool_name_field.w(210.0).shrink(0.0))
+            .child(tool_args_field.grow(1.0).min_w(0.0))
+            .child(call_tool_btn)
+    };
+
     let mut invoke_col = col()
         .key("tools-mcp-invoke")
         .w_full()
         .pad_xy(tk.inset, tk.block)
         .gap(space::SM)
-        .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .children(tool_picker)
-                .child(
-                    ui::field(
-                        cx,
-                        "tools-mcp-tool-name",
-                        "Tool name",
-                        app.tools.mcp_call_tool_name.as_str(),
-                    )
-                    .placeholder("Tool name (e.g. lookup_cve)")
-                    .on_change(|app, _, v| app.tools.mcp_call_tool_name = v)
-                    .build(cx)
-                    .w(190.0),
-                )
-                .child(
-                    ui::field(
-                        cx,
-                        "tools-mcp-tool-args",
-                        "JSON arguments",
-                        app.tools.mcp_call_args.as_str(),
-                    )
-                    .placeholder("{\"id\":\"CVE-2025-0001\"}")
-                    .on_change(|app, _, v| app.tools.mcp_call_args = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    ui::button(
-                        cx,
-                        "tools-mcp-call-btn",
-                        if app.tools.mcp_call_busy {
-                            "Calling…"
-                        } else {
-                            "Call Tool"
-                        },
-                        Kind::Quiet,
-                    )
-                    .disabled(
-                        app.tools.mcp_call_busy
-                            || app.tools.mcp_servers.is_empty()
-                            || app.tools.mcp_call_tool_name.trim().is_empty(),
-                    )
-                    .on_press(|app, _| call_selected_mcp_tool(app))
-                    .build(cx),
-                ),
-        );
+        .child(invoke_controls);
 
     if let Some(probe) = active_probe {
         let mut warnings = Vec::new();

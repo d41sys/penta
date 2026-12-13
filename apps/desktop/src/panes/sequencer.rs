@@ -581,14 +581,13 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .child(results_section(app, report, size, cx));
     } else if sq.source == SourceMode::ManualLoad && sq.samples.trim().is_empty() {
         scroll = scroll.child(
-            col()
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(tk.inset, tk.block)
-                .child(ui::text::caption(
+            col().w_full().shrink(0.0).pad_xy(tk.inset, tk.block).child(
+                ui::text::body(
                     t,
                     "Paste at least 2 tokens above (100+ recommended for full FIPS 140-2 statistical testing) and click Analyze.",
-                )),
+                )
+                .color(t.colors.text_muted),
+            ),
         );
     }
 
@@ -717,7 +716,10 @@ fn live_capture_section(app: &App, size: Size, cx: &Cx) -> El<App> {
     let headers_col = col()
         .w_full()
         .gap(space::XS)
-        .child(ui::text::label(t, "Headers (Name: Value, one per line)"))
+        .child(
+            ui::text::label(t, "Headers (Name: Value, one per line)")
+                .tooltip("Headers (Name: Value, one per line)"),
+        )
         .child(
             text_area("sequencer-headers")
                 .label("Capture request headers")
@@ -796,22 +798,28 @@ fn live_capture_section(app: &App, size: Size, cx: &Cx) -> El<App> {
     .build(cx)
     .w_full();
 
-    let count_field = ui::field(
+    let count_field = ui::labeled_field(
         cx,
-        "sequencer-count",
-        "Requests (1–5000)",
-        sq.count_text.clone(),
-    )
-    .prefix("Count")
-    .on_change(|s: &mut App, _, v| s.sequencer.count_text = v)
-    .build(cx)
-    .w(128.0);
-
-    let delay_field = ui::field(cx, "sequencer-delay", "Delay ms", sq.delay_text.clone())
-        .prefix("Delay ms")
-        .on_change(|s: &mut App, _, v| s.sequencer.delay_text = v)
+        "Count",
+        ui::field(
+            cx,
+            "sequencer-count",
+            "Requests (1–5000)",
+            sq.count_text.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.sequencer.count_text = v)
         .build(cx)
-        .w(140.0);
+        .w(76.0),
+    );
+
+    let delay_field = ui::labeled_field(
+        cx,
+        "Delay ms",
+        ui::field(cx, "sequencer-delay", "Delay ms", sq.delay_text.clone())
+            .on_change(|s: &mut App, _, v| s.sequencer.delay_text = v)
+            .build(cx)
+            .w(76.0),
+    );
 
     let options_row = if size == Size::Compact {
         col()
@@ -820,14 +828,20 @@ fn live_capture_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             .align(Align::Start)
             .child(loc_select)
             .child(loc_input)
-            .child(row().gap(tk.gap).child(count_field).child(delay_field))
+            .child(
+                row()
+                    .gap(tk.gap)
+                    .align(Align::Center)
+                    .child(count_field)
+                    .child(delay_field),
+            )
     } else {
-        row()
+        wrap_row()
             .w_full()
             .gap(tk.gap)
             .align(Align::Center)
             .child(loc_select)
-            .child(loc_input.w(0.0).grow(1.0))
+            .child(loc_input.w(180.0).min_w(160.0).grow(1.0))
             .child(count_field.shrink(0.0))
             .child(delay_field.shrink(0.0))
     };
@@ -841,10 +855,13 @@ fn live_capture_section(app: &App, size: Size, cx: &Cx) -> El<App> {
         .child(target_row)
         .child(hb_pair)
         .child(options_row)
-        .child(ui::text::caption(
-            t,
-            "Every request passes through workspace scope policy and egress pacing and is logged in History.",
-        ));
+        .child(
+            ui::text::body(
+                t,
+                "Every request passes through workspace scope policy and egress pacing and is logged in History.",
+            )
+            .color(t.colors.text_muted),
+        );
 
     if let Some(p) = &sq.progress {
         let ratio = if p.total > 0 {
@@ -1118,6 +1135,7 @@ fn fips_table_view(tests: &[FipsTestResult], cx: &Cx) -> El<App> {
                         row()
                             .w(116.0)
                             .shrink(0.0)
+                            .align(Align::Center)
                             .child(ui::tag(cx, r.status_label, r.tone)),
                     )
                     .child(ui::text::figure(t, r.statistic.clone()).w(80.0).shrink(0.0))
@@ -1287,11 +1305,17 @@ fn bit_positions_view(report: &EntropyReport, cx: &Cx) -> El<App> {
                             .shrink(0.0),
                     )
                     .child(meter_bar(ratio, bar_color, cx).w(0.0).grow(1.0))
-                    .child(row().w(68.0).shrink(0.0).child(if b.biased {
-                        ui::tag(cx, "biased", Tone::Danger)
-                    } else {
-                        ui::text::data_muted(t, "ok")
-                    })),
+                    .child(
+                        row()
+                            .w(68.0)
+                            .shrink(0.0)
+                            .align(Align::Center)
+                            .child(if b.biased {
+                                ui::tag(cx, "biased", Tone::Danger)
+                            } else {
+                                ui::text::data_muted(t, "ok")
+                            }),
+                    ),
             )
             .child(ui::divider(t));
     }

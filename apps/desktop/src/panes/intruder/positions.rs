@@ -228,7 +228,7 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .shrink(0.0)
         .pad_xy(tk.inset, space::SM)
         .gap(tk.gap)
-        .align(Align::End)
+        .align(Align::Center)
         .child(named(cx, "Concurrency", conc_field))
         .child(named(cx, "Delay (ms)", delay_field))
         .child(named(cx, "Jitter (ms)", jitter_field))

@@ -1515,8 +1515,8 @@ fn matrix_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .placeholder("Filter by method, URL or identity…")
                 .on_change(|app: &mut App, _, v: String| app.authz.filter_text = v)
                 .build(cx)
-                .w(220.0)
-                .min_w(160.0)
+                .w(240.0)
+                .min_w(240.0)
                 .grow(1.0),
         )
         .child(sort_select);
@@ -1906,7 +1906,7 @@ fn comparison_inspector(app: &App, cx: &Cx, row_item: &MatrixRow, size: Size) ->
             CodeEditor::new(
                 format!("authz-baseline-code-{}", row_item.row_key),
                 "Baseline HTTP message",
-                baseline_text,
+                role::sanitize_display(baseline_text),
             )
             .language("http")
             .read_only(true),
@@ -1928,7 +1928,7 @@ fn comparison_inspector(app: &App, cx: &Cx, row_item: &MatrixRow, size: Size) ->
             CodeEditor::new(
                 format!("authz-replay-code-{}", row_item.row_key),
                 "Replayed HTTP message",
-                replay_text,
+                role::sanitize_display(replay_text),
             )
             .language("http")
             .read_only(true),
@@ -2028,36 +2028,43 @@ fn settings_tab(app: &App, cx: &Cx) -> El<App> {
         .gap(tk.gap)
         .align(Align::Center)
         .child(vault_role_select)
-        .child(
+        .child(ui::labeled_field(
+            cx,
+            "Header",
             ui::field(
                 cx,
                 "authz-vault-header",
                 "Vault header name",
                 &s.vault_header_name,
             )
-            .prefix("Header")
             .placeholder("Authorization")
             .on_change(|app: &mut App, _, v: String| {
                 app.authz.vault_header_name = v;
             })
             .build(cx)
-            .w(190.0),
-        )
+            .w(140.0),
+        ))
         .child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "authz-vault-secret",
-                "Vault secret value",
-                &s.vault_secret_value,
+                "Secret",
+                ui::field(
+                    cx,
+                    "authz-vault-secret",
+                    "Vault secret value",
+                    &s.vault_secret_value,
+                )
+                .placeholder("Bearer <token> or sid=<cookie>")
+                .on_change(|app: &mut App, _, v: String| {
+                    app.authz.vault_secret_value = v;
+                })
+                .build(cx)
+                .w(0.0)
+                .min_w(220.0)
+                .grow(1.0),
             )
-            .prefix("Secret")
-            .placeholder("Bearer <token> or sid=<cookie>")
-            .on_change(|app: &mut App, _, v: String| {
-                app.authz.vault_secret_value = v;
-            })
-            .build(cx)
-            .w(260.0)
-            .min_w(180.0)
+            .w(300.0)
+            .min_w(272.0)
             .grow(1.0),
         )
         .child(
@@ -2086,10 +2093,13 @@ fn settings_tab(app: &App, cx: &Cx) -> El<App> {
                 .w_full()
                 .pad_xy(tk.inset, tk.block)
                 .gap(tk.block)
-                .child(role::caption(
-                    t,
-                    "Secrets sealed in the AES-256-GCM Credential Vault stay in memory and are injected at replay time.",
-                ))
+                .child(
+                    role::body(
+                        t,
+                        "Secrets sealed in the AES-256-GCM Credential Vault stay in memory and are injected at replay time.",
+                    )
+                    .color(t.colors.text_muted),
+                )
                 .child(vault_checks)
                 .child(vault_store_row),
         );
@@ -2102,10 +2112,13 @@ fn settings_tab(app: &App, cx: &Cx) -> El<App> {
         .gap(tk.block);
 
     if s.form.identities.is_empty() {
-        id_list = id_list.child(role::label(
-            t,
-            "No custom identities yet. Add an identity to replay requests with another user's headers or cookies.",
-        ));
+        id_list = id_list.child(
+            role::body(
+                t,
+                "No custom identities yet. Add an identity to replay requests with another user's headers or cookies.",
+            )
+            .color(t.colors.text_muted),
+        );
     }
 
     for (idx, draft) in s.form.identities.iter().enumerate() {
@@ -2114,41 +2127,53 @@ fn settings_tab(app: &App, cx: &Cx) -> El<App> {
             .gap(tk.gap)
             .align(Align::Center)
             .child(
-                ui::field(
+                ui::labeled_field(
                     cx,
-                    &format!("authz-id-{idx}-name"),
-                    "Identity name",
-                    &draft.name,
+                    "Name",
+                    ui::field(
+                        cx,
+                        &format!("authz-id-{idx}-name"),
+                        "Identity name",
+                        &draft.name,
+                    )
+                    .placeholder("Low-privilege user")
+                    .on_change(move |app: &mut App, _, v: String| {
+                        if let Some(id) = app.authz.form.identities.get_mut(idx) {
+                            id.name = v;
+                        }
+                    })
+                    .build(cx)
+                    .w(0.0)
+                    .min_w(160.0)
+                    .grow(1.0),
                 )
-                .prefix("Name")
-                .placeholder("Low-privilege user")
-                .on_change(move |app: &mut App, _, v: String| {
-                    if let Some(id) = app.authz.form.identities.get_mut(idx) {
-                        id.name = v;
-                    }
-                })
-                .build(cx)
                 .w(220.0)
-                .min_w(160.0)
+                .min_w(208.0)
                 .grow(1.0),
             )
             .child(
-                ui::field(
+                ui::labeled_field(
                     cx,
-                    &format!("authz-id-{idx}-cookie"),
-                    "Cookies",
-                    &draft.cookies_text,
+                    "Cookie",
+                    ui::field(
+                        cx,
+                        &format!("authz-id-{idx}-cookie"),
+                        "Cookies",
+                        &draft.cookies_text,
+                    )
+                    .placeholder("sid=user_b_session; role=viewer")
+                    .on_change(move |app: &mut App, _, v: String| {
+                        if let Some(id) = app.authz.form.identities.get_mut(idx) {
+                            id.cookies_text = v;
+                        }
+                    })
+                    .build(cx)
+                    .w(0.0)
+                    .min_w(220.0)
+                    .grow(1.0),
                 )
-                .prefix("Cookie")
-                .placeholder("sid=user_b_session; role=viewer")
-                .on_change(move |app: &mut App, _, v: String| {
-                    if let Some(id) = app.authz.form.identities.get_mut(idx) {
-                        id.cookies_text = v;
-                    }
-                })
-                .build(cx)
-                .w(280.0)
-                .min_w(180.0)
+                .w(300.0)
+                .min_w(272.0)
                 .grow(1.4),
             )
             .child(
@@ -2202,7 +2227,7 @@ fn settings_tab(app: &App, cx: &Cx) -> El<App> {
     }
 
     id_list = id_list.child(
-        row().w_full().child(
+        row().w_full().align(Align::Center).child(
             ui::button(cx, "authz-add-identity", "Add Identity", Kind::Quiet)
                 .icon(Builtin::Plus)
                 .on_press(|app: &mut App, _| {
@@ -2273,50 +2298,63 @@ fn settings_tab(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .gap(tk.gap)
         .align(Align::Center)
-        .child(
+        .child(ui::labeled_field(
+            cx,
+            "Similarity",
             ui::field(
                 cx,
                 "authz-similarity",
                 "Similarity threshold (0.0..=1.0)",
                 &s.form.similarity_text,
             )
-            .prefix("Similarity")
             .placeholder("0.90")
             .on_change(|app: &mut App, _, v: String| {
                 app.authz.form.similarity_text = v.trim().to_string();
             })
             .build(cx)
-            .w(160.0),
-        )
+            .w(88.0),
+        ))
         .child(
-            ui::field(cx, "authz-host-filter", "Host filter", &s.form.host_filter)
-                .prefix("Hosts")
-                .placeholder("All in scope (comma or space separated)")
-                .on_change(|app: &mut App, _, v: String| app.authz.form.host_filter = v)
-                .build(cx)
-                .w(280.0)
-                .min_w(180.0)
-                .grow(1.0),
+            ui::labeled_field(
+                cx,
+                "Hosts",
+                ui::field(cx, "authz-host-filter", "Host filter", &s.form.host_filter)
+                    .placeholder("All in scope (comma or space separated)")
+                    .on_change(|app: &mut App, _, v: String| app.authz.form.host_filter = v)
+                    .build(cx)
+                    .w(0.0)
+                    .min_w(270.0)
+                    .grow(1.0),
+            )
+            .w(330.0)
+            .min_w(320.0)
+            .grow(1.0),
         )
-        .child(
+        .child(ui::labeled_field(
+            cx,
+            "Newest",
             ui::field(cx, "authz-batch-limit", "Batch limit", &s.limit_text)
-                .prefix("Newest")
                 .placeholder("50")
                 .on_change(|app: &mut App, _, v: String| {
                     app.authz.limit_text = v.trim().to_string()
                 })
                 .build(cx)
-                .w(130.0),
-        );
+                .w(80.0),
+        ));
 
     let session_placeholder = DEFAULT_SESSION_HEADERS.join("\n");
     let session_headers_area = col()
         .w_full()
         .gap(space::XS)
-        .child(role::label(
-            t,
-            "Session headers to strip / replace (one per line; empty defaults to Cookie, Authorization)",
-        ))
+        .child(
+            role::label(
+                t,
+                "Session headers to strip / replace (one per line; empty defaults to Cookie, Authorization)",
+            )
+            .tooltip(
+                "Session headers to strip / replace (one per line; empty defaults to Cookie, Authorization)",
+            ),
+        )
         .child(
             text_area("authz-session-headers")
                 .label("Session headers to replace")
@@ -2337,10 +2375,15 @@ fn settings_tab(app: &App, cx: &Cx) -> El<App> {
     let markers_area = col()
         .w_full()
         .gap(space::XS)
-        .child(role::label(
-            t,
-            "Enforced refusal markers (one per line; matched case-insensitively in body or Location)",
-        ))
+        .child(
+            role::label(
+                t,
+                "Enforced refusal markers (one per line; matched case-insensitively in body or Location)",
+            )
+            .tooltip(
+                "Enforced refusal markers (one per line; matched case-insensitively in body or Location)",
+            ),
+        )
         .child(
             text_area("authz-markers")
                 .label("Enforced refusal markers")

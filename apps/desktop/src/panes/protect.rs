@@ -640,10 +640,11 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
         return;
     };
     if choice.tag == "protect-re-binary" {
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "binary.bin".to_string());
+        let file_name = ui::text::sanitize_display(
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "binary.bin".to_string()),
+        );
         app.protect.re_busy = true;
         app.protect.re_error = None;
         app.protect.re_sample_name = file_name.clone();
@@ -702,8 +703,10 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
             async move {
                 tokio::task::spawn_blocking(move || {
                     let bytes = read_file_bounded(&path, MAX_BLUE_INCIDENT_BYTES)?;
-                    let text = String::from_utf8(bytes)
-                        .map_err(|_| "Incident file is not valid UTF-8.".to_string())?;
+                    let text = ui::text::sanitize_display(
+                        String::from_utf8(bytes)
+                            .map_err(|_| "Incident file is not valid UTF-8.".to_string())?,
+                    );
                     parse_blue_incidents_json(&text)
                 })
                 .await
@@ -1287,18 +1290,19 @@ fn view_secrets(app: &App, cx: &Cx) -> El<App> {
                 .w_full()
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(
+                .child(ui::labeled_field(
+                    cx,
+                    "Surface",
                     ui::field(
                         cx,
                         "protect-scan-loc",
                         "Scan surface or filename",
                         st.scan_location.clone(),
                     )
-                    .prefix("Surface")
                     .on_change(|s: &mut App, _, v| s.protect.scan_location = v)
                     .build(cx)
-                    .w(280.0),
-                )
+                    .w(220.0),
+                ))
                 .child(el().grow(1.0))
                 .child(ui::tag(cx, "Zero-Leak · BLAKE3", Tone::Accent)),
         )
@@ -1386,7 +1390,7 @@ fn view_secrets(app: &App, cx: &Cx) -> El<App> {
         let editor = CodeEditor::new(
             "protect-redacted-editor",
             "Redacted Export Output",
-            redacted.clone(),
+            ui::text::sanitize_display(redacted.clone()),
         )
         .language("text")
         .read_only(true)
@@ -1449,13 +1453,14 @@ fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
     let form = wrap_row()
         .gap(space::SM)
         .align(Align::Center)
-        .child(
+        .child(ui::labeled_field(
+            cx,
+            "Label",
             ui::field(cx, "protect-ht-label", "Canary label", st.ht_label.clone())
-                .prefix("Label")
                 .on_change(|s: &mut App, _, v| s.protect.ht_label = v)
                 .build(cx)
-                .w(210.0),
-        )
+                .w(170.0),
+        ))
         .child(
             ui::select("protect-ht-kind", "Honeytoken kind")
                 .options(HONEYTOKEN_KINDS.iter().map(|(l, _)| *l))
@@ -1469,32 +1474,39 @@ fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
                 })
                 .build(cx),
         )
-        .child(
+        .child(ui::labeled_field(
+            cx,
+            "Place",
             ui::field(
                 cx,
                 "protect-ht-placement",
                 "Placement (e.g. .env)",
                 st.ht_placement.clone(),
             )
-            .prefix("Place")
             .on_change(|s: &mut App, _, v| s.protect.ht_placement = v)
             .build(cx)
-            .w(200.0),
-        );
+            .w(160.0),
+        ));
 
     content = content.child(form);
 
     if is_oast {
         content = content.child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "protect-ht-oast",
-                "Local OAST catcher base URL",
-                st.ht_oast_url.clone(),
+                "OAST URL",
+                ui::field(
+                    cx,
+                    "protect-ht-oast",
+                    "Local OAST catcher base URL",
+                    st.ht_oast_url.clone(),
+                )
+                .on_change(|s: &mut App, _, v| s.protect.ht_oast_url = v)
+                .build(cx)
+                .w(0.0)
+                .min_w(0.0)
+                .grow(1.0),
             )
-            .prefix("OAST URL")
-            .on_change(|s: &mut App, _, v| s.protect.ht_oast_url = v)
-            .build(cx)
             .w_full(),
         );
     }
@@ -1607,6 +1619,7 @@ fn view_remediation(app: &App, cx: &Cx) -> El<App> {
     )
     .language(lang)
     .read_only(true)
+    .line_numbers(false)
     .min_height(110.0);
 
     col()
@@ -1619,15 +1632,23 @@ fn view_remediation(app: &App, cx: &Cx) -> El<App> {
         .gap(tk.block)
         .child(
             row().w_full().gap(space::SM).align(Align::Center).child(
-                ui::field(
+                ui::labeled_field(
                     cx,
-                    "protect-rem-query",
-                    "Vulnerability class or CWE (e.g. idor, CWE-89)",
-                    st.rem_query.clone(),
+                    "Class / CWE",
+                    ui::field(
+                        cx,
+                        "protect-rem-query",
+                        "Vulnerability class or CWE (e.g. idor, CWE-89)",
+                        st.rem_query.clone(),
+                    )
+                    .on_change(|s: &mut App, _, v| s.protect.rem_query = v)
+                    .build(cx)
+                    .w(0.0)
+                    .min_w(0.0)
+                    .grow(1.0),
                 )
-                .prefix("Class / CWE")
-                .on_change(|s: &mut App, _, v| s.protect.rem_query = v)
-                .build(cx)
+                .w(0.0)
+                .min_w(0.0)
                 .grow(1.0),
             ),
         )
@@ -1660,7 +1681,21 @@ fn view_remediation(app: &App, cx: &Cx) -> El<App> {
                         .w_full()
                         .gap(space::XS)
                         .child(ui::text::body_strong(t, "Fix Pattern"))
-                        .child(ui::text::body(t, rem.remediation.as_str())),
+                        .child(
+                            ui::text::body(t, rem.remediation.as_str()).align_self(Align::Start),
+                        ),
+                )
+                .child(
+                    col()
+                        .key("protect-rem-verify")
+                        .w_full()
+                        .gap(space::XS)
+                        .child(ui::text::body_strong(t, "Verification Step"))
+                        .child(
+                            ui::text::body(t, rem.verification_step.as_str())
+                                .color(t.colors.text_muted)
+                                .align_self(Align::Start),
+                        ),
                 )
                 .child(
                     col()
@@ -1672,20 +1707,6 @@ fn view_remediation(app: &App, cx: &Cx) -> El<App> {
                             "protect-rem-code",
                             editor,
                         ))),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .gap(space::XS)
-                        .child(ui::text::body_strong(t, "Verification Step"))
-                        .child(
-                            Banner::callout(
-                                "protect-rem-verify",
-                                Tone::Accent,
-                                rem.verification_step.clone(),
-                            )
-                            .build(cx),
-                        ),
                 ),
         )
 }
@@ -1982,13 +2003,23 @@ fn view_blue_incidents(app: &App, cx: &Cx, size: Size) -> El<App> {
         .scroll_y();
 
     if visible.is_empty() {
-        list_scroll = list_scroll.child(ui::empty_state(
-            cx,
-            "protect-blue-empty",
-            "No incidents in queue",
-            Some("Create a triage incident above or import a saved AutoBot Blue /incidents JSON file."),
-            None,
-        ));
+        list_scroll = list_scroll.child(
+            col()
+                .key("protect-blue-empty")
+                .w_full()
+                .grow(1.0)
+                .pad_xy(tk.inset, tk.block)
+                .gap(space::XS)
+                .align(Align::Start)
+                .child(ui::text::body_strong(t, "No incidents in queue"))
+                .child(
+                    ui::text::body(
+                        t,
+                        "Create a triage incident above or import a saved AutoBot Blue /incidents JSON file.",
+                    )
+                    .color(t.colors.text_muted),
+                ),
+        );
     } else {
         for inc in &visible {
             let is_sel = selected.is_some_and(|s| s.id == inc.id);
@@ -2259,6 +2290,8 @@ fn view_incident_detail(app: &App, cx: &Cx, inc: &BlueIncident) -> El<App> {
                     )
                     .on_change(|s: &mut App, _, v| s.protect.timeline_draft = v)
                     .build(cx)
+                    .w(0.0)
+                    .min_w(0.0)
                     .grow(1.0),
                 )
                 .child(
@@ -2374,15 +2407,21 @@ fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
                 ),
         )
         .child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "protect-re-filename",
-                "Sample filename",
-                st.re_sample_name.clone(),
+                "Name",
+                ui::field(
+                    cx,
+                    "protect-re-filename",
+                    "Sample filename",
+                    st.re_sample_name.clone(),
+                )
+                .on_change(|s: &mut App, _, v| s.protect.re_sample_name = v)
+                .build(cx)
+                .w(0.0)
+                .min_w(0.0)
+                .grow(1.0),
             )
-            .prefix("Name")
-            .on_change(|s: &mut App, _, v| s.protect.re_sample_name = v)
-            .build(cx)
             .w_full(),
         )
         .child(
@@ -2410,10 +2449,10 @@ fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
         ));
 
     if st.re_saved_reports.is_empty() {
-        left_scroll = left_scroll.child(ui::text::caption(
-            t,
-            "Triaged binaries are persisted to SQLite automatically.",
-        ));
+        left_scroll = left_scroll.child(
+            ui::text::body(t, "Triaged binaries are persisted to SQLite automatically.")
+                .color(t.colors.text_muted),
+        );
     } else {
         for rec in &st.re_saved_reports {
             let rec_clone = rec.clone();
@@ -2665,6 +2704,7 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
                     .child(
                         wrap_row()
                             .gap(space::XS)
+                            .align(Align::Center)
                             .child(mit_badge("NX", m.nx))
                             .child(mit_badge("PIE", m.pie))
                             .child(mit_badge("RELRO", m.relro))
@@ -2738,6 +2778,7 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
                             .child(
                                 wrap_row()
                                     .gap(space::SM)
+                                    .align(Align::Center)
                                     .child(ui::tag(cx, format!("offset {off}"), Tone::Danger))
                                     .children(
                                         ev.matched_pattern
@@ -2843,6 +2884,7 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
                             .child(
                                 wrap_row()
                                     .gap(space::SM)
+                                    .align(Align::Center)
                                     .child(ui::tag(
                                         cx,
                                         format!("key 0x{:02x}", hit.xor_key),
@@ -2929,29 +2971,33 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
                 .clone()
                 .unwrap_or_else(|| "// No YARA-X rule generated yet.".to_string());
             let yara_copy = yara_text.clone();
-            let editor =
-                CodeEditor::new("protect-re-yara-editor", "Generated YARA-X Rule", yara_text)
-                    .language("text")
-                    .read_only(true)
-                    .min_height(220.0);
+            let editor = CodeEditor::new(
+                "protect-re-yara-editor",
+                "Generated YARA-X Rule",
+                ui::text::sanitize_display(yara_text),
+            )
+            .language("text")
+            .read_only(true)
+            .min_height(220.0);
 
             scroll = scroll
                 .child(
                     wrap_row()
                         .gap(space::SM)
                         .align(Align::Center)
-                        .child(
+                        .child(ui::labeled_field(
+                            cx,
+                            "Rule",
                             ui::field(
                                 cx,
                                 "protect-re-rule-name",
                                 "YARA-X rule identifier",
                                 st.re_rule_name.clone(),
                             )
-                            .prefix("Rule")
                             .on_change(|s: &mut App, _, v| s.protect.re_rule_name = v)
                             .build(cx)
-                            .w(240.0),
-                        )
+                            .w(200.0),
+                        ))
                         .child(
                             ui::button(cx, "protect-re-regen-yara", "Regenerate", Kind::Quiet)
                                 .icon(Builtin::Refresh)

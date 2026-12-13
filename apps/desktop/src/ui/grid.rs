@@ -93,7 +93,7 @@ pub fn cell<S>(ink: &Ink, column: usize, width: f32, inner: Option<El<S>>) -> El
 /// Mono words of a cell in `ink`'s data size. A figure that compares with the ones above and
 /// below it is right-aligned: `.text_align(TextAlign::End)`, its head `numeric`.
 pub fn data<S>(ink: &Ink, s: impl Into<String>, color: Color) -> El<S> {
-    text(s)
+    text(super::text::sanitize_display(s))
         .family(Family::Mono)
         .tabular_nums()
         .font_size(ink.size)

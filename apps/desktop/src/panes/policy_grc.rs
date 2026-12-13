@@ -2059,7 +2059,7 @@ fn view_policy_sspm_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                         .tooltip("Load Hardened Sample"),
                 ),
         )
-        .child(ui::text::caption(t, editor_hint))
+        .child(ui::text::body(t, editor_hint).color(t.colors.text_muted))
         .child(
             Textarea::new(editor_key, editor_label, editor_value)
                 .min_height(320.0)
@@ -2195,16 +2195,21 @@ fn view_policy_sspm_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .align(Align::Center)
                 .child(domain_switcher)
                 .child(
-                    ui::field(
+                    ui::labeled_field(
                         cx,
-                        "policy-grc-findings-search",
-                        "Filter control, CIS/NIST/SOC2, or resource…",
-                        st.findings_query.clone(),
+                        "Filter",
+                        ui::field(
+                            cx,
+                            "policy-grc-findings-search",
+                            "Filter control, CIS/NIST/SOC2, or resource…",
+                            st.findings_query.clone(),
+                        )
+                        .on_change(|s: &mut App, _, v| s.policy_grc.findings_query = v)
+                        .build(cx)
+                        .grow(1.0)
+                        .min_w(0.0),
                     )
-                    .prefix("Filter")
-                    .on_change(|s: &mut App, _, v| s.policy_grc.findings_query = v)
-                    .build(cx)
-                    .min_w(220.0)
+                    .min_w(300.0)
                     .grow(1.0),
                 ),
         );
@@ -2231,10 +2236,10 @@ fn view_policy_sspm_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .build(cx),
             );
         } else if filtered.is_empty() {
-            right_scroll = right_scroll.child(ui::text::caption(
-                t,
-                "No findings match the current domain or text filter.",
-            ));
+            right_scroll = right_scroll.child(
+                ui::text::body(t, "No findings match the current domain or text filter.")
+                    .color(t.colors.text_muted),
+            );
         } else {
             for (idx, finding) in filtered.iter().enumerate() {
                 let mut badge_row = wrap_row()
@@ -2258,6 +2263,7 @@ fn view_policy_sspm_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     Some(ln) => format!("{}:L{ln}", finding.resource),
                     None => finding.resource.clone(),
                 };
+                let evidence_line = format!("{loc} — {}", finding.evidence);
                 right_scroll = right_scroll.child(
                     col()
                         .key(format!("policy-grc-finding-{idx}"))
@@ -2273,14 +2279,14 @@ fn view_policy_sspm_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                                 .tooltip(finding.title.clone()),
                         )
                         .child(
-                            ui::text::data(t, format!("{loc} — {}", finding.evidence))
+                            ui::text::data(t, evidence_line.clone())
                                 .min_w(0.0)
-                                .tooltip(finding.evidence.clone()),
+                                .tooltip(evidence_line),
                         )
-                        .child(ui::text::caption(
-                            t,
-                            format!("Remediation: {}", finding.remediation),
-                        )),
+                        .child(
+                            ui::text::body(t, format!("Remediation: {}", finding.remediation))
+                                .color(t.colors.text_muted),
+                        ),
                 );
             }
         }
@@ -2361,12 +2367,15 @@ fn view_ace_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .scroll_y()
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
-        .child(ui::text::caption(
-            t,
-            format!(
-                "Strictly enforces active workspace ScopePolicy, passive_only_lock fail-closed, PinnedResolver SSRF pinning, and EgressPacer before sending any probe (hard cap: {MAX_ACE_REQUESTS} requests)."
-            ),
-        ))
+        .child(
+            ui::text::body(
+                t,
+                format!(
+                    "Strictly enforces active workspace ScopePolicy, passive_only_lock fail-closed, PinnedResolver SSRF pinning, and EgressPacer before sending any probe (hard cap: {MAX_ACE_REQUESTS} requests)."
+                ),
+            )
+            .color(t.colors.text_muted),
+        )
         .child(
             wrap_row()
                 .gap(space::SM)
@@ -2375,15 +2384,20 @@ fn view_ace_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .child(method_select),
         )
         .child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "policy-grc-ace-url",
-                "Scoped target URL (http:// or https://)",
-                st.ace_target_url.clone(),
+                "Target URL",
+                ui::field(
+                    cx,
+                    "policy-grc-ace-url",
+                    "Scoped target URL (http:// or https://)",
+                    st.ace_target_url.clone(),
+                )
+                .on_change(|s: &mut App, _, v| s.policy_grc.ace_target_url = v)
+                .build(cx)
+                .grow(1.0)
+                .min_w(0.0),
             )
-            .prefix("Target URL")
-            .on_change(|s: &mut App, _, v| s.policy_grc.ace_target_url = v)
-            .build(cx)
             .w_full(),
         )
         .child(
@@ -2392,54 +2406,74 @@ fn view_ace_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .gap(space::SM)
                 .align(Align::Center)
                 .child(
-                    ui::field(
+                    ui::labeled_field(
                         cx,
-                        "policy-grc-ace-max-req",
-                        &format!("1..={MAX_ACE_REQUESTS}"),
-                        st.ace_max_requests.clone(),
+                        "Max Reqs",
+                        ui::field(
+                            cx,
+                            "policy-grc-ace-max-req",
+                            &format!("1..={MAX_ACE_REQUESTS}"),
+                            st.ace_max_requests.clone(),
+                        )
+                        .on_change(|s: &mut App, _, v| s.policy_grc.ace_max_requests = v)
+                        .build(cx)
+                        .grow(1.0)
+                        .min_w(0.0),
                     )
-                    .prefix("Max Reqs")
-                    .on_change(|s: &mut App, _, v| s.policy_grc.ace_max_requests = v)
-                    .build(cx)
                     .grow(1.0)
                     .min_w(0.0),
                 )
                 .child(
-                    ui::field(
+                    ui::labeled_field(
                         cx,
-                        "policy-grc-ace-delay",
-                        &format!("0..={MAX_ACE_DELAY_MS}"),
-                        st.ace_min_delay_ms.clone(),
+                        "Delay ms",
+                        ui::field(
+                            cx,
+                            "policy-grc-ace-delay",
+                            &format!("0..={MAX_ACE_DELAY_MS}"),
+                            st.ace_min_delay_ms.clone(),
+                        )
+                        .on_change(|s: &mut App, _, v| s.policy_grc.ace_min_delay_ms = v)
+                        .build(cx)
+                        .grow(1.0)
+                        .min_w(0.0),
                     )
-                    .prefix("Delay ms")
-                    .on_change(|s: &mut App, _, v| s.policy_grc.ace_min_delay_ms = v)
-                    .build(cx)
                     .grow(1.0)
                     .min_w(0.0),
                 ),
         )
         .child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "policy-grc-ace-statuses",
-                "429, 403, 423",
-                st.ace_block_statuses.clone(),
+                "Block HTTP",
+                ui::field(
+                    cx,
+                    "policy-grc-ace-statuses",
+                    "429, 403, 423",
+                    st.ace_block_statuses.clone(),
+                )
+                .on_change(|s: &mut App, _, v| s.policy_grc.ace_block_statuses = v)
+                .build(cx)
+                .grow(1.0)
+                .min_w(0.0),
             )
-            .prefix("Block HTTP")
-            .on_change(|s: &mut App, _, v| s.policy_grc.ace_block_statuses = v)
-            .build(cx)
             .w_full(),
         )
         .child(
-            ui::field(
+            ui::labeled_field(
                 cx,
-                "policy-grc-ace-markers",
-                "rate limit, locked, too many requests",
-                st.ace_block_markers.clone(),
+                "Markers",
+                ui::field(
+                    cx,
+                    "policy-grc-ace-markers",
+                    "rate limit, locked, too many requests",
+                    st.ace_block_markers.clone(),
+                )
+                .on_change(|s: &mut App, _, v| s.policy_grc.ace_block_markers = v)
+                .build(cx)
+                .grow(1.0)
+                .min_w(0.0),
             )
-            .prefix("Markers")
-            .on_change(|s: &mut App, _, v| s.policy_grc.ace_block_markers = v)
-            .build(cx)
             .w_full(),
         )
         .child(
@@ -2457,10 +2491,13 @@ fn view_ace_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .build(cx),
                 ),
         )
-        .child(ui::text::caption(
-            t,
-            "Optional JSON body template ({{seq}} expands to 1-based probe index; never persisted in AceReport):",
-        ))
+        .child(
+            ui::text::body(
+                t,
+                "Optional JSON body template ({{seq}} expands to 1-based probe index; never persisted in AceReport):",
+            )
+            .color(t.colors.text_muted),
+        )
         .child(
             Textarea::new(
                 "policy-grc-ace-body-tpl",
@@ -2720,7 +2757,7 @@ fn view_compliance_maturity_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
         .child(section_switcher)
-        .child(ui::text::caption(t, editor_hint))
+        .child(ui::text::body(t, editor_hint).color(t.colors.text_muted))
         .child(
             Textarea::new(editor_key, editor_label, editor_value)
                 .min_height(320.0)
@@ -2769,16 +2806,18 @@ fn view_compliance_maturity_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         } else {
             ""
         };
+        let drift_heading = format!(
+            "Control-Drift Diff — {} ({} -> {})",
+            drift.framework.display_name(),
+            drift.baseline_snapshot_id,
+            drift.current_snapshot_id
+        );
         right_scroll = right_scroll
-            .child(ui::text::body_strong(
-                t,
-                format!(
-                    "Control-Drift Diff · {} ({} -> {})",
-                    drift.framework.display_name(),
-                    drift.baseline_snapshot_id,
-                    drift.current_snapshot_id
-                ),
-            ))
+            .child(
+                ui::text::body_strong(t, drift_heading.clone())
+                    .min_w(0.0)
+                    .tooltip(drift_heading),
+            )
             .child(
                 wrap_row()
                     .key("policy-grc-drift-metrics")
@@ -2913,15 +2952,17 @@ fn view_compliance_maturity_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 
     // Section 3: OWASP SAMM & NIST CSF 2.0 Maturity Scorecard
     if let Some(card) = &st.maturity_scorecard {
+        let maturity_heading = format!(
+            "OWASP SAMM & NIST CSF 2.0 Maturity Scorecard — {}",
+            card.organization
+        );
         right_scroll = right_scroll
             .child(ui::divider(t))
-            .child(ui::text::body_strong(
-                t,
-                format!(
-                    "OWASP SAMM & NIST CSF 2.0 Maturity Scorecard · {}",
-                    card.organization
-                ),
-            ))
+            .child(
+                ui::text::body_strong(t, maturity_heading.clone())
+                    .min_w(0.0)
+                    .tooltip(maturity_heading),
+            )
             .child(
                 wrap_row()
                     .key("policy-grc-maturity-metrics")
@@ -3009,7 +3050,9 @@ fn view_compliance_maturity_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                                     .tooltip(gap.function.clone()),
                             ),
                     )
-                    .child(ui::text::caption(t, gap.recommendation.as_str())),
+                    .child(
+                        ui::text::body(t, gap.recommendation.as_str()).color(t.colors.text_muted),
+                    ),
             );
         }
     }
@@ -3074,7 +3117,7 @@ fn render_drift_item_card(cx: &Cx, idx: usize, item: &ControlDriftItem) -> El<Ap
                         .tooltip(item.title.clone()),
                 ),
         )
-        .child(ui::text::caption(t, item.detail.as_str()))
+        .child(ui::text::body(t, item.detail.as_str()).color(t.colors.text_muted))
 }
 
 // ---- Tab 4: Attestation & Board Export ----------------------------------------------------
@@ -3123,20 +3166,26 @@ fn view_attestation_export_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .build(cx),
                 ),
         )
-        .child(ui::text::caption(
-            t,
-            "Formal RetestAttestationInput JSON. Mandatory redaction gate scrubs API keys, credentials, and emails before computing the deterministic BLAKE3 attestation digest.",
-        ))
         .child(
-            Textarea::new(
+            ui::text::body(
+                t,
+                "Formal RetestAttestationInput JSON. Mandatory redaction gate scrubs API keys, credentials, and emails before computing the deterministic BLAKE3 attestation digest.",
+            )
+            .color(t.colors.text_muted),
+        )
+        .child(col().w_full().h(320.0).child(ui::code_editor(
+            cx,
+            "policy-grc-attest-input-code",
+            CodeEditor::new(
                 "policy-grc-attest-input",
                 "RetestAttestationInput JSON",
                 st.attestation_input.clone(),
             )
-            .min_height(320.0)
-            .on_change(|s: &mut App, _, v| s.policy_grc.attestation_input = v)
-            .build(cx),
-        );
+            .language("json")
+            .line_numbers(false)
+            .min_height(280.0)
+            .on_change(|s: &mut App, _, v| s.policy_grc.attestation_input = v),
+        )));
 
     if let Some(err) = &st.attestation_error {
         left_scroll = left_scroll
@@ -3265,6 +3314,7 @@ fn view_attestation_export_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         )
         .language(st.export_format.language())
         .read_only(true)
+        .line_numbers(false)
         .min_height(220.0);
 
         right_scroll = right_scroll.child(
@@ -3272,7 +3322,11 @@ fn view_attestation_export_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .key("policy-grc-export-panel")
                 .w_full()
                 .gap(space::XS)
-                .child(ui::text::body_strong(t, st.export_format.title()))
+                .child(
+                    ui::text::body_strong(t, st.export_format.title())
+                        .min_w(0.0)
+                        .tooltip(st.export_format.title().to_string()),
+                )
                 .child(col().w_full().h(240.0).child(ui::code_editor(
                     cx,
                     "policy-grc-export-preview-code",
@@ -3295,21 +3349,21 @@ fn view_attestation_export_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         let mut reg_col = col()
             .key("policy-grc-retest-register")
             .w_full()
-            .gap(space::XS)
+            .gap(space::SM)
             .child(ui::text::body_strong(
                 t,
                 format!("Retested Findings Register ({})", att.findings.len()),
             ));
         for (idx, f) in att.findings.iter().enumerate() {
+            if idx > 0 {
+                reg_col = reg_col.child(ui::divider(t));
+            }
             let digest_short = truncate_chars(&f.verification_evidence_digest, 16);
             reg_col = reg_col.child(
                 col()
                     .key(format!("policy-grc-retest-finding-{idx}"))
                     .w_full()
-                    .pad_xy(space::MD, space::XS)
                     .gap(space::XXS)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
                     .child(
                         wrap_row()
                             .gap(space::XS)
@@ -3342,20 +3396,24 @@ fn view_attestation_export_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         let mut wf_col = col()
             .key("policy-grc-w19-dag")
             .w_full()
-            .gap(space::XS)
+            .gap(space::SM)
             .child(
                 ui::text::body_strong(t, wf.name.as_str())
                     .min_w(0.0)
                     .tooltip(wf.name.clone()),
             )
-            .child(ui::text::caption(
-                t,
-                format!(
-                    "Workflow ID: {} · {} deterministic passive-locked DAG stages",
-                    wf.id,
-                    wf.nodes.len()
-                ),
-            ));
+            .child(
+                ui::text::body(
+                    t,
+                    format!(
+                        "Workflow ID: {} — {} deterministic passive-locked DAG stages",
+                        wf.id,
+                        wf.nodes.len()
+                    ),
+                )
+                .color(t.colors.text_muted)
+                .align_self(Align::Start),
+            );
 
         if !wf.standards.is_empty() {
             let mut std_row = wrap_row().gap(space::XS).align(Align::Center);
@@ -3366,6 +3424,9 @@ fn view_attestation_export_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         }
 
         for (idx, node) in wf.nodes.iter().enumerate() {
+            if idx > 0 {
+                wf_col = wf_col.child(ui::divider(t));
+            }
             let next_str = if node.next.is_empty() {
                 "terminal".to_string()
             } else {
@@ -3375,10 +3436,7 @@ fn view_attestation_export_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 col()
                     .key(format!("policy-grc-w19-node-{idx}"))
                     .w_full()
-                    .pad_xy(space::MD, space::XS)
                     .gap(space::XXS)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
                     .child(
                         wrap_row()
                             .gap(space::XS)
@@ -3394,9 +3452,14 @@ fn view_attestation_export_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .child(
                         ui::text::body(t, node.title.as_str())
                             .min_w(0.0)
+                            .align_self(Align::Start)
                             .tooltip(node.title.clone()),
                     )
-                    .child(ui::text::caption(t, next_str)),
+                    .child(
+                        ui::text::caption(t, next_str.clone())
+                            .min_w(0.0)
+                            .tooltip(next_str),
+                    ),
             );
         }
         right_scroll = right_scroll.child(ui::divider(t)).child(wf_col);

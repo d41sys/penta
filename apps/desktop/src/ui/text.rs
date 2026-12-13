@@ -10,8 +10,21 @@ use weft::{El, Family, Theme, text};
 use super::tokens::{REGULAR, SEMIBOLD, Step, Tokens};
 use crate::theme;
 
+/// Strip UTF-8 BOM / zero-width no-break space (`U+FEFF`) from UI display strings.
+/// macOS CoreFoundation's `CFStringCreateWithBytes(..., UTF8, false)` drops a leading
+/// `U+FEFF`, which shortens the attributed string by one UTF-16 code unit relative to
+/// Rust's UTF-16 span lengths and triggers an out-of-bounds `CFRunArray` read.
+pub fn sanitize_display(s: impl Into<String>) -> String {
+    let s = s.into();
+    if s.contains('\u{feff}') {
+        s.replace('\u{feff}', "")
+    } else {
+        s
+    }
+}
+
 fn set<S>(s: impl Into<String>, step: Step, weight: u16) -> El<S> {
-    text(s)
+    text(sanitize_display(s))
         .font_size(step.size)
         .line_height(step.line)
         .weight(weight)
@@ -89,4 +102,19 @@ pub fn method<S>(t: &Theme, m: &str) -> El<S> {
 /// The size of [`data`], for a field or an editor that sets its own text.
 pub fn data_size(t: &Theme) -> f32 {
     Tokens::of(t).text.label.size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_display;
+
+    #[test]
+    fn sanitize_display_strips_utf8_bom_without_touching_normal_text() {
+        assert_eq!(sanitize_display("\u{feff}hello"), "hello");
+        assert_eq!(sanitize_display("line1\n\u{feff}line2"), "line1\nline2");
+        assert_eq!(
+            sanitize_display("HTTP/1.1 200 OK — ✓"),
+            "HTTP/1.1 200 OK — ✓"
+        );
+    }
 }

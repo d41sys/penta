@@ -1505,7 +1505,7 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         "Candidate lesson body",
         d.staged_body.clone(),
     )
-    .placeholder("Lesson guidance (fail-closed scan blocks secrets & PII)")
+    .placeholder("Lesson guidance (secrets & PII blocked)")
     .on_change(|app: &mut App, _, v| app.dashboard.staged_body = v)
     .build(cx);
 
@@ -1515,7 +1515,7 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         "Candidate lesson tags",
         d.staged_tags.clone(),
     )
-    .placeholder("Tags (comma-separated, e.g. idor, authz)")
+    .placeholder("Tags (idor, authz)")
     .on_change(|app: &mut App, _, v| app.dashboard.staged_tags = v)
     .build(cx);
 
@@ -1534,7 +1534,7 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         "Evidence BLAKE3 digest",
         d.staged_evidence.clone(),
     )
-    .placeholder("64-char lowercase hex BLAKE3 evidence digest")
+    .placeholder("64-char hex BLAKE3 evidence digest")
     .on_change(|app: &mut App, _, v| app.dashboard.staged_evidence = v)
     .build(cx);
 
@@ -1544,7 +1544,7 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         "Operator sign-off reviewer",
         d.staged_reviewer.clone(),
     )
-    .placeholder("Reviewer (default: operator)")
+    .placeholder("Reviewer (operator)")
     .on_change(|app: &mut App, _, v| app.dashboard.staged_reviewer = v)
     .build(cx);
 
@@ -1554,7 +1554,7 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         "Rejection reason",
         d.staged_reject_reason.clone(),
     )
-    .placeholder("Rejection reason (required when rejecting)")
+    .placeholder("Rejection reason (if rejecting)")
     .on_change(|app: &mut App, _, v| app.dashboard.staged_reject_reason = v)
     .build(cx);
 

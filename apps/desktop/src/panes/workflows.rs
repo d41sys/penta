@@ -1143,6 +1143,7 @@ fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
             .selected(is_selected)
             .focusable()
             .w_full()
+            .align(Align::Start)
             .pad_xy(tk.inset, space::SM)
             .gap(space::XS)
             .fill(if is_selected {
@@ -1173,6 +1174,7 @@ fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
             )
             .child(
                 wrap_row()
+                    .w_full()
                     .gap(space::XS)
                     .align(Align::Center)
                     .child(ui::tag(cx, format!("{wf_count} workflows"), Tone::Accent))
@@ -1228,6 +1230,7 @@ fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
             let mut detail = col()
                 .key("workflows-suite-detail-scroll")
                 .w_full()
+                .align(Align::Start)
                 .grow(1.0)
                 .h(0.0)
                 .scroll_y()
@@ -1236,11 +1239,12 @@ fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .child(ui::text::body(t, suite.summary.as_str()))
                 .child(
                     ui::text::caption(t, format!("Registry source: {}", st.registry_source))
+                        .min_w(0.0)
                         .tooltip(st.registry_source.clone()),
                 );
 
             if !suite.standards.is_empty() {
-                let mut stds = wrap_row().gap(space::XS);
+                let mut stds = wrap_row().w_full().gap(space::XS).align(Align::Center);
                 for sref in &suite.standards {
                     stds = stds.child(ui::tag(cx, sref.clone(), Tone::Neutral));
                 }
@@ -1254,13 +1258,19 @@ fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
                         Tone::Neutral,
                         "No external plugin manifests are registered in this suite yet (loaded fallback or empty plugin list).",
                     )
-                    .build(cx),
+                    .build(cx)
+                    .w_full(),
                 );
             } else {
-                let mut tools_list = col().w_full().gap(space::SM).child(ui::text::body_strong(
-                    t,
-                    format!("Registered Tools ({})", suite_tools.len()),
-                ));
+                let mut tools_list =
+                    col()
+                        .w_full()
+                        .align(Align::Start)
+                        .gap(space::SM)
+                        .child(ui::text::body_strong(
+                            t,
+                            format!("Registered Tools ({})", suite_tools.len()),
+                        ));
                 for avail in suite_tools {
                     let p = &avail.entry;
                     let tier_label = format!("Tier {}", p.tier);
@@ -1282,12 +1292,14 @@ fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
                     let tool_row = col()
                         .key(format!("workflows-suite-tool-{}", p.id))
                         .w_full()
+                        .align(Align::Start)
                         .pad_xy(space::MD, space::SM)
                         .gap(space::XS)
                         .fill(ui::color::well(t))
                         .radius(tk.radius.control)
                         .child(
                             wrap_row()
+                                .w_full()
                                 .gap(space::SM)
                                 .align(Align::Center)
                                 .child(
@@ -1547,18 +1559,21 @@ fn view_cbom(app: &App, cx: &Cx, size: Size) -> El<App> {
     let tk = Tokens::of(t);
     let st = &app.workflows;
 
-    let loc_field = ui::field(
+    let loc_field = ui::labeled_field(
         cx,
-        "workflows-cbom-location",
-        "Source location",
-        st.cbom_location.clone(),
-    )
-    .prefix("Source")
-    .on_change(|s: &mut App, _, v| {
-        s.workflows.cbom_location = v;
-    })
-    .build(cx)
-    .w(240.0);
+        "Source",
+        ui::field(
+            cx,
+            "workflows-cbom-location",
+            "Source location",
+            st.cbom_location.clone(),
+        )
+        .on_change(|s: &mut App, _, v| {
+            s.workflows.cbom_location = v;
+        })
+        .build(cx)
+        .w(180.0),
+    );
 
     let input_area = Textarea::new(
         "workflows-cbom-input",

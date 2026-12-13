@@ -1385,7 +1385,7 @@ fn view_protocols_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .child(format_select)
                 .child(quick_samples),
         )
-        .child(ui::text::caption(t, input_hint))
+        .child(ui::text::body(t, input_hint).color(t.colors.text_muted))
         .child(
             Textarea::new(
                 "dynamic-re-proto-input",
@@ -1596,16 +1596,19 @@ fn view_crash_triage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .max_w(320.0)
         .build(cx);
 
-    let target_field = ui::field(
+    let target_field = ui::labeled_field(
         cx,
-        "dynamic-re-crash-target",
-        "Target label",
-        st.crash_target_label.clone(),
-    )
-    .prefix("Target")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.crash_target_label = v)
-    .build(cx)
-    .w(220.0);
+        "Target",
+        ui::field(
+            cx,
+            "dynamic-re-crash-target",
+            "Target label",
+            st.crash_target_label.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.crash_target_label = v)
+        .build(cx)
+        .w(180.0),
+    );
 
     let mut left_scroll = col()
         .key("dynamic-re-crash-input-scroll")
@@ -1622,10 +1625,13 @@ fn view_crash_triage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .child(sample_select)
                 .child(target_field),
         )
-        .child(ui::text::caption(
-            t,
-            "Paste an ASan, UBSan, Frida native exception (JSON or text), GDB, or LLDB backtrace.",
-        ))
+        .child(
+            ui::text::body(
+                t,
+                "Paste an ASan, UBSan, Frida native exception (JSON or text), GDB, or LLDB backtrace.",
+            )
+            .color(t.colors.text_muted),
+        )
         .child(
             Textarea::new(
                 "dynamic-re-crash-input",
@@ -1853,16 +1859,19 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .max_w(240.0)
         .build(cx);
 
-    let observer_sym_field = ui::field(
+    let observer_sym_field = ui::labeled_field(
         cx,
-        "dynamic-re-observer-symbol",
-        "Symbol override (optional)",
-        st.observer_symbol_input.clone(),
-    )
-    .prefix("Symbol")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.observer_symbol_input = v)
-    .build(cx)
-    .w(210.0);
+        "Symbol",
+        ui::field(
+            cx,
+            "dynamic-re-observer-symbol",
+            "Symbol override (optional)",
+            st.observer_symbol_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.observer_symbol_input = v)
+        .build(cx)
+        .w(200.0),
+    );
 
     let observer_script_copy = st
         .observer_rendered
@@ -1923,6 +1932,7 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         )
         .language("javascript")
         .read_only(true)
+        .line_numbers(false)
         .min_height(150.0);
 
         left_scroll = left_scroll.child(
@@ -1946,7 +1956,11 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                         .child(ui::tag(cx, rendered.target_symbol.clone(), Tone::Accent))
                         .child(ui::tag(cx, rendered.template.as_str(), Tone::Neutral)),
                 )
-                .child(ui::text::caption(t, rendered.description.as_str()))
+                .child(
+                    ui::text::body(t, rendered.description.as_str())
+                        .color(t.colors.text_muted)
+                        .align_self(Align::Start),
+                )
                 .child(col().w_full().h(176.0).child(ui::code_editor(
                     cx,
                     "dynamic-re-observer-code",
@@ -1976,49 +1990,61 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .max_w(240.0)
         .build(cx);
 
-    let dbg_bin_field = ui::field(
+    let dbg_bin_field = ui::labeled_field(
         cx,
-        "dynamic-re-debugger-binary",
-        "Relative binary path",
-        st.debugger_binary_input.clone(),
-    )
-    .prefix("Binary")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_binary_input = v)
-    .build(cx)
-    .w(210.0);
+        "Binary",
+        ui::field(
+            cx,
+            "dynamic-re-debugger-binary",
+            "Relative binary path",
+            st.debugger_binary_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_binary_input = v)
+        .build(cx)
+        .w(190.0),
+    );
 
-    let dbg_core_field = ui::field(
+    let dbg_core_field = ui::labeled_field(
         cx,
-        "dynamic-re-debugger-core",
-        "Core dump path (optional)",
-        st.debugger_core_input.clone(),
-    )
-    .prefix("Core")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_core_input = v)
-    .build(cx)
-    .w(180.0);
+        "Core",
+        ui::field(
+            cx,
+            "dynamic-re-debugger-core",
+            "Core dump path (optional)",
+            st.debugger_core_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_core_input = v)
+        .build(cx)
+        .w(190.0),
+    );
 
-    let dbg_timeout_field = ui::field(
+    let dbg_timeout_field = ui::labeled_field(
         cx,
-        "dynamic-re-debugger-timeout",
-        "Timeout s",
-        st.debugger_timeout_input.clone(),
-    )
-    .prefix("Sec")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_timeout_input = v)
-    .build(cx)
-    .w(112.0);
+        "Timeout",
+        ui::field(
+            cx,
+            "dynamic-re-debugger-timeout",
+            "Timeout s",
+            st.debugger_timeout_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_timeout_input = v)
+        .build(cx)
+        .w(96.0),
+    );
 
-    let dbg_args_field = ui::field(
+    let dbg_args_field = ui::labeled_field(
         cx,
-        "dynamic-re-debugger-args",
-        "Target args",
-        st.debugger_args_input.clone(),
-    )
-    .prefix("Args")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_args_input = v)
-    .build(cx)
-    .w(240.0);
+        "Args",
+        ui::field(
+            cx,
+            "dynamic-re-debugger-args",
+            "Target args",
+            st.debugger_args_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_args_input = v)
+        .build(cx)
+        .w(200.0),
+    );
 
     let dbg_copy = st
         .debugger_argv
@@ -2074,10 +2100,7 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             col()
                 .key("dynamic-re-debugger-preview")
                 .w_full()
-                .pad_xy(space::MD, space::SM)
                 .gap(space::XS)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
                 .child(
                     wrap_row()
                         .gap(space::XS)
@@ -2099,12 +2122,14 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
     }
 
     // Bounded QA Fuzzer Plan
-    left_scroll = left_scroll
-        .child(ui::divider(t))
-        .child(ui::text::body_strong(
+    left_scroll = left_scroll.child(ui::divider(t)).child(
+        ui::text::body_strong(
             t,
             "Bounded QA Fuzzer Plan (libFuzzer / AFL++ / cargo-fuzz / Foundry / Echidna)",
-        ));
+        )
+        .min_w(0.0)
+        .tooltip("Bounded QA Fuzzer Plan (libFuzzer / AFL++ / cargo-fuzz / Foundry / Echidna)"),
+    );
 
     let fuzz_select = ui::select("dynamic-re-fuzzer-engine", "Fuzzer engine")
         .options(FUZZER_ENGINE_LABELS)
@@ -2119,71 +2144,89 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .max_w(190.0)
         .build(cx);
 
-    let fuzz_target_field = ui::field(
+    let fuzz_target_field = ui::labeled_field(
         cx,
-        "dynamic-re-fuzzer-target",
-        "Relative target",
-        st.fuzzer_target_input.clone(),
-    )
-    .prefix("Target")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_target_input = v)
-    .build(cx)
-    .w(210.0);
+        "Target",
+        ui::field(
+            cx,
+            "dynamic-re-fuzzer-target",
+            "Relative target",
+            st.fuzzer_target_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_target_input = v)
+        .build(cx)
+        .w(190.0),
+    );
 
-    let fuzz_corpus_field = ui::field(
+    let fuzz_corpus_field = ui::labeled_field(
         cx,
-        "dynamic-re-fuzzer-corpus",
-        "Corpus dir",
-        st.fuzzer_corpus_input.clone(),
-    )
-    .prefix("Corpus")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_corpus_input = v)
-    .build(cx)
-    .w(180.0);
+        "Corpus",
+        ui::field(
+            cx,
+            "dynamic-re-fuzzer-corpus",
+            "Corpus dir",
+            st.fuzzer_corpus_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_corpus_input = v)
+        .build(cx)
+        .w(170.0),
+    );
 
-    let fuzz_out_field = ui::field(
+    let fuzz_out_field = ui::labeled_field(
         cx,
-        "dynamic-re-fuzzer-output",
-        "Output dir",
-        st.fuzzer_output_input.clone(),
-    )
-    .prefix("Out")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_output_input = v)
-    .build(cx)
-    .w(176.0);
+        "Output",
+        ui::field(
+            cx,
+            "dynamic-re-fuzzer-output",
+            "Output dir",
+            st.fuzzer_output_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_output_input = v)
+        .build(cx)
+        .w(160.0),
+    );
 
-    let fuzz_time_field = ui::field(
+    let fuzz_time_field = ui::labeled_field(
         cx,
-        "dynamic-re-fuzzer-time",
         "Max sec",
-        st.fuzzer_time_input.clone(),
-    )
-    .prefix("Sec")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_time_input = v)
-    .build(cx)
-    .w(112.0);
+        ui::field(
+            cx,
+            "dynamic-re-fuzzer-time",
+            "Max sec",
+            st.fuzzer_time_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_time_input = v)
+        .build(cx)
+        .w(96.0),
+    );
 
-    let fuzz_rss_field = ui::field(
+    let fuzz_rss_field = ui::labeled_field(
         cx,
-        "dynamic-re-fuzzer-rss",
         "RSS MiB",
-        st.fuzzer_rss_input.clone(),
-    )
-    .prefix("MiB")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_rss_input = v)
-    .build(cx)
-    .w(116.0);
+        ui::field(
+            cx,
+            "dynamic-re-fuzzer-rss",
+            "RSS MiB",
+            st.fuzzer_rss_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_rss_input = v)
+        .build(cx)
+        .w(96.0),
+    );
 
-    let fuzz_runs_field = ui::field(
+    let fuzz_runs_field = ui::labeled_field(
         cx,
-        "dynamic-re-fuzzer-runs",
-        "Max runs",
-        st.fuzzer_runs_input.clone(),
-    )
-    .prefix("Runs")
-    .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_runs_input = v)
-    .build(cx)
-    .w(128.0);
+        "Runs",
+        ui::field(
+            cx,
+            "dynamic-re-fuzzer-runs",
+            "Max runs",
+            st.fuzzer_runs_input.clone(),
+        )
+        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_runs_input = v)
+        .build(cx)
+        .w(108.0),
+    );
 
     let fuzz_copy = st
         .fuzzer_argv
@@ -2253,10 +2296,7 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             col()
                 .key("dynamic-re-fuzzer-preview")
                 .w_full()
-                .pad_xy(space::MD, space::SM)
                 .gap(space::XS)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
                 .child(
                     wrap_row()
                         .gap(space::XS)
@@ -2299,17 +2339,19 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block);
 
+    let fw_heading = format!(
+        "Firmware & Isolation Hardening Checklist ({})",
+        st.firmware_checklist.items.len()
+    );
     right_scroll = right_scroll.child(
         wrap_row()
             .gap(space::SM)
             .align(Align::Center)
-            .child(ui::text::body_strong(
-                t,
-                format!(
-                    "Firmware & Isolation Hardening Checklist ({})",
-                    st.firmware_checklist.items.len()
-                ),
-            ))
+            .child(
+                ui::text::body_strong(t, fw_heading.clone())
+                    .min_w(0.0)
+                    .tooltip(fw_heading),
+            )
             .child(ui::tag(
                 cx,
                 format!("schema v{}", st.firmware_checklist.schema_version),
@@ -2317,7 +2359,10 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             )),
     );
 
-    for item in &st.firmware_checklist.items {
+    for (idx, item) in st.firmware_checklist.items.iter().enumerate() {
+        if idx > 0 {
+            right_scroll = right_scroll.child(ui::divider(t));
+        }
         right_scroll = right_scroll.child(view_firmware_check_card(cx, item));
     }
 
@@ -2347,7 +2392,10 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             ),
     );
 
-    for plugin in &plugins {
+    for (idx, plugin) in plugins.iter().enumerate() {
+        if idx > 0 {
+            right_scroll = right_scroll.child(ui::divider(t));
+        }
         let mut tags = wrap_row()
             .gap(space::XS)
             .align(Align::Center)
@@ -2375,17 +2423,14 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             col()
                 .key(format!("dynamic-re-plugin-{}", plugin.id))
                 .w_full()
-                .pad_xy(space::MD, space::SM)
                 .gap(space::XS)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
                 .child(
                     ui::text::body_strong(t, plugin.name.as_str())
                         .min_w(0.0)
                         .tooltip(plugin.name.clone()),
                 )
                 .child(tags)
-                .child(ui::text::body(t, plugin.summary.as_str())),
+                .child(ui::text::body(t, plugin.summary.as_str()).align_self(Align::Start)),
         );
     }
 
@@ -2437,6 +2482,9 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             .child(ui::text::body(t, wf.summary.as_str()));
 
         for (idx, node) in wf.nodes.iter().enumerate() {
+            if idx > 0 {
+                right_scroll = right_scroll.child(ui::divider(t));
+            }
             let next_str = if node.next.is_empty() {
                 "terminal".to_string()
             } else {
@@ -2446,10 +2494,7 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 col()
                     .key(format!("dynamic-re-w15-node-{idx}"))
                     .w_full()
-                    .pad_xy(space::MD, space::XS)
                     .gap(space::XXS)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
                     .child(
                         wrap_row()
                             .gap(space::XS)
@@ -2500,14 +2545,10 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 
 fn view_firmware_check_card(cx: &Cx, item: &FirmwareAuditCheckItem) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     col()
         .key(format!("dynamic-re-fw-check-{}", item.id))
         .w_full()
-        .pad_xy(space::MD, space::SM)
         .gap(space::XS)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
         .child(
             wrap_row()
                 .gap(space::XS)
@@ -2530,7 +2571,7 @@ fn view_firmware_check_card(cx: &Cx, item: &FirmwareAuditCheckItem) -> El<App> {
                 .min_w(0.0)
                 .tooltip(item.title.clone()),
         )
-        .child(ui::text::body(t, item.verification_goal.as_str()))
+        .child(ui::text::body(t, item.verification_goal.as_str()).align_self(Align::Start))
 }
 
 // ---- Unit Tests ---------------------------------------------------------------------------
