@@ -9,4 +9,4 @@
 - [ ] Zero unnecessary default bloat (external tools remain on-demand plugins)
 - [ ] `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass
 - [ ] `cargo test --workspace` passes
-- [ ] `apps/desktop` (`npm run check`) passes (if UI touched)
+- [ ] `make check` (`fmt`, `rust`, `desktop`, `spec`) passes

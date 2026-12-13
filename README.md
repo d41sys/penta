@@ -1,6 +1,6 @@
 # Penta
 
-Cross-OS (macOS · Windows · Linux) security workbench and CLI built with Rust and Tauri v2.
+Cross-OS (macOS · Windows · Linux) security workbench and CLI built with Rust and Weft.
 
 ## Quick Start
 
@@ -12,7 +12,7 @@ cargo test --workspace
 cargo run -p penta-cli -- --help
 
 # Run the desktop app in development
-cd apps/desktop && npm ci && npm run tauri:dev
+cargo run --manifest-path apps/desktop/Cargo.toml
 ```
 
 ## Capture, intercept, and replay traffic

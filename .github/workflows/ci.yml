@@ -25,14 +25,6 @@ jobs:
         with:
           workspaces: |
             . -> target
-            apps/desktop/src-tauri -> target
-      - uses: actions/setup-node@v6
-        with:
-          node-version-file: .nvmrc
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
-      - name: Install UI dependencies
-        working-directory: apps/desktop
-        run: npm ci
+            apps/desktop -> target
       - name: The same gate as local
         run: make check

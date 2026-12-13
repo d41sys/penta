@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["apps/desktop/src-tauri", "apps/desktop-weft"]
+exclude = ["apps/desktop"]
 members = [
     "crates/penta-core",
     "crates/penta-policy",
