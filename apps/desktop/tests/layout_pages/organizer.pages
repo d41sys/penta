@@ -1,0 +1,32 @@
+== manual
+press organizer-manual-toggle
+== stashed
+press organizer-manual-save
+tick 300
+settle
+== stash-latest
+press organizer-stash-latest
+tick 300
+settle
+== status-open
+press organizer-detail-status
+tick 100
+settle
+== status-set
+press organizer-detail-status:list:1
+tick 300
+settle
+== rename
+press organizer-rename-btn
+== new-collection
+focus organizer-new-collection:input
+type IDOR triage
+press organizer-add-collection
+tick 300
+settle
+== delete-confirm
+press organizer-delete-col
+== filtered-empty
+press organizer-st-done
+tick 300
+settle

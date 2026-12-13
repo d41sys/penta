@@ -23,7 +23,9 @@ const KINDS: &[(WsMatchKind, &str)] = &[
 
 #[derive(Clone, Debug)]
 pub struct RuleForm {
-    pub editing_index: Option<usize>,
+    /// The id of the rule being edited: an index would move under a delete or a reorder and
+    /// the update land on another rule.
+    pub editing: Option<String>,
     pub enabled: bool,
     pub direction: WsRuleDirection,
     pub kind: WsMatchKind,
@@ -38,7 +40,7 @@ pub struct RuleForm {
 impl Default for RuleForm {
     fn default() -> Self {
         Self {
-            editing_index: None,
+            editing: None,
             enabled: true,
             direction: WsRuleDirection::ClientToServer,
             kind: WsMatchKind::Literal,
@@ -62,12 +64,17 @@ pub struct State {
     next_seq: u64,
 }
 
+/// Read the saved rules; a list whose save failed (dirty, its error shown) is kept for Save
+/// rules to try again rather than replaced on a tab switch.
 pub fn load(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.spawn(host.ws_rewrite_rules(), |app, _, rules| {
-        app.websockets.rules.rules = rules;
-        app.websockets.rules.dirty = false;
-        app.websockets.rules.save_error = None;
+        let s = &mut app.websockets.rules;
+        if s.dirty {
+            return;
+        }
+        s.rules = rules;
+        s.save_error = None;
     });
 }
 
@@ -113,6 +120,32 @@ fn save_all(app: &mut App) {
     });
 }
 
+/// The form into `rules`: the rule it edits takes its values, or a new rule `new_id` joins the
+/// end.
+fn apply_form(rules: &mut Vec<WsRewriteRule>, form: &RuleForm, new_id: impl FnOnce() -> String) {
+    let existing = form
+        .editing
+        .as_ref()
+        .and_then(|id| rules.iter_mut().find(|r| &r.id == id));
+    let (id, at) = match existing {
+        Some(r) => (r.id.clone(), Some(r)),
+        None => (new_id(), None),
+    };
+    let next = WsRewriteRule {
+        id,
+        enabled: form.enabled,
+        direction: form.direction,
+        kind: form.kind,
+        pattern: form.pattern.clone(),
+        replacement: form.replacement.clone(),
+        comment: form.comment.clone(),
+    };
+    match at {
+        Some(r) => *r = next,
+        None => rules.push(next),
+    }
+}
+
 fn submit_form(app: &mut App) {
     let s = &mut app.websockets.rules;
     if s.form.pattern.is_empty() {
@@ -120,31 +153,14 @@ fn submit_form(app: &mut App) {
         return;
     }
     s.form.error = None;
-    if let Some(idx) = s.form.editing_index
-        && let Some(existing) = s.rules.get_mut(idx)
-    {
-        existing.enabled = s.form.enabled;
-        existing.direction = s.form.direction;
-        existing.kind = s.form.kind;
-        existing.pattern = s.form.pattern.clone();
-        existing.replacement = s.form.replacement.clone();
-        existing.comment = s.form.comment.clone();
-    } else {
-        s.next_seq = s.next_seq.wrapping_add(1);
+    s.next_seq = s.next_seq.wrapping_add(1);
+    let seq = s.next_seq;
+    apply_form(&mut s.rules, &s.form, || {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        let id = format!("ws-rule-{now:x}-{}", s.next_seq);
-        s.rules.push(WsRewriteRule {
-            id,
-            enabled: s.form.enabled,
-            direction: s.form.direction,
-            kind: s.form.kind,
-            pattern: s.form.pattern.clone(),
-            replacement: s.form.replacement.clone(),
-            comment: s.form.comment.clone(),
-        });
-    }
+        format!("ws-rule-{now:x}-{seq}")
+    });
     s.form = RuleForm::default();
     s.dirty = true;
     save_all(app);
@@ -155,7 +171,7 @@ fn edit_rule(app: &mut App, index: usize) {
         return;
     };
     app.websockets.rules.form = RuleForm {
-        editing_index: Some(index),
+        editing: Some(rule.id),
         enabled: rule.enabled,
         direction: rule.direction,
         kind: rule.kind,
@@ -193,8 +209,8 @@ fn delete_rule(app: &mut App, index: usize) {
     if index >= app.websockets.rules.rules.len() {
         return;
     }
-    app.websockets.rules.rules.remove(index);
-    if app.websockets.rules.form.editing_index == Some(index) {
+    let removed = app.websockets.rules.rules.remove(index);
+    if app.websockets.rules.form.editing.as_ref() == Some(&removed.id) {
         app.websockets.rules.form = RuleForm::default();
     }
     app.websockets.rules.dirty = true;
@@ -227,7 +243,7 @@ fn rule_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
     let Some(rule) = app.websockets.rules.rules.get(i) else {
         return el();
     };
-    let selected = app.websockets.rules.form.editing_index == Some(i);
+    let selected = app.websockets.rules.form.editing.as_ref() == Some(&rule.id);
     let cols = rule_cols(&ink, size);
     let sw = Switch::new(
         format!("websockets-rule-on-{i}"),
@@ -408,7 +424,7 @@ fn form_section(app: &App, cx: &Cx, size: Size) -> El<App> {
         .on_change(|s: &mut App, _, v| s.websockets.rules.form.comment = v)
         .build(cx);
 
-    let editing = f.editing_index.is_some();
+    let editing = f.editing.is_some();
     let submit_label = if editing { "Update rule" } else { "Add rule" };
     let submit_btn = ui::button(cx, "websockets-rule-submit", submit_label, Kind::Primary)
         .on_press(|s: &mut App, _| submit_form(s))
@@ -559,4 +575,46 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                     .w_full(),
                 ),
         )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn rule(id: &str, pattern: &str) -> WsRewriteRule {
+        WsRewriteRule {
+            id: id.to_string(),
+            enabled: true,
+            direction: WsRuleDirection::Both,
+            kind: WsMatchKind::Literal,
+            pattern: pattern.to_string(),
+            replacement: String::new(),
+            comment: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_edit_lands_on_its_rule_after_a_delete_above_it() {
+        let mut rules = vec![rule("a", "alpha"), rule("b", "beta"), rule("c", "gamma")];
+        // Edit "beta", then delete "alpha" above it: the update still lands on "beta".
+        let form = RuleForm {
+            editing: Some("b".to_string()),
+            pattern: "beta2".to_string(),
+            ..RuleForm::default()
+        };
+        rules.remove(0);
+        apply_form(&mut rules, &form, || "new".to_string());
+        let patterns: Vec<&str> = rules.iter().map(|r| r.pattern.as_str()).collect();
+        assert_eq!(patterns, ["beta2", "gamma"]);
+        assert_eq!(rules[0].id, "b");
+
+        // A form that edits nothing adds a rule at the end.
+        let add = RuleForm {
+            pattern: "delta".to_string(),
+            ..RuleForm::default()
+        };
+        apply_form(&mut rules, &add, || "new".to_string());
+        assert_eq!(rules.last().map(|r| r.id.as_str()), Some("new"));
+    }
 }

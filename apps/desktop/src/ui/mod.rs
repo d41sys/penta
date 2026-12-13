@@ -101,8 +101,8 @@ pub use controls::{
     labeled_field, pill_close_button, segmented, select, tag,
 };
 pub use layout::{
-    Item, code_editor, data_w, divider, empty_state, fonts, section_header, text_w, toolbar,
-    vdivider,
+    Item, MIN_WINDOW, code_editor, data_w, divider, empty_state, fonts, section_header, text_w,
+    toolbar, vdivider,
 };
 pub use tokens::{Tokens, color, space};
 

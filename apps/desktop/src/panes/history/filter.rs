@@ -77,6 +77,16 @@ pub struct HistoryFilter {
     pub expression: String,
 }
 
+/// Why the store would reject HTTPQL `expression` (as it words it), `None` when it parses or
+/// is empty.
+pub fn expression_error(expression: &str) -> Option<String> {
+    let src = expression.trim();
+    if src.is_empty() {
+        return None;
+    }
+    penta_core::store::FilterExpr::parse(src).err()
+}
+
 /// Add `value`, or take it away when it is there; the order is kept.
 pub fn toggle_in<T: PartialEq>(items: &mut Vec<T>, value: T) {
     match items.iter().position(|v| *v == value) {

@@ -71,6 +71,16 @@ tick 100
 settle
 expect history-httpql-error text = unknown field 'stauts' at column 1; try method, host, path, url, status, length, mime, title, ext, tool, duration, params, tls, color, note, tag, bookmarked, has_note, req.headers, req.body, resp.headers, resp.body, req, resp
 expect history-count text = 48 / 48
+# A chip reloads with the expression in force; the typo still in the field keeps its reason.
+press history-chip-5xx
+tick 100
+settle
+expect history-count text = 7 / 7
+expect history-httpql-error text = unknown field 'stauts' at column 1; try method, host, path, url, status, length, mime, title, ext, tool, duration, params, tls, color, note, tag, bookmarked, has_note, req.headers, req.body, resp.headers, resp.body, req, resp
+press history-chip-5xx
+tick 100
+settle
+expect history-count text = 48 / 48
 press history-httpql-clear
 tick 100
 settle

@@ -19,7 +19,7 @@ use super::{
     Busy, Hop, Open, RACE_MAX, RACE_MIN, Restored, SAVE_DELAY, SNIPPETS, Sent, Tab, add_cookie,
     cancel, close_others, close_race, close_tab, commit_rename, copy_code, curl, duplicate_tab,
     flush, import_curl, move_tab, new_tab, probe, race, refresh_session, run_macro, save_macro,
-    select_tab, send, set_redirect, set_target, set_text, show_hop, show_send, step,
+    select_tab, send, set_redirect, set_target, set_text, show_hop, show_send, start_rename, step,
     toggle_auto_length, toggle_http2,
 };
 use crate::App;
@@ -362,7 +362,13 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, compact: bool, cx: &
                 })
                 .on_submit(|s: &mut App, _| commit_rename(s))
                 .build(cx)
-                .w(ui::text_w(tk.text.label.size, "Request name here")),
+                .w(ui::text_w(tk.text.label.size, "Request name here"))
+                // Leaving the field keeps the name typed, as Enter does.
+                .on_focus_change(|s: &mut App, inside| {
+                    if !inside {
+                        commit_rename(s);
+                    }
+                }),
         ),
         None => pill.child(ui::text::label(t, tab.name.clone()).color(if active {
             t.colors.text_strong
@@ -384,14 +390,12 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, compact: bool, cx: &
             .on_press(move |s: &mut App| close_tab(s, &id)),
         );
     }
-    let (rename_id, rename_name) = (tab.id.clone(), tab.name.clone());
+    let rename_id = tab.id.clone();
     let menu_id = tab.id.clone();
     pill = pill
         .tooltip("Double-click to rename; right-click for tab actions")
         .on_press(move |s: &mut App| select_tab(s, at))
-        .on_double_click(move |s: &mut App| {
-            s.repeater.renaming = Some((rename_id.clone(), rename_name.clone()));
-        })
+        .on_double_click_with(move |s: &mut App, act| start_rename(s, act, &rename_id))
         .on_context_menu(move |s: &mut App, ev: ContextEvent| {
             s.repeater.menu_tab = Some(menu_id.clone());
             s.repeater.tab_menu.open_at(ev.at);
@@ -407,16 +411,11 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, compact: bool, cx: &
             f(s, &id);
         })
     };
+    let rename_id = tab.id.clone();
     let items = vec![
-        item("Rename", |s, id| {
-            let name = s
-                .repeater
-                .tabs
-                .iter()
-                .find(|t| t.id == id)
-                .map(|t| t.name.clone())
-                .unwrap_or_default();
-            s.repeater.renaming = Some((id.to_string(), name));
+        MenuOption::new("Rename").on_press(move |s: &mut App, act| {
+            s.repeater.tab_menu.close();
+            start_rename(s, act, &rename_id);
         }),
         item("Duplicate", duplicate_tab),
         item("Move left", |s, id| move_tab(s, id, -1)).disabled(at == 0),
@@ -1327,10 +1326,13 @@ fn response_body(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
             Shown::Live(hop) => (response_message(hop), &hop.body),
             Shown::Empty(_) => (String::new(), &[]),
         };
-        let content = match mode {
-            1 => headers_table(&raw, &pal),
-            2 => code_lines(raw_lines(&raw), &pal),
-            3 => hex_view(&message_bytes(&raw, body), &pal),
+        let content = match (&shown, mode) {
+            // A failure is words, not a message: no view of HTTP reads it.
+            (Shown::Failed(_) | Shown::Missing(..), _) | (_, 2) => {
+                code_lines(raw_lines(&raw), &pal)
+            }
+            (_, 1) => headers_table(&raw, &pal),
+            (_, 3) => hex_view(&message_bytes(&raw, body), &pal),
             _ => code_lines(pretty_lines(&raw), &pal),
         };
         col()
@@ -1345,27 +1347,37 @@ fn response_body(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
 
 /// Numbered lines of coloured runs, as React's `CodeViewer`.
 fn code_lines(lines: Vec<Vec<Run>>, pal: &Palette) -> El<App> {
-    // One text per line, its number a leading faint run: half the elements of a number column.
+    // The number in a column of its own: a long line wraps beside it, not under it.
     let digits = lines.len().to_string().len();
+    let gutter = ui::data_w(pal.size, &"0".repeat(digits + 3));
     let mut out = col().w_full();
     for (i, runs) in lines.into_iter().enumerate() {
         let words: String = runs.iter().map(|(_, s)| s.as_str()).collect();
-        let number = span(format!("{:>digits$}   ", i + 1))
-            .mono()
-            .size(pal.size)
-            .color(pal.faint);
-        let spans = std::iter::once(number).chain(
-            runs.into_iter()
-                .map(|(k, s)| span(s).mono().size(pal.size).color(pal.color(k))),
-        );
+        let spans = runs
+            .into_iter()
+            .map(|(k, s)| span(s).mono().size(pal.size).color(pal.color(k)));
         out = out.child(
-            rich(spans)
-                .key(format!("repeater-response-line-{}", i + 1))
-                .label(words)
-                .wrap(true)
-                .break_words(true)
-                .selectable()
-                .w_full(),
+            row()
+                .w_full()
+                .align(Align::Start)
+                .child(
+                    text(format!("{:>digits$}", i + 1))
+                        .family(Family::Mono)
+                        .font_size(pal.size)
+                        .color(pal.faint)
+                        .w(gutter)
+                        .shrink(0.0),
+                )
+                .child(
+                    rich(spans)
+                        .key(format!("repeater-response-line-{}", i + 1))
+                        .label(words)
+                        .wrap(true)
+                        .break_words(true)
+                        .selectable()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
         );
     }
     out
@@ -1427,11 +1439,13 @@ fn headers_table(raw: &str, pal: &Palette) -> El<App> {
     out
 }
 
+/// The dump at its own width, scrolling sideways where the region is narrower: a cut line
+/// would hide bytes.
 fn hex_view(bytes: &[u8], pal: &Palette) -> El<App> {
     let lines = hex_lines(bytes);
-    let mut out = col().w_full().gap(space::XXS);
+    let mut dump = col().gap(space::XXS);
     for (i, l) in lines.into_iter().enumerate() {
-        out = out.child(
+        dump = dump.child(
             text(l.clone())
                 .key(format!("repeater-response-line-{}", i + 1))
                 .label(l)
@@ -1439,9 +1453,14 @@ fn hex_view(bytes: &[u8], pal: &Palette) -> El<App> {
                 .font_size(pal.size)
                 .color(pal.body)
                 .max_lines(1)
+                .shrink(0.0)
                 .selectable(),
         );
     }
+    let mut out = col()
+        .w_full()
+        .gap(space::XXS)
+        .child(row().key("repeater-hex").w_full().scroll_x().child(dump));
     if bytes.len() > super::message::MAX_HEX_BYTES {
         out = out.child(
             text(format!(
@@ -1494,21 +1513,20 @@ fn curl_dialog(command: &str, cx: &Cx) -> [El<App>; 2] {
                 );
             }
             let req = &import.request;
+            let summary = format!(
+                "{} {} · {} headers · {} byte body",
+                req.method,
+                req.url,
+                req.headers.len(),
+                req.body.len()
+            );
             dialog = dialog.child(
-                ui::text::data_muted(
-                    t,
-                    format!(
-                        "{} {} · {} headers · {} byte body",
-                        req.method,
-                        req.url,
-                        req.headers.len(),
-                        req.body.len()
-                    ),
-                )
-                .key("repeater-curl-summary")
-                .max_lines(3)
-                .wrap(true)
-                .break_words(true),
+                ui::text::data_muted(t, summary.clone())
+                    .key("repeater-curl-summary")
+                    .max_lines(3)
+                    .wrap(true)
+                    .break_words(true)
+                    .tooltip(summary),
             );
             true
         }

@@ -143,3 +143,83 @@ press shell-tab-1
 tick 100
 settle
 snapshot shell-split-dark
+
+# Many tabs: the strip scrolls, and the active tab stays in view as the window narrows and
+# widens again; the tabs the strip's edges cut fade out there.
+dark off
+size 1512 949
+settle
+key k cmd
+tick 100
+type Site Map
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type WebSockets
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Intruder
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Decoder
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Comparer
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Sequencer
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Logger
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Organizer
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Notes
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Collaborator
+tick 100
+key Enter
+tick 200
+settle
+size 900 600
+settle
+expect shell-tab-scroll scroll_x > 800
+press shell-tab-1
+tick 100
+settle
+expect shell-tab-scroll scroll_x = 0
+size 1512 949
+settle
+expect shell-tab-scroll scroll_x = 0
+size 900 600
+settle
+expect shell-tab-scroll scroll_x = 0

@@ -257,7 +257,19 @@ impl IssueRow {
     }
 }
 
-/// Build joined [`IssueRow`] items from the workspace store, mirroring `issues_cmds::list_issues`.
+/// Where a severity sorts: critical first, anything off the scale with info, last.
+pub fn severity_rank(severity: &str) -> u8 {
+    match severity.trim().to_ascii_lowercase().as_str() {
+        "critical" | "crit" => 0,
+        "high" => 1,
+        "medium" | "med" => 2,
+        "low" => 3,
+        _ => 4,
+    }
+}
+
+/// Build joined [`IssueRow`] items from the workspace store, mirroring `issues_cmds::list_issues`,
+/// most severe first (the store's order kept within a severity).
 pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> {
     let findings = store.list_findings().map_err(|e| e.to_string())?;
     let mut triages: HashMap<String, FindingTriageRecord> = store
@@ -288,7 +300,7 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
     }
     let mut locations: BTreeMap<i64, Option<(String, String)>> = BTreeMap::new();
 
-    findings
+    let mut rows = findings
         .into_iter()
         .map(|finding| {
             let location = match finding.traffic_id {
@@ -363,7 +375,9 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 cvss_vector: cvss.vector,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    rows.sort_by_key(|row| severity_rank(&row.finding.severity));
+    Ok(rows)
 }
 
 /// Filter issue rows by severity, triage state, and search text.
@@ -654,8 +668,12 @@ pub fn render_redacted_export(
     let enriched = enrich_findings(&findings, &triages, &evidence);
     let rendered = match format {
         ExportFormat::Html => {
-            let coverage = store.list_coverage_entries().unwrap_or_default();
-            let passive = store.list_passive_alerts(500).unwrap_or_default();
+            let coverage = store
+                .list_coverage_entries()
+                .map_err(|e| format!("list coverage entries: {e}"))?;
+            let passive = store
+                .list_passive_alerts(500)
+                .map_err(|e| format!("list passive alerts: {e}"))?;
             export_executive_report_html(workspace_name, &enriched, &coverage, &passive)
         }
         ExportFormat::Markdown => export_findings_markdown(&enriched),

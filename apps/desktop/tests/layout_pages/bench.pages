@@ -1,0 +1,43 @@
+== validate-spec
+press bench-validate-spec
+tick 100
+settle
+== replay-run
+press bench-run-replay
+tick 300
+settle
+== paired
+press bench-tabs:1
+tick 100
+settle
+== paired-run
+press bench-run-compare
+tick 300
+settle
+== paired-regressed
+press bench-load-regressed-pair
+tick 100
+settle
+press bench-run-compare
+tick 300
+settle
+== gate-run
+press bench-gate-eval-btn
+tick 300
+settle
+== inspect
+press bench-tabs:2
+tick 100
+settle
+== inspect-tamper
+press bench-inspect-tamper-sim
+tick 100
+settle
+== inspect-export
+press bench-inspect-export
+tick 100
+settle
+== inspect-import
+press bench-inspect-import
+tick 100
+settle

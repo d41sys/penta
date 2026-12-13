@@ -13,9 +13,9 @@ use std::path::{Component, Path, PathBuf};
 use penta_agent::{
     KnowledgeEntry, PlaybookSkill, list_playbook_skills, save_playbook_skill, search_knowledge,
 };
-use penta_policy::WorkspaceRoot;
+use penta_policy::{FsConfinementError, WorkspaceRoot};
 use weft::kit::{Banner, Mdx, MenuOption, Textarea, Tone};
-use weft::md::Markdown;
+use weft::md::{CodeHeader, Markdown, MdStyle, Quote, TableRules};
 use weft::{Act, Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
 
 use crate::App;
@@ -212,15 +212,30 @@ pub fn validate_workspace_file_size(byte_len: usize) -> Result<(), String> {
 }
 
 /// Read a confined text file strictly through `penta_policy::WorkspaceRoot` with 4 MiB cap.
+/// `None` when the file does not exist; every other failure is an error.
 pub fn read_confined_workspace_file(
     workspace_dir: &Path,
     rel_path: &str,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let clean = validate_workspace_user_rel_path(rel_path)?;
     let root = WorkspaceRoot::open(workspace_dir).map_err(|e| e.to_string())?;
-    let text = root.read_to_string(&clean).map_err(|e| e.to_string())?;
+    let text = match root.read_to_string(&clean) {
+        Ok(text) => text,
+        Err(FsConfinementError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     validate_workspace_file_size(text.len())?;
-    Ok(text)
+    Ok(Some(text))
+}
+
+/// Create an empty confined file; refuses a path that already holds a file.
+pub fn create_confined_workspace_file(workspace_dir: &Path, rel_path: &str) -> Result<(), String> {
+    if read_confined_workspace_file(workspace_dir, rel_path)?.is_some() {
+        return Err(format!("'{rel_path}' already exists."));
+    }
+    write_confined_workspace_file(workspace_dir, rel_path, "")
 }
 
 /// Write a confined text file strictly through `penta_policy::WorkspaceRoot` with 4 MiB cap.
@@ -431,17 +446,34 @@ fn notes_prose() -> weft::Prose {
     p.quote_pad_y = space::MD;
     p.code_pad_x = space::MD;
     p.code_pad_y = space::MD;
-    p.cell_pad = weft::Edges::xy(space::SM, space::XS);
+    // A table is a grid: its first column's words sit on the inset, `inset` between columns.
+    p.cell_pad = weft::Edges {
+        top: space::XS,
+        right: space::LG,
+        bottom: space::XS,
+        left: 0.0,
+    };
     p
 }
 
-fn new_markdown_doc(key: &str, source: &str) -> Markdown<App> {
+/// How rendered Markdown draws inside an island: a table is ruled under its head only (no
+/// outer border round a grid) and a block of code is a tinted well with no frame of its own.
+const MD_STYLE: MdStyle = MdStyle {
+    quote: Quote::Bar,
+    code_border: false,
+    code_header: CodeHeader::Always,
+    table_rules: TableRules::HeadLine,
+};
+
+/// A Markdown document drawn on the app's type scale; Tools' guides use it too.
+pub(crate) fn new_markdown_doc(key: &str, source: &str) -> Markdown<App> {
     let clean = ui::text::sanitize_display(source);
     let mut md = Mdx::<App>::kit().apply(
         Markdown::new()
             .key(key)
             .wrap_code(true)
             .prose(notes_prose())
+            .style(MD_STYLE)
             .ease(false),
     );
     md.set(&clean);
@@ -457,6 +489,9 @@ pub struct State {
     // Engagement Notes
     notes_text: String,
     notes_dirty: bool,
+    /// Why Save is refused: notes.md has not been read yet, or could not be read, so the
+    /// editor holds the template rather than the file.
+    notes_save_block: Option<String>,
     notes_saving: bool,
     notes_status: String,
     notes_mode: EditorMode,
@@ -466,7 +501,16 @@ pub struct State {
     selected_file: Option<String>,
     file_content: String,
     file_dirty: bool,
+    /// The open file's last read or write failure. Listing the files never clears it.
     file_error: Option<String>,
+    /// Why Save File is refused: the open file's read is still in flight or failed, so the
+    /// editor does not hold its text.
+    file_save_block: Option<String>,
+    /// Listing the workspace files failed.
+    list_error: Option<String>,
+    /// The file the operator was warned about leaving unsaved edits for; choosing it again
+    /// discards them. Any edit or save disarms it.
+    discard_armed_for: Option<String>,
     new_file_name: String,
     // Knowledge Base
     kb_query: String,
@@ -502,6 +546,7 @@ impl Default for State {
             open: None,
             notes_text,
             notes_dirty: false,
+            notes_save_block: Some("notes.md has not been read yet.".to_string()),
             notes_saving: false,
             notes_status: "Not saved yet".to_string(),
             notes_mode: EditorMode::Split,
@@ -511,6 +556,9 @@ impl Default for State {
             file_content: String::new(),
             file_dirty: false,
             file_error: None,
+            file_save_block: None,
+            list_error: None,
+            discard_armed_for: None,
             new_file_name: String::new(),
             kb_query: String::new(),
             kb_framework: "all".to_string(),
@@ -549,15 +597,24 @@ fn load_engagement_notes(app: &mut App) {
                 .map_err(|e| e.to_string())?
         },
         |app, _, res| match res {
-            Ok(content) => {
+            Ok(Some(content)) => {
                 app.notes.notes_text = ui::text::sanitize_display(content);
                 app.notes.notes_md.set(&app.notes.notes_text);
                 app.notes.notes_dirty = false;
+                app.notes.notes_save_block = None;
                 app.notes.notes_status = "Loaded notes.md".to_string();
             }
-            Err(_) => {
+            Ok(None) => {
                 // Keep default template when notes.md does not exist yet.
+                app.notes.notes_save_block = None;
                 app.notes.notes_status = "New notes.md (unsaved)".to_string();
+            }
+            Err(err) => {
+                // The file exists but cannot be read: saving would replace it with the template.
+                let msg = format!("Could not read notes.md: {err}");
+                app.notes.notes_save_block = Some(msg.clone());
+                app.notes.notes_status = msg.clone();
+                app.toast(Tone::Danger, msg);
             }
         },
     );
@@ -565,6 +622,10 @@ fn load_engagement_notes(app: &mut App) {
 
 fn save_engagement_notes(app: &mut App) {
     if app.notes.notes_saving {
+        return;
+    }
+    if let Some(block) = app.notes.notes_save_block.clone() {
+        app.toast(Tone::Danger, format!("Not saved. {block}"));
         return;
     }
     let Some(host) = app.host.clone() else {
@@ -612,22 +673,114 @@ fn refresh_workspace_files(app: &mut App) {
                 .await
                 .map_err(|e| e.to_string())?
         },
-        |app, _, res| match res {
-            Ok(list) => {
-                app.notes.files = list;
-                app.notes.file_error = None;
-            }
-            Err(err) => {
-                app.notes.file_error = Some(err);
-            }
-        },
+        |app, _, res| apply_file_list(&mut app.notes, res),
     );
+}
+
+fn apply_file_list(st: &mut State, res: Result<Vec<WorkspaceFileEntry>, String>) {
+    match res {
+        Ok(list) => {
+            st.files = list;
+            st.list_error = None;
+        }
+        Err(err) => st.list_error = Some(err),
+    }
+}
+
+/// What choosing `target` in the file list (or creating it) does.
+#[derive(Debug, PartialEq)]
+enum Leave {
+    /// Open the target.
+    Go,
+    /// The target is the open file and it has unsaved edits: keep them, do nothing.
+    Stay,
+    /// Warn about the unsaved edits; choosing the same target again discards them.
+    Warn(String),
+}
+
+/// Whether the open file may be left for `target`. With unsaved edits the first attempt warns
+/// and arms a discard for that target; the same choice again discards them.
+fn leave_file(st: &mut State, target: &str) -> Leave {
+    let open = st.selected_file.as_deref().unwrap_or_default();
+    if open == target && st.file_dirty {
+        return Leave::Stay;
+    }
+    if !st.file_dirty || open == target || st.discard_armed_for.as_deref() == Some(target) {
+        st.discard_armed_for = None;
+        return Leave::Go;
+    }
+    let warning = format!(
+        "'{open}' has unsaved changes. Save File first, or choose '{target}' again to discard them."
+    );
+    st.discard_armed_for = Some(target.to_string());
+    Leave::Warn(warning)
+}
+
+/// The operator changed the open file's text: a warning given before no longer covers it.
+fn edit_file(st: &mut State, text: String) {
+    st.file_content = ui::text::sanitize_display(text);
+    st.file_dirty = true;
+    st.discard_armed_for = None;
+}
+
+/// The open file was written.
+fn file_saved(st: &mut State) {
+    st.file_dirty = false;
+    st.file_error = None;
+    st.discard_armed_for = None;
+}
+
+/// The editor now shows `rel_path`, whose text is still being read.
+fn begin_file_read(st: &mut State, rel_path: &str) {
+    if st.selected_file.as_deref() != Some(rel_path) {
+        // Until the read lands, the editor must not hold the previous file's text under this
+        // path: a save would write it here.
+        st.file_content.clear();
+        st.file_dirty = false;
+        st.selected_file = Some(rel_path.to_string());
+    }
+    st.file_error = None;
+    st.file_save_block = Some(format!("'{rel_path}' is still being read."));
+}
+
+/// Applies the read of `rel_path`. Returns whether the file list is stale.
+fn apply_file_read(st: &mut State, rel_path: &str, res: Result<Option<String>, String>) -> bool {
+    if st.selected_file.as_deref() != Some(rel_path) {
+        return false;
+    }
+    match res {
+        Ok(Some(content)) => {
+            st.file_content = ui::text::sanitize_display(content);
+            st.file_dirty = false;
+            st.file_error = None;
+            st.file_save_block = None;
+            false
+        }
+        Ok(None) => {
+            // Gone: an empty editor saved here only recreates it.
+            st.file_error = Some(format!("'{rel_path}' no longer exists."));
+            st.file_save_block = None;
+            true
+        }
+        Err(err) => {
+            st.file_save_block = Some(format!("'{rel_path}' could not be read: {err}"));
+            st.file_error = Some(err);
+            false
+        }
+    }
 }
 
 fn open_workspace_file(app: &mut App, rel_path: String) {
     let Some(host) = app.host.clone() else { return };
-    app.notes.selected_file = Some(rel_path.clone());
-    app.notes.file_error = None;
+    match leave_file(&mut app.notes, &rel_path) {
+        Leave::Go => {}
+        Leave::Stay => return,
+        Leave::Warn(warning) => {
+            app.toast(Tone::Warning, warning);
+            return;
+        }
+    }
+    begin_file_read(&mut app.notes, &rel_path);
     let ws = host.workspace_dir.clone();
     let path_for_read = rel_path.clone();
     app.spawn(
@@ -637,18 +790,8 @@ fn open_workspace_file(app: &mut App, rel_path: String) {
                 .map_err(|e| e.to_string())?
         },
         move |app, _, res| {
-            if app.notes.selected_file.as_deref() != Some(rel_path.as_str()) {
-                return;
-            }
-            match res {
-                Ok(content) => {
-                    app.notes.file_content = ui::text::sanitize_display(content);
-                    app.notes.file_dirty = false;
-                    app.notes.file_error = None;
-                }
-                Err(err) => {
-                    app.notes.file_error = Some(err);
-                }
+            if apply_file_read(&mut app.notes, &rel_path, res) {
+                refresh_workspace_files(app);
             }
         },
     );
@@ -662,11 +805,19 @@ fn create_workspace_file(app: &mut App) {
         return;
     }
     let Some(host) = app.host.clone() else { return };
+    match leave_file(&mut app.notes, &name) {
+        Leave::Go => {}
+        Leave::Stay => return,
+        Leave::Warn(warning) => {
+            app.toast(Tone::Warning, warning);
+            return;
+        }
+    }
     let ws = host.workspace_dir.clone();
     let name_clone = name.clone();
     app.spawn(
         async move {
-            tokio::task::spawn_blocking(move || write_confined_workspace_file(&ws, &name_clone, ""))
+            tokio::task::spawn_blocking(move || create_confined_workspace_file(&ws, &name_clone))
                 .await
                 .map_err(|e| e.to_string())?
         },
@@ -677,6 +828,8 @@ fn create_workspace_file(app: &mut App) {
                 app.notes.file_content.clear();
                 app.notes.file_dirty = false;
                 app.notes.file_error = None;
+                app.notes.file_save_block = None;
+                app.notes.discard_armed_for = None;
                 app.toast(Tone::Success, format!("Created workspace file '{name}'."));
                 refresh_workspace_files(app);
             }
@@ -693,6 +846,10 @@ fn save_selected_workspace_file(app: &mut App) {
         return;
     };
     let Some(host) = app.host.clone() else { return };
+    if let Some(block) = app.notes.file_save_block.clone() {
+        app.toast(Tone::Danger, format!("Not saved. {block}"));
+        return;
+    }
     let content = app.notes.file_content.clone();
     if let Err(err) = validate_workspace_file_size(content.len()) {
         app.notes.file_error = Some(err.clone());
@@ -711,8 +868,9 @@ fn save_selected_workspace_file(app: &mut App) {
         },
         move |app, _, res| match res {
             Ok(()) => {
-                app.notes.file_dirty = false;
-                app.notes.file_error = None;
+                if app.notes.selected_file.as_deref() == Some(rel_path.as_str()) {
+                    file_saved(&mut app.notes);
+                }
                 app.toast(Tone::Success, format!("Saved '{rel_path}'."));
                 if rel_path == NOTES_FILE_PATH {
                     load_engagement_notes(app);
@@ -738,13 +896,19 @@ fn delete_workspace_file(app: &mut App, rel_path: String) {
                 .map_err(|e| e.to_string())?
         },
         move |app, _, res| match res {
-            Ok(_) => {
+            Ok(deleted) => {
                 if app.notes.selected_file.as_deref() == Some(rel_path.as_str()) {
                     app.notes.selected_file = None;
                     app.notes.file_content.clear();
                     app.notes.file_dirty = false;
+                    app.notes.file_save_block = None;
+                    app.notes.discard_armed_for = None;
                 }
-                app.toast(Tone::Neutral, format!("Deleted '{rel_path}'."));
+                if deleted {
+                    app.toast(Tone::Neutral, format!("Deleted '{rel_path}'."));
+                } else {
+                    app.toast(Tone::Warning, format!("'{rel_path}' was already gone."));
+                }
                 refresh_workspace_files(app);
             }
             Err(err) => {
@@ -950,7 +1114,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             };
             let save_btn = ui::button(cx, "notes-save", save_label, Kind::Primary)
                 .icon(Builtin::Check)
-                .disabled(app.notes.notes_saving)
+                .disabled(app.notes.notes_saving || app.notes.notes_save_block.is_some())
                 .on_press(|s: &mut App, _| save_engagement_notes(s))
                 .build(cx);
             tb = tb
@@ -1224,6 +1388,16 @@ fn view_workspace_files(app: &App, cx: &Cx, size: Size) -> El<App> {
             "Workspace Files",
             [ui::text::caption(t, format!("{} files", st.files.len()))],
         ))
+        .children(st.list_error.as_ref().map(|err| {
+            col().pad_xy(tk.inset, space::SM).child(
+                Banner::callout(
+                    "notes-files-list-err",
+                    Tone::Danger,
+                    format!("Could not list workspace files: {err}"),
+                )
+                .build(cx),
+            )
+        }))
         .child(left_scroll);
 
     let right_pane = match &st.selected_file {
@@ -1245,6 +1419,7 @@ fn view_workspace_files(app: &App, cx: &Cx, size: Size) -> El<App> {
                         Kind::Primary,
                     )
                     .icon(Builtin::Check)
+                    .disabled(st.file_save_block.is_some())
                     .on_press(|s: &mut App, _| save_selected_workspace_file(s))
                     .build(cx)],
                 ));
@@ -1267,10 +1442,7 @@ fn view_workspace_files(app: &App, cx: &Cx, size: Size) -> El<App> {
                             st.file_content.clone(),
                         )
                         .min_height(260.0)
-                        .on_change(|s: &mut App, _, v| {
-                            s.notes.file_content = ui::text::sanitize_display(v);
-                            s.notes.file_dirty = true;
-                        })
+                        .on_change(|s: &mut App, _, v| edit_file(&mut s.notes, v))
                         .build(cx)
                         .grow(1.0),
                     ),
@@ -1883,9 +2055,29 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let payload = "# Engagement\n\n- Tested `/api/invoices/101`\n";
+        assert_eq!(
+            read_confined_workspace_file(dir.path(), NOTES_FILE_PATH)?,
+            None
+        );
         write_confined_workspace_file(dir.path(), NOTES_FILE_PATH, payload)?;
         let read_back = read_confined_workspace_file(dir.path(), NOTES_FILE_PATH)?;
-        assert_eq!(read_back, payload);
+        assert_eq!(read_back.as_deref(), Some(payload));
+
+        // Creating a file over an existing one is refused and leaves its content alone.
+        assert!(create_confined_workspace_file(dir.path(), NOTES_FILE_PATH).is_err());
+        let kept = read_confined_workspace_file(dir.path(), NOTES_FILE_PATH)?;
+        assert_eq!(kept.as_deref(), Some(payload));
+        create_confined_workspace_file(dir.path(), "fresh.md")?;
+        assert_eq!(
+            read_confined_workspace_file(dir.path(), "fresh.md")?.as_deref(),
+            Some("")
+        );
+        std::fs::remove_file(dir.path().join("fresh.md"))?;
+
+        // A file that exists but cannot be read is an error, never "absent".
+        std::fs::write(dir.path().join("bin.dat"), [0xff_u8, 0xfe, 0x00])?;
+        assert!(read_confined_workspace_file(dir.path(), "bin.dat").is_err());
+        std::fs::remove_file(dir.path().join("bin.dat"))?;
 
         // Reserved files created on disk must never appear in confined listings
         std::fs::write(dir.path().join("penta.yaml"), "apiVersion: penta/v1\n")?;
@@ -1906,6 +2098,86 @@ mod tests {
         assert!(delete_confined_workspace_file(dir.path(), "notes.md")?);
         assert!(list_confined_workspace_files(dir.path())?.is_empty());
         Ok(())
+    }
+
+    fn is_warn(leave: Leave) -> bool {
+        matches!(leave, Leave::Warn(_))
+    }
+
+    #[test]
+    fn leaving_a_file_with_unsaved_edits_warns_once_then_discards() {
+        let mut st = State {
+            selected_file: Some("a.md".to_string()),
+            file_dirty: true,
+            ..State::default()
+        };
+        // First choice of another file warns; the same choice again goes through.
+        assert!(is_warn(leave_file(&mut st, "b.md")));
+        assert_eq!(leave_file(&mut st, "b.md"), Leave::Go);
+        // A different target after the warning warns again.
+        assert!(is_warn(leave_file(&mut st, "c.md")));
+        assert!(is_warn(leave_file(&mut st, "b.md")));
+        // Leaving a clean file never warns.
+        st.file_dirty = false;
+        assert_eq!(leave_file(&mut st, "c.md"), Leave::Go);
+    }
+
+    #[test]
+    fn choosing_the_open_file_keeps_its_unsaved_edits() {
+        let mut st = State {
+            selected_file: Some("a.md".to_string()),
+            file_content: "edited".to_string(),
+            file_dirty: true,
+            ..State::default()
+        };
+        assert_eq!(leave_file(&mut st, "a.md"), Leave::Stay);
+        assert_eq!(st.file_content, "edited");
+        assert!(st.file_dirty);
+    }
+
+    #[test]
+    fn a_save_or_an_edit_disarms_a_discard_warning() {
+        let mut st = State {
+            selected_file: Some("a.md".to_string()),
+            ..State::default()
+        };
+        edit_file(&mut st, "one".to_string());
+        assert!(is_warn(leave_file(&mut st, "b.md")));
+        file_saved(&mut st);
+        edit_file(&mut st, "two".to_string());
+        assert!(is_warn(leave_file(&mut st, "b.md")));
+        // An edit after the warning also needs a fresh warning.
+        edit_file(&mut st, "three".to_string());
+        assert!(is_warn(leave_file(&mut st, "b.md")));
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_cannot_be_saved_over() {
+        let mut st = State::default();
+        begin_file_read(&mut st, "big.log");
+        assert!(st.file_save_block.is_some(), "save refused while reading");
+        apply_file_read(&mut st, "big.log", Err("too large".to_string()));
+        assert!(
+            st.file_save_block.is_some(),
+            "save refused after a failed read"
+        );
+        begin_file_read(&mut st, "ok.md");
+        apply_file_read(&mut st, "ok.md", Ok(Some("text".to_string())));
+        assert_eq!(st.file_save_block, None);
+        // notes.md is refused until its read lands.
+        assert!(State::default().notes_save_block.is_some());
+    }
+
+    #[test]
+    fn a_missing_file_message_survives_the_list_refresh() {
+        let mut st = State::default();
+        begin_file_read(&mut st, "gone.md");
+        assert!(apply_file_read(&mut st, "gone.md", Ok(None)));
+        apply_file_list(&mut st, Ok(Vec::new()));
+        assert_eq!(
+            st.file_error.as_deref(),
+            Some("'gone.md' no longer exists.")
+        );
     }
 
     #[test]

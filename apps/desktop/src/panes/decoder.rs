@@ -326,6 +326,41 @@ pub fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// How much of the pipeline's output, and of each step's, is drawn; Copy and "Use as input"
+/// take all of it.
+const MAX_OUTPUT_PREVIEW_BYTES: usize = 64 * 1024;
+const MAX_STEP_PREVIEW_BYTES: usize = 4 * 1024;
+
+/// At most the first `max` bytes of `bytes` as `view` shows them (text ends on a whole
+/// character), and how many bytes that is.
+pub fn preview_text(bytes: &[u8], view: ByteView, max: usize) -> (String, usize) {
+    let mut head = &bytes[..bytes.len().min(max)];
+    if head.len() < bytes.len()
+        && view == ByteView::Text
+        && let Err(e) = std::str::from_utf8(head)
+        && e.error_len().is_none()
+    {
+        head = &head[..e.valid_up_to()];
+    }
+    (render_bytes(head, view), head.len())
+}
+
+fn cut_note(t: &weft::Theme, shown: usize, total: usize) -> El<App> {
+    ui::text::caption(t, format!("Showing the first {shown} of {total} B."))
+}
+
+/// The input's size in bytes: in the hex view, the bytes the digits stand for, not the digits.
+fn input_size_label(d: &State) -> String {
+    let len = match d.input_view {
+        ByteView::Text => Ok(d.input.len()),
+        ByteView::Hex => parse_hex_bytes(&d.input).map(|b| b.len()),
+    };
+    match len {
+        Ok(n) => format!("{n} B"),
+        Err(_) => "invalid hex".to_string(),
+    }
+}
+
 pub fn render_bytes(bytes: &[u8], view: ByteView) -> String {
     match view {
         ByteView::Text => String::from_utf8_lossy(bytes).into_owned(),
@@ -856,7 +891,7 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
     let d = &app.decoder;
     let out_view = d.effective_output_view();
     let out_bytes = &d.pipeline_result.final_output.0;
-    let out_text = render_bytes(out_bytes, out_view);
+    let (out_text, out_shown) = preview_text(out_bytes, out_view, MAX_OUTPUT_PREVIEW_BYTES);
 
     let input_toggle = ui::segmented("decoder-input-view", "Input format", ["Text", "Hex"])
         .selected(Some(usize::from(d.input_view == ByteView::Hex)))
@@ -885,7 +920,7 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
             "decoder-input-head",
             "Input",
             [
-                ui::tag(cx, format!("{} B", d.input.len()), Tone::Neutral),
+                ui::tag(cx, input_size_label(d), Tone::Neutral),
                 input_toggle,
             ],
         ))
@@ -926,8 +961,6 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
         )
         .build(cx);
 
-    let copy_text = out_text.clone();
-    let use_bytes = out_bytes.clone();
     let output_region = col()
         .key("decoder-output-region")
         .w_full()
@@ -940,13 +973,20 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
                 output_toggle,
                 ui::button(cx, "decoder-use-output", "Use as input", Kind::Ghost)
                     .disabled(out_bytes.is_empty())
-                    .on_press(move |s: &mut App, _| use_bytes_as_input(s, use_bytes.clone()))
+                    .on_press(|s: &mut App, _| {
+                        let bytes = s.decoder.pipeline_result.final_output.0.clone();
+                        use_bytes_as_input(s, bytes);
+                    })
                     .build(cx),
                 ui::button(cx, "decoder-copy-output", "Copy", Kind::Quiet)
                     .icon(Builtin::Copy)
-                    .disabled(copy_text.is_empty())
-                    .on_press(move |s: &mut App, act| {
-                        act.copy(copy_text.clone());
+                    .disabled(out_bytes.is_empty())
+                    .on_press(|s: &mut App, act| {
+                        let d = &s.decoder;
+                        act.copy(render_bytes(
+                            &d.pipeline_result.final_output.0,
+                            d.effective_output_view(),
+                        ));
                         s.toast(Tone::Neutral, "Copied decoder output.");
                     })
                     .build(cx),
@@ -955,6 +995,7 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
         .child(
             col()
                 .key("decoder-output-well")
+                .gap(space::SM)
                 .w_full()
                 .h(140.0)
                 .scroll_y()
@@ -972,7 +1013,10 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
                         .break_words(true)
                         .selectable()
                         .w_full()
-                }),
+                })
+                .children(
+                    (out_shown < out_bytes.len()).then(|| cut_note(t, out_shown, out_bytes.len())),
+                ),
         );
 
     let io_pair = if size == Size::Compact {
@@ -1014,48 +1058,47 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
         );
     }
 
-    // Active transform chain chips
-    let mut chain_bar = wrap_row()
-        .key("decoder-step-chain")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.gap)
-        .align(Align::Center);
+    // The transform chain: one row per step, its name on the inset and its remove at the end.
+    let mut chain_bar = col().key("decoder-step-chain").w_full().shrink(0.0);
 
     if d.steps.is_empty() {
-        chain_bar = chain_bar.child(ui::text::label(
-            t,
-            "No transform steps in chain — add a step or click Smart Decode.",
+        chain_bar = chain_bar.child(row().w_full().pad_xy(tk.inset, tk.block).child(
+            ui::text::label(
+                t,
+                "No transform steps in chain — add a step or click Smart Decode.",
+            ),
         ));
     } else {
         for (idx, step) in d.steps.iter().enumerate() {
             let label = format!("{}. {}", idx + 1, step.label());
-            let close_sz = tk.chrome_h - 2.0 * space::XS;
+            if idx > 0 {
+                chain_bar = chain_bar.child(ui::divider(t));
+            }
             chain_bar = chain_bar.child(
                 row()
                     .key(format!("decoder-chain-chip-{idx}"))
-                    .h(tk.chrome_h)
-                    .pad_edges(weft::Edges {
-                        top: 0.0,
-                        right: space::XS,
-                        bottom: 0.0,
-                        left: space::SM,
-                    })
-                    .gap(space::XS)
-                    .radius(tk.radius.control)
-                    .fill(ui::color::selection(t))
+                    .w_full()
+                    .h(tk.control_h + 2.0 * space::XS)
+                    .pad_xy(tk.inset, 0.0)
+                    .gap(tk.gap)
                     .align(Align::Center)
-                    .child(ui::text::label(t, label).color(t.colors.text_strong))
                     .child(
-                        ui::pill_close_button(
+                        ui::text::body(t, label.clone())
+                            .max_lines(1)
+                            .tooltip(label)
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        ui::icon_button(
                             cx,
                             &format!("decoder-remove-step-{idx}"),
                             &format!("Remove step {}", idx + 1),
-                            close_sz,
                             Builtin::Close,
                         )
-                        .on_press(move |s: &mut App| remove_step(s, idx)),
+                        .on_press(move |s: &mut App, _| remove_step(s, idx))
+                        .build(cx),
                     ),
             );
         }
@@ -1090,12 +1133,12 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
             let idx = st.step_index;
             let bytes = &st.output.0;
             let sview = d.step_view(idx, bytes);
-            let rendered = render_bytes(bytes, sview);
-            let use_step_bytes = bytes.clone();
             let title = format!("Step {}: {}", idx + 1, st.label);
 
             let mut head_row = row()
                 .w_full()
+                .h(tk.control_h + 2.0 * space::XS)
+                .pad_xy(tk.inset, 0.0)
                 .gap(tk.gap)
                 .align(Align::Center)
                 .child(
@@ -1139,32 +1182,56 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
                         "Use as input",
                         Kind::Ghost,
                     )
-                    .on_press(move |s: &mut App, _| use_bytes_as_input(s, use_step_bytes.clone()))
+                    .on_press(move |s: &mut App, _| {
+                        let bytes = s
+                            .decoder
+                            .pipeline_result
+                            .steps
+                            .iter()
+                            .find(|st| st.step_index == idx)
+                            .map(|st| st.output.0.clone());
+                        if let Some(bytes) = bytes {
+                            use_bytes_as_input(s, bytes);
+                        }
+                    })
                     .build(cx),
                 );
             }
 
-            let preview_el = if let Some(err) = &st.error {
-                text(err.clone())
-                    .family(Family::Mono)
-                    .font_size(ui::text::data_size(t))
-                    .line_height(tk.text.label.line)
-                    .color(t.colors.danger)
-                    .wrap(true)
-                    .break_words(true)
-                    .w_full()
+            let mut preview = col()
+                .w_full()
+                .pad_xy(tk.inset, tk.block)
+                .gap(space::SM)
+                .fill(ui::color::well(t));
+            if let Some(err) = &st.error {
+                preview = preview.child(
+                    text(err.clone())
+                        .family(Family::Mono)
+                        .font_size(ui::text::data_size(t))
+                        .line_height(tk.text.label.line)
+                        .color(t.colors.danger)
+                        .wrap(true)
+                        .break_words(true)
+                        .w_full(),
+                );
             } else {
-                let clipped: String = rendered.chars().take(4096).collect();
-                text(clipped)
-                    .family(Family::Mono)
-                    .font_size(ui::text::data_size(t))
-                    .line_height(tk.text.label.line)
-                    .color(t.colors.text_muted)
-                    .wrap(true)
-                    .break_words(true)
-                    .selectable()
-                    .w_full()
-            };
+                let (shown, shown_len) = preview_text(bytes, sview, MAX_STEP_PREVIEW_BYTES);
+                preview = preview
+                    .child(
+                        text(shown)
+                            .family(Family::Mono)
+                            .font_size(ui::text::data_size(t))
+                            .line_height(tk.text.label.line)
+                            .color(t.colors.text_muted)
+                            .wrap(true)
+                            .break_words(true)
+                            .selectable()
+                            .w_full(),
+                    )
+                    .children(
+                        (shown_len < bytes.len()).then(|| cut_note(t, shown_len, bytes.len())),
+                    );
+            }
 
             content = content
                 .child(
@@ -1172,17 +1239,8 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
                         .key(format!("decoder-trace-step-{idx}"))
                         .w_full()
                         .shrink(0.0)
-                        .pad_xy(tk.inset, tk.block)
-                        .gap(space::SM)
                         .child(head_row)
-                        .child(
-                            col()
-                                .w_full()
-                                .pad_xy(space::MD, space::SM)
-                                .fill(ui::color::well(t))
-                                .radius(tk.radius.control)
-                                .child(preview_el),
-                        ),
+                        .child(preview),
                 )
                 .child(ui::divider(t));
         }
@@ -1710,7 +1768,7 @@ fn jwt_forge_section(app: &App, size: Size, cx: &Cx) -> El<App> {
                     row()
                         .key(format!("decoder-jwt-variant-{i}"))
                         .w_full()
-                        .pad_xy(space::SM, space::SM)
+                        .pad_xy(0.0, space::SM)
                         .gap(tk.gap)
                         .align(Align::Center)
                         .child(
@@ -1931,7 +1989,6 @@ fn jwt_attack_section(app: &App, cx: &Cx) -> El<App> {
                         .key(format!("decoder-jwt-attack-row-{i}"))
                         .w_full()
                         .h(tk.row_h)
-                        .pad_xy(space::SM, 0.0)
                         .gap(tk.gap)
                         .align(Align::Center)
                         .child(
@@ -2025,6 +2082,105 @@ mod tests {
         let smart = smart_decode(&encoded.final_output.0);
         assert!(!smart.detected.is_empty());
         assert_eq!(smart.pipeline.final_output.0, b"secret-payload-value");
+    }
+
+    #[test]
+    fn previews_cut_on_a_whole_character_and_say_how_much() {
+        let text = "é".repeat(3); // 6 bytes
+        let (shown, len) = preview_text(text.as_bytes(), ByteView::Text, 5);
+        assert_eq!((shown.as_str(), len), ("éé", 4));
+        let (shown, len) = preview_text(text.as_bytes(), ByteView::Hex, 2);
+        assert_eq!((shown.as_str(), len), ("c3 a9", 2));
+        let (shown, len) = preview_text(b"ab", ByteView::Text, 5);
+        assert_eq!((shown.as_str(), len), ("ab", 2));
+        // Bytes that are not UTF-8 at the cut are shown, not dropped.
+        let (_, len) = preview_text(&[0xff, 0xfe, 0xfd], ByteView::Text, 2);
+        assert_eq!(len, 2);
+    }
+
+    #[test]
+    fn hex_input_size_counts_bytes_not_digits() {
+        let mut d = State {
+            input: "48 65 6c".to_string(),
+            input_view: ByteView::Hex,
+            ..State::default()
+        };
+        assert_eq!(input_size_label(&d), "3 B");
+        d.input = "4".to_string();
+        assert_eq!(input_size_label(&d), "invalid hex");
+        d.input_view = ByteView::Text;
+        d.input = "é".to_string();
+        assert_eq!(input_size_label(&d), "2 B");
+    }
+
+    #[test]
+    fn transforms_on_empty_invalid_unpadded_and_binary_input() {
+        let one = |input: &[u8], step: DecoderStep| run_decoder_pipeline(input, &[step]);
+        // Empty input passes through every step without error, except the decompressors, for
+        // which empty input is no stream and must say so.
+        for (kind, _) in STEP_SPECS {
+            let res = one(b"", kind.to_step("k"));
+            let decompress = matches!(kind, StepKind::GzipDecompress | StepKind::DeflateDecompress);
+            assert_eq!(
+                res.steps[0].error.is_some(),
+                decompress,
+                "{kind:?} on empty input"
+            );
+        }
+        // Base64 with and without padding, standard and URL alphabets.
+        assert_eq!(
+            one(b"aGk=", DecoderStep::Base64Decode).final_output.0,
+            b"hi"
+        );
+        assert_eq!(one(b"aGk", DecoderStep::Base64Decode).final_output.0, b"hi");
+        assert_eq!(
+            one(b"-_8", DecoderStep::Base64UrlDecode).final_output.0,
+            [0xfb, 0xff]
+        );
+        assert_eq!(
+            one(b"-_8=", DecoderStep::Base64UrlDecode).final_output.0,
+            [0xfb, 0xff]
+        );
+        assert!(
+            one(b"not base64 !!", DecoderStep::Base64Decode).steps[0]
+                .error
+                .is_some()
+        );
+        // Non-UTF-8 bytes survive the text escapes both ways.
+        let raw = [0xffu8, b'<', 0x00, 0xc3];
+        let back = run_decoder_pipeline(
+            &raw,
+            &[
+                DecoderStep::UnicodeEscape,
+                DecoderStep::UnicodeUnescape,
+                DecoderStep::UrlEncode,
+                DecoderStep::UrlDecode,
+            ],
+        );
+        assert_eq!(back.final_output.0, raw);
+        // Malformed escapes pass through unchanged instead of failing.
+        for (input, step) in [
+            (&b"%zz%4"[..], DecoderStep::UrlDecode),
+            (b"&#xFFFFFF; &bogus;", DecoderStep::HtmlDecode),
+            (b"\\uD800 \\u{110000} \\x", DecoderStep::UnicodeUnescape),
+        ] {
+            assert_eq!(one(input, step).final_output.0, input);
+        }
+        assert!(
+            one(b"\x1f\x8b junk", DecoderStep::GzipDecompress).steps[0]
+                .error
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn jwt_alg_none_verify_and_bearer_prefix() {
+        let res = inspect_jwt(&format!("Bearer {SAMPLE_JWT}")).unwrap();
+        assert!(is_insecure_alg(&res.algorithm));
+        assert!(inspect_jwt("a.b").is_err());
+        assert!(inspect_jwt("").is_err());
+        assert_eq!(strip_bearer("  bearer\tx.y.z "), "x.y.z");
+        assert_eq!(strip_bearer("Bearé"), "Bearé");
     }
 
     #[test]

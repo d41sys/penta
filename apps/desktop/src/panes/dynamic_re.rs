@@ -796,6 +796,17 @@ fn refresh_plugins_action(app: &mut App) {
     app.dynamic_re.track3_plugins = load_track3_plugins_summary();
 }
 
+/// Pick the format the pasted capture is in. The paste stays; a report or error from the
+/// previous format no longer describes it.
+fn choose_protocol_format(st: &mut State, preset: ProtocolPreset) {
+    st.protocol_format_open = false;
+    if st.protocol_preset != preset {
+        st.protocol_preset = preset;
+        st.protocol_report = None;
+        st.protocol_error = None;
+    }
+}
+
 fn load_protocol_sample_action(app: &mut App, preset: ProtocolPreset) {
     let sample = sample_protocol_capture(preset);
     app.dynamic_re.protocol_preset = preset;
@@ -1065,11 +1076,22 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// A word the product stores in any case ("critical", "HIGH"), as a sentence-case label.
+fn sentence_case(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first
+            .to_uppercase()
+            .chain(chars.flat_map(char::to_lowercase))
+            .collect(),
+        None => String::new(),
+    }
+}
+
 fn severity_tone(severity: &str) -> Tone {
     match severity.trim().to_ascii_lowercase().as_str() {
         "critical" | "high" => Tone::Danger,
         "medium" => Tone::Warning,
-        "low" => Tone::Accent,
         _ => Tone::Neutral,
     }
 }
@@ -1124,14 +1146,10 @@ fn metric_tile(
     tone: Tone,
 ) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     col()
         .key(key)
         .min_w(140.0)
-        .pad_xy(space::MD, space::SM)
         .gap(space::XXS)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
         .child(
             row()
                 .gap(space::XS)
@@ -1325,7 +1343,9 @@ fn view_protocols_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .selected(Some(st.protocol_preset.index()))
         .open(st.protocol_format_open)
         .on_open(|s, open| s.dynamic_re.protocol_format_open = open)
-        .on_choose(|s, idx| load_protocol_sample_action(s, ProtocolPreset::from_index(idx)))
+        .on_choose(|s, idx| {
+            choose_protocol_format(&mut s.dynamic_re, ProtocolPreset::from_index(idx))
+        })
         .max_w(280.0)
         .build(cx);
 
@@ -1434,14 +1454,14 @@ fn view_protocols_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 
         let metrics_row = wrap_row()
             .key("dynamic-re-proto-metrics")
-            .gap(space::SM)
+            .gap(space::LG)
             .child(metric_tile(
                 cx,
                 "dynamic-re-proto-packets",
                 "Packets / Frames",
                 report.packet_count.to_string(),
                 format!("Format: {:?}", report.format),
-                Tone::Accent,
+                Tone::Neutral,
             ))
             .child(metric_tile(
                 cx,
@@ -1481,7 +1501,7 @@ fn view_protocols_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             seen_row = seen_row.child(ui::tag(cx, "none", Tone::Neutral));
         } else {
             for proto in &report.protocols_seen {
-                seen_row = seen_row.child(ui::tag(cx, proto.clone(), Tone::Accent));
+                seen_row = seen_row.child(ui::tag(cx, proto.clone(), Tone::Neutral));
             }
         }
 
@@ -1501,7 +1521,9 @@ fn view_protocols_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 format!("Protocol Findings ({})", report.findings.len()),
             ));
             for (idx, finding) in report.findings.iter().enumerate() {
-                right_scroll = right_scroll.child(view_protocol_finding_card(cx, idx, finding));
+                right_scroll = right_scroll
+                    .child(ui::divider(t))
+                    .child(view_protocol_finding_card(cx, idx, finding));
             }
         }
     } else {
@@ -1547,37 +1569,36 @@ fn view_protocols_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 
 fn view_protocol_finding_card(cx: &Cx, idx: usize, finding: &ProtocolFinding) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     col()
         .key(format!("dynamic-re-proto-finding-{idx}"))
         .w_full()
-        .pad_xy(space::MD, space::SM)
         .gap(space::XS)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
         .child(
             wrap_row()
                 .gap(space::XS)
                 .align(Align::Center)
                 .child(ui::tag(
                     cx,
-                    finding.severity.to_ascii_uppercase(),
+                    sentence_case(&finding.severity),
                     severity_tone(&finding.severity),
                 ))
-                .child(ui::tag(cx, finding.cwe.clone(), Tone::Accent))
+                .child(ui::tag(cx, finding.cwe.clone(), Tone::Neutral))
                 .child(ui::tag(
                     cx,
                     format!("offset {}", finding.offset),
                     Tone::Neutral,
                 ))
-                .child(ui::tag(cx, truncate_chars(&finding.id, 28), Tone::Neutral)),
+                .child(
+                    ui::tag(cx, truncate_chars(&finding.id, 28), Tone::Neutral)
+                        .tooltip(finding.id.clone()),
+                ),
         )
         .child(
             ui::text::body_strong(t, finding.title.as_str())
                 .min_w(0.0)
                 .tooltip(finding.title.clone()),
         )
-        .child(ui::text::body(t, finding.summary.as_str()))
+        .child(ui::text::body(t, finding.summary.as_str()).align_self(Align::Start))
 }
 
 // ---- Tab 2: Crash Triage & Finding Promotion ----------------------------------------------
@@ -1700,10 +1721,10 @@ fn view_crash_triage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             .align(Align::Center)
             .child(ui::tag(
                 cx,
-                report.severity.to_ascii_uppercase(),
+                sentence_case(&report.severity),
                 severity_tone(&report.severity),
             ))
-            .child(ui::tag(cx, report.cwe.clone(), Tone::Accent))
+            .child(ui::tag(cx, report.cwe.clone(), Tone::Neutral))
             .child(ui::tag(cx, report.bug_class.clone(), Tone::Warning))
             .child(ui::tag(
                 cx,
@@ -1719,10 +1740,7 @@ fn view_crash_triage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         let fp_card = col()
             .key("dynamic-re-crash-fingerprint")
             .w_full()
-            .pad_xy(space::MD, space::SM)
             .gap(space::XS)
-            .fill(ui::color::well(t))
-            .radius(tk.radius.control)
             .child(
                 row()
                     .gap(space::SM)
@@ -1736,7 +1754,7 @@ fn view_crash_triage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                                     .to_string(),
                             ),
                     )
-                    .child(ui::tag(cx, fp_short, Tone::Success))
+                    .child(ui::tag(cx, fp_short, Tone::Success).tooltip(report.fingerprint.clone()))
                     .child(
                         ui::button(cx, "dynamic-re-copy-fp", "Copy Hash", Kind::Ghost)
                             .icon(Builtin::Copy)
@@ -1752,31 +1770,30 @@ fn view_crash_triage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .min_w(0.0)
                     .tooltip(report.fingerprint.clone()),
             )
-            .child(ui::text::body(t, report.summary.as_str()));
+            .child(ui::text::body(t, report.summary.as_str()).align_self(Align::Start));
 
         right_scroll = right_scroll
             .child(badges)
+            .child(ui::divider(t))
             .child(fp_card)
+            .child(ui::divider(t))
             .child(ui::text::body_strong(
                 t,
                 format!("Normalized Stack Frames ({})", report.frames.len()),
             ));
 
-        let mut frames_col = col().key("dynamic-re-crash-frames").w_full().gap(space::XS);
+        let mut frames_col = col().key("dynamic-re-crash-frames").w_full().gap(space::SM);
         for frame in &report.frames {
-            frames_col = frames_col.child(
+            frames_col = frames_col.child(ui::divider(t)).child(
                 col()
                     .key(format!("dynamic-re-crash-frame-{}", frame.index))
                     .w_full()
-                    .pad_xy(space::MD, space::XS)
                     .gap(space::XXS)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
                     .child(
                         wrap_row()
                             .gap(space::XS)
                             .align(Align::Center)
-                            .child(ui::tag(cx, format!("#{}", frame.index), Tone::Accent))
+                            .child(ui::tag(cx, format!("#{}", frame.index), Tone::Neutral))
                             .child(
                                 ui::text::body_strong(t, frame.function.as_str())
                                     .min_w(0.0)
@@ -1880,11 +1897,7 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .unwrap_or_default();
 
     let mut left_scroll = col()
-        .key("dynamic-re-plans-scroll")
         .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
         .child(ui::text::body_strong(
@@ -1920,6 +1933,7 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 ),
         );
 
+    let mut observer_editor = None;
     if let Some(err) = &st.observer_error {
         left_scroll = left_scroll.child(
             Banner::callout("dynamic-re-observer-error", Tone::Danger, err.clone()).build(cx),
@@ -1953,25 +1967,38 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                             },
                             Tone::Success,
                         ))
-                        .child(ui::tag(cx, rendered.target_symbol.clone(), Tone::Accent))
+                        .child(ui::tag(cx, rendered.target_symbol.clone(), Tone::Neutral))
                         .child(ui::tag(cx, rendered.template.as_str(), Tone::Neutral)),
                 )
                 .child(
                     ui::text::body(t, rendered.description.as_str())
                         .color(t.colors.text_muted)
                         .align_self(Align::Start),
-                )
-                .child(col().w_full().h(176.0).child(ui::code_editor(
-                    cx,
-                    "dynamic-re-observer-code",
-                    editor,
-                ))),
+                ),
         );
+        observer_editor = Some(ui::code_editor(cx, "dynamic-re-observer-code", editor));
     }
 
+    // The observer script is an editor region: edge to edge between hairlines.
+    let mut plans_scroll = col()
+        .key("dynamic-re-plans-scroll")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .scroll_y()
+        .child(left_scroll);
+    if let Some(editor) = observer_editor {
+        plans_scroll = plans_scroll
+            .child(ui::divider(t))
+            .child(col().w_full().h(176.0).shrink(0.0).child(editor));
+    }
+    plans_scroll = plans_scroll.child(ui::divider(t));
+
     // Bounded Debugger Batch Plan
-    left_scroll = left_scroll
-        .child(ui::divider(t))
+    let mut left_scroll = col()
+        .w_full()
+        .pad_xy(tk.inset, tk.block)
+        .gap(tk.block)
         .child(ui::text::body_strong(
             t,
             "Bounded Batch Debugger Plan (GDB / LLDB)",
@@ -2327,7 +2354,7 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             "Observer Templates & Bounded Argv Plans",
             std::iter::empty::<El<App>>(),
         ))
-        .child(left_scroll);
+        .child(plans_scroll.child(left_scroll));
 
     // --- Right Column: Firmware Hardening Checklist + 6 Track 3 Plugins + W15 Workflow ---
     let mut right_scroll = col()
@@ -2400,14 +2427,14 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             .gap(space::XS)
             .align(Align::Center)
             .child(ui::tag(cx, format!("v{}", plugin.version), Tone::Neutral))
-            .child(ui::tag(cx, format!("Tier {}", plugin.tier), Tone::Accent))
+            .child(ui::tag(cx, format!("Tier {}", plugin.tier), Tone::Neutral))
             .child(ui::tag(cx, risk_label(plugin.risk), risk_tone(plugin.risk)))
             .child(ui::tag(
                 cx,
                 if plugin.installed_on_path {
                     "On PATH"
                 } else {
-                    "Not Installed"
+                    "Not installed"
                 },
                 if plugin.installed_on_path {
                     Tone::Success
@@ -2440,7 +2467,7 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         let mut wf_tags = wrap_row()
             .gap(space::XS)
             .align(Align::Center)
-            .child(ui::tag(cx, wf.id.clone(), Tone::Accent))
+            .child(ui::tag(cx, wf.id.clone(), Tone::Neutral))
             .child(ui::tag(
                 cx,
                 format!("{} nodes", wf.nodes.len()),
@@ -2479,7 +2506,7 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     ),
             )
             .child(wf_tags)
-            .child(ui::text::body(t, wf.summary.as_str()));
+            .child(ui::text::body(t, wf.summary.as_str()).align_self(Align::Start));
 
         for (idx, node) in wf.nodes.iter().enumerate() {
             if idx > 0 {
@@ -2499,7 +2526,7 @@ fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                         wrap_row()
                             .gap(space::XS)
                             .align(Align::Center)
-                            .child(ui::tag(cx, node.id.clone(), Tone::Accent))
+                            .child(ui::tag(cx, node.id.clone(), Tone::Neutral))
                             .child(ui::tag(cx, risk_label(node.risk), risk_tone(node.risk)))
                             .child(ui::tag(cx, next_str, Tone::Neutral)),
                     )
@@ -2555,13 +2582,13 @@ fn view_firmware_check_card(cx: &Cx, item: &FirmwareAuditCheckItem) -> El<App> {
                 .align(Align::Center)
                 .child(ui::tag(
                     cx,
-                    hardening_severity_label(item.severity).to_ascii_uppercase(),
+                    sentence_case(hardening_severity_label(item.severity)),
                     hardening_severity_tone(item.severity),
                 ))
                 .child(ui::tag(
                     cx,
                     hardening_category_label(item.category),
-                    Tone::Accent,
+                    Tone::Neutral,
                 ))
                 .child(ui::tag(cx, item.standard_ref.clone(), Tone::Neutral))
                 .child(ui::tag(cx, item.id.clone(), Tone::Neutral)),
@@ -2816,5 +2843,24 @@ mod tests {
         assert!(st.debugger_argv.is_some());
         assert!(st.fuzzer_argv.is_some());
         assert!(st.w15_workflow.is_some());
+    }
+
+    #[test]
+    fn choosing_a_format_keeps_the_paste_and_drops_the_old_report() {
+        let mut st = State {
+            protocol_input: "00 01 00 00 00 06 01 03 00 00 00 01".to_string(),
+            ..State::default()
+        };
+        choose_protocol_format(&mut st, ProtocolPreset::ModbusTcp);
+        assert_eq!(st.protocol_preset, ProtocolPreset::ModbusTcp);
+        assert_eq!(st.protocol_input, "00 01 00 00 00 06 01 03 00 00 00 01");
+        assert!(st.protocol_report.is_none());
+    }
+
+    #[test]
+    fn severity_tags_are_sentence_case() {
+        assert_eq!(sentence_case("CRITICAL"), "Critical");
+        assert_eq!(sentence_case("high"), "High");
+        assert_eq!(sentence_case(""), "");
     }
 }

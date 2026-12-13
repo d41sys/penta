@@ -1,0 +1,59 @@
+== selected
+press history-grid:r45
+tick 100
+settle
+== headers-hex
+press history-request-mode:1
+tick 100
+press history-response-mode:3
+tick 100
+settle
+== raw-binary
+press history-grid:r44
+tick 100
+press history-request-mode:2
+tick 100
+press history-response-mode:0
+tick 100
+settle
+== failed
+press history-grid:r47
+tick 100
+settle
+== row-menu
+secondary-press-at 600 435
+tick 100
+settle
+== message-menu
+key Escape
+tick 100
+press history-request-menu
+tick 100
+settle
+== filter-panel
+key Escape
+tick 100
+press history-chip-filter
+tick 100
+settle
+== columns
+press history-chip-filter
+tick 100
+press history-chip-columns
+tick 100
+settle
+== httpql-error
+press history-chip-columns
+tick 100
+focus history-httpql:input
+type stauts >= 500
+key Enter
+tick 100
+settle
+== no-match
+press history-httpql-clear
+tick 100
+focus history-search:input
+type zzzz-no-such-thing
+tick 100
+settle

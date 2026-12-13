@@ -319,8 +319,7 @@ pub(super) fn format_clock(ms: i64) -> String {
 }
 
 /// Classic 16-byte-per-row hex dump: offset, two 8-byte hex groups, printable ASCII.
-pub(super) fn format_hex_dump(hex: &str) -> String {
-    let bytes = decode_hex(hex).unwrap_or_default();
+pub(super) fn format_hex_dump(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "(empty)".to_string();
     }
@@ -506,10 +505,42 @@ mod tests {
         assert!(hex_error("zz").is_some());
         assert!(hex_error("abc").is_some());
 
-        let dump = format_hex_dump("48692100");
+        let dump = format_hex_dump(b"Hi!\0");
         assert!(dump.contains("00000000"));
         assert!(dump.contains("48 69 21 00"));
         assert!(dump.contains("|Hi!.|"));
+    }
+
+    #[test]
+    fn a_recorded_frame_replays_with_its_opcode_and_bytes() {
+        use super::host::WsPayload;
+        use super::repeater::composer_seed;
+        use penta_proxy::WsOpcode;
+
+        // A binary frame is replayed as the same bytes, binary: not as the composer's last text.
+        let png = WsPayload::from_bytes(&[0x89, b'P', b'N', b'G', 0xff]);
+        assert_eq!(
+            composer_seed("binary", &png),
+            (
+                WsOpcode::Binary,
+                PayloadViewMode::Hex,
+                "89 50 4e 47 ff".to_string()
+            )
+        );
+        let ping = WsPayload::from_bytes(b"hb");
+        assert_eq!(
+            composer_seed("ping", &ping),
+            (WsOpcode::Ping, PayloadViewMode::Text, "hb".to_string())
+        );
+        let text = WsPayload::from_bytes(b"{\"op\":1}");
+        assert_eq!(
+            composer_seed("text", &text),
+            (
+                WsOpcode::Text,
+                PayloadViewMode::Text,
+                "{\"op\":1}".to_string()
+            )
+        );
     }
 
     #[test]

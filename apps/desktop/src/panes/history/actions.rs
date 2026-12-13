@@ -34,7 +34,9 @@ pub fn load_detail(app: &mut App, id: i64) {
             }
             Err(_) => {}
         }
-        if let Some(next) = wanted.filter(|&w| w != id && app.history.selected() == Some(w)) {
+        // The same id again is a re-read asked for while this one was in flight (the exchange
+        // finished meanwhile): what just landed may predate it.
+        if let Some(next) = wanted.filter(|&w| app.history.selected() == Some(w)) {
             load_detail(app, next);
         }
     });
@@ -472,14 +474,16 @@ fn save_columns(app: &mut App) {
     save_setting(app, filter::COLUMNS_KEY.to_string(), raw);
 }
 
-/// Apply an HTTPQL expression (Enter, a saved one, the clear button).
+/// Apply an HTTPQL expression (Enter, a saved one, the clear button). One that does not parse
+/// stays in the field with the reason under it; the filter in force (and the rows, the
+/// summary and the live updates it drives) keeps the last good one.
 pub fn apply_expression(app: &mut App, expression: &str) {
     let trimmed = expression.trim().to_string();
     let h = &mut app.history;
     h.httpql_draft.clone_from(&trimmed);
-    if trimmed != h.filter.expression {
+    h.httpql_error = filter::expression_error(&trimmed);
+    if h.httpql_error.is_none() && trimmed != h.filter.expression {
         h.filter.expression = trimmed;
-        h.httpql_error = None;
         reload(app);
     }
 }

@@ -1,0 +1,72 @@
+== saml
+press blue-crypto-tool-saml
+tick 100
+settle
+== nonce-timing
+press blue-crypto-tool-nonce-timing
+tick 100
+settle
+== zeroize-kat
+press blue-crypto-tool-zeroize
+tick 100
+settle
+press blue-crypto-run-kat
+tick 100
+settle
+== detection
+press blue-crypto-tabs:1
+tick 100
+settle
+== detection-yara
+press blue-crypto-det-engine-yara
+tick 100
+settle
+== detection-run
+press blue-crypto-det-engine-falco
+tick 100
+settle
+press blue-crypto-det-run
+tick 100
+settle
+press blue-crypto-det-export-fmt:2
+tick 100
+settle
+== cti
+press blue-crypto-tabs:2
+tick 100
+settle
+== cti-correlated
+press blue-crypto-cti-sample-toggle
+tick 100
+settle
+press blue-crypto-audit-src-entra
+tick 100
+settle
+== purple-run
+press blue-crypto-purple-run
+tick 100
+settle
+== tabletop
+press blue-crypto-tabs:3
+tick 100
+settle
+== tabletop-step
+press blue-crypto-tt-submit
+tick 100
+settle
+== tabletop-aar
+press blue-crypto-tt-submit
+tick 100
+settle
+press blue-crypto-tt-submit
+tick 100
+settle
+press blue-crypto-tt-submit
+tick 100
+settle
+press blue-crypto-tt-submit
+tick 100
+settle
+press blue-crypto-tt-finalize
+tick 100
+settle

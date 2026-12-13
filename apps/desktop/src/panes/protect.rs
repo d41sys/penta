@@ -8,6 +8,7 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use penta_core::static_re::{
     BinaryFormat, EvidenceKind, HIGH_ENTROPY_THRESHOLD, MAX_FILE_BYTES, StaticTriageReport,
@@ -31,6 +32,10 @@ use crate::ui::{self, Item, Kind, Size, Tokens, space};
 const BLUE_INCIDENTS_KV: &str = "blue_incidents_v1";
 const MAX_BLUE_INCIDENT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RE_REPORT_LIST: usize = 50;
+/// How many extracted strings the Strings view lists.
+const MAX_RE_STRINGS: usize = 120;
+/// How many XOR indicators the Sections view lists.
+const MAX_RE_XOR: usize = 40;
 
 const DEFAULT_SCAN_INPUT: &str = "DATABASE_URL=\"postgres://app:Sup3rS3cretPass!@db.internal:5432/prod\"\n\
 API_KEY=YOUR_API_KEY_PLACEHOLDER_1234\n\
@@ -159,6 +164,7 @@ pub enum PostureFilter {
     Pass,
     Warn,
     Fail,
+    NotAssessed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,7 +337,7 @@ pub fn parse_blue_incidents_json(raw: &str) -> Result<Vec<BlueIncident>, String>
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("inc-import-{}", idx + 1));
+            .unwrap_or_else(|| format!("inc-import-{ts}-{}", idx + 1));
         let rule = obj
             .get("rule_id")
             .and_then(|v| v.as_str())
@@ -494,13 +500,15 @@ fn sanitize_yara_rule_name(raw: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
+    let name = if trimmed.is_empty() {
         "penta_triage_sample".to_string()
-    } else if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    } else if trimmed.starts_with(|c: char| c.is_ascii_digit()) {
         format!("rule_{trimmed}")
     } else {
-        trimmed.chars().take(60).collect()
-    }
+        trimmed.to_string()
+    };
+    // `out` holds only ASCII, so a byte index is a char boundary.
+    name[..name.len().min(60)].to_string()
 }
 
 fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
@@ -549,6 +557,13 @@ pub struct State {
     posture_filter: PostureFilter,
     // Blue Incidents
     incidents: Vec<BlueIncident>,
+    /// Why the saved incidents could not be read; while set, nothing is written over them.
+    incidents_error: Option<String>,
+    /// The operator pressed "Discard saved list…" and has not yet confirmed or cancelled.
+    incidents_discard_confirm: bool,
+    /// Number of the last edit sent to the store, and of the last one written.
+    incidents_seq: u64,
+    incidents_written: Arc<Mutex<u64>>,
     incident_filter_sev: Option<String>,
     incident_search: String,
     selected_incident_id: Option<String>,
@@ -598,6 +613,10 @@ impl Default for State {
             posture_checks: default_posture_checklist(),
             posture_filter: PostureFilter::All,
             incidents: Vec::new(),
+            incidents_error: None,
+            incidents_discard_confirm: false,
+            incidents_seq: 0,
+            incidents_written: Arc::new(Mutex::new(0)),
             incident_filter_sev: None,
             incident_search: String::new(),
             selected_incident_id: None,
@@ -620,6 +639,51 @@ impl Default for State {
             re_string_query: String::new(),
             re_saved_reports: Vec::new(),
         }
+    }
+}
+
+impl State {
+    /// Takes what the store holds under [`BLUE_INCIDENTS_KV`]: the list replaces the one
+    /// shown and saving resumes; a read or parse error blocks saving so nothing is written
+    /// over a list that could not be read.
+    fn take_loaded_incidents(&mut self, res: Result<Option<String>, String>) -> Result<(), String> {
+        let parsed = res.and_then(|raw| {
+            raw.map_or(Ok(Vec::new()), |raw| {
+                serde_json::from_str::<Vec<BlueIncident>>(&raw)
+                    .map_err(|e| format!("the saved list is not valid: {e}"))
+            })
+        });
+        match parsed {
+            Ok(list) => {
+                self.incidents = list;
+                self.incidents_error = None;
+                self.incidents_discard_confirm = false;
+                let keep = self
+                    .selected_incident_id
+                    .as_ref()
+                    .is_some_and(|id| self.incidents.iter().any(|i| &i.id == id));
+                if !keep {
+                    self.selected_incident_id = self.incidents.first().map(|i| i.id.clone());
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.incidents_error = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    /// Why incidents may not be saved now, if they may not.
+    fn incidents_save_blocked(&self) -> Option<&str> {
+        self.incidents_error.as_deref()
+    }
+
+    /// The operator confirmed giving up the list that could not be read: the next save
+    /// writes the list shown over it.
+    fn discard_saved_incidents(&mut self) {
+        self.incidents_error = None;
+        self.incidents_discard_confirm = false;
     }
 }
 
@@ -658,15 +722,12 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
                     let bytes = read_file_bounded(&path, MAX_FILE_BYTES as u64)?;
                     let report = triage_binary(&bytes).map_err(|e| e.to_string())?;
                     let yara = build_auto_yara_rule(&rule_name, &report).ok();
-                    let saved = if let Some(store) = store {
-                        let _ =
-                            store.save_binary_triage_report(&file_name, &report, yara.as_deref());
+                    let saved = store.map(|store| {
                         store
-                            .list_binary_triage_reports(MAX_RE_REPORT_LIST)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
+                            .save_binary_triage_report(&file_name, &report, yara.as_deref())
+                            .and_then(|_| store.list_binary_triage_reports(MAX_RE_REPORT_LIST))
+                            .map_err(|e| e.to_string())
+                    });
                     Ok::<_, String>((file_name, report, yara, saved))
                 })
                 .await
@@ -687,8 +748,12 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
                         app.protect.re_sample_name = file_name;
                         app.protect.re_report = Some(report);
                         app.protect.re_yara_rule = yara;
-                        if !saved.is_empty() {
-                            app.protect.re_saved_reports = saved;
+                        match saved {
+                            Some(Ok(rows)) => app.protect.re_saved_reports = rows,
+                            Some(Err(e)) => {
+                                app.toast(Tone::Danger, format!("Failed to save the report: {e}"));
+                            }
+                            None => {}
                         }
                     }
                     Err(err) => {
@@ -714,10 +779,11 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
             },
             |app, _, result| match result {
                 Ok(imported) => {
-                    let count = imported.len();
+                    let mut count = 0usize;
                     for inc in imported {
                         if !app.protect.incidents.iter().any(|x| x.id == inc.id) {
                             app.protect.incidents.insert(0, inc);
+                            count += 1;
                         }
                     }
                     if app.protect.selected_incident_id.is_none() {
@@ -830,14 +896,8 @@ fn load_blue_incidents(app: &mut App) {
                 .map_err(|e| e.to_string())
         },
         |app, _, res| {
-            if let Ok(Some(raw)) = res
-                && let Ok(list) = serde_json::from_str::<Vec<BlueIncident>>(&raw)
-            {
-                app.protect.incidents = list;
-                if app.protect.selected_incident_id.is_none() {
-                    app.protect.selected_incident_id =
-                        app.protect.incidents.first().map(|i| i.id.clone());
-                }
+            if let Err(e) = app.protect.take_loaded_incidents(res) {
+                app.toast(Tone::Danger, format!("Failed to load incidents: {e}"));
             }
         },
     );
@@ -845,16 +905,33 @@ fn load_blue_incidents(app: &mut App) {
 
 fn persist_blue_incidents(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
-    let Ok(raw) = serde_json::to_string(&app.protect.incidents) else {
+    if let Some(err) = app.protect.incidents_save_blocked() {
+        let msg = format!("Incidents not saved: the saved list could not be read ({err}).");
+        app.toast(Tone::Danger, msg);
         return;
+    }
+    let raw = match serde_json::to_string(&app.protect.incidents) {
+        Ok(raw) => raw,
+        Err(e) => {
+            app.toast(Tone::Danger, format!("Failed to save incidents: {e}"));
+            return;
+        }
     };
+    app.protect.incidents_seq += 1;
+    let seq = app.protect.incidents_seq;
+    let written = Arc::clone(&app.protect.incidents_written);
     let store = host.store.clone();
     app.spawn(
         async move {
-            tokio::task::spawn_blocking(move || store.set_kv(BLUE_INCIDENTS_KV, &raw, now_ms()))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())
+            tokio::task::spawn_blocking(move || {
+                write_if_newer(&written, seq, || {
+                    store
+                        .set_kv(BLUE_INCIDENTS_KV, &raw, now_ms())
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
         },
         |app, _, res| {
             if let Err(e) = res {
@@ -862,6 +939,24 @@ fn persist_blue_incidents(app: &mut App) {
             }
         },
     );
+}
+
+/// Runs `write` for edit number `seq` unless a later edit has already been written, so
+/// saves that finish out of order never leave an older list in the store.
+fn write_if_newer(
+    written: &Mutex<u64>,
+    seq: u64,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut last = written
+        .lock()
+        .map_err(|_| "an earlier save failed midway".to_string())?;
+    if *last > seq {
+        return Ok(());
+    }
+    write()?;
+    *last = seq;
+    Ok(())
 }
 
 fn load_saved_re_reports(app: &mut App) {
@@ -876,10 +971,9 @@ fn load_saved_re_reports(app: &mut App) {
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
         },
-        |app, _, res| {
-            if let Ok(rows) = res {
-                app.protect.re_saved_reports = rows;
-            }
+        |app, _, res| match res {
+            Ok(rows) => app.protect.re_saved_reports = rows,
+            Err(e) => app.toast(Tone::Danger, format!("Failed to load saved reports: {e}")),
         },
     );
 }
@@ -948,9 +1042,10 @@ fn triage_and_save_bytes(app: &mut App, file_name: String, bytes: Vec<u8>) {
                         .await
                         .map_err(|e| e.to_string())?
                     },
-                    |app, _, res| {
-                        if let Ok(rows) = res {
-                            app.protect.re_saved_reports = rows;
+                    |app, _, res| match res {
+                        Ok(rows) => app.protect.re_saved_reports = rows,
+                        Err(e) => {
+                            app.toast(Tone::Danger, format!("Failed to save the report: {e}"));
                         }
                     },
                 );
@@ -963,6 +1058,33 @@ fn triage_and_save_bytes(app: &mut App, file_name: String, bytes: Vec<u8>) {
             app.protect.re_error = Some(err.to_string());
         }
     }
+}
+
+fn scan_for_secrets(app: &mut App) {
+    let hits = SecretScanner::new().scan_text(
+        &app.protect.scan_input,
+        ScanSurface::ReportExport,
+        &app.protect.scan_location,
+        None,
+        None,
+    );
+    let n = hits.len();
+    app.protect.scan_hits = hits;
+    app.protect.has_scanned = true;
+    app.toast(
+        if n == 0 { Tone::Success } else { Tone::Warning },
+        format!("Secret scan complete: {n} hit(s)."),
+    );
+}
+
+fn redact_for_export(app: &mut App) {
+    let (redacted, count) = SecretScanner::new().redact_text_for_export(&app.protect.scan_input);
+    app.protect.redacted_output = Some(redacted);
+    app.protect.redacted_count = count;
+    app.toast(
+        Tone::Success,
+        format!("Redacted {count} secret/PII span(s) for export."),
+    );
 }
 
 fn honeytoken_kind_str(kind: HoneytokenKind) -> &'static str {
@@ -1040,6 +1162,49 @@ fn remediation_code_guidance(vuln_class: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// "8 shown", or "120 of 300 shown" when a list stops at `cap`.
+fn shown_count(total: usize, cap: usize) -> String {
+    if total > cap {
+        format!("{cap} of {total} shown")
+    } else {
+        format!("{total} shown")
+    }
+}
+
+/// `2024-03-09 14:05 UTC` for a Unix time in milliseconds.
+fn timeline_stamp(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+/// "critical" as "Critical", for a label that is not shouted.
+fn capitalized(word: &str) -> String {
+    let mut chars = word.trim().chars();
+    chars
+        .next()
+        .map(|c| {
+            c.to_uppercase()
+                .chain(chars.as_str().to_lowercase().chars())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn severity_tone(sev: &str) -> Tone {
     match sev.trim().to_ascii_lowercase().as_str() {
         "critical" | "high" => Tone::Danger,
@@ -1102,48 +1267,21 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             )
             .icon(Builtin::Play)
             .disabled(app.protect.scan_input.trim().is_empty())
-            .on_press(|s: &mut App, _| {
-                let scanner = SecretScanner::new();
-                let hits = scanner.scan_text(
-                    &s.protect.scan_input,
-                    ScanSurface::ReportExport,
-                    &s.protect.scan_location,
-                    None,
-                    None,
-                );
-                let n = hits.len();
-                s.protect.scan_hits = hits;
-                s.protect.has_scanned = true;
-                s.toast(
-                    if n == 0 { Tone::Success } else { Tone::Warning },
-                    format!("Secret scan complete: {n} hit(s)."),
-                );
-            })
+            .on_press(|s: &mut App, _| scan_for_secrets(s))
             .build(cx);
             let redact_btn = ui::button(cx, "protect-redact-btn", "Redact for Export", Kind::Quiet)
                 .icon(Builtin::Shield)
                 .disabled(app.protect.scan_input.trim().is_empty())
-                .on_press(|s: &mut App, _| {
-                    let (redacted, count) =
-                        SecretScanner::new().redact_text_for_export(&s.protect.scan_input);
-                    s.protect.redacted_output = Some(redacted);
-                    s.protect.redacted_count = count;
-                    s.toast(
-                        Tone::Success,
-                        format!("Redacted {count} secret/PII span(s) for export."),
-                    );
-                })
+                .on_press(|s: &mut App, _| redact_for_export(s))
                 .build(cx);
             tb = tb
-                .end(Item::new(redact_btn, 148.0).fold(
-                    1,
-                    MenuOption::new("Redact for Export").on_press(|s: &mut App, _| {
-                        let (redacted, count) =
-                            SecretScanner::new().redact_text_for_export(&s.protect.scan_input);
-                        s.protect.redacted_output = Some(redacted);
-                        s.protect.redacted_count = count;
-                    }),
-                ))
+                .end(
+                    Item::new(redact_btn, 148.0).fold(
+                        1,
+                        MenuOption::new("Redact for Export")
+                            .on_press(|s: &mut App, _| redact_for_export(s)),
+                    ),
+                )
                 .end(Item::new(scan_btn, 168.0));
         }
         ProtectTab::Honeytokens => {
@@ -1199,10 +1337,17 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             } else {
                 Tone::Danger
             };
-            tb = tb.end(Item::new(
-                ui::tag(cx, format!("Score: {}%", summary.score_pct), tone),
-                104.0,
-            ));
+            let words = if summary.assessed == 0 {
+                "Score: —".to_string()
+            } else {
+                format!("Score: {}%", summary.score_pct)
+            };
+            let tone = if summary.assessed == 0 {
+                Tone::Neutral
+            } else {
+                tone
+            };
+            tb = tb.end(Item::new(ui::tag(cx, words, tone), 104.0));
         }
         ProtectTab::BlueIncidents => {
             let import_btn = ui::button(cx, "protect-blue-import", "Import JSON…", Kind::Quiet)
@@ -1347,14 +1492,11 @@ fn view_secrets(app: &App, cx: &Cx) -> El<App> {
             let span = format!("{}:{}", hit.location, hit.line);
             let fp_short: String = hit.fingerprint_blake3.chars().take(12).collect();
             let preview_line = format!("Preview: {} · blake3:{fp_short}", hit.masked_preview);
-            hits_box = hits_box.child(
+            hits_box = hits_box.child(ui::divider(t)).child(
                 col()
                     .key(format!("protect-hit-{idx}"))
                     .w_full()
-                    .pad_xy(space::MD, space::SM)
                     .gap(space::XS)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
                     .child(
                         wrap_row()
                             .gap(space::SM)
@@ -1365,7 +1507,7 @@ fn view_secrets(app: &App, cx: &Cx) -> El<App> {
                             )
                             .child(ui::tag(
                                 cx,
-                                hit.severity.to_ascii_uppercase(),
+                                capitalized(&hit.severity),
                                 severity_tone(&hit.severity),
                             ))
                             .child(ui::tag(cx, hit.detector_id.clone(), Tone::Neutral))
@@ -1530,14 +1672,11 @@ fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
                 "Placement: {} · Triggers: {} · ID: {}",
                 ht.placement, ht.trigger_count, ht.id
             );
-            list = list.child(
+            list = list.child(ui::divider(t)).child(
                 col()
                     .key(format!("protect-ht-row-{}", ht.id))
                     .w_full()
-                    .pad_xy(space::MD, space::SM)
                     .gap(space::XS)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
                     .child(
                         row()
                             .w_full()
@@ -1759,9 +1898,19 @@ fn view_posture(app: &App, cx: &Cx) -> El<App> {
             )
             .on_change(|s: &mut App, _, _| s.protect.posture_filter = PostureFilter::Fail)
             .build(cx),
+        )
+        .child(
+            ui::chip_toggle(
+                cx,
+                "protect-posture-na",
+                &format!("Not Assessed ({})", summary.total - summary.assessed),
+                st.posture_filter == PostureFilter::NotAssessed,
+            )
+            .on_change(|s: &mut App, _, _| s.protect.posture_filter = PostureFilter::NotAssessed)
+            .build(cx),
         );
 
-    let mut content = col()
+    let content = col()
         .key("protect-posture-scroll")
         .w_full()
         .grow(1.0)
@@ -1776,25 +1925,27 @@ fn view_posture(app: &App, cx: &Cx) -> El<App> {
         .child(filter_bar);
 
     let mut shown = 0usize;
+    let mut rows = col().w_full().gap(space::SM);
     for (idx, chk) in st.posture_checks.iter().enumerate() {
         let keep = match st.posture_filter {
             PostureFilter::All => true,
             PostureFilter::Pass => chk.status == PostureStatus::Pass,
             PostureFilter::Warn => chk.status == PostureStatus::Warn,
             PostureFilter::Fail => chk.status == PostureStatus::Fail,
+            PostureFilter::NotAssessed => chk.status == PostureStatus::NotAssessed,
         };
         if !keep {
             continue;
         }
+        if shown > 0 {
+            rows = rows.child(ui::divider(t));
+        }
         shown += 1;
-        content = content.child(
+        rows = rows.child(
             col()
                 .key(format!("protect-posture-row-{}", chk.id))
                 .w_full()
-                .pad_xy(space::MD, space::SM)
                 .gap(space::XS)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
                 .child(
                     row()
                         .w_full()
@@ -1828,16 +1979,16 @@ fn view_posture(app: &App, cx: &Cx) -> El<App> {
     }
 
     if shown == 0 {
-        content = content.child(ui::empty_state(
+        content.child(ui::empty_state(
             cx,
             "protect-posture-empty",
             "No checks match this filter",
             Some("Switch back to All to inspect every posture control."),
             None,
-        ));
+        ))
+    } else {
+        content.child(rows)
     }
-
-    content
 }
 
 fn view_blue_incidents(app: &App, cx: &Cx, size: Size) -> El<App> {
@@ -1857,6 +2008,7 @@ fn view_blue_incidents(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "Search incidents or IOCs…",
                 st.incident_search.clone(),
             )
+            .placeholder("Search incidents or IOCs…")
             .on_change(|s: &mut App, _, v| s.protect.incident_search = v)
             .build(cx)
             .w(210.0),
@@ -1898,6 +2050,7 @@ fn view_blue_incidents(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "New incident title / rule…",
                 st.new_inc_title.clone(),
             )
+            .placeholder("New incident title / rule…")
             .on_change(|s: &mut App, _, v| s.protect.new_inc_title = v)
             .build(cx)
             .w(220.0),
@@ -1927,6 +2080,7 @@ fn view_blue_incidents(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "IOCs (IP, hash, user)…",
                 st.new_inc_iocs.clone(),
             )
+            .placeholder("IOCs (IP, hash, user)…")
             .on_change(|s: &mut App, _, v| s.protect.new_inc_iocs = v)
             .build(cx)
             .w(180.0),
@@ -2128,7 +2282,59 @@ fn view_blue_incidents(app: &App, cx: &Cx, size: Size) -> El<App> {
         .child(ui::divider(t))
         .child(create_bar)
         .child(ui::divider(t))
+        .children(
+            st.incidents_error
+                .as_ref()
+                .map(|err| incidents_error_notice(cx, err, st.incidents_discard_confirm)),
+        )
         .child(split)
+}
+
+/// The saved incidents could not be read: say so, and offer to read them again or, once
+/// confirmed, to give them up so changes save again.
+fn incidents_error_notice(cx: &Cx, err: &str, confirming: bool) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let (words, actions) = if confirming {
+        (
+            "Discard the saved incident list? It is replaced by the list shown here and cannot be recovered.".to_string(),
+            vec![
+                ui::button(cx, "protect-blue-discard-cancel", "Cancel", Kind::Quiet)
+                    .on_press(|s: &mut App, _| s.protect.incidents_discard_confirm = false)
+                    .build(cx),
+                ui::button(cx, "protect-blue-discard-confirm", "Discard", Kind::Danger)
+                    .icon(Builtin::Trash)
+                    .on_press(|s: &mut App, _| {
+                        s.protect.discard_saved_incidents();
+                        persist_blue_incidents(s);
+                    })
+                    .build(cx),
+            ],
+        )
+    } else {
+        (
+            format!("The saved incidents could not be read, so changes here are not saved: {err}"),
+            vec![
+                ui::button(cx, "protect-blue-reload", "Reload", Kind::Quiet)
+                    .icon(Builtin::Refresh)
+                    .on_press(|s: &mut App, _| load_blue_incidents(s))
+                    .build(cx),
+                ui::button(
+                    cx,
+                    "protect-blue-discard",
+                    "Discard saved list…",
+                    Kind::Quiet,
+                )
+                .on_press(|s: &mut App, _| s.protect.incidents_discard_confirm = true)
+                .build(cx),
+            ],
+        )
+    };
+    col().w_full().pad_xy(tk.inset, space::SM).child(
+        Banner::callout("protect-blue-load-error", Tone::Danger, words)
+            .child(row().gap(space::SM).align(Align::Center).children(actions))
+            .build(cx),
+    )
 }
 
 fn view_incident_detail(app: &App, cx: &Cx, inc: &BlueIncident) -> El<App> {
@@ -2175,8 +2381,11 @@ fn view_incident_detail(app: &App, cx: &Cx, inc: &BlueIncident) -> El<App> {
                         })
                         .on_choose(move |s, idx| {
                             let new_sev = SEVERITY_LABELS.get(idx).copied().unwrap_or("Medium");
-                            if let Some(item) =
-                                s.protect.incidents.iter_mut().find(|x| x.id == id_sev)
+                            if let Some(item) = s
+                                .protect
+                                .incidents
+                                .iter_mut()
+                                .find(|x| x.id == id_sev && x.severity != new_sev)
                             {
                                 item.severity = new_sev.to_string();
                                 item.timeline.push(IncidentTimelineEntry {
@@ -2199,8 +2408,11 @@ fn view_incident_detail(app: &App, cx: &Cx, inc: &BlueIncident) -> El<App> {
                         .on_choose(move |s, idx| {
                             let new_stat =
                                 INCIDENT_STATUS_LABELS.get(idx).copied().unwrap_or("Open");
-                            if let Some(item) =
-                                s.protect.incidents.iter_mut().find(|x| x.id == id_stat)
+                            if let Some(item) = s
+                                .protect
+                                .incidents
+                                .iter_mut()
+                                .find(|x| x.id == id_stat && x.status != new_stat)
                             {
                                 item.status = new_stat.to_string();
                                 item.timeline.push(IncidentTimelineEntry {
@@ -2289,6 +2501,7 @@ fn view_incident_detail(app: &App, cx: &Cx, inc: &BlueIncident) -> El<App> {
                         "Add timeline entry…",
                         st.timeline_draft.clone(),
                     )
+                    .placeholder("Add timeline entry…")
                     .on_change(|s: &mut App, _, v| s.protect.timeline_draft = v)
                     .build(cx)
                     .w(0.0)
@@ -2319,15 +2532,12 @@ fn view_incident_detail(app: &App, cx: &Cx, inc: &BlueIncident) -> El<App> {
         );
 
     for (idx, ev) in inc.timeline.iter().rev().enumerate() {
-        tl_box = tl_box.child(
+        tl_box = tl_box.child(ui::divider(t)).child(
             row()
                 .key(format!("protect-blue-tl-{idx}"))
                 .w_full()
-                .pad_xy(space::MD, space::SM)
                 .gap(space::SM)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
-                .child(ui::text::data_muted(t, format!("t={}", ev.timestamp_ms)))
+                .child(ui::text::data_muted(t, timeline_stamp(ev.timestamp_ms)).shrink(0.0))
                 .child(ui::text::body(t, ev.note.as_str()).min_w(0.0).grow(1.0)),
         );
     }
@@ -2369,12 +2579,8 @@ fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
             })
             .build(cx);
 
-    let mut left_scroll = col()
-        .key("protect-re-input-scroll")
+    let mut input = col()
         .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
         .pad_xy(tk.inset, tk.block)
         .gap(space::SM)
         .child(
@@ -2437,22 +2643,34 @@ fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
         );
 
     if let Some(err) = &st.re_error {
-        left_scroll = left_scroll
-            .child(Banner::callout("protect-re-err", Tone::Danger, err.clone()).build(cx));
+        input = input.child(Banner::callout("protect-re-err", Tone::Danger, err.clone()).build(cx));
     }
 
     // Persisted triage reports list
-    left_scroll = left_scroll
+    let mut left_scroll = col()
+        .key("protect-re-input-scroll")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .scroll_y()
+        .child(input)
         .child(ui::divider(t))
-        .child(ui::text::body_strong(
-            t,
-            format!("Saved Reports ({})", st.re_saved_reports.len()),
-        ));
+        .child(
+            row()
+                .w_full()
+                .pad_xy(tk.inset, space::SM)
+                .child(ui::text::body_strong(
+                    t,
+                    format!("Saved Reports ({})", st.re_saved_reports.len()),
+                )),
+        );
 
     if st.re_saved_reports.is_empty() {
         left_scroll = left_scroll.child(
-            ui::text::body(t, "Triaged binaries are persisted to SQLite automatically.")
-                .color(t.colors.text_muted),
+            row().w_full().pad_xy(tk.inset, 0.0).child(
+                ui::text::body(t, "Triaged binaries are persisted to SQLite automatically.")
+                    .color(t.colors.text_muted),
+            ),
         );
     } else {
         for rec in &st.re_saved_reports {
@@ -2477,13 +2695,12 @@ fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .focusable()
                     .focus_ring(t.colors.focus_ring)
                     .w_full()
-                    .pad_xy(space::MD, space::SM)
+                    .pad_xy(tk.inset, space::SM)
                     .gap(space::XXS)
-                    .radius(tk.radius.control)
                     .fill(if active {
                         ui::color::selection(t)
                     } else {
-                        ui::color::well(t)
+                        weft::Color::TRANSPARENT
                     })
                     .hover_fill(if active {
                         ui::color::selection(t)
@@ -2769,14 +2986,11 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
                         .offset
                         .map(|o| format!("0x{o:x}"))
                         .unwrap_or_else(|| "n/a".to_string());
-                    inj_box = inj_box.child(
+                    inj_box = inj_box.child(ui::divider(t)).child(
                         col()
                             .key(format!("protect-re-inj-{idx}"))
                             .w_full()
-                            .pad_xy(space::MD, space::SM)
                             .gap(space::XXS)
-                            .fill(ui::color::well(t))
-                            .radius(tk.radius.control)
                             .child(
                                 wrap_row()
                                     .gap(space::SM)
@@ -2818,14 +3032,11 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
                         "va=0x{:x} · file_size={} B · entropy={:.2}",
                         sec.virtual_address, sec.file_size, sec.entropy
                     );
-                    sec_col = sec_col.child(
+                    sec_col = sec_col.child(ui::divider(t)).child(
                         col()
                             .key(format!("protect-re-sec-{idx}"))
                             .w_full()
-                            .pad_xy(space::MD, space::SM)
                             .gap(space::XXS)
-                            .fill(ui::color::well(t))
-                            .radius(tk.radius.control)
                             .child(
                                 wrap_row()
                                     .gap(space::SM)
@@ -2865,7 +3076,7 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
                 t,
                 format!(
                     "Single-Byte XOR Decoded Indicators ({})",
-                    report.xor_hits.len()
+                    shown_count(report.xor_hits.len(), MAX_RE_XOR)
                 ),
             ));
             if report.xor_hits.is_empty() {
@@ -2874,15 +3085,12 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
                     "No single-byte XOR indicators detected.",
                 ));
             } else {
-                for (idx, hit) in report.xor_hits.iter().take(40).enumerate() {
-                    xor_col = xor_col.child(
+                for (idx, hit) in report.xor_hits.iter().take(MAX_RE_XOR).enumerate() {
+                    xor_col = xor_col.child(ui::divider(t)).child(
                         col()
                             .key(format!("protect-re-xor-{idx}"))
                             .w_full()
-                            .pad_xy(space::MD, space::SM)
                             .gap(space::XXS)
-                            .fill(ui::color::well(t))
-                            .radius(tk.radius.control)
                             .child(
                                 wrap_row()
                                     .gap(space::SM)
@@ -2929,6 +3137,7 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
                             "Filter extracted strings…",
                             st.re_string_query.clone(),
                         )
+                        .placeholder("Filter extracted strings…")
                         .on_change(|s: &mut App, _, v| s.protect.re_string_query = v)
                         .build(cx)
                         .w(240.0),
@@ -2943,19 +3152,20 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
                         .on_change(|s: &mut App, _, on| s.protect.re_hide_chaff = on)
                         .build(cx),
                     )
-                    .child(ui::text::caption(t, format!("{} shown", filtered.len()))),
+                    .child(ui::text::caption(
+                        t,
+                        shown_count(filtered.len(), MAX_RE_STRINGS),
+                    )),
             );
 
-            for (idx, entry) in filtered.iter().take(120).enumerate() {
-                scroll = scroll.child(
+            let mut strings = col().w_full().gap(space::XS);
+            for (idx, entry) in filtered.iter().take(MAX_RE_STRINGS).enumerate() {
+                strings = strings.child(
                     row()
                         .key(format!("protect-re-str-{idx}"))
                         .w_full()
-                        .pad_xy(space::MD, space::XS)
                         .gap(space::SM)
                         .align(Align::Center)
-                        .fill(ui::color::well(t))
-                        .radius(tk.radius.control)
                         .child(ui::text::data_muted(t, format!("0x{:x}", entry.offset)))
                         .child(
                             ui::text::data(t, entry.value.as_str())
@@ -2966,6 +3176,7 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
                         .children(entry.is_chaff.then(|| ui::tag(cx, "chaff", Tone::Neutral))),
                 );
             }
+            scroll = scroll.child(strings);
         }
         ReDetailTab::Yara => {
             let yara_text = st
@@ -3054,6 +3265,75 @@ fn view_static_re_report(app: &App, cx: &Cx, size: Size, report: &StaticTriageRe
 mod tests {
     use super::*;
     use penta_core::WorkspaceStore;
+
+    #[test]
+    fn a_corrupt_saved_list_can_be_discarded_and_saving_resumes() {
+        let mut st = State::default();
+        assert!(
+            st.take_loaded_incidents(Ok(Some("{not json".into())))
+                .is_err()
+        );
+        assert!(st.incidents_save_blocked().is_some());
+        // Reading it again finds the same broken list.
+        assert!(
+            st.take_loaded_incidents(Ok(Some("{not json".into())))
+                .is_err()
+        );
+        st.discard_saved_incidents();
+        assert_eq!(st.incidents_save_blocked(), None);
+    }
+
+    #[test]
+    fn a_reload_after_a_failed_read_resumes_saving() {
+        let mut st = State::default();
+        assert!(
+            st.take_loaded_incidents(Err("database is locked".into()))
+                .is_err()
+        );
+        assert!(st.incidents_save_blocked().is_some());
+        assert!(st.take_loaded_incidents(Ok(Some("[]".into()))).is_ok());
+        assert_eq!(st.incidents_save_blocked(), None);
+    }
+
+    #[test]
+    fn saves_finishing_out_of_order_keep_the_newest_incidents() -> Result<(), String> {
+        let store = WorkspaceStore::open_in_memory().map_err(|e| e.to_string())?;
+        let written = Mutex::new(0);
+        let save = |seq: u64, raw: &str| {
+            write_if_newer(&written, seq, || {
+                store
+                    .set_kv(BLUE_INCIDENTS_KV, raw, 1)
+                    .map_err(|e| e.to_string())
+            })
+        };
+        // Edit 2 lands first, then the save of edit 1 finishes late.
+        save(2, "[\"second\"]")?;
+        save(1, "[\"first\"]")?;
+        let kept = store.get_kv(BLUE_INCIDENTS_KV).map_err(|e| e.to_string())?;
+        assert_eq!(kept.as_deref(), Some("[\"second\"]"));
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_entries_read_as_utc_dates() {
+        assert_eq!(timeline_stamp(0), "1970-01-01 00:00 UTC");
+        assert_eq!(timeline_stamp(1_709_993_100_000), "2024-03-09 14:05 UTC");
+        assert_eq!(timeline_stamp(951_782_400_000), "2000-02-29 00:00 UTC");
+    }
+
+    #[test]
+    fn yara_rule_names_stay_within_sixty_characters() {
+        let long_digits = "1".repeat(80);
+        let name = sanitize_yara_rule_name(&long_digits);
+        assert!(name.starts_with("rule_1"));
+        assert_eq!(name.len(), 60);
+    }
+
+    #[test]
+    fn capped_lists_say_how_many_they_leave_out() {
+        assert_eq!(shown_count(300, MAX_RE_STRINGS), "120 of 300 shown");
+        assert_eq!(shown_count(8, MAX_RE_STRINGS), "8 shown");
+    }
 
     #[test]
     fn scans_and_redacts_secrets_and_pii_cleanly() {

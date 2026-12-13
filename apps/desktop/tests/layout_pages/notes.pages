@@ -1,0 +1,39 @@
+== split
+press notes-mode:1
+tick 100
+settle
+== preview
+press notes-mode:2
+tick 100
+settle
+== edit
+press notes-mode:0
+tick 100
+settle
+== dirty
+focus notes-markdown-input:area
+key End cmd
+type more text
+tick 100
+settle
+== files
+press notes-tabs:1
+tick 300
+settle
+== kb
+press notes-tabs:2
+tick 300
+settle
+== kb-empty
+focus notes-kb-search:input
+type zz-no-such-entry-zz
+tick 300
+settle
+== skills
+press notes-tabs:3
+tick 300
+settle
+== skills-split
+press notes-skill-mode:1
+tick 100
+settle

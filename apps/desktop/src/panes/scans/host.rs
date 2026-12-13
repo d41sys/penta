@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use penta_core::{BlobStore, EventBus, HeaderList, WorkspaceStore};
@@ -109,14 +109,16 @@ impl TaskEntry {
 /// (`MAX_LOG_LINES`).
 pub struct ScanRegistry {
     tasks: StdMutex<BTreeMap<u64, TaskEntry>>,
-    next_id: AtomicU64,
 }
+
+/// Task ids are unique across the registries of a run, so an event from a workspace that was
+/// switched away never names a task of the open one.
+static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
 impl ScanRegistry {
     pub fn new() -> Self {
         Self {
             tasks: StdMutex::new(BTreeMap::new()),
-            next_id: AtomicU64::new(1),
         }
     }
 
@@ -134,6 +136,10 @@ impl ScanRegistry {
             .collect()
     }
 
+    pub fn contains(&self, task_id: u64) -> bool {
+        self.lock().contains_key(&task_id)
+    }
+
     pub fn get(&self, task_id: u64) -> Option<ScanTaskDetail> {
         self.lock().get(&task_id).map(TaskEntry::detail)
     }
@@ -146,7 +152,7 @@ impl ScanRegistry {
         &self,
         spec: ScanTaskSpec,
     ) -> Result<(u64, ScanTaskSummary, Arc<AttackControl>), String> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
         let control = Arc::new(AttackControl::default());
         let summary = ScanTaskSummary {
             id,
@@ -254,9 +260,6 @@ impl ScanRegistry {
         }
     }
 }
-
-static DEFAULT_REGISTRY: LazyLock<Arc<ScanRegistry>> =
-    LazyLock::new(|| Arc::new(ScanRegistry::new()));
 
 fn emit_ui(ui: &Option<Proxy<App>>, event: ScanUiEvent) {
     if let Some(proxy) = ui {
@@ -961,12 +964,21 @@ pub(crate) async fn run_task_in_registry(
 }
 
 impl Host {
+    /// Stops every running task: the workspace is closing.
+    pub fn stop_scan_tasks(&self) {
+        self.scan_tasks.control(None, ScanControlAction::Stop);
+    }
+
+    pub fn has_scan_task(&self, task_id: u64) -> bool {
+        self.scan_tasks.contains(task_id)
+    }
+
     pub fn list_scan_tasks(&self) -> Vec<ScanTaskSummary> {
-        DEFAULT_REGISTRY.list()
+        self.scan_tasks.list()
     }
 
     pub fn get_scan_task(&self, task_id: u64) -> Option<ScanTaskDetail> {
-        DEFAULT_REGISTRY.get(task_id)
+        self.scan_tasks.get(task_id)
     }
 
     pub fn start_scan_task(
@@ -993,9 +1005,9 @@ impl Host {
             });
         }
 
-        let (id, summary, control) = DEFAULT_REGISTRY.insert_task(spec.clone())?;
+        let (id, summary, control) = self.scan_tasks.insert_task(spec.clone())?;
         if !skipped.is_empty() {
-            update_and_emit(&DEFAULT_REGISTRY, &ui, id, |e| {
+            update_and_emit(&self.scan_tasks, &ui, id, |e| {
                 e.log(
                     "info",
                     format!(
@@ -1009,7 +1021,7 @@ impl Host {
         emit_ui(&ui, ScanUiEvent::Updated { task: summary });
 
         let deps = ScanDeps::from_host(self);
-        let registry = Arc::clone(&DEFAULT_REGISTRY);
+        let registry = Arc::clone(&self.scan_tasks);
         self.runtime.spawn(run_task_in_registry(
             registry,
             ui,
@@ -1028,25 +1040,26 @@ impl Host {
         action: ScanControlAction,
         ui: Option<Proxy<App>>,
     ) {
-        for task in DEFAULT_REGISTRY.control(task_id, action) {
+        for task in self.scan_tasks.control(task_id, action) {
             emit_ui(&ui, ScanUiEvent::Updated { task });
         }
     }
 
     pub fn rename_scan_task(&self, task_id: u64, name: String, ui: Option<Proxy<App>>) {
-        if let Some(task) = DEFAULT_REGISTRY.rename(task_id, &name) {
+        if let Some(task) = self.scan_tasks.rename(task_id, &name) {
             emit_ui(&ui, ScanUiEvent::Updated { task });
         }
     }
 
     pub fn delete_scan_task(&self, task_id: u64, ui: Option<Proxy<App>>) {
-        if DEFAULT_REGISTRY.delete(task_id) {
+        if self.scan_tasks.delete(task_id) {
             emit_ui(&ui, ScanUiEvent::Removed { task_id });
         }
     }
 
     pub fn rerun_scan_task(&self, task_id: u64, ui: Option<Proxy<App>>) -> Result<u64, String> {
-        let spec = DEFAULT_REGISTRY
+        let spec = self
+            .scan_tasks
             .spec_of(task_id)
             .ok_or_else(|| "Scan task not found.".to_string())?;
         self.start_scan_task(spec, ui)

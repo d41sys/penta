@@ -16,14 +16,15 @@ use penta_core::store::{
 use penta_core::{EventKind, TrafficState, TrafficTool, WorkspaceEvent};
 use weft::kit::{MenuOption, Tone};
 use weft::{
-    Act, Align, Builtin, Color, Cursor, Cx, El, Family, KeyEvent, Role, ScrollState, SortOrder,
-    TextAlign, Theme, col, el, icon, list, rich, row, span,
+    Act, Align, Builtin, Cursor, Cx, El, KeyEvent, Role, ScrollState, SortOrder, TextAlign, Theme,
+    col, el, icon, list, row,
 };
 
 use crate::App;
-use crate::host::{Detail, Host};
+use crate::panes::history::detail::{self, Mode};
+use crate::panes::history::{HistoryDetail, expression_error};
 use crate::panes::{Pane, repeater};
-use crate::theme::{self, Syntax};
+use crate::theme;
 use crate::ui::{self, Item, Kind, Size, Tokens, grid, space};
 
 /// Rows fetched per page.
@@ -34,8 +35,6 @@ const TAIL_LIMIT: usize = 500;
 const WINDOW_CAP: usize = 5_000;
 /// Trigger next page when within this many px of the bottom.
 const NEAR_END: f32 = 600.0;
-/// Max bytes shown in Hex view.
-const MAX_HEX_BYTES: usize = 16_384;
 const FILTER_ERROR_PREFIX: &str = "filter: ";
 
 pub const ALL_TOOLS: [TrafficTool; 10] = [
@@ -73,297 +72,7 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-// ---- Formatting & detail views -----------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum InspectorMode {
-    #[default]
-    Pretty,
-    Raw,
-    Headers,
-    Hex,
-}
-
-impl InspectorMode {
-    const ALL: [InspectorMode; 4] = [
-        InspectorMode::Pretty,
-        InspectorMode::Raw,
-        InspectorMode::Headers,
-        InspectorMode::Hex,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            InspectorMode::Pretty => "Pretty",
-            InspectorMode::Raw => "Raw",
-            InspectorMode::Headers => "Headers",
-            InspectorMode::Hex => "Hex",
-        }
-    }
-}
-
-pub type Run = (String, Syntax);
-
-#[derive(Default)]
-pub struct SideView {
-    pub empty: bool,
-    pub pretty: Vec<Vec<Run>>,
-    pub raw: Vec<String>,
-    pub start_line: String,
-    pub headers: Vec<(String, String)>,
-    pub hex: Vec<String>,
-    pub hex_note: Option<String>,
-    pub binary_note: Option<String>,
-}
-
-pub struct DetailView {
-    pub request: SideView,
-    pub response: SideView,
-}
-
-#[derive(Clone)]
-pub struct LoggerDetail {
-    pub detail: Detail,
-    pub view: Arc<DetailView>,
-}
-
-impl DetailView {
-    pub fn new(d: &Detail, response_body: &[u8]) -> Self {
-        Self {
-            request: SideView::new(&d.request_text, &d.request_body, d.request_binary),
-            response: SideView::new(&d.response_text, response_body, d.response_binary),
-        }
-    }
-}
-
-impl SideView {
-    pub fn new(text_msg: &str, body: &[u8], binary: bool) -> Self {
-        if text_msg.is_empty() {
-            return Self {
-                empty: true,
-                ..Self::default()
-            };
-        }
-        let (head, body_text) = match text_msg.find("\n\n") {
-            Some(at) => (&text_msg[..at], &text_msg[at + 2..]),
-            None => (text_msg, ""),
-        };
-        let shown = if binary { "" } else { body_text };
-        let raw_text = format!("{head}\n\n{shown}");
-        let mut lines = head.lines();
-        let start_line = lines.next().unwrap_or_default().to_string();
-        let headers: Vec<(String, String)> = lines
-            .filter_map(|l| {
-                let colon = l.find(':').filter(|&c| c > 0)?;
-                Some((
-                    l[..colon].trim().to_string(),
-                    l[colon + 1..].trim().to_string(),
-                ))
-            })
-            .collect();
-
-        let mut pretty = Vec::with_capacity(headers.len() + 8);
-        pretty.push(start_runs(&start_line));
-        for (k, v) in &headers {
-            pretty.push(vec![
-                (k.clone(), Syntax::Key),
-                (": ".to_string(), Syntax::Punct),
-                (v.clone(), Syntax::Val),
-            ]);
-        }
-        if !shown.trim().is_empty() {
-            pretty.push(Vec::new());
-            match pretty_json(shown) {
-                Some(json) => pretty.extend(json),
-                None => pretty.extend(shown.lines().map(|l| vec![(l.to_string(), Syntax::Val)])),
-            }
-        }
-
-        let mut bytes = Vec::with_capacity(head.len() + 2 + body.len());
-        bytes.extend_from_slice(head.as_bytes());
-        bytes.extend_from_slice(b"\n\n");
-        bytes.extend_from_slice(body);
-        let (hex, hex_note) = hex_dump(&bytes);
-
-        Self {
-            empty: false,
-            pretty,
-            raw: raw_text.lines().map(str::to_string).collect(),
-            start_line,
-            headers,
-            hex,
-            hex_note,
-            binary_note: binary.then(|| {
-                format!(
-                    "Binary body, {} bytes. Switch to Hex to see it.",
-                    body.len()
-                )
-            }),
-        }
-    }
-
-    fn line_count(&self, mode: InspectorMode) -> usize {
-        match mode {
-            InspectorMode::Pretty => self.pretty.len(),
-            InspectorMode::Raw => self.raw.len(),
-            InspectorMode::Hex => self.hex.len(),
-            InspectorMode::Headers => self.headers.len() + 2,
-        }
-    }
-}
-
-fn start_runs(line: &str) -> Vec<Run> {
-    let mut parts = line.splitn(3, ' ');
-    let first = parts.next().unwrap_or_default();
-    let is_resp = first.starts_with("HTTP");
-    let mut runs = vec![(
-        first.to_string(),
-        if is_resp { Syntax::Kw } else { Syntax::Cmd },
-    )];
-    if let Some(second) = parts.next() {
-        runs.push((
-            format!(" {second}"),
-            if is_resp { Syntax::Num } else { Syntax::Url },
-        ));
-    }
-    if let Some(rest) = parts.next() {
-        runs.push((format!(" {rest}"), Syntax::Comment));
-    }
-    runs
-}
-
-pub fn pretty_json(src: &str) -> Option<Vec<Vec<Run>>> {
-    let src = src.trim();
-    if !(src.starts_with('{') || src.starts_with('[')) {
-        return None;
-    }
-    serde_json::from_str::<serde::de::IgnoredAny>(src).ok()?;
-    let chars: Vec<char> = src.chars().collect();
-    let mut out: Vec<Vec<Run>> = vec![Vec::new()];
-    let mut depth = 0usize;
-    let mut i = 0;
-    let next_solid = |from: usize| chars[from..].iter().copied().find(|c| !c.is_whitespace());
-    fn push(out: &mut [Vec<Run>], s: String, syn: Syntax) {
-        if let Some(line) = out.last_mut() {
-            line.push((s, syn));
-        }
-    }
-    let newline = |out: &mut Vec<Vec<Run>>, depth: usize| {
-        out.push(Vec::new());
-        if depth > 0 {
-            push(out, "  ".repeat(depth), Syntax::Punct);
-        }
-    };
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            c if c.is_whitespace() => i += 1,
-            '{' | '[' => {
-                let close = if c == '{' { '}' } else { ']' };
-                if next_solid(i + 1) == Some(close) {
-                    push(&mut out, format!("{c}{close}"), Syntax::Punct);
-                    i += 1;
-                    while i < chars.len() && chars[i] != close {
-                        i += 1;
-                    }
-                    i += 1;
-                } else {
-                    push(&mut out, c.to_string(), Syntax::Punct);
-                    depth += 1;
-                    newline(&mut out, depth);
-                    i += 1;
-                }
-            }
-            '}' | ']' => {
-                depth = depth.saturating_sub(1);
-                newline(&mut out, depth);
-                push(&mut out, c.to_string(), Syntax::Punct);
-                i += 1;
-            }
-            ',' => {
-                push(&mut out, ",".to_string(), Syntax::Punct);
-                newline(&mut out, depth);
-                i += 1;
-            }
-            ':' => {
-                push(&mut out, ": ".to_string(), Syntax::Punct);
-                i += 1;
-            }
-            '"' => {
-                let start = i;
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    i += if chars[i] == '\\' { 2 } else { 1 };
-                }
-                i = (i + 1).min(chars.len());
-                let s: String = chars[start..i].iter().collect();
-                let key = next_solid(i) == Some(':');
-                push(&mut out, s, if key { Syntax::Key } else { Syntax::Str });
-            }
-            _ => {
-                let start = i;
-                while i < chars.len()
-                    && !matches!(chars[i], ',' | '}' | ']' | ':')
-                    && !chars[i].is_whitespace()
-                {
-                    i += 1;
-                }
-                let s: String = chars[start..i].iter().collect();
-                let syn = if matches!(s.as_str(), "true" | "false" | "null") {
-                    Syntax::Kw
-                } else {
-                    Syntax::Num
-                };
-                push(&mut out, s, syn);
-            }
-        }
-    }
-    Some(out)
-}
-
-pub fn hex_dump(bytes: &[u8]) -> (Vec<String>, Option<String>) {
-    use std::fmt::Write as _;
-    let shown = &bytes[..bytes.len().min(MAX_HEX_BYTES)];
-    let lines = shown
-        .chunks(16)
-        .enumerate()
-        .map(|(n, chunk)| {
-            let mut line = String::with_capacity(80);
-            let _ = write!(line, "{:08x}  ", n * 16);
-            for i in 0..16 {
-                match chunk.get(i) {
-                    Some(b) => {
-                        let _ = write!(line, "{b:02x}");
-                    }
-                    None => line.push_str("  "),
-                }
-                line.push_str(match i {
-                    7 => "  ",
-                    15 => "",
-                    _ => " ",
-                });
-            }
-            line.push_str("  |");
-            line.extend(chunk.iter().map(|&b| {
-                if (0x20..=0x7e).contains(&b) {
-                    b as char
-                } else {
-                    '.'
-                }
-            }));
-            line.push('|');
-            line
-        })
-        .collect();
-    let note = (bytes.len() > shown.len()).then(|| {
-        format!(
-            "Hex view truncated ({} / {} bytes)",
-            shown.len(),
-            bytes.len()
-        )
-    });
-    (lines, note)
-}
+// ---- Formatting --------------------------------------------------------------------------
 
 pub fn format_bytes(n: Option<u64>) -> String {
     match n {
@@ -399,34 +108,6 @@ fn duration_text(row: &TrafficQueryRow) -> String {
         return format_duration(Some((now_ms() - row.record.timestamp_ms).max(0) as u64));
     }
     format_duration(row.duration_ms)
-}
-
-// ---- Host calls --------------------------------------------------------------------------
-
-impl Host {
-    /// Load full exchange detail plus pre-formatted Pretty/Raw/Headers/Hex views for Logger.
-    pub fn logger_detail(
-        &self,
-        id: i64,
-    ) -> impl Future<Output = Result<LoggerDetail, String>> + Send + 'static {
-        let read = self.traffic_detail(id);
-        let blobs = self.blobs.clone();
-        async move {
-            let detail = read.await?;
-            tokio::task::spawn_blocking(move || {
-                let response_body = detail
-                    .record
-                    .response_blob_hash
-                    .as_deref()
-                    .and_then(|h| blobs.get(h).ok())
-                    .unwrap_or_default();
-                let view = Arc::new(DetailView::new(&detail, &response_body));
-                LoggerDetail { detail, view }
-            })
-            .await
-            .map_err(|e| e.to_string())
-        }
-    }
 }
 
 // ---- Filter & state ----------------------------------------------------------------------
@@ -475,11 +156,13 @@ pub struct State {
     live: bool,
     paused_events: u64,
     selected_id: Option<i64>,
-    detail: Option<LoggerDetail>,
+    detail: Option<HistoryDetail>,
+    /// Bumped each time `detail` changes; the detail lines' memos key on it.
+    detail_rev: u64,
     detail_loading: Option<i64>,
     detail_wanted: Option<i64>,
-    request_mode: InspectorMode,
-    response_mode: InspectorMode,
+    request_mode: Mode,
+    response_mode: Mode,
     open_menu: Option<OpenMenu>,
     loaded: bool,
     paging: bool,
@@ -504,10 +187,11 @@ impl Default for State {
             paused_events: 0,
             selected_id: None,
             detail: None,
+            detail_rev: 0,
             detail_loading: None,
             detail_wanted: None,
-            request_mode: InspectorMode::Pretty,
-            response_mode: InspectorMode::Pretty,
+            request_mode: Mode::Pretty,
+            response_mode: Mode::Pretty,
             open_menu: None,
             loaded: false,
             paging: false,
@@ -583,6 +267,24 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     pump(app);
 }
 
+/// The bus dropped events: as [`on_event`] for the rows it would have named. A paused view
+/// keeps its rows and counts the loss as something new.
+pub fn on_lag(app: &mut App) {
+    let l = &mut app.logger;
+    if !l.live {
+        l.paused_events += 1;
+        return;
+    }
+    l.want_tail = true;
+    let pending = l
+        .rows
+        .iter()
+        .filter(|r| r.record.state == TrafficState::Pending)
+        .map(|r| r.record.id);
+    l.want_settle.extend(pending);
+    pump(app);
+}
+
 fn query_failed(app: &mut App, err: &str) {
     match err.split_once(FILTER_ERROR_PREFIX) {
         Some((_, msg)) => app.logger.httpql_error = Some(msg.to_string()),
@@ -590,7 +292,7 @@ fn query_failed(app: &mut App, err: &str) {
     }
 }
 
-fn reload(app: &mut App) {
+pub fn reload(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     let l = &mut app.logger;
     l.generation += 1;
@@ -615,26 +317,36 @@ fn reload(app: &mut App) {
         app.logger.paging = false;
         app.logger.loaded = true;
         match result {
-            Ok(res) => {
-                let l = &mut app.logger;
-                l.httpql_error = None;
-                l.total = res.total;
-                l.rows = res.rows;
-                let still_present = l
-                    .selected_id
-                    .is_some_and(|id| l.rows.iter().any(|r| r.record.id == id));
-                if !still_present {
-                    l.selected_id = l.rows.first().map(|r| r.record.id);
-                    if let Some(id) = l.selected_id {
-                        load_detail(app, id);
-                    } else {
-                        app.logger.detail = None;
-                    }
-                }
-            }
+            Ok(res) => reloaded(app, res),
             Err(e) => query_failed(app, &e),
         }
     });
+}
+
+/// The first page of a new query.
+fn reloaded(app: &mut App, res: TrafficQueryResult) {
+    let l = &mut app.logger;
+    // The query ran with the expression in force: the reason under the field stays while the
+    // field holds a different one that does not parse.
+    let draft = l.httpql_draft.trim();
+    l.httpql_error = if draft == l.httpql_applied {
+        None
+    } else {
+        expression_error(draft)
+    };
+    l.total = res.total;
+    l.rows = res.rows;
+    let still_present = l
+        .selected_id
+        .is_some_and(|id| l.rows.iter().any(|r| r.record.id == id));
+    if !still_present {
+        l.selected_id = l.rows.first().map(|r| r.record.id);
+        if let Some(id) = l.selected_id {
+            load_detail(app, id);
+        } else {
+            app.logger.detail = None;
+        }
+    }
 }
 
 fn load_more(app: &mut App) {
@@ -843,20 +555,25 @@ fn load_detail(app: &mut App, id: i64) {
         return;
     }
     l.detail_loading = Some(id);
-    app.spawn(host.logger_detail(id), move |app, _, result| {
+    app.spawn(host.history_detail(id), move |app, _, result| {
         let l = &mut app.logger;
         l.detail_loading = None;
         let wanted = l.detail_wanted.take();
         let current = l.selected_id;
         match result {
-            Ok(d) if current == Some(id) => l.detail = Some(d),
+            Ok(d) if current == Some(id) => {
+                l.detail_rev = l.detail_rev.wrapping_add(1);
+                l.detail = Some(d);
+            }
             Ok(_) => {}
             Err(e) if current == Some(id) => {
                 app.toast(Tone::Danger, format!("Failed to load #{id}: {e}"));
             }
             Err(_) => {}
         }
-        if let Some(next) = wanted.filter(|&w| w != id && app.logger.selected_id == Some(w)) {
+        // The same id again is a re-read asked for while this one was in flight (the exchange
+        // finished meanwhile): what just landed may predate it.
+        if let Some(next) = wanted.filter(|&w| app.logger.selected_id == Some(w)) {
             load_detail(app, next);
         }
     });
@@ -895,6 +612,17 @@ fn open_in_repeater(app: &mut App, act: &mut Act, id: i64) {
             Err(e) => app.toast(Tone::Danger, format!("Failed to load #{id}: {e}")),
         },
     );
+}
+
+/// Enter or Apply: an expression that does not parse stays in the field with the reason under
+/// it, and the one in force (with the rows and the live tail it drives) stays.
+fn apply_httpql(app: &mut App) {
+    let l = &mut app.logger;
+    l.httpql_error = expression_error(&l.httpql_draft);
+    if l.httpql_error.is_none() {
+        l.httpql_applied = l.httpql_draft.trim().to_string();
+        reload(app);
+    }
 }
 
 fn clear_filters(app: &mut App) {
@@ -1090,26 +818,23 @@ fn toolbars(app: &App, cx: &Cx, width: f32) -> El<App> {
     .invalid(l.httpql_error.is_some())
     .clearable(true)
     .on_change(|app: &mut App, _, v| {
-        let cleared = v.is_empty() && !app.logger.httpql_applied.is_empty();
-        app.logger.httpql_draft = v;
-        if cleared {
-            app.logger.httpql_applied.clear();
-            app.logger.httpql_error = None;
-            reload(app);
+        let l = &mut app.logger;
+        let emptied = v.is_empty();
+        l.httpql_draft = v;
+        if emptied {
+            l.httpql_error = None;
+            if !l.httpql_applied.is_empty() {
+                l.httpql_applied.clear();
+                reload(app);
+            }
         }
     })
-    .on_submit(|app: &mut App, _| {
-        app.logger.httpql_applied = app.logger.httpql_draft.clone();
-        reload(app);
-    })
+    .on_submit(|app: &mut App, _| apply_httpql(app))
     .build(cx)
     .w(httpql_w);
 
     let apply_btn = ui::button(cx, "logger-httpql-apply", "Apply", Kind::Quiet)
-        .on_press(|app: &mut App, _| {
-            app.logger.httpql_applied = app.logger.httpql_draft.clone();
-            reload(app);
-        })
+        .on_press(|app: &mut App, _| apply_httpql(app))
         .build(cx);
 
     let count_el = ui::text::data_muted(t, count_str.clone())
@@ -1387,16 +1112,22 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
             let cells = cols_body.iter().enumerate().map(|(d, &(ci, w))| {
                 let inner = match LOG_COLS[ci].id {
                     "id" => Some(
-                        grid::data(&ink, format!("#{id}"), ink.muted).text_align(TextAlign::End),
+                        grid::data(&ink, format!("#{id}"), ink.muted)
+                            .text_align(TextAlign::End)
+                            .tooltip(format!("#{id}")),
                     ),
-                    "tool" => Some(grid::data(&ink, tool_label(r.record.tool), ink.body)),
+                    "tool" => Some(
+                        grid::data(&ink, tool_label(r.record.tool), ink.body)
+                            .tooltip(tool_label(r.record.tool)),
+                    ),
                     "method" => Some(
                         grid::data(
                             &ink,
                             r.record.method.clone(),
                             theme::method_color(t, &r.record.method),
                         )
-                        .weight(ink.semibold),
+                        .weight(ink.semibold)
+                        .tooltip(r.record.method.clone()),
                     ),
                     "host" => Some(
                         grid::data(&ink, r.record.host.clone(), ink.body)
@@ -1416,19 +1147,30 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                                 (r.record.status_code > 0).then_some(r.record.status_code),
                             )
                         };
-                        let mut cell = grid::data(&ink, s, color).text_align(TextAlign::End);
+                        let mut cell = grid::data(&ink, s.clone(), color)
+                            .text_align(TextAlign::End)
+                            .tooltip(s);
                         if !muted {
                             cell = cell.weight(ink.semibold);
                         }
                         Some(cell)
                     }
-                    "length" => Some(
-                        grid::data(&ink, format_bytes(r.response_length), ink.body)
-                            .text_align(TextAlign::End),
-                    ),
-                    "duration" => Some(
-                        grid::data(&ink, duration_text(r), ink.muted).text_align(TextAlign::End),
-                    ),
+                    "length" => {
+                        let s = format_bytes(r.response_length);
+                        Some(
+                            grid::data(&ink, s.clone(), ink.body)
+                                .text_align(TextAlign::End)
+                                .tooltip(s),
+                        )
+                    }
+                    "duration" => {
+                        let s = duration_text(r);
+                        Some(
+                            grid::data(&ink, s.clone(), ink.muted)
+                                .text_align(TextAlign::End)
+                                .tooltip(s),
+                        )
+                    }
                     _ => None,
                 };
                 grid::cell(&ink, d, w, inner)
@@ -1470,10 +1212,6 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
 }
 
 // ---- Detail view -------------------------------------------------------------------------
-
-fn syntax_color_map(t: &Theme, s: Syntax) -> Color {
-    theme::syntax_color(t, s)
-}
 
 fn detail_side(app: &App, cx: &Cx, is_request: bool, side_size: Size) -> El<App> {
     let t = cx.theme();
@@ -1563,12 +1301,12 @@ fn detail_side(app: &App, cx: &Cx, is_request: bool, side_size: Size) -> El<App>
         ui::segmented(
             &format!("logger-{id_tag}-mode"),
             &format!("{title} view"),
-            InspectorMode::ALL.map(InspectorMode::label),
+            Mode::ALL.map(Mode::label),
         )
-        .selected(InspectorMode::ALL.iter().position(|&m| m == mode))
+        .selected(Mode::ALL.iter().position(|&m| m == mode))
         .on_select(move |app: &mut App, _, idx| {
             app.logger.open_menu = None;
-            if let Some(&next) = InspectorMode::ALL.get(idx) {
+            if let Some(&next) = Mode::ALL.get(idx) {
                 if is_request {
                     app.logger.request_mode = next;
                 } else {
@@ -1596,151 +1334,22 @@ fn detail_side(app: &App, cx: &Cx, is_request: bool, side_size: Size) -> El<App>
                 view.response.empty
             }) =>
         {
-            let side_ref = if is_request {
-                &view.request
-            } else {
-                &view.response
+            let keys = detail::Keys {
+                well: format!("logger-{id_tag}-body"),
+                scroll: format!("logger-{id_tag}-scroll"),
+                list: format!("logger-{id_tag}-lines"),
+                row: format!("logger-{id_tag}-l"),
+                text: format!("logger-{id_tag}-t"),
+                memo: format!("logger-{id_tag}-m"),
             };
-            let line_count = side_ref.line_count(mode);
-            let note = match mode {
-                InspectorMode::Hex => side_ref.hex_note.clone(),
-                InspectorMode::Pretty | InspectorMode::Raw => side_ref.binary_note.clone(),
-                InspectorMode::Headers => None,
-            };
-            let mut body_col = col()
-                .key(format!("logger-{id_tag}-body"))
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fill(ui::color::well(t));
-            if let Some(note) = note {
-                body_col = body_col.child(
-                    row()
-                        .pad_xy(tk.inset, tk.gap)
-                        .child(ui::text::caption(t, note.clone()).tooltip(note)),
-                );
-            }
-            let lines_list = list(
-                format!("logger-{id_tag}-lines"),
-                line_count,
-                move |i| format!("logger-{id_tag}-l{i}"),
-                move |_app: &App, cx: &Cx, i| {
-                    let t = cx.theme();
-                    let tk = Tokens::of(t);
-                    let side = if is_request {
-                        &view.request
-                    } else {
-                        &view.response
-                    };
-                    let line_h = tk.text.label.line + 2.0 * space::XXS;
-                    match mode {
-                        InspectorMode::Pretty => {
-                            let runs = side.pretty.get(i).map(Vec::as_slice).unwrap_or_default();
-                            let content = if runs.is_empty() {
-                                ui::text::data(t, " ")
-                            } else {
-                                rich(runs.iter().map(|(s, syn)| {
-                                    let sp = span(s.clone()).color(syntax_color_map(t, *syn));
-                                    if *syn == Syntax::Cmd {
-                                        sp.weight(ui::tokens::SEMIBOLD)
-                                    } else {
-                                        sp
-                                    }
-                                }))
-                                .family(Family::Mono)
-                                .font_size(tk.text.label.size)
-                                .line_height(tk.text.label.line)
-                                .max_lines(1)
-                            };
-                            row()
-                                .h(line_h)
-                                .align(Align::Center)
-                                .pad_xy(tk.inset, 0.0)
-                                .child(content)
-                        }
-                        InspectorMode::Raw => {
-                            let line_str = side.raw.get(i).cloned().unwrap_or_default();
-                            row()
-                                .h(line_h)
-                                .align(Align::Center)
-                                .pad_xy(tk.inset, 0.0)
-                                .child(ui::text::data(t, line_str))
-                        }
-                        InspectorMode::Hex => {
-                            let line_str = side.hex.get(i).cloned().unwrap_or_default();
-                            row()
-                                .h(line_h)
-                                .align(Align::Center)
-                                .pad_xy(tk.inset, 0.0)
-                                .child(ui::text::data(t, line_str))
-                        }
-                        InspectorMode::Headers => {
-                            let (name, val, is_head) = match i {
-                                0 => ("Header".to_string(), "Value".to_string(), true),
-                                1 => ("Start line".to_string(), side.start_line.clone(), false),
-                                n => match side.headers.get(n - 2) {
-                                    Some((k, v)) => (k.clone(), v.clone(), false),
-                                    None => (String::new(), String::new(), false),
-                                },
-                            };
-                            let k_el = if is_head {
-                                ui::text::label(t, name.clone()).tooltip(name)
-                            } else {
-                                ui::text::data(t, name.clone())
-                                    .color(syntax_color_map(t, Syntax::Key))
-                                    .tooltip(name)
-                            };
-                            let v_el = if is_head {
-                                ui::text::label(t, val.clone()).tooltip(val)
-                            } else {
-                                ui::text::data(t, val.clone()).tooltip(val)
-                            };
-                            row()
-                                .role(Role::Row)
-                                .h(tk.text.label.line + 2.0 * space::XS)
-                                .w_full()
-                                .align(Align::Center)
-                                .pad_xy(tk.inset, 0.0)
-                                .gap(tk.block)
-                                .child(k_el.w(0.0).min_w(0.0).grow(35.0))
-                                .child(v_el.w(0.0).min_w(0.0).grow(65.0))
-                                .child(
-                                    el().absolute()
-                                        .left(0.0)
-                                        .right(0.0)
-                                        .bottom(0.0)
-                                        .h(1.0)
-                                        .fill(ui::color::hairline(t)),
-                                )
-                        }
-                    }
-                },
-            );
-            body_col.child(
-                col()
-                    .key(format!("logger-{id_tag}-scroll"))
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .scroll_y()
-                    .scroll_x()
-                    .pad_xy(0.0, tk.gap)
-                    .child(lines_list.w_full()),
-            )
+            let version = detail::version(l.detail_rev, mode, t);
+            detail::message(t, keys, view, is_request, mode, version)
         }
-        _ => col()
-            .key(format!("logger-{id_tag}-empty"))
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .pad(tk.inset)
-            .fill(ui::color::well(t))
-            .center()
-            .child(
-                ui::text::body(t, format!("Select an exchange to inspect its {id_tag}."))
-                    .color(t.colors.text_muted)
-                    .text_align(TextAlign::Center),
-            ),
+        _ => detail::empty(
+            t,
+            &format!("logger-{id_tag}-empty"),
+            &format!("Select an exchange to inspect its {id_tag}."),
+        ),
     };
 
     col()
@@ -1871,7 +1480,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_bytes_duration_status_and_hex() {
+    fn formats_bytes_duration_and_status() {
         assert_eq!(format_bytes(None), "");
         assert_eq!(format_bytes(Some(512)), "512");
         assert_eq!(format_bytes(Some(2048)), "2.0K");
@@ -1894,25 +1503,48 @@ mod tests {
             status_text(&make_row(2, TrafficTool::Agent, 0, TrafficState::Pending)),
             ("pending".to_string(), true)
         );
-
-        let (hex, note) = hex_dump(b"GET / HTTP/1.1");
-        assert_eq!(hex.len(), 1);
-        assert!(hex[0].contains("|GET / HTTP/1.1|"));
-        assert!(note.is_none());
     }
 
     #[test]
-    fn side_view_parses_headers_pretty_json_and_hex() {
-        let msg = "HTTP/1.1 200 OK\nContent-Type: application/json\n\n{\"ok\":true}";
-        let side = SideView::new(msg, b"{\"ok\":true}", false);
-        assert!(!side.empty);
-        assert_eq!(side.start_line, "HTTP/1.1 200 OK");
-        assert_eq!(
-            side.headers,
-            vec![("Content-Type".to_string(), "application/json".to_string())]
+    fn a_rejected_expression_keeps_the_one_in_force() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut app = App::new(&dir, true);
+        app.logger.httpql_draft = "status >= 500".to_string();
+        apply_httpql(&mut app);
+        assert_eq!(app.logger.httpql_applied, "status >= 500");
+        assert_eq!(app.logger.httpql_error, None);
+
+        // A typo is shown and not applied: the tail and the paging keep a query the store takes.
+        app.logger.httpql_draft = "stauts >= 500".to_string();
+        apply_httpql(&mut app);
+        assert_eq!(app.logger.httpql_applied, "status >= 500");
+        assert!(
+            app.logger
+                .httpql_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("unknown field 'stauts' at column 1"))
         );
-        assert!(side.pretty.len() >= 5);
-        assert!(!side.hex.is_empty());
+        assert_eq!(
+            app.logger.query().expression.as_deref(),
+            Some("status >= 500")
+        );
+
+        // A tool chip, a sort or a search reloads with the one in force: the typo in the
+        // field keeps its reason.
+        let page = || TrafficQueryResult {
+            rows: Vec::new(),
+            total: 0,
+        };
+        reloaded(&mut app, page());
+        assert!(app.logger.httpql_error.is_some());
+
+        // The field back on the one in force: nothing to flag.
+        app.logger.httpql_draft = "status >= 500 ".to_string();
+        reloaded(&mut app, page());
+        assert_eq!(app.logger.httpql_error, None);
     }
 
     #[test]

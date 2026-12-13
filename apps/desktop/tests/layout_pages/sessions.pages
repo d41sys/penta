@@ -1,0 +1,76 @@
+== one-rule
+press sessions-empty-add
+tick 100
+settle
+== actions
+focus sessions-edit-scope:input
+key Tab
+key Tab
+key Tab
+key Tab
+key Tab
+key Tab
+key Enter
+key Tab
+key Enter
+key Tab
+key Enter
+tick 100
+settle
+== macro
+scroll-to-end sessions-editor-scroll
+tick 100
+settle
+== extractor-open
+press sessions-act-3-step-0-ext
+tick 100
+settle
+== json-pointer
+press sessions-act-3-step-0-ext:list:1
+tick 100
+settle
+scroll-to-end sessions-editor-scroll
+settle
+== prefix-suffix
+press sessions-act-3-step-0-ext
+tick 100
+settle
+press sessions-act-3-step-0-ext:list:2
+press sessions-act-3-add-step
+tick 100
+settle
+scroll-to-end sessions-editor-scroll
+settle
+== invalid-scope
+scroll sessions-editor-scroll -4000
+focus sessions-edit-scope:input
+type ([unclosed
+tick 100
+settle
+== save-invalid
+press sessions-save
+tick 200
+settle
+== many-rules
+focus sessions-edit-scope:input
+key a cmd
+key Backspace
+press sessions-add
+press sessions-add
+press sessions-rule-1-dup
+press sessions-rule-0-on
+focus sessions-edit-name:input
+key a cmd
+type A rule name long enough that it will not fit in the list column at any width at all
+tick 100
+settle
+== saved
+press sessions-save
+tick 300
+settle
+== no-tools-no-actions
+press sessions-tool-Scanner
+press sessions-tool-Intruder
+press sessions-act-0-remove
+tick 100
+settle

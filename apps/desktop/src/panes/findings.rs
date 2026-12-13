@@ -75,6 +75,8 @@ pub struct State {
     export_preview: Option<RedactedExport>,
     export_filename: String,
     export_busy: bool,
+    /// Number of the last render asked for; only its result is shown.
+    export_seq: u64,
     last_saved_path: Option<String>,
     // Lifecycle
     next_seq: u64,
@@ -113,6 +115,7 @@ impl Default for State {
             export_preview: None,
             export_filename: ExportFormat::Html.default_filename(now_ms()),
             export_busy: false,
+            export_seq: 0,
             last_saved_path: None,
             next_seq: 0,
             loaded: false,
@@ -123,6 +126,40 @@ impl Default for State {
 }
 
 impl State {
+    /// Starts a render of `format`; returns the number its result must carry.
+    fn begin_export(&mut self, format: ExportFormat, now: i64) -> u64 {
+        if self.export_format != format {
+            // Another format's preview must not be copied or saved under this one's name.
+            self.export_preview = None;
+        }
+        self.export_format = format;
+        self.export_filename = format.default_filename(now);
+        self.export_busy = true;
+        self.export_seq += 1;
+        self.export_seq
+    }
+
+    /// Takes the result of render `seq`; a render asked for since makes it stale.
+    fn finish_export(
+        &mut self,
+        seq: u64,
+        result: Result<RedactedExport, String>,
+    ) -> Result<(), String> {
+        if seq != self.export_seq {
+            return Ok(());
+        }
+        self.export_busy = false;
+        self.export_preview = Some(result?);
+        Ok(())
+    }
+
+    /// The preview of the format chosen now, the only one Copy and Save may use.
+    fn current_export(&self) -> Option<&RedactedExport> {
+        self.export_preview
+            .as_ref()
+            .filter(|p| p.format == self.export_format)
+    }
+
     fn sync_triage_draft(&mut self) {
         let Some(sel_id) = self.selected_id.clone() else {
             self.triage_draft_for = None;
@@ -159,9 +196,6 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 }
 
 pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
-    if !app.findings.loaded {
-        return;
-    }
     if matches!(
         ev.kind,
         EventKind::FindingCandidate
@@ -169,11 +203,19 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
             | EventKind::TrafficExchangeCaptured
             | EventKind::SecretLeakDetected
     ) {
-        if app.findings.loading {
-            app.findings.pending_reload = true;
-        } else {
-            reload(app);
-        }
+        on_lag(app);
+    }
+}
+
+/// Read the findings again once they have been opened, after the load in flight if there is one.
+pub fn on_lag(app: &mut App) {
+    if !app.findings.loaded {
+        return;
+    }
+    if app.findings.loading {
+        app.findings.pending_reload = true;
+    } else {
+        reload(app);
     }
 }
 
@@ -431,25 +473,32 @@ fn generate_export(app: &mut App, format: ExportFormat) {
     let Some(host) = app.host.clone() else {
         return;
     };
-    app.findings.export_format = format;
-    app.findings.export_filename = format.default_filename(now_ms());
-    app.findings.export_busy = true;
-    app.spawn(host.findings_generate_export(format), |app, _, result| {
-        app.findings.export_busy = false;
-        match result {
-            Ok(out) => {
-                app.findings.export_preview = Some(out);
+    let seq = app.findings.begin_export(format, now_ms());
+    app.spawn(
+        host.findings_generate_export(format),
+        move |app, _, result| {
+            let result = result.map_err(|e| e.to_string());
+            if let Err(e) = app.findings.finish_export(seq, result) {
+                app.toast(Tone::Danger, format!("Export failed: {e}"));
             }
-            Err(e) => app.toast(Tone::Danger, format!("Export failed: {e}")),
-        }
-    });
+        },
+    );
+}
+
+fn copy_export(app: &mut App, act: &mut Act) {
+    let Some(preview) = app.findings.current_export() else {
+        return;
+    };
+    act.copy(preview.content.clone());
+    let msg = format!("Copied redacted export ({} bytes).", preview.content.len());
+    app.toast(Tone::Success, msg);
 }
 
 fn save_export_file(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
     };
-    let Some(preview) = app.findings.export_preview.as_ref() else {
+    let Some(preview) = app.findings.current_export() else {
         app.toast(Tone::Warning, "Generate an export preview first.");
         return;
     };
@@ -533,7 +582,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             app.findings.open_menu = None;
             if let Some(&tab) = FindingsTab::ALL.get(i) {
                 app.findings.tab = tab;
-                if tab == FindingsTab::Export && app.findings.export_preview.is_none() {
+                if tab == FindingsTab::Export && app.findings.current_export().is_none() {
                     let fmt = app.findings.export_format;
                     generate_export(app, fmt);
                 }
@@ -568,7 +617,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         FindingsTab::Issues => issues_view(app, cx, size, width),
         FindingsTab::PassiveAlerts => passive_view(app, cx, size),
         FindingsTab::Coverage => coverage_view(app, cx, size),
-        FindingsTab::Export => export_view(app, cx, size),
+        FindingsTab::Export => export_view(app, cx, size, width),
     };
 
     col()
@@ -793,9 +842,9 @@ fn issues_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                                 .child(
                                     role::body_strong(t, issue.finding.title.clone())
                                         .tooltip(issue.finding.title.clone())
-                                        .min_w(0.0)
-                                        .grow(1.0),
+                                        .min_w(0.0),
                                 )
+                                .child(el().grow(1.0))
                                 .child(ui::tag(
                                     cx,
                                     triage_label(&issue.triage_state),
@@ -1104,36 +1153,38 @@ fn issue_detail_panel(app: &App, cx: &Cx, size: Size) -> El<App> {
             .child(bind_btn)
     };
 
+    let section = || col().w_full().pad_xy(tk.inset, tk.block).gap(space::SM);
+
     let mut content = col()
         .key("findings-detail-scroll")
         .w_full()
         .grow(1.0)
         .h(0.0)
         .scroll_y()
-        .pad(tk.inset)
-        .gap(space::MD)
-        .child(badges)
-        .child(
-            role::title(t, issue.finding.title.clone())
-                .tooltip(issue.finding.title.clone())
-                .min_w(0.0),
-        )
-        .child(
-            role::data_muted(t, meta_line.clone())
-                .tooltip(format!(
-                    "{} · fingerprint {} · {}",
-                    issue.finding.id, issue.fingerprint, issue.cvss_vector
-                ))
-                .min_w(0.0),
-        )
-        .child(role::body(t, issue.finding.summary.clone()))
         .child(
             col()
                 .w_full()
-                .pad_xy(tk.inset, space::MD)
-                .gap(space::XS)
-                .fill(color::well(t))
-                .radius(tk.radius.control)
+                .pad(tk.inset)
+                .gap(space::SM)
+                .child(badges)
+                .child(
+                    role::title(t, issue.finding.title.clone())
+                        .tooltip(issue.finding.title.clone())
+                        .min_w(0.0),
+                )
+                .child(
+                    role::data_muted(t, meta_line.clone())
+                        .tooltip(format!(
+                            "{} · fingerprint {} · {}",
+                            issue.finding.id, issue.fingerprint, issue.cvss_vector
+                        ))
+                        .min_w(0.0),
+                )
+                .child(role::body(t, issue.finding.summary.clone())),
+        )
+        .child(ui::divider(t))
+        .child(
+            section()
                 .child(role::body_strong(
                     t,
                     format!("Living Remediation · {}", rem.vuln_class),
@@ -1144,9 +1195,8 @@ fn issue_detail_panel(app: &App, cx: &Cx, size: Size) -> El<App> {
                 }))
                 .child(role::body(t, rem.remediation))
                 .children((!rem.verification_step.trim().is_empty()).then(|| {
-                    role::caption(t, format!("Verify: {}", rem.verification_step))
-                        .tooltip(rem.verification_step.clone())
-                        .min_w(0.0)
+                    let verify = format!("Verify: {}", rem.verification_step);
+                    role::caption(t, verify.clone()).tooltip(verify).min_w(0.0)
                 })),
         );
 
@@ -1157,72 +1207,65 @@ fn issue_detail_panel(app: &App, cx: &Cx, size: Size) -> El<App> {
         .filter(|s| !s.trim().is_empty())
     {
         let poc_copy = poc.to_string();
-        content = content.child(
-            col()
-                .w_full()
-                .gap(space::XS)
-                .child(
-                    row()
-                        .w_full()
-                        .align(Align::Center)
-                        .child(role::body_strong(t, "Replayable PoC"))
-                        .child(el().grow(1.0))
-                        .child(
-                            ui::button(cx, "findings-copy-poc", "Copy PoC", Kind::Ghost)
-                                .icon(Builtin::Copy)
-                                .on_press(move |app: &mut App, act| {
-                                    act.copy(poc_copy.clone());
-                                    app.toast(Tone::Success, "Copied PoC script to clipboard.");
-                                })
-                                .build(cx),
-                        ),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .pad_xy(tk.inset, space::SM)
-                        .fill(color::well(t))
-                        .radius(tk.radius.control)
-                        .child(role::data(t, poc.to_string()).max_lines(8)),
-                ),
-        );
+        content = content
+            .child(ui::divider(t))
+            .child(ui::section_header(
+                cx,
+                "findings-poc-head",
+                "Replayable PoC",
+                [ui::button(cx, "findings-copy-poc", "Copy PoC", Kind::Ghost)
+                    .icon(Builtin::Copy)
+                    .on_press(move |app: &mut App, act| {
+                        act.copy(poc_copy.clone());
+                        app.toast(Tone::Success, "Copied PoC script to clipboard.");
+                    })
+                    .build(cx)],
+            ))
+            .child(
+                col()
+                    .w_full()
+                    .pad_xy(tk.inset, tk.block)
+                    .fill(color::well(t))
+                    .child(
+                        role::data(t, poc.to_string())
+                            .max_lines(8)
+                            .tooltip(poc.to_string())
+                            .min_w(0.0),
+                    ),
+            );
     }
 
     // Triage & PoE Evidence section
-    let mut ev_box = col()
-        .w_full()
-        .pad_xy(tk.inset, space::MD)
-        .gap(space::SM)
-        .fill(color::well(t))
-        .radius(tk.radius.control)
+    let mut ev_section = section()
         .child(role::body_strong(t, "Triage & Proof-of-Evidence (PoE)"))
         .child(triage_row)
-        .child(ui::divider(t))
         .child(bind_row);
-
-    if !issue.evidence.is_empty() {
-        let mut ev_list = wrap_row().w_full().gap(space::XS);
-        for ev in &issue.evidence {
-            let lbl = format!("Traffic #{} ({}) {}", ev.traffic_id, ev.poe_level, ev.note);
-            ev_list = ev_list.child(ui::tag(cx, lbl, Tone::Neutral));
-        }
-        ev_box = ev_box.child(ev_list);
+    for ev in &issue.evidence {
+        let traffic = format!("Traffic #{}", ev.traffic_id);
+        ev_section = ev_section.child(
+            row()
+                .key(format!("findings-evidence-{}", ev.id))
+                .w_full()
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(role::data(t, traffic.clone()).tooltip(traffic).shrink(0.0))
+                .child(ui::tag(cx, ev.poe_level.clone(), Tone::Neutral))
+                .child(
+                    role::caption(t, ev.note.clone())
+                        .tooltip(ev.note.clone())
+                        .min_w(0.0),
+                ),
+        );
     }
-    content = content.child(ev_box);
+    content = content.child(ui::divider(t)).child(ev_section);
 
     // Retest history section
-    let mut rt_box = col()
-        .w_full()
-        .pad_xy(tk.inset, space::MD)
-        .gap(space::SM)
-        .fill(color::well(t))
-        .radius(tk.radius.control)
-        .child(role::body_strong(
-            t,
-            format!("Retest History ({})", issue.retests.len()),
-        ));
+    let mut rt_section = section().child(role::body_strong(
+        t,
+        format!("Retest History ({})", issue.retests.len()),
+    ));
     if issue.retests.is_empty() {
-        rt_box = rt_box.child(
+        rt_section = rt_section.child(
             role::caption(
                 t,
                 "No retests recorded yet. Click Retest to replay this finding under scope policy.",
@@ -1236,7 +1279,7 @@ fn issue_detail_panel(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "reproduced" => Tone::Danger,
                 _ => Tone::Warning,
             };
-            rt_box = rt_box.child(
+            rt_section = rt_section.child(
                 row()
                     .key(format!("findings-retest-{}", rt.id))
                     .w_full()
@@ -1246,13 +1289,12 @@ fn issue_detail_panel(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .child(
                         role::caption(t, rt.summary.clone())
                             .tooltip(rt.summary.clone())
-                            .min_w(0.0)
-                            .grow(1.0),
+                            .min_w(0.0),
                     ),
             );
         }
     }
-    content = content.child(rt_box);
+    content = content.child(ui::divider(t)).child(rt_section);
 
     col().w_full().grow(1.0).h_full().child(head).child(content)
 }
@@ -1528,7 +1570,7 @@ fn coverage_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .child(list)
 }
 
-fn export_view(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn export_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let f = &app.findings;
@@ -1578,19 +1620,10 @@ fn export_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     })
     .build(cx);
 
-    let copy_payload = f.export_preview.as_ref().map(|p| p.content.clone());
     let copy_btn = ui::button(cx, "findings-export-copy", "Copy", Kind::Quiet)
         .icon(Builtin::Copy)
-        .disabled(copy_payload.is_none())
-        .on_press(move |app: &mut App, act| {
-            if let Some(content) = &copy_payload {
-                act.copy(content.clone());
-                app.toast(
-                    Tone::Success,
-                    format!("Copied redacted export ({} bytes).", content.len()),
-                );
-            }
-        })
+        .disabled(f.current_export().is_none())
+        .on_press(copy_export)
         .build(cx);
 
     let save_btn = ui::button(
@@ -1599,46 +1632,44 @@ fn export_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         "Save to reports/",
         Kind::Primary,
     )
-    .disabled(f.export_preview.is_none() || f.export_filename.trim().is_empty())
+    .disabled(f.current_export().is_none() || f.export_filename.trim().is_empty())
     .on_press(|app: &mut App, _| save_export_file(app))
     .build(cx);
 
-    let controls_bar = if size != Size::Wide {
-        col()
-            .w_full()
-            .shrink(0.0)
-            .pad_xy(tk.inset, space::MD)
-            .gap(space::SM)
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(fmt_select)
-                    .child(file_field.min_w(0.0).grow(1.0)),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(render_btn)
-                    .child(copy_btn)
-                    .child(save_btn),
-            )
-    } else {
-        row()
-            .w_full()
-            .shrink(0.0)
-            .pad_xy(tk.inset, space::MD)
-            .gap(space::SM)
-            .align(Align::Center)
-            .child(fmt_select)
-            .child(file_field.min_w(0.0).grow(1.0))
-            .child(render_btn)
-            .child(copy_btn)
-            .child(save_btn)
+    let file_w = match size {
+        Size::Compact => 160.0,
+        Size::Regular => 220.0,
+        Size::Wide => 320.0,
     };
+    let fmt_w = ExportFormat::ALL
+        .iter()
+        .map(|f| text_w(tk.text.label.size, f.label()))
+        .fold(0.0, f32::max)
+        + 50.0;
+    let controls_bar = ui::toolbar("findings-export-bar", width)
+        .start(Item::new(fmt_select, fmt_w))
+        .start(Item::new(file_field.w(file_w), file_w))
+        .end(
+            Item::new(render_btn, button_w(t, "Rendering…")).fold(
+                2,
+                MenuOption::new("Render")
+                    .disabled(f.export_busy)
+                    .on_press(|app: &mut App, _| {
+                        let fmt = app.findings.export_format;
+                        generate_export(app, fmt);
+                    }),
+            ),
+        )
+        .end(
+            Item::new(copy_btn, button_w(t, "Copy") + tk.icon + space::XS).fold(
+                1,
+                MenuOption::new("Copy")
+                    .disabled(f.current_export().is_none())
+                    .on_press(copy_export),
+            ),
+        )
+        .end(Item::new(save_btn, button_w(t, "Save to reports/")))
+        .build(app, cx);
 
     let status_strip = {
         let mut strip = row()
@@ -1648,7 +1679,7 @@ fn export_view(app: &App, cx: &Cx, size: Size) -> El<App> {
             .gap(space::SM)
             .align(Align::Center)
             .child(ui::tag(cx, "Secret Redaction Gate: Active", Tone::Success));
-        if let Some(preview) = &f.export_preview {
+        if let Some(preview) = f.current_export() {
             strip = strip
                 .child(ui::tag(
                     cx,
@@ -1679,7 +1710,7 @@ fn export_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         strip
     };
 
-    let preview_area = match &f.export_preview {
+    let preview_area = match f.current_export() {
         Some(preview) => {
             let editor = CodeEditor::new(
                 "findings-export-preview",
@@ -1722,6 +1753,40 @@ mod tests {
     };
 
     use super::*;
+
+    fn rendered(format: ExportFormat, content: &str) -> Result<RedactedExport, String> {
+        Ok(RedactedExport {
+            format,
+            content: content.to_string(),
+            secrets_redacted: 0,
+            findings_count: 0,
+        })
+    }
+
+    #[test]
+    fn a_superseded_render_of_the_same_format_is_not_shown() {
+        let mut s = State::default();
+        let first = s.begin_export(ExportFormat::Html, 0);
+        s.begin_export(ExportFormat::Markdown, 0);
+        s.begin_export(ExportFormat::Html, 0);
+        s.finish_export(first, rendered(ExportFormat::Html, "old"))
+            .unwrap();
+        assert!(s.export_busy, "the third render is still running");
+        assert!(s.current_export().is_none());
+    }
+
+    #[test]
+    fn changing_format_leaves_nothing_to_save_until_its_render_lands() {
+        let mut s = State::default();
+        let html = s.begin_export(ExportFormat::Html, 0);
+        s.finish_export(html, rendered(ExportFormat::Html, "<h1>"))
+            .unwrap();
+        let md = s.begin_export(ExportFormat::Markdown, 0);
+        assert!(s.current_export().is_none(), "pending Markdown render");
+        assert!(s.finish_export(md, Err("boom".into())).is_err());
+        assert!(s.current_export().is_none(), "failed Markdown render");
+        assert!(s.export_filename.ends_with(".md"));
+    }
 
     #[test]
     fn findings_enrichment_joins_triage_evidence_retests_and_location() {
@@ -1799,6 +1864,39 @@ mod tests {
                 "http://127.0.0.1:3000/api/invoices/102".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn issues_list_most_severe_first() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        for (id, sev, at) in [
+            ("F-low", "low", 1),
+            ("F-odd", "Unknown", 2),
+            ("F-crit", "CRITICAL", 3),
+            ("F-med", "medium", 4),
+            ("F-high", "high", 5),
+        ] {
+            store
+                .upsert_finding(&FindingRecord {
+                    id: id.into(),
+                    title: id.into(),
+                    severity: sev.into(),
+                    vuln_class: "CWE-1".into(),
+                    status: "candidate".into(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: at,
+                })
+                .unwrap();
+        }
+        let ids: Vec<String> = load_issue_rows(&store)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.finding.id)
+            .collect();
+        assert_eq!(ids, ["F-crit", "F-high", "F-med", "F-low", "F-odd"]);
     }
 
     #[test]

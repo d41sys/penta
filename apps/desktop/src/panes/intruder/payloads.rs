@@ -6,7 +6,7 @@ use penta_proxy::ExtractRule;
 use weft::kit::{Checkbox, Textarea, Tone};
 use weft::{Align, Builtin, Cx, El, col, row, wrap_row};
 
-use super::{recompute_preview, set_count_for};
+use super::recompute_preview;
 use crate::App;
 use crate::ui::{self, Kind, Size, Tokens, space, text as role};
 
@@ -55,7 +55,7 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
     let tk = Tokens::of(t);
     let s = &app.intruder;
 
-    let set_count = set_count_for(s.mode, super::marker_count(&s.raw));
+    let set_count = s.set_count();
     let active = s.active_set.min(set_count.saturating_sub(1));
 
     let set_labels: Vec<String> = (0..set_count)

@@ -5,10 +5,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+mod net;
 
 use std::path::Path;
 
 use common::{T0, app, seed, seed_history};
+use net::{echo_server, free_port};
 use penta_core::WorkspaceStore;
 
 /// Runs `scripts/<name>.weft` over its own seeded workspace.
@@ -110,11 +112,7 @@ fn intercept() {
     let folder = seed("intercept");
     let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let listener = format!(r#"{{"bind_address":"127.0.0.1","port":{port}}}"#);
     store.set_kv("proxy_listener_json", &listener, T0).unwrap();
     drop(store);
@@ -133,61 +131,6 @@ fn intercept() {
         "scripts/intercept.weft failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-}
-
-/// A loopback HTTP server on an ephemeral port that answers every request with
-/// `you asked for <METHOD> <target>`; it runs until the test process ends.
-fn echo_server() -> u16 {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            // One thread a connection: Race opens several at once.
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_err() {
-                    return;
-                }
-                let mut length = 0;
-                loop {
-                    let mut header = String::new();
-                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((name, value)) = header.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        length = value.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body = vec![0; length];
-                let _ = reader.read_exact(&mut body);
-                let mut parts = line.split_whitespace();
-                let method = parts.next().unwrap_or("").to_string();
-                let target = parts.next().unwrap_or("").to_string();
-                let reply = if target.starts_with("/json") {
-                    let json = format!(
-                        r#"{{"asked":{{"method":"{method}","target":"{target}"}},"ok":true,"count":3,"tags":["scope","replay"],"note":null}}"#
-                    );
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
-                        json.len()
-                    )
-                } else {
-                    let said = format!("you asked for {method} {target}");
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
-                        said.len()
-                    )
-                };
-                let _ = reader.get_mut().write_all(reply.as_bytes());
-            });
-        }
-    });
-    port
 }
 
 /// Repeater: three saved tabs (React's `repeater_tabs_v2` format) aimed at [`echo_server`] and at

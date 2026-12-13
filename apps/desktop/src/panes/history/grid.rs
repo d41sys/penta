@@ -142,6 +142,11 @@ impl Selection {
         self.chosen.contains(&id)
     }
 
+    /// Every chosen id, loaded or not.
+    pub fn ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.chosen.iter().copied()
+    }
+
     /// The row the keys are on when it is chosen, else the first chosen.
     pub fn current(&self) -> Option<i64> {
         self.active

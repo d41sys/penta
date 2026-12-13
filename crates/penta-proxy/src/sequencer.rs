@@ -674,11 +674,13 @@ fn shannon_entropy_from_counts<K>(freq: &BTreeMap<K, usize>, total: usize) -> f6
         return 0.0;
     }
     let denom = total as f64;
+    // One symbol only sums to -0.0 (`-1.0 * 0.0`); adding 0.0 makes it the 0.0 a reader expects.
     freq.values()
         .map(|&count| count as f64 / denom)
         .filter(|&p| p > 0.0)
         .map(|p| -p * p.log2())
-        .sum()
+        .sum::<f64>()
+        + 0.0
 }
 
 fn is_sequential_numeric(samples: &[&str]) -> bool {

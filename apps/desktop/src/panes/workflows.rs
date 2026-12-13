@@ -700,49 +700,28 @@ fn view_canonical(app: &App, cx: &Cx, size: Size) -> El<App> {
     let tk = Tokens::of(t);
     let st = &app.workflows;
 
-    // Suite filter strip
-    let mut filter_chips = wrap_row()
-        .key("workflows-suite-filters")
-        .pad_xy(tk.inset, space::SM)
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(
-            ui::chip_toggle(
-                cx,
-                "workflows-filter-all",
-                "All 6 Suites",
-                st.suite_filter.is_none(),
-            )
-            .on_change(|s: &mut App, _, _| {
-                s.workflows.suite_filter = None;
-            })
-            .build(cx),
-        );
-
-    for suite in ALL_SUITES {
-        let active = st.suite_filter == Some(suite);
-        filter_chips = filter_chips.child(
-            ui::chip_toggle(
-                cx,
-                &format!("workflows-filter-{}", suite.as_str()),
-                suite_short_name(suite),
-                active,
-            )
-            .on_change(move |s: &mut App, _, _| {
-                s.workflows.suite_filter = Some(suite);
-                let first_match = s
-                    .workflows
-                    .workflows
-                    .iter()
-                    .find(|w| w.suite == suite)
-                    .map(|w| w.id.clone());
-                if let Some(id) = first_match {
-                    s.workflows.selected_workflow_id = Some(id);
-                    s.workflows.dry_run = None;
-                }
-            })
-            .build(cx),
-        );
+    // Suite filter strip: one row; the chips that do not fit leave for "More".
+    let mut filter_bar = ui::toolbar(
+        "workflows-suite-filters",
+        app.pane_width(cx, Pane::Workflows),
+    )
+    .start(suite_chip(
+        cx,
+        "workflows-filter-all",
+        "All 6 Suites",
+        None,
+        st,
+    ));
+    for (at, suite) in ALL_SUITES.into_iter().enumerate() {
+        let key = format!("workflows-filter-{}", suite.as_str());
+        let priority = u8::try_from(ALL_SUITES.len() - at).unwrap_or(u8::MAX);
+        filter_bar = filter_bar.start(suite_chip(
+            cx,
+            &key,
+            suite_short_name(suite),
+            Some((suite, priority)),
+            st,
+        ));
     }
 
     let filtered: Vec<&WorkflowSpec> = st
@@ -895,9 +874,47 @@ fn view_canonical(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(filter_chips)
+        .child(filter_bar.build(app, cx))
         .child(ui::divider(t))
         .child(split)
+}
+
+/// Shows only `suite`'s workflows (all of them for `None`) and selects the first one shown.
+fn filter_suite(app: &mut App, suite: Option<SuiteId>) {
+    let st = &mut app.workflows;
+    st.suite_filter = suite;
+    let keep = st
+        .selected_workflow_id
+        .as_deref()
+        .and_then(|id| st.workflows.iter().find(|w| w.id == id))
+        .is_some_and(|w| suite.is_none_or(|f| w.suite == f));
+    if !keep {
+        st.selected_workflow_id = st
+            .workflows
+            .iter()
+            .find(|w| suite.is_none_or(|f| w.suite == f))
+            .map(|w| w.id.clone());
+        st.dry_run = None;
+    }
+}
+
+/// A suite filter chip; `fold` is the suite and how late it leaves for "More" (the chip that
+/// is on and "All" never leave).
+fn suite_chip(cx: &Cx, key: &str, label: &str, fold: Option<(SuiteId, u8)>, st: &State) -> Item {
+    let tk = Tokens::of(cx.theme());
+    let suite = fold.map(|(s, _)| s);
+    let on = st.suite_filter == suite;
+    let el = ui::chip_toggle(cx, key, label, on)
+        .on_change(move |s: &mut App, _, _| filter_suite(s, suite))
+        .build(cx);
+    let item = Item::new(el, ui::text_w(tk.text.body.size, label) + 2.0 * tk.block);
+    match fold {
+        Some((_, priority)) if !on => item.fold(
+            priority,
+            MenuOption::new(label).on_press(move |s: &mut App, _| filter_suite(s, suite)),
+        ),
+        _ => item,
+    }
 }
 
 fn view_workflow_detail(app: &App, cx: &Cx, wf: &WorkflowSpec) -> El<App> {
@@ -963,7 +980,7 @@ fn view_workflow_detail(app: &App, cx: &Cx, wf: &WorkflowSpec) -> El<App> {
             Tone::Neutral,
         ));
     if wf.safety.passive_only_lock {
-        meta_tags = meta_tags.child(ui::tag(cx, "PASSIVE-LOCK (NIST 800-82)", Tone::Warning));
+        meta_tags = meta_tags.child(ui::tag(cx, "Passive-Lock (NIST 800-82)", Tone::Warning));
     }
 
     content = content
@@ -985,17 +1002,12 @@ fn view_workflow_detail(app: &App, cx: &Cx, wf: &WorkflowSpec) -> El<App> {
             .gap(space::XS)
             .child(ui::text::label(t, "CLI Command"))
             .child(
-                row()
-                    .w_full()
-                    .pad_xy(space::MD, space::SM)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
-                    .child(
-                        ui::text::data(t, cli_cmd.as_str())
-                            .min_w(0.0)
-                            .grow(1.0)
-                            .tooltip(cli_cmd),
-                    ),
+                row().w_full().child(
+                    ui::text::data(t, cli_cmd.as_str())
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .tooltip(cli_cmd),
+                ),
             ),
     );
 
@@ -1073,13 +1085,12 @@ fn view_workflow_detail(app: &App, cx: &Cx, wf: &WorkflowSpec) -> El<App> {
         let mut stage_row = col()
             .key(format!("workflows-stage-{}-{}", wf.id, node.id))
             .w_full()
-            .pad_xy(space::MD, space::SM)
+            .shrink(0.0)
             .gap(space::XS)
-            .fill(ui::color::well(t))
-            .radius(tk.radius.control)
             .child(head)
             .child(
                 ui::text::data_muted(t, meta_line.as_str())
+                    .max_lines(1)
                     .min_w(0.0)
                     .tooltip(meta_line),
             );
@@ -1089,7 +1100,7 @@ fn view_workflow_detail(app: &App, cx: &Cx, wf: &WorkflowSpec) -> El<App> {
                 stage_row.child(ui::text::caption(t, ds.note.as_str()).tooltip(ds.note.clone()));
         }
 
-        stages_col = stages_col.child(stage_row);
+        stages_col = stages_col.child(ui::divider(t)).child(stage_row);
     }
 
     content = content.child(stages_col);
@@ -1295,10 +1306,7 @@ fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
                         .key(format!("workflows-suite-tool-{}", p.id))
                         .w_full()
                         .align(Align::Start)
-                        .pad_xy(space::MD, space::SM)
                         .gap(space::XS)
-                        .fill(ui::color::well(t))
-                        .radius(tk.radius.control)
                         .child(
                             wrap_row()
                                 .w_full()
@@ -1328,7 +1336,7 @@ fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
                                 .min_w(0.0)
                                 .tooltip(path_info.to_string()),
                         );
-                    tools_list = tools_list.child(tool_row);
+                    tools_list = tools_list.child(ui::divider(t)).child(tool_row);
                 }
                 detail = detail.child(tools_list);
             }
@@ -1473,31 +1481,29 @@ fn view_bench(app: &App, cx: &Cx) -> El<App> {
         summary_tags = summary_tags.child(ui::tag(cx, format!("Macro F1: {f1:.3}"), Tone::Accent));
     }
 
-    body = body.child(summary_tags);
-
-    for check in &report.checks {
-        body = body.child(view_bench_check(cx, check));
+    let mut checks = col().w_full().gap(space::SM);
+    for (at, check) in report.checks.iter().enumerate() {
+        if at > 0 {
+            checks = checks.child(ui::divider(t));
+        }
+        checks = checks.child(view_bench_check(cx, check));
     }
 
-    body
+    body.child(summary_tags).child(checks)
 }
 
 fn view_bench_check(cx: &Cx, check: &BenchmarkCheckResult) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let badge_text = format!(
         "{} ({}ms)",
-        if check.passed { "PASS" } else { "FAIL" },
+        if check.passed { "Pass" } else { "Fail" },
         check.duration_ms
     );
 
     let mut card = col()
         .key(format!("workflows-bench-check-{}", check.id))
         .w_full()
-        .pad_xy(space::MD, space::SM)
         .gap(space::XS)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
         .child(
             row()
                 .w_full()
@@ -1631,9 +1637,6 @@ fn view_cbom(app: &App, cx: &Cx, size: Size) -> El<App> {
             Tone::Danger
         };
 
-        let json_str = serde_json::to_string_pretty(&report.cyclonedx_json).unwrap_or_default();
-        let json_copy = json_str.clone();
-
         report_col = report_col.child(
             wrap_row()
                 .gap(space::SM)
@@ -1678,10 +1681,7 @@ fn view_cbom(app: &App, cx: &Cx, size: Size) -> El<App> {
                         Kind::Quiet,
                     )
                     .icon(Builtin::Copy)
-                    .on_press(move |s: &mut App, act: &mut Act| {
-                        act.copy(json_copy.clone());
-                        s.toast(Tone::Success, "Copied CycloneDX 1.6 CBOM JSON.");
-                    })
+                    .on_press(copy_cbom_json)
                     .build(cx),
                 ),
         );
@@ -1716,7 +1716,9 @@ fn view_cbom(app: &App, cx: &Cx, size: Size) -> El<App> {
                 format!("Detected Cryptographic Assets ({})", report.assets.len()),
             ));
             for (idx, asset) in report.assets.iter().enumerate() {
-                assets_box = assets_box.child(view_cbom_asset(cx, idx, asset));
+                assets_box = assets_box
+                    .child(ui::divider(t))
+                    .child(view_cbom_asset(cx, idx, asset));
             }
             report_col = report_col.child(assets_box);
         }
@@ -1725,7 +1727,7 @@ fn view_cbom(app: &App, cx: &Cx, size: Size) -> El<App> {
             let editor = CodeEditor::new(
                 "workflows-cbom-json-view",
                 "CycloneDX 1.6 CBOM JSON",
-                json_str,
+                cbom_json(report),
             )
             .language("json")
             .read_only(true)
@@ -1767,18 +1769,33 @@ fn view_cbom(app: &App, cx: &Cx, size: Size) -> El<App> {
     }
 }
 
+fn cbom_json(report: &CbomReadinessReport) -> String {
+    serde_json::to_string_pretty(&report.cyclonedx_json)
+        .unwrap_or_else(|e| format!("CycloneDX JSON could not be written: {e}"))
+}
+
+/// Copies the report shown now, written at the press rather than on every frame.
+fn copy_cbom_json(app: &mut App, act: &mut Act) {
+    let Some(report) = &app.workflows.cbom_report else {
+        return;
+    };
+    match serde_json::to_string_pretty(&report.cyclonedx_json) {
+        Ok(json) => {
+            act.copy(json);
+            app.toast(Tone::Success, "Copied CycloneDX 1.6 CBOM JSON.");
+        }
+        Err(e) => app.toast(Tone::Danger, format!("Could not copy the CBOM JSON: {e}")),
+    }
+}
+
 fn view_cbom_asset(cx: &Cx, idx: usize, asset: &CryptoAssetFinding) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let (posture_label, tone) = posture_label_tone(asset.posture);
     let detail = format!("{} · {}", asset.fips_target, asset.location);
     col()
         .key(format!("workflows-cbom-asset-{idx}"))
         .w_full()
-        .pad_xy(space::MD, space::SM)
         .gap(space::XS)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
         .child(
             row()
                 .w_full()

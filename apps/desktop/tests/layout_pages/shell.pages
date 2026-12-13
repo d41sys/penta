@@ -1,0 +1,140 @@
+== shell-add-menu
+press shell-add
+tick 100
+settle
+== shell-palette
+key Escape
+tick 100
+key k cmd
+tick 100
+settle
+== shell-palette-filtered
+type split rep
+tick 100
+settle
+== shell-many-tabs
+key Escape
+tick 100
+settle
+key k cmd
+tick 100
+type Site Map
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type WebSockets
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Intruder
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Decoder
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Comparer
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Sequencer
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Logger
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Organizer
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Notes
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Collaborator
+tick 100
+key Enter
+tick 200
+key k cmd
+tick 100
+type Findings
+tick 100
+key Enter
+tick 200
+settle
+== shell-first-tab
+press shell-tab-1
+tick 100
+settle
+== shell-split-menu
+press shell-split-right
+tick 100
+settle
+== shell-split
+press shell-split-right:menu:2
+tick 100
+settle
+press shell-split-down
+tick 100
+settle
+press shell-split-down:menu:1
+tick 100
+settle
+== shell-closed-tabs
+press shell-tab-3-close
+tick 100
+press shell-tab-4-close
+tick 100
+press shell-island-intercept-close
+tick 100
+settle
+== shell-ca-menu
+press shell-ca
+tick 100
+settle
+== shell-bell
+key Escape
+tick 100
+press shell-bell
+tick 100
+settle
+== shell-workspace-menu
+key Escape
+tick 100
+press shell-workspace
+tick 100
+settle
+== shell-workspace-gate
+press shell-workspace-switcher
+tick 100
+settle
+== shell-more
+key Escape
+tick 100
+settle
+size 900 600
+settle
+press shell-tools-more
+tick 100
+settle

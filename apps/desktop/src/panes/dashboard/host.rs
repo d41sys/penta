@@ -32,7 +32,7 @@ impl Host {
         let bus = self.bus.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                let analytics = compute_workspace_analytics(&store);
+                let analytics = compute_workspace_analytics(&store)?;
                 let telemetry = store
                     .list_all_llm_turns(500)
                     .map_err(|e| format!("list LLM turns: {e}"))?;

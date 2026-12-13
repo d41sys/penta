@@ -1,0 +1,53 @@
+== lineage-clean
+press privacy-lineage-sample-clean
+tick 100
+settle
+== lineage-run
+press privacy-lineage-sample-full
+tick 100
+settle
+press privacy-lineage-run
+tick 100
+settle
+== trackers
+press privacy-tabs:1
+tick 100
+settle
+== trackers-clean
+press privacy-preconsent-sample-clean
+tick 100
+settle
+== trackers-run
+press privacy-preconsent-sample-vuln
+tick 100
+settle
+press privacy-preconsent-run
+tick 100
+settle
+== dsar-run
+press privacy-dsar-run
+tick 100
+settle
+== exports
+press privacy-tabs:2
+tick 100
+settle
+== exports-fmt1
+press privacy-export-fmt:1
+tick 100
+settle
+== exports-fmt2
+press privacy-export-fmt:2
+tick 100
+settle
+== exports-fmt3
+press privacy-export-fmt:3
+tick 100
+settle
+== exports-run
+press privacy-export-sample-demo
+tick 100
+settle
+press privacy-export-run
+tick 100
+settle

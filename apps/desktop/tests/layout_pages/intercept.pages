@@ -1,0 +1,92 @@
+== proxy-on
+press shell-proxy
+tick 300
+settle
+== intercept-on
+press intercept-enabled
+tick 200
+settle
+== rules
+press intercept-tab-rules
+tick 200
+settle
+== rule-added
+focus intercept-rule-host:input
+type api.example
+press intercept-rule-submit
+tick 200
+settle
+== rule-refused
+focus intercept-rule-path:input
+type (
+press intercept-rule-submit
+tick 200
+settle
+expect intercept-rule-path:input value = (
+== rule-edit
+press intercept-rule-2-edit
+tick 100
+settle
+== rule-select
+press intercept-rule-applies
+tick 100
+settle
+== rule-response-fields
+press intercept-rule-applies:list:2
+tick 100
+settle
+== history
+press intercept-rule-cancel
+tick 100
+press intercept-tab-history
+tick 200
+settle
+== rewrite
+press intercept-tab-rewrite
+tick 300
+settle
+== rewrite-vars
+press intercept-var-add
+tick 100
+focus intercept-var-1-name:input
+type 1bad
+press intercept-var-save
+tick 200
+settle
+== rewrite-dialog
+press intercept-rewrite-add
+tick 200
+settle
+== rewrite-dialog-error
+focus intercept-rewrite-name:input
+type Broken
+press intercept-rewrite-kind
+tick 100
+press intercept-rewrite-kind:list:5
+tick 100
+focus intercept-rewrite-target:input
+type (unclosed
+press intercept-rewrite-save
+tick 200
+settle
+== rewrite-saved
+focus intercept-rewrite-target:input
+key a cmd
+type token=\w+
+press intercept-rewrite-save
+tick 300
+settle
+== ws
+press intercept-tab-ws
+tick 300
+settle
+== luau
+press intercept-tab-luau
+tick 300
+settle
+== queue-off
+press intercept-tab-queue
+tick 100
+press intercept-enabled
+tick 200
+settle

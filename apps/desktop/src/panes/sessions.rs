@@ -750,7 +750,7 @@ fn rules_list(app: &App, cx: &Cx) -> El<App> {
             if act_count == 0 {
                 Tone::Warning
             } else {
-                Tone::Accent
+                Tone::Neutral
             },
         ));
 
@@ -1046,7 +1046,7 @@ fn action_block(
         .gap(space::SM)
         .align(Align::Center)
         .child(ui::text::data_muted(t, format!("#{}", action_idx + 1)))
-        .child(ui::tag(cx, action_label(action), Tone::Accent))
+        .child(ui::tag(cx, action_label(action), Tone::Neutral))
         .child(el().grow(1.0))
         .child(up_btn)
         .child(down_btn)
@@ -1488,31 +1488,35 @@ fn extractor_editor(
     let is_open = app.sessions.open == Some(open_key);
     let selected = extractor_index(extractor);
 
+    // The select keeps its own width (its longest option) instead of the column's.
     let selector = labeled_field(
         cx,
         "Token from response",
-        ui::select(
-            &format!("sessions-act-{action_idx}-step-{step_idx}-ext"),
-            "Token from response",
-        )
-        .options(EXTRACTOR_LABELS)
-        .selected(Some(selected))
-        .open(is_open)
-        .on_open(move |app: &mut App, open| {
-            app.sessions.open = open.then_some(open_key);
-        })
-        .on_choose(move |app: &mut App, chosen| {
-            app.sessions.open = None;
-            edit_selected(app, |r| {
-                if let Some(SessionAction::LoginMacro { steps, .. }) = r.actions.get_mut(action_idx)
-                    && let Some(step) = steps.get_mut(step_idx)
-                {
-                    step.extractor = switch_extractor(&step.extractor, chosen);
-                }
-            });
-        })
-        .max_w(260.0)
-        .build(cx),
+        row().child(
+            ui::select(
+                &format!("sessions-act-{action_idx}-step-{step_idx}-ext"),
+                "Token from response",
+            )
+            .options(EXTRACTOR_LABELS)
+            .selected(Some(selected))
+            .open(is_open)
+            .on_open(move |app: &mut App, open| {
+                app.sessions.open = open.then_some(open_key);
+            })
+            .on_choose(move |app: &mut App, chosen| {
+                app.sessions.open = None;
+                edit_selected(app, |r| {
+                    if let Some(SessionAction::LoginMacro { steps, .. }) =
+                        r.actions.get_mut(action_idx)
+                        && let Some(step) = steps.get_mut(step_idx)
+                    {
+                        step.extractor = switch_extractor(&step.extractor, chosen);
+                    }
+                });
+            })
+            .max_w(260.0)
+            .build(cx),
+        ),
     );
 
     let mut out = col().gap(space::SM).child(selector);

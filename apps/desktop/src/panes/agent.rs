@@ -168,7 +168,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .llm_label
         .clone()
         .unwrap_or_else(|| "ollama / llama3.1".to_string());
-    let badge_w = text_w(tk.text.caption.size, &llm_badge_text) + space::LG;
+    // The badge is `data` text: mono at the label size.
+    let badge_w = ui::data_w(tk.text.label.size, &llm_badge_text) + space::LG;
     let llm_badge = text::data_muted(t, llm_badge_text.clone())
         .tooltip(llm_badge_text.clone())
         .min_w(0.0);

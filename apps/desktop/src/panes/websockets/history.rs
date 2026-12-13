@@ -1,15 +1,17 @@
 //! History sub-tab of WebSockets: captured connections, connection frames, frame payload
 //! inspector (Text / Hex), passive WebSocket security findings, and Send to WS Repeater.
 
+use std::sync::Arc;
+
 use penta_core::{TrafficTool, WebSocketFrameRecord, WsConnectionRecord};
 use penta_proxy::{WsSecurityFinding, WsSecuritySeverity};
 use weft::kit::{Banner, CodeEditor, Tone};
 use weft::{Align, Cx, El, col, el, list, row, wrap_row};
 
-use super::host::WsFrameDetail;
+use super::host::{WsFrameDetail, WsPayload};
 use super::{
     PayloadViewMode, W, cell, control_w, data, direction_arrow, direction_label, fit, format_bytes,
-    format_clock, format_frame_preview, format_hex_dump, repeater, table_head, table_row, words,
+    format_clock, format_frame_preview, repeater, table_head, table_row, words,
 };
 use crate::App;
 use crate::ui::{self, Item, Kind, Size, Tokens, grid, space, text as role};
@@ -146,8 +148,8 @@ pub fn select_frame(app: &mut App, frame_id: i64) {
     });
 }
 
-fn send_to_repeater(app: &mut App, conn_id: i64, frame_payload: Option<String>) {
-    repeater::seed_from_connection(app, conn_id, frame_payload);
+fn send_to_repeater(app: &mut App, conn_id: i64, frame: Option<(String, Arc<WsPayload>)>) {
+    repeater::seed_from_connection(app, conn_id, frame);
 }
 
 fn severity_tone(sev: WsSecuritySeverity) -> Tone {
@@ -407,7 +409,10 @@ fn detail_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     );
     let mut trailing = vec![mode_seg];
     if let Some(conn_id) = detail.frame.connection_id.or(s.selected_connection) {
-        let initial_text = detail.payload.as_ref().and_then(|p| p.text.clone());
+        let frame = detail
+            .payload
+            .clone()
+            .map(|p| (detail.frame.opcode.clone(), p));
         trailing.push(
             ui::button(
                 cx,
@@ -415,7 +420,7 @@ fn detail_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "Send to WS Repeater",
                 Kind::Quiet,
             )
-            .on_press(move |app: &mut App, _| send_to_repeater(app, conn_id, initial_text.clone()))
+            .on_press(move |app: &mut App, _| send_to_repeater(app, conn_id, frame.clone()))
             .build(cx),
         );
     }
@@ -431,7 +436,7 @@ fn detail_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         ),
         Some(payload) => {
             let (source, lang) = match s.detail_mode {
-                PayloadViewMode::Hex => (format_hex_dump(&payload.hex), "text"),
+                PayloadViewMode::Hex => (payload.dump.clone(), "text"),
                 PayloadViewMode::Text => match &payload.text {
                     Some(text) => {
                         let trimmed = text.trim_start();

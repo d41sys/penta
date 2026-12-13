@@ -5,12 +5,15 @@
 //! `TerminalModel` transcript lines, pre-execution policy gating via `approval_gate::gate_command`,
 //! and safe command pasting for operator review via `paste_command`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use penta_policy::PolicyDecision;
 use penta_pty::{PtyConfig, PtySession, Utf8Stream, validate_command_for_review};
 use weft::kit::{Banner, MenuOption, TerminalLine, TerminalModel, Tone};
-use weft::{Act, Align, Builtin, Cx, El, Family, KeyEvent, Proxy, Role, col, row, text};
+use weft::{
+    Act, Align, Builtin, Cx, El, Family, KeyEvent, Proxy, Role, ScrollState, col, row, text,
+};
 
 use crate::App;
 use crate::backend::approval_gate;
@@ -26,6 +29,10 @@ pub const MAX_PTY_SCROLLBACK_BYTES: usize = 128 * 1024;
 const MAX_PTY_WRITE_BYTES: usize = 64 * 1024;
 /// Maximum transcript lines kept in memory per tab so UI rendering stays fast.
 const MAX_TRANSCRIPT_LINES: usize = 1_500;
+/// The grid a shell is started with, before its transcript has been laid out.
+const INITIAL_PTY_GRID: (u16, u16) = (120, 36);
+/// The smallest grid a PTY accepts (`PtyConfig` clamps spawns to the same floor).
+const MIN_PTY_GRID: (u16, u16) = (20, 6);
 
 // ---- ANSI escape stripper & streaming line buffer ----------------------------------------
 
@@ -178,6 +185,24 @@ pub fn validate_write_size(len: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The PTY grid (columns, rows) that fills a transcript view of `view_w` x `view_h` px, given
+/// the mono cell (`cell_w` x `line_h`) and the view's padding on each side.
+fn pty_grid(
+    view_w: f32,
+    view_h: f32,
+    cell_w: f32,
+    line_h: f32,
+    pad_x: f32,
+    pad_y: f32,
+) -> (u16, u16) {
+    // `as` saturates: a negative room gives 0 and an infinite one `u16::MAX`; NaN gives 0.
+    let fit = |room: f32, cell: f32, floor: u16| ((room / cell).floor() as u16).max(floor);
+    (
+        fit(view_w - 2.0 * pad_x, cell_w, MIN_PTY_GRID.0),
+        fit(view_h - 2.0 * pad_y, line_h, MIN_PTY_GRID.1),
+    )
+}
+
 fn push_line_bounded(model: &mut TerminalModel, mut line: TerminalLine) {
     line.text = ui::text::sanitize_display(line.text);
     if model.lines().len() >= MAX_TRANSCRIPT_LINES {
@@ -219,6 +244,11 @@ pub struct TerminalTab {
     pub shell_in_foreground: Option<bool>,
     pub raw_input: String,
     pub pending_paste: Option<String>,
+    /// The (columns, rows) the PTY was last told it has.
+    pty_grid: (u16, u16),
+    /// The ticket of the newest resize request. Resize tasks race on the runtime; one that
+    /// finds a newer ticket under the session lock leaves the PTY to the newer request.
+    resize_seq: Arc<AtomicU64>,
 }
 
 impl TerminalTab {
@@ -241,6 +271,26 @@ impl TerminalTab {
             shell_in_foreground: Some(true),
             raw_input: String::new(),
             pending_paste: None,
+            pty_grid: INITIAL_PTY_GRID,
+            resize_seq: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Records `grid` as the PTY's size. Returns the request's ticket and the grid it
+    /// replaces, or `None` when there is nothing to tell the PTY.
+    fn request_resize(&mut self, grid: (u16, u16)) -> Option<(u64, (u16, u16))> {
+        if !self.running || self.pty_grid == grid {
+            return None;
+        }
+        let prev = std::mem::replace(&mut self.pty_grid, grid);
+        Some((self.resize_seq.fetch_add(1, Ordering::SeqCst) + 1, prev))
+    }
+
+    /// Resize `seq` failed. Unless a newer request replaced it, the PTY never got that grid:
+    /// record the one before so the next layout asks again.
+    fn resize_failed(&mut self, seq: u64, prev: (u16, u16)) {
+        if self.resize_seq.load(Ordering::SeqCst) == seq {
+            self.pty_grid = prev;
         }
     }
 
@@ -445,7 +495,10 @@ fn spawn_new_shell(app: &mut App, initial_paste: Option<String>) -> String {
     let sid_err = sid.clone();
     let host_spawn = Arc::clone(&host);
     app.spawn(
-        async move { spawn_pty_session_on_host(host_spawn, sid_spawn, 120, 36, ui_proxy).await },
+        async move {
+            let (cols, rows) = INITIAL_PTY_GRID;
+            spawn_pty_session_on_host(host_spawn, sid_spawn, cols, rows, ui_proxy).await
+        },
         move |app, _act, res| match res {
             Ok((spawned_sid, effective_proxy)) => {
                 let maybe_paste = if let Some(tab) = app.terminal.tab_by_id_mut(&spawned_sid) {
@@ -519,8 +572,8 @@ async fn spawn_pty_session_on_host(
         .as_ref()
         .map(|p| format!("http://{}", p.addr));
     let mut cfg = PtyConfig::for_workspace(host.folder.clone(), proxy_url.clone());
-    cfg.cols = cols.max(20);
-    cfg.rows = rows.max(6);
+    cfg.cols = cols.max(MIN_PTY_GRID.0);
+    cfg.rows = rows.max(MIN_PTY_GRID.1);
 
     let (session, mut rx) = PtySession::spawn(&cfg, host.bus.clone()).map_err(|e| e.to_string())?;
     let scrollback = Arc::new(StdMutex::new(Vec::<u8>::new()));
@@ -733,6 +786,7 @@ fn write_bytes_to_pty(app: &mut App, sid: &str, bytes: Vec<u8>) {
         return;
     };
     let sid_owned = sid.to_string();
+    let sid = sid_owned.clone();
     app.spawn(
         async move {
             let guard = host.pty_sessions.lock().await;
@@ -750,7 +804,7 @@ fn write_bytes_to_pty(app: &mut App, sid: &str, bytes: Vec<u8>) {
         },
         move |app, _act, res| match res {
             Ok((fg, shell_fg)) => {
-                if let Some(tab) = app.terminal.active_tab_mut() {
+                if let Some(tab) = app.terminal.tab_by_id_mut(&sid) {
                     tab.foreground_process = fg;
                     if shell_fg.is_some() {
                         tab.shell_in_foreground = shell_fg;
@@ -760,6 +814,50 @@ fn write_bytes_to_pty(app: &mut App, sid: &str, bytes: Vec<u8>) {
             Err(err) => {
                 app.toast(Tone::Danger, format!("Terminal write failed: {err}"));
             }
+        },
+    );
+}
+
+/// Tell the PTY behind `sid` the grid its transcript now shows, when it changed.
+fn resize_pty(app: &mut App, sid: &str, grid: (u16, u16)) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let Some(tab) = app.terminal.tab_by_id_mut(sid) else {
+        return;
+    };
+    let Some((seq, prev)) = tab.request_resize(grid) else {
+        return;
+    };
+    let latest = Arc::clone(&tab.resize_seq);
+    let sid_owned = sid.to_string();
+    let sid_ui = sid.to_string();
+    app.spawn(
+        async move {
+            let guard = host.pty_sessions.lock().await;
+            if latest.load(Ordering::SeqCst) != seq {
+                // A newer request holds the size the view wants; it applies its own grid.
+                return Ok(());
+            }
+            match guard.get(&sid_owned) {
+                Some(entry) => entry
+                    .session
+                    .resize(grid.0, grid.1)
+                    .map_err(|e| e.to_string()),
+                None => Ok(()),
+            }
+        },
+        move |app, _, res: Result<(), String>| {
+            let Err(err) = res else { return };
+            let Some(tab) = app.terminal.tab_by_id_mut(&sid_ui) else {
+                return;
+            };
+            tab.resize_failed(seq, prev);
+            let title = tab.title.clone();
+            app.toast(
+                Tone::Danger,
+                format!("{title}: terminal resize failed: {err}"),
+            );
         },
     );
 }
@@ -901,7 +999,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             role::data_muted(t, prompt_preview.clone())
                 .tooltip(prompt_preview)
                 .min_w(0.0)
-                .max_w(220.0)
         }));
 
     // Optional policy banners
@@ -1038,15 +1135,23 @@ fn build_console(cx: &Cx, tab: &TerminalTab) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let prompt_label = format!("{} $", tab.title);
+    let cell_w = ui::data_w(tk.text.label.size, "0000000000") / 10.0;
+    let line_h = tk.text.label.line + space::XS;
+    let (pad_x, pad_y) = (tk.inset, tk.block);
+    let grid_sid = tab.id.clone();
 
     let mut transcript = col()
         .key("terminal-transcript")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
+        .stick_to_end()
+        .on_scroll(move |app: &mut App, s: ScrollState| {
+            let grid = pty_grid(s.viewport.w, s.viewport.h, cell_w, line_h, pad_x, pad_y);
+            resize_pty(app, &grid_sid, grid);
+        })
         .fill(ui::color::well(t))
-        .pad_xy(tk.inset, tk.block)
+        .pad_xy(pad_x, pad_y)
         .gap(space::XS);
 
     for line in tab.model.lines() {
@@ -1207,7 +1312,7 @@ fn build_toolbar(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         let active_idx = app.terminal.active_idx;
         let sid_ctrlc = tab.id.clone();
         let running = tab.running;
-        let copy_payload = tab.transcript_text();
+        let has_output = !tab.model.lines().is_empty() || !tab.buffer.current_line().is_empty();
 
         let ctrlc_btn = ui::button(cx, "terminal-ctrlc", "Ctrl+C", Kind::Quiet)
             .disabled(!running)
@@ -1237,14 +1342,8 @@ fn build_toolbar(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         );
 
         let copy_btn = ui::button(cx, "terminal-copy", "Copy Output", Kind::Ghost)
-            .disabled(copy_payload.is_empty())
-            .on_press({
-                let text = copy_payload.clone();
-                move |app, act| {
-                    act.copy(text.clone());
-                    app.toast(Tone::Neutral, "Copied terminal output.");
-                }
-            })
+            .disabled(!has_output)
+            .on_press(copy_active_output)
             .build(cx);
         tb = tb.end(
             Item::new(
@@ -1253,10 +1352,7 @@ fn build_toolbar(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
             )
             .fold(
                 1,
-                MenuOption::new("Copy output").on_press(move |app: &mut App, act| {
-                    act.copy(copy_payload.clone());
-                    app.toast(Tone::Neutral, "Copied terminal output.");
-                }),
+                MenuOption::new("Copy output").on_press(copy_active_output),
             ),
         );
 
@@ -1267,6 +1363,14 @@ fn build_toolbar(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
     }
 
     tb.build(app, cx)
+}
+
+/// Copy the active shell's transcript, built only when asked for.
+fn copy_active_output(app: &mut App, act: &mut Act) {
+    if let Some(text) = app.terminal.active_tab().map(TerminalTab::transcript_text) {
+        act.copy(text);
+        app.toast(Tone::Neutral, "Copied terminal output.");
+    }
 }
 
 // ---- Unit tests --------------------------------------------------------------------------
@@ -1298,6 +1402,39 @@ mod tests {
         // Backspace erases last char.
         let l5 = buf.push_str("abc\x08d\n");
         assert_eq!(l5, vec!["abd"]);
+    }
+
+    #[test]
+    fn a_failed_resize_is_retried_and_only_the_newest_request_counts() {
+        let mut tab = TerminalTab::new("s1".into(), "Shell 1".into(), "/tmp".into(), None);
+        tab.running = true;
+        let Some((first, _)) = tab.request_resize((100, 30)) else {
+            panic!("a new grid is a resize request");
+        };
+        let Some((second, prev)) = tab.request_resize((80, 24)) else {
+            panic!("a new grid is a resize request");
+        };
+        assert_eq!(prev, (100, 30));
+        // Only the newest ticket is current; the older task must not apply its grid.
+        assert_ne!(tab.resize_seq.load(Ordering::SeqCst), first);
+        assert_eq!(tab.resize_seq.load(Ordering::SeqCst), second);
+        // The older request failing does not touch the newer recorded grid.
+        tab.resize_failed(first, INITIAL_PTY_GRID);
+        assert_eq!(tab.pty_grid, (80, 24));
+        // The newest failing un-records it, so the same view size asks again.
+        tab.resize_failed(second, prev);
+        assert!(tab.request_resize((80, 24)).is_some());
+    }
+
+    #[test]
+    fn pty_grid_fills_the_view_and_never_drops_below_the_floor() {
+        // 800 x 400 view, 16 px padding, 7.2 x 20 px cells: (800-32)/7.2 = 106.6, (400-24)/20 = 18.8.
+        assert_eq!(pty_grid(800.0, 400.0, 7.2, 20.0, 16.0, 12.0), (106, 18));
+        // A view not yet laid out (0 x 0) or narrower than its padding keeps the PTY floor.
+        assert_eq!(pty_grid(0.0, 0.0, 7.2, 20.0, 16.0, 12.0), MIN_PTY_GRID);
+        assert_eq!(pty_grid(10.0, 10.0, 7.2, 20.0, 16.0, 12.0), MIN_PTY_GRID);
+        // An absurd view saturates instead of wrapping.
+        assert_eq!(pty_grid(1e9, 1e9, 1.0, 1.0, 0.0, 0.0), (u16::MAX, u16::MAX));
     }
 
     #[test]

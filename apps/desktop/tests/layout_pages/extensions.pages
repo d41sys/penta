@@ -1,0 +1,18 @@
+== yaml
+press extensions-subtab:1
+tick 300
+settle
+== runs
+press extensions-subtab:2
+tick 300
+settle
+== bench
+press extensions-subtab:3
+tick 300
+settle
+== luau-new
+press extensions-subtab:0
+tick 100
+press extensions-script-new
+tick 100
+settle

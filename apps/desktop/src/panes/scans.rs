@@ -3,6 +3,7 @@
 
 mod detail;
 mod host;
+pub(crate) use host::ScanRegistry;
 mod model;
 mod wizard;
 
@@ -64,12 +65,14 @@ pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
     match event {
         ScanUiEvent::Updated { task } => {
             let task_id = task.id;
-            upsert_task(&mut app.scans.tasks, task);
-            if app.scans.selected_id == Some(task_id)
-                && let Some(host) = app.host.as_ref()
-            {
+            // A task of a workspace that was switched away still reports until it stops.
+            let Some(host) = app.host.as_ref().filter(|h| h.has_scan_task(task_id)) else {
+                return;
+            };
+            if app.scans.selected_id == Some(task_id) {
                 app.scans.detail = host.get_scan_task(task_id);
             }
+            upsert_task(&mut app.scans.tasks, task);
         }
         ScanUiEvent::Removed { task_id } => {
             app.scans.tasks.retain(|t| t.id != task_id);
@@ -232,7 +235,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     } else {
         Kind::Primary
     };
-    let new_btn = ui::button(cx, "scans-new", "+ New Scan", new_kind)
+    let new_btn = ui::button(cx, "scans-new", "New Scan", new_kind)
+        .icon(Builtin::Plus)
         .on_press(|app: &mut App, _| open_wizard(app))
         .build(cx);
 
@@ -257,7 +261,10 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 
     let toolbar = ui::toolbar("scans-toolbar", width)
         .start(Item::new(filter_seg, filter_w))
-        .start(Item::new(new_btn, button_w(t, "+ New Scan")))
+        .start(Item::new(
+            new_btn,
+            button_w(t, "New Scan") + tk.icon + space::XS,
+        ))
         .end(
             Item::new(pause_all_btn, button_w(t, "Pause All")).fold(
                 2,
@@ -595,6 +602,32 @@ mod tests {
             active_oast_dns: Arc::new(Mutex::new(None)),
         };
         (deps, dir)
+    }
+
+    #[test]
+    fn a_stopped_or_failed_task_keeps_the_progress_it_reached() {
+        use super::model::{ScanTaskSummary, progress_fraction};
+
+        let task = |state: ScanState| ScanTaskSummary {
+            id: 1,
+            name: "t".to_string(),
+            kind: ScanKind::Crawl,
+            state,
+            created_at_ms: 0,
+            finished_at_ms: None,
+            pages_crawled: 0,
+            paths_found: 0,
+            items_total: 4,
+            items_done: 1,
+            requests_sent: 0,
+            current_url: None,
+            issue_counts: Default::default(),
+            error: None,
+        };
+        assert_eq!(progress_fraction(&task(ScanState::Crawling)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Stopped)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Failed)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Finished)), 1.0);
     }
 
     #[test]

@@ -23,7 +23,8 @@ repository = "https://github.com/d41sys/penta"
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: receipts hash f64 bits, so a report read back from JSON must parse to the same bits.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_yaml_ng = "0.10"
 thiserror = "2"
 rusqlite = { version = "0.37", features = ["bundled"] }

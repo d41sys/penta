@@ -371,7 +371,8 @@ fn action_from_draft(d: &Draft) -> Result<RewriteAction, String> {
 }
 
 /// The rule to save, keeping `id` and `priority` when editing (`ruleFromDraft`), then compiled
-/// as the proxy will (`validate_rewrite_rule_draft`).
+/// as the proxy will (`validate_rewrite_rule_draft`). The dialog edits the first action; the
+/// rest of a rule saved with several (by the API or the Penta app) stay as they were.
 pub fn rule_from_draft(
     d: &Draft,
     rules: &[RewriteRule],
@@ -403,7 +404,13 @@ pub fn rule_from_draft(
             path_regex: optional(&d.path_regex),
             status_code: parse_status(&d.status_code, "Status matcher")?,
         },
-        actions: vec![action_from_draft(d)?],
+        actions: std::iter::once(action_from_draft(d)?)
+            .chain(
+                existing
+                    .into_iter()
+                    .flat_map(|r| r.actions.iter().skip(1).cloned()),
+            )
+            .collect(),
     };
     validate_rewrite_rule(&rule).map_err(|e| e.to_string())?;
     Ok(rule)
@@ -1246,6 +1253,17 @@ mod tests {
             ..draft.clone()
         };
         assert!(rule_from_draft(&bad, &rules, "x".to_string()).is_err());
+        let mut several = saved.clone();
+        several.actions.push(RewriteAction::RemoveHeader {
+            name: "X-Debug".to_string(),
+        });
+        let renamed = Draft {
+            name: "Mask".to_string(),
+            ..draft_from_rule(&several)
+        };
+        let edited = rule_from_draft(&renamed, &[several.clone()], "other".to_string()).unwrap();
+        assert_eq!(edited.name, "Mask");
+        assert_eq!(edited.actions, several.actions);
         let status = Draft {
             status_code: "99".to_string(),
             ..draft

@@ -893,6 +893,37 @@ mod tests {
     }
 
     #[test]
+    fn copy_as_curl_reads_back_as_the_same_request() {
+        let mut headers = penta_core::HeaderList::new();
+        headers.push("Host", "a.test");
+        headers.push("Content-Type", "text/plain");
+        headers.push("X-Note", "it's \"quoted\" $HOME");
+        headers.push("Content-Length", "99");
+        let request = penta_proxy::ReplayRequest {
+            method: "PATCH".to_string(),
+            url: "https://a.test/p?q=1&r=[2]".to_string(),
+            headers,
+            body: b"line 1\r\nit's line 2\n\\n $x".to_vec(),
+        };
+        let command =
+            penta_proxy::generate_request_snippet(&request, penta_proxy::SnippetLang::Curl, false);
+        let out = parse_curl(&command).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert_eq!(
+            out.request,
+            CurlRequest {
+                method: "PATCH".into(),
+                url: "https://a.test/p?q=1&r=[2]".into(),
+                headers: h(&[
+                    ("Content-Type", "text/plain"),
+                    ("X-Note", "it's \"quoted\" $HOME"),
+                ]),
+                body: "line 1\r\nit's line 2\n\\n $x".into(),
+            }
+        );
+    }
+
+    #[test]
     fn unusable_input() {
         assert_eq!(parse_curl("   ").unwrap_err(), "paste a curl command");
         assert!(

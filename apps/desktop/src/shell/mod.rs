@@ -228,6 +228,8 @@ pub struct State {
     ca_menu: DropdownModel,
     workspace_menu: DropdownModel,
     bell: DropdownModel,
+    /// The tab strip's view and content widths when last laid out.
+    tab_strip: (f32, f32),
     /// A testing browser launch is under way.
     pub opening_browser: bool,
     /// The open overflow menu, by its key: a toolbar's "More" (`ui::toolbar`), a segmented

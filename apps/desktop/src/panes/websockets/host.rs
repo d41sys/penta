@@ -19,10 +19,12 @@ const CONNECTION_LIMIT: usize = 500;
 const FRAME_LIMIT: usize = 500;
 const SECURITY_FRAME_LIMIT: usize = 200;
 
-/// A frame payload as lowercase hex plus its UTF-8 text when valid.
+/// A frame payload as lowercase hex, its hex dump (made here, off the UI thread, once) and
+/// its UTF-8 text when valid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WsPayload {
     pub hex: String,
+    pub dump: String,
     pub text: Option<String>,
 }
 
@@ -34,6 +36,7 @@ impl WsPayload {
         }
         Self {
             hex,
+            dump: super::format_hex_dump(bytes),
             text: std::str::from_utf8(bytes).ok().map(str::to_string),
         }
     }
@@ -43,7 +46,7 @@ impl WsPayload {
 #[derive(Debug, Clone)]
 pub struct WsFrameDetail {
     pub frame: WebSocketFrameRecord,
-    pub payload: Option<WsPayload>,
+    pub payload: Option<Arc<WsPayload>>,
 }
 
 /// Snapshot of the proxy's live WebSocket interception controller.
@@ -145,8 +148,11 @@ impl Host {
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("WebSocket frame #{frame_id} is no longer stored."))?;
                 let payload = match &frame.payload_blob_hash {
-                    Some(hash) => blobs.get(hash).ok().map(|b| WsPayload::from_bytes(&b)),
-                    None => Some(WsPayload::from_bytes(&[])),
+                    Some(hash) => blobs
+                        .get(hash)
+                        .ok()
+                        .map(|b| Arc::new(WsPayload::from_bytes(&b))),
+                    None => Some(Arc::new(WsPayload::from_bytes(&[]))),
                 };
                 Ok(WsFrameDetail { frame, payload })
             })

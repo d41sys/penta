@@ -36,7 +36,6 @@ fn log_level_tone(level: &str) -> Tone {
     match level {
         "error" => Tone::Danger,
         "issue" | "warn" => Tone::Warning,
-        "info" => Tone::Accent,
         _ => Tone::Neutral,
     }
 }
@@ -48,8 +47,10 @@ pub fn select_finding(app: &mut App, sel: SelectedFinding, traffic_id: Option<i6
     let (Some(host), Some(tid)) = (app.host.clone(), traffic_id) else {
         return;
     };
+    // Finding indices repeat across tasks: the proof lands only on the task it was asked for.
+    let task_id = app.scans.selected_id;
     app.spawn(host.traffic_detail(tid), move |app, _, result| {
-        if app.scans.selected_finding != Some(sel) {
+        if app.scans.selected_finding != Some(sel) || app.scans.selected_id != task_id {
             return;
         }
         match result {
@@ -905,7 +906,7 @@ fn discovered_params_view(cx: &Cx, params: &[DiscoveredParam]) -> El<App> {
                             .child(ui::tag(
                                 cx,
                                 format_param_location(param.location),
-                                Tone::Accent,
+                                Tone::Neutral,
                             ))
                             .child(role::body_strong(t, param.name.clone()))
                             .child(ui::tag(cx, param.reason.clone(), Tone::Warning))

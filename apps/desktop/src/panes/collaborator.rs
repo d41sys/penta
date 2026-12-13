@@ -872,7 +872,11 @@ fn start_http(app: &mut App, force_allow_network: bool) {
                         format!("HTTP catcher listening on {addr}{detail}."),
                     );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("HTTP catcher did not start: {e}")),
+                Err(e) => {
+                    app.toast(Tone::Danger, format!("HTTP catcher did not start: {e}"));
+                    // A failed start has already shut the previous catcher down: show that.
+                    poll(app, false, false);
+                }
             }
         },
     );
@@ -976,7 +980,11 @@ fn start_dns(app: &mut App, force_allow_network: bool) {
                     app.collaborator.apply_snapshot(snap, true);
                     app.toast(Tone::Success, msg);
                 }
-                Err(e) => app.toast(Tone::Danger, format!("DNS catcher did not start: {e}")),
+                Err(e) => {
+                    app.toast(Tone::Danger, format!("DNS catcher did not start: {e}"));
+                    // A failed start has already shut the previous catcher down: show that.
+                    poll(app, false, false);
+                }
             }
         },
     );
@@ -1096,7 +1104,7 @@ fn btn_w(cx: &Cx, label: &str, with_icon: bool) -> f32 {
 
 fn tag_w(cx: &Cx, label: &str) -> f32 {
     let tk = Tokens::of(cx.theme());
-    ui::text_w(tk.text.caption.size, label) + space::LG
+    ui::text_w(tk.text.label.size, label) + space::LG
 }
 
 fn top_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
@@ -1803,7 +1811,7 @@ fn payloads_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .shrink(0.0)
                 .align(Align::Center)
                 .child(el().grow(1.0))
-                .child(ui::tag(cx, item.hits.to_string(), Tone::Accent))
+                .child(ui::tag(cx, item.hits.to_string(), Tone::Success))
         } else {
             role::figure(t, "0")
                 .color(t.colors.text_muted)
@@ -1852,15 +1860,7 @@ fn interactions_section(app: &App, cx: &Cx, size: Size) -> El<App> {
         "collaborator-interactions-head",
         "Live Interactions",
         [
-            ui::tag(
-                cx,
-                format!("{} shown", visible.len()),
-                if visible.is_empty() {
-                    Tone::Neutral
-                } else {
-                    Tone::Accent
-                },
-            ),
+            ui::tag(cx, format!("{} shown", visible.len()), Tone::Neutral),
             filter_field,
         ],
     );
@@ -1893,6 +1893,8 @@ fn interactions_section(app: &App, cx: &Cx, size: Size) -> El<App> {
 
     let ink = grid::Ink::of(t);
     let compact = size == Size::Compact;
+    // The method column is as wide as its head, which is its longest word.
+    let method_w = ui::text_w(tk.text.label.size, "Protocol / Method").ceil();
 
     let mut head = row()
         .key("collaborator-hit-head")
@@ -1904,7 +1906,7 @@ fn interactions_section(app: &App, cx: &Cx, size: Size) -> El<App> {
         .align(Align::Center)
         .child(role::label(t, "Time").w(72.0).shrink(0.0))
         .child(role::label(t, "Identifier").w(0.0).grow(1.4).min_w(0.0))
-        .child(role::label(t, "Protocol / Method").w(96.0).shrink(0.0))
+        .child(role::label(t, "Protocol / Method").w(method_w).shrink(0.0))
         .child(role::label(t, "Path / Query").w(0.0).grow(2.2).min_w(0.0));
     if !compact {
         head = head.child(role::label(t, "Client IP").w(140.0).shrink(0.0));
@@ -1927,7 +1929,7 @@ fn interactions_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .min_w(0.0)
                 .align(Align::Center)
                 .tooltip(matched.clone())
-                .child(ui::tag(cx, matched.clone(), Tone::Accent)),
+                .child(ui::tag(cx, matched.clone(), Tone::Success)),
             None => role::data_muted(t, hit.record.token.clone())
                 .w(0.0)
                 .grow(1.4)
@@ -1937,13 +1939,13 @@ fn interactions_section(app: &App, cx: &Cx, size: Size) -> El<App> {
 
         let method_el = if is_dns_interaction(hit) {
             row()
-                .w(96.0)
+                .w(method_w)
                 .shrink(0.0)
                 .align(Align::Center)
-                .child(ui::tag(cx, hit.record.method.clone(), Tone::Accent))
+                .child(ui::tag(cx, hit.record.method.clone(), Tone::Neutral))
         } else {
             role::method(t, &hit.record.method)
-                .w(96.0)
+                .w(method_w)
                 .shrink(0.0)
                 .tooltip(hit.record.method.clone())
         };
@@ -2057,7 +2059,7 @@ fn interaction_detail(cx: &Cx, hit: &CollaboratorInteraction, size: Size) -> El<
             } else {
                 "HTTP"
             },
-            Tone::Accent,
+            Tone::Neutral,
         )],
     );
 
@@ -2283,6 +2285,59 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
         Ok(String::from_utf8_lossy(&response).into_owned())
+    }
+
+    #[test]
+    fn a_failed_restart_shows_the_http_catcher_stopped() {
+        use std::net::TcpListener;
+        use weft::Runtime;
+
+        use crate::backend::workspace_catalog::create_workspace_dir;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        let running = |app: &App| {
+            app.collaborator
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.status.running)
+        };
+        let ui = rt.proxy();
+
+        let free = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        ui.send(move |app: &mut App, _| {
+            app.collaborator.bind_address = "127.0.0.1".to_string();
+            app.collaborator.port_text = free.to_string();
+            start_http(app, false);
+        });
+        rt.run_proxied();
+        rt.run_proxied();
+        assert!(running(rt.state()));
+
+        // Restarting on a port another socket holds fails after the old catcher is shut down.
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken_port = taken.local_addr().unwrap().port();
+        ui.send(move |app: &mut App, _| {
+            app.collaborator.port_text = taken_port.to_string();
+            start_http(app, false);
+        });
+        for _ in 0..3 {
+            rt.run_proxied();
+        }
+        assert!(!running(rt.state()));
+        drop(taken);
     }
 
     #[test]

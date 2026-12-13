@@ -31,7 +31,7 @@ pub enum Mode {
 impl Mode {
     pub const ALL: [Mode; 4] = [Mode::Pretty, Mode::Headers, Mode::Raw, Mode::Hex];
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Mode::Pretty => "Pretty",
             Mode::Headers => "Headers",
@@ -58,6 +58,8 @@ pub struct SideView {
     pub hex_note: Option<String>,
     /// "Binary body, N bytes. Switch to Hex to see it." for a body the text views cannot show.
     pub binary_note: Option<String>,
+    /// The longest line of Pretty, Raw and Hex: what the lines' scroller must reach sideways.
+    pub widest: [String; 3],
 }
 
 pub struct DetailView {
@@ -77,7 +79,7 @@ impl DetailView {
 impl SideView {
     /// `text` is the message as the host rebuilt it (head, blank line, body as text); `body`
     /// the stored body bytes; `binary` when the text carries a size note instead of the body.
-    fn new(text: &str, body: &[u8], binary: bool) -> SideView {
+    pub fn new(text: &str, body: &[u8], binary: bool) -> SideView {
         if text.is_empty() {
             return SideView {
                 empty: true,
@@ -124,11 +126,24 @@ impl SideView {
         bytes.extend_from_slice(b"\n\n");
         bytes.extend_from_slice(body);
         let (hex, hex_note) = hex_dump(&bytes);
+        let raw: Vec<String> = raw_text.lines().map(str::to_string).collect();
+        let longest = |lines: &mut dyn Iterator<Item = String>| {
+            lines.max_by_key(|l| l.chars().count()).unwrap_or_default()
+        };
+        let widest = [
+            longest(
+                &mut pretty
+                    .iter()
+                    .map(|runs| runs.iter().map(|(s, _)| s.as_str()).collect()),
+            ),
+            longest(&mut raw.iter().cloned()),
+            hex.first().cloned().unwrap_or_default(),
+        ];
 
         SideView {
             empty: false,
             pretty,
-            raw: raw_text.lines().map(str::to_string).collect(),
+            raw,
             start_line,
             headers,
             hex,
@@ -139,15 +154,26 @@ impl SideView {
                     body.len()
                 )
             }),
+            widest,
         }
     }
 
-    fn lines(&self, mode: Mode) -> usize {
+    pub fn lines(&self, mode: Mode) -> usize {
         match mode {
             Mode::Pretty => self.pretty.len(),
             Mode::Raw => self.raw.len(),
             Mode::Hex => self.hex.len(),
             Mode::Headers => self.headers.len() + 2,
+        }
+    }
+
+    /// The longest line of `mode`; empty for Headers, whose table fits the width it has.
+    fn widest(&self, mode: Mode) -> &str {
+        match mode {
+            Mode::Pretty => &self.widest[0],
+            Mode::Raw => &self.widest[1],
+            Mode::Hex => &self.widest[2],
+            Mode::Headers => "",
         }
     }
 }
@@ -419,10 +445,14 @@ fn line(side: &SideView, mode: Mode, i: usize, ink: Ink, key: String) -> El<App>
                     None => (String::new(), String::new(), ink.body, false),
                 },
             };
+            // A cell's words end in an ellipsis where they do not fit, all of them in a tooltip.
             let cell = |s: String, c: Color| {
-                ink.set(text(s))
+                let e = ink
+                    .set(text(s.clone()))
                     .family(if head { Family::Text } else { Family::Mono })
                     .color(c)
+                    .w_full();
+                if head { e } else { e.tooltip(s) }
             };
             row()
                 .h(ink.line_h + 2.0 * ink.row_lead)
@@ -450,6 +480,101 @@ fn line(side: &SideView, mode: Mode, i: usize, ink: Ink, key: String) -> El<App>
                 ))
         }
     }
+}
+
+/// The keys a message's lines take: the well (its note `{well}-note`), the scroller and the
+/// list, and line `i`'s row `{row}{i}`, text `{text}{i}` and memo `{memo}{i}`.
+pub struct Keys {
+    pub well: String,
+    pub scroll: String,
+    pub list: String,
+    pub row: String,
+    pub text: String,
+    pub memo: String,
+}
+
+/// One side's lines in `mode` in a well, built as they come into sight: the note (a binary
+/// body, a cut dump) on top, the lines scrolling both ways under it. `version` moves when the
+/// view, the mode or the appearance does.
+pub fn message(
+    t: &Theme,
+    keys: Keys,
+    view: Arc<DetailView>,
+    request: bool,
+    mode: Mode,
+    version: u64,
+) -> El<App> {
+    let side = if request {
+        &view.request
+    } else {
+        &view.response
+    };
+    let ink = Ink::of(t);
+    let tk = Tokens::of(t);
+    let count = side.lines(mode);
+    let widest = side.widest(mode);
+    let content_w = if widest.is_empty() {
+        0.0
+    } else {
+        ui::data_w(ink.size, widest) + 2.0 * ink.inset
+    };
+    let note = match mode {
+        Mode::Hex => side.hex_note.clone(),
+        Mode::Pretty | Mode::Raw => side.binary_note.clone(),
+        Mode::Headers => None,
+    };
+    let mut out = col()
+        .key(keys.well.clone())
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fill(ui::color::well(t));
+    if let Some(note) = note {
+        out = out.child(
+            row()
+                .key(format!("{}-note", keys.well))
+                .pad_xy(tk.inset, tk.gap)
+                .child(ui::text::caption(t, note.clone()).tooltip(note)),
+        );
+    }
+    let Keys {
+        scroll,
+        list: list_key,
+        row: row_key,
+        text: text_key,
+        memo: memo_key,
+        ..
+    } = keys;
+    out.child(
+        col()
+            .key(scroll)
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .scroll_y()
+            .scroll_x()
+            .pad_xy(0.0, tk.gap)
+            .child(
+                list(
+                    list_key,
+                    count,
+                    move |i| format!("{row_key}{i}"),
+                    move |_: &App, _: &Cx, i| {
+                        let view = Arc::clone(&view);
+                        let text_key = format!("{text_key}{i}");
+                        memo(format!("{memo_key}{i}"), version, move || {
+                            let side = if request {
+                                &view.request
+                            } else {
+                                &view.response
+                            };
+                            line(side, mode, i, ink, text_key)
+                        })
+                    },
+                )
+                .min_w(content_w),
+            ),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -491,60 +616,25 @@ fn body(app: &App, cx: &Cx, which: Which) -> El<App> {
         Which::Request => h.request_mode,
         Which::Response => h.response_mode,
     };
-    let ink = Ink::of(t);
-    let version = h.detail_rev.wrapping_mul(16)
-        + (mode as u64) * 2
-        + u64::from(t.scheme == weft::Scheme::Dark);
-    let count = side.lines(mode);
-    let mut out = col()
-        .key(key.clone())
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .fill(ui::color::well(t));
-    let note = match mode {
-        Mode::Hex => side.hex_note.clone(),
-        Mode::Pretty | Mode::Raw => side.binary_note.clone(),
-        Mode::Headers => None,
+    let version = version(h.detail_rev, mode, t);
+    let id = which.id();
+    let keys = Keys {
+        scroll: format!("{key}-scroll"),
+        list: format!("{key}-lines"),
+        row: format!("{key}-l"),
+        text: format!("history-{id}-t"),
+        memo: format!("history-{id}-m"),
+        well: key,
     };
-    let tk = Tokens::of(t);
-    if let Some(note) = note {
-        out = out.child(
-            row()
-                .key(format!("{key}-note"))
-                .pad_xy(tk.inset, tk.gap)
-                .child(ui::text::caption(t, note.clone()).tooltip(note)),
-        );
-    }
-    let rows_key = key.clone();
-    out.child(
-        col()
-            .key(format!("{key}-scroll"))
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .scroll_y()
-            .scroll_x()
-            .pad_xy(0.0, tk.gap)
-            .child(list(
-                format!("{key}-lines"),
-                count,
-                move |i| format!("{rows_key}-l{i}"),
-                move |_: &App, _: &Cx, i| {
-                    let view = Arc::clone(&view);
-                    memo(format!("history-{}-m{i}", which.id()), version, move || {
-                        let side = match which {
-                            Which::Request => &view.request,
-                            Which::Response => &view.response,
-                        };
-                        line(side, mode, i, ink, format!("history-{}-t{i}", which.id()))
-                    })
-                },
-            )),
-    )
+    message(t, keys, view, which == Which::Request, mode, version)
 }
 
-fn empty(t: &Theme, key: &str, words: &str) -> El<App> {
+/// A message's memo version from the detail's revision, the mode and the appearance.
+pub fn version(rev: u64, mode: Mode, t: &Theme) -> u64 {
+    rev.wrapping_mul(16) + (mode as u64) * 2 + u64::from(t.scheme == weft::Scheme::Dark)
+}
+
+pub fn empty(t: &Theme, key: &str, words: &str) -> El<App> {
     col()
         .key(key.to_string())
         .w_full()

@@ -722,11 +722,12 @@ pub(super) fn keyboard_page(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .w_full()
                 .gap(tk.block)
                 .align(Align::Center)
-                .child(el().w(space::XXL + space::LG).shrink(0.0).child(ui::tag(
-                    cx,
-                    *chord,
-                    Tone::Neutral,
-                )))
+                .child(
+                    row()
+                        .w(space::XXL + space::LG)
+                        .shrink(0.0)
+                        .child(ui::key_hint(cx, [*chord])),
+                )
                 .child(
                     col()
                         .grow(1.0)

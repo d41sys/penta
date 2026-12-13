@@ -144,21 +144,40 @@ fn select_row(app: &mut App, row_index: usize) {
     });
 }
 
+/// Requests sent, requests planned and the fraction done: of the run once one has started (an
+/// edit made afterwards changes the preview, not what that run planned), else of the preview.
+pub(super) fn run_progress(s: &super::State) -> (usize, usize, f64) {
+    let sent = s.rows.iter().filter(|r| r.index > 0).count();
+    let planned = if s.status.is_some() {
+        s.planned_for_run
+    } else {
+        s.preview.as_ref().map_or(0, |p| p.planned_requests)
+    };
+    let frac = if planned > 0 {
+        (sent as f64 / planned as f64).clamp(0.0, 1.0)
+    } else if s.status == Some(AttackStatus::Finished) {
+        1.0
+    } else {
+        0.0
+    };
+    (sent, planned, frac)
+}
+
 fn result_cols(ink: &grid::Ink, size: Size) -> Vec<(&'static str, W)> {
     if size == Size::Compact {
         return vec![
             ("#", fit(ink, 0, "base")),
             ("Payload", W::Share(1.0)),
-            ("Status", fit(ink, 2, "500")),
+            ("Status", fit(ink, 2, "Status")),
             ("Grep", fit(ink, 3, "match")),
         ];
     }
     vec![
         ("#", fit(ink, 0, "base")),
         ("Payload", W::Share(1.2)),
-        ("Status", fit(ink, 2, "ERR")),
+        ("Status", fit(ink, 2, "Status")),
         ("Length", fit(ink, 3, "999999")),
-        ("Duration", fit(ink, 4, "9999 ms")),
+        ("Duration", fit(ink, 4, "Duration")),
         ("Grep Match", W::Share(0.8)),
         ("Error", W::Share(1.0)),
     ]
@@ -396,17 +415,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let ink = grid::Ink::of(t);
     let s = &app.intruder;
 
-    let sent = s.rows.iter().filter(|r| r.index > 0).count();
-    let planned = s
-        .planned_for_run
-        .max(s.preview.as_ref().map_or(0, |p| p.planned_requests));
-    let frac = if planned > 0 {
-        (sent as f64 / planned as f64).clamp(0.0, 1.0)
-    } else if s.status == Some(AttackStatus::Finished) {
-        1.0
-    } else {
-        0.0
-    };
+    let (sent, planned, frac) = run_progress(s);
     let progress_text = format!("{sent} / {planned}");
     let status_tone = match s.status {
         Some(AttackStatus::Running) => Tone::Accent,
@@ -537,7 +546,9 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                     list(
                         "intruder-results-rows",
                         ids.len(),
-                        move |i| ids.get(i).copied().unwrap_or_default() as i64,
+                        move |i| {
+                            format!("intruder-row-{}", ids.get(i).copied().unwrap_or_default())
+                        },
                         move |a, c, i| match visible_owned.get(i) {
                             Some(row_item) => result_row(a, c, row_item, size),
                             None => el(),

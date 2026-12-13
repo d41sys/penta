@@ -237,6 +237,13 @@ impl Toolbar {
     }
 }
 
+/// The window's smallest size, which every pane lays out in.
+pub const MIN_WINDOW: (f32, f32) = (900.0, 600.0);
+
+/// The width a section header's title keeps beside its trailing controls in either half of a
+/// split at the smallest window.
+const SECTION_TITLE_ROOM: f32 = MIN_WINDOW.0 / 4.0;
+
 /// The header of a region (Request, Response, a list): `title` on the inset, `trailing` (view
 /// tabs, a count, a tool) at the end, a hairline under it.
 pub fn section_header(
@@ -256,7 +263,15 @@ pub fn section_header(
                 .pad_xy(tk.inset, 0.0)
                 .gap(tk.gap)
                 .align(Align::Center)
-                .child(text::body_strong(t, title).role(Role::Heading))
+                .child({
+                    let head = text::body_strong(t, title).role(Role::Heading).min_w(0.0);
+                    // A title a narrow island can cut carries its whole words.
+                    if text_w(tk.text.body.size, title) > SECTION_TITLE_ROOM {
+                        head.tooltip(title)
+                    } else {
+                        head
+                    }
+                })
                 .child(el().grow(1.0))
                 .children(trailing),
         )

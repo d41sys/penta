@@ -1,0 +1,24 @@
+== words
+press comparer-mode:0
+== bytes
+press comparer-mode:2
+== side-by-side
+press comparer-mode:1
+press comparer-layout:1
+== ignore-ws
+press comparer-ignore-ws
+== load-left-open
+press comparer-load-left
+tick 100
+settle
+== load-left-chosen
+press comparer-load-left:list:0
+tick 300
+settle
+== multibyte
+focus comparer-right-input
+select-all
+type héllo wörld 🔥 tail
+tick 100
+== empty
+press comparer-clear

@@ -254,7 +254,16 @@ pub fn stage(app: &App, cx: &Cx) -> El<App> {
             "shell-open-error",
             "The workspace did not open",
             Some(error),
-            None,
+            Some(
+                ui::button(
+                    cx,
+                    "shell-open-error-switch",
+                    "Switch or Create Workspace…",
+                    ui::Kind::Primary,
+                )
+                .on_press(|s: &mut App, _| s.open_workspace_gate())
+                .build(cx),
+            ),
         )
     } else if let Some(tab) = app.shell.active_tab() {
         let alone = matches!(tab.root, Node::Leaf(_));

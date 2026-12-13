@@ -2,16 +2,18 @@
 //! stored in `host.ws_sessions`, edit handshake headers, compose frames (Text/Binary/Ping/Pong),
 //! and inspect the live frame log.
 
+use std::sync::Arc;
+
 use penta_core::WebSocketFrameRecord;
 use penta_proxy::WsOpcode;
 use weft::kit::{Banner, CodeEditor, Textarea, Tone};
 use weft::{Align, Cx, El, col, el, list, row};
 
-use super::host::{WsFrameDetail, WsRepeaterOpened};
+use super::host::{WsFrameDetail, WsPayload, WsRepeaterOpened};
 use super::{
     PayloadViewMode, Tab, W, cell, control_w, data, decode_hex, direction_arrow, direction_label,
-    fit, format_bytes, format_clock, format_frame_preview, format_header_lines, format_hex_dump,
-    hex_error, hex_to_text, parse_header_lines, spaced_hex, table_head, table_row, text_to_hex,
+    fit, format_bytes, format_clock, format_frame_preview, format_header_lines, hex_error,
+    hex_to_text, parse_header_lines, spaced_hex, table_head, table_row, text_to_hex,
 };
 use crate::App;
 use crate::ui::{self, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
@@ -69,7 +71,30 @@ impl Default for State {
     }
 }
 
-pub fn seed_from_connection(app: &mut App, connection_id: i64, payload_text: Option<String>) {
+/// What the composer takes from a recorded frame to replay it: the opcode the composer can
+/// send (a ping stays a ping, a binary frame stays binary), and the payload as text when it
+/// is UTF-8, else as hex.
+pub fn composer_seed(opcode: &str, payload: &WsPayload) -> (WsOpcode, PayloadViewMode, String) {
+    let op = match opcode {
+        "ping" => WsOpcode::Ping,
+        "pong" => WsOpcode::Pong,
+        "binary" => WsOpcode::Binary,
+        _ if payload.text.is_none() => WsOpcode::Binary,
+        _ => WsOpcode::Text,
+    };
+    match &payload.text {
+        Some(text) if op != WsOpcode::Binary => (op, PayloadViewMode::Text, text.clone()),
+        _ => (op, PayloadViewMode::Hex, spaced_hex(&payload.hex)),
+    }
+}
+
+/// Fill the Repeater from recorded connection `connection_id`, and its composer from `frame`
+/// (opcode and payload) when one is given.
+pub fn seed_from_connection(
+    app: &mut App,
+    connection_id: i64,
+    frame: Option<(String, Arc<WsPayload>)>,
+) {
     let Some(host) = app.host.clone() else { return };
     app.spawn(
         host.ws_repeater_template(connection_id),
@@ -79,10 +104,8 @@ pub fn seed_from_connection(app: &mut App, connection_id: i64, payload_text: Opt
                 s.url = tpl.url;
                 s.headers = format_header_lines(&tpl.headers);
                 s.source_connection_id = Some(tpl.source_connection_id);
-                if let Some(text) = payload_text {
-                    s.opcode = WsOpcode::Text;
-                    s.payload_mode = PayloadViewMode::Text;
-                    s.message = text;
+                if let Some((opcode, payload)) = frame {
+                    (s.opcode, s.payload_mode, s.message) = composer_seed(&opcode, &payload);
                 }
                 app.websockets.tab = Tab::Repeater;
             }
@@ -250,14 +273,17 @@ fn select_frame(app: &mut App, frame_id: i64) {
         if app.websockets.repeater.selected_frame != Some(frame_id) {
             return;
         }
-        if let Ok(detail) = res {
-            let binary = detail.payload.as_ref().is_some_and(|p| p.text.is_none());
-            app.websockets.repeater.detail_mode = if binary {
-                PayloadViewMode::Hex
-            } else {
-                PayloadViewMode::Text
-            };
-            app.websockets.repeater.detail = Some(detail);
+        match res {
+            Ok(detail) => {
+                let binary = detail.payload.as_ref().is_some_and(|p| p.text.is_none());
+                app.websockets.repeater.detail_mode = if binary {
+                    PayloadViewMode::Hex
+                } else {
+                    PayloadViewMode::Text
+                };
+                app.websockets.repeater.detail = Some(detail);
+            }
+            Err(e) => app.toast(Tone::Danger, e),
         }
     });
 }
@@ -545,7 +571,7 @@ fn log_panel(app: &App, cx: &Cx, size: Size) -> El<App> {
             let source = match &detail.payload {
                 None => "Payload blob is no longer stored.".to_string(),
                 Some(p) => match s.detail_mode {
-                    PayloadViewMode::Hex => format_hex_dump(&p.hex),
+                    PayloadViewMode::Hex => p.dump.clone(),
                     PayloadViewMode::Text => p
                         .text
                         .clone()

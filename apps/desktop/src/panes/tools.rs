@@ -28,7 +28,7 @@ use weft::{Act, Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
 use crate::App;
 use crate::backend::approval_gate;
 use crate::host::{Host, VaultRoleSummary, now_ms};
-use crate::panes::{Pane, terminal};
+use crate::panes::{Pane, notes, terminal};
 use crate::ui::{self, Item, Kind, Size, Tokens, space, text as role};
 
 const REMOTE_MCP_KV: &str = "remote_mcp_servers_json";
@@ -638,6 +638,11 @@ pub struct State {
 
     // Remote MCP
     mcp_servers: Vec<RemoteMcpServerConfig>,
+    /// Why the saved server list could not be read. While set, the list is not written back,
+    /// so an add or remove cannot replace servers that are stored but unreadable.
+    mcp_load_error: Option<String>,
+    /// The operator pressed Discard once on the unreadable list; the next press erases it.
+    mcp_discard_armed: bool,
     mcp_selected_id: Option<String>,
     mcp_name: String,
     mcp_url: String,
@@ -669,7 +674,7 @@ impl Default for State {
             plugin_filter: PluginFilter::All,
             suite_filter_idx: 0,
             selected_plugin_id: None,
-            guide_md: Markdown::new().key("tools-guide-md"),
+            guide_md: notes::new_markdown_doc("tools-guide-md", ""),
             guide_md_id: None,
             cmd_preview: String::new(),
             cmd_gate_preview: None,
@@ -691,6 +696,8 @@ impl Default for State {
             ct_pending_approval: None,
 
             mcp_servers: Vec::new(),
+            mcp_load_error: None,
+            mcp_discard_armed: false,
             mcp_selected_id: None,
             mcp_name: String::new(),
             mcp_url: String::new(),
@@ -748,6 +755,8 @@ impl State {
         self.ct_enabled = rec.enabled;
         self.ct_schema = rec.schema_json.clone();
         self.ct_pending_approval = None;
+        self.ct_dry_run = None;
+        self.ct_exec_result = None;
         if let Ok(tpl) = serde_json::from_str::<CustomToolTemplate>(&rec.template_json) {
             self.ct_target = tpl.target;
             self.ct_body = tpl.body;
@@ -769,6 +778,7 @@ impl State {
         self.ct_schema.clear();
         self.ct_enabled = true;
         self.ct_dry_run = None;
+        self.ct_exec_result = None;
         self.ct_pending_approval = None;
     }
 
@@ -845,8 +855,8 @@ fn refresh_all(app: &mut App) {
             let store = host.store.clone();
             tokio::task::spawn_blocking(move || {
                 let (suites, plugins) = load_registry_plugins(resolve_registry_path().as_deref());
-                let custom_tools = store.list_custom_tools().unwrap_or_default();
-                let mcp_servers = load_remote_mcp_servers(&store).unwrap_or_default();
+                let custom_tools = store.list_custom_tools().map_err(|e| e.to_string());
+                let mcp_servers = load_remote_mcp_servers(&store);
                 (
                     suites,
                     plugins,
@@ -863,8 +873,23 @@ fn refresh_all(app: &mut App) {
             Ok((suites, plugins, custom_tools, mcp_servers, lab_info, roles_count)) => {
                 app.tools.suites = suites;
                 app.tools.plugins = plugins;
-                app.tools.custom_tools = custom_tools;
-                app.tools.mcp_servers = mcp_servers;
+                match custom_tools {
+                    Ok(list) => app.tools.custom_tools = list,
+                    Err(err) => {
+                        app.toast(Tone::Danger, format!("Failed to load custom tools: {err}"));
+                    }
+                }
+                match mcp_servers {
+                    Ok(list) => {
+                        app.tools.mcp_servers = list;
+                        app.tools.mcp_load_error = None;
+                        app.tools.mcp_discard_armed = false;
+                    }
+                    Err(err) => {
+                        app.tools.mcp_servers.clear();
+                        app.tools.mcp_load_error = Some(err);
+                    }
+                }
                 if let Some((url, host_addr)) = lab_info {
                     app.tools.lab_running_url = Some(url);
                     app.tools.lab_scope_host = Some(host_addr);
@@ -1339,11 +1364,69 @@ fn extract_host_from_url(url: &str) -> Option<&str> {
 
 // ---- Remote MCP actions ------------------------------------------------------------------
 
+/// A press of Discard on the unreadable saved list. The first press arms; the second returns
+/// `true`: erase the stored list now.
+fn press_discard_unreadable_mcp(st: &mut State) -> bool {
+    if st.mcp_load_error.is_none() {
+        return false;
+    }
+    let confirmed = st.mcp_discard_armed;
+    st.mcp_discard_armed = !confirmed;
+    confirmed
+}
+
+/// The unreadable stored list was replaced by an empty one: add and remove work again.
+fn mcp_list_discarded(st: &mut State) {
+    st.mcp_servers.clear();
+    st.mcp_probes.clear();
+    st.mcp_selected_id = None;
+    st.mcp_load_error = None;
+    st.mcp_discard_armed = false;
+}
+
+fn discard_unreadable_mcp_servers(app: &mut App) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    if !press_discard_unreadable_mcp(&mut app.tools) {
+        return;
+    }
+    let store = host.store.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || save_remote_mcp_servers(&store, &[]))
+                .await
+                .map_err(|e| e.to_string())?
+        },
+        |app, _, res| match res {
+            Ok(()) => {
+                mcp_list_discarded(&mut app.tools);
+                app.toast(
+                    Tone::Neutral,
+                    "Discarded the unreadable Remote MCP server list.",
+                );
+            }
+            Err(err) => {
+                app.toast(
+                    Tone::Danger,
+                    format!("Failed to discard the saved list: {err}"),
+                );
+            }
+        },
+    );
+}
+
 fn add_mcp_server(app: &mut App) {
     let Some(host) = app.host.clone() else {
         app.toast(Tone::Danger, "Workspace is not open.");
         return;
     };
+    if let Some(err) = &app.tools.mcp_load_error {
+        let msg =
+            format!("Saved Remote MCP servers could not be read, so none were changed: {err}");
+        app.toast(Tone::Danger, msg);
+        return;
+    }
     let endpoint = match validate_mcp_server_url(&app.tools.mcp_url) {
         Ok(u) => u,
         Err(err) => {
@@ -1400,6 +1483,9 @@ fn remove_mcp_server(app: &mut App, id: String) {
     let Some(host) = app.host.clone() else {
         return;
     };
+    if app.tools.mcp_load_error.is_some() {
+        return;
+    }
     let next_list: Vec<RemoteMcpServerConfig> = app
         .tools
         .mcp_servers
@@ -1654,20 +1740,28 @@ fn stop_lab_action(app: &mut App) {
                     .filter(|h| !h.eq_ignore_ascii_case(&stopped_host))
                     .cloned()
                     .collect();
-                let _ = host
-                    .update_scope(
-                        allow,
-                        current_scope.deny_hosts().to_vec(),
-                        current_scope.allow_loopback_lab(),
-                    )
-                    .await;
+                host.update_scope(
+                    allow,
+                    current_scope.deny_hosts().to_vec(),
+                    current_scope.allow_loopback_lab(),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{stopped_host} is still in Scope: {e}"))?;
             }
+            Ok::<(), String>(())
         },
-        |app, _, ()| {
+        |app, _, res| {
             app.tools.lab_busy = false;
             app.tools.lab_running_url = None;
             app.tools.lab_scope_host = None;
-            app.toast(Tone::Neutral, "Practice Lab stopped.");
+            match res {
+                Ok(()) => app.toast(Tone::Neutral, "Practice Lab stopped."),
+                Err(err) => app.toast(
+                    Tone::Danger,
+                    format!("Practice Lab stopped, but Scope was not updated: {err}"),
+                ),
+            }
         },
     );
 }
@@ -1760,12 +1854,7 @@ fn view_plugins(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let visible = app.tools.filtered_plugins();
-    let selected = app
-        .tools
-        .selected_plugin_id
-        .as_deref()
-        .and_then(|id| visible.iter().find(|p| p.id == id).copied())
-        .or_else(|| visible.first().copied());
+    let selected = shown_plugin(&visible, app.tools.selected_plugin_id.as_deref());
 
     let detected_count = app
         .tools
@@ -1979,22 +2068,26 @@ fn view_plugins(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
             .gap(space::XS);
         for (idx, ex) in sel.example_commands.iter().take(4).enumerate() {
             let ex_cmd = ex.clone();
-            let short = if ex.chars().count() > 42 {
+            let cut = ex.chars().count() > 42;
+            let short = if cut {
                 format!("{}…", ex.chars().take(42).collect::<String>())
             } else {
                 ex.clone()
             };
-            quick_examples = quick_examples.child(
-                ui::button(cx, &format!("tools-guide-ex-{idx}"), &short, Kind::Ghost)
-                    .on_press(move |app, _| {
-                        app.tools.cmd_preview = ex_cmd.clone();
-                        app.tools.cmd_gate_preview = app
-                            .host
-                            .as_ref()
-                            .map(|h| approval_gate::decide_command(&h.store, &ex_cmd));
-                    })
-                    .build(cx),
-            );
+            let button = ui::button(cx, &format!("tools-guide-ex-{idx}"), &short, Kind::Ghost)
+                .on_press(move |app, _| {
+                    app.tools.cmd_preview = ex_cmd.clone();
+                    app.tools.cmd_gate_preview = app
+                        .host
+                        .as_ref()
+                        .map(|h| approval_gate::decide_command(&h.store, &ex_cmd));
+                })
+                .build(cx);
+            quick_examples = quick_examples.child(if cut {
+                button.tooltip(ex.clone())
+            } else {
+                button
+            });
         }
 
         let cmd_text = app.tools.cmd_preview.clone();
@@ -2222,6 +2315,18 @@ fn view_custom_tools(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .w_full(),
             )
             .child(
+                ui::field(
+                    cx,
+                    "tools-ct-desc",
+                    "Description",
+                    app.tools.ct_description.as_str(),
+                )
+                .placeholder("Description (include 'passive' for read-only lock)")
+                .on_change(|app, _, v| app.tools.ct_description = v)
+                .build(cx)
+                .w_full(),
+            )
+            .child(
                 row()
                     .w_full()
                     .gap(tk.gap)
@@ -2419,11 +2524,7 @@ fn view_custom_tools(app: &App, cx: &Cx, size: Size) -> El<App> {
                             Some(code) => format!("HTTP {code}"),
                             None => format!("exit {}", res.exit_code),
                         },
-                        if res.exit_code == 0 {
-                            Tone::Success
-                        } else {
-                            Tone::Danger
-                        },
+                        run_tone(res),
                     ))
                     .child(ui::tag(
                         cx,
@@ -2658,7 +2759,42 @@ fn view_remote_mcp(app: &App, cx: &Cx, size: Size) -> El<App> {
         [ui::tag(cx, "SSRF-guarded HTTP/SSE", Tone::Accent)],
     ));
 
-    if app.tools.mcp_servers.is_empty() {
+    if let Some(err) = &app.tools.mcp_load_error {
+        // Refresh retries a read that failed for a passing reason; data that will never parse
+        // can only be discarded, and that erases it, so it takes a second press.
+        let (words, actions) = if app.tools.mcp_discard_armed {
+            (
+                format!(
+                    "{err}\n\nDiscard erases the saved list. The servers in it cannot be recovered here."
+                ),
+                vec![
+                    ui::button(cx, "tools-mcp-discard-keep", "Keep", Kind::Quiet)
+                        .on_press(|app: &mut App, _| app.tools.mcp_discard_armed = false)
+                        .build(cx),
+                    ui::button(cx, "tools-mcp-discard-confirm", "Discard", Kind::Danger)
+                        .on_press(|app: &mut App, _| discard_unreadable_mcp_servers(app))
+                        .build(cx),
+                ],
+            )
+        } else {
+            (
+                err.clone(),
+                vec![
+                    ui::button(cx, "tools-mcp-discard", "Discard saved list…", Kind::Quiet)
+                        .on_press(|app: &mut App, _| discard_unreadable_mcp_servers(app))
+                        .build(cx),
+                ],
+            )
+        };
+        servers_col = servers_col.child(
+            col().w_full().pad_xy(tk.inset, tk.block).child(
+                Banner::callout("tools-mcp-load-err", Tone::Danger, words)
+                    .title("Saved Remote MCP servers could not be read")
+                    .child(row().gap(space::SM).align(Align::Center).children(actions))
+                    .build(cx),
+            ),
+        );
+    } else if app.tools.mcp_servers.is_empty() {
         servers_col = servers_col.child(ui::empty_state(
             cx,
             "tools-mcp-empty",
@@ -3111,12 +3247,96 @@ fn view_practice_labs(app: &App, cx: &Cx, size: Size) -> El<App> {
         .child(content)
 }
 
+/// The plugin whose guide the right pane shows: the selected one while the filters show it.
+/// The guide document holds the selected plugin's text, so no other row may stand in for it.
+fn shown_plugin<'a>(
+    visible: &[&'a LoadedPlugin],
+    selected_id: Option<&str>,
+) -> Option<&'a LoadedPlugin> {
+    let id = selected_id?;
+    visible.iter().find(|p| p.id == id).copied()
+}
+
+/// A run's tone: an HTTP tool by its status code (it always exits 0), a command by its exit code.
+fn run_tone(res: &CustomToolRunOutput) -> Tone {
+    let ok = match res.status_code {
+        Some(code) => code < 400,
+        None => res.exit_code == 0,
+    };
+    if ok { Tone::Success } else { Tone::Danger }
+}
+
 // ---- Unit tests --------------------------------------------------------------------------
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_mcp_list_can_be_discarded_after_a_confirmation() {
+        let mut st = State {
+            mcp_load_error: Some("expected value at line 1 column 1".to_string()),
+            ..State::default()
+        };
+        // The first press only arms; nothing is erased and add/remove stay blocked.
+        assert!(!press_discard_unreadable_mcp(&mut st));
+        assert!(st.mcp_load_error.is_some());
+        // The second press erases, and the empty list unblocks add/remove.
+        assert!(press_discard_unreadable_mcp(&mut st));
+        mcp_list_discarded(&mut st);
+        assert_eq!(st.mcp_load_error, None);
+        assert!(!st.mcp_discard_armed);
+        // A readable list has nothing to discard.
+        assert!(!press_discard_unreadable_mcp(&mut st));
+    }
+
+    fn plugin(id: &str) -> LoadedPlugin {
+        LoadedPlugin {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: "1.0.0".to_string(),
+            summary: String::new(),
+            suite: "app-web".to_string(),
+            tier: 1,
+            risk: ActionRisk::Passive,
+            capabilities: Vec::new(),
+            ephemeral_supported: false,
+            installed_on_path: false,
+            guide_markdown: format!("# {id}"),
+            example_commands: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn guide_pane_never_shows_a_plugin_other_than_the_selected_one() {
+        let (httpx, ffuf) = (plugin("httpx"), plugin("ffuf"));
+        // The filter hides the selected plugin: no other row stands in for its guide.
+        assert!(shown_plugin(&[&ffuf], Some("httpx")).is_none());
+        assert_eq!(
+            shown_plugin(&[&ffuf, &httpx], Some("httpx")).map(|p| p.id.as_str()),
+            Some("httpx")
+        );
+        assert!(shown_plugin(&[&ffuf, &httpx], None).is_none());
+    }
+
+    #[test]
+    fn an_http_error_status_is_not_shown_as_success() {
+        let run = |status_code, exit_code| CustomToolRunOutput {
+            tool_name: "t".to_string(),
+            exit_code,
+            status_code,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 1,
+            truncated: false,
+        };
+        assert_eq!(run_tone(&run(Some(500), 0)), Tone::Danger);
+        assert_eq!(run_tone(&run(Some(404), 0)), Tone::Danger);
+        assert_eq!(run_tone(&run(Some(200), 0)), Tone::Success);
+        assert_eq!(run_tone(&run(None, 2)), Tone::Danger);
+        assert_eq!(run_tone(&run(None, 0)), Tone::Success);
+    }
 
     #[test]
     fn registry_loading_reads_repo_registry_and_fallback_builds_suites() {

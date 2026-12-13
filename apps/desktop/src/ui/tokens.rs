@@ -129,13 +129,16 @@ impl Tokens {
         let gap = t.spacing.s2;
         // 28, 32 or 36: four steps of the gap above the gap.
         let control_h = 24.0 + gap;
+        // The top bar's and an island header's controls keep their margins round a label line
+        // that a UI font size above 13 px makes taller than the scale's 16.
+        let chrome_grow = (step(LABEL).line - LABEL.1).max(0.0).ceil();
         Tokens {
             inset: t.spacing.s4,
             gap,
             block: t.spacing.s3,
             control_h,
-            chrome_h: 28.0,
-            bar_h: 40.0,
+            chrome_h: 28.0 + chrome_grow,
+            bar_h: 40.0 + chrome_grow,
             tag_h: 20.0,
             row_h: control_h,
             icon: 16.0,

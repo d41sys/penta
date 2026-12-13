@@ -1,0 +1,65 @@
+== exploration-empty
+press graph-tabs:1
+tick 200
+settle
+== hypotheses-empty
+press graph-tabs:2
+tick 200
+settle
+== hypotheses-filled
+focus graph-hyp-statement:input
+type Invoice download lacks a tenant check on every export format the billing service offers
+focus graph-hyp-direction:input
+type IDOR / AuthZ
+press graph-hyp-add
+tick 300
+settle
+focus graph-hyp-statement:input
+type Search reflects input
+press graph-hyp-add
+tick 300
+settle
+== ingest
+press graph-tabs:3
+tick 200
+settle
+== ingest-kind-open
+press graph-ingest-kind
+tick 100
+settle
+== ingest-api-done
+key Escape
+tick 100
+press graph-ingest-run
+tick 600
+settle
+== ingest-nmap-done
+press graph-ingest-kind
+tick 100
+press graph-ingest-kind:list:1
+tick 100
+press graph-ingest-sample
+press graph-ingest-run
+tick 600
+settle
+== asset-filled
+press graph-tabs:0
+tick 300
+settle
+== asset-dsl
+focus graph-dsl-query:input
+type method=GET
+press graph-dsl-apply
+tick 200
+settle
+== asset-dsl-error
+focus graph-dsl-query:input
+key a cmd
+type status_code >= nope
+press graph-dsl-apply
+tick 200
+settle
+== asset-dsl-cleared
+press graph-dsl-clear
+tick 200
+settle

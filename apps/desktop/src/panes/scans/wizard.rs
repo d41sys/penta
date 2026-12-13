@@ -590,8 +590,6 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         form = form
             .child(ui::divider(t))
             .child(audit_options_panel(cx, w, size));
-    } else {
-        // Expose OAST toggle even on non-audit kinds only when relevant; keep clean here.
     }
 
     // 4. Validation hint & Start Scan footer
@@ -664,15 +662,16 @@ fn crawl_options_panel(cx: &Cx, w: &WizardState) -> El<App> {
                     w.crawl_timeout_ms.clone(),
                     112.0,
                     |app, v| app.scans.wizard.crawl_timeout_ms = v,
-                ))
-                .child(check_row(
-                    cx,
-                    "scans-crawl-robots",
-                    "Respect robots.txt",
-                    w.crawl_respect_robots,
-                    |app, on| app.scans.wizard.crawl_respect_robots = on,
                 )),
         )
+        // On its own line as in the other panels: beside the fields it sat off their centre.
+        .child(check_row(
+            cx,
+            "scans-crawl-robots",
+            "Respect robots.txt",
+            w.crawl_respect_robots,
+            |app, on| app.scans.wizard.crawl_respect_robots = on,
+        ))
 }
 
 fn browser_options_panel(cx: &Cx, w: &WizardState) -> El<App> {

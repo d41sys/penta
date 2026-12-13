@@ -509,23 +509,32 @@ fn changed(app: &mut App) {
 /// the window. Saves are numbered, so the newest state is the one that stays written whatever
 /// order the writes finish in.
 pub fn flush(app: &mut App) {
-    if let Some((_, save)) = start_save(app) {
+    if let Some((_, save)) = start_save(app, false) {
         app.spawn(save, move |app, _, result| saved(app, result));
     }
 }
 
 /// [`flush`], waiting for the write to finish: for the window closing and the app quitting,
-/// when nothing runs after the handler.
+/// when nothing runs after the handler. A save [`flush`] started may not be written yet (a send
+/// that just landed is saved that way), and nothing waits for it after this: then the tabs are
+/// written again here.
 pub fn flush_and_wait(app: &mut App) {
-    if let Some((host, save)) = start_save(app) {
+    let r = &app.repeater;
+    let unwritten = *r
+        .written
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        < r.save_generation;
+    if let Some((host, save)) = start_save(app, unwritten) {
         let result = host.runtime().block_on(save);
         saved(app, result);
     }
 }
 
-/// Number and start the write of the tabs, when they changed since the last one.
+/// Number and start the write of the tabs, when they changed since the last one or `force`.
 fn start_save(
     app: &mut App,
+    force: bool,
 ) -> Option<(
     Arc<crate::host::Host>,
     impl Future<Output = Result<(), String>> + Send + use<>,
@@ -538,7 +547,7 @@ fn start_save(
     let r = &mut app.repeater;
     let active = r.tab().map(|t| t.id.as_str());
     let json = saved::serialize(&r.tabs, active);
-    if r.saved.as_deref() == Some(json.as_str()) {
+    if !force && r.saved.as_deref() == Some(json.as_str()) {
         return None;
     }
     r.save_generation += 1;
@@ -690,6 +699,15 @@ fn move_tab(app: &mut App, id: &str, delta: isize) {
     changed(app);
 }
 
+/// Show the name field of tab `id`, with the focus in it.
+fn start_rename(app: &mut App, act: &mut Act, id: &str) {
+    let Some(tab) = app.repeater.tabs.iter().find(|t| t.id == id) else {
+        return;
+    };
+    app.repeater.renaming = Some((tab.id.clone(), tab.name.clone()));
+    act.focus("repeater-rename:input");
+}
+
 fn commit_rename(app: &mut App) {
     let Some((id, name)) = app.repeater.renaming.take() else {
         return;
@@ -820,9 +838,6 @@ fn send(app: &mut App) {
         }
         tab.cursor = Some(tab.sends.len() - 1);
         tab.hop = None;
-        if r.response_view >= 4 {
-            r.response_view = 0;
-        }
         changed(app);
         // A send's result is saved as it lands, not after the edit delay.
         flush(app);
@@ -974,7 +989,8 @@ fn import_curl(app: &mut App) {
     r.curl = None;
     let mut tab = Tab::blank(r.next_n(), &r.default_target);
     tab.target = target;
-    tab.text = text;
+    // A new tab updates Content-Length, so the text has the one its body needs.
+    tab.text = sync_content_length(&text).unwrap_or(text);
     r.push_tab(tab);
     r.session_view = false;
     changed(app);
@@ -1149,6 +1165,30 @@ mod tests {
             .unwrap(),
             "GET /me HTTP/1.1\nHost: a.test\nAuthorization: Bearer t\n\n"
         );
+    }
+
+    #[test]
+    fn quitting_writes_a_save_that_is_started_but_not_written() {
+        let folder = std::env::temp_dir()
+            .join("penta-weft-repeater-quit")
+            .join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&folder);
+        penta_core::init_workspace(&folder.join(".penta/workspace"), "lab", &[]).unwrap();
+        let mut app = App::new(&folder, true);
+        let host = app.host.clone().unwrap();
+        app.repeater.load = Load::Loaded;
+        // A send landed: its result was numbered and handed to a write that has not run yet
+        // when the window closes.
+        app.repeater.tabs[0].text = "GET /sent HTTP/1.1\nHost: a\n\n".to_string();
+        let json = saved::serialize(&app.repeater.tabs, Some("rep-1"));
+        app.repeater.saved = Some(json.clone());
+        app.repeater.save_generation = 1;
+        flush_and_wait(&mut app);
+        let stored = host.runtime().block_on(host.load_repeater_tabs()).unwrap();
+        assert_eq!(stored.as_deref(), Some(json.as_str()));
+        // Written: quitting again writes nothing more.
+        assert!(start_save(&mut app, false).is_none());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

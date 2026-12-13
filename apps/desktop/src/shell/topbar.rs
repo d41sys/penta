@@ -20,6 +20,8 @@ const TAB_MAX_W: f32 = 220.0;
 const TABS_MIN_W: f32 = 240.0;
 /// The popovers' width.
 const POPOVER_W: f32 = 320.0;
+/// The fade over a tab the strip's edge cuts.
+const TAB_FADE_W: f32 = space::XL;
 
 /// `.tern-tool-icon`: a chrome control of an icon and words after it, in `ink` (`.live`
 /// green, `.warn` amber). `words` are mono when they are data (an address, a count).
@@ -469,17 +471,45 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
         for at in 0..app.shell.tabs.len() {
             strip = strip.child(tab_button(app, cx, at, false));
         }
-        left = left.child(vsep(cx)).child(
-            row()
-                .key("shell-tab-scroll")
-                .min_w(0.0)
-                .shrink(1.0)
-                .h_full()
-                .align(Align::Center)
-                .scroll_x()
-                .hide_bar_x()
-                .child(strip),
-        );
+        let mut scroller = row()
+            .key("shell-tab-scroll")
+            .min_w(0.0)
+            .shrink(1.0)
+            .h_full()
+            .align(Align::Center)
+            .scroll_x()
+            .hide_bar_x()
+            // The window or the tabs changed size: the active tab stays in view.
+            .on_scroll_with(|s: &mut App, a, st| {
+                let size = (st.viewport.w, st.content.w);
+                if s.shell.tab_strip != size {
+                    s.shell.tab_strip = size;
+                    if let Some(tab) = s.shell.active_tab() {
+                        a.scroll_into_view(format!("shell-tab-{}", tab.id));
+                    }
+                }
+            })
+            .child(strip);
+        // A tab cut by an edge of the strip fades out there, so the cut reads as "more".
+        if let Some(st) = cx.scroll("shell-tab-scroll") {
+            let page = t.colors.page;
+            let fade = |left: f32, angle: f32| {
+                el().absolute()
+                    .left(left)
+                    .top(0.0)
+                    .w(TAB_FADE_W)
+                    .h(tk.bar_h)
+                    .linear_gradient(angle, [(0.0, page), (1.0, page.with_alpha(0.0))])
+            };
+            let max = st.content.w - st.viewport.w;
+            if st.offset.x > 0.5 {
+                scroller = scroller.child(fade(st.offset.x, 90.0));
+            }
+            if st.offset.x < max - 0.5 {
+                scroller = scroller.child(fade(st.offset.x + st.viewport.w - TAB_FADE_W, 270.0));
+            }
+        }
+        left = left.child(vsep(cx)).child(scroller);
     }
     let add = Dropdown::custom(
         "shell-add",
@@ -706,13 +736,13 @@ fn workspace_menu(cx: &Cx) -> El<App> {
                     .color(t.colors.text_strong)
                     .max_lines(1)
                     .tooltip(label)
-                    .grow(1.0)
                     .min_w(0.0),
             )
+            .child(el().grow(1.0))
             .children(hint.map(|h| ui::key_hint(cx, [h])))
     };
     col()
-        .w(260.0)
+        .w(POPOVER_W)
         .pad_xy(space::XS, space::XS)
         .gap(space::XXS)
         .child(item(
@@ -753,10 +783,6 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
         .key("shell-workspace-current")
         .w_full()
         .gap(space::SM)
-        .pad_xy(space::MD, space::SM)
-        .radius(tk.radius.control)
-        .fill(t.colors.sunken)
-        .border(1.0, ui::color::hairline(t))
         .align(Align::Center)
         .child(
             icon(icons::home_2())
@@ -844,9 +870,6 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .key(format!("shell-workspace-recent-{idx}"))
                     .w_full()
                     .gap(space::SM)
-                    .pad_xy(space::SM, space::XS)
-                    .radius(tk.radius.control)
-                    .border(1.0, ui::color::hairline(t))
                     .align(Align::Center)
                     .child(
                         col()
@@ -894,7 +917,7 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
         .key("shell-workspace-create")
         .w_full()
         .gap(space::SM)
-        .child(text::caption(t, "CREATE NEW WORKSPACE"))
+        .child(text::caption(t, "Create new workspace"))
         .child(
             row()
                 .w_full()
@@ -957,7 +980,7 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                         cx,
                         "shell-workspace-create-submit",
                         "Create & Open",
-                        Kind::Primary,
+                        Kind::Quiet,
                     )
                     .icon(icons::add())
                     .disabled(!can_create)
@@ -984,14 +1007,14 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
             col()
                 .w_full()
                 .gap(space::XS)
-                .child(text::caption(t, "CURRENT WORKSPACE"))
+                .child(text::caption(t, "Current workspace"))
                 .child(current_card),
         )
         .child(
             col()
                 .w_full()
                 .gap(space::XS)
-                .child(text::caption(t, "RECENT WORKSPACES"))
+                .child(text::caption(t, "Recent workspaces"))
                 .child(recent_list),
         )
         .child(ui::divider(t))

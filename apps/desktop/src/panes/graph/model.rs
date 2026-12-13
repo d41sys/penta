@@ -252,116 +252,131 @@ fn exploration_default_tier(kind: ExplorationKind) -> usize {
     }
 }
 
-/// Assign deterministic column depths using topological BFS over edges, falling back to
-/// `default_tier` for isolated or cyclic nodes.
-fn compute_layers(
-    ids: &[&str],
-    edges: &[GraphEdgeView],
-    default_tiers: &HashMap<&str, usize>,
-) -> HashMap<String, usize> {
+/// The edges the canvas draws between `ids`: each `(source, target)` pair once (two relations
+/// between the same assets are one line), self-loops and edges to hidden nodes left out, in
+/// the order the edges came.
+fn canvas_edges<'a>(ids: &[&'a str], edges: &'a [GraphEdgeView]) -> Vec<(&'a str, &'a str)> {
     let id_set: HashSet<&str> = ids.iter().copied().collect();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    edges
+        .iter()
+        .map(|e| (e.source.as_str(), e.target.as_str()))
+        .filter(|&(s, t)| s != t && id_set.contains(s) && id_set.contains(t))
+        .filter(|&pair| seen.insert(pair))
+        .collect()
+}
+
+/// Column depths: the longest path from a root (a node with edges out and none in), so every
+/// edge of a DAG points right. A node in a cycle takes one more than the deepest node before
+/// it; a cycle nothing leads into and an isolated node take `default_tiers`.
+fn compute_layers<'a>(
+    ids: &[&'a str],
+    pairs: &[(&'a str, &'a str)],
+    default_tiers: &HashMap<&str, usize>,
+) -> HashMap<&'a str, usize> {
     let mut in_deg: HashMap<&str, usize> = ids.iter().map(|&id| (id, 0)).collect();
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut has_incident: HashSet<&str> = HashSet::new();
-
-    for e in edges {
-        if id_set.contains(e.source.as_str())
-            && id_set.contains(e.target.as_str())
-            && e.source != e.target
-        {
-            adj.entry(e.source.as_str())
-                .or_default()
-                .push(e.target.as_str());
-            *in_deg.entry(e.target.as_str()).or_default() += 1;
-            has_incident.insert(e.source.as_str());
-            has_incident.insert(e.target.as_str());
-        }
+    for &(s, t) in pairs {
+        adj.entry(s).or_default().push(t);
+        *in_deg.entry(t).or_default() += 1;
     }
 
-    let mut depth: HashMap<String, usize> = HashMap::new();
-    let mut queue: VecDeque<&str> = VecDeque::new();
-    for &id in ids {
-        if has_incident.contains(id) && in_deg.get(id).copied().unwrap_or(0) == 0 {
-            depth.insert(id.to_string(), 0);
-            queue.push_back(id);
-        }
+    // Kahn's order: a node is placed once all its predecessors are.
+    let mut depth: HashMap<&'a str, usize> = HashMap::new();
+    let mut placed: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&'a str> = ids
+        .iter()
+        .copied()
+        .filter(|id| adj.contains_key(id) && in_deg.get(id) == Some(&0))
+        .collect();
+    for &id in &queue {
+        depth.insert(id, 0);
     }
-
-    let mut visited_steps = 0usize;
-    let max_steps = ids.len().saturating_mul(ids.len().max(1)).max(64);
     while let Some(curr) = queue.pop_front() {
-        visited_steps += 1;
-        if visited_steps > max_steps {
-            break;
-        }
+        placed.insert(curr);
         let d = depth.get(curr).copied().unwrap_or(0);
-        if let Some(neighbors) = adj.get(curr) {
-            for &next in neighbors {
-                let cand = d + 1;
-                let entry = depth.entry(next.to_string()).or_insert(0);
-                if cand > *entry && cand <= 12 {
-                    *entry = cand;
+        for &next in adj.get(curr).map(Vec::as_slice).unwrap_or_default() {
+            let slot = depth.entry(next).or_insert(0);
+            *slot = (*slot).max(d + 1);
+            if let Some(deg) = in_deg.get_mut(next) {
+                *deg = deg.saturating_sub(1);
+                if *deg == 0 {
                     queue.push_back(next);
                 }
             }
         }
     }
 
+    // The rest sit on cycles: walk on from the cycle nodes a placed node led to.
+    let mut queue: VecDeque<&'a str> = ids
+        .iter()
+        .copied()
+        .filter(|id| !placed.contains(id) && depth.contains_key(id))
+        .collect();
+    while let Some(curr) = queue.pop_front() {
+        let d = depth.get(curr).copied().unwrap_or(0);
+        for &next in adj.get(curr).map(Vec::as_slice).unwrap_or_default() {
+            if !placed.contains(next) && !depth.contains_key(next) {
+                depth.insert(next, d + 1);
+                queue.push_back(next);
+            }
+        }
+    }
+
     for &id in ids {
         depth
-            .entry(id.to_string())
+            .entry(id)
             .or_insert_with(|| default_tiers.get(id).copied().unwrap_or(0));
     }
     depth
 }
 
-/// Lay out Asset Graph nodes & edges into positioned `weft::kit::NodeGraph` primitives.
-pub fn build_asset_node_graph(nodes: &[AssetNode], edges: &[GraphEdgeView]) -> VisualGraphLayout {
-    let shown: Vec<&AssetNode> = nodes.iter().take(MAX_CANVAS_NODES).collect();
-    let ids: Vec<&str> = shown.iter().map(|n| n.id.as_str()).collect();
-    let id_set: HashSet<&str> = ids.iter().copied().collect();
-    let default_tiers: HashMap<&str, usize> = shown
-        .iter()
-        .map(|n| (n.id.as_str(), asset_default_tier(n.kind)))
-        .collect();
+/// One node to place: its id, title, subtitle, tone and default column.
+struct Placed<'a> {
+    id: &'a str,
+    title: &'a str,
+    subtitle: String,
+    tone: Tone,
+    tier: usize,
+}
 
-    let layers = compute_layers(&ids, edges, &default_tiers);
-    let mut by_col: BTreeMap<usize, Vec<&AssetNode>> = BTreeMap::new();
+/// Lay `shown` out in columns by depth (empty columns closed up), a row per node in a column.
+fn place(shown: Vec<Placed<'_>>, edges: &[GraphEdgeView]) -> VisualGraphLayout {
+    let ids: Vec<&str> = shown.iter().map(|n| n.id).collect();
+    let pairs = canvas_edges(&ids, edges);
+    let default_tiers: HashMap<&str, usize> = shown.iter().map(|n| (n.id, n.tier)).collect();
+    let layers = compute_layers(&ids, &pairs, &default_tiers);
+    let mut by_col: BTreeMap<usize, Vec<&Placed<'_>>> = BTreeMap::new();
     for n in &shown {
-        let col = layers.get(&n.id).copied().unwrap_or(0);
-        by_col.entry(col).or_default().push(*n);
+        by_col
+            .entry(layers.get(n.id).copied().unwrap_or(0))
+            .or_default()
+            .push(n);
     }
 
-    let mut has_in: HashSet<&str> = HashSet::new();
-    let mut has_out: HashSet<&str> = HashSet::new();
-    let mut graph_edges = Vec::new();
-    for e in edges {
-        if id_set.contains(e.source.as_str())
-            && id_set.contains(e.target.as_str())
-            && e.source != e.target
-        {
-            has_out.insert(e.source.as_str());
-            has_in.insert(e.target.as_str());
-            graph_edges.push(GraphEdge::new(e.source.clone(), 0, e.target.clone(), 0));
-        }
-    }
+    let has_out: HashSet<&str> = pairs.iter().map(|&(s, _)| s).collect();
+    let has_in: HashSet<&str> = pairs.iter().map(|&(_, t)| t).collect();
+    let graph_edges = pairs
+        .iter()
+        .map(|&(s, t)| GraphEdge::new(s, 0, t, 0))
+        .collect();
 
     let mut graph_nodes = Vec::with_capacity(shown.len());
     let mut max_x = 560.0_f32;
     let mut max_y = 260.0_f32;
-    for (col_idx, (_, col_nodes)) in by_col.iter().enumerate() {
+    for (col_idx, col_nodes) in by_col.values().enumerate() {
         for (row_idx, node) in col_nodes.iter().enumerate() {
             let x = MARGIN + col_idx as f32 * COL_STEP;
             let y = MARGIN + row_idx as f32 * ROW_STEP;
             max_x = max_x.max(x + 190.0);
             max_y = max_y.max(y + 104.0);
-            let mut gn = GraphNode::new(node.id.clone(), short_label(&node.label, 18), x, y)
-                .subtitle(asset_kind_label(node.kind))
-                .tone(asset_kind_tone(node.kind));
-            if has_in.contains(node.id.as_str()) {
+            let mut gn = GraphNode::new(node.id, short_label(node.title, 18), x, y)
+                .subtitle(node.subtitle.clone())
+                .tone(node.tone);
+            if has_in.contains(node.id) {
                 gn = gn.inputs(["in"]);
             }
-            if has_out.contains(node.id.as_str()) {
+            if has_out.contains(node.id) {
                 gn = gn.outputs(["out"]);
             }
             graph_nodes.push(gn);
@@ -374,6 +389,22 @@ pub fn build_asset_node_graph(nodes: &[AssetNode], edges: &[GraphEdgeView]) -> V
         width: max_x + MARGIN,
         height: max_y + MARGIN,
     }
+}
+
+/// Lay out Asset Graph nodes & edges into positioned `weft::kit::NodeGraph` primitives.
+pub fn build_asset_node_graph(nodes: &[AssetNode], edges: &[GraphEdgeView]) -> VisualGraphLayout {
+    let shown = nodes
+        .iter()
+        .take(MAX_CANVAS_NODES)
+        .map(|n| Placed {
+            id: &n.id,
+            title: &n.label,
+            subtitle: asset_kind_label(n.kind).to_string(),
+            tone: asset_kind_tone(n.kind),
+            tier: asset_default_tier(n.kind),
+        })
+        .collect();
+    place(shown, edges)
 }
 
 /// Lay out Exploration Graph nodes & edges into positioned `weft::kit::NodeGraph` primitives.
@@ -381,68 +412,22 @@ pub fn build_exploration_node_graph(
     nodes: &[ExplorationNode],
     edges: &[GraphEdgeView],
 ) -> VisualGraphLayout {
-    let shown: Vec<&ExplorationNode> = nodes.iter().take(MAX_CANVAS_NODES).collect();
-    let ids: Vec<&str> = shown.iter().map(|n| n.id.as_str()).collect();
-    let id_set: HashSet<&str> = ids.iter().copied().collect();
-    let default_tiers: HashMap<&str, usize> = shown
+    let shown = nodes
         .iter()
-        .map(|n| (n.id.as_str(), exploration_default_tier(n.kind)))
-        .collect();
-
-    let layers = compute_layers(&ids, edges, &default_tiers);
-    let mut by_col: BTreeMap<usize, Vec<&ExplorationNode>> = BTreeMap::new();
-    for n in &shown {
-        let col = layers.get(&n.id).copied().unwrap_or(0);
-        by_col.entry(col).or_default().push(*n);
-    }
-
-    let mut has_in: HashSet<&str> = HashSet::new();
-    let mut has_out: HashSet<&str> = HashSet::new();
-    let mut graph_edges = Vec::new();
-    for e in edges {
-        if id_set.contains(e.source.as_str())
-            && id_set.contains(e.target.as_str())
-            && e.source != e.target
-        {
-            has_out.insert(e.source.as_str());
-            has_in.insert(e.target.as_str());
-            graph_edges.push(GraphEdge::new(e.source.clone(), 0, e.target.clone(), 0));
-        }
-    }
-
-    let mut graph_nodes = Vec::with_capacity(shown.len());
-    let mut max_x = 560.0_f32;
-    let mut max_y = 260.0_f32;
-    for (col_idx, (_, col_nodes)) in by_col.iter().enumerate() {
-        for (row_idx, node) in col_nodes.iter().enumerate() {
-            let x = MARGIN + col_idx as f32 * COL_STEP;
-            let y = MARGIN + row_idx as f32 * ROW_STEP;
-            max_x = max_x.max(x + 190.0);
-            max_y = max_y.max(y + 104.0);
-            let sub = format!(
+        .take(MAX_CANVAS_NODES)
+        .map(|n| Placed {
+            id: &n.id,
+            title: &n.title,
+            subtitle: format!(
                 "{} · {}",
-                exploration_kind_label(node.kind),
-                exploration_status_label(node.status)
-            );
-            let mut gn = GraphNode::new(node.id.clone(), short_label(&node.title, 18), x, y)
-                .subtitle(sub)
-                .tone(exploration_node_tone(node.kind, node.status));
-            if has_in.contains(node.id.as_str()) {
-                gn = gn.inputs(["in"]);
-            }
-            if has_out.contains(node.id.as_str()) {
-                gn = gn.outputs(["out"]);
-            }
-            graph_nodes.push(gn);
-        }
-    }
-
-    VisualGraphLayout {
-        nodes: graph_nodes,
-        edges: graph_edges,
-        width: max_x + MARGIN,
-        height: max_y + MARGIN,
-    }
+                exploration_kind_label(n.kind),
+                exploration_status_label(n.status)
+            ),
+            tone: exploration_node_tone(n.kind, n.status),
+            tier: exploration_default_tier(n.kind),
+        })
+        .collect();
+    place(shown, edges)
 }
 
 /// Evaluate a Penta Asset DSL expression against an [`AssetNode`] snapshot.

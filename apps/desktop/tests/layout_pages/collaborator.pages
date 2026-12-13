@@ -1,0 +1,116 @@
+== confirm-network
+focus collaborator-http-bind:input
+key a cmd
+type 0.0.0.0
+press collaborator-http-start
+tick 100
+settle
+== http-running
+press collaborator-confirm-http-cancel
+focus collaborator-http-bind:input
+key a cmd
+type 127.0.0.1
+focus collaborator-http-port:input
+key a cmd
+type {free1}
+press collaborator-http-start
+tick 300
+settle
+== payloads
+focus collaborator-gen-count:input
+key a cmd
+type 3
+press collaborator-gen-btn
+tick 300
+settle
+== dns-confirm
+focus collaborator-dns-zone:input
+type oast.example.test
+focus collaborator-dns-bind:input
+key a cmd
+type 0.0.0.0
+press collaborator-dns-start
+tick 100
+settle
+scroll-to-end collaborator-scroll
+settle
+== dns-running
+press collaborator-confirm-dns-cancel
+focus collaborator-dns-bind:input
+key a cmd
+type 127.0.0.1
+focus collaborator-dns-port:input
+key a cmd
+type {free2}
+press collaborator-dns-start
+tick 300
+settle
+== dns-payloads
+press collaborator-gen-dns-btn
+tick 300
+settle
+== public-base
+focus collaborator-public-base:input
+type https://callbacks.example.test/
+press collaborator-save-base
+tick 300
+settle
+== interaction
+key , cmd
+tick 100
+settle
+press settings-nav-target
+tick 100
+settle
+press settings-scope-loopback
+press settings-scope-save
+tick 200
+settle
+key 3 cmd
+tick 300
+settle
+focus repeater-target:input
+key a cmd
+type http://127.0.0.1:{free1}
+focus repeater-raw
+key a cmd
+type GET /cb/manualprobe?x=1 HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{free1}
+key Enter
+type X-Probe: one
+key Enter
+key Enter
+press repeater-send
+tick 500
+settle
+key k cmd
+tick 100
+settle
+type Collaborator
+tick 100
+key Enter
+tick 200
+settle
+press collaborator-poll
+tick 300
+settle
+scroll-to-end collaborator-scroll
+settle
+== filter-none
+focus collaborator-filter:input
+type nothing-matches
+tick 100
+settle
+scroll-to-end collaborator-scroll
+settle
+== stopped
+press collaborator-http-stop
+tick 300
+press collaborator-dns-stop
+tick 300
+settle
+== forgotten
+press collaborator-forget
+tick 300
+settle

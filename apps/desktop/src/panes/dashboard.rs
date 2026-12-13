@@ -96,9 +96,6 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
             d.events.truncate(MAX_LIVE_EVENTS);
         }
     }
-    if !d.loaded {
-        return;
-    }
     let affects_metrics = matches!(
         ev.kind,
         EventKind::TrafficExchangeCaptured
@@ -109,11 +106,21 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
             | EventKind::AssetUpdated
     );
     if affects_metrics {
-        if d.loading {
-            d.pending_reload = true;
-        } else {
-            refresh(app);
-        }
+        on_lag(app);
+    }
+}
+
+/// Read the numbers again once the dashboard has been opened, after the load in flight if there
+/// is one.
+pub fn on_lag(app: &mut App) {
+    let d = &mut app.dashboard;
+    if !d.loaded {
+        return;
+    }
+    if d.loading {
+        d.pending_reload = true;
+    } else {
+        refresh(app);
     }
 }
 
@@ -589,6 +596,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .child(body)
 }
 
+/// One stat of the Overview: its label, its figure in tabular numerals and a hint, on the
+/// island's surface (no box: hairlines part the stats).
 fn metric_tile(
     cx: &Cx,
     key: &str,
@@ -599,21 +608,49 @@ fn metric_tile(
 ) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let mut val_el = role::heading(t, value.clone()).tooltip(value);
+    let mut val_el = role::heading(t, value.clone())
+        .tabular_nums()
+        .max_lines(1)
+        .tooltip(value)
+        .min_w(0.0);
     if let Some(c) = accent {
         val_el = val_el.color(c);
     }
     col()
         .key(key)
-        .min_w(240.0)
+        .w(0.0)
+        .min_w(0.0)
         .grow(1.0)
-        .pad_xy(tk.inset, space::MD)
+        .pad_xy(tk.inset, tk.block)
         .gap(space::XS)
-        .fill(color::well(t))
-        .radius(tk.radius.control)
         .child(role::label(t, label).tooltip(label).min_w(0.0))
         .child(val_el)
         .child(role::caption(t, hint.clone()).tooltip(hint).min_w(0.0))
+}
+
+/// The stats in rows of `per_row`, a hairline between neighbours and between rows.
+fn metric_grid(t: &weft::Theme, per_row: usize, tiles: Vec<El<App>>) -> El<App> {
+    let mut grid = col().key("dashboard-kpi-grid").w_full();
+    let mut tiles = tiles.into_iter().peekable();
+    let mut first_row = true;
+    while tiles.peek().is_some() {
+        if !first_row {
+            grid = grid.child(ui::divider(t));
+        }
+        first_row = false;
+        let mut line = row().w_full().align(Align::Stretch);
+        for i in 0..per_row {
+            if i > 0 {
+                line = line.child(ui::vdivider(t));
+            }
+            line = line.child(match tiles.next() {
+                Some(tile) => tile,
+                None => el().w(0.0).grow(1.0),
+            });
+        }
+        grid = grid.child(line);
+    }
+    grid
 }
 
 fn severity_bar_row(cx: &Cx, label: &str, count: usize, total: usize, bar_color: Color) -> El<App> {
@@ -672,51 +709,48 @@ fn overview_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .count();
     let total_goals = app.dashboard.goals.len();
 
-    let metrics = wrap_row()
-        .key("dashboard-kpi-grid")
-        .w_full()
-        .gap(space::MD)
-        .child(metric_tile(
+    let tiles = vec![
+        metric_tile(
             cx,
             "dashboard-kpi-traffic",
             "HTTP Exchanges",
             a.traffic_count.to_string(),
             "Captured in workspace".to_string(),
             None,
-        ))
-        .child(metric_tile(
+        ),
+        metric_tile(
             cx,
             "dashboard-kpi-findings",
             "Verified / Findings",
             format!("{} / {}", a.findings_verified, a.findings_total),
             format!("{} critical · {} high", sev.critical, sev.high),
             (sev.critical > 0).then_some(t.colors.danger),
-        ))
-        .child(metric_tile(
+        ),
+        metric_tile(
             cx,
             "dashboard-kpi-passive",
             "Passive Alerts",
             a.passive_alerts_count.to_string(),
             "Live response checks".to_string(),
             (a.passive_alerts_count > 0).then_some(t.colors.warning),
-        ))
-        .child(metric_tile(
+        ),
+        metric_tile(
             cx,
             "dashboard-kpi-coverage",
             "Coverage Surfaces",
             a.coverage_count.to_string(),
             "Ledger entries recorded".to_string(),
             None,
-        ))
-        .child(metric_tile(
+        ),
+        metric_tile(
             cx,
             "dashboard-kpi-hypotheses",
             "Open Hypotheses",
             format!("{} / {}", a.hypotheses_open, a.hypotheses_total),
             "Active investigation paths".to_string(),
             None,
-        ))
-        .child(metric_tile(
+        ),
+        metric_tile(
             cx,
             "dashboard-kpi-llm",
             "LLM Tokens & Cost",
@@ -732,23 +766,26 @@ fn overview_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 format_tokens(a.llm_completion_tokens)
             ),
             None,
-        ))
-        .child(metric_tile(
+        ),
+        metric_tile(
             cx,
             "dashboard-kpi-audits",
             "Command Audits",
             a.command_audits_count.to_string(),
             "Shell AST risk checks".to_string(),
             None,
-        ))
-        .child(metric_tile(
+        ),
+        metric_tile(
             cx,
             "dashboard-kpi-goals",
             "Task Goals",
             format!("{proven_goals} / {total_goals}"),
             "Proven engagement objectives".to_string(),
             (proven_goals > 0 && proven_goals == total_goals).then_some(t.colors.success),
-        ));
+        ),
+    ];
+    let per_row = if size == Size::Compact { 2 } else { 4 };
+    let metrics = metric_grid(t, per_row, tiles);
 
     let severity_block = col()
         .key("dashboard-severity-block")
@@ -883,7 +920,7 @@ fn overview_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .scroll_y()
-        .child(col().w_full().pad(tk.inset).child(metrics))
+        .child(metrics)
         .child(ui::divider(t))
         .child(breakdown_row)
 }
@@ -1100,11 +1137,13 @@ fn logs_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                                 .pad_xy(tk.inset, space::SM)
                                 .gap(space::SM)
                                 .align(Align::Center)
-                                .child(
-                                    role::data_muted(t, format!("#{}", ev.id))
+                                .child({
+                                    let id = format!("#{}", ev.id);
+                                    role::data_muted(t, id.clone())
+                                        .tooltip(id)
                                         .w(48.0)
-                                        .shrink(0.0),
-                                )
+                                        .shrink(0.0)
+                                })
                                 .child(ui::tag(cx, actor_str, Tone::Neutral))
                                 .child(ui::tag(cx, kind_str, Tone::Accent))
                                 .child(
@@ -1271,18 +1310,14 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                                     .tooltip(g.title.clone())
                                     .min_w(0.0),
                             )
-                            .child(
-                                role::caption(
-                                    t,
-                                    if g.proof_note.trim().is_empty() {
-                                        g.constraint_rule.clone()
-                                    } else {
-                                        format!("{} · {}", g.constraint_rule, g.proof_note)
-                                    },
-                                )
-                                .tooltip(g.constraint_rule.clone())
-                                .min_w(0.0),
-                            ),
+                            .child({
+                                let meta = if g.proof_note.trim().is_empty() {
+                                    g.constraint_rule.clone()
+                                } else {
+                                    format!("{} · {}", g.constraint_rule, g.proof_note)
+                                };
+                                role::caption(t, meta.clone()).tooltip(meta).min_w(0.0)
+                            }),
                     )
                     .child(
                         ui::button(
@@ -1539,7 +1574,7 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         cx,
         "dashboard-staged-submit",
         "Stage Candidate",
-        Kind::Primary,
+        Kind::Quiet,
     )
     .on_press(|app: &mut App, _| stage_candidate_action(app))
     .build(cx);
@@ -1761,7 +1796,7 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                             cx,
                             &format!("dashboard-staged-promote-{}", lesson.id),
                             "Promote",
-                            Kind::Primary,
+                            Kind::Quiet,
                         )
                         .on_press(move |app: &mut App, _| {
                             promote_staged_action(app, lid_promote.clone())
@@ -1961,7 +1996,7 @@ mod tests {
             })
             .unwrap();
 
-        let analytics = compute_workspace_analytics(&store);
+        let analytics = compute_workspace_analytics(&store).unwrap();
         assert_eq!(analytics.traffic_count, 2);
         assert_eq!(analytics.findings_total, 5);
         assert_eq!(analytics.findings_verified, 2);
@@ -1983,6 +2018,28 @@ mod tests {
         assert_eq!(analytics.provider_usage.len(), 2);
         assert_eq!(analytics.provider_usage[0].provider, "anthropic");
         assert_eq!(analytics.provider_usage[1].estimated_cost_usd, 0.0);
+    }
+
+    #[test]
+    fn traffic_count_is_the_whole_history_not_the_first_thousand() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        for i in 0..1001 {
+            store
+                .record_traffic(&TrafficRecord {
+                    id: 0,
+                    timestamp_ms: i,
+                    method: "GET".into(),
+                    host: "127.0.0.1:3000".into(),
+                    path: format!("/item/{i}"),
+                    status_code: 200,
+                    ..TrafficRecord::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            compute_workspace_analytics(&store).unwrap().traffic_count,
+            1001
+        );
     }
 
     #[test]

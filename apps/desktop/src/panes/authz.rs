@@ -434,7 +434,10 @@ impl AuthzForm {
                 let mut other_lines = Vec::new();
                 for (k, v) in &id.headers {
                     if k.eq_ignore_ascii_case("cookie") {
-                        cookies = v.clone();
+                        if !cookies.is_empty() {
+                            cookies.push_str("; ");
+                        }
+                        cookies.push_str(v);
                     } else {
                         other_lines.push(format!("{k}: {v}"));
                     }
@@ -480,9 +483,24 @@ impl AuthzForm {
                 }
             }
             let (mut headers, rejected) = parse_header_lines(&draft.headers_text);
+            // One Cookie header: "cookie:" lines in the headers box join the Cookie field,
+            // so no case variant of the name is sent twice or lost on the next load.
+            let mut cookies: Vec<String> = Vec::new();
+            headers.retain(|name, value| {
+                if name.eq_ignore_ascii_case("cookie") {
+                    cookies.push(value.clone());
+                    false
+                } else {
+                    true
+                }
+            });
             let cookie = draft.cookies_text.trim();
             if !cookie.is_empty() {
-                headers.insert("Cookie".to_string(), cookie.to_string());
+                cookies.push(cookie.to_string());
+            }
+            cookies.retain(|c| !c.is_empty());
+            if !cookies.is_empty() {
+                headers.insert("Cookie".to_string(), cookies.join("; "));
             }
             if headers.is_empty() {
                 errors.push(format!("{label} needs at least one header or cookie."));
@@ -1280,7 +1298,12 @@ fn start_batch_check(app: &mut App) {
                 } else {
                     format!("Authorization batch finished ({tested}/{total} replayed).")
                 };
-                app.toast(Tone::Success, msg);
+                let tone = if stopped || tested < total {
+                    Tone::Warning
+                } else {
+                    Tone::Success
+                };
+                app.toast(tone, msg);
             }
             Err(e) => app.toast(Tone::Danger, format!("Batch check did not run: {e}")),
         }
@@ -1313,12 +1336,22 @@ fn select_row(app: &mut App, row: &MatrixRow) {
     app.authz.selected_row_key = Some(row.row_key.clone());
     let Some(host) = app.host.clone() else { return };
 
+    // A detail lands only while its row is still the selected one: an older, slower load
+    // must not replace the one for the row now shown.
     if let Some(orig_id) = row.original_traffic_id {
         if app.authz.baseline_detail.as_ref().map(|(id, _)| *id) != Some(orig_id) {
             app.authz.baseline_detail = None;
+            let key = row.row_key.clone();
             app.spawn(host.traffic_detail(orig_id), move |app, _, res| {
-                if let Ok(detail) = res {
-                    app.authz.baseline_detail = Some((orig_id, detail));
+                if app.authz.selected_row_key.as_deref() != Some(key.as_str()) {
+                    return;
+                }
+                match res {
+                    Ok(detail) => app.authz.baseline_detail = Some((orig_id, detail)),
+                    Err(e) => app.toast(
+                        Tone::Danger,
+                        format!("Could not load baseline exchange #{orig_id}: {e}"),
+                    ),
                 }
             });
         }
@@ -1329,9 +1362,17 @@ fn select_row(app: &mut App, row: &MatrixRow) {
     if let Some(rep_id) = row.replay_traffic_id {
         if app.authz.replay_detail.as_ref().map(|(id, _)| *id) != Some(rep_id) {
             app.authz.replay_detail = None;
+            let key = row.row_key.clone();
             app.spawn(host.traffic_detail(rep_id), move |app, _, res| {
-                if let Ok(detail) = res {
-                    app.authz.replay_detail = Some((rep_id, detail));
+                if app.authz.selected_row_key.as_deref() != Some(key.as_str()) {
+                    return;
+                }
+                match res {
+                    Ok(detail) => app.authz.replay_detail = Some((rep_id, detail)),
+                    Err(e) => app.toast(
+                        Tone::Danger,
+                        format!("Could not load replayed exchange #{rep_id}: {e}"),
+                    ),
                 }
             });
         }
@@ -1448,8 +1489,7 @@ fn matrix_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
     let selected_row = s
         .selected_row_key
         .as_deref()
-        .and_then(|key| visible.iter().find(|r| r.row_key == key))
-        .or_else(|| visible.first());
+        .and_then(|key| visible.iter().find(|r| r.row_key == key));
 
     let chip = |key: &str, label: String, target: VerdictFilter| {
         ui::chip_toggle(cx, key, label.as_str(), s.verdict_filter == target)
@@ -1535,14 +1575,18 @@ fn matrix_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     "Run #{} · Checking {}/{} ({} replayed)",
                     run.id, run.done, run.total, run.tested
                 ),
-                Tone::Accent,
+                Tone::Neutral,
             ),
             AuthzRunState::Finished => (
                 format!(
                     "Run #{} finished · {} of {} replayed",
                     run.id, run.tested, run.total
                 ),
-                Tone::Success,
+                if run.tested < run.total {
+                    Tone::Warning
+                } else {
+                    Tone::Success
+                },
             ),
             AuthzRunState::Stopped => (
                 format!(
@@ -1856,7 +1900,7 @@ fn comparison_inspector(app: &App, cx: &Cx, row_item: &MatrixRow, size: Size) ->
             }
             InspectorSide::Request => d.request_text.clone(),
         },
-        (Some(_), _) => "Select row or loading baseline exchange…".to_string(),
+        (Some(_), _) => "Loading baseline exchange…".to_string(),
         (None, _) => "Baseline exchange not recorded in history.".to_string(),
     };
 
@@ -1876,7 +1920,7 @@ fn comparison_inspector(app: &App, cx: &Cx, row_item: &MatrixRow, size: Size) ->
                 }
                 InspectorSide::Request => d.request_text.clone(),
             },
-            (Some(_), _) => "Select row or loading replayed exchange…".to_string(),
+            (Some(_), _) => "Loading replayed exchange…".to_string(),
             (None, _) => "No replayed exchange recorded.".to_string(),
         }
     };
@@ -2426,8 +2470,10 @@ fn settings_tab(app: &App, cx: &Cx) -> El<App> {
 
     if !s.form_errors.is_empty() {
         options_body = options_body.child(
-            Banner::callout("authz-form-errors", Tone::Danger, s.form_errors.join(" "))
+            // One wrapping line per problem, so a long identity name cannot hide the rest.
+            Banner::callout("authz-form-errors", Tone::Danger, "")
                 .title("Settings validation failed")
+                .children(s.form_errors.iter().map(|e| role::body(t, e.as_str())))
                 .build(cx),
         );
     }
@@ -2582,6 +2628,29 @@ mod tests {
         let errs = bad.to_settings().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("listed twice")));
         assert!(errs.iter().any(|e| e.contains("between 0.0 and 1.0")));
+    }
+
+    #[test]
+    fn cookie_header_line_joins_the_cookie_field_and_survives_a_reload() {
+        let mut form = AuthzForm::default();
+        form.identities.push(IdentityDraft {
+            name: "LowPriv".to_string(),
+            headers_text: "cookie: a=b\nX-Role: viewer".to_string(),
+            cookies_text: "c=d".to_string(),
+        });
+        let settings = form.to_settings().unwrap();
+        let headers = &settings.config.identities[0].headers;
+        let cookie_keys: Vec<&String> = headers
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("cookie"))
+            .collect();
+        assert_eq!(cookie_keys, vec!["Cookie"]);
+        assert_eq!(headers.get("Cookie").map(String::as_str), Some("a=b; c=d"));
+
+        let reloaded = AuthzForm::from_settings(&settings);
+        assert_eq!(reloaded.identities[0].cookies_text, "a=b; c=d");
+        assert_eq!(reloaded.identities[0].headers_text, "X-Role: viewer");
+        assert_eq!(reloaded.to_settings().unwrap(), settings);
     }
 
     #[test]

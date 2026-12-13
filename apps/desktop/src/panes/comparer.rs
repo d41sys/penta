@@ -258,7 +258,23 @@ pub fn summarize_diff(diff: &ComputedDiff) -> DiffSummary {
             }
         }
         ComputedDiff::Bytes(d) => {
-            let changed = d.ranges.iter().filter(|r| r.op != DiffOp::Equal).count();
+            // Bytes replaced: in each hunk between equal runs, the removed bytes that added
+            // bytes stand in for (as lines and words pair a removal with an addition).
+            let mut changed = 0usize;
+            let mut rem_run = 0usize;
+            let mut add_run = 0usize;
+            for r in &d.ranges {
+                match r.op {
+                    DiffOp::Equal => {
+                        changed += rem_run.min(add_run);
+                        rem_run = 0;
+                        add_run = 0;
+                    }
+                    DiffOp::Removed => rem_run += r.len,
+                    DiffOp::Added => add_run += r.len,
+                }
+            }
+            changed += rem_run.min(add_run);
             DiffSummary {
                 added: d.added_bytes,
                 removed: d.removed_bytes,
@@ -422,12 +438,14 @@ fn button_w(tk: &Tokens, label: &str, icon: bool) -> f32 {
     ui::text_w(tk.text.body.size, label) + 2.0 * space::MD + glyph
 }
 
-fn select_w<'a>(tk: &Tokens, options: impl IntoIterator<Item = &'a str>) -> f32 {
+/// How wide a `ui::select` showing `label` and `options` is: its longest words and chevron, up
+/// to the select's `max_w`.
+fn select_w<'a>(tk: &Tokens, options: impl IntoIterator<Item = &'a str>, max_w: f32) -> f32 {
     let longest = options
         .into_iter()
         .map(|o| ui::text_w(tk.text.label.size, o))
         .fold(0.0, f32::max);
-    (longest + space::LG + space::XXL).min(200.0)
+    (longest + space::LG + space::XXL).min(max_w)
 }
 
 fn segments_w(tk: &Tokens, labels: &[&str]) -> f32 {
@@ -540,13 +558,21 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
         );
     }
 
+    const LOAD_MAX_W: f32 = 190.0;
     let recent_labels: Vec<String> = c.recent.iter().map(|r| r.label.clone()).collect();
+    let recent_w = |label: &str| {
+        select_w(
+            &tk,
+            std::iter::once(label).chain(recent_labels.iter().map(String::as_str)),
+            LOAD_MAX_W,
+        )
+    };
     let left_select = ui::select("comparer-load-left", "Load Left…")
         .options(recent_labels.iter().cloned())
         .open(c.open == Some(Open::LoadLeft))
         .on_open(opener(Open::LoadLeft))
         .on_choose(|s: &mut App, i| load_traffic_into(s, Side::Left, i))
-        .max_w(190.0)
+        .max_w(LOAD_MAX_W)
         .build(cx);
     let left_menu: Vec<MenuOption<App>> = c
         .recent
@@ -558,7 +584,7 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
         })
         .collect();
     tb = tb.start(
-        Item::new(left_select, select_w(&tk, ["Load Left…"])).fold(
+        Item::new(left_select, recent_w("Load Left…")).fold(
             2,
             MenuOption::new("Load traffic into Left")
                 .disabled(left_menu.is_empty())
@@ -571,7 +597,7 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
         .open(c.open == Some(Open::LoadRight))
         .on_open(opener(Open::LoadRight))
         .on_choose(|s: &mut App, i| load_traffic_into(s, Side::Right, i))
-        .max_w(190.0)
+        .max_w(LOAD_MAX_W)
         .build(cx);
     let right_menu: Vec<MenuOption<App>> = c
         .recent
@@ -583,7 +609,7 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
         })
         .collect();
     tb = tb.start(
-        Item::new(right_select, select_w(&tk, ["Load Right…"])).fold(
+        Item::new(right_select, recent_w("Load Right…")).fold(
             1,
             MenuOption::new("Load traffic into Right")
                 .disabled(right_menu.is_empty())
@@ -637,8 +663,17 @@ fn inputs_section(app: &App, size: Size, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let c = &app.comparer;
 
-    let left_meta = format!("{} B · {} lines", c.left.len(), line_count(&c.left));
-    let right_meta = format!("{} B · {} lines", c.right.len(), line_count(&c.right));
+    let meta = |side: Side, text: &str| {
+        if c.loading_side == Some(side) {
+            ui::tag(cx, "Loading…", Tone::Accent)
+        } else {
+            ui::tag(
+                cx,
+                format!("{} B · {} lines", text.len(), line_count(text)),
+                Tone::Neutral,
+            )
+        }
+    };
     let editor_h = if size == Size::Compact { 96.0 } else { 128.0 };
 
     let left_box = col()
@@ -648,7 +683,7 @@ fn inputs_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             cx,
             "comparer-left-head",
             "Left",
-            [ui::tag(cx, left_meta, Tone::Neutral)],
+            [meta(Side::Left, &c.left)],
         ))
         .child(
             text_area("comparer-left-input")
@@ -676,7 +711,7 @@ fn inputs_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             cx,
             "comparer-right-head",
             "Right",
-            [ui::tag(cx, right_meta, Tone::Neutral)],
+            [meta(Side::Right, &c.right)],
         ))
         .child(
             text_area("comparer-right-input")
@@ -991,6 +1026,17 @@ fn side_by_side_lines_view(diff: &DiffResult, size: Size, cx: &Cx) -> El<App> {
         );
     }
 
+    if rows.len() > shown {
+        list = list.child(
+            row()
+                .w_full()
+                .pad_xy(tk.inset, space::SM)
+                .child(ui::text::caption(
+                    t,
+                    format!("Showing first {shown} of {} diff rows.", rows.len()),
+                )),
+        );
+    }
     list
 }
 
@@ -1313,7 +1359,8 @@ mod tests {
         assert_eq!(summary.removed, 1);
         assert_eq!(summary.added, 2);
         assert_eq!(summary.unchanged, 3);
-        assert!(summary.changed >= 2);
+        // "C" became "XY": one byte replaced, one more added.
+        assert_eq!(summary.changed, 1);
 
         if let ComputedDiff::Bytes(b) = &diff {
             let (lm, rm) = byte_change_masks(b, 4, 5);

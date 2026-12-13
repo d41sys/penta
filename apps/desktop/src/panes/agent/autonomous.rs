@@ -739,13 +739,31 @@ async fn run_autonomous_task(req: AutonomousRunRequest) {
         .as_ref()
         .map(|p| format!("http://{}", client_proxy_addr(p.addr)));
 
-    let llm_cfg = tokio::task::spawn_blocking({
+    let llm_cfg = match tokio::task::spawn_blocking({
         let host = Arc::clone(&host);
-        move || settings::default_llm_config(&host).ok().flatten()
+        move || settings::default_llm_config(&host)
     })
     .await
-    .ok()
-    .flatten();
+    .map_err(|e| e.to_string())
+    .and_then(|res| res)
+    {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            // Unreadable settings or secrets must stop the run, not quietly send it to a
+            // keyless local model.
+            if let Some(task) = registry.lock().get_mut(&task_id) {
+                task.running = false;
+                task.stream_text.clear();
+                task.entries.push(AgentEntry::Finished {
+                    at_ms: now_ms(),
+                    reason: FinishReason::Error,
+                    detail: format!("Agent settings could not be read: {err}"),
+                });
+            }
+            notify_ui(&ui);
+            return;
+        }
+    };
 
     let primary = match llm_cfg {
         Some(cfg) => LlmPoolEntry {
@@ -931,27 +949,23 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
     let a = &app.agent.autonomous;
 
     let mode_idx = ApprovalMode::ALL.iter().position(|&m| m == a.new_mode);
-    let create_bar = wrap_row()
-        .key("agent-auto-create-bar")
-        .w_full()
+    // One row; only a compact pane puts the title on a line of its own.
+    let title_field = ui::field(
+        cx,
+        "agent-auto-new-title",
+        "New task title",
+        a.new_title.clone(),
+    )
+    .placeholder("Task title (e.g. Check invoice access across roles)")
+    .on_change(|app: &mut App, _, v| app.agent.autonomous.new_title = v)
+    .on_submit(|app: &mut App, _| create_task(app))
+    .build(cx)
+    .grow(1.0)
+    .min_w(0.0);
+    let create_controls = row()
         .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
         .gap(tk.gap)
         .align(Align::Center)
-        .child(
-            ui::field(
-                cx,
-                "agent-auto-new-title",
-                "New task title",
-                a.new_title.clone(),
-            )
-            .placeholder("Task title (e.g. Check invoice access across roles)")
-            .on_change(|app: &mut App, _, v| app.agent.autonomous.new_title = v)
-            .on_submit(|app: &mut App, _| create_task(app))
-            .build(cx)
-            .grow(1.0)
-            .min_w(160.0),
-        )
         .child(
             ui::select("agent-auto-new-mode", "Approval mode")
                 .options(ApprovalMode::ALL.map(ApprovalMode::label))
@@ -971,6 +985,26 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .on_press(|app: &mut App, _| create_task(app))
                 .build(cx),
         );
+    let create_bar = if size == Size::Compact {
+        col()
+            .key("agent-auto-create-bar")
+            .w_full()
+            .shrink(0.0)
+            .pad_xy(tk.inset, space::SM)
+            .gap(tk.gap)
+            .child(title_field.w_full())
+            .child(create_controls)
+    } else {
+        row()
+            .key("agent-auto-create-bar")
+            .w_full()
+            .shrink(0.0)
+            .pad_xy(tk.inset, space::SM)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(title_field)
+            .child(create_controls)
+    };
 
     let selected = a
         .selected_id
@@ -1202,7 +1236,7 @@ fn task_detail(app: &App, cx: &Cx, selected: Option<&TaskSnapshot>) -> El<App> {
         }
 
         let transcript = if task.entries.is_empty() && task.stream_text.is_empty() {
-            ui::empty_state(
+            shrinkable(ui::empty_state(
                 cx,
                 "agent-auto-transcript-empty",
                 "No messages yet",
@@ -1210,7 +1244,7 @@ fn task_detail(app: &App, cx: &Cx, selected: Option<&TaskSnapshot>) -> El<App> {
                     "Describe what to test below, attach playbook skills, or start with /goal to run until the objective is reached.",
                 ),
                 None,
-            )
+            ))
         } else {
             let mut feed = col()
                 .key("agent-auto-feed")
@@ -1247,7 +1281,7 @@ fn task_detail(app: &App, cx: &Cx, selected: Option<&TaskSnapshot>) -> El<App> {
         };
         panel = panel.child(transcript);
     } else {
-        panel = panel.child(ui::empty_state(
+        panel = panel.child(shrinkable(ui::empty_state(
             cx,
             "agent-auto-no-selection",
             "Autonomous Agent",
@@ -1255,12 +1289,18 @@ fn task_detail(app: &App, cx: &Cx, selected: Option<&TaskSnapshot>) -> El<App> {
                 "Create or select a task, attach OWASP/PTES playbook skills, and send an objective. Tool calls are checked against scope and approval rules.",
             ),
             None,
-        ));
+        )));
     }
 
     panel
         .child(ui::divider(t))
         .child(composer_view(app, cx, selected))
+}
+
+/// An empty state that gives up its height to the composer below it in a short window,
+/// scrolling instead of pushing the composer out of the island.
+fn shrinkable(empty: El<App>) -> El<App> {
+    col().w_full().grow(1.0).h(0.0).scroll_y().child(empty)
 }
 
 fn entry_view(app: &App, cx: &Cx, task_id: u64, idx: usize, entry: &AgentEntry) -> El<App> {

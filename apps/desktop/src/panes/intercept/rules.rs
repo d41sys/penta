@@ -56,6 +56,54 @@ pub struct Form {
     open: Option<&'static str>,
     /// Ids handed out this session, so two rules added in one millisecond differ.
     next_id: u64,
+    /// The draft and `editing` of the submit being saved: no second submit runs meanwhile.
+    saving: Option<(Draft, Option<String>)>,
+}
+
+impl Form {
+    /// The rules with the draft applied, or `None` while a submit is being saved. `stamp` is
+    /// the time in ms, for a new rule's id.
+    fn begin_submit(&mut self, rules: &[InterceptRule], stamp: u128) -> Option<Vec<InterceptRule>> {
+        if self.saving.is_some() {
+            return None;
+        }
+        let next = match &self.editing {
+            Some(id) => rules
+                .iter()
+                .map(|r| {
+                    if &r.id == id {
+                        rule_from_draft(&self.draft, r.id.clone(), r.enabled)
+                    } else {
+                        r.clone()
+                    }
+                })
+                .collect(),
+            None => {
+                self.next_id += 1;
+                let mut next = rules.to_vec();
+                next.push(rule_from_draft(
+                    &self.draft,
+                    format!("rule-{stamp}-{}", self.next_id),
+                    true,
+                ));
+                next
+            }
+        };
+        self.saving = Some((self.draft.clone(), self.editing.clone()));
+        Some(next)
+    }
+
+    /// The submit's save landed. A saved rule clears the form, unless it holds something else
+    /// by now (another rule's Edit); a refused one stays in it to be fixed.
+    fn end_submit(&mut self, saved: bool) {
+        let Some(submitted) = self.saving.take() else {
+            return;
+        };
+        if saved && (&self.draft, &self.editing) == (&submitted.0, &submitted.1) {
+            self.editing = None;
+            self.draft = Draft::default();
+        }
+    }
 }
 
 fn blank_to_none(value: &str) -> Option<String> {
@@ -70,8 +118,10 @@ fn split_list(value: &str) -> impl Iterator<Item = &str> {
         .filter(|v| !v.is_empty())
 }
 
-/// `ruleFromDraft`.
+/// `ruleFromDraft`. A rule for requests keeps no response condition: the form hides those
+/// fields for it, and the proxy never matches a request against one.
 pub fn rule_from_draft(draft: &Draft, id: String, enabled: bool) -> InterceptRule {
+    let responses = draft.applies_to != InterceptRuleScope::Request;
     InterceptRule {
         id,
         enabled,
@@ -86,10 +136,10 @@ pub fn rule_from_draft(draft: &Draft, id: String, enabled: bool) -> InterceptRul
             .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
             .collect(),
         has_params: draft.has_params,
-        content_type_regex: blank_to_none(&draft.content_type_regex),
-        status_codes: blank_to_none(&draft.status_codes),
+        content_type_regex: blank_to_none(&draft.content_type_regex).filter(|_| responses),
+        status_codes: blank_to_none(&draft.status_codes).filter(|_| responses),
         only_in_scope: draft.only_in_scope,
-        request_intercepted: draft.request_intercepted,
+        request_intercepted: draft.request_intercepted.filter(|_| responses),
     }
 }
 
@@ -194,17 +244,22 @@ fn scope_word(scope: InterceptRuleScope) -> &'static str {
     }
 }
 
-/// Save and apply `rules`; the list shows them at once and is read again after.
-fn save(app: &mut App, rules: Vec<InterceptRule>) {
+/// Save and apply `rules`; the list shows them at once and is read again after. `done` runs
+/// when the save lands, with whether it was saved.
+fn save(app: &mut App, rules: Vec<InterceptRule>, done: fn(&mut App, bool)) {
     let Some(host) = app.host.clone() else { return };
     app.intercept.rules.clone_from(&rules);
-    app.spawn(host.save_intercept_rules(rules), |app, _, result| {
+    app.spawn(host.save_intercept_rules(rules), move |app, _, result| {
+        let saved = result.is_ok();
         if let Err(e) = result {
             app.toast(Tone::Danger, e);
         }
+        done(app, saved);
         super::refresh(app);
     });
 }
+
+fn nothing(_: &mut App, _: bool) {}
 
 fn reset_form(app: &mut App) {
     let f = &mut app.intercept.rule_form;
@@ -213,35 +268,22 @@ fn reset_form(app: &mut App) {
 }
 
 fn submit(app: &mut App) {
-    let f = &mut app.intercept.rule_form;
-    let rules = &app.intercept.rules;
-    let next = match &f.editing {
-        Some(id) => rules
-            .iter()
-            .map(|r| {
-                if &r.id == id {
-                    rule_from_draft(&f.draft, r.id.clone(), r.enabled)
-                } else {
-                    r.clone()
-                }
-            })
-            .collect(),
-        None => {
-            f.next_id += 1;
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis());
-            let mut next = rules.clone();
-            next.push(rule_from_draft(
-                &f.draft,
-                format!("rule-{stamp}-{}", f.next_id),
-                true,
-            ));
-            next
-        }
+    if app.host.is_none() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let Some(next) = app
+        .intercept
+        .rule_form
+        .begin_submit(&app.intercept.rules, stamp)
+    else {
+        return;
     };
-    reset_form(app);
-    save(app, next);
+    save(app, next, |app, saved| {
+        app.intercept.rule_form.end_submit(saved)
+    });
 }
 
 /// A select of `options` bound to one draft field, as wide as its longest option.
@@ -424,6 +466,7 @@ fn form(app: &App, cx: &Cx) -> El<App> {
         } else {
             Builtin::Plus
         })
+        .disabled(f.saving.is_some())
         .on_press(|s: &mut App, _| submit(s))
         .build(cx),
     );
@@ -446,7 +489,7 @@ fn form(app: &App, cx: &Cx) -> El<App> {
                 .icon(Builtin::Plus)
                 .on_press(|s: &mut App, _| {
                     let next = with_static_files_rule(&s.intercept.rules);
-                    save(s, next);
+                    save(s, next, nothing);
                 })
                 .build(cx)
                 .tooltip("Put the default rule that passes images, fonts, scripts, styles and media back on top"),
@@ -523,7 +566,7 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &InterceptRule, size: Size) 
             .disabled(index == 0)
             .on_press(move |s: &mut App, _| {
                 let next = move_rule(&s.intercept.rules, index, -1);
-                save(s, next);
+                save(s, next, nothing);
             })
             .build(cx),
         )
@@ -537,7 +580,7 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &InterceptRule, size: Size) 
             .disabled(index == last)
             .on_press(move |s: &mut App, _| {
                 let next = move_rule(&s.intercept.rules, index, 1);
-                save(s, next);
+                save(s, next, nothing);
             })
             .build(cx),
         )
@@ -569,7 +612,7 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &InterceptRule, size: Size) 
                     .filter(|r| r.id != id)
                     .cloned()
                     .collect();
-                save(s, next);
+                save(s, next, nothing);
             })
             .build(cx),
         );
@@ -603,7 +646,7 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &InterceptRule, size: Size) 
                                     r
                                 })
                                 .collect();
-                            save(s, next);
+                            save(s, next, nothing);
                         }
                     })
                     .build(cx),
@@ -698,6 +741,69 @@ mod tests {
             describe(&rule_from_draft(&Draft::default(), "x".to_string(), true)),
             "every message"
         );
+    }
+
+    #[test]
+    fn a_rule_for_requests_drops_the_hidden_response_conditions() {
+        // Typed while the rule applied to responses, then switched to requests: the fields
+        // are hidden, and a request never matches a response condition.
+        let draft = Draft {
+            applies_to: InterceptRuleScope::Request,
+            host_regex: "api".to_string(),
+            content_type_regex: "json".to_string(),
+            status_codes: "500".to_string(),
+            request_intercepted: Some(true),
+            ..Draft::default()
+        };
+        let rule = rule_from_draft(&draft, "r".to_string(), true);
+        assert_eq!(rule.content_type_regex, None);
+        assert_eq!(rule.status_codes, None);
+        assert_eq!(rule.request_intercepted, None);
+        assert_eq!(describe(&rule), "host ~ api");
+    }
+
+    fn form(host: &str) -> Form {
+        Form {
+            draft: Draft {
+                host_regex: host.to_string(),
+                ..Draft::default()
+            },
+            ..Form::default()
+        }
+    }
+
+    #[test]
+    fn a_submit_being_saved_is_not_sent_again() {
+        let mut f = form("api");
+        let first = f.begin_submit(&[], 1).unwrap();
+        assert_eq!(first.len(), 1);
+        // Add pressed again (or Enter) before the save lands.
+        assert_eq!(f.begin_submit(&first, 2), None);
+        f.end_submit(true);
+        assert_eq!(f.draft, Draft::default());
+        assert!(f.begin_submit(&first, 3).is_some());
+    }
+
+    #[test]
+    fn a_saved_submit_clears_only_the_draft_it_sent() {
+        let mut f = form("api");
+        let rules = f.begin_submit(&[], 1).unwrap();
+        // Edit pressed on another rule while the save is in flight.
+        f.draft = draft_from_rule(&rules[0]);
+        f.draft.host_regex = "other".to_string();
+        f.editing = Some(rules[0].id.clone());
+        f.end_submit(true);
+        assert_eq!(f.draft.host_regex, "other");
+        assert_eq!(f.editing.as_deref(), Some(rules[0].id.as_str()));
+    }
+
+    #[test]
+    fn a_refused_submit_stays_in_the_form_to_fix() {
+        let mut f = form("(");
+        f.begin_submit(&[], 1).unwrap();
+        f.end_submit(false);
+        assert_eq!(f.draft.host_regex, "(");
+        assert!(f.begin_submit(&[], 2).is_some());
     }
 
     #[test]

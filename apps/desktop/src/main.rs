@@ -202,8 +202,20 @@ impl App {
         self.opened_active(act);
     }
 
+    /// The open workspace's host for a top-bar tool; without one, says so instead of doing
+    /// nothing.
+    pub(crate) fn tool_host(&mut self) -> Option<Arc<Host>> {
+        if self.host.is_none() {
+            self.toast(
+                Tone::Warning,
+                "No workspace is open. Open one from the workspace menu.",
+            );
+        }
+        self.host.clone()
+    }
+
     pub fn toggle_proxy(&mut self) {
-        let Some(host) = self.host.clone() else {
+        let Some(host) = self.tool_host() else {
             return;
         };
         if self.proxy_busy {
@@ -302,7 +314,7 @@ impl App {
         self.shell.workspace_create_name.clear();
 
         if let Some(ui) = self.ui.as_ref() {
-            start_bus_bridge(&new_host, ui);
+            start_bus_bridge(&new_host, ui, self.workspace_epoch);
         }
         if !self.inline {
             let rest_host = Arc::clone(&new_host);
@@ -365,15 +377,26 @@ impl App {
     }
 }
 
-/// Forward every workspace `EventBus` notification to `App::on_event` on the UI thread.
-fn start_bus_bridge(host: &Host, ui: &Proxy<App>) {
+/// Forward every workspace `EventBus` notification to `App::on_event` on the UI thread, while
+/// the workspace of `epoch` is the open one: an event of a workspace switched away from (its
+/// services stopping) never reaches the next one's panes. When the bridge falls behind and the
+/// bus drops events, the panes kept live by them read their data again.
+fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
     let mut rx = host.bus().subscribe();
     let bridge = ui.clone();
     host.runtime().spawn(async move {
         loop {
             match rx.recv().await {
-                Ok(ev) => bridge.send(move |app: &mut App, act| app.on_event(act, ev)),
-                Err(RecvError::Lagged(_)) => {}
+                Ok(ev) => bridge.send(move |app: &mut App, act| {
+                    if app.workspace_epoch == epoch {
+                        app.on_event(act, ev);
+                    }
+                }),
+                Err(RecvError::Lagged(_)) => bridge.send(move |app: &mut App, _| {
+                    if app.workspace_epoch == epoch {
+                        panes::on_lag(app);
+                    }
+                }),
                 Err(RecvError::Closed) => break,
             }
         }
@@ -426,6 +449,7 @@ fn shutdown_host_services(old_host: Arc<Host>) {
         ws.clear();
     }
     old_host.authz_live.store(false, Ordering::Relaxed);
+    old_host.stop_scan_tasks();
     drop(old_host);
 }
 
@@ -481,7 +505,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     rt.set_window_options(
         WindowOptions::default()
             .full_size_content()
-            .min_size(900.0, 600.0)
+            .min_size(ui::MIN_WINDOW.0, ui::MIN_WINDOW.1)
             .remember("main"),
     );
     rt.set_shortcuts(shell::shortcuts());
@@ -512,7 +536,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     });
     let ui = rt.proxy();
     if let Some(host) = rt.state().host.clone() {
-        start_bus_bridge(&host, &ui);
+        start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
         if !headless {
             let ui_rest = ui.clone();
             let resume = host.resume_rest_api();

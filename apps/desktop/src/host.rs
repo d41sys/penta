@@ -81,6 +81,8 @@ pub struct Host {
     pub(crate) intruder_controls: Arc<StdMutex<HashMap<u64, Arc<AttackControl>>>>,
     pub(crate) pty_sessions: Arc<Mutex<BTreeMap<String, PtyEntry>>>,
     pub(crate) authz_live: Arc<AtomicBool>,
+    /// This workspace's scan tasks: another workspace never lists or controls them.
+    pub(crate) scan_tasks: Arc<crate::panes::scans::ScanRegistry>,
 }
 
 /// One stored exchange, ready to show: the raw request and response rebuilt from the record,
@@ -202,6 +204,7 @@ impl Host {
             intruder_controls: Arc::new(StdMutex::new(HashMap::new())),
             pty_sessions: Arc::new(Mutex::new(BTreeMap::new())),
             authz_live: Arc::new(AtomicBool::new(false)),
+            scan_tasks: Arc::new(crate::panes::scans::ScanRegistry::new()),
         })
     }
 

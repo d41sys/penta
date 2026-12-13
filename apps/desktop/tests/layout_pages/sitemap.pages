@@ -1,0 +1,30 @@
+== selected
+press sitemap-node-https://shop.example:443/
+tick 100
+settle
+== expanded
+press sitemap-node-https://shop.example:443/
+key Right
+tick 100
+settle
+== rules
+press sitemap-rules-btn
+tick 100
+press sitemap-rule-add
+tick 100
+focus sitemap-rule-0-host:input
+type shop.example
+focus sitemap-rule-0-port:input
+type 70000
+focus sitemap-rule-0-path:input
+type ^/api/v[0-9]+/
+press sitemap-rule-save
+tick 100
+settle
+== no-match
+press sitemap-rules-btn
+tick 100
+focus sitemap-search:input
+type zzzz-no-such-node
+tick 100
+settle

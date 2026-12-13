@@ -34,6 +34,10 @@ use crate::ui::{self, Item, Kind, Size, Tokens, space};
 const MAX_REPO_FILES_UI: usize = 500;
 const MAX_TRAFFIC_CORRELATE: usize = 500;
 const MAX_LEDGER_LIMIT: usize = 500;
+/// Rows drawn in the file list and the hotspot list; the counts above them say when more exist.
+const MAX_FILE_ROWS: usize = 250;
+const MAX_HOTSPOT_ROWS: usize = 150;
+const MAX_ROUTE_ROWS: usize = 150;
 
 const TAB_LABELS: [&str; 4] = [
     "Repo & Diff",
@@ -928,6 +932,8 @@ fn parse_diff_action(app: &mut App) {
         }
         Err(err) => {
             app.code_review.diff_error = Some(err.to_string());
+            app.code_review.parsed_diff = None;
+            app.code_review.diff_hotspots.clear();
             app.toast(Tone::Danger, format!("Diff parse error: {err}"));
         }
     }
@@ -994,7 +1000,9 @@ fn scan_repo_hotspots_action(app: &mut App) {
                 let canonical_root = repo.root_path().to_path_buf();
                 let scores = scan_repo_hotspots(&repo, MAX_REPO_FILES_UI).map_err(|e| e.to_string())?;
                 let ledger = if let Some(store) = store {
-                    let _ = store.ingest_code_review_hotspots(&scores, ts);
+                    store
+                        .ingest_code_review_hotspots(&scores, ts)
+                        .map_err(|e| e.to_string())?;
                     let files = list_code_review_files(&store, None, MAX_LEDGER_LIMIT)
                         .map_err(|e| e.to_string())?;
                     let summary = code_review_summary(&store).map_err(|e| e.to_string())?;
@@ -1042,23 +1050,16 @@ fn create_annotation_action(app: &mut App) {
         app.code_review.ann_error = Some("Repository-relative file path is required.".to_string());
         return;
     }
-    let line_start = app
-        .code_review
-        .ann_line_start
-        .trim()
-        .parse::<u32>()
-        .unwrap_or(0);
-    let line_end = app
-        .code_review
-        .ann_line_end
-        .trim()
-        .parse::<u32>()
-        .unwrap_or(line_start);
-    if line_start == 0 || line_end < line_start {
-        app.code_review.ann_error =
-            Some("Enter valid 1-based line numbers (line_end >= line_start).".to_string());
-        return;
-    }
+    let (line_start, line_end) = match parse_line_range(
+        &app.code_review.ann_line_start,
+        &app.code_review.ann_line_end,
+    ) {
+        Ok(range) => range,
+        Err(msg) => {
+            app.code_review.ann_error = Some(msg.to_string());
+            return;
+        }
+    };
     let body = app.code_review.ann_body.trim().to_string();
     if body.is_empty() {
         app.code_review.ann_error = Some("Annotation note body cannot be empty.".to_string());
@@ -1241,7 +1242,7 @@ fn generate_opengrep_rule_action(app: &mut App) {
                 Tone::Success,
                 format!("Generated Opengrep rule '{}'.", rule.rule_id),
             );
-            app.code_review.generated_rule = Some(rule);
+            set_generated_rule(&mut app.code_review, rule);
             app.code_review.variant_error = None;
         }
         Err(err) => {
@@ -1251,21 +1252,25 @@ fn generate_opengrep_rule_action(app: &mut App) {
     }
 }
 
+/// Show `rule`; a sweep report made with a different rule no longer describes it.
+fn set_generated_rule(st: &mut State, rule: OpengrepVariantRule) {
+    if st.generated_rule.as_ref() != Some(&rule) {
+        st.sweep_report = None;
+    }
+    st.generated_rule = Some(rule);
+}
+
 fn run_variant_sweep_action(app: &mut App) {
-    let rule = match app.code_review.generated_rule.clone() {
-        Some(existing) => existing,
-        None => {
-            let input = current_variant_input(&app.code_review);
-            match generate_opengrep_rule(&input) {
-                Ok(built) => {
-                    app.code_review.generated_rule = Some(built.clone());
-                    built
-                }
-                Err(err) => {
-                    app.code_review.variant_error = Some(err.to_string());
-                    return;
-                }
-            }
+    // The sweep runs the rule the form describes now, not one generated before an edit.
+    let input = current_variant_input(&app.code_review);
+    let rule = match generate_opengrep_rule(&input) {
+        Ok(built) => {
+            set_generated_rule(&mut app.code_review, built.clone());
+            built
+        }
+        Err(err) => {
+            app.code_review.variant_error = Some(err.to_string());
+            return;
         }
     };
     let root = app.code_review.opened_repo_root.clone().or_else(|| {
@@ -1387,10 +1392,63 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// "N shown", or "CAP of N shown" when a list draws only its first `cap` rows.
+fn shown_caption(total: usize, cap: usize) -> String {
+    if total > cap {
+        format!("{cap} of {total} shown")
+    } else {
+        format!("{total} shown")
+    }
+}
+
+/// A word the product stores in any case ("critical", "HIGH"), as a sentence-case label.
+fn sentence_case(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first
+            .to_uppercase()
+            .chain(chars.flat_map(char::to_lowercase))
+            .collect(),
+        None => String::new(),
+    }
+}
+
+/// The annotation form's line fields: a 1-based start, and an end that is the start when left
+/// empty and never before it.
+fn parse_line_range(start: &str, end: &str) -> Result<(u32, u32), &'static str> {
+    const MSG: &str = "Enter valid 1-based line numbers (line_end >= line_start).";
+    let line_start = start.trim().parse::<u32>().map_err(|_| MSG)?;
+    let end = end.trim();
+    let line_end = if end.is_empty() {
+        line_start
+    } else {
+        end.parse::<u32>().map_err(|_| MSG)?
+    };
+    if line_start == 0 || line_end < line_start {
+        return Err(MSG);
+    }
+    Ok((line_start, line_end))
+}
+
+/// One entry of a result list: its words on the inset; the caller puts a hairline under it.
+fn result_row(t: &weft::Theme, key: String) -> El<App> {
+    col()
+        .key(key)
+        .w_full()
+        .pad_xy(Tokens::of(t).inset, space::SM)
+        .gap(space::XS)
+}
+
+/// A block of controls or headings inside a scrolling region, on the inset.
+fn inset_block(t: &weft::Theme) -> El<App> {
+    let tk = Tokens::of(t);
+    col().w_full().pad_xy(tk.inset, tk.block).gap(space::SM)
+}
+
 fn status_label(status: CodeReviewStatus) -> &'static str {
     match status {
         CodeReviewStatus::Unreviewed => "Unreviewed",
-        CodeReviewStatus::InReview => "In Review",
+        CodeReviewStatus::InReview => "In review",
         CodeReviewStatus::Clean => "Clean",
         CodeReviewStatus::Flagged => "Flagged",
     }
@@ -1399,7 +1457,7 @@ fn status_label(status: CodeReviewStatus) -> &'static str {
 fn status_tone(status: CodeReviewStatus) -> Tone {
     match status {
         CodeReviewStatus::Unreviewed => Tone::Neutral,
-        CodeReviewStatus::InReview => Tone::Accent,
+        CodeReviewStatus::InReview => Tone::Neutral,
         CodeReviewStatus::Clean => Tone::Success,
         CodeReviewStatus::Flagged => Tone::Danger,
     }
@@ -1419,8 +1477,6 @@ fn hotspot_score_tone(score: u8) -> Tone {
         Tone::Danger
     } else if score >= 65 {
         Tone::Warning
-    } else if score >= 45 {
-        Tone::Accent
     } else {
         Tone::Neutral
     }
@@ -1453,7 +1509,7 @@ fn severity_tone(sev: &str) -> Tone {
     match sev.trim().to_ascii_lowercase().as_str() {
         "critical" | "high" => Tone::Danger,
         "medium" => Tone::Warning,
-        "low" => Tone::Accent,
+        "low" => Tone::Neutral,
         _ => Tone::Neutral,
     }
 }
@@ -1462,7 +1518,7 @@ fn triage_severity_tone(sev: TriageSeverity) -> Tone {
     match sev {
         TriageSeverity::Critical | TriageSeverity::High => Tone::Danger,
         TriageSeverity::Medium => Tone::Warning,
-        TriageSeverity::Low => Tone::Accent,
+        TriageSeverity::Low => Tone::Neutral,
         TriageSeverity::Info => Tone::Neutral,
     }
 }
@@ -1471,7 +1527,7 @@ fn priority_tier_tone(tier: PriorityTier) -> Tone {
     match tier {
         PriorityTier::P0Critical => Tone::Danger,
         PriorityTier::P1High => Tone::Warning,
-        PriorityTier::P2Medium => Tone::Accent,
+        PriorityTier::P2Medium => Tone::Neutral,
         PriorityTier::P3Low => Tone::Neutral,
     }
 }
@@ -1533,7 +1589,7 @@ fn sink_kind_from_index(idx: usize) -> VariantSinkKind {
 fn file_change_label(kind: FileChangeKind) -> (&'static str, Tone) {
     match kind {
         FileChangeKind::Added => ("Added", Tone::Success),
-        FileChangeKind::Modified => ("Modified", Tone::Accent),
+        FileChangeKind::Modified => ("Modified", Tone::Neutral),
         FileChangeKind::Deleted => ("Deleted", Tone::Danger),
         FileChangeKind::Renamed => ("Renamed", Tone::Warning),
     }
@@ -1808,8 +1864,8 @@ fn view_repo_diff(app: &App, cx: &Cx, size: Size) -> El<App> {
         ))
         .child(ui::tag(
             cx,
-            format!("In Review: {}", summary.in_review),
-            Tone::Accent,
+            format!("In review: {}", summary.in_review),
+            Tone::Neutral,
         ))
         .child(ui::tag(
             cx,
@@ -1876,7 +1932,7 @@ fn view_repo_diff(app: &App, cx: &Cx, size: Size) -> El<App> {
             None,
         ));
     } else {
-        for (idx, rel_path) in display_paths.iter().take(250).enumerate() {
+        for (idx, rel_path) in display_paths.iter().take(MAX_FILE_ROWS).enumerate() {
             let is_selected = st.selected_file.as_deref() == Some(rel_path.as_str());
             let record = status_map.get(rel_path.as_str()).copied();
             let status = record.map_or(CodeReviewStatus::Unreviewed, |r| r.status);
@@ -1911,9 +1967,10 @@ fn view_repo_diff(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .child(
                     ui::text::data(t, rel_path.as_str())
                         .min_w(0.0)
-                        .grow(1.0)
+                        .shrink(1.0)
                         .tooltip(rel_path.clone()),
-                );
+                )
+                .child(row().grow(1.0));
 
             if let Some(rec) = record
                 && rec.hotspot_score > 0
@@ -1952,7 +2009,7 @@ fn view_repo_diff(app: &App, cx: &Cx, size: Size) -> El<App> {
             "Confined Repository Files",
             [ui::text::caption(
                 t,
-                format!("{} shown", display_paths.len()),
+                shown_caption(display_paths.len(), MAX_FILE_ROWS),
             )],
         ))
         .child(file_list);
@@ -2133,40 +2190,41 @@ fn view_unified_diff_panel(app: &App, cx: &Cx, _size: Size, right_view_toggle: E
                 .build(cx),
         );
 
+    let mut form = inset_block(t).gap(tk.block).child(controls_row).child(
+        Textarea::new(
+            "code-review-diff-input",
+            "Paste unified diff text",
+            st.diff_input.clone(),
+        )
+        .min_height(120.0)
+        .on_change(|s: &mut App, _, v| {
+            s.code_review.diff_input = v;
+        })
+        .build(cx),
+    );
+
+    if let Some(err) = &st.diff_error {
+        form = form
+            .child(Banner::callout("code-review-diff-error", Tone::Danger, err.clone()).build(cx));
+    }
+
     let mut scroll = col()
         .key("code-review-diff-scroll")
         .w_full()
         .grow(1.0)
         .h(0.0)
         .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(controls_row)
-        .child(
-            Textarea::new(
-                "code-review-diff-input",
-                "Paste unified diff text",
-                st.diff_input.clone(),
-            )
-            .min_height(120.0)
-            .on_change(|s: &mut App, _, v| {
-                s.code_review.diff_input = v;
-            })
-            .build(cx),
-        );
-
-    if let Some(err) = &st.diff_error {
-        scroll = scroll
-            .child(Banner::callout("code-review-diff-error", Tone::Danger, err.clone()).build(cx));
-    }
+        .child(form);
 
     if let Some(diff) = &st.parsed_diff {
         let mut results = col()
             .key("code-review-diff-results")
             .w_full()
-            .gap(space::SM)
+            .child(ui::divider(t))
             .child(
                 wrap_row()
+                    .w_full()
+                    .pad_xy(tk.inset, space::SM)
                     .gap(space::SM)
                     .align(Align::Center)
                     .child(ui::text::body_strong(t, "Parsed Diff Summary"))
@@ -2185,41 +2243,37 @@ fn view_unified_diff_panel(app: &App, cx: &Cx, _size: Size, right_view_toggle: E
                         format!("-{}", diff.total_deletions),
                         Tone::Danger,
                     )),
-            );
+            )
+            .child(ui::divider(t));
 
         for (f_idx, file) in diff.files.iter().enumerate() {
             let (chg_label, chg_tone) = file_change_label(file.change_kind);
             let score_opt = st.diff_hotspots.iter().find(|h| h.file_path == file.path);
-            let mut card = col()
-                .key(format!("code-review-diff-file-{f_idx}"))
-                .w_full()
-                .pad_xy(space::MD, space::SM)
-                .gap(space::XS)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
-                .child(
-                    wrap_row()
-                        .gap(space::SM)
-                        .align(Align::Center)
-                        .child(
-                            ui::text::data(t, file.path.as_str())
-                                .min_w(0.0)
-                                .tooltip(file.path.clone()),
-                        )
-                        .child(ui::tag(cx, chg_label, chg_tone))
-                        .child(ui::tag(
+            let mut card = result_row(t, format!("code-review-diff-file-{f_idx}")).child(
+                row()
+                    .w_full()
+                    .gap(space::SM)
+                    .align(Align::Center)
+                    .child(
+                        ui::text::data(t, file.path.as_str())
+                            .min_w(0.0)
+                            .shrink(1.0)
+                            .tooltip(file.path.clone()),
+                    )
+                    .child(ui::tag(cx, chg_label, chg_tone))
+                    .child(ui::tag(
+                        cx,
+                        format!("+{} / -{}", file.additions, file.deletions),
+                        Tone::Neutral,
+                    ))
+                    .children(score_opt.filter(|s| s.score > 0).map(|s| {
+                        ui::tag(
                             cx,
-                            format!("+{} / -{}", file.additions, file.deletions),
-                            Tone::Neutral,
-                        ))
-                        .children(score_opt.filter(|s| s.score > 0).map(|s| {
-                            ui::tag(
-                                cx,
-                                format!("Hotspot {}", s.score),
-                                hotspot_score_tone(s.score),
-                            )
-                        })),
-                );
+                            format!("Hotspot {}", s.score),
+                            hotspot_score_tone(s.score),
+                        )
+                    })),
+            );
 
             for hunk in file.hunks.iter().take(4) {
                 card = card.child(
@@ -2247,7 +2301,7 @@ fn view_unified_diff_panel(app: &App, cx: &Cx, _size: Size, right_view_toggle: E
                 }
             }
 
-            results = results.child(card);
+            results = results.child(card).child(ui::divider(t));
         }
 
         scroll = scroll.child(results);
@@ -2308,9 +2362,9 @@ fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
         &st.diff_hotspots
     };
     let source_label = if !st.hotspot_scores.is_empty() {
-        "Repository Scan"
+        "Repository scan"
     } else {
-        "Parsed Diff Preview"
+        "Parsed diff preview"
     };
 
     let mut hs_items = Vec::new();
@@ -2327,9 +2381,7 @@ fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM);
+        .scroll_y();
 
     if hs_items.is_empty() {
         hs_list = hs_list.child(ui::empty_state(
@@ -2340,7 +2392,7 @@ fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
             None,
         ));
     } else {
-        for (idx, hs) in hs_items.iter().take(150).enumerate() {
+        for (idx, hs) in hs_items.iter().take(MAX_HOTSPOT_ROWS).enumerate() {
             let sev = hotspot_score_severity(hs.score);
             let loc = format!("{}:{}", hs.file_path, hs.line);
             let fp_ann = hs.file_path.clone();
@@ -2349,24 +2401,25 @@ fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
             let body_ann = format!("{} — {}", hs.rationale, truncate_chars(&hs.snippet, 120));
             let sev_idx_ann = severity_to_index(sev);
 
-            let card = col()
-                .key(format!("code-review-hotspot-{idx}"))
-                .w_full()
-                .pad_xy(space::MD, space::SM)
-                .gap(space::XS)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
+            let card = result_row(t, format!("code-review-hotspot-{idx}"))
                 .child(
-                    wrap_row()
+                    row()
+                        .w_full()
                         .gap(space::SM)
                         .align(Align::Center)
                         .child(ui::tag(
                             cx,
-                            format!("{} ({})", sev.to_uppercase(), hs.score),
+                            format!("{} ({})", sentence_case(sev), hs.score),
                             hotspot_score_tone(hs.score),
                         ))
-                        .child(ui::tag(cx, category_label(hs.category), Tone::Accent))
-                        .child(ui::text::data(t, loc.as_str()).min_w(0.0).tooltip(loc))
+                        .child(ui::tag(cx, category_label(hs.category), Tone::Neutral))
+                        .child(
+                            ui::text::data(t, loc.as_str())
+                                .min_w(0.0)
+                                .shrink(1.0)
+                                .tooltip(loc),
+                        )
+                        .child(row().grow(1.0))
                         .child(
                             ui::button(
                                 cx,
@@ -2386,13 +2439,14 @@ fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
                             .build(cx),
                         ),
                 )
-                .child(ui::text::body(t, hs.rationale.as_str()))
+                .child(ui::text::body(t, hs.rationale.as_str()).align_self(Align::Start))
                 .child(
                     ui::text::data_muted(t, hs.snippet.as_str())
                         .min_w(0.0)
+                        .align_self(Align::Start)
                         .tooltip(hs.snippet.clone()),
                 );
-            hs_list = hs_list.child(card);
+            hs_list = hs_list.child(card).child(ui::divider(t));
         }
     }
 
@@ -2404,7 +2458,11 @@ fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
             "Security Hotspots",
             [ui::tag(
                 cx,
-                format!("{} · {}", hs_items.len(), source_label),
+                format!(
+                    "{} · {}",
+                    shown_caption(hs_items.len(), MAX_HOTSPOT_ROWS),
+                    source_label
+                ),
                 Tone::Neutral,
             )],
         ))
@@ -2519,9 +2577,7 @@ fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM);
+        .scroll_y();
 
     if st.annotations.is_empty() {
         ann_list = ann_list.child(ui::empty_state(
@@ -2537,24 +2593,24 @@ fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
             let del_id = ann.id.clone();
             let ann_clone = ann.clone();
 
-            let card = col()
-                .key(format!("code-review-ann-item-{idx}"))
-                .w_full()
-                .pad_xy(space::MD, space::SM)
-                .gap(space::XS)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
+            let card = result_row(t, format!("code-review-ann-item-{idx}"))
                 .child(
-                    wrap_row()
+                    row()
+                        .w_full()
                         .gap(space::SM)
                         .align(Align::Center)
                         .child(ui::tag(
                             cx,
-                            ann.severity.to_uppercase(),
+                            sentence_case(&ann.severity),
                             severity_tone(&ann.severity),
                         ))
                         .child(ui::tag(cx, ann.category.clone(), Tone::Neutral))
-                        .child(ui::text::data(t, loc.as_str()).min_w(0.0).tooltip(loc))
+                        .child(
+                            ui::text::data(t, loc.as_str())
+                                .min_w(0.0)
+                                .grow(1.0)
+                                .tooltip(loc),
+                        )
                         .child(
                             ui::button(
                                 cx,
@@ -2594,7 +2650,7 @@ fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
                         ),
                 )
                 .child(ui::text::body(t, ann.body.as_str()));
-            ann_list = ann_list.child(card);
+            ann_list = ann_list.child(card).child(ui::divider(t));
         }
     }
 
@@ -2656,14 +2712,12 @@ fn view_routes_variants(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM);
+        .scroll_y();
 
     if let Some(err) = &st.routes_error {
-        routes_scroll = routes_scroll.child(
+        routes_scroll = routes_scroll.child(inset_block(t).child(
             Banner::callout("code-review-routes-error", Tone::Danger, err.clone()).build(cx),
-        );
+        ));
     }
 
     if let Some(index) = &st.route_index {
@@ -2676,27 +2730,23 @@ fn view_routes_variants(app: &App, cx: &Cx, size: Size) -> El<App> {
                 None,
             ));
         } else {
-            for (idx, corr) in index.correlations.iter().take(150).enumerate() {
+            for (idx, corr) in index.correlations.iter().take(MAX_ROUTE_ROWS).enumerate() {
                 let r = &corr.route;
                 let loc = format!("{}:{}", r.file_path, r.line);
-                let mut card = col()
-                    .key(format!("code-review-route-{idx}"))
-                    .w_full()
-                    .pad_xy(space::MD, space::SM)
-                    .gap(space::XS)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
+                let mut card = result_row(t, format!("code-review-route-{idx}"))
                     .child(
-                        wrap_row()
+                        row()
+                            .w_full()
                             .gap(space::SM)
                             .align(Align::Center)
                             .child(ui::text::method(t, r.method.as_str()))
                             .child(
                                 ui::text::data(t, r.normalized_path.as_str())
                                     .min_w(0.0)
+                                    .grow(1.0)
                                     .tooltip(r.normalized_path.clone()),
                             )
-                            .child(ui::tag(cx, r.framework.as_str(), Tone::Accent))
+                            .child(ui::tag(cx, r.framework.as_str(), Tone::Neutral))
                             .child(ui::tag(
                                 cx,
                                 format!("{} traffic", corr.matched_traffic.len()),
@@ -2739,7 +2789,7 @@ fn view_routes_variants(app: &App, cx: &Cx, size: Size) -> El<App> {
                     );
                 }
 
-                routes_scroll = routes_scroll.child(card);
+                routes_scroll = routes_scroll.child(card).child(ui::divider(t));
             }
         }
     } else {
@@ -2768,19 +2818,19 @@ fn view_routes_variants(app: &App, cx: &Cx, size: Size) -> El<App> {
             cx,
             "code-review-routes-head",
             "White-Box Routes & Traffic Jump (W13)",
-            [ui::text::caption(t, format!("{} routes", st.routes.len()))],
+            [ui::text::caption(
+                t,
+                if st.routes.len() > MAX_ROUTE_ROWS {
+                    format!("{MAX_ROUTE_ROWS} of {} routes", st.routes.len())
+                } else {
+                    format!("{} routes", st.routes.len())
+                },
+            )],
         ))
         .child(routes_scroll);
 
     // Right pane: 1-Click Opengrep YAML Rule Generator & Local Confined Variant Sweep
-    let mut variant_scroll = col()
-        .key("code-review-variant-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM)
+    let mut variant_form = inset_block(t)
         .child(
             wrap_row()
                 .gap(space::SM)
@@ -2912,10 +2962,18 @@ fn view_routes_variants(app: &App, cx: &Cx, size: Size) -> El<App> {
         );
 
     if let Some(err) = &st.variant_error {
-        variant_scroll = variant_scroll.child(
+        variant_form = variant_form.child(
             Banner::callout("code-review-variant-error", Tone::Danger, err.clone()).build(cx),
         );
     }
+
+    let mut variant_scroll = col()
+        .key("code-review-variant-scroll")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .scroll_y()
+        .child(variant_form);
 
     if let Some(rule) = &st.generated_rule {
         let editor = CodeEditor::new(
@@ -2927,15 +2985,24 @@ fn view_routes_variants(app: &App, cx: &Cx, size: Size) -> El<App> {
         .read_only(true)
         .min_height(160.0);
         variant_scroll = variant_scroll
+            .child(ui::divider(t))
             .child(
-                wrap_row()
+                row()
+                    .w_full()
+                    .pad_xy(tk.inset, space::SM)
                     .gap(space::SM)
                     .align(Align::Center)
-                    .child(ui::tag(cx, rule.rule_id.clone(), Tone::Accent))
+                    .child(
+                        ui::text::data(t, rule.rule_id.as_str())
+                            .min_w(0.0)
+                            .shrink(1.0)
+                            .tooltip(rule.rule_id.clone()),
+                    )
                     .child(ui::tag(cx, rule.sink_kind.as_str(), Tone::Neutral))
                     .child(ui::tag(cx, rule.languages.join(", "), Tone::Neutral)),
             )
-            .child(col().w_full().h(200.0).child(ui::code_editor(
+            .child(ui::divider(t))
+            .child(col().w_full().h(200.0).shrink(0.0).child(ui::code_editor(
                 cx,
                 "code-review-variant-yaml",
                 editor,
@@ -2946,9 +3013,11 @@ fn view_routes_variants(app: &App, cx: &Cx, size: Size) -> El<App> {
         let mut sweep_col = col()
             .key("code-review-sweep-results")
             .w_full()
-            .gap(space::SM)
+            .child(ui::divider(t))
             .child(
                 wrap_row()
+                    .w_full()
+                    .pad_xy(tk.inset, space::SM)
                     .gap(space::SM)
                     .align(Align::Center)
                     .child(ui::text::body_strong(t, "Confined Variant Sweep Results"))
@@ -2971,50 +3040,55 @@ fn view_routes_variants(app: &App, cx: &Cx, size: Size) -> El<App> {
                         format!("{} scanned", report.files_scanned),
                         Tone::Neutral,
                     )),
-            );
+            )
+            .child(ui::divider(t));
 
         if report.matches.is_empty() {
             sweep_col = sweep_col.child(
-                Banner::callout(
-                    "code-review-sweep-clean",
-                    Tone::Success,
-                    "No matching variant sinks found in the scanned repository files.",
-                )
-                .build(cx),
+                result_row(t, "code-review-sweep-clean".to_string()).child(
+                    ui::text::body(
+                        t,
+                        "No matching variant sinks found in the scanned repository files.",
+                    )
+                    .color(t.colors.text_muted),
+                ),
             );
         } else {
             for (idx, m) in report.matches.iter().take(100).enumerate() {
                 let loc = format!("{}:{}", m.file_path, m.line);
-                sweep_col = sweep_col.child(
-                    col()
-                        .key(format!("code-review-sweep-match-{idx}"))
-                        .w_full()
-                        .pad_xy(space::MD, space::SM)
-                        .gap(space::XS)
-                        .fill(ui::color::well(t))
-                        .radius(tk.radius.control)
-                        .child(
-                            wrap_row()
-                                .gap(space::SM)
-                                .align(Align::Center)
-                                .child(ui::tag(
-                                    cx,
-                                    if m.is_origin { "Origin" } else { "Variant" },
-                                    if m.is_origin {
-                                        Tone::Neutral
-                                    } else {
-                                        Tone::Danger
-                                    },
-                                ))
-                                .child(ui::text::data(t, loc.as_str()).min_w(0.0).tooltip(loc))
-                                .child(ui::tag(cx, m.matched_pattern.clone(), Tone::Accent)),
-                        )
-                        .child(
-                            ui::text::data_muted(t, m.snippet.as_str())
-                                .min_w(0.0)
-                                .tooltip(m.snippet.clone()),
-                        ),
-                );
+                sweep_col = sweep_col
+                    .child(
+                        result_row(t, format!("code-review-sweep-match-{idx}"))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(space::SM)
+                                    .align(Align::Center)
+                                    .child(ui::tag(
+                                        cx,
+                                        if m.is_origin { "Origin" } else { "Variant" },
+                                        if m.is_origin {
+                                            Tone::Neutral
+                                        } else {
+                                            Tone::Danger
+                                        },
+                                    ))
+                                    .child(
+                                        ui::text::data(t, loc.as_str())
+                                            .min_w(0.0)
+                                            .grow(1.0)
+                                            .tooltip(loc),
+                                    )
+                                    .child(ui::tag(cx, m.matched_pattern.clone(), Tone::Neutral)),
+                            )
+                            .child(
+                                ui::text::data_muted(t, m.snippet.as_str())
+                                    .min_w(0.0)
+                                    .align_self(Align::Start)
+                                    .tooltip(m.snippet.clone()),
+                            ),
+                    )
+                    .child(ui::divider(t));
             }
         }
         variant_scroll = variant_scroll.child(sweep_col);
@@ -3095,7 +3169,7 @@ fn view_triage_threat(app: &App, cx: &Cx, size: Size) -> El<App> {
         .align(Align::Center)
         .child(subtab)
         .child(el().grow(1.0))
-        .child(ui::tag(cx, "W14 · Zero-Token Deterministic", Tone::Neutral));
+        .child(ui::tag(cx, "W14 · Zero-token deterministic", Tone::Neutral));
 
     let inner = match st.w14_subtab {
         W14SubTab::Triage => view_w14_triage(app, cx, size),
@@ -3226,9 +3300,7 @@ fn view_w14_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM);
+        .scroll_y();
 
     if st.triage_queue.is_empty() {
         queue_scroll = queue_scroll.child(ui::empty_state(
@@ -3259,7 +3331,7 @@ fn view_w14_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
                 ))
                 .child(ui::tag(
                     cx,
-                    f.severity.as_str().to_uppercase(),
+                    sentence_case(f.severity.as_str()),
                     triage_severity_tone(f.severity),
                 ))
                 .child(ui::tag(
@@ -3274,19 +3346,13 @@ fn view_w14_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
                 badges = badges.child(ui::tag(cx, "CISA KEV", Tone::Danger));
             }
             for cwe in f.cwe_ids.iter().take(2) {
-                badges = badges.child(ui::tag(cx, cwe.clone(), Tone::Accent));
+                badges = badges.child(ui::tag(cx, cwe.clone(), Tone::Neutral));
             }
             for cve in f.cve_ids.iter().take(2) {
                 badges = badges.child(ui::tag(cx, cve.clone(), Tone::Warning));
             }
 
-            let mut card = col()
-                .key(format!("code-review-triage-card-{idx}"))
-                .w_full()
-                .pad_xy(space::MD, space::SM)
-                .gap(space::XS)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
+            let mut card = result_row(t, format!("code-review-triage-card-{idx}"))
                 .child(
                     row()
                         .w_full()
@@ -3312,7 +3378,7 @@ fn view_w14_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
                 );
             }
 
-            queue_scroll = queue_scroll.child(card);
+            queue_scroll = queue_scroll.child(card).child(ui::divider(t));
         }
 
         // Export preview section
@@ -3328,6 +3394,8 @@ fn view_w14_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
         queue_scroll = queue_scroll
             .child(
                 wrap_row()
+                    .w_full()
+                    .pad_xy(tk.inset, space::SM)
                     .gap(space::SM)
                     .align(Align::Center)
                     .child(ui::text::body_strong(t, "Safe Export Preview"))
@@ -3347,7 +3415,8 @@ fn view_w14_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
                         .build(cx),
                     ),
             )
-            .child(col().w_full().h(190.0).child(ui::code_editor(
+            .child(ui::divider(t))
+            .child(col().w_full().h(190.0).shrink(0.0).child(ui::code_editor(
                 cx,
                 "code-review-triage-export-code",
                 export_editor,
@@ -3460,9 +3529,7 @@ fn view_w14_threat_model(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM);
+        .scroll_y();
 
     if let Some(report) = &st.threat_report {
         let mermaid_copy = report.mermaid_dfd.clone();
@@ -3470,6 +3537,8 @@ fn view_w14_threat_model(app: &App, cx: &Cx, size: Size) -> El<App> {
 
         report_scroll = report_scroll.child(
             wrap_row()
+                .w_full()
+                .pad_xy(tk.inset, space::SM)
                 .gap(space::SM)
                 .align(Align::Center)
                 .child(
@@ -3479,7 +3548,7 @@ fn view_w14_threat_model(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .child(ui::tag(
                     cx,
                     format!("{} STRIDE", report.stride_checklist.len()),
-                    Tone::Accent,
+                    Tone::Neutral,
                 ))
                 .child(ui::tag(
                     cx,
@@ -3516,26 +3585,38 @@ fn view_w14_threat_model(app: &App, cx: &Cx, size: Size) -> El<App> {
                 ),
         );
 
+        report_scroll = report_scroll.child(ui::divider(t));
         match st.threat_preview_mode {
             ThreatPreviewMode::Checklist => {
+                let heading = |words: String| {
+                    row()
+                        .w_full()
+                        .pad_xy(tk.inset, space::SM)
+                        .child(ui::text::body_strong(t, words))
+                };
                 if !report.atlas_checklist.is_empty() {
-                    report_scroll = report_scroll.child(ui::text::body_strong(
-                        t,
-                        format!(
+                    report_scroll = report_scroll
+                        .child(heading(format!(
                             "MITRE ATLAS AI/LLM Threats ({})",
                             report.atlas_checklist.len()
-                        ),
-                    ));
+                        )))
+                        .child(ui::divider(t));
                     for (idx, item) in report.atlas_checklist.iter().enumerate() {
-                        report_scroll = report_scroll.child(view_atlas_card(cx, idx, item));
+                        report_scroll = report_scroll
+                            .child(view_atlas_card(cx, idx, item))
+                            .child(ui::divider(t));
                     }
                 }
-                report_scroll = report_scroll.child(ui::text::body_strong(
-                    t,
-                    format!("STRIDE Threats ({})", report.stride_checklist.len()),
-                ));
+                report_scroll = report_scroll
+                    .child(heading(format!(
+                        "STRIDE Threats ({})",
+                        report.stride_checklist.len()
+                    )))
+                    .child(ui::divider(t));
                 for (idx, item) in report.stride_checklist.iter().enumerate() {
-                    report_scroll = report_scroll.child(view_stride_card(cx, idx, item));
+                    report_scroll = report_scroll
+                        .child(view_stride_card(cx, idx, item))
+                        .child(ui::divider(t));
                 }
             }
             ThreatPreviewMode::Mermaid => {
@@ -3547,12 +3628,13 @@ fn view_w14_threat_model(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .language("text")
                 .read_only(true)
                 .min_height(260.0);
-                report_scroll =
-                    report_scroll.child(col().w_full().h(320.0).child(ui::code_editor(
+                report_scroll = report_scroll.child(
+                    col().w_full().h(320.0).shrink(0.0).child(ui::code_editor(
                         cx,
                         "code-review-mermaid-code",
                         editor,
-                    )));
+                    )),
+                );
             }
             ThreatPreviewMode::Markdown => {
                 let editor = CodeEditor::new(
@@ -3563,12 +3645,13 @@ fn view_w14_threat_model(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .language("markdown")
                 .read_only(true)
                 .min_height(260.0);
-                report_scroll =
-                    report_scroll.child(col().w_full().h(320.0).child(ui::code_editor(
+                report_scroll = report_scroll.child(
+                    col().w_full().h(320.0).shrink(0.0).child(ui::code_editor(
                         cx,
                         "code-review-threat-md-code",
                         editor,
-                    )));
+                    )),
+                );
             }
         }
     } else {
@@ -3604,14 +3687,7 @@ fn view_w14_threat_model(app: &App, cx: &Cx, size: Size) -> El<App> {
 
 fn view_stride_card(cx: &Cx, idx: usize, item: &StrideThreatItem) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
-    col()
-        .key(format!("code-review-stride-{idx}"))
-        .w_full()
-        .pad_xy(space::MD, space::SM)
-        .gap(space::XS)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
+    result_row(t, format!("code-review-stride-{idx}"))
         .child(
             wrap_row()
                 .gap(space::XS)
@@ -3623,25 +3699,26 @@ fn view_stride_card(cx: &Cx, idx: usize, item: &StrideThreatItem) -> El<App> {
                         item.category.code(),
                         item.category.display_name()
                     ),
-                    Tone::Accent,
+                    Tone::Neutral,
                 ))
                 .child(ui::tag(
                     cx,
-                    item.severity.as_str().to_uppercase(),
+                    sentence_case(item.severity.as_str()),
                     threat_severity_tone(item.severity),
                 ))
                 .child(ui::tag(cx, item.target_id.clone(), Tone::Neutral))
                 .children(
                     item.crosses_trust_boundary
-                        .then(|| ui::tag(cx, "Trust Boundary", Tone::Warning)),
+                        .then(|| ui::tag(cx, "Trust boundary", Tone::Warning)),
                 ),
         )
         .child(
             ui::text::body_strong(t, item.title.as_str())
                 .min_w(0.0)
+                .align_self(Align::Start)
                 .tooltip(item.title.clone()),
         )
-        .child(ui::text::body(t, item.rationale.as_str()))
+        .child(ui::text::body(t, item.rationale.as_str()).align_self(Align::Start))
         .child(
             ui::text::caption(t, format!("Mitigation: {}", item.mitigation))
                 .min_w(0.0)
@@ -3651,14 +3728,7 @@ fn view_stride_card(cx: &Cx, idx: usize, item: &StrideThreatItem) -> El<App> {
 
 fn view_atlas_card(cx: &Cx, idx: usize, item: &AtlasThreatItem) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
-    col()
-        .key(format!("code-review-atlas-{idx}"))
-        .w_full()
-        .pad_xy(space::MD, space::SM)
-        .gap(space::XS)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
+    result_row(t, format!("code-review-atlas-{idx}"))
         .child(
             wrap_row()
                 .gap(space::XS)
@@ -3666,7 +3736,7 @@ fn view_atlas_card(cx: &Cx, idx: usize, item: &AtlasThreatItem) -> El<App> {
                 .child(ui::tag(cx, item.technique_id.clone(), Tone::Warning))
                 .child(ui::tag(
                     cx,
-                    item.severity.as_str().to_uppercase(),
+                    sentence_case(item.severity.as_str()),
                     threat_severity_tone(item.severity),
                 ))
                 .child(ui::tag(cx, item.component_id.clone(), Tone::Neutral)),
@@ -3675,9 +3745,10 @@ fn view_atlas_card(cx: &Cx, idx: usize, item: &AtlasThreatItem) -> El<App> {
             let atlas_title = format!("{} — {}", item.technique_name, item.title);
             ui::text::body_strong(t, atlas_title.as_str())
                 .min_w(0.0)
+                .align_self(Align::Start)
                 .tooltip(atlas_title)
         })
-        .child(ui::text::body(t, item.rationale.as_str()))
+        .child(ui::text::body(t, item.rationale.as_str()).align_self(Align::Start))
         .child(
             ui::text::caption(t, format!("Mitigation: {}", item.mitigation))
                 .min_w(0.0)
@@ -3917,6 +3988,66 @@ pub async fn get_order(db: &Db, order_id: &str) {
         assert!(report.mermaid_dfd.contains("TRUST-BOUNDARY"));
         assert!(report.summary_markdown.contains("STRIDE"));
         assert!(report.summary_markdown.contains("MITRE ATLAS"));
+        Ok(())
+    }
+
+    #[test]
+    fn annotation_line_range_rejects_a_garbled_end_instead_of_guessing() {
+        assert_eq!(parse_line_range("25", ""), Ok((25, 25)));
+        assert_eq!(parse_line_range(" 25 ", "26"), Ok((25, 26)));
+        assert!(parse_line_range("25", "2x6").is_err());
+        assert!(parse_line_range("0", "3").is_err());
+        assert!(parse_line_range("9", "3").is_err());
+        assert!(parse_line_range("", "3").is_err());
+    }
+
+    #[test]
+    fn capped_lists_say_how_many_rows_they_draw() {
+        assert_eq!(shown_caption(12, MAX_FILE_ROWS), "12 shown");
+        assert_eq!(shown_caption(500, MAX_FILE_ROWS), "250 of 500 shown");
+        assert_eq!(sentence_case("CRITICAL"), "Critical");
+        assert_eq!(sentence_case("high"), "High");
+        assert_eq!(sentence_case(""), "");
+    }
+
+    #[test]
+    fn variant_sweep_runs_the_rule_the_form_describes() -> Result<(), Box<dyn std::error::Error>> {
+        let ws = tempfile::tempdir()?;
+        let repo = create_sample_repo()?;
+        let mut app = App::new(ws.path(), true);
+        app.code_review.repo_path = repo.path().display().to_string();
+        generate_opengrep_rule_action(&mut app);
+        let first = app.code_review.generated_rule.clone().ok_or("no rule")?;
+        app.code_review.sweep_report = Some(sweep_repo_variants(
+            &ConfinedRepo::open(repo.path())?,
+            &first,
+        )?);
+
+        app.code_review.variant_finding_id = "F-SQLI-777".to_string();
+        run_variant_sweep_action(&mut app);
+        let swept = app.code_review.generated_rule.clone().ok_or("no rule")?;
+        assert!(
+            swept.yaml.contains("F-SQLI-777"),
+            "sweep must use the edited finding, got: {}",
+            swept.rule_id
+        );
+        assert!(
+            app.code_review.sweep_report.is_none(),
+            "the report of the old rule must not stay under the new one"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_diff_parse_drops_the_previous_result() -> Result<(), std::io::Error> {
+        let ws = tempfile::tempdir()?;
+        let mut app = App::new(ws.path(), true);
+        assert!(app.code_review.parsed_diff.is_some());
+        app.code_review.diff_input = "+".repeat(penta_core::MAX_DIFF_BYTES + 1);
+        parse_diff_action(&mut app);
+        assert!(app.code_review.diff_error.is_some());
+        assert!(app.code_review.parsed_diff.is_none());
+        assert!(app.code_review.diff_hotspots.is_empty());
         Ok(())
     }
 

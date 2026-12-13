@@ -245,7 +245,8 @@ impl Select {
         col()
             .shrink(0.0)
             .min_w(0.0)
-            .max_w(self.max_w)
+            // `max_w` is given at the 13 px scale; a larger UI font size widens it with the words.
+            .max_w(self.max_w * (t.text.sm.size / super::tokens::BODY_SIZE).max(1.0))
             .align(Align::Stretch)
             .child(kit.build(cx).h(tk.control_h).min_w(0.0))
             .child(sizer)

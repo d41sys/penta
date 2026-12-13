@@ -207,8 +207,9 @@ pub struct State {
     decoy_x_text: String,
     decoy_y_text: String,
     verdict: Option<FramingVerdict>,
-    // Hand edits of generated HTML survive until inputs change or Regenerate is pressed.
-    edited_html: Option<String>,
+    // Hand edits of each tab's generated HTML (CSRF, Clickjacking) survive a tab switch, until
+    // that tab's inputs change or Regenerate is pressed.
+    edited_html: [Option<String>; 2],
     launching: bool,
 }
 
@@ -251,7 +252,7 @@ impl Default for State {
             decoy_y_text: cj.decoy_y.to_string(),
             clickjack: cj,
             verdict: None,
-            edited_html: None,
+            edited_html: [None, None],
             launching: false,
         }
     }
@@ -297,9 +298,23 @@ impl State {
         }
     }
 
+    fn tab_slot(&self) -> usize {
+        usize::from(self.tab == PocTab::Clickjack)
+    }
+
+    /// The current tab's hand edit, if any.
+    fn edit(&self) -> Option<&String> {
+        self.edited_html[self.tab_slot()].as_ref()
+    }
+
+    fn set_edit(&mut self, html: Option<String>) {
+        let slot = self.tab_slot();
+        self.edited_html[slot] = html;
+    }
+
     fn effective_html(&self) -> String {
-        self.edited_html
-            .clone()
+        self.edit()
+            .cloned()
             .unwrap_or_else(|| self.generated_html())
     }
 
@@ -540,7 +555,13 @@ fn guess_scheme(host: &str) -> &'static str {
     if host.ends_with(":443") {
         return "https";
     }
-    let host_no_port = host.split(':').next().unwrap_or(host);
+    // An IPv6 literal keeps its colons inside the brackets: "[::1]:3000" is host "[::1]".
+    let host_no_port = match host.strip_prefix('[') {
+        Some(rest) => rest
+            .split_once(']')
+            .map_or(host, |(inner, _)| &host[..inner.len() + 2]),
+        None => host.split(':').next().unwrap_or(host),
+    };
     if host.ends_with(":80")
         || host_no_port.eq_ignore_ascii_case("localhost")
         || host_no_port == "127.0.0.1"
@@ -778,7 +799,13 @@ fn parse_multipart_fields(body: &str, content_type: &str) -> Vec<(String, String
         };
         let head = &part[..sep_pos];
         let lower = head.to_ascii_lowercase();
-        let Some(name_start) = lower.find("name=\"") else {
+        // `name="` as its own parameter, not the tail of `filename="`.
+        let Some(name_start) = lower.match_indices("name=\"").map(|(i, _)| i).find(|&i| {
+            lower[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c == ';' || c.is_ascii_whitespace())
+        }) else {
             continue;
         };
         let after = &head[name_start + 6..];
@@ -862,6 +889,26 @@ pub fn build_csrf_poc(request: &CsrfRequest, options: &CsrfOptions) -> Result<Cs
             "HTML forms can't send {method}; using fetch instead."
         ));
         technique = CsrfTechnique::Fetch;
+    }
+
+    // A GET form drops the action's query and ignores enctype: only URL-encoded fields carry
+    // the query parameters across.
+    if method == "GET"
+        && matches!(
+            technique,
+            CsrfTechnique::FormTextPlain | CsrfTechnique::FormMultipart
+        )
+    {
+        notes.push(
+            "A GET form sends its fields as the query string and ignores the encoding; using a URL-encoded form instead.".to_string(),
+        );
+        technique = CsrfTechnique::FormUrlencoded;
+    }
+
+    if !options.auto_submit && !options.include_submit_button {
+        notes.push(
+            "Neither auto-submit nor a submit button is on, so the page has nothing that sends the request.".to_string(),
+        );
     }
 
     if header_ci(&request.headers, "authorization").is_some() {
@@ -1067,7 +1114,8 @@ fn build_form_html(
     lines.push("    </form>".to_string());
     if auto_submit {
         lines.push("    <script>".to_string());
-        lines.push("      document.forms[0].submit();".to_string());
+        // The prototype's submit: a field named "submit" shadows `form.submit`.
+        lines.push("      HTMLFormElement.prototype.submit.call(document.forms[0]);".to_string());
         lines.push("    </script>".to_string());
     }
     lines.join("\n")
@@ -1236,7 +1284,8 @@ fn apply_traffic_detail(app: &mut App, detail: Detail) {
         HeaderList::from_json(&detail.record.response_headers_json).unwrap_or_default();
     let verdict = (!response_headers.is_empty()).then(|| framing_verdict(&response_headers));
 
-    app.poc.edited_html = None;
+    // The exchange feeds both tabs: neither keeps a hand edit of the old request.
+    app.poc.edited_html = [None, None];
     app.poc.raw_text = detail.request_text.clone();
     app.poc.target_url = url.clone();
     app.poc.method_idx = method_index(&detail.record.method);
@@ -1353,7 +1402,6 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
             } else {
                 PocTab::Csrf
             };
-            app.poc.edited_html = None;
             app.poc.open = None;
         })
         .fold(size, p.open == Some(Open::Tab), opener(Open::Tab))
@@ -1399,9 +1447,9 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
 
     let regen_btn = ui::button(cx, "poc-regenerate", "Regenerate", Kind::Ghost)
         .icon(Builtin::Refresh)
-        .disabled(p.edited_html.is_none())
+        .disabled(p.edit().is_none())
         .on_press(|app: &mut App, _| {
-            app.poc.edited_html = None;
+            app.poc.set_edit(None);
             app.toast(Tone::Neutral, "Regenerated PoC HTML from current inputs.");
         })
         .build(cx);
@@ -1436,9 +1484,9 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
             Item::new(regen_btn, button_w(&tk, "Regenerate", true)).fold(
                 1,
                 MenuOption::new("Regenerate HTML")
-                    .disabled(p.edited_html.is_none())
+                    .disabled(p.edit().is_none())
                     .on_press(|app: &mut App, _| {
-                        app.poc.edited_html = None;
+                        app.poc.set_edit(None);
                     }),
             ),
         )
@@ -1486,7 +1534,7 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                     CsrfInputMode::Raw => app.poc.sync_raw_from_structured(),
                 }
                 app.poc.input_mode = next;
-                app.poc.edited_html = None;
+                app.poc.set_edit(None);
             }
             app.poc.open = None;
         })
@@ -1515,7 +1563,7 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                     .min_height(160.0)
                     .on_change(|app: &mut App, _, val| {
                         app.poc.raw_text = val;
-                        app.poc.edited_html = None;
+                        app.poc.set_edit(None);
                     })
                     .build(cx),
             ));
@@ -1531,7 +1579,7 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                     .on_open(opener(Open::Method))
                     .on_choose(|app: &mut App, idx| {
                         app.poc.method_idx = idx;
-                        app.poc.edited_html = None;
+                        app.poc.set_edit(None);
                         app.poc.open = None;
                     })
                     .max_w(120.0)
@@ -1545,7 +1593,7 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                     .placeholder("https://app.example.test/account/email")
                     .on_change(|app: &mut App, _, val| {
                         app.poc.target_url = val;
-                        app.poc.edited_html = None;
+                        app.poc.set_edit(None);
                     })
                     .build(cx),
             );
@@ -1566,7 +1614,7 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                     .min_height(84.0)
                     .on_change(|app: &mut App, _, val| {
                         app.poc.headers_text = val;
-                        app.poc.edited_html = None;
+                        app.poc.set_edit(None);
                     })
                     .build(cx),
             );
@@ -1578,7 +1626,7 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                     .min_height(84.0)
                     .on_change(|app: &mut App, _, val| {
                         app.poc.body_text = val;
-                        app.poc.edited_html = None;
+                        app.poc.set_edit(None);
                     })
                     .build(cx),
             );
@@ -1596,7 +1644,7 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
             .on_open(opener(Open::Technique))
             .on_choose(|app: &mut App, idx| {
                 app.poc.csrf_opts.technique = CsrfTechnique::from_index(idx);
-                app.poc.edited_html = None;
+                app.poc.set_edit(None);
                 app.poc.open = None;
             })
             .build(cx),
@@ -1610,7 +1658,7 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
             .placeholder("CSRF PoC")
             .on_change(|app: &mut App, _, val| {
                 app.poc.csrf_opts.page_title = val;
-                app.poc.edited_html = None;
+                app.poc.set_edit(None);
             })
             .build(cx),
     );
@@ -1626,7 +1674,7 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
             )
             .on_change(|app: &mut App, _, on| {
                 app.poc.csrf_opts.auto_submit = on;
-                app.poc.edited_html = None;
+                app.poc.set_edit(None);
             })
             .build(cx),
         )
@@ -1639,7 +1687,7 @@ fn csrf_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
             )
             .on_change(|app: &mut App, _, on| {
                 app.poc.csrf_opts.include_submit_button = on;
-                app.poc.edited_html = None;
+                app.poc.set_edit(None);
             })
             .build(cx),
         );
@@ -1697,7 +1745,7 @@ fn clickjack_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
             .placeholder("https://app.example.test/settings")
             .on_change(|app: &mut App, _, val| {
                 app.poc.clickjack.target_url = val;
-                app.poc.edited_html = None;
+                app.poc.set_edit(None);
             })
             .build(cx),
     ));
@@ -1743,7 +1791,7 @@ fn clickjack_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
             let clamped = app.poc.opacity_slider.value().clamp(0.0, 1.0);
             app.poc.clickjack.opacity = clamped;
             app.poc.opacity_text = format!("{clamped:.2}");
-            app.poc.edited_html = None;
+            app.poc.set_edit(None);
         })
         .build(cx);
 
@@ -1756,7 +1804,7 @@ fn clickjack_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                 let clamped = parsed.clamp(0.0, 1.0);
                 app.poc.clickjack.opacity = clamped;
                 app.poc.opacity_slider.set(clamped);
-                app.poc.edited_html = None;
+                app.poc.set_edit(None);
             }
         })
         .build(cx);
@@ -1785,7 +1833,7 @@ fn clickjack_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                 app.poc.width_text = val.clone();
                 if let Ok(n) = val.trim().parse::<u32>() {
                     app.poc.clickjack.width = n.min(4000);
-                    app.poc.edited_html = None;
+                    app.poc.set_edit(None);
                 }
             })
             .build(cx),
@@ -1798,7 +1846,7 @@ fn clickjack_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                 app.poc.height_text = val.clone();
                 if let Ok(n) = val.trim().parse::<u32>() {
                     app.poc.clickjack.height = n.min(4000);
-                    app.poc.edited_html = None;
+                    app.poc.set_edit(None);
                 }
             })
             .build(cx),
@@ -1813,7 +1861,7 @@ fn clickjack_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                 app.poc.decoy_x_text = val.clone();
                 if let Ok(n) = val.trim().parse::<u32>() {
                     app.poc.clickjack.decoy_x = n.min(4000);
-                    app.poc.edited_html = None;
+                    app.poc.set_edit(None);
                 }
             })
             .build(cx),
@@ -1826,7 +1874,7 @@ fn clickjack_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
                 app.poc.decoy_y_text = val.clone();
                 if let Ok(n) = val.trim().parse::<u32>() {
                     app.poc.clickjack.decoy_y = n.min(4000);
-                    app.poc.edited_html = None;
+                    app.poc.set_edit(None);
                 }
             })
             .build(cx),
@@ -1840,7 +1888,7 @@ fn clickjack_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
             .placeholder("Click here")
             .on_change(|app: &mut App, _, val| {
                 app.poc.clickjack.decoy_text = val;
-                app.poc.edited_html = None;
+                app.poc.set_edit(None);
             })
             .build(cx),
     );
@@ -1851,7 +1899,7 @@ fn clickjack_config_pane(app: &App, size: Size, cx: &Cx) -> El<App> {
             .placeholder("Clickjacking PoC")
             .on_change(|app: &mut App, _, val| {
                 app.poc.clickjack.page_title = val;
-                app.poc.edited_html = None;
+                app.poc.set_edit(None);
             })
             .build(cx),
     );
@@ -1874,13 +1922,13 @@ fn preview_pane(app: &App, cx: &Cx) -> El<App> {
     let html = p.effective_html();
 
     let mut trailing = Vec::new();
-    if p.edited_html.is_some() {
+    if p.edit().is_some() {
         trailing.push(ui::tag(cx, "Edited", Tone::Warning));
     }
     let bytes_label = format!("{} B", html.len());
     trailing.push(ui::tag(cx, bytes_label, Tone::Neutral));
 
-    let body = if html.is_empty() && p.edited_html.is_none() {
+    let body = if html.is_empty() && p.edit().is_none() {
         let msg = match p.tab {
             PocTab::Csrf => {
                 "Paste an HTTP request, fill structured fields, or load a recent exchange from traffic."
@@ -1900,7 +1948,7 @@ fn preview_pane(app: &App, cx: &Cx) -> El<App> {
         let editor = CodeEditor::new("poc-html-editor", "Generated PoC HTML", html)
             .language("html")
             .on_change(|app: &mut App, _, next| {
-                app.poc.edited_html = Some(next);
+                app.poc.set_edit(Some(next));
             });
         ui::code_editor(cx, "poc-html-editor", editor)
     };
@@ -1973,8 +2021,106 @@ mod tests {
             poc.html
                 .contains("value=\"&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;\"")
         );
-        assert!(poc.html.contains("document.forms[0].submit();"));
+        assert!(
+            poc.html
+                .contains("HTMLFormElement.prototype.submit.call(document.forms[0]);")
+        );
         assert!(poc.html.contains("type=\"submit\""));
+    }
+
+    #[test]
+    fn auto_submit_survives_a_field_named_submit() {
+        let req = request_from_raw(
+            "POST /x HTTP/1.1\nHost: a.example\n\
+             Content-Type: application/x-www-form-urlencoded\n\nsubmit=1&email=x",
+        )
+        .unwrap();
+        let opts = CsrfOptions {
+            technique: CsrfTechnique::Auto,
+            auto_submit: true,
+            include_submit_button: false,
+            page_title: "PoC".to_string(),
+        };
+        let html = build_csrf_poc(&req, &opts).unwrap().html;
+        assert!(html.contains("name=\"submit\" value=\"1\""));
+        // `document.forms[0].submit` is that input here, not the form's method.
+        assert!(!html.contains("document.forms[0].submit()"));
+        assert!(html.contains("HTMLFormElement.prototype.submit.call(document.forms[0]);"));
+    }
+
+    #[test]
+    fn a_get_form_keeps_its_query_whatever_encoding_was_chosen() {
+        let req = CsrfRequest {
+            method: "GET".to_string(),
+            url: "https://a.example/delete?id=7&confirm=yes".to_string(),
+            headers: Vec::new(),
+            body: String::new(),
+        };
+        for technique in [CsrfTechnique::FormTextPlain, CsrfTechnique::FormMultipart] {
+            let opts = CsrfOptions {
+                technique,
+                auto_submit: true,
+                include_submit_button: false,
+                page_title: "PoC".to_string(),
+            };
+            let poc = build_csrf_poc(&req, &opts).unwrap();
+            assert_eq!(poc.technique, CsrfTechnique::FormUrlencoded);
+            assert!(poc.html.contains("action=\"https://a.example/delete\""));
+            assert!(poc.html.contains("name=\"id\" value=\"7\""));
+            assert!(poc.html.contains("name=\"confirm\" value=\"yes\""));
+            assert!(!poc.html.contains("enctype"));
+            assert!(poc.notes.iter().any(|n| n.contains("GET form")));
+        }
+    }
+
+    #[test]
+    fn a_page_with_no_trigger_says_so() {
+        let req = request_from_raw("POST /x HTTP/1.1\nHost: a.example\n\na=1").unwrap();
+        let mut opts = CsrfOptions {
+            technique: CsrfTechnique::Auto,
+            auto_submit: false,
+            include_submit_button: false,
+            page_title: "PoC".to_string(),
+        };
+        let silent = |o: &CsrfOptions| {
+            build_csrf_poc(&req, o)
+                .unwrap()
+                .notes
+                .iter()
+                .any(|n| n.contains("nothing that sends"))
+        };
+        assert!(silent(&opts));
+        opts.include_submit_button = true;
+        assert!(!silent(&opts));
+    }
+
+    #[test]
+    fn bracketed_ipv6_loopback_is_plain_http() {
+        assert_eq!(guess_scheme("[::1]:3000"), "http");
+        assert_eq!(guess_scheme("[::1]"), "http");
+        assert_eq!(guess_scheme("[2001:db8::1]:8443"), "https");
+        assert_eq!(guess_scheme("127.0.0.1:8080"), "http");
+        assert_eq!(guess_scheme("app.example.test"), "https");
+    }
+
+    #[test]
+    fn multipart_name_is_not_read_from_filename() {
+        let body = "--B\r\n\
+                    Content-Disposition: form-data; filename=\"a.txt\"; name=\"upload\"\r\n\r\n\
+                    hello\r\n\
+                    --B--\r\n";
+        let fields = parse_multipart_fields(body, "multipart/form-data; boundary=B");
+        assert_eq!(fields, vec![("upload".to_string(), "hello".to_string())]);
+    }
+
+    #[test]
+    fn hand_edits_stay_with_their_tab() {
+        let mut state = State::default();
+        state.set_edit(Some("<p>csrf edit</p>".to_string()));
+        state.tab = PocTab::Clickjack;
+        assert_eq!(state.edit(), None);
+        state.tab = PocTab::Csrf;
+        assert_eq!(state.effective_html(), "<p>csrf edit</p>");
     }
 
     #[test]

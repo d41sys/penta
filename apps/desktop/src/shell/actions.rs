@@ -95,7 +95,7 @@ impl App {
 
     /// The top bar's Open browser (React's `handleOpenBrowser`).
     pub fn open_browser(&mut self) {
-        let Some(host) = self.host.clone() else {
+        let Some(host) = self.tool_host() else {
             return;
         };
         if self.shell.opening_browser {
@@ -123,7 +123,7 @@ impl App {
 
     /// CA certificate › Copy CA certificate (PEM).
     pub fn copy_ca(&mut self) {
-        let Some(host) = self.host.clone() else {
+        let Some(host) = self.tool_host() else {
             return;
         };
         self.spawn(host.proxy_settings(), |app, act, result| match result {
@@ -140,7 +140,7 @@ impl App {
 
     /// CA certificate › Show CA certificate in Finder.
     pub fn reveal_ca(&mut self) {
-        let Some(host) = self.host.clone() else {
+        let Some(host) = self.tool_host() else {
             return;
         };
         self.spawn(host.proxy_settings(), |app, act, result| match result {

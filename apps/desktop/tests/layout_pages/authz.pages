@@ -1,0 +1,94 @@
+== vault-role-open
+press authz-vault-store-role
+tick 100
+settle
+== identity
+press authz-vault-store-role:list:2
+press authz-add-identity
+focus authz-id-0-name:input
+type Low-privilege user with a name long enough to be cut in the matrix
+focus authz-id-0-cookie:input
+type sid=user_b_session; role=viewer
+focus authz-id-0-headers
+type Authorization: Bearer abc
+key Enter
+type not a header
+press authz-opt-unsafe
+tick 100
+settle
+== form-errors
+focus authz-similarity:input
+key a cmd
+type 2
+press authz-save-settings
+tick 100
+settle
+scroll-to-end authz-settings-scroll
+settle
+== saved
+focus authz-similarity:input
+key a cmd
+type 0.9
+focus authz-id-0-headers
+key a cmd
+type Authorization: Bearer abc
+press authz-opt-unauth
+press authz-save-settings
+tick 200
+settle
+== matrix-empty
+press authz-tab:0
+tick 100
+settle
+== run-out-of-scope
+press authz-run-batch
+tick 300
+settle
+== scope-set
+key , cmd
+tick 100
+settle
+press settings-nav-target
+tick 100
+settle
+focus settings-scope-allow:input
+type api.example
+tick 100
+press settings-scope-save
+tick 200
+settle
+key k cmd
+tick 100
+settle
+type Authorization
+tick 100
+key Enter
+tick 200
+settle
+== matrix-filled
+press authz-run-batch
+tick 500
+settle
+== row-selected
+press authz-matrix-row-1
+tick 300
+settle
+== request-side
+press authz-inspector-side:1
+tick 100
+settle
+== sort-open
+press authz-sort
+tick 100
+settle
+== filter-none
+press authz-sort:list:1
+press authz-filter-bypass
+tick 100
+settle
+== filter-search
+press authz-filter-all
+focus authz-search:input
+type products
+tick 100
+settle

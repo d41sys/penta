@@ -348,6 +348,18 @@ pub fn on_event(app: &mut App, act: &mut Act, ev: &WorkspaceEvent) {
     settings::on_event(app, act, ev);
 }
 
+/// The event bus dropped events before the UI read them: what the panes keep live from it is
+/// read again, so no row or count stays as the dropped events left it.
+pub fn on_lag(app: &mut App) {
+    history::on_lag(app);
+    logger::on_lag(app);
+    sitemap::on_lag(app);
+    intercept::refresh(app);
+    findings::on_lag(app);
+    dashboard::on_lag(app);
+    settings::on_lag(app);
+}
+
 /// A file panel answered; its tag starts with the key prefix of the pane that asked.
 pub fn on_file_choice(app: &mut App, act: &mut Act, choice: &FileChoice) {
     if choice.tag.starts_with("settings-") {

@@ -6,7 +6,7 @@
 //! tails new rows by id, and a captured or failed one re-reads its row in place.
 
 mod actions;
-mod detail;
+pub mod detail;
 mod filter;
 mod grid;
 mod host;
@@ -24,11 +24,12 @@ use penta_core::{EventKind, WorkspaceEvent};
 use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Cx, El, KeyEvent, col, row};
 
-pub use actions::open_message_menu;
+pub use actions::{apply_expression, open_message_menu};
 use detail::Mode;
+pub use filter::expression_error;
 use filter::{FilterPreset, HistoryFilter, SavedExpression};
 use grid::{GridRow, Rows};
-use host::HistoryDetail;
+pub use host::HistoryDetail;
 
 use crate::App;
 use crate::panes::Pane;
@@ -229,6 +230,52 @@ impl State {
         self.filter.to_native()
     }
 
+    /// A row that left the window (a new query, a re-read it no longer matches) is no longer
+    /// chosen: the detail and the actions follow only rows the grid shows.
+    fn keep_loaded_choice(&mut self) {
+        let loaded: HashSet<i64> = self.rows.iter().map(|r| r.data.record.id).collect();
+        self.grid.keep(|id| loaded.contains(&id));
+    }
+
+    /// The first page of a new query. The query ran with the expression in force, so the
+    /// reason under the field stays while the field holds a different one that does not parse.
+    fn reloaded(&mut self, res: TrafficQueryResult) {
+        self.loaded = true;
+        let draft = self.httpql_draft.trim();
+        self.httpql_error = if draft == self.filter.expression {
+            None
+        } else {
+            filter::expression_error(draft)
+        };
+        self.total = res.total;
+        self.rows = self.wrap_all(res.rows);
+        self.keep_loaded_choice();
+    }
+
+    /// The loaded window read again in a non-id order. A chosen row missing from it is gone
+    /// when the window holds every matching row; otherwise new rows may only have pushed it
+    /// past the edge, so it stays chosen and is returned for the store to confirm.
+    fn reread_window(&mut self, res: TrafficQueryResult) -> Vec<i64> {
+        self.rows = self.wrap_all(res.rows);
+        self.total = res.total;
+        let loaded: HashSet<i64> = self.rows.iter().map(|r| r.data.record.id).collect();
+        let beyond: Vec<i64> = if self.total > self.rows.len() as u64 {
+            self.grid.ids().filter(|id| !loaded.contains(id)).collect()
+        } else {
+            Vec::new()
+        };
+        self.grid
+            .keep(|id| loaded.contains(&id) || beyond.contains(&id));
+        beyond
+    }
+
+    /// The store's answer for rows `asked` (re-read, or left past the window's edge): the
+    /// chosen ones it no longer returns (gone, or no longer matching) stop being chosen.
+    fn confirm_beyond_edge(&mut self, asked: &[i64], found: &[i64]) {
+        self.grid
+            .keep(|id| !asked.contains(&id) || found.contains(&id));
+    }
+
     fn newest_loaded_id(&self) -> i64 {
         self.rows
             .iter()
@@ -291,15 +338,7 @@ pub fn reload(app: &mut App) {
         }
         app.history.paging = false;
         match result {
-            Ok(res) => {
-                let h = &mut app.history;
-                h.loaded = true;
-                h.httpql_error = None;
-                h.total = res.total;
-                h.rows = h.wrap_all(res.rows);
-                let loaded: HashSet<i64> = h.rows.iter().map(|r| r.data.record.id).collect();
-                h.grid.keep(|id| loaded.contains(&id));
-            }
+            Ok(res) => app.history.reloaded(res),
             Err(e) => {
                 app.history.loaded = true;
                 query_failed(app, &e);
@@ -381,6 +420,20 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     pump(app);
 }
 
+/// The bus dropped events: read the new rows and every loaded row that still waits for its
+/// answer, through the same queue, so the selection and the loaded pages stay.
+pub fn on_lag(app: &mut App) {
+    let h = &mut app.history;
+    h.want_tail = true;
+    let pending = h
+        .rows
+        .iter()
+        .filter(|r| r.data.record.state == penta_core::TrafficState::Pending)
+        .map(|r| r.data.record.id);
+    h.want_settle.extend(pending);
+    pump(app);
+}
+
 /// Run the next live update when none is in flight; one at a time, like the React grid's queue.
 fn pump(app: &mut App) {
     let h = &mut app.history;
@@ -419,9 +472,10 @@ fn tail(app: &mut App) {
             if app.history.generation == generation
                 && let Ok(res) = result
             {
-                let h = &mut app.history;
-                h.rows = h.wrap_all(res.rows);
-                h.total = res.total;
+                let beyond = app.history.reread_window(res);
+                if !beyond.is_empty() {
+                    confirm_beyond_edge(app, beyond);
+                }
             }
             pump(app);
         });
@@ -452,6 +506,31 @@ fn tail(app: &mut App) {
             app.history.want_tail = true;
         }
         pump(app);
+    });
+}
+
+/// Ask the store whether chosen rows `ids`, which a window re-read left past its edge, still
+/// match the query; those it no longer returns stop being chosen.
+fn confirm_beyond_edge(app: &mut App, ids: Vec<i64>) {
+    let Some(host) = app.host.clone() else { return };
+    let h = &app.history;
+    let generation = h.generation;
+    let filter = TrafficQueryFilter {
+        ids: Some(ids.clone()),
+        ..h.query()
+    };
+    let page = TrafficPage {
+        offset: 0,
+        limit: ids.len(),
+    };
+    let fut = host.query_traffic(filter, h.filter.in_scope_only, h.sort, page);
+    app.spawn(fut, move |app, _, result| {
+        if app.history.generation == generation
+            && let Ok(res) = result
+        {
+            let found: Vec<i64> = res.rows.iter().map(|r| r.record.id).collect();
+            app.history.confirm_beyond_edge(&ids, &found);
+        }
     });
 }
 
@@ -507,7 +586,9 @@ fn settle(app: &mut App, ids: Vec<i64>) {
                 // A finish whose start this grid never saw is a new row: page it in by id.
                 h.want_tail = true;
             }
+            let found: Vec<i64> = res.rows.iter().map(|r| r.record.id).collect();
             upsert_rows(h, &ids, res.rows);
+            h.confirm_beyond_edge(&ids, &found);
             if let Some(id) = h.selected().filter(|id| ids.contains(id)) {
                 actions::load_detail(app, id);
             }
@@ -648,4 +729,88 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         pane = pane.child(overlay);
     }
     pane
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::actions::apply_expression;
+    use crate::App;
+    use crate::backend::workspace_catalog::create_workspace_dir;
+    use penta_core::store::TrafficQueryResult;
+
+    fn page(total: u64) -> TrafficQueryResult {
+        TrafficQueryResult {
+            rows: Vec::new(),
+            total,
+        }
+    }
+
+    #[test]
+    fn a_reload_keeps_the_reason_of_a_rejected_expression() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut app = App::new(&dir, true);
+        apply_expression(&mut app, "status >= 500");
+        apply_expression(&mut app, "stauts >= 500");
+        // A chip, a sort or a search reloads with the expression in force: the typo in the
+        // field keeps its reason.
+        app.history.reloaded(page(3));
+        assert!(app.history.httpql_error.is_some());
+
+        // The field back on the expression in force: nothing to flag.
+        app.history.httpql_draft = "status >= 500".to_string();
+        app.history.reloaded(page(3));
+        assert_eq!(app.history.httpql_error, None);
+    }
+
+    #[test]
+    fn a_selected_row_pushed_past_the_window_edge_stays_selected() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut app = App::new(&dir, true);
+        app.history.grid.select_only(7);
+
+        // The store holds more matching rows than the window: row 7 may sit just past the
+        // edge, so it stays chosen until the store says whether it still matches.
+        let beyond = app.history.reread_window(page(5));
+        assert_eq!(beyond, vec![7]);
+        assert_eq!(app.history.selected(), Some(7));
+        app.history.confirm_beyond_edge(&beyond, &[7]);
+        assert_eq!(app.history.selected(), Some(7));
+        app.history.confirm_beyond_edge(&beyond, &[]);
+        assert_eq!(app.history.selected(), None);
+
+        // A window that holds every matching row: a missing row is really gone.
+        app.history.grid.select_only(7);
+        assert!(app.history.reread_window(page(0)).is_empty());
+        assert_eq!(app.history.selected(), None);
+    }
+
+    #[test]
+    fn a_rejected_expression_keeps_the_filter_in_force() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut app = App::new(&dir, true);
+        apply_expression(&mut app, "status >= 500");
+        assert_eq!(app.history.filter.expression, "status >= 500");
+
+        // The typo stays in the field with its reason; rows, summary and the live updates keep
+        // querying with the last good expression.
+        apply_expression(&mut app, "stauts >= 500");
+        assert_eq!(app.history.httpql_draft, "stauts >= 500");
+        assert!(
+            app.history
+                .httpql_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("unknown field 'stauts' at column 1"))
+        );
+        assert_eq!(app.history.filter.expression, "status >= 500");
+        assert_eq!(app.history.filter.describe(), vec!["code: status >= 500"]);
+
+        // Clearing takes the reason away as well as the expression.
+        apply_expression(&mut app, "");
+        assert_eq!(app.history.httpql_error, None);
+        assert_eq!(app.history.filter.expression, "");
+    }
 }

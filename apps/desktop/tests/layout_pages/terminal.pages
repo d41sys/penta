@@ -1,0 +1,22 @@
+== second-shell
+press terminal-new-shell
+tick 500
+settle
+== echo
+focus terminal-console:input:input
+type echo hello
+key Enter
+tick 500
+settle
+== blocked
+focus terminal-console:input:input
+type rm -rf /
+key Enter
+tick 300
+settle
+== closed-all
+press terminal-close-tab
+tick 100
+press terminal-close-tab
+tick 100
+settle

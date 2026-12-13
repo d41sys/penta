@@ -144,6 +144,8 @@ pub struct State {
     pub active_control: Option<Arc<AttackControl>>,
     pub status: Option<AttackStatus>,
     pub planned_for_run: usize,
+    /// Positions in the template, from [`template_positions`].
+    positions: usize,
     pub result_grep: GrepSettings,
     pub rows: Vec<IntruderRow>,
     pub filter_text: String,
@@ -198,6 +200,7 @@ impl Default for State {
             active_control: None,
             status: None,
             planned_for_run: 0,
+            positions: 0,
             result_grep: GrepSettings::default(),
             rows: Vec::new(),
             filter_text: String::new(),
@@ -222,8 +225,17 @@ impl State {
         )
     }
 
-    pub fn ensure_payload_sets(&mut self) {
-        let needed = set_count_for(self.mode, marker_count(&self.raw));
+    /// Positions the engine finds in the template, also while Target URL does not parse.
+    pub fn position_count(&self) -> usize {
+        self.positions
+    }
+
+    /// Payload sets the current mode needs for the template's positions.
+    pub fn set_count(&self) -> usize {
+        set_count_for(self.mode, self.position_count())
+    }
+
+    fn ensure_payload_sets(&mut self, needed: usize) {
         while self.payload_sets.len() < needed {
             self.payload_sets.push(EditablePayloadSet::new(&[]));
         }
@@ -233,7 +245,8 @@ impl State {
     }
 
     pub fn refresh_preview(&mut self) {
-        self.ensure_payload_sets();
+        self.positions = template_positions(self);
+        self.ensure_payload_sets(self.set_count());
         match build_attack(self) {
             Ok(attack) => {
                 self.build_error = None;
@@ -279,7 +292,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     } else {
         control_w(t, "Start attack", false)
     };
-    let positions = marker_count(&s.raw);
+    let positions = s.position_count();
     let planned = s.preview.as_ref().map_or(0, |p| p.planned_requests);
     let badge_text = format!("{positions} § · {planned} req");
     let badge_w = text_w(tk.text.label.size, &badge_text) + space::LG;
@@ -380,11 +393,6 @@ pub fn set_count_for(mode: IntruderMode, positions: usize) -> usize {
     }
 }
 
-/// Count complete `§...§` marker pairs in `text`.
-pub fn marker_count(text: &str) -> usize {
-    text.chars().filter(|&c| c == '§').count() / 2
-}
-
 /// Strip every `§` marker from `text`.
 pub fn clear_markers(text: &str) -> String {
     text.replace('§', "")
@@ -443,6 +451,7 @@ pub fn auto_markers(raw: &str) -> String {
     } else {
         (clean.as_str(), "", "")
     };
+    let eol = if head.contains("\r\n") { "\r\n" } else { "\n" };
 
     let mut lines: Vec<String> = head
         .split('\n')
@@ -500,35 +509,104 @@ pub fn auto_markers(raw: &str) -> String {
         body.to_string()
     };
 
-    format!("{}{sep}{marked_body}", lines.join("\n"))
+    format!("{}{sep}{marked_body}", lines.join(eol))
 }
 
+/// Mark the string, number and boolean values of a top-level JSON object where they stand, so
+/// the body keeps its key order, spacing and nested values.
 fn auto_mark_json_body(body: &str) -> String {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+    if !matches!(
+        serde_json::from_str::<serde_json::Value>(body),
+        Ok(serde_json::Value::Object(_))
+    ) {
         return body.to_string();
-    };
-    let Some(map) = val.as_object() else {
-        return body.to_string();
-    };
-    let mut parts = Vec::with_capacity(map.len());
-    for (k, v) in map {
-        let key_json = serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""));
-        let val_str = match v {
-            serde_json::Value::String(s) => {
-                let inner = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
-                if inner.len() >= 2 {
-                    format!("\"§{}§\"", &inner[1..inner.len() - 1])
-                } else {
-                    "\"§§\"".to_string()
-                }
-            }
-            serde_json::Value::Number(n) => format!("§{n}§"),
-            serde_json::Value::Bool(b) => format!("§{b}§"),
-            other => other.to_string(),
-        };
-        parts.push(format!("{key_json}:{val_str}"));
     }
-    format!("{{{}}}", parts.join(","))
+    let b = body.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    // The index just past the string that opens at `i`.
+    let string_end = |mut i: usize| {
+        i += 1;
+        while let Some(&c) = b.get(i) {
+            i += match c {
+                b'\\' => 2,
+                b'"' => return i + 1,
+                _ => 1,
+            };
+        }
+        i
+    };
+    let mut out = String::with_capacity(body.len() + 16);
+    let mut last = 0;
+    let mut i = skip_ws(0) + 1;
+    loop {
+        i = skip_ws(i);
+        if b.get(i) != Some(&b'"') {
+            break;
+        }
+        i = skip_ws(string_end(i));
+        i = skip_ws(i + 1);
+        let start = i;
+        let (end, quoted) = match b.get(i) {
+            Some(b'"') => (string_end(i), true),
+            Some(b'{' | b'[') => {
+                let mut depth = 0usize;
+                loop {
+                    match b.get(i) {
+                        Some(b'"') => {
+                            i = string_end(i);
+                            continue;
+                        }
+                        Some(b'{' | b'[') => depth += 1,
+                        Some(b'}' | b']') => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        None => break,
+                        Some(_) => {}
+                    }
+                    i += 1;
+                }
+                i += 1;
+                i = skip_ws(i);
+                i += usize::from(b.get(i) == Some(&b','));
+                continue;
+            }
+            _ => {
+                while b
+                    .get(i)
+                    .is_some_and(|c| !matches!(c, b',' | b'}') && !c.is_ascii_whitespace())
+                {
+                    i += 1;
+                }
+                (i, false)
+            }
+        };
+        let value = &body[start..end];
+        if quoted {
+            out.push_str(&body[last..=start]);
+            out.push('§');
+            out.push_str(&body[start + 1..end - 1]);
+            out.push_str("§\"");
+            last = end;
+        } else if value != "null" {
+            out.push_str(&body[last..start]);
+            out.push('§');
+            out.push_str(value);
+            out.push('§');
+            last = end;
+        }
+        i = skip_ws(end);
+        i += usize::from(b.get(i) == Some(&b','));
+    }
+    out.push_str(&body[last..]);
+    out
 }
 
 fn parse_target_origin(raw: &str) -> Result<String, String> {
@@ -552,11 +630,42 @@ pub fn parse_throttle_list(raw: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Build a `penta_proxy::IntruderAttack` from the current pane state.
-pub fn build_attack(state: &State) -> Result<IntruderAttack, String> {
-    let origin = parse_target_origin(&state.target)?;
+/// Stands in for Target URL while it does not parse, so positions can still be counted. Never
+/// sent: an attack is only built from a target that parses.
+const PLACEHOLDER_ORIGIN: &str = "http://target.invalid";
+
+/// Positions in the template as the engine reads them (per field, Host dropped), whatever
+/// state Target URL is in. With a target that parses this is the attack's own count.
+fn template_positions(state: &State) -> usize {
+    let origin = parse_target_origin(&state.target).ok();
+    let origin = origin.as_deref().unwrap_or(PLACEHOLDER_ORIGIN);
+    request_config(state, origin, true).map_or(0, |request| engine_positions(&request))
+}
+
+/// Positions the engine finds in `request`: per field, so a `§` left open in one header or a
+/// marker in a dropped header (Host) is not counted.
+fn engine_positions(request: &IntruderConfig) -> usize {
+    preview_intruder_attack(&IntruderAttack {
+        request: request.clone(),
+        payload_sets: Vec::new(),
+        grep: GrepSettings::default(),
+        pool: ResourcePool::default(),
+        send_baseline: false,
+    })
+    .positions
+    .len()
+}
+
+/// The attack's request from the raw template, sent to `origin`. An absolute-form request line
+/// is refused unless `allow_absolute`, which reads its URL as the URL template (for counting).
+fn request_config(
+    state: &State,
+    origin: &str,
+    allow_absolute: bool,
+) -> Result<IntruderConfig, String> {
     let parsed = parse_request(&state.raw)?;
-    if parsed.target.starts_with("http://") || parsed.target.starts_with("https://") {
+    let absolute = parsed.target.starts_with("http://") || parsed.target.starts_with("https://");
+    if absolute && !allow_absolute {
         return Err(
             "Use an origin-form path (GET /path HTTP/1.1); set the host in Target URL.".to_string(),
         );
@@ -572,12 +681,29 @@ pub fn build_attack(state: &State) -> Result<IntruderAttack, String> {
         }
         headers.push(name, val);
     }
-    let path = if parsed.target.starts_with('/') {
+    let url_template = if absolute {
         parsed.target
+    } else if parsed.target.starts_with('/') {
+        format!("{origin}{}", parsed.target)
     } else {
-        format!("/{}", parsed.target)
+        format!("{origin}/{}", parsed.target)
     };
-    let needed = set_count_for(state.mode, marker_count(&state.raw));
+    Ok(IntruderConfig {
+        method: parsed.method,
+        url_template,
+        headers,
+        body_template: parsed.body,
+        mode: state.mode,
+        payload_lists: Vec::new(),
+        max_requests: state.max_requests.clamp(1, MAX_INTRUDER_REQUESTS),
+    })
+}
+
+/// Build a `penta_proxy::IntruderAttack` from the current pane state.
+pub fn build_attack(state: &State) -> Result<IntruderAttack, String> {
+    let origin = parse_target_origin(&state.target)?;
+    let request = request_config(state, &origin, false)?;
+    let needed = set_count_for(state.mode, engine_positions(&request));
     let payload_sets: Vec<PayloadSet> = (0..needed)
         .map(|i| {
             let editable = state.payload_sets.get(i);
@@ -599,15 +725,7 @@ pub fn build_attack(state: &State) -> Result<IntruderAttack, String> {
     pool.concurrency = pool.concurrency.clamp(1, MAX_INTRUDER_CONCURRENCY);
 
     Ok(IntruderAttack {
-        request: IntruderConfig {
-            method: parsed.method,
-            url_template: format!("{origin}{path}"),
-            headers,
-            body_template: parsed.body,
-            mode: state.mode,
-            payload_lists: Vec::new(),
-            max_requests: state.max_requests.clamp(1, MAX_INTRUDER_REQUESTS),
-        },
+        request,
         payload_sets,
         grep,
         pool,
@@ -748,10 +866,109 @@ pub(super) fn data(ink: &grid::Ink, s: impl Into<String>, color: weft::Color) ->
 mod tests {
     use super::*;
 
+    fn marker_count(text: &str) -> usize {
+        text.matches('§').count() / 2
+    }
+
+    fn state_with(raw: &str, mode: IntruderMode) -> State {
+        let mut s = State {
+            raw: raw.to_string(),
+            mode,
+            ..State::default()
+        };
+        s.refresh_preview();
+        s
+    }
+
+    #[test]
+    fn positions_are_counted_per_field_as_the_engine_reads_them() {
+        // A `§` left open in the path and one in a header pair up across lines in the text, but
+        // the engine reads each field alone: one position, so Pitchfork needs one set.
+        let s = state_with(
+            "GET /a/§1§/§b HTTP/1.1\nHost: 127.0.0.1:3000\nX-T: c§\n\n",
+            IntruderMode::Pitchfork,
+        );
+        assert_eq!(s.position_count(), 1);
+        assert_eq!(s.set_count(), 1);
+
+        // A marker in Host, which the attack drops, is no position either.
+        let s = state_with("GET /a HTTP/1.1\nHost: §h§\n\n", IntruderMode::ClusterBomb);
+        assert_eq!(s.position_count(), 0);
+
+        // Multi-byte text around and inside markers.
+        let s = state_with(
+            "POST /é/§ünï§ HTTP/1.1\nHost: x\n\n{\"n\":\"§日本§\"}",
+            IntruderMode::ClusterBomb,
+        );
+        assert_eq!(s.preview.as_ref().unwrap().positions, vec!["ünï", "日本"]);
+        assert_eq!(s.set_count(), 2);
+        assert_eq!(s.payload_sets.len(), 2);
+    }
+
+    #[test]
+    fn positions_and_sets_hold_while_the_target_does_not_parse() {
+        let raw = "GET /a/§1§?b=§2§ HTTP/1.1\nHost: x\n\n";
+        for target in ["", "127.0.0.1:3000", "http://"] {
+            let mut s = State {
+                raw: raw.to_string(),
+                target: target.to_string(),
+                mode: IntruderMode::Pitchfork,
+                ..State::default()
+            };
+            s.refresh_preview();
+            assert!(s.build_error.is_some(), "{target:?} should not build");
+            assert_eq!(s.position_count(), 2, "target {target:?}");
+            assert_eq!(s.set_count(), 2);
+            assert_eq!(s.payload_sets.len(), 2);
+        }
+        // An absolute-form request line is refused for the attack but still counted.
+        let s = state_with(
+            "GET http://h.test/§a§ HTTP/1.1\nHost: x\n\n",
+            IntruderMode::ClusterBomb,
+        );
+        assert!(s.build_error.is_some());
+        assert_eq!(s.position_count(), 1);
+        // Once it builds, the badge and the attack agree.
+        let s = state_with(raw, IntruderMode::Pitchfork);
+        let attack = build_attack(&s).unwrap();
+        assert_eq!(attack.payload_sets.len(), s.set_count());
+        assert_eq!(
+            s.preview.as_ref().unwrap().positions.len(),
+            s.position_count()
+        );
+    }
+
+    #[test]
+    fn auto_markers_keep_crlf_and_json_layout() {
+        assert_eq!(
+            auto_markers("GET /s?a=1&b HTTP/1.1\r\nHost: x\r\nCookie: k=v\r\n\r\n"),
+            "GET /s?a=§1§&b HTTP/1.1\r\nHost: x\r\nCookie: k=§v§\r\n\r\n"
+        );
+        let body = "{\n  \"zeta\": \"a\\\"b\",\n  \"alpha\": 7,\n  \"nested\": {\"x\": [1, \"]\"]},\n  \"ok\": true,\n  \"none\": null\n}";
+        let marked = auto_markers(&format!("POST /j HTTP/1.1\nHost: x\n\n{body}"));
+        assert_eq!(
+            marked.split_once("\n\n").unwrap().1,
+            "{\n  \"zeta\": \"§a\\\"b§\",\n  \"alpha\": §7§,\n  \"nested\": {\"x\": [1, \"]\"]},\n  \"ok\": §true§,\n  \"none\": null\n}"
+        );
+    }
+
+    #[test]
+    fn progress_counts_against_the_run_not_a_later_edit() {
+        let mut s = state_with(
+            "GET /api/§1§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
+            IntruderMode::Sniper,
+        );
+        s.status = Some(AttackStatus::Finished);
+        s.planned_for_run = 5;
+        s.payload_sets[0] = EditablePayloadSet::new(&["1"; 20]);
+        s.refresh_preview();
+        assert_eq!(s.preview.as_ref().unwrap().planned_requests, 20);
+        let (sent, planned, _) = results::run_progress(&s);
+        assert_eq!((sent, planned), (0, 5));
+    }
+
     #[test]
     fn marker_counting_insertion_clearing_and_auto_marking() {
-        assert_eq!(marker_count("GET /items/§1§?p=§2§ HTTP/1.1"), 2);
-        assert_eq!(marker_count("GET /items/§unpaired HTTP/1.1"), 0);
         assert_eq!(
             clear_markers("GET /items/§1§ HTTP/1.1"),
             "GET /items/1 HTTP/1.1"

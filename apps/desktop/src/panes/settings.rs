@@ -326,6 +326,13 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     }
 }
 
+/// The bus dropped events: the scope is read again unless the draft has edits.
+pub fn on_lag(app: &mut App) {
+    if app.scope.saved.is_some() && !app.scope.dirty() {
+        revert(app);
+    }
+}
+
 fn select_page(app: &mut App, page: Page) {
     app.scope.page = page;
     app.scope.nav_open = false;
@@ -423,6 +430,7 @@ fn save_listener(app: &mut App) {
                     p.settings.port = addr.port();
                 }
                 app.scope.bind_input = addr.ip().to_string();
+                app.scope.port_input = addr.port().to_string();
                 let msg = if app.proxy_addr.is_some() {
                     format!("Listener saved. Restart the proxy to listen on {addr}.")
                 } else {

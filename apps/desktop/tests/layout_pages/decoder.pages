@@ -1,0 +1,57 @@
+== op-open
+press decoder-op
+tick 100
+settle
+== hmac
+press decoder-op:list:24
+settle
+== added
+press decoder-add-step
+== hex-input
+press decoder-input-view:1
+== hex-error
+focus decoder-input
+select-all
+type zz 4
+tick 100
+== smart
+press decoder-input-view:0
+focus decoder-input
+select-all
+type eyJyb2xlIjoiYXVkaXRvciJ9
+press decoder-smart
+tick 100
+== step-error
+press decoder-clear-steps
+focus decoder-input
+select-all
+type not base64 !!
+press decoder-op
+tick 100
+press decoder-op:list:5
+press decoder-add-step
+press decoder-op
+tick 100
+press decoder-op:list:0
+press decoder-add-step
+== empty-chain
+press decoder-clear-steps
+focus decoder-input
+select-all
+key Backspace
+== jwt
+press decoder-tab:1
+== jwt-forge
+press decoder-jwt-forge
+tick 100
+settle
+== jwt-resign
+focus decoder-jwt-resign-secret:input
+type secret
+press decoder-jwt-resign-btn
+tick 100
+== jwt-invalid
+focus decoder-jwt-input
+select-all
+type not-a-jwt
+tick 100

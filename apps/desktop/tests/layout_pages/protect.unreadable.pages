@@ -1,0 +1,14 @@
+== incidents-unreadable
+press protect-tabs:4
+tick 100
+settle
+expect protect-blue-reload role = button
+== incidents-discard-asked
+press protect-blue-discard
+tick 100
+settle
+expect protect-blue-discard-confirm role = button
+== incidents-kept
+press protect-blue-discard-cancel
+tick 100
+settle

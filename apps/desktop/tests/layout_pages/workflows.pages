@@ -1,0 +1,48 @@
+== canonical-filter-dfir
+press workflows-filter-dfir-purple
+tick 100
+settle
+== canonical-dry-run
+press workflows-item-blue-detection-cti-dfir
+tick 100
+press workflows-dry-run
+tick 400
+settle
+== canonical-filter-all
+press workflows-filter-all
+tick 100
+press workflows-item-hardware-ot-purple
+press workflows-dry-run
+tick 400
+settle
+== suites
+press workflows-tabs:1
+tick 400
+settle
+== suites-dfir
+press workflows-suite-dfir-purple
+tick 100
+settle
+== bench-empty
+press workflows-tabs:2
+tick 100
+settle
+== bench-run
+press workflows-bench-run
+tick 3000
+settle
+== cbom
+press workflows-tabs:3
+tick 100
+settle
+== cbom-json
+press workflows-cbom-json-toggle
+tick 200
+settle
+== cbom-empty-input
+press workflows-cbom-json-toggle
+focus workflows-cbom-input:area
+key a cmd
+key Backspace
+tick 100
+settle

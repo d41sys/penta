@@ -602,6 +602,9 @@ pub struct State {
     record_out_of_scope: bool,
     rules: Vec<ScopeRuleSpec>,
     rules_draft: Vec<ScopeRuleSpec>,
+    /// The port typed in each draft rule, kept as typed so a bad value stays visible and
+    /// blocks the save instead of turning into "any port".
+    rule_ports: Vec<String>,
     show_rules: bool,
     open_rule_select: Option<RuleSelect>,
     saving_rules: bool,
@@ -627,6 +630,7 @@ impl Default for State {
             record_out_of_scope: false,
             rules: Vec::new(),
             rules_draft: Vec::new(),
+            rule_ports: Vec::new(),
             show_rules: false,
             open_rule_select: None,
             saving_rules: false,
@@ -656,6 +660,14 @@ impl State {
         }
     }
 
+    fn set_rules_draft(&mut self, rules: Vec<ScopeRuleSpec>) {
+        self.rule_ports = rules
+            .iter()
+            .map(|r| r.port.map(|p| p.to_string()).unwrap_or_default())
+            .collect();
+        self.rules_draft = rules;
+    }
+
     fn selected_node(&self) -> Option<&SiteMapNode> {
         let key = self.selected_key.as_deref()?;
         find_node(&self.tree, key)
@@ -682,18 +694,23 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 }
 
 pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
-    if !app.sitemap.loaded {
-        return;
-    }
     if matches!(
         ev.kind,
         EventKind::TrafficExchangeCaptured | EventKind::AssetUpdated
     ) {
-        if app.sitemap.loading {
-            app.sitemap.pending_reload = true;
-        } else {
-            reload(app);
-        }
+        on_lag(app);
+    }
+}
+
+/// Read the map again once it has been opened, after the load in flight if there is one.
+pub fn on_lag(app: &mut App) {
+    if !app.sitemap.loaded {
+        return;
+    }
+    if app.sitemap.loading {
+        app.sitemap.pending_reload = true;
+    } else {
+        reload(app);
     }
 }
 
@@ -716,7 +733,7 @@ fn reload(app: &mut App) {
                 s.rows = snap.rows;
                 s.rules = snap.rules.clone();
                 if !s.show_rules {
-                    s.rules_draft = snap.rules;
+                    s.set_rules_draft(snap.rules);
                 }
                 s.record_out_of_scope = snap.record_out_of_scope;
                 s.rebuild_tree();
@@ -737,7 +754,7 @@ fn persist_rules(app: &mut App, next: Vec<ScopeRuleSpec>, notice: String) {
         match result {
             Ok(saved) => {
                 app.sitemap.rules = saved.clone();
-                app.sitemap.rules_draft = saved;
+                app.sitemap.set_rules_draft(saved);
                 app.toast(Tone::Success, notice);
                 reload(app);
             }
@@ -794,8 +811,8 @@ fn toggle_record_out_of_scope(app: &mut App) {
 fn filter_in_history(app: &mut App, act: &mut Act, host_port: String, path: String) {
     let query = history_query_for_node(&host_port, &path);
     app.open_pane(act, Pane::History);
-    app.history.filter.expression = query;
-    history::reload(app);
+    // As if typed into History's HTTPQL bar: the field shows what filters the rows.
+    history::apply_expression(app, &query);
 }
 
 fn open_in_repeater(app: &mut App, id: i64) {
@@ -903,7 +920,8 @@ fn toolbar_view(app: &App, cx: &Cx, width: f32) -> El<App> {
             .on_change(|app: &mut App, _, on| {
                 app.sitemap.show_rules = on;
                 if on {
-                    app.sitemap.rules_draft = app.sitemap.rules.clone();
+                    let rules = app.sitemap.rules.clone();
+                    app.sitemap.set_rules_draft(rules);
                 }
                 app.sitemap.open_rule_select = None;
             })
@@ -917,7 +935,8 @@ fn toolbar_view(app: &App, cx: &Cx, width: f32) -> El<App> {
             .on_press(|app: &mut App, _| {
                 app.sitemap.show_rules = !app.sitemap.show_rules;
                 if app.sitemap.show_rules {
-                    app.sitemap.rules_draft = app.sitemap.rules.clone();
+                    let rules = app.sitemap.rules.clone();
+                    app.sitemap.set_rules_draft(rules);
                 }
                 app.sitemap.open_rule_select = None;
             }),
@@ -938,6 +957,38 @@ fn toolbar_view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .end(rules_chip)
         .end(refresh)
         .build(app, cx)
+}
+
+/// The draft rules with each typed port applied: empty is any port, else 1-65535. A port
+/// that is neither is an error naming the rule, so it never saves as "any port".
+fn rules_with_ports(
+    rules: &[ScopeRuleSpec],
+    ports: &[String],
+) -> Result<Vec<ScopeRuleSpec>, String> {
+    rules
+        .iter()
+        .enumerate()
+        .map(|(i, rule)| {
+            let typed = ports.get(i).map_or("", |p| p.trim());
+            let port = if typed.is_empty() {
+                None
+            } else {
+                match typed.parse::<u16>() {
+                    Ok(p) if p > 0 => Some(p),
+                    _ => {
+                        return Err(format!(
+                            "Rule {}: port \"{typed}\" is not a number from 1 to 65535.",
+                            i + 1
+                        ));
+                    }
+                }
+            };
+            Ok(ScopeRuleSpec {
+                port,
+                ..rule.clone()
+            })
+        })
+        .collect()
 }
 
 fn empty_rule() -> ScopeRuleSpec {
@@ -982,7 +1033,7 @@ fn rules_panel(app: &App, cx: &Cx, width: f32) -> El<App> {
             ScopeProtocol::Http => 1,
             ScopeProtocol::Https => 2,
         };
-        let port_text = rule.port.map(|p| p.to_string()).unwrap_or_default();
+        let port_text = s.rule_ports.get(idx).cloned().unwrap_or_default();
         let enabled_cb = Checkbox::new(format!("sitemap-rule-{idx}-on"), "On")
             .state(rule.enabled)
             .on_change(move |app: &mut App, _, c| {
@@ -1050,8 +1101,8 @@ fn rules_panel(app: &App, cx: &Cx, width: f32) -> El<App> {
         let port_field = ui::field(cx, &format!("sitemap-rule-{idx}-port"), "Port", port_text)
             .placeholder("any")
             .on_change(move |app: &mut App, _, v| {
-                if let Some(r) = app.sitemap.rules_draft.get_mut(idx) {
-                    r.port = v.trim().parse::<u16>().ok().filter(|&p| p > 0);
+                if let Some(p) = app.sitemap.rule_ports.get_mut(idx) {
+                    *p = v;
                 }
             })
             .build(cx)
@@ -1079,6 +1130,9 @@ fn rules_panel(app: &App, cx: &Cx, width: f32) -> El<App> {
         .on_press(move |app: &mut App, _| {
             if idx < app.sitemap.rules_draft.len() {
                 app.sitemap.rules_draft.remove(idx);
+                if idx < app.sitemap.rule_ports.len() {
+                    app.sitemap.rule_ports.remove(idx);
+                }
                 app.sitemap.open_rule_select = None;
             }
         })
@@ -1132,6 +1186,7 @@ fn rules_panel(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .icon(Builtin::Plus)
                 .on_press(|app: &mut App, _| {
                     app.sitemap.rules_draft.push(empty_rule());
+                    app.sitemap.rule_ports.push(String::new());
                 })
                 .build(cx),
         )
@@ -1139,8 +1194,10 @@ fn rules_panel(app: &App, cx: &Cx, width: f32) -> El<App> {
             ui::button(cx, "sitemap-rule-save", "Save rules", Kind::Primary)
                 .disabled(s.saving_rules)
                 .on_press(|app: &mut App, _| {
-                    let next = app.sitemap.rules_draft.clone();
-                    persist_rules(app, next, "Scope rules saved".to_string());
+                    match rules_with_ports(&app.sitemap.rules_draft, &app.sitemap.rule_ports) {
+                        Ok(next) => persist_rules(app, next, "Scope rules saved".to_string()),
+                        Err(e) => app.toast(Tone::Danger, format!("Scope was not saved: {e}")),
+                    }
                 })
                 .build(cx),
         );
@@ -1273,7 +1330,9 @@ fn tree_pane(app: &App, cx: &Cx) -> El<App> {
                 .on_press(move |app: &mut App| select_node(app, key_click.clone()))
                 .on_double_click(move |app: &mut App| toggle_expand(app, &key_dbl))
                 .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
-                    app.sitemap.selected_key = Some(key_ctx.clone());
+                    if app.sitemap.selected_key.as_deref() != Some(key_ctx.as_str()) {
+                        select_node(app, key_ctx.clone());
+                    }
                     app.sitemap.menu_node_key = Some(key_ctx.clone());
                     app.sitemap.menu.open_at(ev.at);
                 });
@@ -1762,6 +1821,20 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bad_scope_port_blocks_the_save_instead_of_meaning_any_port() {
+        let rules = vec![empty_rule(), empty_rule(), empty_rule()];
+        let ports = ["8443".to_string(), " ".to_string(), "70000".to_string()];
+        let err = rules_with_ports(&rules, &ports).unwrap_err();
+        assert!(err.starts_with("Rule 3: port \"70000\""), "{err}");
+        assert!(rules_with_ports(&rules[..1], &["0".to_string()]).is_err());
+        assert!(rules_with_ports(&rules[..1], &["8080/tcp".to_string()]).is_err());
+
+        let saved = rules_with_ports(&rules[..2], &ports[..2]).unwrap();
+        assert_eq!(saved[0].port, Some(8443));
+        assert_eq!(saved[1].port, None);
+    }
 
     fn row(
         id: i64,

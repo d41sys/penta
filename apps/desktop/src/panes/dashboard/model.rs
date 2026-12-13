@@ -7,6 +7,7 @@ use penta_agent::lesson_gate::{
     LessonGateError, LessonStage, PromotionVerifier, StagedLesson, promote_staged_lesson,
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
+use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use penta_core::{
     Actor, CommandAuditRecord, EventKind, FindingRecord, LlmTurnRecord, WorkspaceEvent,
     WorkspaceStore,
@@ -154,7 +155,7 @@ pub struct ProviderUsageRow {
 /// Aggregated workspace metrics shown on the Overview tab.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkspaceAnalytics {
-    pub traffic_count: usize,
+    pub traffic_count: u64,
     pub findings_total: usize,
     pub findings_verified: usize,
     pub findings_by_severity: SeverityBreakdown,
@@ -233,8 +234,9 @@ pub fn aggregate_provider_usage(turns: &[LlmTurnRecord]) -> Vec<ProviderUsageRow
     }
     let mut rows: Vec<ProviderUsageRow> = map.into_values().collect();
     rows.sort_by(|a, b| {
-        (b.prompt_tokens + b.completion_tokens)
-            .cmp(&(a.prompt_tokens + a.completion_tokens))
+        b.prompt_tokens
+            .saturating_add(b.completion_tokens)
+            .cmp(&a.prompt_tokens.saturating_add(a.completion_tokens))
             .then_with(|| a.provider.cmp(&b.provider))
             .then_with(|| a.model.cmp(&b.model))
     });
@@ -242,30 +244,57 @@ pub fn aggregate_provider_usage(turns: &[LlmTurnRecord]) -> Vec<ProviderUsageRow
 }
 
 /// Compute workspace analytics from the store, matching `DashboardPane.tsx` / `build_workspace_analytics`.
-pub fn compute_workspace_analytics(store: &WorkspaceStore) -> WorkspaceAnalytics {
-    let traffic = store.list_traffic(1000).unwrap_or_default();
-    let findings = store.list_findings().unwrap_or_default();
+/// A table that cannot be read fails the whole snapshot: a zero in its place would be a lie.
+pub fn compute_workspace_analytics(store: &WorkspaceStore) -> Result<WorkspaceAnalytics, String> {
+    let traffic_count = store
+        .query_traffic(
+            &TrafficQueryFilter::default(),
+            TrafficSort::default(),
+            TrafficPage {
+                offset: 0,
+                limit: 0,
+            },
+        )
+        .map_err(|e| format!("count traffic: {e}"))?
+        .total;
+    let findings = store
+        .list_findings()
+        .map_err(|e| format!("list findings: {e}"))?;
     let findings_verified = findings
         .iter()
         .filter(|f| f.status.eq_ignore_ascii_case("verified"))
         .count();
     let findings_by_severity = SeverityBreakdown::from_findings(&findings);
-    let passive = store.list_passive_alerts(500).unwrap_or_default();
-    let coverage = store.list_coverage_entries().unwrap_or_default();
-    let hyps = store.list_hypotheses().unwrap_or_default();
+    let passive = store
+        .list_passive_alerts(500)
+        .map_err(|e| format!("list passive alerts: {e}"))?;
+    let coverage = store
+        .list_coverage_entries()
+        .map_err(|e| format!("list coverage entries: {e}"))?;
+    let hyps = store
+        .list_hypotheses()
+        .map_err(|e| format!("list hypotheses: {e}"))?;
     let hypotheses_open = hyps
         .iter()
         .filter(|h| h.status.eq_ignore_ascii_case("open"))
         .count();
-    let turns = store.list_all_llm_turns(500).unwrap_or_default();
-    let llm_prompt_tokens: u64 = turns.iter().map(|t| t.prompt_tokens).sum();
-    let llm_completion_tokens: u64 = turns.iter().map(|t| t.completion_tokens).sum();
+    let turns = store
+        .list_all_llm_turns(500)
+        .map_err(|e| format!("list LLM turns: {e}"))?;
+    let llm_prompt_tokens = turns
+        .iter()
+        .fold(0u64, |sum, t| sum.saturating_add(t.prompt_tokens));
+    let llm_completion_tokens = turns
+        .iter()
+        .fold(0u64, |sum, t| sum.saturating_add(t.completion_tokens));
     let llm_estimated_cost_usd: f64 = turns.iter().map(estimate_turn_cost_usd).sum();
     let provider_usage = aggregate_provider_usage(&turns);
-    let audits = store.list_command_audits(500).unwrap_or_default();
+    let audits = store
+        .list_command_audits(500)
+        .map_err(|e| format!("list command audits: {e}"))?;
 
-    WorkspaceAnalytics {
-        traffic_count: traffic.len(),
+    Ok(WorkspaceAnalytics {
+        traffic_count,
         findings_total: findings.len(),
         findings_verified,
         findings_by_severity,
@@ -279,7 +308,7 @@ pub fn compute_workspace_analytics(store: &WorkspaceStore) -> WorkspaceAnalytics
         llm_estimated_cost_usd,
         command_audits_count: audits.len(),
         provider_usage,
-    }
+    })
 }
 
 /// Filter LLM turn telemetry rows by a free-text query across session, provider, and model.

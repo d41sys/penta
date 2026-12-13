@@ -9,7 +9,7 @@
 //! has no font size, weight, family, padding or clip. Those are inferred:
 //! - a text's size and weight from its width and height, measured with Weft's own text engine
 //!   at every candidate size, weight and family (a text whose box is wider or narrower than its
-//!   glyphs is only checked by its line height);
+//!   glyphs, or sits under a tooltip, is only checked by its line height);
 //! - a clip from the window, the island and every scroll view in an axis it does not scroll.
 //!
 //! The rules, numbered as `local://penta-weft-hallmark.md` § 6:
@@ -34,6 +34,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+mod net;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -58,13 +59,18 @@ const CHROME_CONTROL_H: f32 = 28.0;
 /// A segment's room each side of its label.
 const SEGMENT_PAD: f32 = 12.0;
 /// How much wider than its shown label a select may be: room for a longer option.
-const SELECT_SLACK: f32 = 96.0;
+const SELECT_SLACK: f32 = 160.0;
 const SIZES: [(u32, u32); 3] = [(900, 600), (1280, 800), (1512, 949)];
 const EPS: f32 = 0.5;
 /// A grid cell's padding at its end.
 const CELL_PAD: f32 = 8.0;
+/// The longest thing a label calls a word.
+const DATA_TOKEN: usize = 32;
 /// The panes, by the prefix of their keys.
-const PANES: [&str; 4] = ["history", "intercept", "repeater", "settings"];
+static PANES: LazyLock<Vec<String>> =
+    LazyLock::new(|| panes().into_iter().map(|(id, _)| id).collect());
+/// One echo server for every page that sends a request.
+static ECHO: LazyLock<u16> = LazyLock::new(net::echo_server);
 
 // ---- Cases -------------------------------------------------------------------------------
 
@@ -181,11 +187,33 @@ fn workspace(case: &str) -> PathBuf {
     store
         .set_kv("repeater_tabs_v2", &tabs.to_string(), T0)
         .unwrap();
+    // The proxy on a port of the case's own: the default one may be the owner's running app's.
+    let listener = format!(
+        r#"{{"bind_address":"127.0.0.1","port":{}}}"#,
+        net::free_port()
+    );
+    store.set_kv("proxy_listener_json", &listener, T0).unwrap();
     folder
 }
 
 fn run_case(case: &'static Case) -> Vec<Shot> {
-    let folder = workspace(case.name);
+    run(case.name, case.name, case.setup, case.pages, false)
+}
+
+/// Runs `setup` then each page's steps once, in the light theme, over a fresh seeded workspace
+/// named for `slot`, and reads back the trees: one per page, theme and size. Shots are reported
+/// under `case`.
+fn run(slot: &str, case: &str, setup: &str, pages: &[(&str, &str)], unreadable: bool) -> Vec<Shot> {
+    let folder = workspace(slot);
+    if unreadable {
+        // What a pane keeps in the store, saved as something it cannot read.
+        let layout =
+            penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+        let store = WorkspaceStore::open(&layout.db_file).unwrap();
+        for kv in ["blue_incidents_v1", "remote_mcp_servers_json"] {
+            store.set_kv(kv, "{ not json", T0).unwrap();
+        }
+    }
     let dir = folder.parent().unwrap().join("trees");
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
@@ -198,23 +226,21 @@ fn run_case(case: &'static Case) -> Vec<Shot> {
         std::fs::create_dir_all(s).unwrap();
     }
     let (widest_w, widest_h) = SIZES[SIZES.len() - 1];
-    let mut script = format!(
-        "size {widest_w} {widest_h}\na11y on\nsettle\n{}tick 100\nsettle\n",
-        case.setup
-    );
+    let mut script =
+        format!("size {widest_w} {widest_h}\na11y on\nsettle\n{setup}tick 100\nsettle\n");
     let mut wanted = Vec::new();
-    for dark in [false, true] {
-        script.push_str(if dark { "dark on\n" } else { "dark off\n" });
-        let theme = if dark { "dark" } else { "light" };
-        for (page, steps) in case.pages {
-            script.push_str(&format!(
-                "size {widest_w} {widest_h}\nsettle\n{steps}tick 100\nsettle\n"
-            ));
+    for (page, steps) in pages {
+        script.push_str(&format!(
+            "dark off\nsize {widest_w} {widest_h}\nsettle\n{steps}tick 100\nsettle\n"
+        ));
+        for dark in [false, true] {
+            script.push_str(if dark { "dark on\n" } else { "dark off\n" });
+            let theme = if dark { "dark" } else { "light" };
             for (w, h) in SIZES {
                 let name = if page.is_empty() {
-                    format!("{}-{w}x{h}-{theme}", case.name)
+                    format!("{case}-{w}x{h}-{theme}")
                 } else {
-                    format!("{}-{page}-{w}x{h}-{theme}", case.name)
+                    format!("{case}-{page}-{w}x{h}-{theme}")
                 };
                 let file = dir.join(format!("{name}.json"));
                 script.push_str(&format!("size {w} {h}\nsettle\ntree {}\n", file.display()));
@@ -228,7 +254,7 @@ fn run_case(case: &'static Case) -> Vec<Shot> {
             }
         }
     }
-    let path = dir.join(format!("{}.weft", case.name));
+    let path = dir.join(format!("{case}.weft"));
     std::fs::write(&path, script).unwrap();
     let out = app(&folder)
         .env("HOME", &home)
@@ -237,8 +263,7 @@ fn run_case(case: &'static Case) -> Vec<Shot> {
         .expect("the app starts");
     assert!(
         out.status.success(),
-        "the {} case did not run:\n{}",
-        case.name,
+        "the {case} case did not run:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     wanted
@@ -247,7 +272,7 @@ fn run_case(case: &'static Case) -> Vec<Shot> {
             let raw = std::fs::read_to_string(&file).unwrap();
             let json: Value = serde_json::from_str(&raw).unwrap();
             Shot {
-                case: case.name.to_string(),
+                case: case.to_string(),
                 page: page.to_string(),
                 size,
                 dark,
@@ -255,6 +280,82 @@ fn run_case(case: &'static Case) -> Vec<Shot> {
             }
         })
         .collect()
+}
+
+/// Every pane the app has, as (id, title), read from the `Pane` enum's own tables so a new pane
+/// is linted the day it is added.
+fn panes() -> Vec<(String, String)> {
+    let src = std::fs::read_to_string("src/panes/mod.rs").unwrap();
+    let table = |func: &str| -> Vec<(String, String)> {
+        let body = src.split(func).nth(1).unwrap();
+        body[..body.find("\n    }\n").unwrap()]
+            .lines()
+            .filter_map(|l| {
+                let (variant, value) = l.trim().strip_prefix("Pane::")?.split_once(" => \"")?;
+                Some((variant.to_string(), value.strip_suffix("\",")?.to_string()))
+            })
+            .collect()
+    };
+    let titles: HashMap<String, String> = table("pub fn title(self)").into_iter().collect();
+    table("pub fn id(self)")
+        .into_iter()
+        .map(|(variant, id)| (id, titles[&variant].clone()))
+        .collect()
+}
+
+/// A pane's pages beyond the one it opens on: `tests/layout_pages/<id>.pages`, blocks of
+/// `== name` over the script steps that reach the page from the one before. In the steps,
+/// `{echo}` is the port of a server that answers every request, and `{free1}` and `{free2}` are
+/// ports nothing listens on: a page never names a port of its own.
+fn pane_pages(id: &str) -> Vec<(String, String)> {
+    let mut pages = vec![(String::new(), String::new())];
+    let file = Path::new("tests/layout_pages").join(format!("{id}.pages"));
+    let steps = std::fs::read_to_string(file).unwrap_or_default();
+    let steps = if steps.contains('{') {
+        steps
+            .replace("{echo}", &ECHO.to_string())
+            .replace("{free1}", &net::free_port().to_string())
+            .replace("{free2}", &net::free_port().to_string())
+    } else {
+        steps
+    };
+    for line in steps.lines() {
+        match line.strip_prefix("== ") {
+            Some(name) => pages.push((name.trim().to_string(), String::new())),
+            None if pages.len() > 1 => {
+                let steps = &mut pages.last_mut().unwrap().1;
+                steps.push_str(line);
+                steps.push('\n');
+            }
+            None => {}
+        }
+    }
+    pages
+}
+
+/// Opens `title` from the command palette, walks the pages of `id` (a pane, or `shell` for the
+/// chrome's own menus, palette and tab strip) and lints them for what `id` draws. A pane with a
+/// `<id>.unreadable.pages` file is walked a second time, over a workspace whose stored lists do
+/// not parse, for the notices only that state shows.
+fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
+    let setup =
+        format!("key k cmd\ntick 100\nsettle\ntype {title}\ntick 100\nkey Enter\ntick 200\n");
+    let mut typer = Typer::new();
+    let mut found = Vec::new();
+    for (name, unreadable) in [(id.to_string(), false), (format!("{id}.unreadable"), true)] {
+        let pages = pane_pages(&name);
+        if unreadable && pages.len() == 1 {
+            continue;
+        }
+        let pages: Vec<(&str, &str)> = pages.iter().map(|(n, s)| (&**n, &**s)).collect();
+        found.extend(
+            run(&format!("pane-{name}"), &name, &setup, &pages, unreadable)
+                .iter()
+                .flat_map(|shot| lint_shot(&mut typer, shot))
+                .filter(|f| f.owner == id),
+        );
+    }
+    found
 }
 
 /// Each case runs once however many tests read it.
@@ -499,21 +600,26 @@ impl Typer {
             return Ident::Unknown;
         }
         let fits = |nw: f32, nh: f32, size: f32| (nw - b.w).abs() <= 0.35 && line_ok(b.h, nh, size);
+        // A box up to a pixel wider than a scale face's glyphs was given their width rounded up.
+        let mut stretched = false;
         for size in TYPE_SCALE {
             for weight in WEIGHTS {
                 for mono in [false, true] {
                     for tabular in [false, true] {
                         let face = Face { size, weight, mono };
                         let (nw, nh) = self.measure(s, face, tabular, 0.0);
-                        if fits(nw, nh, size) {
+                        if line_ok(b.h, nh, size) && (-0.35..=1.0).contains(&(b.w - nw)) {
                             return Ident::Known(face);
                         }
+                        stretched |= line_ok(b.h, nh, size) && nw < b.w;
                     }
                 }
             }
         }
-        // A text wider than its box at every scale size its line fits is cut, not small.
-        if self.narrowest(s, b.h).is_some_and(|n| n > b.w + EPS) {
+        // A text wider than its box at every scale size its line fits is cut, not small; one
+        // whose box has room for a scale face on its line may be that face, stretched by its
+        // column (a wrapping paragraph's last measure), not a larger one.
+        if stretched || self.narrowest(s, b.h).is_some_and(|n| n > b.w + EPS) {
             return Ident::Unknown;
         }
         for weight in [400, 500, 600, 700] {
@@ -662,6 +768,8 @@ struct Ctx {
     /// In a select, whose shown option sits in a box as wide as its longest option.
     in_select: bool,
     tip: bool,
+    /// How many levels up the nearest tooltip is (0: the node's own).
+    tip_dist: Option<u8>,
     overlay: bool,
     in_cell: bool,
     /// The grid cell a node is in.
@@ -712,9 +820,14 @@ impl Lint<'_> {
         if ctx.owner == "shell"
             && let Some(pane) = PANES
                 .iter()
-                .find(|p| n.key.strip_prefix(**p).is_some_and(|k| k.starts_with('-')))
+                .filter(|p| {
+                    n.key
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|k| k.starts_with('-'))
+                })
+                .max_by_key(|p| p.len())
         {
-            ctx.owner = (*pane).to_string();
+            ctx.owner = pane.clone();
         }
         if n.key.starts_with("shell-island-")
             && !n.key.contains("-bar")
@@ -734,6 +847,11 @@ impl Lint<'_> {
             };
             ctx.clip_by = "window".to_string();
         }
+        // The words a tooltip repeats are its element's own or that element's one child.
+        ctx.tip_dist = match n.tooltip {
+            Some(_) => Some(0),
+            None => ctx.tip_dist.map(|d| d.saturating_add(1)),
+        };
         if n.tooltip.is_some() {
             ctx.tip = true;
         }
@@ -802,7 +920,9 @@ impl Lint<'_> {
         }
         // A kit code editor (`ui::code_editor`) is checked as one well: its gutter, line
         // paragraphs, header strip and the field laid over its lines are the kit's.
-        if code_editor(n) {
+        // Rendered Markdown is its content's typography and a pan-and-zoom canvas its own
+        // space: the kit lays both out, the pane only places them.
+        if code_editor(n) || markdown(n) || canvas(n) {
             return;
         }
         for k in &n.kids {
@@ -824,7 +944,8 @@ impl Lint<'_> {
         let fills_cell = ctx
             .cell
             .is_some_and(|c| c.right() - n.b.right() <= CELL_PAD + EPS);
-        let ident = if ctx.in_select || fills_cell {
+        // Words under a tooltip are meant to be cut: their box is the room they were given.
+        let ident = if ctx.in_select || fills_cell || ctx.tip_dist.is_some_and(|d| d <= 1) {
             Ident::Unknown
         } else {
             self.typer.identify(t, n.b)
@@ -873,6 +994,9 @@ impl Lint<'_> {
                         format!("a {} px line is no scale size's", n.b.h),
                     );
                 } else if single
+                    // A height that is also a whole number of smaller lines may be a wrapped
+                    // text, which is not cut.
+                    && !multi
                     && !t.contains('\n')
                     && let Some(narrow) = self.typer.narrowest(t, n.b.h)
                     && narrow > n.b.w + EPS
@@ -1018,13 +1142,23 @@ impl Lint<'_> {
             }
             // Centres: the controls and texts of a row that has a control in it.
             let has_control = kids.iter().any(|k| unwrap_control(k).is_some());
+            // A form row of fields under their labels: its button sits on the fields' line, the
+            // row's bottom.
+            let stacked = kids.iter().any(|k| {
+                unwrap_control(k).is_none() && k.vertical_kids() && k.kids.iter().any(field)
+            });
             if has_control && matches!(ctx.zone, Zone::Body | Zone::Chrome) && !ctx.in_cell {
                 for k in &kids {
-                    let item = unwrap_control(k)
-                        .map(|c| c.b)
-                        .or_else(|| (k.role == "text" && !k.b.empty()).then_some(k.b));
+                    let control = unwrap_control(k).map(|c| c.b);
+                    let on_fields_line = stacked
+                        && control.is_some_and(|b| {
+                            b.h <= CONTROL_H + EPS && (b.bottom() - n.b.bottom()).abs() <= EPS
+                        });
+                    let item =
+                        control.or_else(|| (k.role == "text" && !k.b.empty()).then_some(k.b));
                     if let Some(b) = item
                         && (b.cy() - n.b.cy()).abs() > EPS
+                        && !on_fields_line
                     {
                         self.report(
                             ctx,
@@ -1100,11 +1234,16 @@ impl Lint<'_> {
         }
     }
 
-    /// The box is narrower than the text's longest word at the smallest scale size.
+    /// The box is narrower than the text's longest word at the smallest scale size. A run of
+    /// [`DATA_TOKEN`] characters or more is data (a URL, a hash, minified JSON), which a box is
+    /// right to break.
     fn breaks_a_word(&mut self, t: &str, w: f32) -> bool {
         let Some(word) = t.split_whitespace().max_by_key(|w| w.chars().count()) else {
             return false;
         };
+        if word.chars().count() >= DATA_TOKEN {
+            return false;
+        }
         let face = Face {
             size: TYPE_SCALE[0],
             weight: 400,
@@ -1157,6 +1296,7 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
         clip_by: String::new(),
         in_control: None,
         tip: false,
+        tip_dist: None,
         overlay: false,
         in_cell: false,
         cell: None,
@@ -1164,7 +1304,13 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
         in_select: false,
         frame: None,
     };
+    let mut centred = Vec::new();
+    collect_centred(body, &mut centred);
     for (_, leaf, _) in leaves {
+        // What is centred lands where its width puts it, not on the inset.
+        if centred.iter().any(|c| std::ptr::eq(*c, leaf)) {
+            continue;
+        }
         let b = leaf.b;
         for (edge, top, bottom) in &edges {
             if b.cy() < *top || b.cy() > *bottom {
@@ -1187,11 +1333,30 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
     }
 }
 
+/// The children of every column that centres them (an empty state's title over its message).
+fn collect_centred<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+    let kids: Vec<&Node> = n.kids.iter().filter(|k| !k.b.empty()).collect();
+    let cx = |k: &Node| k.b.x + k.b.w / 2.0;
+    if n.vertical_kids()
+        && kids.windows(2).all(|p| (cx(p[0]) - cx(p[1])).abs() <= EPS)
+        && kids.windows(2).any(|p| (p[0].b.w - p[1].b.w).abs() > EPS)
+    {
+        out.extend(kids.iter().copied());
+    }
+    for k in &n.kids {
+        collect_centred(k, out);
+    }
+}
+
 fn collect_vlines(n: &Node, out: &mut Vec<(f32, f32, f32)>) {
     if n.overlay || n.leaving {
         return;
     }
     for k in &n.kids {
+        // An editor's parts (its one-pixel source node, its caret) are not rules of the pane.
+        if code_editor(k) || markdown(k) || canvas(k) {
+            continue;
+        }
         if k.vline() || k.role == "separator" && k.b.h > k.b.w {
             out.push((k.b.right(), k.b.y, k.b.bottom()));
         }
@@ -1218,11 +1383,31 @@ fn code_editor(n: &Node) -> bool {
     !n.key.is_empty() && part("copy") && (part("source") || part("input"))
 }
 
-/// A tag or a badge: a small box round one text, which starts where the box does.
+/// A kit Markdown view: its blocks are keyed `<key>/b<n>`.
+fn markdown(n: &Node) -> bool {
+    !n.key.is_empty()
+        && n.kids.iter().any(|k| {
+            k.key
+                .strip_prefix(&n.key)
+                .is_some_and(|rest| rest.starts_with("/b"))
+        })
+}
+
+/// A kit pan-and-zoom view: it holds its canvas and its `<key>:reset` button.
+fn canvas(n: &Node) -> bool {
+    fn holds(n: &Node, key: &str) -> bool {
+        n.kids.iter().any(|k| k.key == key || holds(k, key))
+    }
+    !n.key.is_empty() && !n.key.contains(':') && holds(n, &format!("{}:reset", n.key))
+}
+
+/// A tag or a badge: a small box hugging one text, which starts where the box does. A full-width
+/// row holding one text (an editor's line) is not one.
 fn pill(n: &Node) -> bool {
     matches!(n.kids.as_slice(), [only] if only.role == "text")
         && n.b.h <= 24.0
         && n.b.h > n.kids[0].b.h + 2.0
+        && n.b.w <= n.kids[0].b.w + 2.0 * SEGMENT_PAD + EPS
 }
 
 fn find<'a>(n: &'a Node, pred: &dyn Fn(&Node) -> bool, out: &mut Vec<&'a Node>) {
@@ -1255,6 +1440,7 @@ fn lint_shot(typer: &mut Typer, shot: &Shot) -> Vec<Finding> {
         clip_by: "window".to_string(),
         in_control: None,
         tip: false,
+        tip_dist: None,
         overlay: false,
         in_cell: false,
         cell: None,
@@ -1303,6 +1489,7 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
                     clip_by: String::new(),
                     in_control: None,
                     tip: false,
+                    tip_dist: None,
                     overlay: false,
                     in_cell: false,
                     cell: None,
@@ -1337,6 +1524,8 @@ fn collect_seen<'a>(n: &'a Node, clip: Rect, owner: &str, out: &mut Vec<(Rect, &
     let unit = n.control()
         || field(n)
         || code_editor(n)
+        || markdown(n)
+        || canvas(n)
         || (n.kit() && unwrap_control(n).is_some())
         || pill(n);
     if unit || n.content() {
@@ -1448,6 +1637,41 @@ fn repeater() {
     check("repeater", &["repeater", "split"]);
 }
 
+/// Every pane, every page it lists, at every size and theme: `LAYOUT_LINT_PANE=<id>` runs one.
+#[test]
+fn every_pane() {
+    let only = std::env::var("LAYOUT_LINT_PANE").ok();
+    // The shell's own pages are walked from Settings, the pane they were written over.
+    let panes: Vec<(String, String)> = panes()
+        .into_iter()
+        .chain([("shell".to_string(), "Settings".to_string())])
+        .filter(|(id, _)| only.as_deref().is_none_or(|o| o == id))
+        .collect();
+    assert!(!panes.is_empty(), "no pane is named {only:?}");
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found = std::sync::Mutex::new(BTreeMap::new());
+    std::thread::scope(|s| {
+        for _ in 0..workers.min(panes.len()) {
+            s.spawn(|| {
+                while let Some((id, title)) =
+                    panes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let list = pane_findings(id, title);
+                    found.lock().unwrap().insert(id.clone(), list);
+                }
+            });
+        }
+    });
+    let found = found.into_inner().unwrap();
+    let failed: Vec<&String> = found
+        .iter()
+        .filter(|(owner, list)| std::panic::catch_unwind(|| verdict(owner, list)).is_err())
+        .map(|(owner, _)| owner)
+        .collect();
+    assert!(failed.is_empty(), "layout findings in {failed:?}");
+}
+
 /// Lints tree files another test wrote (the `tree` step's JSON, named
 /// `<state>-<W>x<H>-<light|dark>.json`) for states a script cannot reach, such as a live proxy's
 /// held rows: `LAYOUT_LINT_TREES=<dir> [LAYOUT_LINT_OWNER=<owner>] cargo test --test layout_lint
@@ -1500,7 +1724,11 @@ fn trees() {
     if let Some(owner) = &only {
         found.entry(owner.clone()).or_default();
     }
-    for (owner, list) in &found {
-        verdict(owner, list);
-    }
+    // Every owner prints before any fails, so one run shows the whole app.
+    let failed: Vec<&String> = found
+        .iter()
+        .filter(|(owner, list)| std::panic::catch_unwind(|| verdict(owner, list)).is_err())
+        .map(|(owner, _)| owner)
+        .collect();
+    assert!(failed.is_empty(), "layout findings in {failed:?}");
 }

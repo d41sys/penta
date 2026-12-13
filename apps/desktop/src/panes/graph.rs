@@ -16,7 +16,7 @@ use penta_core::{
     AssetNode, ExplorationNode, GraphEdgeView, GraphSnapshot, HypothesisRecord, SearchableAsset,
 };
 use penta_proxy::ImportedApiEndpoint;
-use weft::kit::{MenuOption, NodeGraph, Textarea, Tone, ZoomPan, ZoomPanModel};
+use weft::kit::{Banner, MenuOption, NodeGraph, Textarea, Tone, ZoomPan, ZoomPanModel};
 use weft::{Act, Align, Builtin, Cx, El, col, el, row, wrap_row};
 
 use crate::App;
@@ -388,14 +388,14 @@ fn run_ingest(app: &mut App) {
                         Ok(res) => {
                             let count = res.endpoints.len();
                             let added = res.nodes_added;
-                            let kind = res.schema_kind.to_uppercase();
+                            let kind = schema_kind_name(&res.schema_kind);
+                            let endpoints = drawn_count(count, count, "endpoint");
+                            let nodes = drawn_count(added, added, "graph node");
                             app.graph.imported_endpoints = res.endpoints;
                             app.graph.last_ingest_report = None;
                             app.toast(
                                 Tone::Success,
-                                format!(
-                                    "Imported {count} {kind} endpoints (+{added} graph nodes)."
-                                ),
+                                format!("Imported {kind} schema: {endpoints} (+{nodes})."),
                             );
                             refresh(app);
                         }
@@ -443,6 +443,35 @@ fn send_endpoint_to_repeater(app: &mut App, act: &mut Act, method: &str, url: &s
 }
 
 // ---- Helpers -----------------------------------------------------------------------------
+
+/// "12 nodes", or "60 of 75 nodes" when the canvas draws fewer than there are.
+fn drawn_count(drawn: usize, total: usize, noun: &str) -> String {
+    let plural = if total == 1 { "" } else { "s" };
+    if drawn < total {
+        format!("{drawn} of {total} {noun}{plural}")
+    } else {
+        format!("{total} {noun}{plural}")
+    }
+}
+
+/// How the schema format is written: "openapi" reads as OpenAPI.
+fn schema_kind_name(kind: &str) -> String {
+    match kind.to_ascii_lowercase().as_str() {
+        "openapi" => "OpenAPI".to_string(),
+        "swagger" => "Swagger".to_string(),
+        "graphql" => "GraphQL".to_string(),
+        _ => kind.to_ascii_uppercase(),
+    }
+}
+
+/// The how-to line beside a canvas's counts; it gives way to them when space runs out.
+fn canvas_hint(t: &weft::Theme, words: &str) -> El<App> {
+    role::caption(t, words)
+        .max_lines(1)
+        .tooltip(words.to_string())
+        .min_w(0.0)
+        .shrink(1.0)
+}
 
 fn button_w(t: &weft::Theme, label: &str) -> f32 {
     let tk = Tokens::of(t);
@@ -625,7 +654,15 @@ fn asset_graph_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     };
 
     let visible_nodes = g.visible_asset_nodes();
-    let canvas_area = if visible_nodes.is_empty() {
+    let canvas_area = if !g.loaded {
+        ui::empty_state(
+            cx,
+            "graph-asset-loading",
+            "Loading asset graph…",
+            None,
+            None,
+        )
+    } else if visible_nodes.is_empty() {
         ui::empty_state(
             cx,
             "graph-asset-empty",
@@ -643,6 +680,8 @@ fn asset_graph_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         )
     } else {
         let layout = build_asset_node_graph(&visible_nodes, &g.asset.edges);
+        let node_count = drawn_count(layout.nodes.len(), visible_nodes.len(), "node");
+        let edge_count = drawn_count(layout.edges.len(), layout.edges.len(), "edge");
         let graph_el = NodeGraph::new("graph-asset-canvas", layout.nodes, layout.edges)
             .selected(g.selected_asset_id.clone())
             .size(layout.width, layout.height)
@@ -674,27 +713,18 @@ fn asset_graph_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                     .w_full()
                     .gap(space::SM)
                     .align(Align::Center)
-                    .child(ui::tag(
-                        cx,
-                        format!("{} nodes", visible_nodes.len()),
-                        Tone::Accent,
-                    ))
-                    .child(ui::tag(
-                        cx,
-                        format!("{} edges", g.asset.edges.len()),
-                        Tone::Neutral,
-                    ))
-                    .children(
-                        g.dsl_error
-                            .as_ref()
-                            .map(|err| ui::tag(cx, format!("DSL error: {err}"), Tone::Danger)),
-                    )
+                    .child(ui::tag(cx, node_count, Tone::Accent))
+                    .child(ui::tag(cx, edge_count, Tone::Neutral))
                     .child(el().grow(1.0))
-                    .child(role::caption(
+                    .child(canvas_hint(
                         t,
                         "Drag to pan · Cmd+scroll to zoom · Click a node to inspect",
                     )),
             )
+            .children(g.dsl_error.as_ref().map(|err| {
+                Banner::callout("graph-dsl-error", Tone::Danger, format!("DSL error: {err}"))
+                    .build(cx)
+            }))
             .child(zoom_el);
 
         if let Some(matches) = &g.dsl_matches {
@@ -709,7 +739,7 @@ fn asset_graph_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                     row()
                         .key(format!("graph-dsl-row-{}", m.id))
                         .w_full()
-                        .pad_xy(space::SM, space::XS)
+                        .pad_xy(0.0, space::XS)
                         .gap(space::SM)
                         .align(Align::Center)
                         .hover_fill(color::hover(t))
@@ -790,9 +820,7 @@ fn asset_inspector_sidebar(app: &App, cx: &Cx, visible_nodes: &[AssetNode]) -> E
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .pad(tk.inset)
-        .gap(space::MD);
+        .scroll_y();
 
     if let Some(node) = selected {
         let seed = extract_asset_repeater_seed(node);
@@ -813,48 +841,62 @@ fn asset_inspector_sidebar(app: &App, cx: &Cx, visible_nodes: &[AssetNode]) -> E
 
         body = body
             .child(
-                row()
+                col()
                     .w_full()
+                    .pad(tk.inset)
                     .gap(space::SM)
-                    .align(Align::Center)
-                    .child(ui::tag(
-                        cx,
-                        asset_kind_label(node.kind),
-                        asset_kind_tone(node.kind),
-                    ))
-                    .child(el().grow(1.0))
-                    .children(seed.map(|(m, u, b)| {
-                        ui::button(cx, "graph-send-repeater", "Send to Repeater", Kind::Quiet)
-                            .on_press(move |app: &mut App, act| {
-                                send_endpoint_to_repeater(app, act, &m, &u, &b);
-                            })
-                            .build(cx)
-                    })),
-            )
-            .child(
-                role::body_strong(t, node.label.clone())
-                    .tooltip(node.label.clone())
-                    .min_w(0.0),
-            )
-            .child(
-                role::data_muted(t, node.id.clone())
-                    .tooltip(node.id.clone())
-                    .min_w(0.0),
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(space::SM)
+                            .align(Align::Center)
+                            .child(ui::tag(
+                                cx,
+                                asset_kind_label(node.kind),
+                                asset_kind_tone(node.kind),
+                            ))
+                            .child(el().grow(1.0))
+                            .children(seed.map(|(m, u, b)| {
+                                ui::button(
+                                    cx,
+                                    "graph-send-repeater",
+                                    "Send to Repeater",
+                                    Kind::Quiet,
+                                )
+                                .on_press(move |app: &mut App, act| {
+                                    send_endpoint_to_repeater(app, act, &m, &u, &b);
+                                })
+                                .build(cx)
+                            })),
+                    )
+                    .child(
+                        role::body_strong(t, node.label.clone())
+                            .tooltip(node.label.clone())
+                            .min_w(0.0),
+                    )
+                    .child(
+                        role::data_muted(t, node.id.clone())
+                            .tooltip(node.id.clone())
+                            .min_w(0.0),
+                    ),
             )
             .child(
                 col()
                     .w_full()
-                    .pad_xy(space::MD, space::SM)
+                    .pad_xy(tk.inset, tk.block)
                     .fill(color::well(t))
-                    .radius(tk.radius.control)
                     .gap(space::XS)
                     .child(role::label(t, "Metadata"))
-                    .child(role::data(t, meta_pretty).max_lines(12)),
+                    .child(
+                        role::data(t, meta_pretty.clone())
+                            .max_lines(12)
+                            .tooltip(meta_pretty)
+                            .min_w(0.0),
+                    ),
             );
 
         if !outgoing.is_empty() || !incoming.is_empty() {
-            let mut edges_col = col().w_full().gap(space::XS);
-            edges_col = edges_col.child(role::label(
+            body = body.child(list_head(
                 t,
                 format!(
                     "Connections ({} in / {} out)",
@@ -865,11 +907,8 @@ fn asset_inspector_sidebar(app: &App, cx: &Cx, visible_nodes: &[AssetNode]) -> E
             for e in outgoing.into_iter().take(12) {
                 let target_id = e.target.clone();
                 let line = format!("→ {} ({})", e.target, e.relation);
-                edges_col = edges_col.child(
-                    row()
-                        .w_full()
-                        .pad_xy(space::SM, space::XS)
-                        .hover_fill(color::hover(t))
+                body = body.child(
+                    list_row(t, false)
                         .on_press(move |app: &mut App| {
                             app.graph.selected_asset_id = Some(target_id.clone());
                         })
@@ -879,65 +918,81 @@ fn asset_inspector_sidebar(app: &App, cx: &Cx, visible_nodes: &[AssetNode]) -> E
             for e in incoming.into_iter().take(12) {
                 let src_id = e.source.clone();
                 let line = format!("← {} ({})", e.source, e.relation);
-                edges_col = edges_col.child(
-                    row()
-                        .w_full()
-                        .pad_xy(space::SM, space::XS)
-                        .hover_fill(color::hover(t))
+                body = body.child(
+                    list_row(t, false)
                         .on_press(move |app: &mut App| {
                             app.graph.selected_asset_id = Some(src_id.clone());
                         })
                         .child(role::data_muted(t, line.clone()).tooltip(line).min_w(0.0)),
                 );
             }
-            body = body.child(edges_col);
         }
     } else {
         body = body.child(
-            role::body(t, "Select a node on the canvas or from the list below to inspect its metadata and connections.")
-                .color(t.colors.text_muted),
+            col().w_full().pad(tk.inset).child(
+                role::body(t, "Select a node on the canvas or from the list below to inspect its metadata and connections.")
+                    .color(t.colors.text_muted),
+            ),
         );
     }
 
-    body = body.child(ui::divider(t)).child(role::label(
+    body = body.child(ui::divider(t)).child(list_head(
         t,
         format!("Asset Nodes ({})", visible_nodes.len()),
     ));
     for n in visible_nodes.iter().take(100) {
         let id = n.id.clone();
         let is_sel = g.selected_asset_id.as_deref() == Some(id.as_str());
-        let mut r = row()
-            .key(format!("graph-asset-list-{}", n.id))
-            .w_full()
-            .pad_xy(space::SM, space::XS)
-            .gap(space::XS)
-            .align(Align::Center)
-            .hover_fill(if is_sel {
-                color::selection(t)
-            } else {
-                color::hover(t)
-            })
-            .on_press(move |app: &mut App| {
-                app.graph.selected_asset_id = Some(id.clone());
-            })
-            .child(ui::tag(
-                cx,
-                asset_kind_label(n.kind),
-                asset_kind_tone(n.kind),
-            ))
-            .child(
-                role::data(t, n.label.clone())
-                    .tooltip(n.label.clone())
-                    .min_w(0.0)
-                    .grow(1.0),
-            );
-        if is_sel {
-            r = r.fill(color::selection(t));
-        }
-        body = body.child(r);
+        body = body.child(
+            list_row(t, is_sel)
+                .key(format!("graph-asset-list-{}", n.id))
+                .on_press(move |app: &mut App| {
+                    app.graph.selected_asset_id = Some(id.clone());
+                })
+                .child(ui::tag(
+                    cx,
+                    asset_kind_label(n.kind),
+                    asset_kind_tone(n.kind),
+                ))
+                .child(
+                    role::data(t, n.label.clone())
+                        .tooltip(n.label.clone())
+                        .min_w(0.0),
+                ),
+        );
     }
 
     col().w_full().grow(1.0).h_full().child(head).child(body)
+}
+
+/// The label over a list in an inspector, on the inset.
+fn list_head(t: &weft::Theme, words: String) -> El<App> {
+    row()
+        .w_full()
+        .pad_xy(Tokens::of(t).inset, space::SM)
+        .child(role::label(t, words.clone()).tooltip(words).min_w(0.0))
+}
+
+/// A pressable row of an inspector list, edge to edge, its words on the inset.
+fn list_row(t: &weft::Theme, selected: bool) -> El<App> {
+    let r = row()
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(Tokens::of(t).inset, space::XS)
+        .gap(space::SM)
+        .align(Align::Center)
+        .focusable()
+        .focus_ring(t.colors.focus_ring)
+        .hover_fill(if selected {
+            color::selection(t)
+        } else {
+            color::hover(t)
+        });
+    if selected {
+        r.fill(color::selection(t))
+    } else {
+        r
+    }
 }
 
 fn exploration_graph_view(app: &App, cx: &Cx, size: Size) -> El<App> {
@@ -945,7 +1000,15 @@ fn exploration_graph_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     let tk = Tokens::of(t);
     let g = &app.graph;
 
-    let canvas_area = if g.exploration.nodes.is_empty() {
+    let canvas_area = if !g.loaded {
+        ui::empty_state(
+            cx,
+            "graph-exploration-loading",
+            "Loading exploration graph…",
+            None,
+            None,
+        )
+    } else if g.exploration.nodes.is_empty() {
         ui::empty_state(
             cx,
             "graph-exploration-empty",
@@ -957,6 +1020,8 @@ fn exploration_graph_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         )
     } else {
         let layout = build_exploration_node_graph(&g.exploration.nodes, &g.exploration.edges);
+        let node_count = drawn_count(layout.nodes.len(), g.exploration.nodes.len(), "node");
+        let edge_count = drawn_count(layout.edges.len(), layout.edges.len(), "edge");
         let graph_el = NodeGraph::new("graph-exploration-canvas", layout.nodes, layout.edges)
             .selected(g.selected_exploration_id.clone())
             .size(layout.width, layout.height)
@@ -988,21 +1053,10 @@ fn exploration_graph_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .w_full()
                     .gap(space::SM)
                     .align(Align::Center)
-                    .child(ui::tag(
-                        cx,
-                        format!("{} nodes", g.exploration.nodes.len()),
-                        Tone::Accent,
-                    ))
-                    .child(ui::tag(
-                        cx,
-                        format!("{} edges", g.exploration.edges.len()),
-                        Tone::Neutral,
-                    ))
+                    .child(ui::tag(cx, node_count, Tone::Accent))
+                    .child(ui::tag(cx, edge_count, Tone::Neutral))
                     .child(el().grow(1.0))
-                    .child(role::caption(
-                        t,
-                        "Goal → Intent → Action → Outcome → Finding",
-                    )),
+                    .child(canvas_hint(t, "Goal → Intent → Action → Outcome → Finding")),
             )
             .child(zoom_el)
     };
@@ -1017,52 +1071,54 @@ fn exploration_graph_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .pad(tk.inset)
-        .gap(space::MD);
+        .scroll_y();
 
     if let Some(node) = selected {
         let tone = exploration_node_tone(node.kind, node.status);
-        inspector_body = inspector_body
-            .child(
-                wrap_row()
-                    .w_full()
-                    .gap(space::XS)
-                    .child(ui::tag(cx, exploration_kind_label(node.kind), tone))
-                    .child(ui::tag(
-                        cx,
-                        exploration_status_label(node.status),
-                        Tone::Neutral,
-                    )),
-            )
-            .child(
-                role::body_strong(t, node.title.clone())
-                    .tooltip(node.title.clone())
-                    .min_w(0.0),
-            )
-            .child(
-                role::data_muted(t, node.id.clone())
-                    .tooltip(node.id.clone())
-                    .min_w(0.0),
-            );
-        if let Some(anchor) = &node.asset_anchor {
-            inspector_body = inspector_body.child(
-                role::caption(t, format!("Asset anchor: {anchor}"))
-                    .tooltip(anchor.clone())
-                    .min_w(0.0),
-            );
-        }
+        inspector_body = inspector_body.child(
+            col()
+                .w_full()
+                .pad(tk.inset)
+                .gap(space::SM)
+                .child(
+                    wrap_row()
+                        .w_full()
+                        .gap(space::XS)
+                        .child(ui::tag(cx, exploration_kind_label(node.kind), tone))
+                        .child(ui::tag(
+                            cx,
+                            exploration_status_label(node.status),
+                            Tone::Neutral,
+                        )),
+                )
+                .child(
+                    role::body_strong(t, node.title.clone())
+                        .tooltip(node.title.clone())
+                        .min_w(0.0),
+                )
+                .child(
+                    role::data_muted(t, node.id.clone())
+                        .tooltip(node.id.clone())
+                        .min_w(0.0),
+                )
+                .children(node.asset_anchor.as_ref().map(|anchor| {
+                    let line = format!("Asset anchor: {anchor}");
+                    role::caption(t, line.clone()).tooltip(line).min_w(0.0)
+                })),
+        );
     } else {
         inspector_body = inspector_body.child(
-            role::body(
-                t,
-                "Select an exploration node to inspect its status and asset anchor.",
-            )
-            .color(t.colors.text_muted),
+            col().w_full().pad(tk.inset).child(
+                role::body(
+                    t,
+                    "Select an exploration node to inspect its status and asset anchor.",
+                )
+                .color(t.colors.text_muted),
+            ),
         );
     }
 
-    inspector_body = inspector_body.child(ui::divider(t)).child(role::label(
+    inspector_body = inspector_body.child(ui::divider(t)).child(list_head(
         t,
         format!("Exploration Nodes ({})", g.exploration.nodes.len()),
     ));
@@ -1070,31 +1126,19 @@ fn exploration_graph_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         let id = n.id.clone();
         let is_sel = g.selected_exploration_id.as_deref() == Some(id.as_str());
         let tone = exploration_node_tone(n.kind, n.status);
-        let mut r = row()
-            .key(format!("graph-exp-list-{}", n.id))
-            .w_full()
-            .pad_xy(space::SM, space::XS)
-            .gap(space::XS)
-            .align(Align::Center)
-            .hover_fill(if is_sel {
-                color::selection(t)
-            } else {
-                color::hover(t)
-            })
-            .on_press(move |app: &mut App| {
-                app.graph.selected_exploration_id = Some(id.clone());
-            })
-            .child(ui::tag(cx, exploration_kind_label(n.kind), tone))
-            .child(
-                role::data(t, n.title.clone())
-                    .tooltip(n.title.clone())
-                    .min_w(0.0)
-                    .grow(1.0),
-            );
-        if is_sel {
-            r = r.fill(color::selection(t));
-        }
-        inspector_body = inspector_body.child(r);
+        inspector_body = inspector_body.child(
+            list_row(t, is_sel)
+                .key(format!("graph-exp-list-{}", n.id))
+                .on_press(move |app: &mut App| {
+                    app.graph.selected_exploration_id = Some(id.clone());
+                })
+                .child(ui::tag(cx, exploration_kind_label(n.kind), tone))
+                .child(
+                    role::data(t, n.title.clone())
+                        .tooltip(n.title.clone())
+                        .min_w(0.0),
+                ),
+        );
     }
 
     let inspector = col()
@@ -1445,7 +1489,7 @@ fn ingest_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                     row()
                         .key(format!("graph-imported-ep-{idx}"))
                         .w_full()
-                        .pad_xy(space::SM, space::XS)
+                        .pad_xy(0.0, space::XS)
                         .gap(space::SM)
                         .align(Align::Center)
                         .child(role::method(t, &ep.method).w(56.0).shrink(0.0))
@@ -1539,6 +1583,71 @@ mod tests {
         assert_eq!(layout.nodes.len(), 2);
         assert_eq!(layout.edges.len(), 1);
         assert_ne!(layout.nodes[0].pos.x, layout.nodes[1].pos.x);
+    }
+
+    fn asset(id: &str, kind: AssetKind) -> AssetNode {
+        AssetNode {
+            id: id.into(),
+            kind,
+            label: id.into(),
+            metadata: json!({}),
+        }
+    }
+
+    fn edge(source: &str, target: &str, relation: &str) -> GraphEdgeView {
+        GraphEdgeView {
+            id: format!("{source}->{target}:{relation}"),
+            source: source.into(),
+            target: target.into(),
+            relation: relation.into(),
+        }
+    }
+
+    fn column_of(layout: &model::VisualGraphLayout, id: &str) -> f32 {
+        layout.nodes.iter().find(|n| n.id == id).unwrap().pos.x
+    }
+
+    #[test]
+    fn layout_draws_one_wire_per_pair_and_keeps_cycles_left_to_right() {
+        let nodes = [
+            asset("origin", AssetKind::Origin),
+            asset("a", AssetKind::Endpoint),
+            asset("b", AssetKind::Endpoint),
+            asset("c", AssetKind::Endpoint),
+            asset("lone", AssetKind::Technology),
+        ];
+        let edges = [
+            edge("origin", "a", "exposes"),
+            edge("origin", "a", "links"),
+            edge("origin", "b", "exposes"),
+            edge("b", "c", "calls"),
+            edge("c", "b", "calls"),
+            edge("a", "a", "self"),
+            edge("origin", "hidden", "exposes"),
+        ];
+        let layout = build_asset_node_graph(&nodes, &edges);
+        assert_eq!(layout.nodes.len(), 5);
+        // origin->a twice is one wire; the self-loop and the edge to a missing node are none.
+        assert_eq!(layout.edges.len(), 4);
+        // b is one step from the root like a, though it sits on the b <-> c cycle.
+        assert_eq!(column_of(&layout, "a"), column_of(&layout, "b"));
+        assert!(column_of(&layout, "origin") < column_of(&layout, "b"));
+        assert!(column_of(&layout, "b") < column_of(&layout, "c"));
+        // The isolated node keeps its kind's column.
+        let lone = layout.nodes.iter().find(|n| n.id == "lone").unwrap();
+        assert!(lone.inputs.is_empty() && lone.outputs.is_empty());
+    }
+
+    #[test]
+    fn layout_of_a_cycle_with_no_root_uses_default_columns() {
+        let nodes = [
+            asset("a", AssetKind::Origin),
+            asset("b", AssetKind::Endpoint),
+        ];
+        let edges = [edge("a", "b", "x"), edge("b", "a", "y")];
+        let layout = build_asset_node_graph(&nodes, &edges);
+        assert_eq!(layout.edges.len(), 2);
+        assert!(column_of(&layout, "a") < column_of(&layout, "b"));
     }
 
     #[test]

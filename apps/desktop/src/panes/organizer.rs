@@ -586,6 +586,9 @@ pub struct State {
     manual_request: String,
     manual_response: String,
     loaded: bool,
+    /// Bumped by each item listing; a listing that answers after a newer one was asked for
+    /// (a search typed on) is dropped.
+    items_query: u64,
 }
 
 impl Default for State {
@@ -610,6 +613,7 @@ impl Default for State {
             manual_request: "GET / HTTP/1.1\nHost: example.com\n\n".to_string(),
             manual_response: String::new(),
             loaded: false,
+            items_query: 0,
         }
     }
 }
@@ -663,7 +667,12 @@ fn reload_collections(app: &mut App) {
 fn reload_items(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     let filter = app.organizer.filter();
-    app.spawn(host.organizer_list_items(filter), |app, _, result| {
+    app.organizer.items_query += 1;
+    let query = app.organizer.items_query;
+    app.spawn(host.organizer_list_items(filter), move |app, _, result| {
+        if app.organizer.items_query != query {
+            return;
+        }
         app.organizer.loaded = true;
         match result {
             Ok(items) => {
@@ -691,16 +700,26 @@ fn load_detail(app: &mut App, id: i64) {
             return;
         }
         match result {
-            Ok(detail) => {
-                app.organizer.notes_draft = detail.item.notes.clone();
-                app.organizer.detail = Some(detail);
-            }
+            Ok(detail) => apply_detail(&mut app.organizer, detail),
             Err(e) => {
                 app.organizer.detail = None;
                 app.toast(Tone::Danger, e);
             }
         }
     });
+}
+
+/// Show a freshly loaded item. The notes field takes the stored notes, unless this reloads the
+/// shown item (after a status change or a move) and the field holds unsaved edits to it.
+fn apply_detail(o: &mut State, detail: OrganizerItemDetail) {
+    let unsaved = o
+        .detail
+        .as_ref()
+        .is_some_and(|d| d.item.id == detail.item.id && d.item.notes != o.notes_draft);
+    if !unsaved {
+        o.notes_draft.clone_from(&detail.item.notes);
+    }
+    o.detail = Some(detail);
 }
 
 fn select_collection(app: &mut App, id: i64) {
@@ -1721,6 +1740,12 @@ fn raw_message_well(
         Some(raw) => {
             let lines: Rc<[String]> = Rc::from(raw.lines().map(str::to_string).collect::<Vec<_>>());
             let count = lines.len();
+            // The list is as wide as the longest line, so a long line scrolls sideways
+            // instead of running past its row.
+            let content_w = lines
+                .iter()
+                .max_by_key(|l| l.chars().count())
+                .map_or(0.0, |l| ui::data_w(tk.text.label.size, l) + 2.0 * tk.inset);
             let list_key = format!("{key}-lines");
             let row_prefix = key.to_string();
             col()
@@ -1747,7 +1772,8 @@ fn raw_message_well(
                                 .child(ui::text::data(t, lines[i].clone()))
                         },
                     )
-                    .w_full(),
+                    .w_full()
+                    .min_w(content_w),
                 )
         }
         None => col()
@@ -2014,6 +2040,72 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloading_the_shown_item_keeps_unsaved_notes() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "penta-weft-organizer-notes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let blobs = BlobStore::open(&dir).unwrap();
+        let stash = |url: &str| {
+            stash_into_store(
+                &store,
+                &blobs,
+                StashInput {
+                    collection_id: ORGANIZER_DEFAULT_COLLECTION_ID,
+                    tool: "manual".to_string(),
+                    method: "GET".to_string(),
+                    url: url.to_string(),
+                    request_raw: "GET / HTTP/1.1\nHost: a\n\n".to_string(),
+                    response_raw: None,
+                    source_traffic_id: None,
+                },
+            )
+            .unwrap()
+        };
+        let a = stash("https://a.test/");
+        let b = stash("https://b.test/");
+        store
+            .update_organizer_item(a.id, None, Some("stored"))
+            .unwrap();
+
+        let mut o = State::default();
+        apply_detail(&mut o, load_item_detail(&store, &blobs, a.id).unwrap());
+        assert_eq!(o.notes_draft, "stored");
+
+        // Typing, then a status change reloads the same item: the typing stays.
+        o.notes_draft = "unsaved".to_string();
+        store
+            .update_organizer_item(a.id, Some(OrganizerStatus::Done), None)
+            .unwrap();
+        apply_detail(&mut o, load_item_detail(&store, &blobs, a.id).unwrap());
+        assert_eq!(o.notes_draft, "unsaved");
+        assert_eq!(
+            o.detail.as_ref().unwrap().item.status,
+            OrganizerStatus::Done
+        );
+
+        // Notes changed in the store while the field was untouched: the stored notes show.
+        o.notes_draft = "stored".to_string();
+        apply_detail(&mut o, load_item_detail(&store, &blobs, a.id).unwrap());
+        store
+            .update_organizer_item(a.id, None, Some("changed elsewhere"))
+            .unwrap();
+        apply_detail(&mut o, load_item_detail(&store, &blobs, a.id).unwrap());
+        assert_eq!(o.notes_draft, "changed elsewhere");
+
+        // Another item shows its own notes.
+        apply_detail(&mut o, load_item_detail(&store, &blobs, b.id).unwrap());
+        assert_eq!(o.notes_draft, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn response_status_parses_http_status_lines() {

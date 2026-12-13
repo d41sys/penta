@@ -1,0 +1,48 @@
+== sev-filter-open
+press findings-sev-filter
+tick 100
+settle
+== triage-filter-open
+key Escape
+tick 100
+press findings-triage-filter
+tick 100
+settle
+== passive
+key Escape
+tick 100
+press findings-tabs:1
+tick 200
+settle
+== passive-filter-empty
+focus findings-passive-search:input
+type zz-no-such-alert-zz
+tick 100
+settle
+== coverage-empty
+press findings-tabs:2
+tick 200
+settle
+== coverage-filled
+focus findings-cov-surface:input
+type /api/v1/orders/{id}/invoices/download?format=pdf&include=line-items,customer,shipping
+focus findings-cov-reason:input
+type Tested with two tenants; every cross-tenant request returned 403 with an empty body
+press findings-cov-record
+tick 300
+settle
+focus findings-cov-surface:input
+type /api/cart
+press findings-cov-record
+tick 300
+settle
+== export
+press findings-tabs:3
+tick 400
+settle
+== export-json
+press findings-export-format
+tick 100
+press findings-export-format:list:2
+tick 400
+settle

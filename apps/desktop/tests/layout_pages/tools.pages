@@ -1,0 +1,48 @@
+== guide-second
+press tools-plugin-row-ffuf
+tick 100
+settle
+== filter-empty
+focus tools-plugin-search:input
+type zz-no-such-tool
+tick 100
+settle
+== filter-hides-selected
+focus tools-plugin-search:input
+key a cmd
+type nuclei
+tick 100
+settle
+== filter-cleared
+focus tools-plugin-search:input
+key a cmd
+key Backspace
+press tools-filter-path
+tick 100
+settle
+== custom-tools
+press tools-filter-all
+press tools-subtab:1
+tick 100
+settle
+== custom-dryrun
+press tools-ct-dryrun
+tick 300
+settle
+== custom-saved
+press tools-ct-save
+tick 300
+settle
+== custom-command
+press tools-ct-kind
+tick 100
+settle
+== remote-mcp
+key Escape
+press tools-subtab:2
+tick 100
+settle
+== practice-labs
+press tools-subtab:3
+tick 100
+settle

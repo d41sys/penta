@@ -1,0 +1,67 @@
+== diff-view
+press code-review-repo-right-mode:1
+tick 100
+settle
+== diff-empty-parse
+focus code-review-diff-input:area
+key a cmd
+key Backspace
+press code-review-diff-parse
+tick 100
+settle
+== diff-sample
+press code-review-diff-sample
+tick 100
+settle
+== repo-opened
+press code-review-repo-right-mode:0
+focus code-review-repo-path:input
+key a cmd
+type /Users/d41sy/.cargo/bin/git/checkouts/weft-45d62052f90b3cb8/e8e15ba/kit
+press code-review-open-repo
+tick 500
+settle
+tick 500
+settle
+== hotspots
+press code-review-tabs:1
+tick 100
+settle
+== hotspots-scanned
+press code-review-scan-hotspots
+tick 500
+settle
+tick 1000
+settle
+== routes
+press code-review-tabs:2
+tick 100
+settle
+== routes-run
+press code-review-extract-routes
+tick 500
+settle
+press code-review-variant-generate
+tick 100
+settle
+press code-review-sweep-variants
+tick 500
+settle
+tick 1000
+settle
+== triage
+press code-review-tabs:3
+tick 100
+settle
+== triage-built
+press code-review-build-triage
+tick 100
+settle
+== threat-model
+press code-review-w14-subtab:1
+tick 100
+settle
+== threat-generated
+press code-review-generate-threat-model
+tick 100
+settle

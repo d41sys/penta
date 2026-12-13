@@ -953,8 +953,11 @@ fn samples_section(app: &App, cx: &Cx) -> El<App> {
                 .color(t.colors.text_body)
                 .spellcheck(false)
                 .on_change(|s: &mut App, _, v: &str| {
-                    if s.sequencer.active_capture_id.is_none() {
-                        s.sequencer.samples = v.to_string();
+                    let sq = &mut s.sequencer;
+                    if sq.active_capture_id.is_none() && sq.samples != v {
+                        sq.samples = v.to_string();
+                        // The report described the samples as they were.
+                        sq.report = None;
                     }
                 })
                 .w_full()
@@ -1346,6 +1349,47 @@ fn meter_bar(ratio: f32, color: weft::Color, cx: &Cx) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_show_no_nan_or_negative_figures_on_edge_samples() {
+        let cases: [&[&str]; 4] = [
+            &["a", "b"],
+            &["aaaa", "aaaa"],
+            &["x", "longer-token-1", "mid42"],
+            &["é日", "é日x", "ü"],
+        ];
+        for case in cases {
+            let samples: Vec<String> = case.iter().map(|s| s.to_string()).collect();
+            let r = analyze_token_samples(&samples);
+            let mut figures = vec![
+                ("avg_length", r.avg_length),
+                ("shannon", r.shannon_bits_per_char),
+                ("effective_bits", r.effective_bits),
+                ("monobit", r.monobit_ones_ratio),
+            ];
+            figures.extend(r.char_positions.iter().flat_map(|p| {
+                [
+                    ("char entropy", p.entropy_bits),
+                    ("char max", p.max_bits),
+                    ("char top", p.top_ratio),
+                ]
+            }));
+            figures.extend(r.bit_positions.iter().flat_map(|b| {
+                [
+                    ("bit ones", b.ones_ratio),
+                    ("bit expected", b.expected_ratio),
+                ]
+            }));
+            figures.extend(r.fips.iter().map(|f| ("fips", f.statistic)));
+            // A negative zero would be drawn as "-0.0 bits".
+            for (name, v) in figures {
+                assert!(
+                    v.is_finite() && v >= 0.0 && v.is_sign_positive(),
+                    "{case:?}: {name} = {v}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn parse_samples_trims_and_skips_blank_lines() {

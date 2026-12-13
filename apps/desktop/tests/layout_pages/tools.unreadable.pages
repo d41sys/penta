@@ -1,0 +1,10 @@
+== mcp-unreadable
+press tools-subtab:2
+tick 200
+settle
+expect tools-mcp-discard role = button
+== mcp-discard-asked
+press tools-mcp-discard
+tick 100
+settle
+expect tools-mcp-discard-confirm role = button

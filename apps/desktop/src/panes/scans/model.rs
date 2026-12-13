@@ -389,7 +389,7 @@ pub fn now_ms() -> i64 {
 
 pub fn state_tone(state: ScanState) -> Tone {
     match state {
-        ScanState::Crawling | ScanState::Discovering | ScanState::Auditing => Tone::Accent,
+        ScanState::Crawling | ScanState::Discovering | ScanState::Auditing => Tone::Neutral,
         ScanState::Paused => Tone::Warning,
         ScanState::Finished => Tone::Success,
         ScanState::Stopped => Tone::Neutral,
@@ -401,7 +401,6 @@ pub fn severity_tone(severity: &str) -> Tone {
     match severity.to_ascii_lowercase().as_str() {
         "critical" | "high" => Tone::Danger,
         "medium" => Tone::Warning,
-        "low" => Tone::Accent,
         _ => Tone::Neutral,
     }
 }
@@ -469,8 +468,10 @@ pub fn format_time_ms(time_ms: i64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+/// How far the work got: full only once it finished; a stopped or failed task keeps the share
+/// it reached.
 pub fn progress_fraction(task: &ScanTaskSummary) -> f64 {
-    if !task.state.is_running() {
+    if task.state == ScanState::Finished {
         return 1.0;
     }
     if task.items_total == 0 {

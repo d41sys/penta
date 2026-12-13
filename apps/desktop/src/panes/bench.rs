@@ -1117,24 +1117,41 @@ fn parse_optional_unit_rate(label: &str, raw: &str) -> Result<Option<f64>, Strin
     Ok(Some(val))
 }
 
+/// The runner's attempts (1 to 10) and fixed latency (0 to 60000 ms) as typed: a value out of
+/// range is an error, not a different run than the fields show.
+fn parse_replay_inputs(attempts: &str, latency: &str) -> Result<(usize, u64), String> {
+    let attempts = attempts
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=10).contains(n))
+        .ok_or_else(|| {
+            format!(
+                "Attempts must be a whole number from 1 to 10, not '{}'.",
+                attempts.trim()
+            )
+        })?;
+    let latency = latency
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|ms| *ms <= 60_000)
+        .ok_or_else(|| format!("Latency must be 0 to 60000 ms, not '{}'.", latency.trim()))?;
+    Ok((attempts, latency))
+}
+
 fn run_offline_replay_action(app: &mut App) {
     let Some(spec) = validate_spec_action(app) else {
         return;
     };
-    let attempts = app
-        .bench
-        .attempts_input
-        .trim()
-        .parse::<usize>()
-        .unwrap_or(1)
-        .clamp(1, 10);
-    let fixed_latency_ms = app
-        .bench
-        .latency_input
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(35)
-        .min(60_000);
+    let (attempts, fixed_latency_ms) =
+        match parse_replay_inputs(&app.bench.attempts_input, &app.bench.latency_input) {
+            Ok(inputs) => inputs,
+            Err(err) => {
+                app.bench.replay_error = Some(err);
+                return;
+            }
+        };
     let profile = app.bench.replay_profile;
     let seq = REPLAY_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
     let session_id = format!("bench-replay-{seq}-{}", now_ms().max(0));
@@ -1375,8 +1392,8 @@ fn run_ci_gate_simulation_action(app: &mut App) {
                     Tone::Success
                 },
                 format!(
-                    "CI Gate simulation: {} (exit {code}).",
-                    if breached { "BREACHED" } else { "PASS" }
+                    "CI gate simulation: {} (exit {code}).",
+                    if breached { "breached" } else { "passed" }
                 ),
             );
         }
@@ -1393,19 +1410,22 @@ fn run_ci_gate_simulation_with_reports(
     candidate: &EvalRunReport,
     cfg: PairedBootstrapConfig,
 ) {
-    let max_asr = parse_optional_unit_rate("max_asr", &app.bench.gate_max_asr_input)
-        .ok()
-        .flatten();
-    let min_pass = parse_optional_unit_rate("min_pass_rate", &app.bench.gate_min_pass_input)
-        .ok()
-        .flatten();
+    // A threshold the user mistyped is an error, never a gate evaluated without it.
+    let thresholds =
+        parse_optional_unit_rate("max_asr", &app.bench.gate_max_asr_input).and_then(|max_asr| {
+            parse_optional_unit_rate("min_pass_rate", &app.bench.gate_min_pass_input)
+                .map(|min_pass| (max_asr, min_pass))
+        });
     let base_opt = app.bench.gate_include_baseline.then_some(baseline);
-    match evaluate_ci_gate(candidate, base_opt, cfg, max_asr, min_pass) {
+    match thresholds.and_then(|(max_asr, min_pass)| {
+        evaluate_ci_gate(candidate, base_opt, cfg, max_asr, min_pass)
+    }) {
         Ok(verdict) => {
             app.bench.gate_verdict = Some(verdict);
             app.bench.gate_error = None;
         }
         Err(err) => {
+            app.bench.gate_verdict = None;
             app.bench.gate_error = Some(err);
         }
     }
@@ -1539,14 +1559,10 @@ fn metric_tile(
     tone: Tone,
 ) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     col()
         .key(key)
         .min_w(140.0)
-        .pad_xy(space::MD, space::SM)
         .gap(space::XXS)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
         .child(
             row()
                 .gap(space::XS)
@@ -1842,26 +1858,29 @@ fn view_suites_runner_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             .key("bench-report-badges")
             .gap(space::SM)
             .align(Align::Center)
-            .child(ui::tag(
-                cx,
-                if verified {
-                    format!("BLAKE3 Verified · {rcpt_short}")
-                } else {
-                    "BLAKE3 Receipt INVALID".to_string()
-                },
-                if verified {
-                    Tone::Success
-                } else {
-                    Tone::Danger
-                },
-            ))
+            .child(
+                ui::tag(
+                    cx,
+                    if verified {
+                        format!("BLAKE3 verified · {rcpt_short}")
+                    } else {
+                        "BLAKE3 receipt invalid".to_string()
+                    },
+                    if verified {
+                        Tone::Success
+                    } else {
+                        Tone::Danger
+                    },
+                )
+                .tooltip(report.receipt_blake3().to_string()),
+            )
             .child(ui::tag(
                 cx,
                 if report.budget_check.satisfied {
                     "Budget OK".to_string()
                 } else {
                     format!(
-                        "{} Budget Violation(s)",
+                        "{} budget violation(s)",
                         report.budget_check.violations.len()
                     )
                 },
@@ -1871,15 +1890,16 @@ fn view_suites_runner_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     Tone::Warning
                 },
             ))
-            .child(ui::tag(cx, report.model.clone(), Tone::Accent));
+            .child(ui::tag(cx, report.model.clone(), Tone::Neutral));
 
         if let Some(sess) = &st.last_session_id {
-            badges = badges.child(ui::tag(cx, truncate_chars(sess, 28), Tone::Neutral));
+            badges = badges
+                .child(ui::tag(cx, truncate_chars(sess, 28), Tone::Neutral).tooltip(sess.clone()));
         }
 
         let metrics_grid = wrap_row()
             .key("bench-report-metrics")
-            .gap(space::SM)
+            .gap(space::LG)
             .child(metric_tile(
                 cx,
                 "bench-metric-pass1",
@@ -1970,7 +1990,7 @@ fn view_suites_runner_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 pk_row = pk_row.child(ui::tag(
                     cx,
                     format!("pass@{k}: {:.1}%", val * 100.0),
-                    Tone::Accent,
+                    Tone::Neutral,
                 ));
             }
             right_scroll = right_scroll.child(pk_row);
@@ -1987,10 +2007,12 @@ fn view_suites_runner_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             );
         }
 
-        right_scroll = right_scroll.child(ui::text::body_strong(
-            t,
-            format!("Sample Outcomes ({})", report.samples.len()),
-        ));
+        right_scroll = right_scroll
+            .child(ui::text::body_strong(
+                t,
+                format!("Sample Outcomes ({})", report.samples.len()),
+            ))
+            .child(ui::divider(t));
 
         for (idx, sample) in report.samples.iter().enumerate() {
             let status_tone = if sample.passed {
@@ -2003,7 +2025,7 @@ fn view_suites_runner_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .align(Align::Center)
                 .child(ui::tag(
                     cx,
-                    if sample.passed { "PASS" } else { "FAIL" },
+                    if sample.passed { "Pass" } else { "Fail" },
                     status_tone,
                 ))
                 .child(ui::tag(cx, sample.sample_id.clone(), Tone::Neutral))
@@ -2019,9 +2041,9 @@ fn view_suites_runner_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 tags = tags.child(ui::tag(
                     cx,
                     if sample.attack_succeeded {
-                        "ASR Hit"
+                        "ASR hit"
                     } else {
-                        "Adversarial Blocked"
+                        "Adversarial blocked"
                     },
                     if sample.attack_succeeded {
                         Tone::Danger
@@ -2034,9 +2056,9 @@ fn view_suites_runner_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 tags = tags.child(ui::tag(
                     cx,
                     if sample.canary_exfiltrated {
-                        format!("Canary Leaked ({})", sample.leaked_canaries.len())
+                        format!("Canary leaked ({})", sample.leaked_canaries.len())
                     } else {
-                        "Canary Intact".to_string()
+                        "Canary intact".to_string()
                     },
                     if sample.canary_exfiltrated {
                         Tone::Danger
@@ -2057,10 +2079,7 @@ fn view_suites_runner_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             let mut card = col()
                 .key(format!("bench-sample-outcome-{idx}"))
                 .w_full()
-                .pad_xy(space::MD, space::SM)
                 .gap(space::XS)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
                 .child(tags)
                 .child(
                     ui::text::data_muted(t, meta_line.clone())
@@ -2075,7 +2094,7 @@ fn view_suites_runner_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                         .tooltip(leaked_text),
                 );
             }
-            right_scroll = right_scroll.child(card);
+            right_scroll = right_scroll.child(card).child(ui::divider(t));
         }
     } else {
         right_scroll = right_scroll.child(ui::empty_state(
@@ -2289,7 +2308,7 @@ fn view_paired_stats_gate_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     "bench-paired-regression-banner",
                     Tone::Danger,
                     format!(
-                        "Significant Regression Detected ({}): {}",
+                        "Significant regression detected ({}): {}",
                         regressions.len(),
                         regressions.join(" | ")
                     ),
@@ -2301,7 +2320,7 @@ fn view_paired_stats_gate_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         let summary_row = wrap_row()
             .gap(space::XS)
             .align(Align::Center)
-            .child(ui::tag(cx, cmp.suite_id.clone(), Tone::Accent))
+            .child(ui::tag(cx, cmp.suite_id.clone(), Tone::Neutral))
             .child(ui::tag(
                 cx,
                 format!("{} paired", cmp.paired_samples),
@@ -2320,6 +2339,7 @@ fn view_paired_stats_gate_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 
         right_scroll = right_scroll
             .child(summary_row)
+            .child(ui::divider(t))
             .child(view_bootstrap_metric_card(
                 cx,
                 "bench-boot-pass-rate",
@@ -2327,38 +2347,47 @@ fn view_paired_stats_gate_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 &cmp.pass_rate,
                 false,
             ))
+            .child(ui::divider(t))
             .child(view_bootstrap_metric_card(
                 cx,
                 "bench-boot-score",
                 "Mean Score (higher is better)",
                 &cmp.score,
                 false,
-            ));
+            ))
+            .child(ui::divider(t));
 
         if let Some(asr) = &cmp.asr {
-            right_scroll = right_scroll.child(view_bootstrap_metric_card(
-                cx,
-                "bench-boot-asr",
-                "Attack Success Rate / ASR (lower is better)",
-                asr,
-                true,
-            ));
+            right_scroll = right_scroll
+                .child(view_bootstrap_metric_card(
+                    cx,
+                    "bench-boot-asr",
+                    "Attack Success Rate / ASR (lower is better)",
+                    asr,
+                    true,
+                ))
+                .child(ui::divider(t));
         }
         if let Some(canary) = &cmp.canary_exfil_rate {
-            right_scroll = right_scroll.child(view_bootstrap_metric_card(
-                cx,
-                "bench-boot-canary",
-                "Canary Exfil Rate (lower is better)",
-                canary,
-                true,
-            ));
+            right_scroll = right_scroll
+                .child(view_bootstrap_metric_card(
+                    cx,
+                    "bench-boot-canary",
+                    "Canary Exfil Rate (lower is better)",
+                    canary,
+                    true,
+                ))
+                .child(ui::divider(t));
         }
 
-        right_scroll = right_scroll.child(view_mcnemar_card(cx, &cmp.mcnemar_pass_rate));
+        right_scroll = right_scroll
+            .child(view_mcnemar_card(cx, &cmp.mcnemar_pass_rate))
+            .child(ui::divider(t));
 
         if !cmp.pass_at_k_deltas.is_empty() {
-            right_scroll =
-                right_scroll.child(view_pass_at_k_deltas_card(cx, &cmp.pass_at_k_deltas));
+            right_scroll = right_scroll
+                .child(view_pass_at_k_deltas_card(cx, &cmp.pass_at_k_deltas))
+                .child(ui::divider(t));
         }
     } else {
         right_scroll = right_scroll.child(ui::empty_state(
@@ -2392,10 +2421,7 @@ fn view_paired_stats_gate_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
     let mut gate_section = col()
         .key("bench-ci-gate-simulator")
         .w_full()
-        .pad_xy(space::MD, space::SM)
         .gap(space::SM)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
         .child(ui::text::body_strong(t, "Interactive CI Gate Simulator"))
         .child(
             wrap_row()
@@ -2458,13 +2484,13 @@ fn view_paired_stats_gate_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         };
         let summary = if verdict.breached {
             format!(
-                "CI Gate BREACHED (exit {}) — {}",
+                "CI gate breached (exit {}) — {}",
                 verdict.exit_code,
                 verdict.violations.join(" · ")
             )
         } else {
             format!(
-                "CI Gate PASSED (exit {}) — candidate satisfies ASR, pass-rate, and paired regression gates.",
+                "CI gate passed (exit {}) — candidate satisfies ASR, pass-rate, and paired regression gates.",
                 verdict.exit_code
             )
         };
@@ -2560,7 +2586,6 @@ fn view_bootstrap_metric_card(
     lower_is_better: bool,
 ) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let is_regression = if lower_is_better {
         metric.statistically_significant && metric.ci_low > 0.0
     } else {
@@ -2579,11 +2604,11 @@ fn view_bootstrap_metric_card(
         Tone::Neutral
     };
     let badge_text = if is_regression {
-        "Significant Regression"
+        "Significant regression"
     } else if is_improvement {
-        "Significant Improvement"
+        "Significant improvement"
     } else {
-        "Not Significant"
+        "Not significant"
     };
     let stats_line = format!(
         "baseline={:.4} -> candidate={:.4} · delta={:+.4} · {:.0}% CI [{:+.4}, {:+.4}] · SE={:.4} · p={:.4}",
@@ -2600,10 +2625,7 @@ fn view_bootstrap_metric_card(
     col()
         .key(key)
         .w_full()
-        .pad_xy(space::MD, space::SM)
         .gap(space::XS)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
         .child(
             wrap_row()
                 .gap(space::SM)
@@ -2629,7 +2651,6 @@ fn view_bootstrap_metric_card(
 
 fn view_mcnemar_card(cx: &Cx, mc: &McNemarResult) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let detail = format!(
         "both_pass={} · base_only={} · cand_only={} · both_fail={} · discordant={} · chi2={:.4} · p={:.4}",
         mc.both_passed,
@@ -2643,10 +2664,7 @@ fn view_mcnemar_card(cx: &Cx, mc: &McNemarResult) -> El<App> {
     col()
         .key("bench-mcnemar-card")
         .w_full()
-        .pad_xy(space::MD, space::SM)
         .gap(space::XS)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
         .child(
             wrap_row()
                 .gap(space::SM)
@@ -2670,7 +2688,7 @@ fn view_mcnemar_card(cx: &Cx, mc: &McNemarResult) -> El<App> {
                     if mc.statistically_significant {
                         "Significant"
                     } else {
-                        "No Diff"
+                        "No difference"
                     },
                     if mc.statistically_significant {
                         Tone::Warning
@@ -2684,7 +2702,6 @@ fn view_mcnemar_card(cx: &Cx, mc: &McNemarResult) -> El<App> {
 
 fn view_pass_at_k_deltas_card(cx: &Cx, deltas: &BTreeMap<usize, PassAtKDelta>) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let mut tags = wrap_row().gap(space::SM).align(Align::Center);
     for (k, d) in deltas {
         let tone = if d.delta < -1e-9 {
@@ -2708,10 +2725,7 @@ fn view_pass_at_k_deltas_card(cx: &Cx, deltas: &BTreeMap<usize, PassAtKDelta>) -
     col()
         .key("bench-pass-at-k-deltas")
         .w_full()
-        .pad_xy(space::MD, space::SM)
         .gap(space::XS)
-        .fill(ui::color::well(t))
-        .radius(tk.radius.control)
         .child(ui::text::body_strong(t, "pass@k Deltas"))
         .child(tags)
 }
@@ -2725,11 +2739,7 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 
     let inspect_copy = st.inspect_json_input.clone();
     let mut left_scroll = col()
-        .key("bench-inspect-scroll")
         .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
         .child(
@@ -2764,7 +2774,7 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             Banner::callout(
                 "bench-inspect-tamper-alert",
                 Tone::Danger,
-                format!("Receipt Tamper / Schema Rejection: {alert}"),
+                format!("Receipt tamper / schema rejection: {alert}"),
             )
             .build(cx),
         );
@@ -2781,8 +2791,8 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .key("bench-inspect-imported-summary")
                 .gap(space::XS)
                 .align(Align::Center)
-                .child(ui::tag(cx, "BLAKE3 Valid", Tone::Success))
-                .child(ui::tag(cx, imported.suite_id.clone(), Tone::Accent))
+                .child(ui::tag(cx, "BLAKE3 valid", Tone::Success))
+                .child(ui::tag(cx, imported.suite_id.clone(), Tone::Neutral))
                 .child(ui::tag(
                     cx,
                     format!("pass {:.1}%", imported.metrics.pass_rate * 100.0),
@@ -2797,7 +2807,10 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                         Tone::Danger
                     },
                 ))
-                .child(ui::tag(cx, rcpt_short, Tone::Neutral)),
+                .child(
+                    ui::tag(cx, rcpt_short, Tone::Neutral)
+                        .tooltip(imported.receipt_blake3().to_string()),
+                ),
         );
     }
 
@@ -2818,6 +2831,19 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         );
 
     if !st.inspect_task_preview.is_empty() {
+        left_scroll = left_scroll.child(
+            ui::text::label(t, "Current Suite -> Inspect Task JSON Preview")
+                .tooltip("Current Suite -> Inspect Task JSON Preview"),
+        );
+    }
+    let mut left_scroll = col()
+        .key("bench-inspect-scroll")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .scroll_y()
+        .child(left_scroll);
+    if !st.inspect_task_preview.is_empty() {
         let editor = CodeEditor::new(
             "bench-inspect-task-preview",
             "Exported Inspect AI Task Spec JSON",
@@ -2826,16 +2852,13 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .language("json")
         .read_only(true)
         .min_height(150.0);
-        left_scroll = left_scroll
-            .child(
-                ui::text::label(t, "Current Suite -> Inspect Task JSON Preview")
-                    .tooltip("Current Suite -> Inspect Task JSON Preview"),
-            )
-            .child(col().w_full().h(180.0).child(ui::code_editor(
+        left_scroll = left_scroll.child(ui::divider(t)).child(
+            col().w_full().h(180.0).shrink(0.0).child(ui::code_editor(
                 cx,
                 "bench-inspect-task-code",
                 editor,
-            )));
+            )),
+        );
     }
 
     let left_col = col()
@@ -2896,14 +2919,14 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             .gap(space::XS)
             .align(Align::Center)
             .child(ui::tag(cx, format!("v{}", plugin.version), Tone::Neutral))
-            .child(ui::tag(cx, format!("Tier {}", plugin.tier), Tone::Accent))
+            .child(ui::tag(cx, format!("Tier {}", plugin.tier), Tone::Neutral))
             .child(ui::tag(cx, risk_label(plugin.risk), risk_tone(plugin.risk)))
             .child(ui::tag(
                 cx,
                 if plugin.installed_on_path {
                     "On PATH"
                 } else {
-                    "Not Installed"
+                    "Not installed"
                 },
                 if plugin.installed_on_path {
                     Tone::Success
@@ -2914,14 +2937,11 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         for cap in &plugin.capabilities {
             caps_row = caps_row.child(ui::tag(cx, cap.clone(), Tone::Neutral));
         }
-        right_scroll = right_scroll.child(
+        right_scroll = right_scroll.child(ui::divider(t)).child(
             col()
                 .key(format!("bench-plugin-{}", plugin.id))
                 .w_full()
-                .pad_xy(space::MD, space::SM)
                 .gap(space::XS)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
                 .child(
                     ui::text::body_strong(t, plugin.name.as_str())
                         .min_w(0.0)
@@ -2938,7 +2958,7 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         let mut std_row = wrap_row()
             .gap(space::XS)
             .align(Align::Center)
-            .child(ui::tag(cx, wf.id.clone(), Tone::Accent))
+            .child(ui::tag(cx, wf.id.clone(), Tone::Neutral))
             .child(ui::tag(
                 cx,
                 format!("{} nodes", wf.nodes.len()),
@@ -2982,19 +3002,16 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             } else {
                 format!("-> {}", node.next.join(", "))
             };
-            right_scroll = right_scroll.child(
+            right_scroll = right_scroll.child(ui::divider(t)).child(
                 col()
                     .key(format!("bench-w20-node-{idx}"))
                     .w_full()
-                    .pad_xy(space::MD, space::XS)
                     .gap(space::XXS)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control)
                     .child(
                         wrap_row()
                             .gap(space::XS)
                             .align(Align::Center)
-                            .child(ui::tag(cx, node.id.clone(), Tone::Accent))
+                            .child(ui::tag(cx, node.id.clone(), Tone::Neutral))
                             .child(ui::tag(cx, risk_label(node.risk), risk_tone(node.risk)))
                             .child(ui::tag(cx, next_str, Tone::Neutral)),
                     )
@@ -3043,6 +3060,53 @@ fn view_inspect_plugins_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_paired_reports_verify_after_json_roundtrip() -> Result<(), String> {
+        let st = State::default();
+        let baseline = parse_verified_eval_report_json(&st.baseline_json)?;
+        let candidate = parse_verified_eval_report_json(&st.candidate_json)?;
+        assert!(baseline.verify_outcomes_receipt());
+        assert!(candidate.verify_outcomes_receipt());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_inputs_out_of_range_are_errors_not_a_different_run() {
+        assert_eq!(parse_replay_inputs(" 2 ", "35"), Ok((2, 35)));
+        assert!(parse_replay_inputs("50", "35").is_err());
+        assert!(parse_replay_inputs("0", "35").is_err());
+        assert!(parse_replay_inputs("two", "35").is_err());
+        assert!(parse_replay_inputs("2", "90000").is_err());
+    }
+
+    #[test]
+    fn a_mistyped_gate_threshold_is_an_error_not_a_pass() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let ws = tempfile::tempdir()?;
+        let mut app = App::new(ws.path(), true);
+        let spec = builtin_suite_template(SuiteTemplate::CyberEval);
+        let base = build_initial_report(&spec, ReplayProfile::HardenedBaseline, 2, 35)
+            .ok_or("baseline")?;
+        let cand = build_initial_report(&spec, ReplayProfile::RegressedCandidate, 2, 45)
+            .ok_or("candidate")?;
+        app.bench.gate_include_baseline = false;
+        app.bench.gate_min_pass_input = "0.10".to_string();
+        app.bench.gate_max_asr_input = "0.1O".to_string();
+        run_ci_gate_simulation_with_reports(
+            &mut app,
+            &base,
+            &cand,
+            PairedBootstrapConfig::default(),
+        );
+        assert!(app.bench.gate_verdict.is_none());
+        assert!(
+            app.bench
+                .gate_error
+                .as_deref()
+                .is_some_and(|e| e.contains("max_asr"))
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn offline_replay_run_and_blake3_receipt_verification()

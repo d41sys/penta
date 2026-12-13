@@ -1,0 +1,41 @@
+== intercept
+press websockets-tabs:1
+tick 100
+settle
+== rules
+press websockets-tabs:2
+tick 100
+settle
+== rule-empty-error
+press websockets-rule-submit
+tick 100
+settle
+== rule-added
+focus websockets-rule-pattern:input
+type "token":"[a-z0-9]{32}"
+focus websockets-rule-replacement:input
+type "token":"redacted-by-a-rather-long-replacement-value"
+focus websockets-rule-comment:input
+type Redact session tokens before they reach the server
+press websockets-rule-submit
+tick 200
+settle
+== rule-edit
+press websockets-rule-edit-0
+tick 100
+settle
+== repeater
+press websockets-rule-cancel
+tick 100
+press websockets-tabs:3
+tick 100
+settle
+== repeater-hex
+focus websockets-rep-url:input
+type wss://echo.example/socket?room=lobby
+press websockets-rep-mode:1
+tick 100
+focus websockets-rep-payload:area
+type zz
+tick 100
+settle

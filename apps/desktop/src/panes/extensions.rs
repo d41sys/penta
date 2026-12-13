@@ -668,9 +668,19 @@ fn refresh_workspace_data(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let scripts = load_scripts(&store).unwrap_or_default();
-                let templates = store.list_audit_templates().unwrap_or_default();
-                let mut hosts = store.list_traffic_hosts().unwrap_or_default();
+                // A store read that fails is reported, not drawn as an empty list.
+                let mut errors = Vec::new();
+                let scripts = or_report(&mut errors, "Luau scripts", load_scripts(&store));
+                let templates = or_report(
+                    &mut errors,
+                    "YAML templates",
+                    store.list_audit_templates().map_err(|e| e.to_string()),
+                );
+                let mut hosts = or_report(
+                    &mut errors,
+                    "Traffic hosts",
+                    store.list_traffic_hosts().map_err(|e| e.to_string()),
+                );
                 hosts.sort();
                 let matches = load_check_matches(&store);
                 let history_rows = store
@@ -688,14 +698,18 @@ fn refresh_workspace_data(app: &mut App) {
                             .map(|r| history_choice_from_record(&blobs, r.record))
                             .collect::<Vec<_>>()
                     })
-                    .unwrap_or_default();
-                (scripts, templates, hosts, matches, history_rows)
+                    .map_err(|e| e.to_string());
+                let history_rows = or_report(&mut errors, "HTTP history", history_rows);
+                (scripts, templates, hosts, matches, history_rows, errors)
             })
             .await
             .map_err(|e| e.to_string())
         },
         |app, _, res| match res {
-            Ok((scripts, templates, hosts, matches, history_rows)) => {
+            Ok((scripts, templates, hosts, matches, history_rows, errors)) => {
+                for err in errors {
+                    app.toast(Tone::Danger, format!("Failed to load {err}"));
+                }
                 app.extensions.scripts = scripts;
                 app.extensions.templates = templates;
                 app.extensions.hosts = hosts;
@@ -722,6 +736,14 @@ fn refresh_workspace_data(app: &mut App) {
             }
         },
     );
+}
+
+/// The list a store read returned, or an empty one with the failure recorded in `errors`.
+fn or_report<T>(errors: &mut Vec<String>, what: &str, res: Result<Vec<T>, String>) -> Vec<T> {
+    res.unwrap_or_else(|e| {
+        errors.push(format!("{what}: {e}"));
+        Vec::new()
+    })
 }
 
 // ---- Luau Script actions -----------------------------------------------------------------
@@ -2130,6 +2152,9 @@ fn view_active_bench(app: &App, cx: &Cx, size: Size) -> El<App> {
             .build(cx),
         );
 
+    let active_valid = parse_yaml_template(&app.extensions.bench_yaml)
+        .ok()
+        .is_some_and(|p| p.active.is_some());
     let yaml_pane = col()
         .key("extensions-bench-yaml-col")
         .grow(1.0)
@@ -2139,25 +2164,11 @@ fn view_active_bench(app: &App, cx: &Cx, size: Size) -> El<App> {
             cx,
             "extensions-bench-yaml-head",
             "Active YAML Check",
-            [ui::tag(
-                cx,
-                if parse_yaml_template(&app.extensions.bench_yaml)
-                    .ok()
-                    .is_some_and(|p| p.active.is_some())
-                {
-                    "Active valid"
-                } else {
-                    "Needs active YAML"
-                },
-                if parse_yaml_template(&app.extensions.bench_yaml)
-                    .ok()
-                    .is_some_and(|p| p.active.is_some())
-                {
-                    Tone::Success
-                } else {
-                    Tone::Warning
-                },
-            )],
+            [if active_valid {
+                ui::tag(cx, "Active valid", Tone::Success)
+            } else {
+                ui::tag(cx, "Needs active YAML", Tone::Warning)
+            }],
         ))
         .child(ui::code_editor(
             cx,
@@ -2171,6 +2182,17 @@ fn view_active_bench(app: &App, cx: &Cx, size: Size) -> El<App> {
             .on_change(|app: &mut App, _, v| app.extensions.bench_yaml = v),
         ));
 
+    // Side by side the request column is half the pane: the two fields only share a line
+    // when the pane is wide enough for both placeholders.
+    let wide = size == Size::Wide;
+    let target_fields = if wide { row() } else { col() };
+    let fit = |field: El<App>| {
+        if wide {
+            field.grow(1.0).min_w(0.0)
+        } else {
+            field.w_full()
+        }
+    };
     let req_pane = col()
         .key("extensions-bench-req-col")
         .grow(1.0)
@@ -2182,35 +2204,27 @@ fn view_active_bench(app: &App, cx: &Cx, size: Size) -> El<App> {
             "Target Request (scoped operator send)",
         ))
         .child(
-            row()
+            target_fields
                 .w_full()
                 .gap(tk.gap)
-                .child(
-                    ui::field(
-                        cx,
-                        "extensions-bench-origin",
-                        "Target origin",
-                        app.extensions.bench_origin.as_str(),
-                    )
-                    .placeholder("http://127.0.0.1:3000")
-                    .on_change(|app, _, v| app.extensions.bench_origin = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
+                .child(fit(ui::field(
+                    cx,
+                    "extensions-bench-origin",
+                    "Target origin",
+                    app.extensions.bench_origin.as_str(),
                 )
-                .child(
-                    ui::field(
-                        cx,
-                        "extensions-bench-headers",
-                        "Extra header points",
-                        app.extensions.bench_extra_headers.as_str(),
-                    )
-                    .placeholder("X-Forwarded-Host, X-Original-URL")
-                    .on_change(|app, _, v| app.extensions.bench_extra_headers = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                ),
+                .placeholder("http://127.0.0.1:3000")
+                .on_change(|app, _, v| app.extensions.bench_origin = v)
+                .build(cx)))
+                .child(fit(ui::field(
+                    cx,
+                    "extensions-bench-headers",
+                    "Extra header points",
+                    app.extensions.bench_extra_headers.as_str(),
+                )
+                .placeholder("X-Forwarded-Host, X-Original-URL")
+                .on_change(|app, _, v| app.extensions.bench_extra_headers = v)
+                .build(cx))),
         )
         .child(
             text_area("extensions-bench-raw")
