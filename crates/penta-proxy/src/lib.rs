@@ -45,6 +45,7 @@ pub mod socks5;
 pub mod suite;
 pub mod templates;
 pub mod tls_profile;
+pub mod traffic_schema;
 mod upstream_tls;
 pub mod websocket;
 pub mod wordlists;
@@ -235,6 +236,15 @@ pub use tls_profile::{
     TlsProfileSpec, TlsProtocolVersion, capture_wire_client_hello, fingerprint_client_hello,
     inspect_client_hello_bytes, inspect_profile_client_hello, inspect_spec_client_hello, is_grease,
     parse_client_hello,
+};
+pub use traffic_schema::{
+    ActionParamSpec, CapturedHttpSample, FoldedPath, FoldedPathParam, MAX_ARRAY_SAMPLE_ITEMS,
+    MAX_BODY_BYTES, MAX_HEADERS_PER_OP, MAX_JSON_NODES_PER_BODY, MAX_JSON_SCHEMA_DEPTH,
+    MAX_OBJECT_PROPS, MAX_PATH_TEMPLATES, MAX_QUERY_PARAMS_PER_OP, MAX_SERVERS,
+    MAX_SYNTH_EXCHANGES, OPENAPI_SYNTH_DIGEST_DOMAIN, READ_ONLY_CATALOG_SCHEMA_VERSION,
+    ReadOnlyAction, ReadOnlyActionCatalog, SynthesisStats, SynthesizedApiBundle,
+    TrafficSchemaError, fold_path_template, is_graphql_mutation_document, is_sensitive_header_name,
+    synthesize_from_workspace_store, synthesize_openapi, synthesize_openapi_with_known_secrets,
 };
 pub use websocket::{
     DEFAULT_MAX_HELD_WS_FRAMES, DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_MAX_WS_MESSAGE_BYTES,

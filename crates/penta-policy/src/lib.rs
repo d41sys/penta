@@ -22,7 +22,10 @@ pub use dns_pin::{DnsPinError, PinnedResolver};
 pub use fs_root::{FsConfinementError, WorkspaceRoot};
 pub use identity::{AssessmentIdentity, validate_upstream_proxy_url};
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
-pub use pace::{EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec, PaceConfig};
+pub use pace::{
+    CircuitState, EgressPacer, GovernorConfig, HostHealthSnapshot, HostPaceStats, MAX_BACKOFF_MS,
+    MAX_HOST_BUCKETS, MAX_WINDOW_SAMPLES, NoiseProfile, NoiseProfileSpec, PaceConfig, PacerError,
+};
 pub use risk::{
     AssetInterceptAction, AssetInterceptRule, AssetMatchKind, LeaseSnapshot, RiskAssessment,
     StatefulLeaseRegistry, evaluate_asset_intercept_rules, score_command_risk,

@@ -143,14 +143,18 @@ pub use re_llm_packet::{
     redact_local_paths, validate_structured_re_answer,
 };
 pub use static_re::{
-    BinaryFormat, BinaryMitigations, ChaffCorpus, DEFAULT_CHAFF_GOODWARE_THRESHOLD, DexSummary,
-    Endianness, EvidenceKind, ExtractedString, FatArchSummary, HIGH_ENTROPY_THRESHOLD,
+    BYTE_GROUND_DOMAIN, BinaryFormat, BinaryMitigations, ByteGroundProof, ChaffCorpus,
+    DEFAULT_CHAFF_GOODWARE_THRESHOLD, DexSummary, Endianness, EvidenceKind, ExtractedString,
+    FatArchSummary, GroundedByteSlice, GroundedSection, GroundedString, HIGH_ENTROPY_THRESHOLD,
     MAX_FAT_ARCHS, MAX_FILE_BYTES, MAX_IMPORTS, MAX_LOAD_COMMANDS, MAX_PROGRAM_HEADERS,
-    MAX_SECTIONS, MAX_STRING_LEN, MAX_STRINGS, MAX_ULEB_BYTES, MAX_XOR_HITS, MAX_XOR_SCAN_BYTES,
-    MIN_STRING_LEN, Prevalence, SectionSummary, StaticReError, StaticTriageReport, StringEncoding,
-    TriageAnomaly, TriageEvidence, WasmSummary, XorStringHit, YaraCartItem, detect_format,
-    detect_llm_injection_strings, extract_strings, generate_yara_x_rule, scan_single_byte_xor,
-    sha256_hex, shannon_entropy, triage_binary, triage_binary_with_corpus,
+    MAX_RE_PAGE_LIMIT, MAX_RE_SLICE_BYTES, MAX_RE_STRING_PREVIEW_BYTES, MAX_SECTIONS,
+    MAX_STRING_LEN, MAX_STRINGS, MAX_ULEB_BYTES, MAX_XOR_HITS, MAX_XOR_SCAN_BYTES, MIN_STRING_LEN,
+    PagedReQuery, PagedReResult, Prevalence, ReQueryError, SectionSummary, StaticReError,
+    StaticTriageReport, StringEncoding, TriageAnomaly, TriageEvidence, WasmSummary, XorStringHit,
+    YaraCartItem, compute_byte_ground_proof, detect_format, detect_llm_injection_strings,
+    extract_strings, generate_yara_x_rule, query_byte_slice, query_sections_paged,
+    query_strings_paged, sanitize_re_text, scan_single_byte_xor, sha256_hex, shannon_entropy,
+    triage_binary, triage_binary_with_corpus, verify_byte_ground_proof,
 };
 pub use store::{
     AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, AuditTemplateRecord,

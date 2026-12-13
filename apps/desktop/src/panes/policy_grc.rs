@@ -32,7 +32,7 @@ use penta_core::grc::{
 use penta_policy::ActionRisk;
 use penta_proxy::abuse_control::{
     AceConfig, AceReport, AceScenarioKind, MAX_ACE_DELAY_MS, MAX_ACE_REQUESTS,
-    default_ace_block_body_markers, default_ace_block_statuses, run_abuse_control_test,
+    default_ace_block_body_markers, default_ace_block_statuses, run_abuse_control_test_with_pacer,
 };
 use penta_workflow::policy_sspm::{
     AuditDomain, DeviceTrustPosture, PolicyArtifact, PolicyArtifactKind, PolicySeverity,
@@ -941,7 +941,7 @@ pub fn parse_ace_block_markers(raw: &str) -> Vec<String> {
 /// Build a bounded, validated [`AceConfig`] from the pane's form fields.
 ///
 /// Caps `max_requests` strictly at `1..=MAX_ACE_REQUESTS` and `min_delay_ms` at
-/// `0..=MAX_ACE_DELAY_MS` before invoking [`run_abuse_control_test`].
+/// `0..=MAX_ACE_DELAY_MS` before invoking [`run_abuse_control_test_with_pacer`].
 pub fn build_ace_config(draft: &AceFormDraft<'_>) -> Result<AceConfig, String> {
     let target_url = draft.target_url.trim();
     if target_url.is_empty() {
@@ -1369,13 +1369,22 @@ fn run_ace_test_action(app: &mut App) {
     let blobs = host.blobs.clone();
     let bus = host.bus.clone();
     let scope = Arc::clone(&host.scope);
+    let pacer = Arc::clone(&host.pacer);
 
     app.spawn(
         async move {
             let policy = scope.lock().await.for_operator();
-            run_abuse_control_test(&config, &policy, &store, Some(&blobs), Some(&bus))
-                .await
-                .map_err(|err| err.to_string())
+            let pacer = pacer.lock().await.clone();
+            run_abuse_control_test_with_pacer(
+                &config,
+                &policy,
+                &pacer,
+                &store,
+                Some(&blobs),
+                Some(&bus),
+            )
+            .await
+            .map_err(|err| err.to_string())
         },
         |app, _, outcome| {
             app.policy_grc.ace_running = false;
@@ -3441,6 +3450,7 @@ mod tests {
     use super::*;
     use penta_core::{EventBus, WorkspaceStore};
     use penta_policy::ScopePolicy;
+    use penta_proxy::abuse_control::run_abuse_control_test;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

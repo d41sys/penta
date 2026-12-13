@@ -1,6 +1,8 @@
 //! Native cross-OS `penta` CLI entry point.
 
+pub mod describe_cmd;
 pub mod doctor;
+pub mod openapi_cmd;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -314,6 +316,48 @@ enum Commands {
         )]
         confidence_level: f64,
         /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Emit a read-only machine-readable capability manifest of CLI commands, workflows (W01-W20), suites, and safety gates.
+    Describe {
+        /// Emit the unified `{ok, data | error { code, hint }}` JSON envelope.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Run a byte-offset-grounded paged binary RE query (`sections`, `strings`, or `slice`) with BLAKE3 slice proofs.
+    ReQuery {
+        /// Binary file path to inspect (read-only, capped at 64 MiB).
+        #[arg(long)]
+        binary: PathBuf,
+        /// Query kind: `sections`, `strings`, or `slice`.
+        #[arg(long, default_value = "sections")]
+        kind: String,
+        /// Item index offset (`sections`/`strings`) or file byte offset (`slice`).
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Page item limit (`sections`/`strings`) or byte slice length (`slice`).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Minimum ASCII string length (used when `--kind strings`).
+        #[arg(long, default_value_t = 4)]
+        min_len: usize,
+        /// Emit the unified `{ok, data | error { code, hint }}` JSON envelope.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Synthesize a redacted OpenAPI 3.1.0 spec and safe read-only replay action catalog from captured HTTP History.
+    ExportOpenapi {
+        /// Workspace directory containing `workspace.sqlite`.
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Optional output JSON file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Maximum captured traffic exchanges to inspect (clamped to MAX_SYNTH_EXCHANGES).
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        /// Emit the unified `{ok, data | error { code, hint }}` JSON envelope.
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -3168,6 +3212,22 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let code = u8::try_from(report.exit_code).unwrap_or(2);
             return Ok(ExitCode::from(code));
         }
+        Commands::Describe { json } => describe_cmd::run_describe(json),
+        Commands::ReQuery {
+            binary,
+            kind,
+            offset,
+            limit,
+            min_len,
+            json,
+        } => describe_cmd::run_re_query(&binary, &kind, offset, limit, min_len, json),
+        Commands::ExportOpenapi {
+            workspace,
+            out,
+            limit,
+            json,
+        } => openapi_cmd::run_export_openapi(&workspace, out.as_deref(), limit, json)
+            .map_err(|e| e.to_string()),
     };
     result.map(|()| ExitCode::SUCCESS)
 }
