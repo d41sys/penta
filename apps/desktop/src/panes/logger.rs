@@ -1442,6 +1442,7 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     )
     .role(Role::Grid)
     .focusable()
+    .focus_ring(t.colors.focus_ring)
     .on_key_with(on_grid_key);
 
     col()

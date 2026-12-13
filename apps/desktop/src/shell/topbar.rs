@@ -4,10 +4,11 @@
 
 use weft::kit::{Banner, Dialog, Dropdown, MenuOption, Tone};
 use weft::{
-    Act, Align, Color, Cross, Cx, El, Icon, Justify, OpenOptions, Role, Side, col, el, icon, row,
+    Act, Align, Color, Cross, Cx, Edges, El, Icon, Justify, OpenOptions, Role, Side, col, el, icon,
+    row,
 };
 
-use super::appearance::{Appearance, TabsPlace};
+use super::appearance::TabsPlace;
 use super::{Axis, Note, icons, now_ms};
 use crate::App;
 use crate::panes::Pane;
@@ -39,6 +40,7 @@ fn tool(
         .role(Role::Button)
         .label(label)
         .focusable()
+        .focus_ring(t.colors.focus_ring)
         .h(tk.chrome_h)
         .min_w(tk.chrome_h)
         .pad_xy(pad, 0.0)
@@ -87,16 +89,23 @@ pub(super) fn tab_button(app: &App, cx: &Cx, at: usize, side: bool) -> El<App> {
     let active = at == app.shell.active;
     let title = tab.title();
     let key = format!("shell-tab-{}", tab.id);
+    let closable = app.shell.tabs.len() > 1;
     let mut b = row()
         .key(key.as_str())
         .role(Role::Tab)
         .label(title.as_str())
         .selected(active)
         .focusable()
+        .focus_ring(t.colors.focus_ring)
         .h(tk.chrome_h)
         .shrink(0.0)
-        .pad_xy(space::MD, 0.0)
-        .gap(space::XS)
+        .pad_edges(Edges {
+            top: 0.0,
+            right: if closable { space::XS } else { space::MD },
+            bottom: 0.0,
+            left: space::MD,
+        })
+        .gap(if closable { space::SM } else { space::XS })
         .radius(tk.radius.control)
         .align(Align::Center)
         .hover_fill(ui::color::hover(t))
@@ -116,16 +125,16 @@ pub(super) fn tab_button(app: &App, cx: &Cx, at: usize, side: bool) -> El<App> {
     if active {
         b = b.fill(ui::color::selection(t));
     }
-    if app.shell.tabs.len() > 1 {
-        // A small close mark inside the tab, as tall as the tab's words.
-        let mut close = ui::chrome_button(
+    if closable {
+        let close_sz = tk.chrome_h - 2.0 * space::XS;
+        let mut close = ui::pill_close_button(
+            cx,
             &format!("{key}-close"),
             &format!("Close tab {title}"),
+            close_sz,
             icons::close(),
         )
-        .on_press(move |s: &mut App, a| s.close_tab(a, at))
-        .build(cx)
-        .size(tk.icon + space::XS, tk.icon + space::XS);
+        .on_press_with(move |s: &mut App, a| s.close_tab(a, at));
         if !active {
             close = close.show_on_hover();
         }
@@ -208,14 +217,9 @@ fn notifications(app: &App, cx: &Cx) -> El<App> {
         );
     }
     tools.push(
-        ui::icon_button(
-            cx,
-            "shell-notes-close",
-            "Close notifications",
-            icons::close(),
-        )
-        .on_press(|s: &mut App, _| s.shell.bell.close())
-        .build(cx),
+        ui::chrome_button("shell-notes-close", "Close notifications", icons::close())
+            .on_press(|s: &mut App, _| s.shell.bell.close())
+            .build(cx),
     );
     let mut list = col()
         .key("shell-notes")
@@ -224,13 +228,10 @@ fn notifications(app: &App, cx: &Cx) -> El<App> {
         .pad_xy(0.0, space::XS)
         .scroll_y();
     if app.shell.notes.is_empty() {
-        list = list.child(ui::empty_state(
-            cx,
-            "shell-notes-empty",
-            "No notifications yet",
-            None,
-            None,
-        ));
+        list = list.child(
+            ui::empty_state(cx, "shell-notes-empty", "No notifications yet", None, None)
+                .pad_xy(space::MD, space::LG),
+        );
     }
     let now = now_ms();
     for (i, n) in app.shell.notes.iter().enumerate() {
@@ -251,16 +252,22 @@ fn notifications(app: &App, cx: &Cx) -> El<App> {
 fn add_menu(cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let mut rows = col().w(POPOVER_W).max_h(440.0).scroll_y().child(
-        row()
-            .w_full()
-            .h(tk.control_h)
-            .pad_xy(space::SM, 0.0)
-            .gap(space::SM)
-            .align(Align::Center)
-            .child(text::caption(t, "Open tab or split").grow(1.0))
-            .child(ui::key_hint(cx, ["⌘", "K"])),
-    );
+    let mut rows = col()
+        .w(POPOVER_W)
+        .max_h(440.0)
+        .pad_xy(space::XS, space::XS)
+        .gap(space::XXS)
+        .scroll_y()
+        .child(
+            row()
+                .w_full()
+                .h(tk.control_h)
+                .pad_xy(space::SM, 0.0)
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(text::caption(t, "Open tab or split").grow(1.0))
+                .child(ui::key_hint(cx, ["⌘", "K"])),
+        );
     for pane in Pane::ALL {
         let id = pane.id();
         let main = row()
@@ -268,6 +275,7 @@ fn add_menu(cx: &Cx) -> El<App> {
             .role(Role::MenuItem)
             .label(format!("Open {} in a new tab", pane.title()))
             .focusable()
+            .focus_ring(t.colors.focus_ring)
             .grow(1.0)
             .min_w(0.0)
             .h(tk.control_h)
@@ -443,13 +451,19 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
         .min_w(0.0)
         .gap(space::SM)
         .align(Align::Center)
-        .child(el().w(inset - space::MD - space::SM).shrink(0.0))
+        .child(
+            el().w(inset - space::MD - space::SM)
+                .h_full()
+                .shrink(0.0)
+                .titlebar(),
+        )
         .child(badge);
     if app.shell.appearance.tabs == TabsPlace::Top {
         let mut strip = row()
             .key("shell-tabs")
             .role(Role::TabList)
             .label("Workspace tabs")
+            .pad_xy(space::XXS, 0.0)
             .gap(space::XXS)
             .align(Align::Center);
         for at in 0..app.shell.tabs.len() {
@@ -643,13 +657,7 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
         tool(cx, "shell-theme", theme_label, theme_icon, None, None)
             .tooltip(theme_label)
             .on_press_with(move |s: &mut App, a: &mut Act| {
-                let mut next = s.shell.appearance;
-                next.theme = Appearance::flipped(if dark {
-                    weft::Scheme::Dark
-                } else {
-                    weft::Scheme::Light
-                });
-                s.set_appearance(a, next);
+                s.toggle_theme(a, dark);
             }),
         tool_w(cx, None),
     ));
@@ -662,7 +670,6 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
         .pad_xy(space::MD, 0.0)
         .gap(space::SM)
         .align(Align::Center)
-        .titlebar()
         .child(left)
         .child(tools.build(app, cx))
 }
@@ -681,6 +688,7 @@ fn workspace_menu(cx: &Cx) -> El<App> {
             .role(Role::MenuItem)
             .label(label)
             .focusable()
+            .focus_ring(t.colors.focus_ring)
             .w_full()
             .h(tk.control_h)
             .pad_xy(space::SM, 0.0)
@@ -705,6 +713,7 @@ fn workspace_menu(cx: &Cx) -> El<App> {
     };
     col()
         .w(260.0)
+        .pad_xy(space::XS, space::XS)
         .gap(space::XXS)
         .child(item(
             "shell-workspace-switcher",

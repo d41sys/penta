@@ -1,26 +1,26 @@
 generic #shell @0,0,1512,949
  generic #shell-topbar @0,0,1512,40
   generic #shell-left @12,0,1003.8,40
-   generic @12,20,60,0
+   generic @12,0,60,40
    generic @80,6,104.05,28
     button #shell-workspace @80,6,104.05,28 lb="Workspace: acme-shop" tab
      image @88,12,16,16 deco
      text @112,12,64.05,16 t="acme-shop" tip="acme-shop"
    generic @192.05,12,1,16
-   generic #shell-tab-scroll @201.05,0,224.73,40 sc=0,0,0,0 end
-    tablist #shell-tabs @201.05,6,224.73,28 lb="Workspace tabs"
-     tab #shell-tab-1 @201.05,6,123.71,28 lb="HTTP History" tab
-      text @213.05,12,75.71,16 t="HTTP History" tip="HTTP History"
-      button #shell-tab-1-close @292.76,10,20,20 lb="Close tab HTTP History" tab
-       image @295.76,13,14,14 deco
-     tab #shell-tab-2 @326.76,6,99.02,28 lb="Repeater" tab
-      text @338.76,12,51.02,16 t="Repeater" tip="Repeater"
-      button #shell-tab-2-close @393.78,10,20,20 lb="Close tab Repeater" tab
-       image @396.78,13,14,14 deco
-   generic @433.78,6,28,28
-    button #shell-add @433.78,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
-     image @439.78,12,16,16 deco
-   generic @469.78,0,546.02,40
+   generic #shell-tab-scroll @201.05,0,220.73,40 sc=0,0,0,0 end
+    tablist #shell-tabs @201.05,6,220.73,28 lb="Workspace tabs"
+     tab #shell-tab-1 @203.05,6,119.71,28 lb="HTTP History" tab
+      text @215.05,12,75.71,16 t="HTTP History" tip="HTTP History"
+      button #shell-tab-1-close @298.76,10,20,20 lb="Close tab HTTP History" tab
+       image @302.76,14,12,12 deco
+     tab #shell-tab-2 @324.76,6,95.02,28 lb="Repeater" tab
+      text @336.76,12,51.02,16 t="Repeater" tip="Repeater"
+      button #shell-tab-2-close @395.78,10,20,20 lb="Close tab Repeater" tab
+       image @399.78,14,12,12 deco
+   generic @429.78,6,28,28
+    button #shell-add @429.78,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
+     image @435.78,12,16,16 deco
+   generic @465.78,0,550.02,40
   toolbar #shell-tools @1023.8,0,476.2,40
    generic @1023.8,6,28,28
     button #shell-split-right @1023.8,6,28,28 lb="Split right" tab tip="Split right"
@@ -58,22 +58,22 @@ generic #shell @0,0,1512,949
       generic #repeater-pane @9,82,1494,858
        generic #repeater-tab-strip @9,82,1494,48
         generic @25,82,1273.8,48 sc=0,0,0,0 end
-         generic @25,90,431.45,32
-          generic #repeater-tab-rep-1 @25,90,137.47,32 lb="Request 1" tip="Double-click to rename; right-click for tab actions"
+         tablist @25,90,419.45,32 lb="Repeater tabs"
+          tab #repeater-tab-rep-1 @25,90,133.47,32 lb="Request 1" tip="Double-click to rename; right-click for tab actions"
            text @37,98,22.25,16 t="GET"
            text @67.25,98,55.21,16 t="Request 1"
-           button #repeater-tab-rep-1-close @130.47,90,32,32 lb="Close Request 1" tab
-            image @139.47,99,14,14 deco
-          generic #repeater-tab-rep-2 @166.47,90,146.56,32 lb="Request 2" tip="Double-click to rename; right-click for tab actions"
-           text @178.47,98,29.67,16 t="POST"
-           text @216.14,98,56.89,16 t="Request 2"
-           button #repeater-tab-rep-2-close @281.03,90,32,32 lb="Close Request 2" tab
-            image @290.03,99,14,14 deco
-          generic #repeater-tab-rep-3 @317.03,90,139.42,32 lb="Request 3" tip="Double-click to rename; right-click for tab actions"
-           text @329.03,98,22.25,16 t="GET"
-           text @359.28,98,57.17,16 t="Request 3"
-           button #repeater-tab-rep-3-close @424.45,90,32,32 lb="Close Request 3" tab
-            image @433.45,99,14,14 deco
+           button #repeater-tab-rep-1-close @130.47,94,24,24 lb="Close Request 1" tab
+            image @136.47,100,12,12 deco
+          tab #repeater-tab-rep-2 @162.47,90,142.56,32 lb="Request 2" tip="Double-click to rename; right-click for tab actions"
+           text @174.47,98,29.67,16 t="POST"
+           text @212.14,98,56.89,16 t="Request 2"
+           button #repeater-tab-rep-2-close @277.03,94,24,24 lb="Close Request 2" tab
+            image @283.03,100,12,12 deco
+          tab #repeater-tab-rep-3 @309.03,90,135.42,32 lb="Request 3" tip="Double-click to rename; right-click for tab actions"
+           text @321.03,98,22.25,16 t="GET"
+           text @351.28,98,57.17,16 t="Request 3"
+           button #repeater-tab-rep-3-close @416.45,94,24,24 lb="Close Request 3" tab
+            image @422.45,100,12,12 deco
         button #repeater-new @1306.8,90,70.91,32 lb="New" tab tip="New repeater request tab"
          image @1318.8,99,14,14 deco
          text @1338.8,98,26.91,16 t="New"

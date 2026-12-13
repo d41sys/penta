@@ -1031,21 +1031,31 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
     } else {
         for (idx, step) in d.steps.iter().enumerate() {
             let label = format!("{}. {}", idx + 1, step.label());
+            let close_sz = tk.chrome_h - 2.0 * space::XS;
             chain_bar = chain_bar.child(
                 row()
                     .key(format!("decoder-chain-chip-{idx}"))
+                    .h(tk.chrome_h)
+                    .pad_edges(weft::Edges {
+                        top: 0.0,
+                        right: space::XS,
+                        bottom: 0.0,
+                        left: space::SM,
+                    })
                     .gap(space::XS)
+                    .radius(tk.radius.control)
+                    .fill(ui::color::selection(t))
                     .align(Align::Center)
-                    .child(ui::tag(cx, label, Tone::Accent))
+                    .child(ui::text::label(t, label).color(t.colors.text_strong))
                     .child(
-                        ui::icon_button(
+                        ui::pill_close_button(
                             cx,
                             &format!("decoder-remove-step-{idx}"),
                             &format!("Remove step {}", idx + 1),
+                            close_sz,
                             Builtin::Close,
                         )
-                        .on_press(move |s: &mut App, _| remove_step(s, idx))
-                        .build(cx),
+                        .on_press(move |s: &mut App| remove_step(s, idx)),
                     ),
             );
         }

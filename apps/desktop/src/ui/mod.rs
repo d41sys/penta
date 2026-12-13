@@ -98,7 +98,7 @@ pub mod tokens;
 
 pub use controls::{
     Kind, button, chip_toggle, chrome_button, controls, field, icon_button, key_hint,
-    labeled_field, segmented, select, tag,
+    labeled_field, pill_close_button, segmented, select, tag,
 };
 pub use layout::{
     Item, code_editor, data_w, divider, empty_state, fonts, section_header, text_w, toolbar,

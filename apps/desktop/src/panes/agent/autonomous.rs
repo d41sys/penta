@@ -1090,6 +1090,7 @@ fn task_sidebar(app: &App, cx: &Cx) -> El<App> {
                 .role(Role::ListItem)
                 .selected(active)
                 .focusable()
+                .focus_ring(t.colors.focus_ring)
                 .w_full()
                 .pad_xy(space::SM, space::SM)
                 .gap(space::SM)

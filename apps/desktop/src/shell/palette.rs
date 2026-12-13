@@ -46,11 +46,12 @@ use crate::App;
 use crate::panes::{Pane, history, intercept};
 
 impl App {
-    fn run_command(&mut self, act: &mut Act, id: &str) {
+    fn run_command(&mut self, act: &mut Act, id: &str, dark: bool) {
         self.palette.close();
         match id {
             "proxy-toggle" => self.toggle_proxy(),
             "open-browser" => self.open_browser(),
+            "theme-toggle" => self.toggle_theme(act, dark),
             _ => {
                 if let Some(pane) = id.strip_prefix("split-right-").and_then(Pane::from_id) {
                     self.split(act, Axis::Right, pane);
@@ -169,8 +170,14 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
     } else {
         "Start proxy"
     };
+    let dark = cx.is_dark();
+    let theme_label = if dark {
+        "Switch to light theme"
+    } else {
+        "Switch to dark theme"
+    };
     let actions = CommandGroup::new(
-        "Proxy",
+        "Actions",
         [
             CommandItem::new("proxy-toggle", proxy_label)
                 .icon(Builtin::Wifi)
@@ -178,6 +185,9 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
             CommandItem::new("open-browser", "Open browser")
                 .icon(Builtin::Globe)
                 .keywords(["chrome", "testing"]),
+            CommandItem::new("theme-toggle", theme_label)
+                .icon(Builtin::Settings)
+                .keywords(["theme", "dark", "light", "appearance", "kami"]),
         ],
     );
     let [scrim, dialog] = CommandPalette::new(
@@ -190,7 +200,7 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
         .group(panes)
         .group(splits)
         .group(actions)
-        .on_select(|s: &mut App, a, id| s.run_command(a, &id)),
+        .on_select(move |s: &mut App, a, id| s.run_command(a, &id, dark)),
     )
     .on_dismiss(|s: &mut App, _| s.palette.close())
     .build(cx);

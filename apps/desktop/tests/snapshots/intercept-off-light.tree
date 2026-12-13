@@ -1,26 +1,26 @@
 generic #shell @0,0,1280,800
  generic #shell-topbar @0,0,1280,40
   generic #shell-left @12,0,771.8,40
-   generic @12,20,60,0
+   generic @12,0,60,40
    generic @80,6,104.05,28
     button #shell-workspace @80,6,104.05,28 lb="Workspace: acme-shop" tab
      image @88,12,16,16 deco
      text @112,12,64.05,16 t="acme-shop" tip="acme-shop"
    generic @192.05,12,1,16
-   generic #shell-tab-scroll @201.05,0,224.7,40 sc=0,0,0,0 end
-    tablist #shell-tabs @201.05,6,224.7,28 lb="Workspace tabs"
-     tab #shell-tab-1 @201.05,6,123.71,28 lb="HTTP History" tab
-      text @213.05,12,75.71,16 t="HTTP History" tip="HTTP History"
-      button #shell-tab-1-close @292.76,10,20,20 lb="Close tab HTTP History" tab
-       image @295.76,13,14,14 deco
-     tab #shell-tab-2 @326.76,6,98.99,28 lb="Intercept" tab
-      text @338.76,12,50.99,16 t="Intercept" tip="Intercept"
-      button #shell-tab-2-close @393.75,10,20,20 lb="Close tab Intercept" tab
-       image @396.75,13,14,14 deco
-   generic @433.75,6,28,28
-    button #shell-add @433.75,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
-     image @439.75,12,16,16 deco
-   generic @469.75,0,314.05,40
+   generic #shell-tab-scroll @201.05,0,220.7,40 sc=0,0,0,0 end
+    tablist #shell-tabs @201.05,6,220.7,28 lb="Workspace tabs"
+     tab #shell-tab-1 @203.05,6,119.71,28 lb="HTTP History" tab
+      text @215.05,12,75.71,16 t="HTTP History" tip="HTTP History"
+      button #shell-tab-1-close @298.76,10,20,20 lb="Close tab HTTP History" tab
+       image @302.76,14,12,12 deco
+     tab #shell-tab-2 @324.76,6,94.99,28 lb="Intercept" tab
+      text @336.76,12,50.99,16 t="Intercept" tip="Intercept"
+      button #shell-tab-2-close @395.75,10,20,20 lb="Close tab Intercept" tab
+       image @399.75,14,12,12 deco
+   generic @429.75,6,28,28
+    button #shell-add @429.75,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
+     image @435.75,12,16,16 deco
+   generic @465.75,0,318.05,40
   toolbar #shell-tools @791.8,0,476.2,40
    generic @791.8,6,28,28
     button #shell-split-right @791.8,6,28,28 lb="Split right" tab tip="Split right"

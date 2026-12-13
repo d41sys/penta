@@ -1,20 +1,20 @@
 generic #shell @0,0,1512,949
  generic #shell-topbar @0,0,1512,40
   generic #shell-left @12,0,1003.8,40
-   generic @12,20,60,0
+   generic @12,0,60,40
    generic @80,6,104.05,28
     button #shell-workspace @80,6,104.05,28 lb="Workspace: acme-shop" tab
      image @88,12,16,16 deco
      text @112,12,64.05,16 t="acme-shop" tip="acme-shop"
    generic @192.05,12,1,16
-   generic #shell-tab-scroll @201.05,0,161.04,40 sc=0,0,0,0 end
-    tablist #shell-tabs @201.05,6,161.04,28 lb="Workspace tabs"
-     tab #shell-tab-1 @201.05,6,161.04,28 lb="HTTP History · Repeater" tab
-      text @213.05,12,137.04,16 t="HTTP History · Repeater" tip="HTTP History · Repeater"
-   generic @370.09,6,28,28
-    button #shell-add @370.09,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
-     image @376.09,12,16,16 deco
-   generic @406.09,0,609.71,40
+   generic #shell-tab-scroll @201.05,0,165.04,40 sc=0,0,0,0 end
+    tablist #shell-tabs @201.05,6,165.04,28 lb="Workspace tabs"
+     tab #shell-tab-1 @203.05,6,161.04,28 lb="HTTP History · Repeater" tab
+      text @215.05,12,137.04,16 t="HTTP History · Repeater" tip="HTTP History · Repeater"
+   generic @374.09,6,28,28
+    button #shell-add @374.09,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
+     image @380.09,12,16,16 deco
+   generic @410.09,0,605.71,40
   toolbar #shell-tools @1023.8,0,476.2,40
    generic @1023.8,6,28,28
     button #shell-split-right @1023.8,6,28,28 lb="Split right" tab tip="Split right"
@@ -284,8 +284,8 @@ generic #shell @0,0,1512,949
         generic #repeater-pane @761,82,742,858
          generic #repeater-tab-strip @761,82,742,48
           generic @777,82,521.8,48 sc=0,0,0,0 end
-           generic @777,90,109.47,32
-            generic #repeater-tab-rep-1 @777,90,109.47,32 lb="Request 1" tip="Double-click to rename; right-click for tab actions"
+           tablist @777,90,109.47,32 lb="Repeater tabs"
+            tab #repeater-tab-rep-1 @777,90,109.47,32 lb="Request 1" tip="Double-click to rename; right-click for tab actions"
              text @789,98,22.25,16 t="GET"
              text @819.25,98,55.21,16 t="Request 1"
           button #repeater-new @1306.8,90,70.91,32 lb="New" tab tip="New repeater request tab"

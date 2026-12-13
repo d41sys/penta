@@ -8,7 +8,7 @@ use weft::kit::{
     Button, ButtonSize, ButtonVariant, Dropdown, IconButton, InputSize, Kbd, KbdVariant,
     MenuOption, Segment, SegmentTrack, Select as KitSelect, Tag, TagSize, TextInput, Toggle, Tone,
 };
-use weft::{Act, Align, Cx, El, Icon, KeyEvent, Role, Theme, col, row};
+use weft::{Act, Align, Cx, El, Icon, Justify, KeyEvent, Role, Theme, col, icon, row};
 
 use super::Size;
 use super::text;
@@ -64,6 +64,37 @@ pub fn icon_button(cx: &Cx, key: &str, label: &str, glyph: impl Into<Icon>) -> I
 /// A square icon button for the top bar and an island's header (28 px).
 pub fn chrome_button(key: &str, label: &str, glyph: impl Into<Icon>) -> IconButton<App> {
     IconButton::new(key, label, glyph).size(ButtonSize::Compact)
+}
+
+/// A compact, optically concentric close button nested inside a rounded tab, pill, or chip.
+/// Callers inset the enclosing pill by `space::XS` on the trailing edge and pass
+/// `pill_height - 2.0 * space::XS` for `size`, yielding equal top, bottom, and trailing margins
+/// with a concentric inner corner radius.
+pub fn pill_close_button(
+    cx: &Cx,
+    key: &str,
+    label: &str,
+    size: f32,
+    glyph: impl Into<Icon>,
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let inner_r = (tk.radius.control - super::tokens::space::XS).max(2.0);
+    let icon_sz = (size - super::tokens::space::SM).clamp(10.0, 12.0);
+    row()
+        .key(key)
+        .role(Role::Button)
+        .label(label)
+        .focusable()
+        .focus_ring(t.colors.focus_ring)
+        .size(size, size)
+        .shrink(0.0)
+        .radius(inner_r)
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .hover_fill(super::tokens::color::hover(t))
+        .pressed_fill(super::tokens::color::pressed(t))
+        .child(icon(glyph).size(icon_sz).color(t.colors.text_muted).el())
 }
 
 /// A filter chip that is on or off, as high as the controls beside it. Chain
@@ -320,6 +351,7 @@ impl Segmented {
         let on_select = self.on_select;
         let pick = on_select.clone();
         let cell_key = key.clone();
+        let focus_ring = cx.theme().colors.focus_ring;
         let track = track.build_with(cx, move |i, cell| {
             let mut cell = cell
                 .key(format!("{cell_key}:{i}"))
@@ -327,7 +359,8 @@ impl Segmented {
                 .label(labels[i].clone())
                 .checked(selected == Some(i))
                 .a11y_position(i, count)
-                .focusable();
+                .focusable()
+                .focus_ring(focus_ring);
             if let Some(f) = &pick {
                 let f = Rc::clone(f);
                 cell = cell.on_press_with(move |s, a| f(s, a, i));

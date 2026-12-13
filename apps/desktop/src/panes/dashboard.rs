@@ -605,7 +605,7 @@ fn metric_tile(
     }
     col()
         .key(key)
-        .min_w(168.0)
+        .min_w(240.0)
         .grow(1.0)
         .pad_xy(tk.inset, space::MD)
         .gap(space::XS)
@@ -663,6 +663,14 @@ fn overview_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     let a = &app.dashboard.analytics;
     let sev = a.findings_by_severity;
     let total_tokens = a.llm_total_tokens();
+
+    let proven_goals = app
+        .dashboard
+        .goals
+        .iter()
+        .filter(|g| g.status.eq_ignore_ascii_case("proven"))
+        .count();
+    let total_goals = app.dashboard.goals.len();
 
     let metrics = wrap_row()
         .key("dashboard-kpi-grid")
@@ -732,6 +740,14 @@ fn overview_view(app: &App, cx: &Cx, size: Size) -> El<App> {
             a.command_audits_count.to_string(),
             "Shell AST risk checks".to_string(),
             None,
+        ))
+        .child(metric_tile(
+            cx,
+            "dashboard-kpi-goals",
+            "Task Goals",
+            format!("{proven_goals} / {total_goals}"),
+            "Proven engagement objectives".to_string(),
+            (proven_goals > 0 && proven_goals == total_goals).then_some(t.colors.success),
         ));
 
     let severity_block = col()

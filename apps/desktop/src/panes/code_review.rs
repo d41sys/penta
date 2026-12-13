@@ -1890,6 +1890,7 @@ fn view_repo_diff(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .label(rel_path.clone())
                 .selected(is_selected)
                 .focusable()
+                .focus_ring(t.colors.focus_ring)
                 .w_full()
                 .pad_xy(tk.inset, space::XS)
                 .gap(space::SM)

@@ -27,7 +27,7 @@ impl ThemePref {
         }
     }
 
-    fn choice(self) -> SchemeChoice {
+    pub(crate) fn choice(self) -> SchemeChoice {
         match self {
             ThemePref::System => SchemeChoice::System,
             ThemePref::Dark => SchemeChoice::Dark,

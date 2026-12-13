@@ -70,12 +70,8 @@ impl App {
 
     /// Apply `next` to the window and save it.
     pub fn set_appearance(&mut self, act: &mut Act, next: Appearance) {
-        let themes_changed = next.look != self.shell.appearance.look;
-        let scheme_changed = next.theme != self.shell.appearance.theme;
         self.shell.appearance = next;
-        if themes_changed || scheme_changed {
-            next.apply(act);
-        }
+        next.apply(act);
         let Some(host) = self.host.clone() else {
             return;
         };
@@ -84,6 +80,17 @@ impl App {
                 app.toast(Tone::Danger, format!("Appearance not saved: {e}"));
             }
         });
+    }
+
+    /// Flip between dark and light themes from the currently rendered scheme.
+    pub fn toggle_theme(&mut self, act: &mut Act, currently_dark: bool) {
+        let mut next = self.shell.appearance;
+        next.theme = Appearance::flipped(if currently_dark {
+            weft::Scheme::Dark
+        } else {
+            weft::Scheme::Light
+        });
+        self.set_appearance(act, next);
     }
 
     /// The top bar's Open browser (React's `handleOpenBrowser`).

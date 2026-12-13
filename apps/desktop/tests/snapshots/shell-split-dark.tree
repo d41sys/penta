@@ -1,26 +1,26 @@
 generic #shell @0,0,1512,949 hov
  generic #shell-topbar @0,0,1512,40 hov
   generic #shell-left @12,0,1003.8,40
-   generic @12,20,60,0
+   generic @12,0,60,40
    generic @80,6,104.05,28
     button #shell-workspace @80,6,104.05,28 lb="Workspace: acme-shop" tab
      image @88,12,16,16 deco
      text @112,12,64.05,16 t="acme-shop" tip="acme-shop"
    generic @192.05,12,1,16
-   generic #shell-tab-scroll @201.05,0,286.03,40 sc=0,0,0,0 end
-    tablist #shell-tabs @201.05,6,286.03,28 lb="Workspace tabs"
-     tab #shell-tab-1 @201.05,6,185.04,28 lb="HTTP History · Repeater" tab
-      text @213.05,12,137.04,16 t="HTTP History · Repeater" tip="HTTP History · Repeater"
-      button #shell-tab-1-close @354.09,10,20,20 lb="Close tab HTTP History · Repeater" tab
-       image @357.09,13,14,14 deco
-     tab #shell-tab-6 @388.09,6,98.99,28 lb="Intercept" tab
-      text @400.09,12,50.99,16 t="Intercept" tip="Intercept"
-      button #shell-tab-6-close @455.08,10,20,20 lb="Close tab Intercept" tab
-       image @458.08,13,14,14 deco
-   generic @495.08,6,28,28
-    button #shell-add @495.08,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
-     image @501.08,12,16,16 deco
-   generic @531.08,0,484.72,40
+   generic #shell-tab-scroll @201.05,0,282.03,40 sc=0,0,0,0 end
+    tablist #shell-tabs @201.05,6,282.03,28 lb="Workspace tabs"
+     tab #shell-tab-1 @203.05,6,181.04,28 lb="HTTP History · Repeater" tab
+      text @215.05,12,137.04,16 t="HTTP History · Repeater" tip="HTTP History · Repeater"
+      button #shell-tab-1-close @360.09,10,20,20 lb="Close tab HTTP History · Repeater" tab
+       image @364.09,14,12,12 deco
+     tab #shell-tab-6 @386.09,6,94.99,28 lb="Intercept" tab
+      text @398.09,12,50.99,16 t="Intercept" tip="Intercept"
+      button #shell-tab-6-close @457.08,10,20,20 lb="Close tab Intercept" tab
+       image @461.08,14,12,12 deco
+   generic @491.08,6,28,28
+    button #shell-add @491.08,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
+     image @497.08,12,16,16 deco
+   generic @527.08,0,488.72,40
   toolbar #shell-tools @1023.8,0,476.2,40
    generic @1023.8,6,28,28
     button #shell-split-right @1023.8,6,28,28 lb="Split right" tab tip="Split right"
@@ -290,8 +290,8 @@ generic #shell @0,0,1512,949 hov
         generic #repeater-pane @761,82,742,858
          generic #repeater-tab-strip @761,82,742,48
           generic @777,82,521.8,48 sc=0,0,0,0 end
-           generic @777,90,109.47,32
-            generic #repeater-tab-rep-1 @777,90,109.47,32 lb="Request 1" tip="Double-click to rename; right-click for tab actions"
+           tablist @777,90,109.47,32 lb="Repeater tabs"
+            tab #repeater-tab-rep-1 @777,90,109.47,32 lb="Request 1" tip="Double-click to rename; right-click for tab actions"
              text @789,98,22.25,16 t="GET"
              text @819.25,98,55.21,16 t="Request 1"
           button #repeater-new @1306.8,90,70.91,32 lb="New" tab tip="New repeater request tab"
@@ -369,10 +369,4 @@ generic #shell @0,0,1512,949 hov
  generic @0,40,1512,0
   generic @16,56,1480,0
    generic @1496,56,0,0
-    group #shell-toasts @1136,56,360,54 lb="Notifications"
-     status #shell-toasts:1 @1136,56,360,54 lb="Scope saved."
-      image @1153,75,16,16 deco
-      generic @1181,75,262,16
-       text @1181,75,262,16 t="Scope saved."
-      button #shell-toasts:1:close @1455,71,24,24 lb="Close" tab
-       image @1460,76,14,14 deco
+    group #shell-toasts @1136,56,360,0 lb="Notifications"

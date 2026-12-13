@@ -26,7 +26,7 @@ use crate::panes::{
     organizer, poc, policy_grc, privacy, protect, repeater, scans, sequencer, sessions, settings,
     sitemap, terminal, tools, websockets, workflows,
 };
-use crate::shell::appearance::{Appearance, ThemePref};
+use crate::shell::appearance::Appearance;
 
 pub struct App {
     /// `None` only when the workspace failed to open (`open_error` says why).
@@ -280,12 +280,13 @@ impl App {
             self.shell.workspace_recent = catalog.list_recent().to_vec();
         }
 
-        if let Some(raw) = new_host.saved_appearance() {
-            let next = Appearance::parse(&raw);
-            if next != self.shell.appearance {
-                self.shell.appearance = next;
-                next.apply(act);
-            }
+        let next_appearance = new_host
+            .saved_appearance()
+            .map(|raw| Appearance::parse(&raw))
+            .unwrap_or_default();
+        if next_appearance != self.shell.appearance {
+            self.shell.appearance = next_appearance;
+            next_appearance.apply(act);
         }
 
         let new_name = new_host.name().to_owned();
@@ -471,6 +472,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     let appearance = rt.state().shell.appearance;
     let (light, dark) = appearance.themes();
     rt.set_themes(light, dark);
+    rt.set_scheme(appearance.theme.choice());
     rt.set_pacing(Pacing {
         vsync: Vsync::On,
         unsteered_fps: None,
@@ -526,10 +528,6 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     let handle = ui.clone();
     ui.send(move |app: &mut App, act| {
         app.ui = Some(handle);
-        // Only an explicit saved theme overrides the OS system theme.
-        if appearance.theme != ThemePref::System {
-            appearance.apply(act);
-        }
         app.open_pane(act, Pane::History);
     });
     if headless {

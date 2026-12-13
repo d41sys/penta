@@ -1,20 +1,20 @@
 generic #shell @0,0,1280,800
  generic #shell-topbar @0,0,1280,40
   generic #shell-left @12,0,771.8,40
-   generic @12,20,60,0
+   generic @12,0,60,40
    generic @80,6,104.05,28
     button #shell-workspace @80,6,104.05,28 lb="Workspace: acme-shop" tab
      image @88,12,16,16 deco
      text @112,12,64.05,16 t="acme-shop" tip="acme-shop"
    generic @192.05,12,1,16
-   generic #shell-tab-scroll @201.05,0,156.81,40 sc=0,0,0,0 end
-    tablist #shell-tabs @201.05,6,156.81,28 lb="Workspace tabs"
-     tab #shell-tab-2 @201.05,6,156.81,28 lb="Settings · HTTP History" tab
-      text @213.05,12,132.81,16 t="Settings · HTTP History" tip="Settings · HTTP History"
-   generic @365.86,6,28,28
-    button #shell-add @365.86,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
-     image @371.86,12,16,16 deco
-   generic @401.86,0,381.94,40
+   generic #shell-tab-scroll @201.05,0,160.81,40 sc=0,0,0,0 end
+    tablist #shell-tabs @201.05,6,160.81,28 lb="Workspace tabs"
+     tab #shell-tab-2 @203.05,6,156.81,28 lb="Settings · HTTP History" tab
+      text @215.05,12,132.81,16 t="Settings · HTTP History" tip="Settings · HTTP History"
+   generic @369.86,6,28,28
+    button #shell-add @369.86,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
+     image @375.86,12,16,16 deco
+   generic @405.86,0,377.94,40
   toolbar #shell-tools @791.8,0,476.2,40
    generic @791.8,6,28,28
     button #shell-split-right @791.8,6,28,28 lb="Split right" tab tip="Split right"

@@ -247,7 +247,11 @@ fn tab_strip(app: &App, width: f32, cx: &Cx) -> El<App> {
     let r = &app.repeater;
     let many = r.tabs.len() > 1;
     let compact = Size::of(width) == Size::Compact;
-    let mut tabs = row().gap(space::XS).align(Align::Center);
+    let mut tabs = row()
+        .role(weft::Role::TabList)
+        .label("Repeater tabs")
+        .gap(space::XS)
+        .align(Align::Center);
     for (at, tab) in r.tabs.iter().enumerate() {
         tabs = tabs.child(tab_pill_el(app, at, tab, many, compact, cx));
     }
@@ -324,14 +328,16 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, compact: bool, cx: &
     let gap = if compact { space::XS } else { space::SM };
     let mut pill = row()
         .key(key.clone())
+        .role(weft::Role::Tab)
         .label(tab.name.clone())
+        .selected(active)
         .h(tk.control_h)
         .shrink(0.0)
         .gap(gap)
         .align(Align::Center)
         .pad_edges(weft::Edges {
             top: 0.0,
-            right: if many { 0.0 } else { space::MD },
+            right: if many { space::XS } else { space::MD },
             bottom: 0.0,
             left: space::MD,
         })
@@ -366,15 +372,16 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, compact: bool, cx: &
     };
     if many {
         let id = tab.id.clone();
+        let close_sz = tk.control_h - 2.0 * space::XS;
         pill = pill.child(
-            ui::icon_button(
+            ui::pill_close_button(
                 cx,
                 &format!("{key}-close"),
                 &format!("Close {}", tab.name),
+                close_sz,
                 Builtin::Close,
             )
-            .on_press(move |s: &mut App, _| close_tab(s, &id))
-            .build(cx),
+            .on_press(move |s: &mut App| close_tab(s, &id)),
         );
     }
     let (rename_id, rename_name) = (tab.id.clone(), tab.name.clone());
