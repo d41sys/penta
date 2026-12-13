@@ -8,6 +8,14 @@ fn builtin(p: Pane) -> Builtin {
         Pane::History => Builtin::ChartLine,
         Pane::Intercept => Builtin::Pause,
         Pane::Repeater => Builtin::Refresh,
+        Pane::SiteMap => Builtin::Globe,
+        Pane::WebSockets => Builtin::Wifi,
+        Pane::Intruder => Builtin::Target,
+        Pane::Decoder => Builtin::CodeXml,
+        Pane::Comparer => Builtin::GitFork,
+        Pane::Sequencer => Builtin::TrendingUp,
+        Pane::Logger => Builtin::List,
+        Pane::Organizer => Builtin::Folder,
         Pane::Settings => Builtin::Settings,
     }
 }
@@ -42,9 +50,11 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
     let panes = CommandGroup::new(
         "Panes",
         Pane::ALL.into_iter().map(|p| {
-            CommandItem::new(p.id(), p.title())
-                .icon(builtin(p))
-                .shortcut([p.shortcut()])
+            let item = CommandItem::new(p.id(), p.title()).icon(builtin(p));
+            match p.shortcut() {
+                Some(sc) => item.shortcut([sc]),
+                None => item,
+            }
         }),
     );
     let splits = CommandGroup::new(
@@ -100,11 +110,14 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
 pub fn shortcuts() -> Shortcuts<App> {
     let mut table = Shortcuts::new();
     for pane in Pane::ALL {
-        let chord = match pane {
-            Pane::History => "mod+1",
-            Pane::Intercept => "mod+2",
-            Pane::Repeater => "mod+3",
-            Pane::Settings => "mod+,",
+        let Some(chord) = (match pane {
+            Pane::History => Some("mod+1"),
+            Pane::Intercept => Some("mod+2"),
+            Pane::Repeater => Some("mod+3"),
+            Pane::Settings => Some("mod+,"),
+            _ => None,
+        }) else {
+            continue;
         };
         table = table.bind(
             chord,

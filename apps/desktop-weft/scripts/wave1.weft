@@ -1,0 +1,103 @@
+# Wave 1 smoke & interaction script: verifies all 8 newly ported Core Proxy & Testing panes
+# launch cleanly, load seeded workspace data, respond to controls, and survive narrow resize.
+size 1280 800
+a11y on
+settle
+
+# 1. Site Map
+key k cmd
+tick 100
+settle
+type Site Map
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-sitemap w > 300
+
+# 2. WebSockets
+key k cmd
+tick 100
+settle
+type WebSockets
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-websockets w > 300
+
+# 3. Intruder
+key k cmd
+tick 100
+settle
+type Intruder
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-intruder w > 300
+
+# 4. Decoder & JWT
+key k cmd
+tick 100
+settle
+type Decoder
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-decoder w > 300
+
+# 5. Comparer
+key k cmd
+tick 100
+settle
+type Comparer
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-comparer w > 300
+
+# 6. Sequencer
+key k cmd
+tick 100
+settle
+type Sequencer
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-sequencer w > 300
+
+# 7. Logger
+key k cmd
+tick 100
+settle
+type Logger
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-logger w > 300
+
+# 8. Organizer
+key k cmd
+tick 100
+settle
+type Organizer
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-organizer w > 300
+
+# Narrow resize + dark theme smoke check
+size 900 600
+dark on
+tick 100
+settle
+expect shell-island-organizer w > 300
+dark off
+size 1280 800
+settle

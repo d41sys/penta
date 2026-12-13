@@ -17,7 +17,10 @@ use weft::kit::{CommandModel, Toast, ToastPlace, ToastStack, Toasts, Tone};
 use weft::{Act, Args, Cx, El, Pacing, Proxy, Runtime, Vsync, WindowOptions, col, el};
 
 use crate::host::Host;
-use crate::panes::{Pane, history, intercept, repeater, settings};
+use crate::panes::{
+    Pane, comparer, decoder, history, intercept, intruder, logger, organizer, repeater, sequencer,
+    settings, sitemap, websockets,
+};
 use crate::shell::appearance::{Appearance, ThemePref};
 
 pub struct App {
@@ -37,6 +40,14 @@ pub struct App {
     pub history: history::State,
     pub intercept: intercept::State,
     pub repeater: repeater::State,
+    pub sitemap: sitemap::State,
+    pub websockets: websockets::State,
+    pub intruder: intruder::State,
+    pub decoder: decoder::State,
+    pub comparer: comparer::State,
+    pub sequencer: sequencer::State,
+    pub logger: logger::State,
+    pub organizer: organizer::State,
     /// The Settings pane.
     pub scope: settings::State,
     /// Headless runs (scripts, `--snap`) finish each host call before the handler returns, so a
@@ -67,6 +78,14 @@ impl App {
             history: history::State::default(),
             intercept: intercept::State::default(),
             repeater: repeater::State::default(),
+            sitemap: sitemap::State::default(),
+            websockets: websockets::State::default(),
+            intruder: intruder::State::default(),
+            decoder: decoder::State::default(),
+            comparer: comparer::State::default(),
+            sequencer: sequencer::State::default(),
+            logger: logger::State::default(),
+            organizer: organizer::State::default(),
             scope: settings::State::default(),
             inline,
         }
@@ -133,6 +152,7 @@ impl App {
                 app.proxy_addr = None;
                 app.toast(Tone::Neutral, "Proxy stopped.");
                 intercept::refresh(app);
+                websockets::refresh_proxy(app);
             });
         } else {
             self.spawn(host.start_proxy(), |app, _, result| {
@@ -142,6 +162,7 @@ impl App {
                         app.toast(Tone::Success, format!("Proxy listening on {addr}."));
                         app.proxy_addr = Some(addr);
                         intercept::refresh(app);
+                        websockets::refresh_proxy(app);
                     }
                     Err(e) => app.toast(Tone::Danger, format!("Proxy did not start: {e}")),
                 }
@@ -151,9 +172,7 @@ impl App {
 
     /// A workspace event from the bus bridge.
     pub fn on_event(&mut self, act: &mut Act, ev: WorkspaceEvent) {
-        history::on_event(self, act, &ev);
-        intercept::on_event(self, act, &ev);
-        settings::on_event(self, act, &ev);
+        panes::on_event(self, act, &ev);
     }
 }
 

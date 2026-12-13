@@ -5,9 +5,11 @@
 //! `DesktopWorkspace::open` does, scope is `load_desktop_scope`, the proxy starts the way
 //! `launch_proxy` does.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use penta_core::store::{
     TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficSort,
@@ -16,12 +18,13 @@ use penta_core::{
     Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme,
     WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
 };
-use penta_policy::{ScopePolicy, ScopeRule};
+use penta_policy::{EgressPacer, ScopePolicy, ScopeRule};
 use penta_proxy::replay::{RedirectChain, RedirectMode, ReplayInput, replay_following_redirects};
 use penta_proxy::{
-    InterceptController, InterceptRule, ListenerRouting, ProxyConfig, ProxyPipelineControls,
-    ProxyStartOptions, ReplayOptions, ReplayRequest, RunningProxy, SessionJarStore,
-    decode_body_for_text, default_intercept_rules, start_proxy_with_options,
+    AttackControl, InterceptController, InterceptRule, ListenerRouting, ProxyConfig,
+    ProxyPipelineControls, ProxyStartOptions, ReplayOptions, ReplayRequest, RunningProxy,
+    SessionJarStore, WsInterceptController, WsRepeaterSession, decode_body_for_text,
+    default_intercept_rules, start_proxy_with_options,
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
@@ -43,8 +46,12 @@ pub struct Host {
     pub(crate) blobs: BlobStore,
     pub(crate) bus: EventBus,
     pub(crate) scope: Arc<Mutex<ScopePolicy>>,
+    pub(crate) pacer: Arc<Mutex<EgressPacer>>,
     pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
     pub(crate) session_jar: SessionJarStore,
+    pub(crate) ws_sessions: Arc<StdMutex<HashMap<i64, Arc<WsRepeaterSession>>>>,
+    pub(crate) sequencer_stops: Arc<StdMutex<HashMap<u64, Arc<AtomicBool>>>>,
+    pub(crate) intruder_controls: Arc<StdMutex<HashMap<u64, Arc<AttackControl>>>>,
 }
 
 /// One stored exchange, ready to show: the raw request and response rebuilt from the record,
@@ -145,8 +152,14 @@ impl Host {
             blobs,
             bus: EventBus::new(),
             scope: Arc::new(Mutex::new(scope)),
+            pacer: Arc::new(Mutex::new(EgressPacer::from_profile(
+                penta_policy::NoiseProfile::default(),
+            ))),
             proxy: Arc::new(Mutex::new(None)),
             session_jar,
+            ws_sessions: Arc::new(StdMutex::new(HashMap::new())),
+            sequencer_stops: Arc::new(StdMutex::new(HashMap::new())),
+            intruder_controls: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
 
@@ -234,6 +247,14 @@ impl Host {
     pub fn intercept(&self) -> impl Future<Output = Option<InterceptController>> + Send + 'static {
         let proxy = Arc::clone(&self.proxy);
         async move { proxy.lock().await.as_ref().map(|p| p.intercept.clone()) }
+    }
+
+    /// The running proxy's WebSocket intercept controller; `None` while the proxy is stopped.
+    pub fn ws_controller(
+        &self,
+    ) -> impl Future<Output = Option<WsInterceptController>> + Send + 'static {
+        let proxy = Arc::clone(&self.proxy);
+        async move { proxy.lock().await.as_ref().map(|p| p.ws.clone()) }
     }
 
     /// Filter, sort and page stored traffic; `in_scope_only` keeps exchanges whose full URL the
