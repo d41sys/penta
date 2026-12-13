@@ -21,9 +21,10 @@ use weft::{Act, Args, Cx, El, Pacing, Proxy, Runtime, Vsync, WindowOptions, col,
 use crate::backend::workspace_catalog::{WorkspaceCatalog, desktop_config_path};
 use crate::host::Host;
 use crate::panes::{
-    Pane, agent, authz, collaborator, comparer, dashboard, decoder, extensions, findings, graph,
-    history, intercept, intruder, logger, notes, organizer, poc, protect, repeater, scans,
-    sequencer, sessions, settings, sitemap, terminal, tools, websockets, workflows,
+    Pane, agent, authz, code_review, collaborator, comparer, dashboard, decoder, extensions,
+    findings, graph, history, intercept, intruder, logger, notes, organizer, poc, protect,
+    repeater, scans, sequencer, sessions, settings, sitemap, terminal, tools, websockets,
+    workflows,
 };
 use crate::shell::appearance::{Appearance, ThemePref};
 
@@ -69,6 +70,7 @@ pub struct App {
     pub terminal: terminal::State,
     /// The Settings pane.
     pub scope: settings::State,
+    pub code_review: code_review::State,
     /// Headless runs (scripts, `--snap`) finish each host call before the handler returns, so a
     /// script sees its result after one frame instead of at a wall-clock moment.
     inline: bool,
@@ -134,6 +136,7 @@ impl App {
             notes: notes::State::default(),
             terminal: terminal::State::default(),
             scope: settings::State::default(),
+            code_review: code_review::State::default(),
             inline,
         }
     }
@@ -337,6 +340,7 @@ impl App {
         self.notes = notes::State::default();
         self.terminal = terminal::State::default();
         self.scope = settings::State::default();
+        self.code_review = code_review::State::default();
     }
 }
 

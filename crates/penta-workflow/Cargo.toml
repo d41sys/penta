@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Hybrid deterministic YAML DAG + bounded AI workflow engine, delta recon diffing, context distiller, and 12 canonical standards-grounded security workflows for Penta."
+description = "Hybrid deterministic YAML DAG + bounded AI workflow engine, delta recon diffing, context distiller, and 14 canonical standards-grounded security workflows for Penta."
 
 [dependencies]
 blake3.workspace = true

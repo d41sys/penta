@@ -34,7 +34,11 @@ pub use organizer::{
     NewOrganizerItem, ORGANIZER_DEFAULT_COLLECTION_ID, OrganizerCollection, OrganizerFilter,
     OrganizerItem, OrganizerStatus,
 };
+mod code_review;
 mod issues;
+pub use code_review::{
+    MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
+};
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
@@ -657,6 +661,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0017_NAME, MIGRATION_0017_SQL),
     (MIGRATION_0018_NAME, MIGRATION_0018_SQL),
     (MIGRATION_0019_NAME, MIGRATION_0019_SQL),
+    (
+        code_review::MIGRATION_0020_NAME,
+        code_review::MIGRATION_0020_SQL,
+    ),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
