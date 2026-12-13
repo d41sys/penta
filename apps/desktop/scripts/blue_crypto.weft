@@ -1,0 +1,144 @@
+# Crypto & Blue Ops (W16-W17) smoke & interaction script.
+size 1280 800
+a11y on
+settle
+
+# Open Crypto & Blue Ops via Command Palette
+key k cmd
+tick 100
+settle
+type Crypto & Blue Ops
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-blue-crypto w > 300
+expect blue-crypto-root w > 300
+expect blue-crypto-audit-body w > 300
+
+# Tab 1: Crypto & Protocols (W16) — OAuth/OIDC, SAML, Nonce/Timing, Zeroization, NIST/RFC KATs
+expect blue-crypto-metrics w > 200
+expect blue-crypto-finding-0 w > 200
+expect blue-crypto-kat-panel w > 200
+
+press blue-crypto-tool-saml
+tick 100
+settle
+expect blue-crypto-finding-0 w > 200
+
+press blue-crypto-tool-nonce-timing
+tick 100
+settle
+expect blue-crypto-timing-report w > 200
+expect blue-crypto-finding-0 w > 200
+
+press blue-crypto-tool-zeroize
+tick 100
+settle
+expect blue-crypto-finding-0 w > 200
+
+press blue-crypto-run-kat
+tick 100
+settle
+expect blue-crypto-kat-row-0 w > 200
+
+# Tab 2: Detection-as-Code (W17) — YARA, Sigma, Falco unit tests & SIEM query export
+press blue-crypto-tabs:1
+tick 100
+settle
+expect blue-crypto-det-body w > 300
+expect blue-crypto-det-metrics w > 200
+expect blue-crypto-det-case-0 w > 200
+expect blue-crypto-det-pack w > 200
+
+press blue-crypto-det-engine-yara
+tick 100
+settle
+expect blue-crypto-det-metrics w > 200
+
+press blue-crypto-det-engine-falco
+tick 100
+settle
+expect blue-crypto-det-metrics w > 200
+
+press blue-crypto-det-run
+tick 100
+settle
+expect blue-crypto-det-export-fmt:1 w > 40
+press blue-crypto-det-export-fmt:1
+tick 100
+settle
+press blue-crypto-det-export-fmt:2
+tick 100
+settle
+
+# Tab 3: CTI & Forensics — KEV + STIX correlation, Okta/Entra/GitHub DFIR, Purple MTTD
+press blue-crypto-tabs:2
+tick 100
+settle
+expect blue-crypto-cti-body w > 300
+expect blue-crypto-cti-metrics w > 200
+expect blue-crypto-audit-finding-0 w > 200
+expect blue-crypto-purple-metrics w > 200
+
+press blue-crypto-cti-sample-toggle
+tick 100
+settle
+expect blue-crypto-cti-finding-0 w > 200
+
+press blue-crypto-audit-src-entra
+tick 100
+settle
+expect blue-crypto-audit-finding-0 w > 200
+
+press blue-crypto-audit-src-github
+tick 100
+settle
+expect blue-crypto-audit-finding-0 w > 200
+
+press blue-crypto-purple-run
+tick 100
+settle
+expect blue-crypto-purple-tech-0 w > 200
+
+# Tab 4: IR Tabletop Simulator (NIST SP 800-61r3) — progressive injects + Finalize AAR
+press blue-crypto-tabs:3
+tick 100
+settle
+expect blue-crypto-tt-body w > 300
+expect blue-crypto-tt-inject w > 200
+expect blue-crypto-tt-phases w > 200
+
+# Advance through all 5 NIST SP 800-61r3 injects and finalize Markdown AAR
+press blue-crypto-tt-submit
+tick 100
+settle
+expect blue-crypto-tt-eval-0 w > 200
+
+press blue-crypto-tt-submit
+tick 100
+settle
+press blue-crypto-tt-submit
+tick 100
+settle
+press blue-crypto-tt-submit
+tick 100
+settle
+press blue-crypto-tt-submit
+tick 100
+settle
+
+press blue-crypto-tt-finalize
+tick 100
+settle
+expect blue-crypto-tt-aar w > 200
+
+# Narrow resize + dark theme smoke check
+size 900 600
+dark on
+tick 100
+settle
+expect shell-island-blue-crypto w > 300
+dark off
+size 1280 800
+settle

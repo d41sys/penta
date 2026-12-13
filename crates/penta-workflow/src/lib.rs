@@ -3,6 +3,7 @@
 pub mod bench;
 pub mod catalog;
 pub mod cross_plane;
+pub mod detection_runner;
 pub mod diff;
 pub mod distiller;
 pub mod engine;
@@ -29,6 +30,12 @@ pub use cross_plane::{
     TlsCertificateSummary, TlsEndpointInspection, TlsProbeError, analyze_assume_breach_path,
     analyze_cbom_path, analyze_cbom_text, evaluate_purple_coverage, parse_aws_iam_policy_json,
     parse_bloodhound_edges_json, parse_k8s_rbac_yaml, probe_tls_endpoint_cbom,
+};
+pub use detection_runner::{
+    DetectionCaseResult, DetectionError, DetectionRuleInput, DetectionRuleKind, DetectionRulePack,
+    DetectionTestCase, DetectionTestReport, MAX_CONDITION_DEPTH, MAX_CONDITION_TOKENS,
+    MAX_DETECTION_CASES, MAX_DETECTION_FIXTURE_BYTES, MAX_DETECTION_RULE_BYTES, MAX_YARA_STRINGS,
+    export_detection_rule_pack, run_detection_test_suite,
 };
 pub use diff::{
     HostObservation, JsBundleChange, ReconDeltaReport, ReconSnapshot, StatusFlip, TechChange,

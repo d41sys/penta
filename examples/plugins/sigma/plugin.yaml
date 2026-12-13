@@ -1,0 +1,84 @@
+apiVersion: penta/v1
+id: sigma
+name: sigma
+version: 1.0.8
+summary: Sigma CLI offline detection rule validator and SIEM query converter for DFIR and Purple Team coverage audits.
+suite: dfir-purple
+license: LGPL-2.1-only
+
+capabilities:
+  - detection-rules
+  - sigma-convert
+  - purple-coverage
+
+suggest_when:
+  tech:
+    - sigma
+    - siem
+    - splunk
+    - elastic
+    - kql
+  asset_types:
+    - detection_rule
+    - log_artifact
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/sigma@sha256:40e1e7c5fed7c9bc9cb3736b0ac1c721d4da419a3eaae4b36e8da13098de8ef4
+    entrypoint: ["sigma"]
+
+actions:
+  - name: check_rules
+    description: Validate Sigma YAML detection rules offline for schema compliance and MITRE ATT&CK tag hygiene.
+    risk: passive
+    args_template:
+      - "check"
+      - "--fail-on-error"
+      - "--"
+      - "{{rules_path}}"
+    params:
+      rules_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: text
+      ingest_as: detection_validation
+
+  - name: convert_rules
+    description: Compile Sigma detection rules into target SIEM queries offline without contacting external backends.
+    risk: passive
+    args_template:
+      - "convert"
+      - "--target"
+      - "{{target_backend}}"
+      - "--format"
+      - "{{output_format}}"
+      - "--output"
+      - "/tmp/sigma-queries.out"
+      - "--"
+      - "{{rules_path}}"
+    params:
+      target_backend:
+        type: string
+        required: true
+        scope_checked: false
+      output_format:
+        type: string
+        required: true
+        scope_checked: false
+      rules_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: text
+      ingest_as: detection_queries
+
+guide: GUIDE.md

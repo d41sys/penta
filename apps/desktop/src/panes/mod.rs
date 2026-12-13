@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod authz;
 pub mod bench;
+pub mod blue_crypto;
 pub mod code_review;
 pub mod collaborator;
 pub mod comparer;
@@ -69,12 +70,13 @@ pub enum Pane {
     CodeReview,
     Bench,
     DynamicRe,
+    BlueCrypto,
 }
 
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 30] = [
+    pub const ALL: [Pane; 31] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -105,6 +107,7 @@ impl Pane {
         Pane::CodeReview,
         Pane::Bench,
         Pane::DynamicRe,
+        Pane::BlueCrypto,
     ];
 
     /// Stable id: element keys (`shell-island-<id>`) and palette command ids.
@@ -140,6 +143,7 @@ impl Pane {
             Pane::CodeReview => "code-review",
             Pane::Bench => "bench",
             Pane::DynamicRe => "dynamic-re",
+            Pane::BlueCrypto => "blue-crypto",
         }
     }
 
@@ -175,6 +179,7 @@ impl Pane {
             Pane::CodeReview => "Code Review",
             Pane::Bench => "Bench & Eval",
             Pane::DynamicRe => "Dynamic RE & Protocols",
+            Pane::BlueCrypto => "Crypto & Blue Ops",
         }
     }
 
@@ -211,6 +216,7 @@ impl Pane {
             Pane::CodeReview => Builtin::CodeXml.icon(),
             Pane::Bench => Builtin::ChartLine.icon(),
             Pane::DynamicRe => Builtin::Cube.icon(),
+            Pane::BlueCrypto => Builtin::Shield.icon(),
         }
     }
 
@@ -270,6 +276,7 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::CodeReview => code_review::view(app, cx),
         Pane::Bench => bench::view(app, cx),
         Pane::DynamicRe => dynamic_re::view(app, cx),
+        Pane::BlueCrypto => blue_crypto::view(app, cx),
     }
 }
 
@@ -306,6 +313,7 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::CodeReview => code_review::opened(app, act),
         Pane::Bench => bench::opened(app, act),
         Pane::DynamicRe => dynamic_re::opened(app, act),
+        Pane::BlueCrypto => blue_crypto::opened(app, act),
     }
 }
 

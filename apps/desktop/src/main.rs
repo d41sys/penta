@@ -21,10 +21,10 @@ use weft::{Act, Args, Cx, El, Pacing, Proxy, Runtime, Vsync, WindowOptions, col,
 use crate::backend::workspace_catalog::{WorkspaceCatalog, desktop_config_path};
 use crate::host::Host;
 use crate::panes::{
-    Pane, agent, authz, bench, code_review, collaborator, comparer, dashboard, decoder, dynamic_re,
-    extensions, findings, graph, history, intercept, intruder, logger, notes, organizer, poc,
-    protect, repeater, scans, sequencer, sessions, settings, sitemap, terminal, tools, websockets,
-    workflows,
+    Pane, agent, authz, bench, blue_crypto, code_review, collaborator, comparer, dashboard,
+    decoder, dynamic_re, extensions, findings, graph, history, intercept, intruder, logger, notes,
+    organizer, poc, protect, repeater, scans, sequencer, sessions, settings, sitemap, terminal,
+    tools, websockets, workflows,
 };
 use crate::shell::appearance::{Appearance, ThemePref};
 
@@ -73,6 +73,7 @@ pub struct App {
     pub code_review: code_review::State,
     pub bench: bench::State,
     pub dynamic_re: dynamic_re::State,
+    pub blue_crypto: blue_crypto::State,
     /// Headless runs (scripts, `--snap`) finish each host call before the handler returns, so a
     /// script sees its result after one frame instead of at a wall-clock moment.
     inline: bool,
@@ -141,6 +142,7 @@ impl App {
             code_review: code_review::State::default(),
             bench: bench::State::default(),
             dynamic_re: dynamic_re::State::default(),
+            blue_crypto: blue_crypto::State::default(),
             inline,
         }
     }
@@ -347,6 +349,7 @@ impl App {
         self.code_review = code_review::State::default();
         self.bench = bench::State::default();
         self.dynamic_re = dynamic_re::State::default();
+        self.blue_crypto = blue_crypto::State::default();
     }
 }
 
