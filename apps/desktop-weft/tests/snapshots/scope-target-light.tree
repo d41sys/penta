@@ -60,17 +60,35 @@ generic #shell @0,0,1280,800
         navigation #settings-nav @9,82,208,709 lb="Settings pages" sc=0,0,0,0 end
          generic @17,94,192,32
           text @25,103,59.44,14 t="Workbench"
-         link #settings-nav-appearance @17,128,192,32 lb="Appearance" tab tip="Appearance"
+         link #settings-nav-general @17,128,192,32 lb="General" tab tip="General"
           image @25,136,16,16 deco
-          text @49,135,72.88,18 t="Appearance"
-         generic @17,162,192,32
-          text @25,171,65.65,14 t="Engagement"
-         link #settings-nav-target @17,196,192,32 lb="Target" tab tip="Target"
+          text @49,135,47.02,18 t="General"
+         link #settings-nav-appearance @17,162,192,32 lb="Appearance" tab tip="Appearance"
+          image @25,170,16,16 deco
+          text @49,169,72.88,18 t="Appearance"
+         link #settings-nav-terminal @17,196,192,32 lb="Terminal" tab tip="Terminal"
           image @25,204,16,16 deco
-          text @49,203,38.45,18 t="Target"
-         link #settings-nav-proxy @17,230,192,32 lb="Proxy" tab tip="Proxy"
+          text @49,203,51.44,18 t="Terminal"
+         link #settings-nav-keyboard @17,230,192,32 lb="Keyboard" tab tip="Keyboard"
           image @25,238,16,16 deco
-          text @49,237,33.88,18 t="Proxy"
+          text @49,237,57.39,18 t="Keyboard"
+         link #settings-nav-programs @17,264,192,32 lb="Programs" tab tip="Programs"
+          image @25,272,16,16 deco
+          text @49,271,58.25,18 t="Programs"
+         generic @17,298,192,32
+          text @25,307,65.65,14 t="Engagement"
+         link #settings-nav-target @17,332,192,32 lb="Target" tab tip="Target"
+          image @25,340,16,16 deco
+          text @49,339,38.45,18 t="Target"
+         link #settings-nav-proxy @17,366,192,32 lb="Proxy" tab tip="Proxy"
+          image @25,374,16,16 deco
+          text @49,373,33.88,18 t="Proxy"
+         link #settings-nav-agent @17,400,192,32 lb="Agent & AI" tab tip="Agent & AI"
+          image @25,408,16,16 deco
+          text @49,407,64.07,18 t="Agent & AI"
+         link #settings-nav-workspace @17,434,192,32 lb="Workspace" tab tip="Workspace"
+          image @25,442,16,16 deco
+          text @49,441,67.31,18 t="Workspace"
         generic @217,82,1,709
        generic #settings-scroll @218,82,1053,709 sc=0,0,0,85
         generic #settings-page @234,106,720,730

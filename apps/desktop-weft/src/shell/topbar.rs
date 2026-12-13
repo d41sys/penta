@@ -2,8 +2,10 @@
 //! tools on the right: split, palette, held intercepts, the proxy, the testing browser, the CA
 //! certificate, notifications and the theme.
 
-use weft::kit::{Dropdown, MenuOption, Tone};
-use weft::{Act, Align, Color, Cross, Cx, El, Icon, Justify, Role, Side, col, el, icon, row};
+use weft::kit::{Banner, Dialog, Dropdown, MenuOption, Tone};
+use weft::{
+    Act, Align, Color, Cross, Cx, El, Icon, Justify, OpenOptions, Role, Side, col, el, icon, row,
+};
 
 use super::appearance::{Appearance, TabsPlace};
 use super::{Axis, Note, icons, now_ms};
@@ -429,14 +431,7 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
         )
         .child(text::label(t, name).color(t.colors.text_body).tooltip(name));
     let badge = Dropdown::custom("shell-workspace", format!("Workspace: {name}"), badge)
-        .items(vec![
-            MenuOption::new("Workspace & Scope Settings")
-                .icon(icons::settings())
-                .hint("⌘,")
-                .on_press(|s: &mut App, a| {
-                    crate::panes::settings::open_page(s, a, crate::panes::settings::Page::Target)
-                }),
-        ])
+        .rows(workspace_menu(cx))
         .open(app.shell.workspace_menu.is_open())
         .on_open(|s: &mut App, open| s.shell.workspace_menu.set_open(open))
         .build(cx);
@@ -670,6 +665,330 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
         .titlebar()
         .child(left)
         .child(tools.build(app, cx))
+}
+
+/// The workspace menu popover (`shell-workspace`): switcher + settings items with stable keys.
+fn workspace_menu(cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let item = |key: &str,
+                label: &str,
+                glyph: Icon,
+                hint: Option<&str>,
+                on_press: fn(&mut App, &mut Act)| {
+        row()
+            .key(key)
+            .role(Role::MenuItem)
+            .label(label)
+            .focusable()
+            .w_full()
+            .h(tk.control_h)
+            .pad_xy(space::SM, 0.0)
+            .gap(space::SM)
+            .radius(tk.radius.control)
+            .align(Align::Center)
+            .hover_fill(ui::color::hover(t))
+            .on_press_with(move |s: &mut App, a| {
+                s.shell.workspace_menu.close();
+                on_press(s, a);
+            })
+            .child(icon(glyph).size(tk.icon).color(t.colors.text_muted).el())
+            .child(
+                text::body(t, label)
+                    .color(t.colors.text_strong)
+                    .max_lines(1)
+                    .tooltip(label)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .children(hint.map(|h| ui::key_hint(cx, [h])))
+    };
+    col()
+        .w(260.0)
+        .gap(space::XXS)
+        .child(item(
+            "shell-workspace-switcher",
+            "Switch or Create Workspace…",
+            icons::folder_2(),
+            None,
+            |s, _| s.open_workspace_gate(),
+        ))
+        .child(item(
+            "shell-workspace-settings",
+            "Workspace & Scope Settings",
+            icons::settings(),
+            Some("⌘,"),
+            |s, a| {
+                crate::panes::settings::open_page(s, a, crate::panes::settings::Page::Target);
+            },
+        ))
+}
+
+/// The Workspace Gate / Switcher modal overlay (`Dialog`), rendered only while
+/// `app.shell.workspace_gate_open` is true.
+pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
+    if !app.shell.workspace_gate_open {
+        return Vec::new();
+    }
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let current_name = app.host.as_ref().map_or("No workspace open", |h| h.name());
+    let current_folder = app.host.as_ref().map(|h| h.folder.as_path());
+    let current_path_str = match (current_folder, &app.open_error) {
+        (Some(folder), _) => folder.display().to_string(),
+        (None, Some(err)) => err.clone(),
+        (None, None) => "Choose a folder or create a new workspace below.".to_string(),
+    };
+
+    let current_card = row()
+        .key("shell-workspace-current")
+        .w_full()
+        .gap(space::SM)
+        .pad_xy(space::MD, space::SM)
+        .radius(tk.radius.control)
+        .fill(t.colors.sunken)
+        .border(1.0, ui::color::hairline(t))
+        .align(Align::Center)
+        .child(
+            icon(icons::home_2())
+                .size(tk.icon)
+                .color(t.colors.accent)
+                .el(),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(space::XXS)
+                .child(
+                    text::body_strong(t, current_name)
+                        .max_lines(1)
+                        .min_w(0.0)
+                        .tooltip(current_name),
+                )
+                .child(
+                    text::caption(t, current_path_str.as_str())
+                        .color(if app.host.is_some() {
+                            t.colors.text_muted
+                        } else {
+                            t.colors.danger
+                        })
+                        .max_lines(1)
+                        .min_w(0.0)
+                        .tooltip(current_path_str.as_str()),
+                ),
+        )
+        .child(
+            ui::button(
+                cx,
+                "shell-workspace-open-folder",
+                "Open Folder…",
+                Kind::Quiet,
+            )
+            .icon(icons::folder_2())
+            .on_press(|_: &mut App, act| {
+                act.open_panel(
+                    "shell-workspace-pick",
+                    OpenOptions::default()
+                        .directories(true)
+                        .title("Open Workspace Folder"),
+                );
+            })
+            .build(cx),
+        )
+        .child(
+            ui::button(cx, "shell-workspace-continue", "Continue", Kind::Primary)
+                .disabled(app.host.is_none())
+                .on_press(|s: &mut App, _| s.close_workspace_gate())
+                .build(cx),
+        );
+
+    let mut recent_list = col()
+        .key("shell-workspace-recent-list")
+        .w_full()
+        .max_h(180.0)
+        .gap(space::XS)
+        .scroll_y();
+    if app.shell.workspace_recent.is_empty() {
+        recent_list = recent_list.child(
+            text::body(t, "No recent workspaces recorded yet.")
+                .key("shell-workspace-recent-empty")
+                .color(t.colors.text_muted),
+        );
+    } else {
+        for (idx, entry) in app.shell.workspace_recent.iter().enumerate() {
+            let is_current = current_folder.is_some_and(|c| c == entry.path.as_path());
+            let path_display = entry.path.display().to_string();
+            let open_path = entry.path.clone();
+            let forget_path = entry.path.clone();
+            let mut title_row = row().gap(space::XS).align(Align::Center).child(
+                text::body_strong(t, entry.name.as_str())
+                    .max_lines(1)
+                    .min_w(0.0)
+                    .tooltip(entry.name.as_str()),
+            );
+            if is_current {
+                title_row = title_row.child(ui::tag(cx, "Current", Tone::Accent));
+            }
+            recent_list = recent_list.child(
+                row()
+                    .key(format!("shell-workspace-recent-{idx}"))
+                    .w_full()
+                    .gap(space::SM)
+                    .pad_xy(space::SM, space::XS)
+                    .radius(tk.radius.control)
+                    .border(1.0, ui::color::hairline(t))
+                    .align(Align::Center)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(space::XXS)
+                            .child(title_row)
+                            .child(
+                                text::caption(t, path_display.as_str())
+                                    .max_lines(1)
+                                    .min_w(0.0)
+                                    .tooltip(path_display.as_str()),
+                            ),
+                    )
+                    .child(
+                        ui::button(
+                            cx,
+                            &format!("shell-workspace-recent-open-{idx}"),
+                            "Open",
+                            Kind::Quiet,
+                        )
+                        .disabled(is_current)
+                        .on_press(move |s: &mut App, act| {
+                            s.switch_workspace(act, open_path.clone())
+                        })
+                        .build(cx),
+                    )
+                    .child(
+                        ui::icon_button(
+                            cx,
+                            &format!("shell-workspace-recent-forget-{idx}"),
+                            &format!("Forget {}", entry.name),
+                            icons::close(),
+                        )
+                        .on_press(move |s: &mut App, _| s.forget_recent_workspace(&forget_path))
+                        .build(cx),
+                    ),
+            );
+        }
+    }
+
+    let can_create = !app.shell.workspace_create_path.trim().is_empty()
+        && !app.shell.workspace_create_name.trim().is_empty();
+    let create_form = col()
+        .key("shell-workspace-create")
+        .w_full()
+        .gap(space::SM)
+        .child(text::caption(t, "CREATE NEW WORKSPACE"))
+        .child(
+            row()
+                .w_full()
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(
+                    ui::field(
+                        cx,
+                        "shell-workspace-create-path",
+                        "Workspace directory path",
+                        app.shell.workspace_create_path.clone(),
+                    )
+                    .placeholder("/path/to/new-workspace")
+                    .on_change(|s: &mut App, _, v| {
+                        s.shell.workspace_create_path = v;
+                        s.shell.workspace_gate_error = None;
+                    })
+                    .build(cx)
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    ui::button(cx, "shell-workspace-create-browse", "Browse…", Kind::Quiet)
+                        .icon(icons::folder_2())
+                        .on_press(|_: &mut App, act| {
+                            act.open_panel(
+                                "shell-workspace-create-dir",
+                                OpenOptions::default()
+                                    .directories(true)
+                                    .title("Choose Empty Folder for New Workspace"),
+                            );
+                        })
+                        .build(cx),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(
+                    ui::field(
+                        cx,
+                        "shell-workspace-create-name",
+                        "Workspace name",
+                        app.shell.workspace_create_name.clone(),
+                    )
+                    .placeholder("Client Engagement")
+                    .on_change(|s: &mut App, _, v| {
+                        s.shell.workspace_create_name = v;
+                        s.shell.workspace_gate_error = None;
+                    })
+                    .on_submit(|s: &mut App, act| s.create_and_open_workspace(act))
+                    .build(cx)
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    ui::button(
+                        cx,
+                        "shell-workspace-create-submit",
+                        "Create & Open",
+                        Kind::Primary,
+                    )
+                    .icon(icons::add())
+                    .disabled(!can_create)
+                    .on_press(|s: &mut App, act| s.create_and_open_workspace(act))
+                    .build(cx),
+                ),
+        );
+
+    let mut dialog = Dialog::new("shell-workspace-gate", "Workspace")
+        .description(
+            "Switch to a recent workspace, open any folder, or create a new workspace directory.",
+        )
+        .close_label("Close workspace switcher")
+        .size(560.0)
+        .on_dismiss(|s: &mut App, _| s.close_workspace_gate());
+
+    if let Some(err) = &app.shell.workspace_gate_error {
+        dialog = dialog
+            .child(Banner::new("shell-workspace-gate-error", Tone::Danger, err.as_str()).build(cx));
+    }
+
+    dialog = dialog
+        .child(
+            col()
+                .w_full()
+                .gap(space::XS)
+                .child(text::caption(t, "CURRENT WORKSPACE"))
+                .child(current_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(space::XS)
+                .child(text::caption(t, "RECENT WORKSPACES"))
+                .child(recent_list),
+        )
+        .child(ui::divider(t))
+        .child(create_form);
+
+    dialog.build(cx).into_iter().collect()
 }
 
 #[cfg(test)]

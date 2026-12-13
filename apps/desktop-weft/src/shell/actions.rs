@@ -1,12 +1,17 @@
 //! What the shell's controls do to the app: tabs and splits (each tells the panes that come
 //! into view), the appearance, the testing browser and the CA certificate.
 
-use weft::Act;
+use std::path::Path;
+
 use weft::kit::Tone;
+use weft::{Act, FileChoice};
 
 use super::Axis;
 use super::appearance::Appearance;
 use crate::App;
+use crate::backend::workspace_catalog::{
+    WorkspaceCatalog, create_workspace_dir, desktop_config_path,
+};
 use crate::panes::{self, Pane};
 
 impl App {
@@ -136,5 +141,84 @@ impl App {
             Ok(settings) => act.reveal_in_file_manager(settings.ca_file),
             Err(e) => app.toast(Tone::Danger, format!("CA certificate: {e}")),
         });
+    }
+
+    /// Open the Workspace Gate / Switcher modal, refreshing recent entries from `~/.penta/desktop.json`.
+    pub fn open_workspace_gate(&mut self) {
+        if !self.inline
+            && let Some(path) = desktop_config_path()
+        {
+            let catalog = WorkspaceCatalog::load(&path);
+            self.shell.workspace_recent = catalog.list_recent().to_vec();
+        }
+        self.shell.workspace_gate_error = None;
+        self.shell.workspace_gate_open = true;
+    }
+
+    /// Dismiss the Workspace Gate / Switcher modal.
+    pub fn close_workspace_gate(&mut self) {
+        self.shell.workspace_gate_open = false;
+        self.shell.workspace_gate_error = None;
+    }
+
+    /// Remove `path` from the recent workspace list in `~/.penta/desktop.json`.
+    pub fn forget_recent_workspace(&mut self, path: &Path) {
+        if !self.inline
+            && let Some(cfg_path) = desktop_config_path()
+        {
+            let mut catalog = WorkspaceCatalog::load(&cfg_path);
+            catalog.forget(path);
+            if let Err(err) = catalog.save(&cfg_path) {
+                self.toast(
+                    Tone::Danger,
+                    format!("Could not update recent workspaces: {err}"),
+                );
+            }
+            self.shell.workspace_recent = catalog.list_recent().to_vec();
+        } else {
+            self.shell.workspace_recent.retain(|e| e.path != path);
+        }
+    }
+
+    /// Validate and initialize a new workspace directory from the modal form, then switch to it.
+    pub fn create_and_open_workspace(&mut self, act: &mut Act) {
+        let raw_path = self.shell.workspace_create_path.trim().to_owned();
+        let raw_name = self.shell.workspace_create_name.trim().to_owned();
+        match create_workspace_dir(Path::new(&raw_path), &raw_name) {
+            Ok(created) => {
+                self.shell.workspace_gate_error = None;
+                self.switch_workspace(act, created);
+            }
+            Err(err) => {
+                self.shell.workspace_gate_error = Some(err.clone());
+                self.toast(Tone::Danger, err);
+            }
+        }
+    }
+
+    /// Handle native file/folder panel answers tagged for the shell (`shell-...`).
+    pub fn on_shell_file_choice(&mut self, act: &mut Act, choice: &FileChoice) {
+        if choice.cancelled() {
+            return;
+        }
+        match choice.tag.as_str() {
+            "shell-workspace-pick" => {
+                if let Some(folder) = choice.paths.first().cloned() {
+                    self.switch_workspace(act, folder);
+                }
+            }
+            "shell-workspace-create-dir" => {
+                if let Some(folder) = choice.paths.first() {
+                    self.shell.workspace_create_path = folder.display().to_string();
+                    self.shell.workspace_gate_error = None;
+                    if self.shell.workspace_create_name.trim().is_empty()
+                        && let Some(name) = folder.file_name()
+                    {
+                        self.shell.workspace_create_name = name.to_string_lossy().into_owned();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }

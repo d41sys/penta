@@ -1,0 +1,400 @@
+//! Pure data model, analytics aggregation, LLM cost estimation, and log filtering for the
+//! Dashboard (Analytics & Logs) pane.
+
+use std::collections::BTreeMap;
+
+use penta_core::{
+    Actor, CommandAuditRecord, EventKind, FindingRecord, LlmTurnRecord, WorkspaceEvent,
+    WorkspaceStore,
+};
+
+/// Top-level tabs of the Dashboard pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DashboardTab {
+    #[default]
+    Overview,
+    Logs,
+    Goals,
+}
+
+impl DashboardTab {
+    pub const ALL: [DashboardTab; 3] = [
+        DashboardTab::Overview,
+        DashboardTab::Logs,
+        DashboardTab::Goals,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            DashboardTab::Overview => "Overview",
+            DashboardTab::Logs => "Logs & Telemetry",
+            DashboardTab::Goals => "Goals & RSI Lessons",
+        }
+    }
+}
+
+/// Sub-views inside the Logs & Telemetry tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogsSubView {
+    #[default]
+    Telemetry,
+    Audits,
+    Events,
+}
+
+impl LogsSubView {
+    pub const ALL: [LogsSubView; 3] = [
+        LogsSubView::Telemetry,
+        LogsSubView::Audits,
+        LogsSubView::Events,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            LogsSubView::Telemetry => "LLM Telemetry",
+            LogsSubView::Audits => "Command Audits",
+            LogsSubView::Events => "Event Bus",
+        }
+    }
+}
+
+/// RSI lesson injection modes (`off`, `shadow`, `inject`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LessonMode {
+    #[default]
+    Inject,
+    Shadow,
+    Off,
+}
+
+impl LessonMode {
+    pub const ALL: [LessonMode; 3] = [LessonMode::Inject, LessonMode::Shadow, LessonMode::Off];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LessonMode::Inject => "inject",
+            LessonMode::Shadow => "shadow",
+            LessonMode::Off => "off",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            LessonMode::Inject => "Inject",
+            LessonMode::Shadow => "Shadow",
+            LessonMode::Off => "Off",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => LessonMode::Off,
+            "shadow" => LessonMode::Shadow,
+            _ => LessonMode::Inject,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            LessonMode::Inject => LessonMode::Shadow,
+            LessonMode::Shadow => LessonMode::Off,
+            LessonMode::Off => LessonMode::Inject,
+        }
+    }
+}
+
+/// Severity counts for findings in the workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SeverityBreakdown {
+    pub critical: usize,
+    pub high: usize,
+    pub medium: usize,
+    pub low: usize,
+    pub info: usize,
+}
+
+impl SeverityBreakdown {
+    pub const fn total(self) -> usize {
+        self.critical + self.high + self.medium + self.low + self.info
+    }
+
+    pub fn from_findings(findings: &[FindingRecord]) -> Self {
+        let mut out = Self::default();
+        for f in findings {
+            match f.severity.trim().to_ascii_lowercase().as_str() {
+                "critical" | "crit" => out.critical += 1,
+                "high" => out.high += 1,
+                "medium" | "med" => out.medium += 1,
+                "low" => out.low += 1,
+                _ => out.info += 1,
+            }
+        }
+        out
+    }
+}
+
+/// Per-provider / per-model aggregated LLM token and estimated cost totals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderUsageRow {
+    pub provider: String,
+    pub model: String,
+    pub turns: usize,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
+/// Aggregated workspace metrics shown on the Overview tab.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkspaceAnalytics {
+    pub traffic_count: usize,
+    pub findings_total: usize,
+    pub findings_verified: usize,
+    pub findings_by_severity: SeverityBreakdown,
+    pub passive_alerts_count: usize,
+    pub coverage_count: usize,
+    pub hypotheses_open: usize,
+    pub hypotheses_total: usize,
+    pub llm_turns_total: usize,
+    pub llm_prompt_tokens: u64,
+    pub llm_completion_tokens: u64,
+    pub llm_estimated_cost_usd: f64,
+    pub command_audits_count: usize,
+    pub provider_usage: Vec<ProviderUsageRow>,
+}
+
+impl WorkspaceAnalytics {
+    pub const fn llm_total_tokens(&self) -> u64 {
+        self.llm_prompt_tokens
+            .saturating_add(self.llm_completion_tokens)
+    }
+}
+
+/// Estimate USD cost for a single LLM turn using standard per-1M-token rates (0 for local Ollama).
+pub fn estimate_turn_cost_usd(turn: &LlmTurnRecord) -> f64 {
+    let provider = turn.provider.trim().to_ascii_lowercase();
+    let model = turn.model.trim().to_ascii_lowercase();
+    if provider == "ollama" || provider == "local" || model.contains("local") {
+        return 0.0;
+    }
+    let (in_per_m, out_per_m) = if model.contains("opus") {
+        (15.0, 75.0)
+    } else if model.contains("sonnet") {
+        (3.0, 15.0)
+    } else if model.contains("haiku") {
+        (0.80, 4.0)
+    } else if model.contains("gpt-4o-mini")
+        || model.contains("o4-mini")
+        || model.contains("o3-mini")
+    {
+        (0.15, 0.60)
+    } else if model.contains("gpt-4o") || model.contains("gpt-4.1") {
+        (2.50, 10.0)
+    } else if model.contains("gemini") && model.contains("flash") {
+        (0.10, 0.40)
+    } else if model.contains("gemini") {
+        (1.25, 5.0)
+    } else if model.contains("deepseek") {
+        (0.27, 1.10)
+    } else {
+        // Conservative default estimate for OpenAI-compatible hosted models.
+        (1.0, 3.0)
+    };
+    (turn.prompt_tokens as f64 / 1_000_000.0) * in_per_m
+        + (turn.completion_tokens as f64 / 1_000_000.0) * out_per_m
+}
+
+/// Group LLM turns by `(provider, model)` with token counts and estimated costs.
+pub fn aggregate_provider_usage(turns: &[LlmTurnRecord]) -> Vec<ProviderUsageRow> {
+    let mut map: BTreeMap<(String, String), ProviderUsageRow> = BTreeMap::new();
+    for turn in turns {
+        let key = (turn.provider.clone(), turn.model.clone());
+        let entry = map.entry(key).or_insert_with(|| ProviderUsageRow {
+            provider: turn.provider.clone(),
+            model: turn.model.clone(),
+            turns: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            estimated_cost_usd: 0.0,
+        });
+        entry.turns += 1;
+        entry.prompt_tokens = entry.prompt_tokens.saturating_add(turn.prompt_tokens);
+        entry.completion_tokens = entry
+            .completion_tokens
+            .saturating_add(turn.completion_tokens);
+        entry.estimated_cost_usd += estimate_turn_cost_usd(turn);
+    }
+    let mut rows: Vec<ProviderUsageRow> = map.into_values().collect();
+    rows.sort_by(|a, b| {
+        (b.prompt_tokens + b.completion_tokens)
+            .cmp(&(a.prompt_tokens + a.completion_tokens))
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    rows
+}
+
+/// Compute workspace analytics from the store, matching `DashboardPane.tsx` / `build_workspace_analytics`.
+pub fn compute_workspace_analytics(store: &WorkspaceStore) -> WorkspaceAnalytics {
+    let traffic = store.list_traffic(1000).unwrap_or_default();
+    let findings = store.list_findings().unwrap_or_default();
+    let findings_verified = findings
+        .iter()
+        .filter(|f| f.status.eq_ignore_ascii_case("verified"))
+        .count();
+    let findings_by_severity = SeverityBreakdown::from_findings(&findings);
+    let passive = store.list_passive_alerts(500).unwrap_or_default();
+    let coverage = store.list_coverage_entries().unwrap_or_default();
+    let hyps = store.list_hypotheses().unwrap_or_default();
+    let hypotheses_open = hyps
+        .iter()
+        .filter(|h| h.status.eq_ignore_ascii_case("open"))
+        .count();
+    let turns = store.list_all_llm_turns(500).unwrap_or_default();
+    let llm_prompt_tokens: u64 = turns.iter().map(|t| t.prompt_tokens).sum();
+    let llm_completion_tokens: u64 = turns.iter().map(|t| t.completion_tokens).sum();
+    let llm_estimated_cost_usd: f64 = turns.iter().map(estimate_turn_cost_usd).sum();
+    let provider_usage = aggregate_provider_usage(&turns);
+    let audits = store.list_command_audits(500).unwrap_or_default();
+
+    WorkspaceAnalytics {
+        traffic_count: traffic.len(),
+        findings_total: findings.len(),
+        findings_verified,
+        findings_by_severity,
+        passive_alerts_count: passive.len(),
+        coverage_count: coverage.len(),
+        hypotheses_open,
+        hypotheses_total: hyps.len(),
+        llm_turns_total: turns.len(),
+        llm_prompt_tokens,
+        llm_completion_tokens,
+        llm_estimated_cost_usd,
+        command_audits_count: audits.len(),
+        provider_usage,
+    }
+}
+
+/// Filter LLM turn telemetry rows by a free-text query across session, provider, and model.
+pub fn filter_telemetry<'a>(turns: &'a [LlmTurnRecord], query: &str) -> Vec<&'a LlmTurnRecord> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return turns.iter().collect();
+    }
+    turns
+        .iter()
+        .filter(|t| {
+            t.session_id.to_ascii_lowercase().contains(&needle)
+                || t.provider.to_ascii_lowercase().contains(&needle)
+                || t.model.to_ascii_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+/// Filter command audit records by command, decision, actor, or risk reasons.
+pub fn filter_audits<'a>(
+    audits: &'a [CommandAuditRecord],
+    query: &str,
+) -> Vec<&'a CommandAuditRecord> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return audits.iter().collect();
+    }
+    audits
+        .iter()
+        .filter(|a| {
+            a.command.to_ascii_lowercase().contains(&needle)
+                || a.decision.to_ascii_lowercase().contains(&needle)
+                || a.actor.to_ascii_lowercase().contains(&needle)
+                || a.risk_reasons
+                    .iter()
+                    .any(|r| r.to_ascii_lowercase().contains(&needle))
+        })
+        .collect()
+}
+
+/// Filter workspace event bus records by actor, kind, or summary.
+pub fn filter_events<'a>(events: &'a [WorkspaceEvent], query: &str) -> Vec<&'a WorkspaceEvent> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return events.iter().collect();
+    }
+    events
+        .iter()
+        .filter(|e| {
+            actor_label(e.actor).to_ascii_lowercase().contains(&needle)
+                || event_kind_label(e.kind)
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+                || e.summary.to_ascii_lowercase().contains(&needle)
+                || e.id.to_string() == needle
+        })
+        .collect()
+}
+
+pub const fn actor_label(actor: Actor) -> &'static str {
+    match actor {
+        Actor::Operator => "Operator",
+        Actor::Agent => "Agent",
+        Actor::Plugin => "Plugin",
+        Actor::System => "System",
+    }
+}
+
+pub const fn event_kind_label(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::TerminalCommandStarted => "terminal_command_started",
+        EventKind::TerminalCommandFinished => "terminal_command_finished",
+        EventKind::TrafficExchangeStarted => "traffic_exchange_started",
+        EventKind::TrafficExchangeCaptured => "traffic_exchange_captured",
+        EventKind::TrafficExchangeFailed => "traffic_exchange_failed",
+        EventKind::TrafficInterceptPaused => "traffic_intercept_paused",
+        EventKind::TrafficInterceptResolved => "traffic_intercept_resolved",
+        EventKind::TrafficRewritten => "traffic_rewritten",
+        EventKind::WebSocketFrameCaptured => "websocket_frame_captured",
+        EventKind::AssetDiscovered => "asset_discovered",
+        EventKind::AssetUpdated => "asset_updated",
+        EventKind::PluginSuggested => "plugin_suggested",
+        EventKind::PluginInstalled => "plugin_installed",
+        EventKind::PluginExecuted => "plugin_executed",
+        EventKind::ApprovalRequested => "approval_requested",
+        EventKind::ApprovalResolved => "approval_resolved",
+        EventKind::FindingCandidate => "finding_candidate",
+        EventKind::FindingVerified => "finding_verified",
+        EventKind::MentorExplanationReady => "mentor_explanation_ready",
+        EventKind::AgentToolInvoked => "agent_tool_invoked",
+        EventKind::AgentTurnCompleted => "agent_turn_completed",
+        EventKind::SecretLeakDetected => "secret_leak_detected",
+        EventKind::SecretBindingAllowed => "secret_binding_allowed",
+        EventKind::SecretBindingBlocked => "secret_binding_blocked",
+        EventKind::HoneytokenTriggered => "honeytoken_triggered",
+        EventKind::WorkflowStarted => "workflow_started",
+        EventKind::WorkflowNodeCompleted => "workflow_node_completed",
+        EventKind::WorkflowPausedForApproval => "workflow_paused_for_approval",
+        EventKind::WorkflowCompleted => "workflow_completed",
+        EventKind::WorkflowCleanupFinished => "workflow_cleanup_finished",
+        EventKind::BaselineDeltaDetected => "baseline_delta_detected",
+    }
+}
+
+/// Format token counts compactly with thousands grouping or K/M suffixes.
+pub fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Format an estimated USD amount.
+pub fn format_usd(usd: f64) -> String {
+    if usd <= 0.0 {
+        "$0.00".to_string()
+    } else if usd < 0.01 {
+        format!("${usd:.4}")
+    } else {
+        format!("${usd:.2}")
+    }
+}

@@ -2,6 +2,7 @@
 
 pub mod approval_gate;
 pub mod rest_api;
+pub mod workspace_catalog;
 
 /// Redact credential patterns from audit/stream strings before persisting to SQLite.
 pub fn redact_stream_credentials(text: &str) -> String {

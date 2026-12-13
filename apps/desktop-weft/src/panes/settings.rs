@@ -1,13 +1,19 @@
 //! Settings, as React's `SettingsShell`: the pages down the side, the open page beside them
 //! with its eyebrow, title and a list of rows. A wide pane lists the pages by name, a regular one in an
-//! icon rail, a compact one in a menu above the page. The pages this front end has:
-//! Appearance, Target and Proxy.
+//! icon rail, a compact one in a menu above the page. All 9 pages are wired:
+//! General, Appearance, Terminal, Keyboard, Programs (Workbench) and Target, Proxy, Agent & AI,
+//! Workspace (Engagement).
 //!
 //! Target follows the Tauri app's Settings › Target (`update_scope_config`): the host lists and
 //! the loopback switch are saved together; the passive-only lock and the advanced rules are kept
 //! by a save and shown as they are. Proxy edits the listener's bind address and port, shows the
 //! CA and picks the testing browser; the listener fields the Weft app cannot apply are shown
 //! read-only under Advanced.
+
+mod agent_page;
+mod prefs;
+mod workbench;
+mod workspace_page;
 
 use penta_core::{EventKind, WorkspaceEvent};
 use penta_policy::{ScopeProtocol, ScopeRuleKind, ScopeRuleSpec};
@@ -38,64 +44,122 @@ const META_MIN_W: f32 = 200.0;
 const LOOPBACK: &str = "127.0.0.1";
 const ALL_INTERFACES: &str = "0.0.0.0";
 
-/// The pages of React's `SETTINGS_TABS` this front end has, with their group.
+/// All 9 pages of React's `SETTINGS_TABS`, with their group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
+    General,
     #[default]
     Appearance,
+    Terminal,
+    Keyboard,
+    Programs,
     Target,
     Proxy,
+    Agent,
+    Workspace,
 }
 
 impl Page {
-    const ALL: [Page; 3] = [Page::Appearance, Page::Target, Page::Proxy];
+    const ALL: [Page; 9] = [
+        Page::General,
+        Page::Appearance,
+        Page::Terminal,
+        Page::Keyboard,
+        Page::Programs,
+        Page::Target,
+        Page::Proxy,
+        Page::Agent,
+        Page::Workspace,
+    ];
 
     fn id(self) -> &'static str {
         match self {
+            Page::General => "general",
             Page::Appearance => "appearance",
+            Page::Terminal => "terminal",
+            Page::Keyboard => "keyboard",
+            Page::Programs => "programs",
             Page::Target => "target",
             Page::Proxy => "proxy",
+            Page::Agent => "agent",
+            Page::Workspace => "workspace",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
+            Page::General => "General",
             Page::Appearance => "Appearance",
+            Page::Terminal => "Terminal",
+            Page::Keyboard => "Keyboard",
+            Page::Programs => "Programs",
             Page::Target => "Target",
             Page::Proxy => "Proxy",
+            Page::Agent => "Agent & AI",
+            Page::Workspace => "Workspace",
         }
     }
 
     fn icon(self) -> Icon {
         match self {
+            Page::General => icons::settings(),
             Page::Appearance => icons::palette(),
+            Page::Terminal => weft::Builtin::SquareTerminal.icon(),
+            Page::Keyboard => weft::Builtin::CommandKey.icon(),
+            Page::Programs => weft::Builtin::Blocks.icon(),
             Page::Target => icons::target(),
             Page::Proxy => icons::global(),
+            Page::Agent => weft::Builtin::Bot.icon(),
+            Page::Workspace => weft::Builtin::Shield.icon(),
         }
     }
 
     fn group(self) -> &'static str {
         match self {
-            Page::Appearance => "Workbench",
-            Page::Target | Page::Proxy => "Engagement",
+            Page::General | Page::Appearance | Page::Terminal | Page::Keyboard | Page::Programs => {
+                "Workbench"
+            }
+            Page::Target | Page::Proxy | Page::Agent | Page::Workspace => "Engagement",
         }
     }
 
     /// The page's place in React's full list, for the eyebrow.
     fn number(self) -> u8 {
         match self {
+            Page::General => 1,
             Page::Appearance => 2,
+            Page::Terminal => 3,
+            Page::Keyboard => 4,
+            Page::Programs => 5,
             Page::Target => 6,
             Page::Proxy => 7,
+            Page::Agent => 8,
+            Page::Workspace => 9,
         }
     }
 
     /// The page's section head: a title when it does not repeat the page's, and what it is.
     fn section(self) -> (Option<&'static str>, &'static str) {
         match self {
+            Page::General => (
+                None,
+                "Shell launch command, default start folder, close confirmation, and clipboard or link behavior.",
+            ),
             Page::Appearance => (
                 None,
                 "Customize window chrome, accent and spacing density. Changes apply immediately and persist across restarts.",
+            ),
+            Page::Terminal => (
+                None,
+                "PTY typography, scrollback retention, cursor styling, paste safety guards, and shell integration.",
+            ),
+            Page::Keyboard => (
+                None,
+                "Global desktop hotkey preference and the full reference of workspace keyboard shortcuts.",
+            ),
+            Page::Programs => (
+                Some("Program surfaces"),
+                "Display preferences for AI chat transcripts, reasoning folds, diffs, and code blocks.",
             ),
             Page::Target => (
                 Some("Target scope"),
@@ -104,6 +168,14 @@ impl Page {
             Page::Proxy => (
                 Some("HTTP Proxy"),
                 "The recording proxy every tool and the testing browser send traffic through.",
+            ),
+            Page::Agent => (
+                Some("Agent & AI"),
+                "LLM providers and failover circuit breakers, local ACP agent adapters, and outbound alert channels.",
+            ),
+            Page::Workspace => (
+                Some("Workspace controls"),
+                "Loopback REST API, Credential Vault, BLAKE3 storage integrity, assessment identity, noise pacing, approval rules, and SOCKS5.",
             ),
         }
     }
@@ -139,6 +211,9 @@ pub struct State {
     profile_open: bool,
     /// The page menu of a compact pane.
     nav_open: bool,
+    workbench: workbench::WorkbenchState,
+    agent_page: agent_page::AgentPageState,
+    workspace_page: workspace_page::WorkspacePageState,
 }
 
 /// The hosts of a typed field: split at commas and spaces, trimmed and lower-cased, as the
@@ -196,11 +271,51 @@ fn load(app: &mut App) {
     if app.scope.saved.is_none() {
         revert(app);
     }
-    if app.scope.page != Page::Appearance && app.scope.proxy.is_none() {
-        load_proxy(app);
-    }
-    if app.scope.page == Page::Proxy && app.scope.browsers.is_none() {
-        load_browsers(app);
+    match app.scope.page {
+        Page::General => {
+            if !app.scope.workbench.general_loaded {
+                workbench::load_general(app);
+            }
+        }
+        Page::Appearance => {}
+        Page::Terminal => {
+            if !app.scope.workbench.terminal_loaded {
+                workbench::load_terminal(app);
+            }
+        }
+        Page::Keyboard => {
+            if !app.scope.workbench.keyboard_loaded {
+                workbench::load_keyboard(app);
+            }
+        }
+        Page::Programs => {
+            if !app.scope.workbench.programs_loaded {
+                workbench::load_programs(app);
+            }
+        }
+        Page::Target => {
+            if app.scope.proxy.is_none() {
+                load_proxy(app);
+            }
+        }
+        Page::Proxy => {
+            if app.scope.proxy.is_none() {
+                load_proxy(app);
+            }
+            if app.scope.browsers.is_none() {
+                load_browsers(app);
+            }
+        }
+        Page::Agent => {
+            if !app.scope.agent_page.loaded {
+                agent_page::load_agent_page(app);
+            }
+        }
+        Page::Workspace => {
+            if !app.scope.workspace_page.loaded {
+                workspace_page::load_workspace_page(app);
+            }
+        }
     }
 }
 
@@ -1397,9 +1512,15 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let size = app.pane_size(cx, Pane::Settings);
     let page = app.scope.page;
     let (body, dialog) = match page {
+        Page::General => (workbench::general_page(app, cx, size), None),
         Page::Appearance => (appearance_page(app, cx, size), None),
+        Page::Terminal => (workbench::terminal_page(app, cx, size), None),
+        Page::Keyboard => (workbench::keyboard_page(app, cx, size), None),
+        Page::Programs => (workbench::programs_page(app, cx, size), None),
         Page::Target => (target_page(app, cx, size), None),
         Page::Proxy => proxy_page(app, cx),
+        Page::Agent => (agent_page::agent_page(app, cx, size), None),
+        Page::Workspace => (workspace_page::workspace_page(app, cx, size), None),
     };
     let header = col()
         .w_full()
@@ -1469,8 +1590,23 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::sync::Arc;
+
+    use penta_core::{AlertChannelConfig, AlertChannelKind, BlobStore, WorkspaceStore};
+    use penta_policy::{AssessmentIdentity, NoiseProfile};
+
     use super::hosts_in;
+    use super::prefs::{
+        ChatLayout, CursorShape, DiffLayout, GENERAL_PREFS_KV, GeneralPrefs, KEYBOARD_PREFS_KV,
+        KeyboardPrefs, LinkClickBehavior, PROGRAMS_PREFS_KV, ProgramsPrefs, TERMINAL_PREFS_KV,
+        TerminalPrefs, load_alert_channels, load_assessment_identity, load_kv_json,
+        load_noise_profile, parse_origins, save_alert_channels, save_assessment_identity,
+        save_kv_json, save_noise_profile, validate_shell_setting,
+    };
+    use crate::backend::approval_gate;
+    use crate::host::Host;
 
     #[test]
     fn typed_hosts_split_at_commas_and_spaces_and_lose_repeats() {
@@ -1479,5 +1615,182 @@ mod tests {
             vec!["api.example", "new.example", "*.shop.example"]
         );
         assert!(hosts_in(" , ").is_empty());
+    }
+
+    #[test]
+    fn workbench_and_workspace_prefs_round_trip_through_kv() {
+        let store = WorkspaceStore::open_in_memory().expect("store");
+
+        let general = GeneralPrefs {
+            shell: "/bin/sh -l".into(),
+            start_folder: "/tmp/eng".into(),
+            confirm_on_close: false,
+            copy_on_select: true,
+            link_click: LinkClickBehavior::CopyUrl,
+        };
+        save_kv_json(&store, GENERAL_PREFS_KV, &general).expect("save general");
+        let loaded_gen: GeneralPrefs =
+            load_kv_json(&store, GENERAL_PREFS_KV).expect("load general");
+        assert_eq!(loaded_gen, general);
+        assert!(validate_shell_setting("").expect("empty shell").is_none());
+        assert!(validate_shell_setting("/nonexistent/penta-missing-shell").is_err());
+
+        let term = TerminalPrefs {
+            font_size: 15,
+            scrollback_lines: 50_000,
+            cursor_shape: CursorShape::Bar,
+            visual_bell: false,
+            confirm_risky_paste: true,
+            sanitize_paste_controls: false,
+            native_prompt: false,
+            native_completions: true,
+        };
+        save_kv_json(&store, TERMINAL_PREFS_KV, &term).expect("save terminal");
+        let loaded_term: TerminalPrefs =
+            load_kv_json(&store, TERMINAL_PREFS_KV).expect("load terminal");
+        assert_eq!(loaded_term, term);
+
+        let kbd = KeyboardPrefs {
+            global_hotkey_enabled: true,
+            global_hotkey: "⌃⌥P".into(),
+        };
+        save_kv_json(&store, KEYBOARD_PREFS_KV, &kbd).expect("save keyboard");
+        let loaded_kbd: KeyboardPrefs =
+            load_kv_json(&store, KEYBOARD_PREFS_KV).expect("load keyboard");
+        assert_eq!(loaded_kbd, kbd);
+
+        let progs = ProgramsPrefs {
+            chat_layout: ChatLayout::Transcript,
+            fold_thinking: false,
+            diff_layout: DiffLayout::Unified,
+            wrap_code: true,
+            tab_width: 2,
+        };
+        save_kv_json(&store, PROGRAMS_PREFS_KV, &progs).expect("save programs");
+        let loaded_progs: ProgramsPrefs =
+            load_kv_json(&store, PROGRAMS_PREFS_KV).expect("load programs");
+        assert_eq!(loaded_progs, progs);
+
+        let channels = vec![AlertChannelConfig {
+            id: "slack-secops".into(),
+            name: "SecOps".into(),
+            kind: AlertChannelKind::Slack,
+            endpoint_url: "https://hooks.slack.com/services/T1/B2/SECRET".into(),
+            min_severity: "high".into(),
+            enabled: true,
+            vulnclass_include: vec![],
+            vulnclass_exclude: vec![],
+        }];
+        save_alert_channels(&store, &channels).expect("save alerts");
+        assert_eq!(load_alert_channels(&store).expect("load alerts"), channels);
+
+        let identity = AssessmentIdentity {
+            enabled: true,
+            engagement_ref: "ENG-42".into(),
+            allowed_origins: parse_origins("https://app.lab.local, http://127.0.0.1:3000"),
+        };
+        save_assessment_identity(&store, &identity).expect("save identity");
+        assert_eq!(
+            load_assessment_identity(&store).expect("load identity"),
+            identity
+        );
+
+        save_noise_profile(&store, NoiseProfile::Quiet).expect("save noise");
+        assert_eq!(load_noise_profile(&store), NoiseProfile::Quiet);
+        save_noise_profile(&store, NoiseProfile::Aggressive).expect("save aggressive");
+        assert_eq!(load_noise_profile(&store), NoiseProfile::Aggressive);
+    }
+
+    #[test]
+    fn approval_rule_save_list_and_delete() {
+        let store = WorkspaceStore::open_in_memory().expect("store");
+        assert!(store.list_approval_rules().expect("list").is_empty());
+
+        let saved = approval_gate::save_rule(
+            &store,
+            "r-deny-rm".into(),
+            "Deny recursive delete".into(),
+            true,
+            "string",
+            "rm -rf".into(),
+            "deny",
+        )
+        .expect("save rule");
+        assert_eq!(saved.id, "r-deny-rm");
+
+        let listed = store.list_approval_rules().expect("list after save");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].pattern, "rm -rf");
+
+        assert!(store.delete_approval_rule("r-deny-rm").expect("delete"));
+        assert!(
+            store
+                .list_approval_rules()
+                .expect("list after delete")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn integrity_verification_and_blob_gc_compaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::open(dir.path().join("workspace.db")).expect("db");
+        let blobs = BlobStore::open(dir.path().join("blobs")).expect("blobs");
+
+        let orphan = blobs
+            .put(b"unreferenced payload bytes")
+            .expect("put orphan");
+        assert!(blobs.get(&orphan).is_ok());
+
+        let report = store
+            .verify_workspace_integrity(&blobs)
+            .expect("verify integrity");
+        assert!(report.missing_or_corrupt.is_empty());
+
+        let referenced = store.referenced_blob_hashes().expect("refs");
+        let gc = blobs.gc_unreferenced(&referenced).expect("gc");
+        assert_eq!(gc.files_removed, 1);
+        assert!(gc.bytes_freed >= 26);
+        store.compact_storage().expect("compact");
+        assert!(blobs.get(&orphan).is_err());
+    }
+
+    #[test]
+    fn rest_api_settings_state_and_key_rotation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(Host::open(dir.path()).expect("open host"));
+
+        let initial = host.get_rest_api_status();
+        assert!(!initial.enabled);
+        assert!(!initial.running);
+        assert_eq!(initial.port, 8790);
+
+        let rotated = host.regenerate_rest_api_key().expect("rotate key");
+        let key = rotated.api_key.expect("plaintext key returned once");
+        assert!(key.starts_with("penta_"));
+        assert!(rotated.status.has_key);
+
+        // Pick a free loopback port >= 1024 to test enable/disable cleanly.
+        let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral")
+            .local_addr()
+            .expect("addr")
+            .port();
+        if free_port >= 1024 {
+            let started = host
+                .runtime()
+                .block_on(host.set_rest_api_enabled(true, Some(free_port)))
+                .expect("start rest api");
+            assert!(started.status.enabled);
+            assert!(started.status.running);
+            assert_eq!(started.status.port, free_port);
+
+            let stopped = host
+                .runtime()
+                .block_on(host.set_rest_api_enabled(false, None))
+                .expect("stop rest api");
+            assert!(!stopped.status.enabled);
+            assert!(!stopped.status.running);
+        }
     }
 }

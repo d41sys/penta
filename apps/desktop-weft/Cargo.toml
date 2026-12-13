@@ -35,4 +35,7 @@ unsafe_code = "forbid"
 unwrap_used = "deny"
 expect_used = "deny"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [workspace]

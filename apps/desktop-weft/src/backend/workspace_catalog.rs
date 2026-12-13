@@ -1,0 +1,298 @@
+//! Workspace catalog (`~/.penta/desktop.json`) and workspace directory creation.
+//!
+//! Pure-Rust port of `apps/desktop/src-tauri/src/workspace_catalog.rs` shared by the Weft
+//! Workspace Gate and in-process workspace switcher.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, BufReader};
+use std::path::{Path, PathBuf};
+
+use penta_core::init_workspace;
+use serde::{Deserialize, Serialize};
+
+const MAX_RECENT: usize = 10;
+
+/// Persistent desktop workspace selection and MRU history stored at `~/.penta/desktop.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WorkspaceCatalog {
+    pub current: PathBuf,
+    pub recent: Vec<RecentWorkspace>,
+    /// Set when the operator picked a workspace and restarted; the next launch skips the chooser
+    /// once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_chooser_once: bool,
+}
+
+/// One recently opened workspace entry in [`WorkspaceCatalog::recent`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RecentWorkspace {
+    pub path: PathBuf,
+    pub name: String,
+    pub opened_at_ms: i64,
+}
+
+/// Location of Penta's shared desktop catalog (`~/.penta/desktop.json`).
+pub fn desktop_config_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| Path::new(home).is_absolute())
+        .map(|home| PathBuf::from(home).join(".penta/desktop.json"))
+}
+
+impl WorkspaceCatalog {
+    /// Load the catalog from `path`, falling back to [`WorkspaceCatalog::default`] when missing
+    /// or unreadable.
+    pub fn load(path: &Path) -> Self {
+        match Self::read(path) {
+            Ok(catalog) => catalog,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                eprintln!("could not read Penta desktop config: {err}");
+                Self::default()
+            }
+        }
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(io::Error::other("desktop config must be a regular file"));
+        }
+        let file = File::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        let mut catalog: Self = serde_json::from_reader(BufReader::new(file))?;
+        let mut seen = BTreeSet::new();
+        catalog.recent.retain(|entry| {
+            seen.len() < MAX_RECENT && entry.path.is_absolute() && seen.insert(entry.path.clone())
+        });
+        Ok(catalog)
+    }
+
+    /// Atomically write the catalog to `path` with private (`0o600`) permissions on Unix.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("desktop config path has no parent directory"))?;
+        fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        serde_json::to_writer_pretty(file.as_file_mut(), self)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|err| err.error)?;
+        Ok(())
+    }
+
+    /// Mark `folder` (`name`) as the current workspace and move it to the front of [`Self::recent`].
+    pub fn select(&mut self, folder: &Path, name: &str, opened_at_ms: i64) {
+        self.current = folder.to_path_buf();
+        self.forget(folder);
+        self.recent.insert(
+            0,
+            RecentWorkspace {
+                path: folder.to_path_buf(),
+                name: name.to_owned(),
+                opened_at_ms,
+            },
+        );
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    /// Consume the one-shot skip-chooser flag.
+    pub fn take_skip_chooser(&mut self) -> bool {
+        std::mem::take(&mut self.skip_chooser_once)
+    }
+
+    /// Remove `path` from the recent workspace list without clearing [`Self::current`].
+    pub fn forget(&mut self, path: &Path) {
+        self.recent.retain(|entry| entry.path != path);
+    }
+
+    /// Return the MRU list of recent workspaces.
+    pub fn list_recent(&self) -> &[RecentWorkspace] {
+        &self.recent
+    }
+}
+
+/// Verify that `path` either does not exist yet or is an empty directory.
+pub fn require_empty_dir(path: &Path) -> Result<(), String> {
+    match fs::read_dir(path) {
+        Ok(mut entries) => match entries.next() {
+            None => Ok(()),
+            Some(Ok(_)) => Err(format!(
+                "Choose an empty directory: '{}' is not empty.",
+                path.display()
+            )),
+            Some(Err(err)) => Err(err.to_string()),
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("Cannot inspect '{}': {err}", path.display())),
+    }
+}
+
+/// Create and initialize a named Penta workspace at `path`, returning its canonical path.
+pub fn create_workspace_dir(path: &Path, name: &str) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("Enter an absolute workspace directory path.".to_owned());
+    }
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err("Enter a workspace name without control characters.".to_owned());
+    }
+    require_empty_dir(path)?;
+    init_workspace(path, name, &[]).map_err(|err| format!("Cannot create workspace: {err}"))?;
+    path.canonicalize().map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use penta_core::{WorkspaceLayout, load_manifest};
+
+    #[test]
+    fn catalog_round_trips_with_private_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join(".penta/desktop.json");
+        let dir = create_workspace_dir(&temp.path().join("client"), "Client Review").unwrap();
+        let mut catalog = WorkspaceCatalog::default();
+        catalog.select(&dir, "Client Review", 123);
+        catalog.save(&config_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                config_path.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let loaded = WorkspaceCatalog::load(&config_path);
+        assert_eq!(loaded.current, dir);
+        assert_eq!(
+            loaded.list_recent(),
+            &[RecentWorkspace {
+                path: dir,
+                name: "Client Review".into(),
+                opened_at_ms: 123,
+            }]
+        );
+    }
+
+    #[test]
+    fn catalog_keeps_ten_distinct_recent_workspaces_and_forgets() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut catalog = WorkspaceCatalog::default();
+        for index in 0..11 {
+            let name = format!("Project {index}");
+            let path = create_workspace_dir(&temp.path().join(&name), &name).unwrap();
+            catalog.select(&path, &name, index);
+        }
+        let reopened = temp.path().join("Project 4").canonicalize().unwrap();
+        catalog.select(&reopened, "Project 4", 20);
+        let names: Vec<_> = catalog
+            .list_recent()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Project 4",
+                "Project 10",
+                "Project 9",
+                "Project 8",
+                "Project 7",
+                "Project 6",
+                "Project 5",
+                "Project 3",
+                "Project 2",
+                "Project 1",
+            ]
+        );
+        assert_eq!(catalog.list_recent()[0].opened_at_ms, 20);
+
+        catalog.forget(&reopened);
+        assert_eq!(catalog.current, reopened);
+        assert!(
+            catalog
+                .list_recent()
+                .iter()
+                .all(|entry| entry.path != reopened)
+        );
+    }
+
+    #[test]
+    fn catalog_load_missing_or_corrupt_returns_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing.json");
+        assert_eq!(
+            WorkspaceCatalog::load(&missing),
+            WorkspaceCatalog::default()
+        );
+
+        let corrupt = temp.path().join("corrupt.json");
+        fs::write(&corrupt, "{not json").unwrap();
+        assert_eq!(
+            WorkspaceCatalog::load(&corrupt),
+            WorkspaceCatalog::default()
+        );
+    }
+
+    #[test]
+    fn skip_chooser_flag_survives_one_restart_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join(".penta/desktop.json");
+        let catalog = WorkspaceCatalog {
+            skip_chooser_once: true,
+            ..WorkspaceCatalog::default()
+        };
+        catalog.save(&config_path).unwrap();
+
+        let mut next_launch = WorkspaceCatalog::load(&config_path);
+        assert!(next_launch.take_skip_chooser());
+        next_launch.save(&config_path).unwrap();
+        assert!(
+            !fs::read_to_string(&config_path)
+                .unwrap()
+                .contains("skip_chooser_once")
+        );
+
+        let mut later_launch = WorkspaceCatalog::load(&config_path);
+        assert!(!later_launch.take_skip_chooser());
+    }
+
+    #[test]
+    fn create_workspace_dir_validates_and_initializes_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(create_workspace_dir(Path::new("relative/dir"), "Name").is_err());
+        assert!(create_workspace_dir(&temp.path().join("empty-name"), "   ").is_err());
+        assert!(create_workspace_dir(&temp.path().join("ctrl-name"), "Bad\nName").is_err());
+
+        let non_empty = temp.path().join("non-empty");
+        fs::create_dir(&non_empty).unwrap();
+        fs::write(non_empty.join("file.txt"), "hello").unwrap();
+        assert!(create_workspace_dir(&non_empty, "Non Empty").is_err());
+
+        let target = temp.path().join("audit");
+        let created = create_workspace_dir(&target, "  Quarterly Audit  ").unwrap();
+        assert_eq!(created, target.canonicalize().unwrap());
+        let manifest = load_manifest(&WorkspaceLayout::from_root(&created)).unwrap();
+        assert_eq!(manifest.name, "Quarterly Audit");
+        assert_eq!(manifest.api_version, "penta/v1");
+        // Calling again on the initialized (non-empty) directory must fail.
+        assert!(create_workspace_dir(&created, "Another Name").is_err());
+    }
+}
