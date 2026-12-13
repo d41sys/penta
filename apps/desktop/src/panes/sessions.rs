@@ -1,8 +1,8 @@
 //! Session Rules pane: ordered, workspace-persisted session handling rules applied to
 //! Scanner, Intruder, Repeater, and Sequencer requests.
 //!
-//! Mirrors `apps/desktop/src/components/findings/SessionRulesPane.tsx` and persists directly
-//! through `penta_proxy::session_rules::{load_session_rules, save_session_rules}`.
+//! Ordered session-handling rules persisted directly through
+//! `penta_proxy::session_rules::{load_session_rules, save_session_rules}`.
 
 use std::collections::HashMap;
 use std::future::Future;

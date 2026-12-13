@@ -1,11 +1,9 @@
-//! Intercept, as `apps/desktop/src/components/traffic/InterceptPane.tsx` lays it out: a header
-//! with the sub-tabs (Queue, Rules, History, Rewrite, WebSockets, Luau hooks) at the left and
-//! the master switch, the Requests and Responses toggles and "In scope only" at the right; the
-//! body shows the chosen sub-tab.
+//! Intercept: a header with the sub-tabs (Queue, Rules, History, Rewrite, WebSockets, Luau hooks)
+//! at the left and the master switch, Requests/Responses toggles, and "In scope only" at the
+//! right; the body shows the chosen sub-tab.
 //!
-//! The intercept state is read the way `apps/desktop/src/lib/interceptQueue.ts` reads the
-//! queue: one read in flight, at most one queued behind it, and a read started before a forward
-//! or drop is ignored.
+//! At most one queue read is in flight with one queued behind it, and a read started before a
+//! forward or drop is ignored.
 
 mod decisions;
 mod frames;

@@ -2,8 +2,7 @@
 //! and notes, inspect full raw messages from the blob store, copy messages, or send them to
 //! Repeater.
 //!
-//! Mirrors `apps/desktop/src/components/OrganizerPane.tsx`, `apps/desktop/src/lib/organizer.ts`,
-//! and `apps/desktop/src-tauri/src/organizer_cmds.rs`.
+//! Workspace collections, notes, status triage, and BlobStore-backed item persistence.
 
 use std::cmp::Ordering;
 use std::rc::Rc;

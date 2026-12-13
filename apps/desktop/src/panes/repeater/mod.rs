@@ -1,5 +1,5 @@
 //! Repeater: edit a raw request and send it again, in several tabs, each with its own history
-//! of sends, as React's `components/traffic/RepeaterPane.tsx`. The target field gives the
+//! of sends. The target field gives the
 //! origin of a request whose line holds a path; Content-Length follows the body unless the
 //! operator turns that off (then the text goes out byte for byte); every send goes through
 //! [`Host::replay`](crate::host::Host::replay), which applies the operator scope policy. Tabs

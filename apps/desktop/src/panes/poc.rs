@@ -3,8 +3,7 @@
 //! generated HTML live, and serve it from a separate loopback origin (`penta-poc.localhost`) in
 //! the testing browser.
 //!
-//! Mirrors `apps/desktop/src/components/PocPane.tsx`, `apps/desktop/src/lib/poc.ts`, and
-//! `apps/desktop/src-tauri/src/poc_cmds.rs`.
+//! Generates isolated CSRF & clickjacking PoCs served on `penta-poc.localhost`.
 
 use std::collections::BTreeMap;
 use std::future::Future;

@@ -2,8 +2,7 @@
 //! rules, out-of-scope recording toggle, and an exchange inspector that opens requests in Repeater
 //! or filters them in HTTP History.
 //!
-//! Mirrors `apps/desktop/src/components/SiteMapPane.tsx`, `apps/desktop/src/lib/siteMap.ts`, and
-//! `apps/desktop/src-tauri/src/target_cmds.rs`.
+//! Collapsible site hierarchy, live scope rules, and quick jumps into History and Repeater.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;

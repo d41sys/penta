@@ -3,7 +3,7 @@
 //! with tool filter chips, search, HTTPQL filtering, live tail pause/resume, virtualized grid,
 //! and a responsive Request/Response inspector (Pretty, Raw, Headers, Hex).
 //!
-//! Mirrors `apps/desktop/src/components/LoggerPane.tsx`.
+//! Live multi-tool traffic stream with HTTPQL filtering and split inspector.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;

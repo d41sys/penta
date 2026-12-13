@@ -51,7 +51,7 @@ fn format_time(ms: i64) -> String {
     )
 }
 
-// ---- Persisted models & DTOs (wire-compatible with src-tauri/src/collaborator_cmds.rs) ----
+// ---- Persisted models & DTOs --------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

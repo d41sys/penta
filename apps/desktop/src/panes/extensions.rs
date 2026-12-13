@@ -58,7 +58,7 @@ fn kv_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// ---- Wire-compatible persistence models (matches src-tauri/src/extensibility_cmds.rs) ----
+// ---- Persisted extension models -----------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

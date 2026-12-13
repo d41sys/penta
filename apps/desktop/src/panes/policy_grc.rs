@@ -2035,36 +2035,28 @@ fn view_policy_sspm_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .align(Align::Center)
                 .child(input_switcher)
                 .child(
-                    ui::button(
-                        cx,
-                        "policy-grc-sample-vuln",
-                        "Load Vulnerable Sample",
-                        Kind::Quiet,
-                    )
-                    .on_press(|s: &mut App, _| {
-                        s.policy_grc.opa_input = sample_opa_rego(false);
-                        s.policy_grc.kyverno_input = sample_kyverno_yaml(false);
-                        s.policy_grc.terraform_input = sample_terraform_hcl(false);
-                        s.policy_grc.sspm_input = sample_sspm_snapshots_json(false);
-                        run_policy_sspm_action(s, true);
-                    })
-                    .build(cx),
+                    ui::button(cx, "policy-grc-sample-vuln", "Vulnerable", Kind::Quiet)
+                        .on_press(|s: &mut App, _| {
+                            s.policy_grc.opa_input = sample_opa_rego(false);
+                            s.policy_grc.kyverno_input = sample_kyverno_yaml(false);
+                            s.policy_grc.terraform_input = sample_terraform_hcl(false);
+                            s.policy_grc.sspm_input = sample_sspm_snapshots_json(false);
+                            run_policy_sspm_action(s, true);
+                        })
+                        .build(cx)
+                        .tooltip("Load Vulnerable Sample"),
                 )
                 .child(
-                    ui::button(
-                        cx,
-                        "policy-grc-sample-hardened",
-                        "Load Hardened Sample",
-                        Kind::Ghost,
-                    )
-                    .on_press(|s: &mut App, _| {
-                        s.policy_grc.opa_input = sample_opa_rego(true);
-                        s.policy_grc.kyverno_input = sample_kyverno_yaml(true);
-                        s.policy_grc.terraform_input = sample_terraform_hcl(true);
-                        s.policy_grc.sspm_input = sample_sspm_snapshots_json(true);
-                        run_policy_sspm_action(s, true);
-                    })
-                    .build(cx),
+                    ui::button(cx, "policy-grc-sample-hardened", "Hardened", Kind::Quiet)
+                        .on_press(|s: &mut App, _| {
+                            s.policy_grc.opa_input = sample_opa_rego(true);
+                            s.policy_grc.kyverno_input = sample_kyverno_yaml(true);
+                            s.policy_grc.terraform_input = sample_terraform_hcl(true);
+                            s.policy_grc.sspm_input = sample_sspm_snapshots_json(true);
+                            run_policy_sspm_action(s, true);
+                        })
+                        .build(cx)
+                        .tooltip("Load Hardened Sample"),
                 ),
         )
         .child(ui::text::caption(t, editor_hint))

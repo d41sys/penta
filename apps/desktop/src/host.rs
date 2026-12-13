@@ -1,8 +1,8 @@
 //! Everything that touches Penta's crates, tokio or the disk. The UI never blocks on it: each
 //! call returns a `'static` future that `App::spawn` runs on [`Host::runtime`].
 //!
-//! Behaviour mirrors the Tauri host (`apps/desktop/src-tauri`): the workspace opens the way
-//! `DesktopWorkspace::open` does, scope is `load_desktop_scope`, the proxy starts the way
+//! In-process desktop host: opens the workspace via `DesktopWorkspace::open`, loads scope via
+//! `load_desktop_scope`, manages the local MITM proxy, and bridges events to the Weft UI.
 //! `launch_proxy` does.
 
 use std::collections::{BTreeMap, HashMap};
