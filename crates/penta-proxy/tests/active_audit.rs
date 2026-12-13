@@ -9,7 +9,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use penta_core::{HeaderList, WorkspaceStore};
-use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
+use penta_policy::{EgressPacer, NoiseProfile, PaceConfig, ScopePolicy};
 use penta_proxy::active::{
     ActiveAuditConfig, AuditEvent, AuditRequest, CheckId, InsertionKind, run_active_audit,
 };
@@ -240,7 +240,7 @@ async fn active_audit_finds_each_flaw_and_stays_quiet_on_the_safe_endpoint()
 async fn out_of_scope_requests_are_never_sent() -> Result<(), Box<dyn std::error::Error>> {
     let addr = start_app().await?;
     let policy = ScopePolicy::new(vec!["example.invalid".into()], vec![], true);
-    let pacer = EgressPacer::new(PaceConfig::default());
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let store = WorkspaceStore::open_in_memory()?;
     let ctx = AttackContext {
         policy: &policy,
@@ -267,7 +267,7 @@ async fn time_delay_is_confirmed_against_a_zero_delay_control()
 -> Result<(), Box<dyn std::error::Error>> {
     let addr = start_app().await?;
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-    let pacer = EgressPacer::new(PaceConfig::default());
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let store = WorkspaceStore::open_in_memory()?;
     let ctx = AttackContext {
         policy: &policy,

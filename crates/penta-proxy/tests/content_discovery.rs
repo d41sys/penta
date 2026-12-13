@@ -9,7 +9,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use penta_core::{TrafficTool, WorkspaceStore};
-use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
+use penta_policy::{EgressPacer, NoiseProfile, PaceConfig, ScopePolicy};
 use penta_proxy::discovery::{DiscoveryConfig, run_content_discovery};
 use penta_proxy::intruder::{AttackContext, AttackControl};
 use tokio::net::TcpListener;
@@ -120,7 +120,7 @@ async fn finds_real_paths_recurses_into_directories_and_ignores_soft_404s()
 async fn refuses_an_out_of_scope_base() -> Result<(), Box<dyn std::error::Error>> {
     let addr = start_app().await?;
     let policy = ScopePolicy::new(vec!["other.test".into()], vec![], true);
-    let pacer = EgressPacer::new(PaceConfig::default());
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let store = WorkspaceStore::open_in_memory()?;
     let ctx = AttackContext {
         policy: &policy,

@@ -1,9 +1,9 @@
 //! Headless viewport and clip audit across all 6 Phase 2 panes (`Code Review`, `Bench & Eval`,
 //! `Dynamic RE & Protocols`, `Crypto & Blue Ops`, `Privacy & DSAR`, `Policy & GRC`).
 //!
-//! Opens each pane via the Command Palette, steps through every top-level tab, resizes to both
-//! narrow (`900x600`) and standard (`1280x800`) viewports in light and dark themes, dumps the
-//! rendered Weft element tree, and asserts:
+//! Opens each pane via the Command Palette, steps through every top-level tab, resizes to
+//! narrow (`900x600`), standard (`1280x800`), and wide (`1512x949`) viewports in light and dark
+//! themes, dumps the rendered Weft element tree, and asserts:
 //! - Every pane mounts non-empty interactive content inside its island bounds.
 //! - Zero interactive controls (buttons, tabs, radios, selects, inputs, toggles) have zero width
 //!   or height (`w <= 0 || h <= 0`).
@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use common::{app, seed_history};
 use serde_json::Value;
 
-const SIZES: [(u32, u32); 2] = [(900, 600), (1280, 800)];
+const SIZES: [(u32, u32); 3] = [(900, 600), (1280, 800), (1512, 949)];
 const EPS: f32 = 1.0;
 
 struct PaneSpec {

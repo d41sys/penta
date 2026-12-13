@@ -82,6 +82,10 @@ pub enum GrcError {
         framework: &'static str,
         function: String,
     },
+    #[error(
+        "invalid BLAKE3 digest for evidence '{evidence_id}': must be 64 lowercase hexadecimal characters [0-9a-f]"
+    )]
+    InvalidDigest { evidence_id: String },
 }
 
 // ============================================================================
@@ -523,6 +527,8 @@ pub struct TprmQuestionnaireReport {
 /// evidence records.
 ///
 /// Evidence records with empty `id` or empty `blake3_digest` are ignored as unverified.
+/// Any non-empty `blake3_digest` must be a valid 64-character lowercase hexadecimal BLAKE3 digest
+/// (`[0-9a-f]`); malformed digests fail closed with [`GrcError::InvalidDigest`].
 /// Whenever no matching verified evidence exists for a question, the answer is strictly marked
 /// [`QuestionnaireAnswerStatus::NotEvidenced`] and explicitly states that no verified workspace
 /// evidence exists (never fabricating compliance claims).
@@ -545,11 +551,42 @@ pub fn draft_tprm_questionnaire(
         });
     }
 
-    // Only consider records with both an ID and a non-empty BLAKE3 digest as verified evidence.
-    let verified: Vec<&VerifiedEvidenceRecord> = evidence
-        .iter()
-        .filter(|rec| !rec.id.trim().is_empty() && !rec.blake3_digest.trim().is_empty())
-        .collect();
+    // Validate all non-empty BLAKE3 digests strictly and pre-index verified evidence in O(E)
+    // by normalized control ID and normalized tag to avoid O(Q * E) matching.
+    let mut verified: Vec<&VerifiedEvidenceRecord> = Vec::with_capacity(evidence.len());
+    let mut by_control: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut by_tag: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+
+    for rec in evidence {
+        if rec.blake3_digest.trim().is_empty() {
+            continue;
+        }
+        if !is_valid_blake3_hex(&rec.blake3_digest) {
+            return Err(GrcError::InvalidDigest {
+                evidence_id: rec.id.clone(),
+            });
+        }
+        if rec.id.trim().is_empty() {
+            continue;
+        }
+        let idx = verified.len();
+        verified.push(rec);
+
+        let mut seen_controls: BTreeSet<String> = BTreeSet::new();
+        for cid in &rec.control_ids {
+            let norm = normalize_key(cid);
+            if !norm.is_empty() && seen_controls.insert(norm.clone()) {
+                by_control.entry(norm).or_default().push(idx);
+            }
+        }
+        let mut seen_tags: BTreeSet<String> = BTreeSet::new();
+        for tag in &rec.tags {
+            let norm = normalize_key(tag);
+            if !norm.is_empty() && seen_tags.insert(norm.clone()) {
+                by_tag.entry(norm).or_default().push(idx);
+            }
+        }
+    }
 
     let mut answers = Vec::with_capacity(questions.len());
     let mut evidenced_count = 0usize;
@@ -577,40 +614,14 @@ pub fn draft_tprm_questionnaire(
             continue;
         }
 
-        let req_control_norms: BTreeSet<String> =
-            req_controls.iter().map(|s| normalize_key(s)).collect();
-        let req_tag_norms: BTreeSet<String> = req_tags.iter().map(|s| normalize_key(s)).collect();
-
-        let mut matched_records: Vec<&VerifiedEvidenceRecord> = Vec::new();
-        let mut satisfied_controls: BTreeSet<String> = BTreeSet::new();
-        let mut satisfied_tags: BTreeSet<String> = BTreeSet::new();
-
-        for rec in &verified {
-            let mut rec_matches = false;
-            for cid in &rec.control_ids {
-                let norm = normalize_key(cid);
-                if req_control_norms.contains(&norm) {
-                    satisfied_controls.insert(norm);
-                    rec_matches = true;
-                }
-            }
-            for tag in &rec.tags {
-                let norm = normalize_key(tag);
-                if req_tag_norms.contains(&norm) {
-                    satisfied_tags.insert(norm);
-                    rec_matches = true;
-                }
-            }
-            if rec_matches {
-                matched_records.push(rec);
-            }
-        }
-
+        let mut matched_indices: BTreeSet<usize> = BTreeSet::new();
         let mut matched_control_ids = Vec::new();
         let mut missing_control_ids = Vec::new();
         for cid in &req_controls {
-            if satisfied_controls.contains(&normalize_key(cid)) {
+            let norm = normalize_key(cid);
+            if let Some(indices) = by_control.get(&norm) {
                 matched_control_ids.push(cid.clone());
+                matched_indices.extend(indices.iter().copied());
             } else {
                 missing_control_ids.push(cid.clone());
             }
@@ -619,12 +630,19 @@ pub fn draft_tprm_questionnaire(
         let mut matched_tags = Vec::new();
         let mut missing_tags = Vec::new();
         for tag in &req_tags {
-            if satisfied_tags.contains(&normalize_key(tag)) {
+            let norm = normalize_key(tag);
+            if let Some(indices) = by_tag.get(&norm) {
                 matched_tags.push(tag.clone());
+                matched_indices.extend(indices.iter().copied());
             } else {
                 missing_tags.push(tag.clone());
             }
         }
+
+        let matched_records: Vec<&VerifiedEvidenceRecord> = matched_indices
+            .into_iter()
+            .filter_map(|idx| verified.get(idx).copied())
+            .collect();
 
         let matched_evidence_ids: Vec<String> =
             matched_records.iter().map(|r| r.id.clone()).collect();
@@ -1731,6 +1749,13 @@ fn round_two_decimals(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+fn is_valid_blake3_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     let len = bytes.len() as u64;
     hasher.update(&len.to_le_bytes());
@@ -2182,6 +2207,125 @@ mod tests {
         assert!(!board_html.contains(email));
         assert!(!board_html.contains(ssn));
 
+        Ok(())
+    }
+
+    #[test]
+    fn tprm_drafter_rejects_uppercase_short_and_non_hex_blake3_digests_fail_closed() -> TestResult {
+        let questions = vec![QuestionnaireQuestion {
+            id: "Q-DIGEST".to_string(),
+            prompt: "Is encryption verified?".to_string(),
+            required_control_ids: vec!["CC6.7".to_string()],
+            required_tags: vec!["tls".to_string()],
+        }];
+
+        let make_evidence = |id: &str, digest: String| {
+            vec![VerifiedEvidenceRecord {
+                id: id.to_string(),
+                title: "Evidence".to_string(),
+                control_ids: vec!["CC6.7".to_string()],
+                tags: vec!["tls".to_string()],
+                blake3_digest: digest,
+                verified_at: "2026-04-01".to_string(),
+                summary: "Summary".to_string(),
+            }]
+        };
+
+        // Uppercase 64-char hex must fail closed.
+        let uppercase = make_evidence("EV-UPPER", "A".repeat(64));
+        assert_eq!(
+            draft_tprm_questionnaire(&questions, &uppercase),
+            Err(GrcError::InvalidDigest {
+                evidence_id: "EV-UPPER".to_string(),
+            })
+        );
+
+        // Short hex (< 64 chars) and overlong hex (> 64 chars) must fail closed.
+        let short = make_evidence("EV-SHORT", "deadbeef".to_string());
+        assert_eq!(
+            draft_tprm_questionnaire(&questions, &short),
+            Err(GrcError::InvalidDigest {
+                evidence_id: "EV-SHORT".to_string(),
+            })
+        );
+        let long = make_evidence("EV-LONG", "a".repeat(65));
+        assert_eq!(
+            draft_tprm_questionnaire(&questions, &long),
+            Err(GrcError::InvalidDigest {
+                evidence_id: "EV-LONG".to_string(),
+            })
+        );
+
+        // Non-hex 64-char strings (including non-hex letters or whitespace padding) must fail closed.
+        let non_hex = make_evidence("EV-NONHEX", "z".repeat(64));
+        assert_eq!(
+            draft_tprm_questionnaire(&questions, &non_hex),
+            Err(GrcError::InvalidDigest {
+                evidence_id: "EV-NONHEX".to_string(),
+            })
+        );
+        let padded = make_evidence("EV-PAD", format!(" {}", "a".repeat(63)));
+        assert_eq!(
+            draft_tprm_questionnaire(&questions, &padded),
+            Err(GrcError::InvalidDigest {
+                evidence_id: "EV-PAD".to_string(),
+            })
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn tprm_drafter_indexed_matching_preserves_deterministic_ascending_citation_order() -> TestResult
+    {
+        let evidence = vec![
+            VerifiedEvidenceRecord {
+                id: "EV-001".to_string(),
+                title: "First".to_string(),
+                control_ids: vec!["CC6.1".to_string()],
+                tags: vec!["mfa".to_string()],
+                blake3_digest: "1".repeat(64),
+                verified_at: "2026-04-01".to_string(),
+                summary: "First summary".to_string(),
+            },
+            VerifiedEvidenceRecord {
+                id: "EV-002".to_string(),
+                title: "Second".to_string(),
+                control_ids: vec!["CC6.7".to_string()],
+                tags: vec!["tls".to_string()],
+                blake3_digest: "2".repeat(64),
+                verified_at: "2026-04-02".to_string(),
+                summary: "Second summary".to_string(),
+            },
+            VerifiedEvidenceRecord {
+                id: "EV-003".to_string(),
+                title: "Third".to_string(),
+                control_ids: vec!["CC6.1".to_string(), "CC6.7".to_string()],
+                tags: vec!["tls".to_string(), "mfa".to_string()],
+                blake3_digest: "3".repeat(64),
+                verified_at: "2026-04-03".to_string(),
+                summary: "Third summary".to_string(),
+            },
+        ];
+        // Request CC6.7 before CC6.1 and tls before mfa; citations must still be in ascending
+        // evidence order [EV-001, EV-002, EV-003] without duplicates.
+        let questions = vec![QuestionnaireQuestion {
+            id: "Q-ORDER".to_string(),
+            prompt: "Are TLS and MFA verified?".to_string(),
+            required_control_ids: vec!["CC6.7".to_string(), "CC6.1".to_string()],
+            required_tags: vec!["tls".to_string(), "mfa".to_string()],
+        }];
+
+        let report = draft_tprm_questionnaire(&questions, &evidence)?;
+        assert_eq!(report.evidenced_count, 1);
+        assert_eq!(
+            report.answers[0].matched_evidence_ids,
+            vec!["EV-001", "EV-002", "EV-003"]
+        );
+        assert_eq!(
+            report.answers[0].evidence_digests,
+            vec!["1".repeat(64), "2".repeat(64), "3".repeat(64)]
+        );
         Ok(())
     }
 }

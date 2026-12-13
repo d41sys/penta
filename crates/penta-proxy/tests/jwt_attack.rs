@@ -12,7 +12,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use penta_core::{HeaderList, WorkspaceStore};
-use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
+use penta_policy::{EgressPacer, NoiseProfile, ScopePolicy};
 use penta_proxy::active::AuditRequest;
 use penta_proxy::intruder::{AttackContext, AttackControl};
 use penta_proxy::jwt_attack::{JwtForgeOptions, forge_jwt_variants, run_jwt_attack};
@@ -110,7 +110,7 @@ async fn start_app() -> Result<SocketAddr, Box<dyn std::error::Error>> {
 async fn forged_tokens_the_server_accepts_are_reported() -> TestResult {
     let addr = start_app().await?;
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-    let pacer = EgressPacer::new(PaceConfig::default());
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let store = WorkspaceStore::open_in_memory()?;
     let ctx = AttackContext {
         policy: &policy,

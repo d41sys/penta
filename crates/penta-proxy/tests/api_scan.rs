@@ -10,7 +10,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use penta_core::{HeaderList, TrafficTool, WorkspaceStore};
-use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
+use penta_policy::{EgressPacer, NoiseProfile, PaceConfig, ScopePolicy};
 use penta_proxy::api_scan::{ApiScanEvent, ApiScanOptions, requests_from_spec, run_api_scan};
 use penta_proxy::intruder::{AttackContext, AttackControl};
 use tokio::net::TcpListener;
@@ -137,7 +137,7 @@ async fn out_of_scope_endpoints_are_not_sent() -> TestResult {
         "paths":{"/users/1":{"get":{}}}}"#;
     let requests = requests_from_spec(spec, &format!("http://{addr}"), &HeaderList::new())?;
     let policy = ScopePolicy::new(vec!["elsewhere.test".into()], vec![], true);
-    let pacer = EgressPacer::new(PaceConfig::default());
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let store = WorkspaceStore::open_in_memory()?;
     let ctx = AttackContext {
         policy: &policy,
