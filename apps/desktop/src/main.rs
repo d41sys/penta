@@ -186,16 +186,8 @@ impl App {
 
     /// Go to `pane` (its tab, focused) or open it in a new tab.
     pub fn open_pane(&mut self, act: &mut Act, pane: Pane) {
-        panes::repeater::flush(self);
         self.shell.reveal(pane);
-        let panes = self
-            .shell
-            .active_tab()
-            .map(|t| t.panes())
-            .unwrap_or_default();
-        for p in panes {
-            panes::opened(p, self, act);
-        }
+        self.opened_active(act);
     }
 
     pub fn toggle_proxy(&mut self) {
@@ -512,8 +504,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     let handle = ui.clone();
     ui.send(move |app: &mut App, act| {
         app.ui = Some(handle);
-        // Only a theme the person chose overrides the system's (React's default is "dark";
-        // an unsaved choice follows the system here).
+        // Only an explicit saved theme overrides the OS system theme.
         if appearance.theme != ThemePref::System {
             appearance.apply(act);
         }

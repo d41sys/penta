@@ -2,7 +2,7 @@
 //! telemetry, risk-scored command audits, live EventBus stream, task goals, and RSI engagement
 //! lessons.
 //!
-//! Mirrors `apps/desktop/src/components/DashboardPane.tsx`.
+//! Workspace overview, telemetry/audit events, goals, and staged RSI lesson promotion gate.
 
 mod host;
 mod model;

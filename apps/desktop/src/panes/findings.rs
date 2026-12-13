@@ -2,8 +2,7 @@
 //! HTTP retest, live Passive Security Scanner alerts with promotion, Coverage Ledger, and
 //! secret-redacted multi-format report export (`HTML`, `Markdown`, `JSON`, `CSV`, `SARIF`).
 //!
-//! Mirrors `apps/desktop/src/components/FindingsPane.tsx` and
-//! `apps/desktop/src-tauri/src/issues_cmds.rs`.
+//! Issue triage, evidence inspection, retests, coverage, passive alerts, and redacted exports.
 
 mod host;
 mod model;

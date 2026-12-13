@@ -4,7 +4,7 @@
 //! ingestion (`nmap_xml`, `nuclei_jsonl`, `httpx_json`, `ffuf_json`, `sarif`, `trivy_json`,
 //! `capa_json`, `floss_json`).
 //!
-//! Mirrors `apps/desktop/src/components/DualGraphPane.tsx`.
+//! Interactive dual graph (asset graph + exploration graph), hypotheses, and scan ingestion.
 
 mod host;
 mod model;

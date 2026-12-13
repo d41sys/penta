@@ -64,6 +64,73 @@ impl App {
     }
 }
 
+fn pane_keywords(p: Pane) -> &'static [&'static str] {
+    match p {
+        Pane::History => &["traffic", "http", "requests", "httpql"],
+        Pane::Intercept => &["proxy", "mitm", "breakpoints", "rewrite", "luau"],
+        Pane::Repeater => &["replay", "http2", "race", "curl"],
+        Pane::SiteMap => &["target", "scope", "tree", "hosts"],
+        Pane::WebSockets => &["ws", "frames", "realtime"],
+        Pane::Intruder => &["fuzz", "payloads", "sniper", "pitchfork"],
+        Pane::Decoder => &["encode", "base64", "jwt", "hash"],
+        Pane::Comparer => &["diff", "compare"],
+        Pane::Sequencer => &["entropy", "tokens", "fips", "randomness"],
+        Pane::Logger => &["stream", "all tools"],
+        Pane::Organizer => &["collections", "bookmarks", "triage"],
+        Pane::Sessions => &["macros", "cookies", "auth"],
+        Pane::Authz => &["bola", "idor", "rbac", "roles", "matrix"],
+        Pane::Collaborator => &["oast", "oob", "ssrf", "dns", "callback"],
+        Pane::Poc => &["csrf", "clickjacking", "html"],
+        Pane::Scans => &["crawl", "spider", "desync", "openapi", "params", "active"],
+        Pane::Dashboard => &[
+            "dashboard",
+            "overview",
+            "metrics",
+            "lessons",
+            "rsi",
+            "telemetry",
+            "analytics",
+        ],
+        Pane::Findings => &["issues", "vulns", "retest", "sarif", "export"],
+        Pane::Graph => &["dual graph", "assets", "exploration", "hypotheses"],
+        Pane::Workflows => &["dag", "suites", "cbom", "pqc", "w01"],
+        Pane::Protect => &[
+            "secrets",
+            "vault",
+            "honeytoken",
+            "redactor",
+            "posture",
+            "static re",
+        ],
+        Pane::Agent => &["mentor", "acp", "autonomous", "ai", "approvals"],
+        Pane::Tools => &["plugins", "mcp", "labs", "guides"],
+        Pane::Extensions => &["luau", "yaml", "custom checks"],
+        Pane::Notes => &["docs", "markdown", "files", "playbooks"],
+        Pane::Terminal => &["pty", "shell", "cli"],
+        Pane::Settings => &["preferences", "theme", "appearance", "rest api"],
+        Pane::CodeReview => &["w13", "w14", "variant", "opengrep", "stride", "atlas"],
+        Pane::Bench => &["w20", "eval", "asr", "inspect", "garak", "pyrit", "gate"],
+        Pane::DynamicRe => &[
+            "w15", "pcap", "ble", "can", "modbus", "crash", "fuzz", "frida", "firmware",
+        ],
+        Pane::BlueCrypto => &[
+            "w16", "w17", "yara", "sigma", "falco", "cti", "dfir", "tabletop", "oauth", "saml",
+        ],
+        Pane::Privacy => &["w18", "pii", "dsar", "linddun", "gdpr", "ropa", "dpia"],
+        Pane::PolicyGrc => &[
+            "w19",
+            "grc",
+            "sspm",
+            "opa",
+            "kyverno",
+            "terraform",
+            "ace",
+            "compliance",
+            "attestation",
+        ],
+    }
+}
+
 pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
     if !app.palette.is_open() {
         return Vec::new();
@@ -71,20 +138,9 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
     let panes = CommandGroup::new(
         "Panes",
         Pane::ALL.into_iter().map(|p| {
-            let mut item = CommandItem::new(p.id(), p.title()).icon(builtin(p));
-            if p == Pane::PolicyGrc {
-                item = item.keywords([
-                    "w19",
-                    "grc",
-                    "sspm",
-                    "opa",
-                    "kyverno",
-                    "terraform",
-                    "ace",
-                    "compliance",
-                    "attestation",
-                ]);
-            }
+            let item = CommandItem::new(p.id(), p.title())
+                .icon(builtin(p))
+                .keywords(pane_keywords(p).iter().copied());
             match p.shortcut() {
                 Some(sc) => item.shortcut([sc]),
                 None => item,

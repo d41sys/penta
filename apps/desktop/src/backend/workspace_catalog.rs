@@ -1,7 +1,6 @@
 //! Workspace catalog (`~/.penta/desktop.json`) and workspace directory creation.
 //!
-//! Pure-Rust port of `apps/desktop/src-tauri/src/workspace_catalog.rs` shared by the Weft
-//! Workspace Gate and in-process workspace switcher.
+//! Pure-Rust workspace catalog backing the Workspace Gate and in-process workspace switcher.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};

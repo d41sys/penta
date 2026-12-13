@@ -15,16 +15,15 @@ use crate::backend::workspace_catalog::{
 use crate::panes::{self, Pane};
 
 impl App {
-    /// Tell every pane of the active tab it is in view.
-    fn opened_active(&mut self, act: &mut Act) {
+    /// Tell every pane of the active tab it is in view and keep its tab visible in the strip.
+    pub(crate) fn opened_active(&mut self, act: &mut Act) {
         panes::repeater::flush(self);
-        let panes = self
-            .shell
-            .active_tab()
-            .map(|t| t.panes())
-            .unwrap_or_default();
-        for pane in panes {
-            panes::opened(pane, self, act);
+        let active = self.shell.active_tab().map(|t| (t.id, t.panes()));
+        if let Some((tab_id, panes)) = active {
+            act.scroll_into_view(format!("shell-tab-{tab_id}"));
+            for pane in panes {
+                panes::opened(pane, self, act);
+            }
         }
     }
 

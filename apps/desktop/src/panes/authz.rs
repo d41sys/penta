@@ -79,7 +79,7 @@ fn format_bytes(len: usize) -> String {
     }
 }
 
-// ---- Wire-compatible settings & run models (matches src-tauri/src/authz_cmds.rs) ----------
+// ---- Persisted settings & run models ------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

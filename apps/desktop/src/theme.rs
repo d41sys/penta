@@ -1,6 +1,6 @@
 //! Penta's look on Weft: the Penta themes with the accent, density and text size the Settings
-//! pane picks, put on the design system's scale (`ui::tokens`), and the data colours React gives
-//! methods, statuses, row highlights and syntax. Values come from `apps/desktop/src/tokens.css`.
+//! pane picks, put on the design system's scale (`ui::tokens`), and the data colours for
+//! HTTP methods, statuses, row highlights, and syntax tokens.
 
 use weft::{Color, ColorExt, CornerStyle, Density, Scheme, Theme};
 
@@ -225,7 +225,7 @@ pub fn status_color(t: &Theme, status: Option<u16>) -> Color {
     }
 }
 
-/// The Burp-style row highlight names React knows, in its menu order.
+/// Row highlight names in menu order.
 pub const HIGHLIGHTS: [&str; 8] = [
     "red", "orange", "yellow", "green", "cyan", "blue", "magenta", "gray",
 ];

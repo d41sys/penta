@@ -2,9 +2,8 @@
 //! filters, the filter and column panels, the action row, the host purge row and the count,
 //! the grid, and the selected exchange's request and response side by side under it.
 //!
-//! Rows load a page of [`PAGE`] at a time as the grid scrolls near its end. Live updates follow
-//! `apps/desktop/src/components/traffic/historyLive.ts`: a started exchange tails new rows by
-//! id, a captured or failed one re-reads its row in place.
+//! Rows load a page of [`PAGE`] at a time as the grid scrolls near its end. A started exchange
+//! tails new rows by id, and a captured or failed one re-reads its row in place.
 
 mod actions;
 mod detail;
