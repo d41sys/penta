@@ -5,13 +5,13 @@
 //! `DesktopWorkspace::open` does, scope is `load_desktop_scope`, the proxy starts the way
 //! `launch_proxy` does.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use penta_agent::CredentialVault;
+use penta_agent::{BreakerRegistry, CredentialVault, MentorLens};
 use penta_core::store::{
     TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficSort,
 };
@@ -19,15 +19,17 @@ use penta_core::{
     Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme,
     WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
 };
+use penta_lab::RunningLab;
 use penta_policy::{EgressPacer, ScopePolicy, ScopeRule};
 use penta_proxy::oast_dns::RunningDnsCatcher;
 use penta_proxy::replay::{RedirectChain, RedirectMode, ReplayInput, replay_following_redirects};
 use penta_proxy::{
     AttackControl, InterceptController, InterceptRule, ListenerRouting, ProxyConfig,
     ProxyPipelineControls, ProxyStartOptions, ReplayOptions, ReplayRequest, RunningOastCatcher,
-    RunningProxy, SessionJarStore, WsInterceptController, WsRepeaterSession, decode_body_for_text,
-    default_intercept_rules, start_proxy_with_options,
+    RunningProxy, RunningSocks5Proxy, SessionJarStore, WsInterceptController, WsRepeaterSession,
+    decode_body_for_text, default_intercept_rules, start_proxy_with_options,
 };
+use penta_pty::PtySession;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
@@ -39,10 +41,25 @@ const INTERCEPT_RULES_FILE: &str = "intercept-rules.json";
 const CA_NAME: &str = "penta-desktop";
 const MAX_REDIRECT_HOPS: usize = 10;
 
+/// A live native PTY session and its bounded scrollback buffer.
+pub struct PtyEntry {
+    pub session: PtySession,
+    pub scrollback: Arc<StdMutex<Vec<u8>>>,
+}
+
+/// Summary of a role sealed inside the workspace credential vault.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VaultRoleSummary {
+    pub id: String,
+    pub role: String,
+    pub header_name: String,
+}
+
 /// The open workspace and the services the panes share.
 pub struct Host {
     pub(crate) runtime: Runtime,
     pub(crate) name: String,
+    pub(crate) folder: PathBuf,
     pub(crate) workspace_dir: PathBuf,
     pub(crate) store: WorkspaceStore,
     pub(crate) blobs: BlobStore,
@@ -50,13 +67,19 @@ pub struct Host {
     pub(crate) scope: Arc<Mutex<ScopePolicy>>,
     pub(crate) pacer: Arc<Mutex<EgressPacer>>,
     pub(crate) vault: Arc<Mutex<CredentialVault>>,
+    pub(crate) vault_roles: Arc<Mutex<Vec<VaultRoleSummary>>>,
+    pub(crate) mentor: Arc<Mutex<MentorLens>>,
+    pub(crate) llm_breakers: BreakerRegistry,
     pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
+    pub(crate) active_lab: Arc<Mutex<Option<RunningLab>>>,
+    pub(crate) active_socks5: Arc<Mutex<Option<RunningSocks5Proxy>>>,
     pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
     pub(crate) active_oast_dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
     pub(crate) session_jar: SessionJarStore,
     pub(crate) ws_sessions: Arc<StdMutex<HashMap<i64, Arc<WsRepeaterSession>>>>,
     pub(crate) sequencer_stops: Arc<StdMutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub(crate) intruder_controls: Arc<StdMutex<HashMap<u64, Arc<AttackControl>>>>,
+    pub(crate) pty_sessions: Arc<Mutex<BTreeMap<String, PtyEntry>>>,
     pub(crate) authz_live: Arc<AtomicBool>,
 }
 
@@ -117,7 +140,7 @@ fn default_folder() -> PathBuf {
     fallback
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -150,9 +173,12 @@ impl Host {
         if let Ok(listener) = load_listener(&store) {
             penta_proxy::set_verify_upstream_tls(listener.verify_upstream_tls);
         }
+        let llm_breakers = BreakerRegistry::default();
+        llm_breakers.load_from_store(&store);
         Ok(Host {
             runtime,
             name,
+            folder: folder.to_path_buf(),
             workspace_dir: data_dir,
             store,
             blobs,
@@ -162,13 +188,19 @@ impl Host {
                 penta_policy::NoiseProfile::default(),
             ))),
             vault: Arc::new(Mutex::new(CredentialVault::generate_ephemeral())),
+            vault_roles: Arc::new(Mutex::new(Vec::new())),
+            mentor: Arc::new(Mutex::new(MentorLens::new())),
+            llm_breakers,
             proxy: Arc::new(Mutex::new(None)),
+            active_lab: Arc::new(Mutex::new(None)),
+            active_socks5: Arc::new(Mutex::new(None)),
             active_oast: Arc::new(Mutex::new(None)),
             active_oast_dns: Arc::new(Mutex::new(None)),
             session_jar,
             ws_sessions: Arc::new(StdMutex::new(HashMap::new())),
             sequencer_stops: Arc::new(StdMutex::new(HashMap::new())),
             intruder_controls: Arc::new(StdMutex::new(HashMap::new())),
+            pty_sessions: Arc::new(Mutex::new(BTreeMap::new())),
             authz_live: Arc::new(AtomicBool::new(false)),
         })
     }

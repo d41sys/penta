@@ -1,22 +1,32 @@
 //! The panes a tab can hold, and dispatch from the shell to each pane's module.
 
+pub mod agent;
 pub mod authz;
 pub mod collaborator;
 pub mod comparer;
+pub mod dashboard;
 pub mod decoder;
+pub mod extensions;
+pub mod findings;
+pub mod graph;
 pub mod history;
 pub mod intercept;
 pub mod intruder;
 pub mod logger;
+pub mod notes;
 pub mod organizer;
 pub mod poc;
+pub mod protect;
 pub mod repeater;
 pub mod scans;
 pub mod sequencer;
 pub mod sessions;
 pub mod settings;
 pub mod sitemap;
+pub mod terminal;
+pub mod tools;
 pub mod websockets;
+pub mod workflows;
 
 use penta_core::WorkspaceEvent;
 use weft::{Act, Builtin, Cx, El, FileChoice, Icon};
@@ -42,13 +52,23 @@ pub enum Pane {
     Collaborator,
     Poc,
     Scans,
+    Dashboard,
+    Findings,
+    Graph,
+    Workflows,
+    Protect,
+    Agent,
+    Tools,
+    Extensions,
+    Notes,
+    Terminal,
     Settings,
 }
 
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 17] = [
+    pub const ALL: [Pane; 27] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -65,6 +85,16 @@ impl Pane {
         Pane::Collaborator,
         Pane::Poc,
         Pane::Scans,
+        Pane::Dashboard,
+        Pane::Findings,
+        Pane::Graph,
+        Pane::Workflows,
+        Pane::Protect,
+        Pane::Agent,
+        Pane::Tools,
+        Pane::Extensions,
+        Pane::Notes,
+        Pane::Terminal,
         Pane::Settings,
     ];
 
@@ -87,6 +117,16 @@ impl Pane {
             Pane::Collaborator => "collaborator",
             Pane::Poc => "poc",
             Pane::Scans => "scans",
+            Pane::Dashboard => "dashboard",
+            Pane::Findings => "findings",
+            Pane::Graph => "graph",
+            Pane::Workflows => "workflows",
+            Pane::Protect => "protect",
+            Pane::Agent => "agent",
+            Pane::Tools => "tools",
+            Pane::Extensions => "extensions",
+            Pane::Notes => "notes",
+            Pane::Terminal => "terminal",
             Pane::Settings => "settings",
         }
     }
@@ -109,6 +149,16 @@ impl Pane {
             Pane::Collaborator => "Collaborator",
             Pane::Poc => "CSRF & Clickjacking PoC",
             Pane::Scans => "Scans",
+            Pane::Dashboard => "Analytics & Logs",
+            Pane::Findings => "Findings",
+            Pane::Graph => "Attack Graph",
+            Pane::Workflows => "Workflows & Suites",
+            Pane::Protect => "Protect & Vault",
+            Pane::Agent => "Agent & Mentor",
+            Pane::Tools => "Tools & Guides",
+            Pane::Extensions => "Extensions",
+            Pane::Notes => "Notes & Files",
+            Pane::Terminal => "Terminal",
             Pane::Settings => "Settings",
         }
     }
@@ -132,6 +182,16 @@ impl Pane {
             Pane::Collaborator => Builtin::Zap.icon(),
             Pane::Poc => Builtin::FlaskConical.icon(),
             Pane::Scans => Builtin::Compass.icon(),
+            Pane::Dashboard => Builtin::ChartLine.icon(),
+            Pane::Findings => Builtin::Bug.icon(),
+            Pane::Graph => Builtin::Layers.icon(),
+            Pane::Workflows => Builtin::ListChecks.icon(),
+            Pane::Protect => Builtin::Shield.icon(),
+            Pane::Agent => Builtin::Bot.icon(),
+            Pane::Tools => Builtin::Wrench.icon(),
+            Pane::Extensions => Builtin::Blocks.icon(),
+            Pane::Notes => Builtin::BookOpen.icon(),
+            Pane::Terminal => Builtin::SquareTerminal.icon(),
             Pane::Settings => icons::settings(),
         }
     }
@@ -142,6 +202,12 @@ impl Pane {
             Pane::History => Some("⌘1"),
             Pane::Intercept => Some("⌘2"),
             Pane::Repeater => Some("⌘3"),
+            Pane::Findings => Some("⌘4"),
+            Pane::Graph => Some("⌘5"),
+            Pane::Agent => Some("⌘6"),
+            Pane::Tools => Some("⌘7"),
+            Pane::Notes => Some("⌘8"),
+            Pane::Terminal => Some("⌘T"),
             Pane::Settings => Some("⌘,"),
             _ => None,
         }
@@ -172,6 +238,16 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::Collaborator => collaborator::view(app, cx),
         Pane::Poc => poc::view(app, cx),
         Pane::Scans => scans::view(app, cx),
+        Pane::Dashboard => dashboard::view(app, cx),
+        Pane::Findings => findings::view(app, cx),
+        Pane::Graph => graph::view(app, cx),
+        Pane::Workflows => workflows::view(app, cx),
+        Pane::Protect => protect::view(app, cx),
+        Pane::Agent => agent::view(app, cx),
+        Pane::Tools => tools::view(app, cx),
+        Pane::Extensions => extensions::view(app, cx),
+        Pane::Notes => notes::view(app, cx),
+        Pane::Terminal => terminal::view(app, cx),
         Pane::Settings => settings::view(app, cx),
     }
 }
@@ -195,6 +271,16 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::Collaborator => collaborator::opened(app, act),
         Pane::Poc => poc::opened(app, act),
         Pane::Scans => scans::opened(app, act),
+        Pane::Dashboard => dashboard::opened(app, act),
+        Pane::Findings => findings::opened(app, act),
+        Pane::Graph => graph::opened(app, act),
+        Pane::Workflows => workflows::opened(app, act),
+        Pane::Protect => protect::opened(app, act),
+        Pane::Agent => agent::opened(app, act),
+        Pane::Tools => tools::opened(app, act),
+        Pane::Extensions => extensions::opened(app, act),
+        Pane::Notes => notes::opened(app, act),
+        Pane::Terminal => terminal::opened(app, act),
         Pane::Settings => settings::opened(app, act),
     }
 }
@@ -208,6 +294,9 @@ pub fn on_event(app: &mut App, act: &mut Act, ev: &WorkspaceEvent) {
     logger::on_event(app, act, ev);
     authz::on_event(app, act, ev);
     collaborator::on_event(app, act, ev);
+    dashboard::on_event(app, act, ev);
+    findings::on_event(app, act, ev);
+    agent::on_event(app, act, ev);
     settings::on_event(app, act, ev);
 }
 
@@ -215,5 +304,7 @@ pub fn on_event(app: &mut App, act: &mut Act, ev: &WorkspaceEvent) {
 pub fn on_file_choice(app: &mut App, act: &mut Act, choice: &FileChoice) {
     if choice.tag.starts_with("settings-") {
         settings::on_file_choice(app, act, choice);
+    } else if choice.tag.starts_with("protect-") {
+        protect::on_file_choice(app, act, choice);
     }
 }

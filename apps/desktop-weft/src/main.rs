@@ -1,6 +1,7 @@
 //! Penta's desktop front end on Weft: the app state the panes share, the window's setup, and
 //! the root view (the shell in `shell`, the panes in `panes`).
 
+mod backend;
 mod host;
 mod http_text;
 mod panes;
@@ -18,8 +19,9 @@ use weft::{Act, Args, Cx, El, Pacing, Proxy, Runtime, Vsync, WindowOptions, col,
 
 use crate::host::Host;
 use crate::panes::{
-    Pane, authz, collaborator, comparer, decoder, history, intercept, intruder, logger, organizer,
-    poc, repeater, scans, sequencer, sessions, settings, sitemap, websockets,
+    Pane, agent, authz, collaborator, comparer, dashboard, decoder, extensions, findings, graph,
+    history, intercept, intruder, logger, notes, organizer, poc, protect, repeater, scans,
+    sequencer, sessions, settings, sitemap, terminal, tools, websockets, workflows,
 };
 use crate::shell::appearance::{Appearance, ThemePref};
 
@@ -53,6 +55,16 @@ pub struct App {
     pub collaborator: collaborator::State,
     pub poc: poc::State,
     pub scans: scans::State,
+    pub dashboard: dashboard::State,
+    pub findings: findings::State,
+    pub graph: graph::State,
+    pub workflows: workflows::State,
+    pub protect: protect::State,
+    pub agent: agent::State,
+    pub tools: tools::State,
+    pub extensions: extensions::State,
+    pub notes: notes::State,
+    pub terminal: terminal::State,
     /// The Settings pane.
     pub scope: settings::State,
     /// Headless runs (scripts, `--snap`) finish each host call before the handler returns, so a
@@ -96,6 +108,16 @@ impl App {
             collaborator: collaborator::State::default(),
             poc: poc::State::default(),
             scans: scans::State::default(),
+            dashboard: dashboard::State::default(),
+            findings: findings::State::default(),
+            graph: graph::State::default(),
+            workflows: workflows::State::default(),
+            protect: protect::State::default(),
+            agent: agent::State::default(),
+            tools: tools::State::default(),
+            extensions: extensions::State::default(),
+            notes: notes::State::default(),
+            terminal: terminal::State::default(),
             scope: settings::State::default(),
             inline,
         }
