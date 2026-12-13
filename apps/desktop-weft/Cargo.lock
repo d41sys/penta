@@ -3641,6 +3641,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "penta-agent"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "hex",
+ "penta-core",
+ "penta-plugins",
+ "penta-policy",
+ "penta-protect",
+ "penta-proxy",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shell-words",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "penta-core"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -3763,6 +3787,7 @@ dependencies = [
 name = "penta-weft"
 version = "0.1.0"
 dependencies = [
+ "penta-agent",
  "penta-core",
  "penta-plugins",
  "penta-policy",

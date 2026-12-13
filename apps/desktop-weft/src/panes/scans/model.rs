@@ -1,0 +1,956 @@
+//! Pure-Rust data model, spec validation, target extraction, and formatting helpers for Scans.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use penta_core::HeaderList;
+use penta_proxy::active::{ActiveAuditConfig, AuditIssue, AuditRequest, CheckId};
+use penta_proxy::api_audit::ApiAuditSeverity;
+use penta_proxy::api_scan::{EndpointFinding, requests_from_spec};
+use penta_proxy::audit_config::AuditStrategy;
+use penta_proxy::browser::{BrowserCrawlConfig, BrowserCrawlReport};
+use penta_proxy::crawler::{CrawlConfig, CrawlReport};
+use penta_proxy::desync::DesyncOptions;
+use penta_proxy::discovery::DiscoveredPath;
+use penta_proxy::param_miner::{DiscoveredParam, ParamLocation, ParamMinerConfig};
+use serde::{Deserialize, Serialize};
+use weft::kit::Tone;
+
+pub const SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "info"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanKind {
+    Crawl,
+    CrawlAndAudit,
+    Audit,
+    Discovery,
+    Api,
+    Desync,
+    BrowserCrawl,
+    BrowserCrawlAndAudit,
+    ParamDiscovery,
+}
+
+impl ScanKind {
+    pub const ALL: [ScanKind; 9] = [
+        ScanKind::Crawl,
+        ScanKind::CrawlAndAudit,
+        ScanKind::Audit,
+        ScanKind::Discovery,
+        ScanKind::Api,
+        ScanKind::Desync,
+        ScanKind::BrowserCrawl,
+        ScanKind::BrowserCrawlAndAudit,
+        ScanKind::ParamDiscovery,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ScanKind::Crawl => "Crawl",
+            ScanKind::CrawlAndAudit => "Crawl + Audit",
+            ScanKind::Audit => "Active Audit",
+            ScanKind::Discovery => "Content Discovery",
+            ScanKind::Api => "API Schema Scan",
+            ScanKind::Desync => "HTTP Desync",
+            ScanKind::BrowserCrawl => "Browser Crawl",
+            ScanKind::BrowserCrawlAndAudit => "Browser Crawl + Audit",
+            ScanKind::ParamDiscovery => "Param Discovery",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            ScanKind::Crawl => "Crawl",
+            ScanKind::CrawlAndAudit => "Crawl + Audit",
+            ScanKind::Audit => "Audit",
+            ScanKind::Discovery => "Discovery",
+            ScanKind::Api => "API",
+            ScanKind::Desync => "Desync",
+            ScanKind::BrowserCrawl => "Browser",
+            ScanKind::BrowserCrawlAndAudit => "Browser + Audit",
+            ScanKind::ParamDiscovery => "Params",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            ScanKind::Crawl => "Follows in-scope links, robots.txt, sitemaps, and HTML forms.",
+            ScanKind::CrawlAndAudit => {
+                "Crawls seed URLs, then runs active vulnerability checks on discovered endpoints."
+            }
+            ScanKind::Audit => {
+                "Runs built-in active checks and enabled YAML templates on target requests."
+            }
+            ScanKind::Discovery => {
+                "Guesses hidden files and directories under seed URLs with soft-404 filtering."
+            }
+            ScanKind::Api => {
+                "Imports OpenAPI/Swagger/GraphQL definitions, checks OWASP API Top 10, CORS, and GraphQL."
+            }
+            ScanKind::Desync => {
+                "Sends CL.TE, TE.CL, and CL.0 HTTP request smuggling probes against target endpoints."
+            }
+            ScanKind::BrowserCrawl => {
+                "Drives headless Chromium through Penta's proxy to capture XHR/fetch calls and DOM XSS sinks."
+            }
+            ScanKind::BrowserCrawlAndAudit => {
+                "Runs a headless browser crawl, then actively audits discovered pages, forms, and XHR/fetch calls."
+            }
+            ScanKind::ParamDiscovery => {
+                "Mines hidden query, header, and body parameter names by response diffing."
+            }
+        }
+    }
+
+    pub const fn uses_crawl(self) -> bool {
+        matches!(self, ScanKind::Crawl | ScanKind::CrawlAndAudit)
+    }
+
+    pub const fn uses_browser(self) -> bool {
+        matches!(
+            self,
+            ScanKind::BrowserCrawl | ScanKind::BrowserCrawlAndAudit
+        )
+    }
+
+    pub const fn uses_audit(self, api_active_audit: bool) -> bool {
+        matches!(
+            self,
+            ScanKind::CrawlAndAudit | ScanKind::Audit | ScanKind::BrowserCrawlAndAudit
+        ) || (matches!(self, ScanKind::Api) && api_active_audit)
+    }
+
+    pub const fn is_request_based(self) -> bool {
+        matches!(
+            self,
+            ScanKind::Audit | ScanKind::Desync | ScanKind::ParamDiscovery | ScanKind::Api
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ApiOptions {
+    pub spec: String,
+    pub base_url: String,
+    pub headers: HeaderList,
+    pub include_unsafe_methods: bool,
+    pub probe_cors: bool,
+    pub probe_graphql: bool,
+    pub active_audit: bool,
+}
+
+impl Default for ApiOptions {
+    fn default() -> Self {
+        Self {
+            spec: String::new(),
+            base_url: String::new(),
+            headers: HeaderList::new(),
+            include_unsafe_methods: false,
+            probe_cors: true,
+            probe_graphql: true,
+            active_audit: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoveryOptions {
+    pub wordlist: Vec<String>,
+    pub extensions: Vec<String>,
+    pub max_depth: usize,
+    pub max_requests: usize,
+    pub concurrency: usize,
+}
+
+impl Default for DiscoveryOptions {
+    fn default() -> Self {
+        Self {
+            wordlist: Vec::new(),
+            extensions: Vec::new(),
+            max_depth: 1,
+            max_requests: 5_000,
+            concurrency: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CrawlLimits {
+    pub max_depth: usize,
+    pub max_pages: usize,
+    pub request_timeout_ms: u64,
+    pub respect_robots_txt: bool,
+}
+
+impl Default for CrawlLimits {
+    fn default() -> Self {
+        let base = CrawlConfig::default();
+        Self {
+            max_depth: base.max_depth,
+            max_pages: base.max_pages,
+            request_timeout_ms: base.request_timeout_ms,
+            respect_robots_txt: base.respect_robots_txt,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanTaskSpec {
+    pub name: String,
+    pub kind: ScanKind,
+    #[serde(default)]
+    pub seeds: Vec<String>,
+    #[serde(default)]
+    pub traffic_ids: Vec<i64>,
+    #[serde(default)]
+    pub requests: Vec<AuditRequest>,
+    #[serde(default)]
+    pub crawl: CrawlLimits,
+    #[serde(default)]
+    pub audit: ActiveAuditConfig,
+    #[serde(default)]
+    pub use_oast: bool,
+    #[serde(default)]
+    pub discovery: DiscoveryOptions,
+    #[serde(default)]
+    pub api: ApiOptions,
+    #[serde(default)]
+    pub desync: DesyncOptions,
+    #[serde(default)]
+    pub browser: BrowserCrawlConfig,
+    #[serde(default)]
+    pub params: ParamMinerConfig,
+}
+
+impl Default for ScanTaskSpec {
+    fn default() -> Self {
+        Self::default_for(ScanKind::CrawlAndAudit)
+    }
+}
+
+impl ScanTaskSpec {
+    pub fn default_for(kind: ScanKind) -> Self {
+        Self {
+            name: String::new(),
+            kind,
+            seeds: Vec::new(),
+            traffic_ids: Vec::new(),
+            requests: Vec::new(),
+            crawl: CrawlLimits::default(),
+            audit: ActiveAuditConfig::default(),
+            use_oast: false,
+            discovery: DiscoveryOptions::default(),
+            api: ApiOptions::default(),
+            desync: DesyncOptions::default(),
+            browser: BrowserCrawlConfig::default(),
+            params: ParamMinerConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanState {
+    Crawling,
+    Discovering,
+    Auditing,
+    Paused,
+    Finished,
+    Stopped,
+    Failed,
+}
+
+impl ScanState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            ScanState::Crawling => "Crawling",
+            ScanState::Discovering => "Discovering",
+            ScanState::Auditing => "Auditing",
+            ScanState::Paused => "Paused",
+            ScanState::Finished => "Finished",
+            ScanState::Stopped => "Stopped",
+            ScanState::Failed => "Failed",
+        }
+    }
+
+    pub const fn is_running(self) -> bool {
+        matches!(
+            self,
+            ScanState::Crawling | ScanState::Discovering | ScanState::Auditing | ScanState::Paused
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanControlAction {
+    Pause,
+    Resume,
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanTaskSummary {
+    pub id: u64,
+    pub name: String,
+    pub kind: ScanKind,
+    pub state: ScanState,
+    pub created_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub pages_crawled: usize,
+    pub paths_found: usize,
+    pub items_total: usize,
+    pub items_done: usize,
+    pub requests_sent: usize,
+    pub current_url: Option<String>,
+    pub issue_counts: BTreeMap<String, usize>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanLogLine {
+    pub seq: u64,
+    pub time_ms: i64,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanTaskDetail {
+    pub summary: ScanTaskSummary,
+    pub spec: ScanTaskSpec,
+    pub log: Vec<ScanLogLine>,
+    pub issues: Vec<AuditIssue>,
+    pub crawl: Option<CrawlReport>,
+    pub discovered: Vec<DiscoveredPath>,
+    pub endpoint_findings: Vec<EndpointFinding>,
+    pub browser: Option<BrowserCrawlReport>,
+    pub params: Vec<DiscoveredParam>,
+}
+
+/// Live events pushed from the scan orchestrator to the UI via `Proxy<App>`.
+#[derive(Debug, Clone)]
+pub enum ScanUiEvent {
+    Updated { task: ScanTaskSummary },
+    Removed { task_id: u64 },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TaskFilter {
+    #[default]
+    All,
+    Running,
+    Done,
+}
+
+impl TaskFilter {
+    pub const ALL: [TaskFilter; 3] = [TaskFilter::All, TaskFilter::Running, TaskFilter::Done];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            TaskFilter::All => "All",
+            TaskFilter::Running => "Running",
+            TaskFilter::Done => "Done",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DetailTab {
+    #[default]
+    Overview,
+    Discovered,
+    Log,
+}
+
+impl DetailTab {
+    pub const ALL: [DetailTab; 3] = [DetailTab::Overview, DetailTab::Discovered, DetailTab::Log];
+}
+
+/// Which item is selected inside the Overview & Issues tab for proof inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedFinding {
+    AuditIssue(usize),
+    EndpointFinding(usize),
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+pub fn state_tone(state: ScanState) -> Tone {
+    match state {
+        ScanState::Crawling | ScanState::Discovering | ScanState::Auditing => Tone::Accent,
+        ScanState::Paused => Tone::Warning,
+        ScanState::Finished => Tone::Success,
+        ScanState::Stopped => Tone::Neutral,
+        ScanState::Failed => Tone::Danger,
+    }
+}
+
+pub fn severity_tone(severity: &str) -> Tone {
+    match severity.to_ascii_lowercase().as_str() {
+        "critical" | "high" => Tone::Danger,
+        "medium" => Tone::Warning,
+        "low" => Tone::Accent,
+        _ => Tone::Neutral,
+    }
+}
+
+pub fn severity_name_from_api(severity: ApiAuditSeverity) -> String {
+    serde_json::to_value(severity)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "info".to_string())
+}
+
+pub fn severity_short_prefix(severity: &str) -> char {
+    severity
+        .chars()
+        .next()
+        .map_or('?', |c| c.to_ascii_uppercase())
+}
+
+pub fn check_label(id: CheckId) -> &'static str {
+    match id {
+        CheckId::SqlError => "SQL injection: database errors",
+        CheckId::SqlBoolean => "SQL injection: boolean conditions",
+        CheckId::SqlTime => "SQL injection: time delays",
+        CheckId::XssReflected => "Reflected XSS",
+        CheckId::PathTraversal => "Path traversal / file read",
+        CheckId::CommandInjection => "OS command injection",
+        CheckId::TemplateInjection => "Server-side template injection",
+        CheckId::OpenRedirect => "Open redirection",
+        CheckId::HeaderInjection => "Response header injection",
+        CheckId::XxeFile => "XML external entities",
+        CheckId::OutOfBand => "Out-of-band callbacks (OAST)",
+        CheckId::CachePoisoning => "Web cache poisoning",
+        CheckId::Custom => "Custom check",
+    }
+}
+
+pub const STRATEGIES: [(AuditStrategy, &str); 3] = [
+    (AuditStrategy::Fast, "Fast"),
+    (AuditStrategy::Balanced, "Balanced"),
+    (AuditStrategy::Thorough, "Thorough"),
+];
+
+pub fn strategy_help(strategy: AuditStrategy) -> &'static str {
+    match strategy {
+        AuditStrategy::Fast => "Fewest probes per input, skips time-delay checks.",
+        AuditStrategy::Balanced => "Default coverage including time-delay checks.",
+        AuditStrategy::Thorough => "Every input, every crawled URL, and deeper probe payloads.",
+    }
+}
+
+pub fn format_param_location(loc: ParamLocation) -> &'static str {
+    match loc {
+        ParamLocation::Query => "query",
+        ParamLocation::Header => "header",
+        ParamLocation::Form => "form",
+        ParamLocation::Json => "json",
+    }
+}
+
+pub fn format_time_ms(time_ms: i64) -> String {
+    let total_secs = (time_ms.max(0) / 1000) % 86_400;
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+pub fn progress_fraction(task: &ScanTaskSummary) -> f64 {
+    if !task.state.is_running() {
+        return 1.0;
+    }
+    if task.items_total == 0 {
+        return 0.0;
+    }
+    (task.items_done as f64 / task.items_total as f64).clamp(0.0, 1.0)
+}
+
+pub fn issue_total(task: &ScanTaskSummary) -> usize {
+    task.issue_counts.values().sum()
+}
+
+pub fn filter_tasks(
+    tasks: &[ScanTaskSummary],
+    query: &str,
+    filter: TaskFilter,
+) -> Vec<ScanTaskSummary> {
+    let needle = query.trim().to_ascii_lowercase();
+    tasks
+        .iter()
+        .filter(|task| {
+            match filter {
+                TaskFilter::All => {}
+                TaskFilter::Running => {
+                    if !task.state.is_running() {
+                        return false;
+                    }
+                }
+                TaskFilter::Done => {
+                    if task.state.is_running() {
+                        return false;
+                    }
+                }
+            }
+            if needle.is_empty() {
+                return true;
+            }
+            task.name.to_ascii_lowercase().contains(&needle)
+                || task.kind.label().to_ascii_lowercase().contains(&needle)
+                || task.state.label().to_ascii_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Insert or replace `next` in `tasks`, keeping newest task first (descending `id`).
+pub fn upsert_task(tasks: &mut Vec<ScanTaskSummary>, next: ScanTaskSummary) {
+    if let Some(slot) = tasks.iter_mut().find(|t| t.id == next.id) {
+        *slot = next;
+    } else {
+        tasks.push(next);
+        tasks.sort_by_key(|t| std::cmp::Reverse(t.id));
+    }
+}
+
+/// Parse newline- or comma-separated seed URLs.
+/// Prepends `https://` if no scheme is given; accepts only `http://` and `https://` with a host.
+pub fn parse_seeds(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut seeds = Vec::new();
+    let mut rejected = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for raw in text.split(['\n', ',']) {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let candidate = if has_scheme(entry) {
+            entry.to_string()
+        } else {
+            format!("https://{entry}")
+        };
+        let Some(normalized) = normalize_http_url(&candidate) else {
+            rejected.push(entry.to_string());
+            continue;
+        };
+        if seen.insert(normalized.clone()) {
+            seeds.push(normalized);
+        }
+    }
+    (seeds, rejected)
+}
+
+fn has_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once("://") else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn normalize_http_url(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let (raw_scheme, rest) = trimmed.split_once("://")?;
+    let scheme = if raw_scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else if raw_scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        return None;
+    };
+    if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (authority, path_and_more) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host_part = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        &authority[..=end]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host_part.is_empty() {
+        return None;
+    }
+    let suffix = if path_and_more.is_empty() {
+        "/"
+    } else {
+        path_and_more
+    };
+    Some(format!("{scheme}://{authority}{suffix}"))
+}
+
+pub fn parse_header_lines(text: &str) -> Result<HeaderList, String> {
+    let mut list = HeaderList::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(format!("Line {}: expected 'Name: value'.", idx + 1));
+        };
+        let name = name.trim();
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return Err(format!("Line {}: invalid header name '{name}'.", idx + 1));
+        }
+        list.push(name, value.trim());
+    }
+    Ok(list)
+}
+
+pub fn parse_traffic_ids(text: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for tok in text.split(|c: char| c == ',' || c.is_whitespace()) {
+        let tok = tok.trim().trim_start_matches('#');
+        if let Ok(id) = tok.parse::<i64>()
+            && id > 0
+            && seen.insert(id)
+        {
+            out.push(id);
+        }
+    }
+    out
+}
+
+pub fn parse_csv_list(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn parse_extensions(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(|s| s.trim().trim_start_matches('.'))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn parse_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Convert seed URLs into GET `AuditRequest`s (for request-based scans launched from URLs).
+pub fn seed_requests(seeds: &[String]) -> Vec<AuditRequest> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for url in seeds {
+        if seen.insert(url.clone()) {
+            out.push(AuditRequest {
+                method: "GET".to_string(),
+                url: url.clone(),
+                headers: HeaderList::new(),
+                body: String::new(),
+            });
+        }
+    }
+    out
+}
+
+/// The spec endpoints an API task sends, and descriptions of skipped unsafe-method endpoints.
+pub fn api_spec_requests(api: &ApiOptions) -> Result<(Vec<AuditRequest>, Vec<String>), String> {
+    if api.spec.trim().is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let all = requests_from_spec(&api.spec, &api.base_url, &api.headers)?;
+    if api.include_unsafe_methods {
+        return Ok((all, Vec::new()));
+    }
+    let (safe, unsafe_): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| {
+        ["GET", "HEAD", "OPTIONS"]
+            .iter()
+            .any(|m| r.method.eq_ignore_ascii_case(m))
+    });
+    Ok((
+        safe,
+        unsafe_
+            .into_iter()
+            .map(|r| format!("{} {}", r.method, r.url))
+            .collect(),
+    ))
+}
+
+/// Validate a `ScanTaskSpec` before spawning; returns `Err(reason)` if something is missing/invalid.
+pub fn validate_spec(spec: &ScanTaskSpec) -> Result<(), String> {
+    let has_requests =
+        !spec.traffic_ids.is_empty() || !spec.requests.is_empty() || !spec.seeds.is_empty();
+    match spec.kind {
+        ScanKind::Crawl
+        | ScanKind::CrawlAndAudit
+        | ScanKind::Discovery
+        | ScanKind::BrowserCrawl
+        | ScanKind::BrowserCrawlAndAudit => {
+            if spec.seeds.is_empty() {
+                return Err("Enter at least one http(s) seed URL.".to_string());
+            }
+        }
+        ScanKind::Audit => {
+            if !has_requests {
+                return Err("Enter at least one target URL or traffic ID to audit.".to_string());
+            }
+        }
+        ScanKind::Api => {
+            let base = spec.api.base_url.trim();
+            if !base.is_empty() && normalize_http_url(base).is_none() {
+                return Err("API base URL must start with http:// or https://.".to_string());
+            }
+            if !has_requests && spec.api.spec.trim().is_empty() {
+                return Err(
+                    "Paste an OpenAPI/Swagger/GraphQL definition or add target URLs / traffic IDs."
+                        .to_string(),
+                );
+            }
+        }
+        ScanKind::Desync => {
+            if !has_requests {
+                return Err("Enter at least one target URL or traffic ID to probe.".to_string());
+            }
+            if spec.desync.timeout_ms < 1_000 {
+                return Err("Desync timeout must be at least 1000 ms.".to_string());
+            }
+            if !(spec.desync.probe_cl_te || spec.desync.probe_te_cl || spec.desync.probe_cl_0) {
+                return Err("Select at least one smuggling probe (CL.TE, TE.CL, or CL.0).".into());
+            }
+        }
+        ScanKind::ParamDiscovery => {
+            if !has_requests {
+                return Err(
+                    "Enter at least one target URL or traffic ID for parameter discovery."
+                        .to_string(),
+                );
+            }
+            if !(spec.params.query || spec.params.headers || spec.params.body) {
+                return Err(
+                    "Select at least one parameter location (Query, Headers, or Body).".to_string(),
+                );
+            }
+            if !(1..=128).contains(&spec.params.batch_size) {
+                return Err("Parameter batch size must be between 1 and 128.".to_string());
+            }
+            if !(1..=20_000).contains(&spec.params.max_requests) {
+                return Err("Parameter max requests must be between 1 and 20000.".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_component(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Audit targets derived from a crawl: parameterised URLs, every form, and the seeds.
+pub fn requests_from_crawl(
+    report: &CrawlReport,
+    seeds: &[String],
+    thorough: bool,
+) -> Vec<AuditRequest> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push = |req: AuditRequest| {
+        if seen.insert((req.method.clone(), req.url.clone(), req.body.clone())) {
+            out.push(req);
+        }
+    };
+    let get = |url: &str| AuditRequest {
+        method: "GET".into(),
+        url: url.to_string(),
+        headers: HeaderList::new(),
+        body: String::new(),
+    };
+    for url in seeds.iter().chain(&report.discovered_urls) {
+        if thorough || url.contains('?') || seeds.contains(url) {
+            push(get(url));
+        }
+    }
+    for form in &report.forms_discovered {
+        let fields: Vec<String> = form
+            .field_names
+            .iter()
+            .map(|name| format!("{}=1", encode_component(name)))
+            .collect();
+        let query = fields.join("&");
+        if form.method.eq_ignore_ascii_case("post") {
+            push(AuditRequest {
+                method: "POST".into(),
+                url: form.action_url.clone(),
+                headers: HeaderList::from_iter([(
+                    "Content-Type",
+                    "application/x-www-form-urlencoded",
+                )]),
+                body: query,
+            });
+        } else {
+            let sep = if form.action_url.contains('?') {
+                '&'
+            } else {
+                '?'
+            };
+            push(get(&format!("{}{sep}{query}", form.action_url)));
+        }
+    }
+    out
+}
+
+/// Audit targets from a browser crawl: seeds, pages with parameters, forms and XHR/fetch calls.
+pub fn requests_from_browser_crawl(
+    report: &BrowserCrawlReport,
+    seeds: &[String],
+) -> Vec<AuditRequest> {
+    let mut seen = BTreeSet::new();
+    let get = |url: &str| AuditRequest {
+        method: "GET".into(),
+        url: url.to_string(),
+        headers: HeaderList::new(),
+        body: String::new(),
+    };
+    let pages = report
+        .pages
+        .iter()
+        .filter(|p| p.url.contains('?') || seeds.contains(&p.url))
+        .map(|p| get(&p.url));
+    let forms = report.forms.iter().map(|form| {
+        let query = form
+            .fields
+            .iter()
+            .map(|name| format!("{}=1", encode_component(name)))
+            .collect::<Vec<_>>()
+            .join("&");
+        if form.method.eq_ignore_ascii_case("POST") {
+            AuditRequest {
+                method: "POST".into(),
+                url: form.action.clone(),
+                headers: HeaderList::from_iter([(
+                    "Content-Type",
+                    "application/x-www-form-urlencoded",
+                )]),
+                body: query,
+            }
+        } else {
+            let sep = if form.action.contains('?') { '&' } else { '?' };
+            get(&format!("{}{sep}{query}", form.action))
+        }
+    });
+    let calls = report.script_requests.iter().map(|r| AuditRequest {
+        method: r.method.clone(),
+        url: r.url.clone(),
+        headers: r
+            .headers
+            .iter()
+            .filter(|(k, _)| !k.starts_with(':') && !k.eq_ignore_ascii_case("content-length"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        body: r.body.clone(),
+    });
+    pages
+        .chain(forms)
+        .chain(calls)
+        .filter(|r| seen.insert((r.method.clone(), r.url.clone(), r.body.clone())))
+        .collect()
+}
+
+/// Extract context snippets around each evidence needle found in `text`.
+pub fn evidence_snippets(
+    text: &str,
+    evidence: &[String],
+    radius: usize,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for needle in evidence {
+        if needle.is_empty() {
+            continue;
+        }
+        let Some(at) = text.find(needle.as_str()) else {
+            continue;
+        };
+        let mut start = at.saturating_sub(radius);
+        while start > 0 && !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut end = (at + needle.len() + radius).min(text.len());
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1;
+        }
+        let before = format!("{}{}", if start > 0 { "…" } else { "" }, &text[start..at]);
+        let after = format!(
+            "{}{}",
+            &text[at + needle.len()..end],
+            if end < text.len() { "…" } else { "" }
+        );
+        out.push((before, needle.clone(), after));
+    }
+    out
+}
+
+/// Build suggested seed URLs from a workspace `ScopePolicy`.
+pub fn scope_to_seed_urls(allow_hosts: &[String], allow_loopback_lab: bool) -> Vec<String> {
+    let mut seeds = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in allow_hosts {
+        let host = raw.trim().trim_start_matches("*.").trim_end_matches('/');
+        if host.is_empty() {
+            continue;
+        }
+        let scheme = if host.starts_with("127.")
+            || host.starts_with("localhost")
+            || host.starts_with("[::1]")
+        {
+            "http"
+        } else {
+            "https"
+        };
+        let candidate = if has_scheme(host) {
+            host.to_string()
+        } else {
+            format!("{scheme}://{host}/")
+        };
+        if let Some(norm) = normalize_http_url(&candidate)
+            && seen.insert(norm.clone())
+        {
+            seeds.push(norm);
+        }
+    }
+    if seeds.is_empty() && allow_loopback_lab {
+        seeds.push("http://127.0.0.1/".to_string());
+    }
+    seeds
+}

@@ -18,8 +18,8 @@ use weft::{Act, Args, Cx, El, Pacing, Proxy, Runtime, Vsync, WindowOptions, col,
 
 use crate::host::Host;
 use crate::panes::{
-    Pane, comparer, decoder, history, intercept, intruder, logger, organizer, repeater, sequencer,
-    settings, sitemap, websockets,
+    Pane, authz, collaborator, comparer, decoder, history, intercept, intruder, logger, organizer,
+    poc, repeater, scans, sequencer, sessions, settings, sitemap, websockets,
 };
 use crate::shell::appearance::{Appearance, ThemePref};
 
@@ -48,6 +48,11 @@ pub struct App {
     pub sequencer: sequencer::State,
     pub logger: logger::State,
     pub organizer: organizer::State,
+    pub sessions: sessions::State,
+    pub authz: authz::State,
+    pub collaborator: collaborator::State,
+    pub poc: poc::State,
+    pub scans: scans::State,
     /// The Settings pane.
     pub scope: settings::State,
     /// Headless runs (scripts, `--snap`) finish each host call before the handler returns, so a
@@ -86,6 +91,11 @@ impl App {
             sequencer: sequencer::State::default(),
             logger: logger::State::default(),
             organizer: organizer::State::default(),
+            sessions: sessions::State::default(),
+            authz: authz::State::default(),
+            collaborator: collaborator::State::default(),
+            poc: poc::State::default(),
+            scans: scans::State::default(),
             scope: settings::State::default(),
             inline,
         }

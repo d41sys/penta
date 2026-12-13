@@ -16,6 +16,11 @@ fn builtin(p: Pane) -> Builtin {
         Pane::Sequencer => Builtin::TrendingUp,
         Pane::Logger => Builtin::List,
         Pane::Organizer => Builtin::Folder,
+        Pane::Sessions => Builtin::KeyRound,
+        Pane::Authz => Builtin::Lock,
+        Pane::Collaborator => Builtin::Zap,
+        Pane::Poc => Builtin::FlaskConical,
+        Pane::Scans => Builtin::Compass,
         Pane::Settings => Builtin::Settings,
     }
 }
