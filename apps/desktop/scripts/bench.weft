@@ -1,0 +1,60 @@
+# Bench & GenAI Eval (W20) smoke & interaction script.
+size 1280 800
+a11y on
+settle
+
+# Open Bench & Eval via Command Palette
+key k cmd
+tick 100
+settle
+type Bench & Eval
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-bench w > 300
+expect bench-root w > 300
+expect bench-suites-body w > 300
+
+# Tab 1: Run offline sample eval replay and verify metrics + BLAKE3 receipt badge render
+press bench-run-replay
+tick 150
+settle
+expect bench-report-badges w > 200
+expect bench-report-metrics w > 200
+
+# Tab 2: Paired Stats & Gate — run paired bootstrap + McNemar comparison and CI gate simulator
+press bench-tabs:1
+tick 100
+settle
+expect bench-paired-body w > 300
+press bench-run-compare
+tick 150
+settle
+expect bench-mcnemar-card w > 200
+expect bench-ci-gate-simulator w > 200
+
+# Tab 3: Inspect AI & Plugins — verify import/export, tamper detection alert, plugins & W20 DAG
+press bench-tabs:2
+tick 100
+settle
+expect bench-inspect-body w > 300
+press bench-inspect-tamper-sim
+tick 100
+settle
+expect bench-inspect-tamper-alert w > 200
+press bench-inspect-export
+tick 100
+settle
+expect bench-inspect-verified-banner w > 200
+expect bench-plugin-promptfoo w > 200
+
+# Narrow resize + dark theme smoke check
+size 900 600
+dark on
+tick 100
+settle
+expect shell-island-bench w > 300
+dark off
+size 1280 800
+settle

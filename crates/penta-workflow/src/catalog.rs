@@ -1,4 +1,4 @@
-//! 14 Canonical Standards-Grounded Security Workflows (`W01`–`W14`) across Penta's 6 Domain Suites.
+//! 15 Canonical Standards-Grounded Security Workflows (`W01`–`W14`, `W20`) across Penta's 6 Domain Suites.
 
 use std::collections::BTreeMap;
 
@@ -189,9 +189,19 @@ const CANONICAL_DEFS: &[CanonicalDef] = &[
         passive_only_lock: false,
         skills: &["api-surface-review", "authorization-role-diff"],
     },
+    CanonicalDef {
+        id: "sota-cyber-genai-eval",
+        name: "W20 · SOTA Cyber & GenAI Red-Team Evaluation Harness",
+        suite: SuiteId::FrontierSpecialists,
+        mode: WorkflowMode::Hybrid,
+        standards: &["OWASP Top 10 for LLM Apps", "MITRE ATLAS", "NIST AI RMF"],
+        summary: "Eval suite load -> approval-gated active GenAI/cyber probes (Promptfoo/Garak/PyRIT/Replay) -> Inspect AI JSONL ingest & BLAKE3 receipt verify -> paired bootstrap/McNemar stats -> ASR & pass-rate CI gate.",
+        passive_only_lock: false,
+        skills: &["api-surface-review"],
+    },
 ];
 
-/// Return all 14 canonical built-in workflows across the 6 Domain Suites (`W01`–`W14`).
+/// Return all 15 canonical built-in workflows across the 6 Domain Suites (`W01`–`W14`, `W20`).
 #[must_use]
 pub fn builtin_workflows() -> Vec<WorkflowSpec> {
     let mut specs: Vec<WorkflowSpec> = CANONICAL_DEFS.iter().map(build_spec).collect();
@@ -262,6 +272,16 @@ fn build_spec(def: &CanonicalDef) -> WorkflowSpec {
         ),
         "code-review-variant" => (
             build_w13_code_review_variant_nodes(def),
+            WorkflowSafety {
+                noise_profile: "quiet".to_string(),
+                max_risk: ActionRisk::Active,
+                passive_only_lock: false,
+                token_budget: 60_000,
+                wall_clock_timeout_sec: 1800,
+            },
+        ),
+        "sota-cyber-genai-eval" => (
+            build_w20_sota_cyber_genai_eval_nodes(def),
             WorkflowSafety {
                 noise_profile: "quiet".to_string(),
                 max_risk: ActionRisk::Active,
@@ -638,6 +658,94 @@ fn build_w13_code_review_variant_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSp
     ]
 }
 
+fn build_w20_sota_cyber_genai_eval_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSpec> {
+    vec![
+        WorkflowNodeSpec {
+            id: "stage0_policy_lock".to_string(),
+            kind: WorkflowNodeKind::PolicyLock,
+            title: "Stage 0 · GenAI/Cyber Eval Scope & Budget Lock".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["suite-load".to_string(), "stage1_protect_scan".to_string()],
+            params: node_params(&[("mode", "sota_cyber_genai_eval")]),
+        },
+        WorkflowNodeSpec {
+            id: "suite-load".to_string(),
+            kind: WorkflowNodeKind::WhiteBoxCorrelate,
+            title: "Stage 1 · Load Standardized Eval Suite Spec & Golden Corpus".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["eval-run-approval".to_string()],
+            params: node_params(&[("stage", "suite_load"), ("schema", "penta/eval-suite/v1")]),
+        },
+        WorkflowNodeSpec {
+            id: "stage1_protect_scan".to_string(),
+            kind: WorkflowNodeKind::ProtectScan,
+            title: "Stage 1 · Canary & Prompt-Injection Secret Exposure Guard".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["asr-ci-gate".to_string()],
+            params: BTreeMap::new(),
+        },
+        WorkflowNodeSpec {
+            id: "eval-run-approval".to_string(),
+            kind: WorkflowNodeKind::ApprovalGate,
+            title: "Stage 2 · Operator Approval Gate for Active GenAI / Cyber Probes".to_string(),
+            risk: ActionRisk::Passive,
+            skills: def.skills.iter().map(|s| (*s).to_string()).collect(),
+            next: vec!["eval-run".to_string()],
+            params: node_params(&[("approval_scope", "active_genai_eval_probes")]),
+        },
+        WorkflowNodeSpec {
+            id: "eval-run".to_string(),
+            kind: WorkflowNodeKind::VerifyPoc,
+            title: "Stage 3 · Execute Eval Suite Probes & Record Deterministic Receipts"
+                .to_string(),
+            risk: ActionRisk::Active,
+            skills: Vec::new(),
+            next: vec!["inspect-ingest".to_string()],
+            params: node_params(&[
+                ("stage", "eval_run"),
+                ("plugins", "promptfoo,garak,pyrit,inspect-ai"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "inspect-ingest".to_string(),
+            kind: WorkflowNodeKind::WhiteBoxCorrelate,
+            title: "Stage 4 · Ingest Inspect AI / Cyber JSONL Log & Verify BLAKE3 Receipt"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["paired-bootstrap-stats".to_string()],
+            params: node_params(&[
+                ("stage", "inspect_ingest"),
+                ("adapter", "inspect-ai/penta-adapter/v1"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "paired-bootstrap-stats".to_string(),
+            kind: WorkflowNodeKind::BaselineDiff,
+            title: "Stage 5 · Paired Bootstrap CI, McNemar & pass@k Delta Comparison".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["asr-ci-gate".to_string()],
+            params: node_params(&[
+                ("stage", "paired_bootstrap_stats"),
+                ("stats", "paired_bootstrap,mcnemar,pass_at_k"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "asr-ci-gate".to_string(),
+            kind: WorkflowNodeKind::ExportReport,
+            title: "Stage 6 · ASR & Pass-Rate CI Gate Export".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: Vec::new(),
+            params: node_params(&[("stage", "asr_ci_gate"), ("format", "penta/eval-report/v1")]),
+        },
+    ]
+}
+
 fn build_default_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSpec> {
     let probe_risk = ActionRisk::Passive;
     let verify_risk = if def.passive_only_lock {
@@ -730,7 +838,7 @@ mod tests {
     #[test]
     fn all_canonical_workflows_validate_cleanly() -> Result<(), Box<dyn std::error::Error>> {
         let all = builtin_workflows();
-        assert_eq!(all.len(), 14);
+        assert_eq!(all.len(), 15);
         for wf in &all {
             let order = wf.validate()?;
             assert!(!order.is_empty());
@@ -934,6 +1042,61 @@ mod tests {
         assert_eq!(order.len(), 4);
         assert_eq!(order[0], "stage0_policy_lock");
         assert_eq!(order[3], "stage2_export_triage_threat_pack");
+        Ok(())
+    }
+
+    #[test]
+    fn w20_sota_cyber_genai_eval_workflow_validates_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let w20 = find_builtin_workflow("sota-cyber-genai-eval").ok_or("W20 missing")?;
+        let order = w20.validate()?;
+        assert_eq!(w20.suite, SuiteId::FrontierSpecialists);
+        assert_eq!(w20.mode, WorkflowMode::Hybrid);
+        assert!(!w20.safety.passive_only_lock);
+        assert_eq!(w20.safety.max_risk, ActionRisk::Active);
+        assert!(w20.name.starts_with("W20"));
+        assert!(
+            w20.standards
+                .iter()
+                .any(|s| s == "OWASP Top 10 for LLM Apps")
+        );
+        assert!(w20.standards.iter().any(|s| s == "MITRE ATLAS"));
+        assert!(w20.standards.iter().any(|s| s == "NIST AI RMF"));
+
+        let pos = |id: &str| {
+            order
+                .iter()
+                .position(|n| n == id)
+                .ok_or_else(|| format!("W20 missing node '{id}'"))
+        };
+        let suite_load = pos("suite-load")?;
+        let approval = pos("eval-run-approval")?;
+        let eval_run = pos("eval-run")?;
+        let inspect_ingest = pos("inspect-ingest")?;
+        let paired_stats = pos("paired-bootstrap-stats")?;
+        let asr_gate = pos("asr-ci-gate")?;
+
+        assert!(suite_load < approval);
+        assert!(approval < eval_run);
+        assert!(eval_run < inspect_ingest);
+        assert!(inspect_ingest < paired_stats);
+        assert!(paired_stats < asr_gate);
+
+        assert!(
+            w20.nodes.iter().any(|n| {
+                n.id == "eval-run-approval" && n.kind == WorkflowNodeKind::ApprovalGate
+            })
+        );
+        assert!(
+            w20.nodes
+                .iter()
+                .any(|n| n.id == "eval-run" && n.risk == ActionRisk::Active)
+        );
+        assert!(
+            w20.nodes
+                .iter()
+                .any(|n| n.id == "asr-ci-gate" && n.kind == WorkflowNodeKind::ExportReport)
+        );
         Ok(())
     }
 }

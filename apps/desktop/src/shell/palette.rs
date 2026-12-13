@@ -33,6 +33,7 @@ fn builtin(p: Pane) -> Builtin {
         Pane::Terminal => Builtin::SquareTerminal,
         Pane::Settings => Builtin::Settings,
         Pane::CodeReview => Builtin::CodeXml,
+        Pane::Bench => Builtin::ChartLine,
     }
 }
 
