@@ -336,7 +336,7 @@ fn finite_mean(values: &[f64]) -> Option<f64> {
 }
 
 fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
-    if sorted.is_empty() {
+    if sorted.is_empty() || !q.is_finite() {
         return 0.0;
     }
     if sorted.len() == 1 {
@@ -349,7 +349,15 @@ fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
     let frac = pos - (lo as f64);
     let v_lo = sorted[lo];
     let v_hi = sorted[hi];
-    v_lo + frac * (v_hi - v_lo)
+    if lo == hi {
+        return v_lo;
+    }
+    let diff = v_hi - v_lo;
+    if diff.is_finite() {
+        v_lo + frac * diff
+    } else {
+        v_lo * (1.0 - frac) + v_hi * frac
+    }
 }
 
 /// Compute a deterministic seeded paired bootstrap confidence interval (`candidate - baseline`)
@@ -1155,5 +1163,57 @@ mod tests {
         assert!((bal.p_value - 1.0).abs() < 1e-12);
         assert!(!bal.statistically_significant);
         Ok(())
+    }
+
+    #[test]
+    fn sorted_quantile_handles_non_finite_q_without_nan_or_panic() {
+        for q in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let empty = sorted_quantile(&[], q);
+            assert!(empty.is_finite());
+            assert_eq!(empty, 0.0);
+
+            let single = sorted_quantile(&[42.0], q);
+            assert!(single.is_finite());
+            assert_eq!(single, 0.0);
+
+            let multi = sorted_quantile(&[-10.0, 0.0, 10.0], q);
+            assert!(multi.is_finite());
+            assert_eq!(multi, 0.0);
+        }
+    }
+
+    #[test]
+    fn sorted_quantile_interpolates_extreme_f64_max_range_without_overflow() {
+        let extreme = [-f64::MAX, f64::MAX];
+
+        let q0 = sorted_quantile(&extreme, 0.0);
+        assert_eq!(q0, -f64::MAX);
+        assert!(q0.is_finite());
+
+        let q1 = sorted_quantile(&extreme, 1.0);
+        assert_eq!(q1, f64::MAX);
+        assert!(q1.is_finite());
+
+        let mid = sorted_quantile(&extreme, 0.5);
+        assert!(mid.is_finite(), "midpoint must not overflow to inf/NaN");
+        assert_eq!(mid, 0.0);
+
+        let q25 = sorted_quantile(&extreme, 0.25);
+        assert!(q25.is_finite(), "25th percentile must remain finite");
+        assert!(q25 < 0.0);
+
+        let q75 = sorted_quantile(&extreme, 0.75);
+        assert!(q75.is_finite(), "75th percentile must remain finite");
+        assert!(q75 > 0.0);
+
+        // Exact-index hit (`lo == hi`) avoids unnecessary arithmetic.
+        let tri = [-f64::MAX, 0.0, f64::MAX];
+        assert_eq!(sorted_quantile(&tri, 0.0), -f64::MAX);
+        assert_eq!(sorted_quantile(&tri, 0.5), 0.0);
+        assert_eq!(sorted_quantile(&tri, 1.0), f64::MAX);
+
+        // Out-of-range finite quantiles clamp cleanly.
+        assert_eq!(sorted_quantile(&extreme, -5.0), -f64::MAX);
+        assert_eq!(sorted_quantile(&extreme, 5.0), f64::MAX);
     }
 }

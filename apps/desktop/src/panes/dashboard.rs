@@ -7,6 +7,7 @@
 mod host;
 mod model;
 
+use penta_agent::lesson_gate::{LessonStage, StagedLesson};
 use penta_core::{
     CommandAuditRecord, EventKind, LlmTurnRecord, RsiLessonRecord, TaskGoalRecord, WorkspaceEvent,
 };
@@ -18,12 +19,14 @@ use crate::host::now_ms;
 use crate::panes::Pane;
 use crate::ui::{self, Item, Kind, Size, Tokens, color, space, text as role, text_w};
 
-#[cfg(test)]
-use model::compute_workspace_analytics;
 use model::{
     DashboardTab, LessonMode, LogsSubView, WorkspaceAnalytics, estimate_turn_cost_usd,
     filter_audits, filter_events, filter_telemetry, format_tokens, format_usd,
+    is_lesson_receipt_verified, promote_lesson_with_operator_signoff, reject_lesson_with_reason,
+    short_blake3, stage_lesson_candidate, staged_lesson_counts,
 };
+#[cfg(test)]
+use model::{compute_workspace_analytics, load_staged_lessons_kv, save_staged_lessons_kv};
 
 const MAX_LIVE_EVENTS: usize = 500;
 
@@ -45,6 +48,7 @@ pub struct State {
     events: Vec<WorkspaceEvent>,
     goals: Vec<TaskGoalRecord>,
     lessons: Vec<RsiLessonRecord>,
+    staged_lessons: Vec<StagedLesson>,
     logs_search: String,
     goal_title: String,
     goal_constraint: String,
@@ -55,6 +59,13 @@ pub struct State {
     lesson_category: String,
     lesson_mode: LessonMode,
     editing_lesson_id: Option<String>,
+    staged_title: String,
+    staged_body: String,
+    staged_tags: String,
+    staged_evidence: String,
+    staged_reviewer: String,
+    staged_reject_reason: String,
+    staged_gate_error: Option<String>,
     next_seq: u64,
     loaded: bool,
     loading: bool,
@@ -127,6 +138,7 @@ pub fn refresh(app: &mut App) {
                 }
                 d.goals = snap.goals;
                 d.lessons = snap.lessons;
+                d.staged_lessons = snap.staged_lessons;
             }
             Err(e) => app.toast(Tone::Danger, format!("Dashboard refresh failed: {e}")),
         }
@@ -383,6 +395,119 @@ fn toggle_lesson_withdrawn(app: &mut App, lesson_id: String) {
             Err(e) => app.toast(Tone::Danger, format!("Failed to update lesson: {e}")),
         },
     );
+}
+
+fn persist_staged_lessons(app: &mut App, next: Vec<StagedLesson>, success_msg: &'static str) {
+    app.dashboard.staged_lessons = next.clone();
+    app.dashboard.staged_gate_error = None;
+    let Some(host) = app.host.clone() else {
+        app.toast(Tone::Success, success_msg);
+        return;
+    };
+    app.spawn(
+        host.dashboard_save_staged_lessons(next),
+        move |app, _, result| match result {
+            Ok(saved) => {
+                app.dashboard.staged_lessons = saved;
+                app.toast(Tone::Success, success_msg);
+            }
+            Err(e) => {
+                app.dashboard.staged_gate_error =
+                    Some(format!("Failed to persist staged lessons: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    format!("Failed to persist staged lessons: {e}"),
+                );
+            }
+        },
+    );
+}
+
+fn stage_candidate_action(app: &mut App) {
+    let id = app.dashboard.next_id("staged-lesson");
+    let title = app.dashboard.staged_title.clone();
+    let body = app.dashboard.staged_body.clone();
+    let tags = app.dashboard.staged_tags.clone();
+
+    match stage_lesson_candidate(&id, &title, &body, &tags) {
+        Ok(staged) => {
+            app.dashboard.staged_title.clear();
+            app.dashboard.staged_body.clear();
+            app.dashboard.staged_tags.clear();
+            let mut next = app.dashboard.staged_lessons.clone();
+            next.insert(0, staged);
+            persist_staged_lessons(app, next, "Staged candidate lesson (Pending).");
+        }
+        Err(err) => {
+            app.dashboard.staged_gate_error = Some(err.clone());
+            app.toast(Tone::Danger, err);
+        }
+    }
+}
+
+fn promote_staged_action(app: &mut App, lesson_id: String) {
+    let Some(existing) = app
+        .dashboard
+        .staged_lessons
+        .iter()
+        .find(|l| l.id == lesson_id)
+        .cloned()
+    else {
+        return;
+    };
+    let evidence = app.dashboard.staged_evidence.clone();
+    let reviewer = {
+        let raw = app.dashboard.staged_reviewer.trim();
+        if raw.is_empty() {
+            "operator".to_string()
+        } else {
+            raw.to_string()
+        }
+    };
+    match promote_lesson_with_operator_signoff(&existing, &evidence, &reviewer) {
+        Ok(promoted) => {
+            let mut next = app.dashboard.staged_lessons.clone();
+            if let Some(slot) = next.iter_mut().find(|l| l.id == promoted.id) {
+                *slot = promoted;
+            }
+            persist_staged_lessons(
+                app,
+                next,
+                "Promoted staged lesson with verified BLAKE3 receipt.",
+            );
+        }
+        Err(err) => {
+            app.dashboard.staged_gate_error = Some(err.clone());
+            app.toast(Tone::Danger, err);
+        }
+    }
+}
+
+fn reject_staged_action(app: &mut App, lesson_id: String) {
+    let Some(existing) = app
+        .dashboard
+        .staged_lessons
+        .iter()
+        .find(|l| l.id == lesson_id)
+        .cloned()
+    else {
+        return;
+    };
+    let reason = app.dashboard.staged_reject_reason.clone();
+    match reject_lesson_with_reason(&existing, &reason) {
+        Ok(rejected) => {
+            app.dashboard.staged_reject_reason.clear();
+            let mut next = app.dashboard.staged_lessons.clone();
+            if let Some(slot) = next.iter_mut().find(|l| l.id == rejected.id) {
+                *slot = rejected;
+            }
+            persist_staged_lessons(app, next, "Rejected staged lesson.");
+        }
+        Err(err) => {
+            app.dashboard.staged_gate_error = Some(err.clone());
+            app.toast(Tone::Danger, err);
+        }
+    }
 }
 
 // ---- View --------------------------------------------------------------------------------
@@ -1360,6 +1485,291 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         }
     }
 
+    // ---- Staged Lesson Promotion Gate section --------------------------------------------
+    let (staged_pending, staged_verified, staged_rejected) =
+        staged_lesson_counts(&d.staged_lessons);
+
+    let staged_title_field = ui::field(
+        cx,
+        "dashboard-staged-title",
+        "Candidate lesson title",
+        d.staged_title.clone(),
+    )
+    .placeholder("Candidate lesson title")
+    .on_change(|app: &mut App, _, v| app.dashboard.staged_title = v)
+    .build(cx);
+
+    let staged_body_field = ui::field(
+        cx,
+        "dashboard-staged-body",
+        "Candidate lesson body",
+        d.staged_body.clone(),
+    )
+    .placeholder("Lesson guidance (fail-closed scan blocks secrets & PII)")
+    .on_change(|app: &mut App, _, v| app.dashboard.staged_body = v)
+    .build(cx);
+
+    let staged_tags_field = ui::field(
+        cx,
+        "dashboard-staged-tags",
+        "Candidate lesson tags",
+        d.staged_tags.clone(),
+    )
+    .placeholder("Tags (comma-separated, e.g. idor, authz)")
+    .on_change(|app: &mut App, _, v| app.dashboard.staged_tags = v)
+    .build(cx);
+
+    let stage_btn = ui::button(
+        cx,
+        "dashboard-staged-submit",
+        "Stage Candidate",
+        Kind::Primary,
+    )
+    .on_press(|app: &mut App, _| stage_candidate_action(app))
+    .build(cx);
+
+    let staged_evidence_field = ui::field(
+        cx,
+        "dashboard-staged-evidence",
+        "Evidence BLAKE3 digest",
+        d.staged_evidence.clone(),
+    )
+    .placeholder("64-char lowercase hex BLAKE3 evidence digest")
+    .on_change(|app: &mut App, _, v| app.dashboard.staged_evidence = v)
+    .build(cx);
+
+    let staged_reviewer_field = ui::field(
+        cx,
+        "dashboard-staged-reviewer",
+        "Operator sign-off reviewer",
+        d.staged_reviewer.clone(),
+    )
+    .placeholder("Reviewer (default: operator)")
+    .on_change(|app: &mut App, _, v| app.dashboard.staged_reviewer = v)
+    .build(cx);
+
+    let staged_reject_field = ui::field(
+        cx,
+        "dashboard-staged-reject-reason",
+        "Rejection reason",
+        d.staged_reject_reason.clone(),
+    )
+    .placeholder("Rejection reason (required when rejecting)")
+    .on_change(|app: &mut App, _, v| app.dashboard.staged_reject_reason = v)
+    .build(cx);
+
+    let staged_forms = if size != Size::Wide {
+        col()
+            .w_full()
+            .pad_xy(tk.inset, space::MD)
+            .gap(space::SM)
+            .child(staged_title_field.w_full())
+            .child(staged_body_field.w_full())
+            .child(
+                row()
+                    .w_full()
+                    .gap(space::SM)
+                    .align(Align::Center)
+                    .child(staged_tags_field.min_w(0.0).grow(1.0))
+                    .child(stage_btn),
+            )
+            .child(staged_evidence_field.w_full())
+            .child(
+                row()
+                    .w_full()
+                    .gap(space::SM)
+                    .align(Align::Center)
+                    .child(staged_reviewer_field.min_w(0.0).grow(1.0))
+                    .child(staged_reject_field.min_w(0.0).grow(1.0)),
+            )
+    } else {
+        col()
+            .w_full()
+            .pad_xy(tk.inset, space::MD)
+            .gap(space::SM)
+            .child(
+                row()
+                    .w_full()
+                    .gap(space::SM)
+                    .align(Align::Center)
+                    .child(staged_title_field.w(220.0).shrink(0.0))
+                    .child(staged_body_field.min_w(0.0).grow(1.0))
+                    .child(staged_tags_field.w(180.0).shrink(0.0))
+                    .child(stage_btn),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(space::SM)
+                    .align(Align::Center)
+                    .child(staged_evidence_field.min_w(0.0).grow(1.0))
+                    .child(staged_reviewer_field.w(180.0).shrink(0.0))
+                    .child(staged_reject_field.min_w(0.0).grow(1.0)),
+            )
+    };
+
+    let mut staged_section = col()
+        .key("dashboard-staged-section")
+        .w_full()
+        .child(ui::section_header(
+            cx,
+            "dashboard-staged-head",
+            &format!("Staged Lesson Promotion Gate ({})", d.staged_lessons.len()),
+            [role::caption(
+                t,
+                format!(
+                    "{staged_pending} pending · {staged_verified} verified · {staged_rejected} rejected"
+                ),
+            )],
+        ))
+        .child(staged_forms);
+
+    if let Some(err) = &d.staged_gate_error {
+        staged_section = staged_section.child(
+            row()
+                .key("dashboard-staged-error")
+                .w_full()
+                .pad_xy(tk.inset, space::SM)
+                .gap(space::SM)
+                .align(Align::Center)
+                .fill(color::well(t))
+                .child(ui::tag(cx, "Fail-Closed", Tone::Danger))
+                .child(
+                    role::caption(t, err.clone())
+                        .color(t.colors.danger)
+                        .tooltip(err.clone())
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .child(
+                    ui::button(cx, "dashboard-staged-error-dismiss", "Dismiss", Kind::Ghost)
+                        .on_press(|app: &mut App, _| {
+                            app.dashboard.staged_gate_error = None;
+                        })
+                        .build(cx),
+                ),
+        );
+    }
+
+    if d.staged_lessons.is_empty() {
+        staged_section = staged_section.child(
+            col()
+                .w_full()
+                .pad_xy(tk.inset, space::MD)
+                .child(
+                    role::body(
+                        t,
+                        "No staged candidate lessons yet. Stage a secret-free candidate, then promote with a 64-char hex BLAKE3 evidence digest (OperatorSignOff) or reject with rationale.",
+                    )
+                    .color(t.colors.text_muted),
+                ),
+        );
+    } else {
+        for lesson in &d.staged_lessons {
+            let verified_ok = is_lesson_receipt_verified(lesson);
+            let (stage_label, stage_tone) = match lesson.stage {
+                LessonStage::Pending => ("Pending", Tone::Warning),
+                LessonStage::Verified if verified_ok => ("Verified", Tone::Success),
+                LessonStage::Verified => ("Receipt Invalid", Tone::Danger),
+                LessonStage::Rejected => ("Rejected", Tone::Danger),
+            };
+            let lid_promote = lesson.id.clone();
+            let lid_reject = lesson.id.clone();
+
+            let mut detail_col = col()
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(space::XXS)
+                .child(
+                    role::body_strong(t, lesson.title.clone())
+                        .tooltip(lesson.title.clone())
+                        .min_w(0.0),
+                )
+                .child(
+                    role::caption(t, lesson.body.clone())
+                        .tooltip(lesson.body.clone())
+                        .min_w(0.0),
+                );
+
+            if !lesson.tags.is_empty() {
+                let mut tag_strip = wrap_row().gap(space::XS).align(Align::Center);
+                for tag in &lesson.tags {
+                    tag_strip = tag_strip.child(ui::tag(cx, tag.clone(), Tone::Neutral));
+                }
+                detail_col = detail_col.child(tag_strip);
+            }
+
+            if let Some(receipt) = &lesson.receipt {
+                let receipt_summary = format!(
+                    "BLAKE3 receipt {} · evidence {} · {}",
+                    short_blake3(&receipt.receipt_blake3),
+                    short_blake3(&receipt.evidence_blake3),
+                    receipt.verifier.canonical_label()
+                );
+                let receipt_full = format!(
+                    "receipt={} evidence={} verifier={}",
+                    receipt.receipt_blake3,
+                    receipt.evidence_blake3,
+                    receipt.verifier.canonical_label()
+                );
+                detail_col = detail_col.child(
+                    role::data(t, receipt_summary)
+                        .tooltip(receipt_full)
+                        .min_w(0.0),
+                );
+            }
+
+            if let Some(reason) = &lesson.rejection_reason {
+                let reason_text = format!("Rejected: {reason}");
+                detail_col = detail_col.child(
+                    role::caption(t, reason_text.clone())
+                        .color(t.colors.danger)
+                        .tooltip(reason_text)
+                        .min_w(0.0),
+                );
+            }
+
+            let mut row_el = row()
+                .key(format!("dashboard-staged-row-{}", lesson.id))
+                .w_full()
+                .pad_xy(tk.inset, space::SM)
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(ui::tag(cx, stage_label, stage_tone))
+                .child(detail_col);
+
+            if lesson.stage == LessonStage::Pending {
+                row_el = row_el
+                    .child(
+                        ui::button(
+                            cx,
+                            &format!("dashboard-staged-promote-{}", lesson.id),
+                            "Promote",
+                            Kind::Primary,
+                        )
+                        .on_press(move |app: &mut App, _| {
+                            promote_staged_action(app, lid_promote.clone())
+                        })
+                        .build(cx),
+                    )
+                    .child(
+                        ui::button(
+                            cx,
+                            &format!("dashboard-staged-reject-{}", lesson.id),
+                            "Reject",
+                            Kind::Ghost,
+                        )
+                        .on_press(move |app: &mut App, _| {
+                            reject_staged_action(app, lid_reject.clone())
+                        })
+                        .build(cx),
+                    );
+            }
+
+            staged_section = staged_section.child(ui::divider(t)).child(row_el);
+        }
+    }
+
     col()
         .key("dashboard-goals-scroll")
         .w_full()
@@ -1367,6 +1777,8 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .h(0.0)
         .scroll_y()
         .child(goals_section)
+        .child(ui::divider(t))
+        .child(staged_section)
         .child(ui::divider(t))
         .child(lessons_section)
 }
@@ -1660,5 +2072,126 @@ mod tests {
         let events = bus.snapshot();
         assert_eq!(filter_events(&events, "idor").len(), 1);
         assert_eq!(filter_events(&events, "finding_verified").len(), 1);
+    }
+
+    #[test]
+    fn staged_lesson_stage_to_promote_produces_verified_blake3_receipt() {
+        let evidence_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let staged = stage_lesson_candidate(
+            "lesson-authz-01",
+            "Re-verify object ownership on invoice endpoints",
+            "Always replay /api/invoices/{id} with a secondary low-privilege session before closing IDOR checks.",
+            "idor, authz",
+        )
+        .unwrap();
+
+        assert_eq!(staged.stage, LessonStage::Pending);
+        assert_eq!(staged.tags, vec!["idor", "authz"]);
+        assert!(staged.receipt.is_none());
+        assert!(!is_lesson_receipt_verified(&staged));
+
+        // Malformed digest must fail closed.
+        let bad_digest = promote_lesson_with_operator_signoff(&staged, "not-a-digest", "lead-ops");
+        assert!(bad_digest.is_err());
+        assert!(bad_digest.unwrap_err().contains("64-character"));
+
+        // Valid 64-char hex BLAKE3 digest + OperatorSignOff produces a verified receipt.
+        let promoted =
+            promote_lesson_with_operator_signoff(&staged, evidence_hex, "lead-ops").unwrap();
+        assert_eq!(promoted.stage, LessonStage::Verified);
+        assert!(is_lesson_receipt_verified(&promoted));
+
+        let receipt = promoted.receipt.as_ref().unwrap();
+        assert_eq!(receipt.lesson_id, "lesson-authz-01");
+        assert_eq!(receipt.evidence_blake3, evidence_hex);
+        assert_eq!(receipt.receipt_blake3.len(), 64);
+        assert_eq!(
+            receipt.verifier,
+            penta_agent::lesson_gate::PromotionVerifier::OperatorSignOff {
+                reviewer: "lead-ops".to_string(),
+            }
+        );
+
+        // Post-promotion tampering fails BLAKE3 verification.
+        let mut tampered = promoted.clone();
+        tampered.body.push_str(" (modified)");
+        assert!(!is_lesson_receipt_verified(&tampered));
+
+        // KV persistence roundtrip keeps verified receipt intact.
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        save_staged_lessons_kv(&store, &[promoted], 1000).unwrap();
+        let reloaded = load_staged_lessons_kv(&store).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert!(is_lesson_receipt_verified(&reloaded[0]));
+    }
+
+    #[test]
+    fn staged_lesson_stage_to_reject_records_reason_and_blocks_promotion() {
+        let staged = stage_lesson_candidate(
+            "lesson-flaky-02",
+            "Heuristic timeout retry",
+            "Observed transient 502 without deterministic reproduction across replay attempts.",
+            "triage",
+        )
+        .unwrap();
+
+        // Empty rejection reason fails closed.
+        assert!(reject_lesson_with_reason(&staged, "   ").is_err());
+
+        let rejected =
+            reject_lesson_with_reason(&staged, "Not reproducible across clean replay runs")
+                .unwrap();
+        assert_eq!(rejected.stage, LessonStage::Rejected);
+        assert_eq!(
+            rejected.rejection_reason.as_deref(),
+            Some("Not reproducible across clean replay runs")
+        );
+        assert!(rejected.receipt.is_none());
+        assert!(!is_lesson_receipt_verified(&rejected));
+
+        // Rejected -> Verified must fail closed.
+        let evidence_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(promote_lesson_with_operator_signoff(&rejected, evidence_hex, "lead-ops").is_err());
+    }
+
+    #[test]
+    fn staged_lesson_fail_closed_rejects_synthetic_secrets_and_pii() {
+        let synthetic_pat = format!("{}{}{}", "ghp", "_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let secret_err = stage_lesson_candidate(
+            "lesson-secret-03",
+            "Check debug headers",
+            &format!("Captured token {synthetic_pat} in trace output"),
+            "secrets",
+        );
+        assert!(secret_err.is_err());
+        let msg = secret_err.unwrap_err();
+        assert!(msg.contains("Blocked (fail-closed)"));
+        assert!(msg.contains("sensitive data"));
+
+        let synthetic_email = format!("{}@{}.{}", "analyst", "corp-internal", "example");
+        let pii_err = stage_lesson_candidate(
+            "lesson-pii-04",
+            "Check account recovery",
+            &format!("Reset flow exposed {synthetic_email} in response body"),
+            "privacy",
+        );
+        assert!(pii_err.is_err());
+        assert!(pii_err.unwrap_err().contains("sensitive data"));
+
+        // Rejection reason containing a synthetic secret must also fail closed.
+        let clean = stage_lesson_candidate(
+            "lesson-clean-05",
+            "Verify cache headers",
+            "Ensure private user responses send Cache-Control: no-store.",
+            "headers",
+        )
+        .unwrap();
+        let synthetic_api_key = format!("{}{}{}", "sk", "-", "projA1b2C3d4E5f6G7h8I9j0K1l2M3n4");
+        let reject_err = reject_lesson_with_reason(
+            &clean,
+            &format!("Duplicate of key {synthetic_api_key} finding"),
+        );
+        assert!(reject_err.is_err());
+        assert!(reject_err.unwrap_err().contains("sensitive data"));
     }
 }

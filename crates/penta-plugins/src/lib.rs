@@ -44,6 +44,7 @@ pub use luau::{LuauError, run_luau_http_hook, run_sandboxed_parser, validate_lua
 pub use manifest::{ManifestError, PluginAction, PluginManifest, PluginRuntime};
 pub use mcp::{
     JsonRpcRequest, JsonRpcResponse, McpError, McpStdioClient, handle_mcp_server_request,
+    handle_mcp_server_request_with_blobs,
 };
 pub use mcp_http::{
     McpHttpError, RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig,

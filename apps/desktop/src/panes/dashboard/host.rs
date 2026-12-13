@@ -1,11 +1,14 @@
 //! Async host operations for the Dashboard (Analytics & Logs) pane.
 
+use penta_agent::lesson_gate::StagedLesson;
 use penta_core::{
     CommandAuditRecord, LlmTurnRecord, RsiLessonRecord, TaskGoalRecord, WorkspaceEvent,
 };
 
-use super::model::{WorkspaceAnalytics, compute_workspace_analytics};
-use crate::host::Host;
+use super::model::{
+    WorkspaceAnalytics, compute_workspace_analytics, load_staged_lessons_kv, save_staged_lessons_kv,
+};
+use crate::host::{Host, now_ms};
 
 /// Full workspace analytics and logs snapshot loaded in one background pass.
 #[derive(Clone, Debug, Default)]
@@ -16,6 +19,7 @@ pub struct DashboardSnapshot {
     pub events: Vec<WorkspaceEvent>,
     pub goals: Vec<TaskGoalRecord>,
     pub lessons: Vec<RsiLessonRecord>,
+    pub staged_lessons: Vec<StagedLesson>,
 }
 
 impl Host {
@@ -43,6 +47,7 @@ impl Host {
                 let lessons = store
                     .list_rsi_lessons()
                     .map_err(|e| format!("list RSI lessons: {e}"))?;
+                let staged_lessons = load_staged_lessons_kv(&store)?;
                 Ok(DashboardSnapshot {
                     analytics,
                     telemetry,
@@ -50,6 +55,7 @@ impl Host {
                     events,
                     goals,
                     lessons,
+                    staged_lessons,
                 })
             })
             .await
@@ -87,6 +93,22 @@ impl Host {
                     .upsert_rsi_lesson(&lesson)
                     .map_err(|e| format!("save RSI lesson: {e}"))?;
                 Ok(lesson)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Persist the workspace's [`StagedLesson`] promotion gate ledger into workspace KV.
+    pub fn dashboard_save_staged_lessons(
+        &self,
+        lessons: Vec<StagedLesson>,
+    ) -> impl Future<Output = Result<Vec<StagedLesson>, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                save_staged_lessons_kv(&store, &lessons, now_ms())?;
+                Ok(lessons)
             })
             .await
             .map_err(|e| e.to_string())?
