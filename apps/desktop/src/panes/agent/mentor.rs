@@ -3,16 +3,17 @@
 
 use penta_agent::{MentorCard, MentorLens};
 use penta_core::WorkspaceEvent;
-use weft::kit::Tone;
-use weft::{Align, Builtin, Cx, El, col, el, row};
+use weft::{Builtin, Cx, El, col};
 
+use super::chat;
 use crate::App;
-use crate::ui::{self, Kind, Tokens, color, space, text};
+use crate::ui::{self, Kind, space, text};
 
 #[derive(Default)]
 pub struct MentorState {
     pub cards: Vec<MentorCard>,
     pub loaded: bool,
+    pub md: chat::MdCache,
 }
 
 /// Insert or refresh a Mentor card by `concept_key`, placing the most recently observed concept
@@ -72,144 +73,95 @@ pub fn on_event(app: &mut App, ev: &WorkspaceEvent) {
     );
 }
 
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let m = &app.agent.mentor;
+/// The header actions: scan the workspace events again, and clear the cards.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    vec![
+        ui::chrome_button("agent-mentor-refresh", "Refresh", Builtin::Refresh)
+            .on_press(|app: &mut App, _| refresh(app))
+            .build(cx)
+            .tooltip("Scan workspace events again"),
+        ui::chrome_button("agent-mentor-clear", "Clear", Builtin::SquarePen)
+            .disabled(app.agent.mentor.cards.is_empty())
+            .on_press(|app: &mut App, _| app.agent.mentor.cards.clear())
+            .build(cx)
+            .tooltip("Clear the cards"),
+    ]
+}
 
-    let count_label = format!(
-        "{} card{}",
-        m.cards.len(),
-        if m.cards.len() == 1 { "" } else { "s" }
+/// A card as the Markdown the column draws: what it is, why it matters now, and a command
+/// to try in a code well with Copy.
+fn card_markdown(card: &MentorCard) -> String {
+    let mut md = format!(
+        "**{}**\n\n{}\n\n*Why now:* {}",
+        card.title, card.what, card.why_now
     );
-    let header = ui::section_header(
-        cx,
-        "agent-mentor-head",
-        "Mentor Lens",
-        [
-            text::caption(t, count_label.clone())
-                .tooltip(count_label)
-                .min_w(0.0),
-            ui::button(cx, "agent-mentor-refresh", "Refresh", Kind::Ghost)
-                .icon(Builtin::Refresh)
+    if let Some(cmd) = &card.try_in_terminal {
+        md.push_str(&format!("\n\n```sh\n{cmd}\n```"));
+    }
+    md
+}
+
+pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let t = cx.theme();
+    let m = &app.agent.mentor;
+    let body = if !m.loaded && m.cards.is_empty() {
+        ui::empty_state(
+            cx,
+            "agent-mentor-loading",
+            "Reading workspace events…",
+            None,
+            None,
+        )
+    } else if m.cards.is_empty() {
+        ui::empty_state(
+            cx,
+            "agent-mentor-empty",
+            "Nothing to explain yet",
+            Some(
+                "Capture traffic, verify a finding or run an assessment, and the OWASP ASVS reasons behind it show here.",
+            ),
+            Some(
+                ui::button(
+                    cx,
+                    "agent-mentor-scan-bus",
+                    "Scan workspace events",
+                    Kind::Quiet,
+                )
                 .on_press(|app: &mut App, _| refresh(app))
                 .build(cx),
-            ui::button(cx, "agent-mentor-clear", "Clear", Kind::Ghost)
-                .disabled(m.cards.is_empty())
-                .on_press(|app: &mut App, _| app.agent.mentor.cards.clear())
-                .build(cx),
-        ],
-    );
-
-    if m.cards.is_empty() {
-        return col()
-            .key("agent-mentor-root")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(header)
-            .child(ui::empty_state(
-                cx,
-                "agent-mentor-empty",
-                "No mentor context yet",
-                Some(
-                    "Capture HTTP traffic, verify findings, or run an assessment to see OWASP ASVS explanations and live terminal checks here.",
-                ),
-                Some(
-                    ui::button(cx, "agent-mentor-scan-bus", "Scan workspace events", Kind::Quiet)
-                        .on_press(|app: &mut App, _| refresh(app))
-                        .build(cx),
-                ),
-            ));
-    }
-
-    let mut feed = col()
-        .key("agent-mentor-feed")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
-
-    for (idx, card) in m.cards.iter().enumerate() {
-        feed = feed.child(mentor_card_view(cx, idx, card));
-    }
-
-    col()
+            ),
+        )
+    } else {
+        // Oldest first, so the newest card sits at the foot like a new message.
+        let turns = m
+            .cards
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(idx, card)| {
+                col()
+                    .key(format!("agent-mentor-card-{idx}"))
+                    .w_full()
+                    .gap(space::XS)
+                    .child(text::caption(t, card.asvs_ref.clone()))
+                    .child(chat::assistant_turn(
+                        cx,
+                        &m.md,
+                        &format!("agent-mentor-{}", card.concept_key),
+                        &card_markdown(card),
+                    ))
+            })
+            .collect();
+        chat::transcript(cx, "agent-mentor-feed", width, turns)
+    };
+    let out = col()
         .key("agent-mentor-root")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(header)
-        .child(
-            col()
-                .key("agent-mentor-scroll")
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .scroll_y()
-                .child(feed),
-        )
-}
-
-fn mentor_card_view(cx: &Cx, idx: usize, card: &MentorCard) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-
-    let mut body = col()
-        .key(format!("agent-mentor-card-{idx}"))
-        .w_full()
-        .shrink(0.0)
-        .gap(space::SM)
-        .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    text::body_strong(t, card.title.clone())
-                        .tooltip(card.title.clone())
-                        .min_w(0.0)
-                        .shrink(1.0),
-                )
-                .child(el().grow(1.0))
-                .child(ui::tag(cx, card.asvs_ref.clone(), Tone::Accent)),
-        )
-        .child(text::body(t, format!("What: {}", card.what)))
-        .child(text::body(t, format!("Why now: {}", card.why_now)).color(t.colors.text_muted));
-
-    if let Some(cmd) = &card.try_in_terminal {
-        let cmd_copy = cmd.clone();
-        body = body.child(
-            row()
-                .w_full()
-                .pad_xy(space::MD, space::SM)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .radius(tk.radius.control)
-                .fill(color::well(t))
-                .child(
-                    text::data(t, cmd.clone())
-                        .tooltip(cmd.clone())
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .child(
-                    ui::button(
-                        cx,
-                        &format!("agent-mentor-copy-{idx}"),
-                        "Copy command",
-                        Kind::Quiet,
-                    )
-                    .icon(Builtin::Copy)
-                    .on_press(move |app: &mut App, act| {
-                        act.copy(cmd_copy.clone());
-                        app.toast(Tone::Success, "Copied terminal command.");
-                    })
-                    .build(cx),
-                ),
-        );
-    }
-
-    body.child(ui::divider(t))
+        .child(body);
+    m.md.sweep();
+    out
 }
 
 #[cfg(test)]

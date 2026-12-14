@@ -25,9 +25,9 @@ use crate::backend::workspace_catalog::{WorkspaceCatalog, desktop_config_path};
 use crate::host::Host;
 use crate::panes::{
     Pane, agent, authz, bench, blue_crypto, code_review, collaborator, comparer, dashboard,
-    decoder, dynamic_re, extensions, findings, graph, history, intercept, intruder, logger, notes,
-    organizer, poc, policy_grc, privacy, protect, repeater, scans, sequencer, sessions, settings,
-    sitemap, terminal, tools, websockets, workflows,
+    decoder, dynamic_re, extensions, findings, graph, history, intercept, intruder, logger,
+    match_replace, notes, organizer, poc, policy_grc, privacy, protect, repeater, scans, sequencer,
+    sessions, settings, sitemap, terminal, tools, websockets, workflows,
 };
 use crate::shell::appearance::Appearance;
 
@@ -50,6 +50,7 @@ pub struct App {
     pub repeater: repeater::State,
     pub sitemap: sitemap::State,
     pub websockets: websockets::State,
+    pub match_replace: match_replace::State,
     pub intruder: intruder::State,
     pub decoder: decoder::State,
     pub comparer: comparer::State,
@@ -124,6 +125,7 @@ impl App {
             repeater: repeater::State::default(),
             sitemap: sitemap::State::default(),
             websockets: websockets::State::default(),
+            match_replace: match_replace::State::default(),
             intruder: intruder::State::default(),
             decoder: decoder::State::default(),
             comparer: comparer::State::default(),
@@ -356,6 +358,7 @@ impl App {
         self.repeater = repeater::State::default();
         self.sitemap = sitemap::State::default();
         self.websockets = websockets::State::default();
+        self.match_replace = match_replace::State::default();
         self.intruder = intruder::State::default();
         self.decoder = decoder::State::default();
         self.comparer = comparer::State::default();
@@ -465,25 +468,26 @@ fn shutdown_host_services(old_host: Arc<Host>) {
 
 fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
-    let mut root = col()
+    let top = shell::top_bar(app, cx);
+    let stage = shell::stage(app, cx);
+    let footer = shell::footer::footer(app, cx);
+    // The palette last: it opens over any other popup, which stays open under it.
+    let popups: Vec<El<App>> = shell::workspace_gate(app, cx)
+        .into_iter()
+        .chain(settings::overlay(app, cx))
+        .chain(shell::palette(app, cx))
+        .collect();
+    let toasts = toast_stack(app, cx);
+    col()
         .key("shell")
         .w_full()
         .h_full()
         .fill(t.colors.page)
-        // First, so the top bar's menus and every popup after it sit above the toasts.
-        .children(toast_stack(app, cx))
-        .child(shell::top_bar(app, cx))
-        .child(shell::stage(app, cx))
-        .children(shell::footer::footer(app, cx));
-    // The palette last: it opens over any other popup, which stays open under it.
-    for overlay in shell::workspace_gate(app, cx)
-        .into_iter()
-        .chain(settings::overlay(app, cx))
-        .chain(shell::palette(app, cx))
-    {
-        root = root.child(overlay);
-    }
-    root
+        .children(toasts)
+        .child(top)
+        .child(stage)
+        .children(footer)
+        .children(popups)
 }
 
 /// How long a toast stays, in seconds: a warning or a failure longer, to be read.

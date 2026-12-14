@@ -6,6 +6,10 @@ settle
 press protect-redact-btn
 tick 200
 settle
+== secrets-findings-view
+press protect-secrets-view:0
+tick 100
+settle
 == secrets-clean
 focus protect-scan-input:area
 key a cmd
@@ -31,7 +35,7 @@ press protect-tabs:2
 tick 100
 settle
 == remediation-sqli
-press protect-rem-chip-sqli
+press protect-rem-item-sqli
 tick 100
 settle
 == posture
@@ -42,15 +46,20 @@ settle
 press protect-posture-na
 tick 100
 settle
-== posture-pass-empty
-press protect-posture-cycle-exp-api-inventory
-press protect-posture-fail
-press protect-posture-cycle-exp-admin-iso
+== posture-na-empty
+press protect-posture-row-exp-api-inventory
+press protect-posture-status:0
 tick 100
 settle
+expect protect-posture-empty w > 0
 == blue-empty
+press protect-posture-all
 press protect-tabs:4
 tick 300
+settle
+== blue-new-form
+press protect-blue-new
+tick 100
 settle
 == blue-created
 focus protect-blue-new-title:input

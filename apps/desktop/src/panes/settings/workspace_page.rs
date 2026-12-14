@@ -15,13 +15,13 @@ use crate::App;
 use crate::backend::approval_gate;
 use crate::backend::rest_api::RestApiStatus;
 use crate::host::{VaultRoleSummary, now_ms};
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use crate::ui::{self, Kind, Size, Tokens, form, space, text};
 
+use super::controls;
 use super::prefs::{
     load_assessment_identity, load_noise_profile, parse_origins, save_assessment_identity,
     save_noise_profile,
 };
-use super::{controls, stacked};
 
 #[derive(Debug, Default)]
 pub(super) struct WorkspacePageState {
@@ -797,9 +797,9 @@ pub(super) fn rest_api_section(app: &App, cx: &Cx) -> El<App> {
         );
     }
 
-    stacked(
-        "settings-row-workspace-rest",
+    form::stacked(
         cx,
+        "settings-row-workspace-rest",
         "Loopback REST API",
         "Opt-in loopback-only JSON API (127.0.0.1, ports 1024–65535) for scripts and CI. Only a SHA-256 digest of the key is persisted.",
         body,
@@ -894,9 +894,9 @@ pub(super) fn vault_section(app: &App, cx: &Cx) -> El<App> {
             ),
     );
 
-    stacked(
-        "settings-row-workspace-vault",
+    form::stacked(
         cx,
+        "settings-row-workspace-vault",
         "Credential Vault",
         "Ephemeral AES-256-GCM sealed credentials bound to (id, role, header) via AAD with zeroize hygiene.",
         body,
@@ -969,9 +969,9 @@ pub(super) fn storage_section(app: &App, cx: &Cx) -> El<App> {
         }
     }
 
-    stacked(
-        "settings-row-workspace-storage",
+    form::stacked(
         cx,
+        "settings-row-workspace-storage",
         "Storage & integrity",
         "Verify BLAKE3 evidence blobs and SQLite pragmas, reclaim unreferenced blobs, or export a signed-ready .tar.gz archive under exports/.",
         body,
@@ -1020,9 +1020,9 @@ pub(super) fn noise_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             .tooltip(summary),
     );
 
-    stacked(
-        "settings-row-workspace-noise",
+    form::stacked(
         cx,
+        "settings-row-workspace-noise",
         "Noise governor",
         "Rate-limiting profile saved to noise_profile and applied live to the workspace EgressPacer.",
         body,
@@ -1135,9 +1135,9 @@ pub(super) fn approval_rules_section(app: &App, cx: &Cx) -> El<App> {
             ),
     );
 
-    stacked(
-        "settings-row-workspace-approvals",
+    form::stacked(
         cx,
+        "settings-row-workspace-approvals",
         "Approval rules",
         "Command and agent tool-call rules evaluated by penta-policy before shell, plugin, or ACP actions execute.",
         body,
@@ -1206,9 +1206,9 @@ pub(super) fn identity_section(app: &App, cx: &Cx) -> El<App> {
     if s.identity_saved.as_ref().is_some_and(|i| i.enabled) {
         hint = format!("On: this app will not start the proxy. {hint}");
     }
-    stacked(
-        "settings-row-identity",
+    form::stacked(
         cx,
+        "settings-row-identity",
         "Assessment User-Agent",
         hint,
         body,
@@ -1276,9 +1276,9 @@ pub(super) fn socks5_section(app: &App, cx: &Cx) -> El<App> {
             .tooltip(status_text_str),
     );
 
-    stacked(
-        "settings-row-workspace-socks5",
+    form::stacked(
         cx,
+        "settings-row-workspace-socks5",
         "Loopback SOCKS5 proxy",
         "Opt-in RFC 1928 SOCKS5 CONNECT proxy on 127.0.0.1 enforcing workspace ScopePolicy and PinnedResolver SSRF protection.",
         body,

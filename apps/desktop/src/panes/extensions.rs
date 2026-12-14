@@ -18,14 +18,14 @@ use penta_proxy::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use weft::kit::{Banner, Checkbox, CodeEditor, MenuOption, Tone};
-use weft::{Act, Align, Builtin, Cx, El, Role, col, el, row, text_area, wrap_row};
+use weft::kit::{CodeEditor, MenuOption, Switch, SwitchSize, Tone};
+use weft::{Act, Align, Builtin, Cursor, Cx, El, TextAlign, col, el, row};
 
 use crate::App;
 use crate::host::{Host, now_ms, record_url};
 use crate::http_text::parse_request;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, space, text as role};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
 
 const SCRIPTS_KV: &str = "extensibility_scripts";
 const CHECK_RESULTS_KV: &str = "extensibility_check_results";
@@ -458,6 +458,8 @@ fn severity_tone(severity: &str) -> Tone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExtensionsTab {
     #[default]
+    Installed,
+    Store,
     LuauScripts,
     YamlTemplates,
     CheckRuns,
@@ -465,30 +467,51 @@ pub enum ExtensionsTab {
 }
 
 impl ExtensionsTab {
-    const LABELS: [&'static str; 4] = [
-        "Luau Scripts",
-        "YAML Templates",
-        "Check Runs",
-        "Active Check Bench",
+    const LABELS: [&'static str; 6] = [
+        "Installed",
+        "Store",
+        "Scripts",
+        "Checks",
+        "Check runs",
+        "Check bench",
     ];
 
     fn index(self) -> usize {
         match self {
-            Self::LuauScripts => 0,
-            Self::YamlTemplates => 1,
-            Self::CheckRuns => 2,
-            Self::ActiveCheckBench => 3,
+            Self::Installed => 0,
+            Self::Store => 1,
+            Self::LuauScripts => 2,
+            Self::YamlTemplates => 3,
+            Self::CheckRuns => 4,
+            Self::ActiveCheckBench => 5,
         }
     }
 
     fn from_index(idx: usize) -> Self {
         match idx {
-            1 => Self::YamlTemplates,
-            2 => Self::CheckRuns,
-            3 => Self::ActiveCheckBench,
-            _ => Self::LuauScripts,
+            1 => Self::Store,
+            2 => Self::LuauScripts,
+            3 => Self::YamlTemplates,
+            4 => Self::CheckRuns,
+            5 => Self::ActiveCheckBench,
+            _ => Self::Installed,
         }
     }
+}
+
+/// An installed extension: a saved Luau script or a saved YAML check, by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Installed {
+    Script(String),
+    Check(String),
+}
+
+/// What the Installed detail shows under the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstalledView {
+    Details,
+    Output,
+    Errors,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -505,6 +528,16 @@ pub struct State {
 
     // Shared recent History choices
     history_choices: Vec<HistoryChoice>,
+
+    // Installed
+    installed_query: String,
+    installed_sel: Option<Installed>,
+    installed_view: InstalledView,
+
+    // Store: the plugin registry Penta ships
+    store_plugins: Vec<super::tools::LoadedPlugin>,
+    store_query: String,
+    store_sel: Option<String>,
 
     // Luau Scripts
     scripts: Vec<ScriptRecord>,
@@ -532,6 +565,8 @@ pub struct State {
     check_cancel: Option<Arc<AtomicBool>>,
     last_run_outcome: Option<CheckRunOutcome>,
     check_matches: Vec<CheckMatch>,
+    /// The match (index into `check_matches`) whose evidence shows under the table.
+    match_sel: Option<usize>,
 
     // Active Check Bench
     bench_yaml: String,
@@ -541,6 +576,7 @@ pub struct State {
     bench_busy: bool,
     bench_error: Option<String>,
     bench_report: Option<CustomCheckTestReport>,
+    splits: ui::Splits,
 }
 
 impl Default for State {
@@ -549,10 +585,18 @@ impl Default for State {
         let yaml_validation = parse_yaml_template(&initial_yaml);
         let bench_yaml = sample_active_template_yaml().to_string();
         Self {
-            tab: ExtensionsTab::LuauScripts,
+            tab: ExtensionsTab::Installed,
             open_menu: None,
             loaded: false,
             history_choices: Vec::new(),
+
+            installed_query: String::new(),
+            installed_sel: None,
+            installed_view: InstalledView::Details,
+
+            store_plugins: Vec::new(),
+            store_query: String::new(),
+            store_sel: None,
 
             scripts: Vec::new(),
             selected_script_id: None,
@@ -577,6 +621,7 @@ impl Default for State {
             check_cancel: None,
             last_run_outcome: None,
             check_matches: Vec::new(),
+            match_sel: None,
 
             bench_yaml,
             bench_origin: "http://127.0.0.1:3000".to_string(),
@@ -585,6 +630,7 @@ impl Default for State {
             bench_busy: false,
             bench_error: None,
             bench_report: None,
+            splits: ui::Splits::default(),
         }
     }
 }
@@ -699,16 +745,28 @@ fn refresh_workspace_data(app: &mut App) {
                     })
                     .map_err(|e| e.to_string());
                 let history_rows = or_report(&mut errors, "HTTP history", history_rows);
-                (scripts, templates, hosts, matches, history_rows, errors)
+                let (_, store_plugins) = super::tools::load_registry_plugins(
+                    super::tools::resolve_registry_path().as_deref(),
+                );
+                (
+                    scripts,
+                    templates,
+                    hosts,
+                    matches,
+                    history_rows,
+                    store_plugins,
+                    errors,
+                )
             })
             .await
             .map_err(|e| e.to_string())
         },
         |app, _, res| match res {
-            Ok((scripts, templates, hosts, matches, history_rows, errors)) => {
+            Ok((scripts, templates, hosts, matches, history_rows, store_plugins, errors)) => {
                 for err in errors {
                     app.toast(Tone::Danger, format!("Failed to load {err}"));
                 }
+                app.extensions.store_plugins = store_plugins;
                 app.extensions.scripts = scripts;
                 app.extensions.templates = templates;
                 app.extensions.hosts = hosts;
@@ -925,6 +983,52 @@ fn save_yaml_template_action(app: &mut App) {
             }
             Err(err) => {
                 app.toast(Tone::Danger, format!("Failed to save template: {err}"));
+            }
+        },
+    );
+}
+
+/// Turns a saved check on or off and stores it; Check runs offers only the ones that are on.
+fn set_template_enabled_action(app: &mut App, id: &str, enabled: bool) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let Some(mut rec) = app
+        .extensions
+        .templates
+        .iter()
+        .find(|t| t.id == id)
+        .cloned()
+    else {
+        return;
+    };
+    rec.enabled = enabled;
+    rec.updated_at_ms = now_ms();
+    let store = host.store.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .upsert_audit_template(&rec)
+                    .map_err(|e| e.to_string())?;
+                let list = store.list_audit_templates().map_err(|e| e.to_string())?;
+                Ok::<(AuditTemplateRecord, Vec<AuditTemplateRecord>), String>((rec, list))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| match res {
+            Ok((saved, list)) => {
+                app.extensions.templates = list;
+                if !saved.enabled {
+                    app.extensions.chosen_templates.remove(&saved.id);
+                }
+                if app.extensions.selected_template_id.as_deref() == Some(saved.id.as_str()) {
+                    app.extensions.yaml_enabled = saved.enabled;
+                }
+            }
+            Err(err) => {
+                app.toast(Tone::Danger, format!("Failed to save the check: {err}"));
             }
         },
     );
@@ -1213,175 +1317,976 @@ pub fn select_section(app: &mut App, index: usize) {
     app.extensions.open_menu = None;
 }
 
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let width = app.pane_width(cx, Pane::Extensions).max(320.0);
-    let size = Size::of(width);
-
-    let count_label = match app.extensions.tab {
-        ExtensionsTab::LuauScripts => format!("{} scripts", app.extensions.scripts.len()),
-        ExtensionsTab::YamlTemplates => format!("{} templates", app.extensions.templates.len()),
-        ExtensionsTab::CheckRuns => format!("{} matches", app.extensions.check_matches.len()),
-        ExtensionsTab::ActiveCheckBench => {
-            format!("{} active", app.extensions.active_templates().len())
-        }
-    };
-    let count_tag = ui::tag(cx, count_label.clone(), Tone::Neutral);
-    let count_w = ui::text_w(tk.text.label.size, &count_label) + 20.0;
-
-    let refresh_btn = ui::icon_button(cx, "extensions-refresh", "Refresh", Builtin::Refresh)
-        .on_press(|app, _| refresh_workspace_data(app))
-        .build(cx);
-
-    let tb = ui::toolbar("extensions-toolbar", width)
-        .end(Item::new(count_tag, count_w).fold(
-            1,
-            MenuOption::new(count_label).on_press(|app, _| refresh_workspace_data(app)),
-        ))
-        .end(Item::new(refresh_btn, tk.control_h))
-        .build(app, cx);
-
-    let body = match app.extensions.tab {
-        ExtensionsTab::LuauScripts => view_luau_scripts(app, cx, size),
-        ExtensionsTab::YamlTemplates => view_yaml_templates(app, cx, size),
-        ExtensionsTab::CheckRuns => view_check_runs(app, cx, size),
-        ExtensionsTab::ActiveCheckBench => view_active_bench(app, cx, size),
-    };
-
-    col()
-        .key("extensions-root")
-        .w_full()
-        .h_full()
-        .child(tb)
-        .child(ui::divider(t))
-        .child(body)
+/// Opens the Scripts section on a new, unsaved script.
+fn new_script(app: &mut App) {
+    app.extensions.select_script(None);
+    app.extensions.tab = ExtensionsTab::LuauScripts;
 }
 
-// ---- Sub-tab 1: Luau Scripts -------------------------------------------------------------
+/// Opens the Checks section on the passive sample, unsaved.
+fn new_check(app: &mut App) {
+    app.extensions.selected_template_id = None;
+    app.extensions.yaml_enabled = true;
+    app.extensions
+        .set_yaml_draft(sample_audit_template_yaml().to_string());
+    app.extensions.tab = ExtensionsTab::YamlTemplates;
+}
 
-fn view_luau_scripts(app: &App, cx: &Cx, size: Size) -> El<App> {
+/// The island header's actions (`panes::header_actions`): the section's primary actions.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.extensions;
+    let refresh = || {
+        ui::chrome_button("extensions-refresh", "Refresh", Builtin::Refresh)
+            .on_press(|app: &mut App, _| refresh_workspace_data(app))
+            .build(cx)
+            .tooltip("Reload extensions from the workspace")
+    };
+    let new_script_btn = || {
+        ui::chrome_button("extensions-script-new", "New script", Builtin::Plus)
+            .on_press(|app: &mut App, _| new_script(app))
+            .build(cx)
+            .tooltip("New Luau script")
+    };
+    match st.tab {
+        ExtensionsTab::Installed => vec![
+            refresh(),
+            new_script_btn(),
+            ui::chrome_button("extensions-tpl-new", "New check", Builtin::ListChecks)
+                .on_press(|app: &mut App, _| new_check(app))
+                .build(cx)
+                .tooltip("New YAML check"),
+        ],
+        ExtensionsTab::Store => vec![refresh()],
+        ExtensionsTab::LuauScripts => vec![
+            new_script_btn(),
+            ui::chrome_button("extensions-script-run", "Run script", Builtin::Play)
+                .disabled(st.script_running)
+                .on_press(|app: &mut App, _| run_script_action(app))
+                .build(cx)
+                .tooltip(if st.script_running {
+                    "Running…"
+                } else {
+                    "Run on the chosen message"
+                }),
+            ui::chrome_button("extensions-script-save", "Save script", Builtin::Check)
+                .disabled(st.script_name.trim().is_empty())
+                .on_press(|app: &mut App, _| save_script_action(app, false))
+                .build(cx)
+                .tooltip("Save script"),
+        ],
+        ExtensionsTab::YamlTemplates => vec![
+            ui::chrome_button("extensions-tpl-new", "New check", Builtin::Plus)
+                .on_press(|app: &mut App, _| new_check(app))
+                .build(cx)
+                .tooltip("New check from the passive sample"),
+            ui::chrome_button("extensions-tpl-save", "Save check", Builtin::Check)
+                .disabled(st.yaml_validation.is_err())
+                .on_press(|app: &mut App, _| save_yaml_template_action(app))
+                .build(cx)
+                .tooltip("Save check"),
+        ],
+        ExtensionsTab::CheckRuns => {
+            let run = if st.check_running {
+                ui::chrome_button("extensions-run-stop", "Stop run", Builtin::Stop)
+                    .on_press(|app: &mut App, _| stop_check_run_action(app))
+                    .build(cx)
+                    .tooltip("Stop run")
+            } else {
+                ui::chrome_button("extensions-run-start", "Run over History", Builtin::Play)
+                    .disabled(st.chosen_templates.is_empty())
+                    .on_press(|app: &mut App, _| start_check_run_action(app))
+                    .build(cx)
+                    .tooltip("Run the chosen checks over History")
+            };
+            vec![
+                run,
+                ui::chrome_button("extensions-runs-clear", "Clear results", Builtin::Trash)
+                    .disabled(st.check_matches.is_empty())
+                    .on_press(|app: &mut App, _| clear_check_results_action(app))
+                    .build(cx)
+                    .tooltip("Clear results"),
+            ]
+        }
+        ExtensionsTab::ActiveCheckBench => vec![
+            ui::chrome_button("extensions-bench-run", "Run bench", Builtin::Play)
+                .disabled(st.bench_busy || app.host.is_none())
+                .on_press(|app: &mut App, _| run_active_bench_action(app))
+                .build(cx)
+                .tooltip(if st.bench_busy {
+                    "Running…"
+                } else {
+                    "Send the check's probes to the target"
+                }),
+        ],
+    }
+}
+
+pub fn view(app: &App, cx: &Cx) -> El<App> {
+    let width = app.pane_width(cx, Pane::Extensions).max(320.0);
+    let size = Size::of(width);
+    let body = match app.extensions.tab {
+        ExtensionsTab::Installed => view_installed(app, cx, width, size),
+        ExtensionsTab::Store => view_store(app, cx, width, size),
+        ExtensionsTab::LuauScripts => view_luau_scripts(app, cx, width, size),
+        ExtensionsTab::YamlTemplates => view_yaml_templates(app, cx, width, size),
+        ExtensionsTab::CheckRuns => view_check_runs(app, cx, width, size),
+        ExtensionsTab::ActiveCheckBench => view_active_bench(app, cx, width, size),
+    };
+    col().key("extensions-root").w_full().h_full().child(body)
+}
+
+/// A region's one-line note on the inset.
+fn note_line(cx: &Cx, key: &str, words: impl Into<String>, color: weft::Color) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
+    row()
+        .key(key)
+        .w_full()
+        .pad_xy(tk.inset, tk.block)
+        .child(role::body(t, words).color(color).min_w(0.0).grow(1.0))
+}
 
-    // Left script library list
-    let mut left_list = col().key("extensions-scripts-list").w_full();
-    left_list = left_list.child(ui::section_header(
-        cx,
-        "extensions-scripts-head",
-        "Saved Scripts",
-        [ui::button(cx, "extensions-script-new", "New", Kind::Quiet)
-            .icon(Builtin::Plus)
-            .on_press(|app, _| app.extensions.select_script(None))
-            .build(cx)],
-    ));
-    if app.extensions.scripts.is_empty() {
-        left_list = left_list.child(
-            row()
-                .pad_xy(tk.inset, tk.block)
-                .child(role::caption(t, "No saved scripts yet.")),
-        );
+/// The first letter in capitals: stored severities are lower case.
+fn capitalized(s: &str) -> String {
+    let mut chars = s.chars();
+    chars.next().map_or_else(String::new, |c| {
+        c.to_uppercase().collect::<String>() + chars.as_str()
+    })
+}
+
+/// A Unix millisecond time as a UTC date and minute; nothing for a record never saved.
+fn stamp(ms: i64) -> String {
+    if ms <= 0 {
+        "—".to_string()
     } else {
-        for script in &app.extensions.scripts {
-            let selected = app.extensions.selected_script_id.as_deref() == Some(script.id.as_str());
-            let script_clone = script.clone();
-            let mut item = row()
-                .key(format!("extensions-script-row-{}", script.id))
-                .role(Role::ListItem)
-                .w_full()
-                .h(tk.row_h)
-                .pad_xy(tk.inset, 0.0)
-                .gap(space::SM)
-                .align(Align::Center)
-                .hover_fill(if selected {
-                    ui::color::selection(t)
-                } else {
-                    ui::color::hover(t)
-                })
-                .on_press(move |app: &mut App| app.extensions.select_script(Some(&script_clone)))
-                .child(
-                    role::body_strong(t, script.name.clone())
-                        .tooltip(script.name.clone())
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .child(role::caption(t, format!("{} B", script.source.len())));
-            if selected {
-                item = item.fill(ui::color::selection(t));
-            }
-            left_list = left_list.child(item).child(ui::divider(t));
+        super::protect::timeline_stamp(ms)
+    }
+}
+
+/// A search field for a section toolbar.
+fn search_field(
+    cx: &Cx,
+    key: &str,
+    words: &str,
+    value: &str,
+    set: fn(&mut State, String),
+) -> El<App> {
+    ui::field(cx, key, words, value)
+        .placeholder(words)
+        .on_change(move |app: &mut App, _, v| set(&mut app.extensions, v))
+        .build(cx)
+}
+
+// ---- Installed ---------------------------------------------------------------------------
+
+/// One row of the Installed table.
+struct InstalledRow {
+    id: Installed,
+    name: String,
+    kind: &'static str,
+    enabled: Option<bool>,
+    error: Option<String>,
+    updated_at_ms: i64,
+    size: usize,
+    severity: Option<String>,
+}
+
+fn installed_rows(st: &State) -> Vec<InstalledRow> {
+    let q = st.installed_query.trim().to_ascii_lowercase();
+    let scripts = st.scripts.iter().map(|s| InstalledRow {
+        id: Installed::Script(s.id.clone()),
+        name: s.name.clone(),
+        kind: "Luau script",
+        enabled: None,
+        error: None,
+        updated_at_ms: s.updated_at_ms,
+        size: s.source.len(),
+        severity: None,
+    });
+    let checks = st.templates.iter().map(|t| {
+        let parsed = parse_yaml_template(&t.yaml_text);
+        InstalledRow {
+            id: Installed::Check(t.id.clone()),
+            name: t.name.clone(),
+            kind: match &parsed {
+                Ok(p) if p.active.is_some() => "Active check",
+                _ => "Passive check",
+            },
+            enabled: Some(t.enabled),
+            error: parsed.err(),
+            updated_at_ms: t.updated_at_ms,
+            size: t.yaml_text.len(),
+            severity: Some(t.severity.clone()),
         }
+    });
+    scripts
+        .chain(checks)
+        .filter(|r| {
+            q.is_empty()
+                || r.name.to_ascii_lowercase().contains(&q)
+                || r.kind.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.extensions;
+    let ink = grid::Ink::of(t);
+    let rows_data = installed_rows(st);
+    let total = st.scripts.len() + st.templates.len();
+
+    let search_w = if size == Size::Compact { 180.0 } else { 260.0 };
+    let count = format!("{} of {total}", rows_data.len());
+    let bar = ui::toolbar("extensions-installed-toolbar", width)
+        .start(Item::new(
+            search_field(
+                cx,
+                "extensions-installed-search",
+                "Search extensions",
+                &st.installed_query,
+                |s, v| s.installed_query = v,
+            )
+            .w(search_w),
+            search_w,
+        ))
+        .end(
+            Item::new(
+                role::label(t, count.clone()),
+                ui::text_w(tk.text.label.size, &count),
+            )
+            .fold_info(1, count),
+        )
+        .build(app, cx);
+
+    let (on_w, type_w, status_w, upd_w) = (72.0, 120.0, 88.0, 160.0);
+    let wide = size == Size::Wide;
+    let mut fixed = vec![on_w, type_w, status_w];
+    if wide {
+        fixed.push(upd_w);
+    }
+    let mut cols: Vec<super::workflows::Column> = vec![
+        ("Enabled", on_w, false),
+        ("Type", type_w, false),
+        ("Name", super::workflows::flex_w(width, &fixed), false),
+        ("Status", status_w, false),
+    ];
+    if wide {
+        cols.push(("Updated", upd_w, true));
     }
 
-    let left_pane = if size == Size::Compact {
-        col()
-            .key("extensions-scripts-left")
-            .w_full()
-            .h(140.0)
-            .scroll_y()
-            .child(left_list)
-    } else {
-        col()
-            .key("extensions-scripts-left-wide")
-            .w(230.0)
-            .shrink(0.0)
-            .h_full()
-            .scroll_y()
-            .child(left_list)
-    };
+    let selected = st
+        .installed_sel
+        .as_ref()
+        .filter(|sel| rows_data.iter().any(|r| &r.id == *sel))
+        .cloned()
+        .or_else(|| rows_data.first().map(|r| r.id.clone()));
 
-    // Right script editor + runner
-    let has_selected = app.extensions.selected_script_id.is_some();
-    let name_bar = row()
-        .key("extensions-script-bar")
-        .shrink(0.0)
+    let mut rows = col()
+        .key("extensions-installed-list")
         .w_full()
-        .pad_xy(tk.inset, space::SM)
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "extensions-installed-scroll", ui::Surface::Island);
+    if total == 0 {
+        rows = rows.child(ui::empty_state(
+            cx,
+            "extensions-installed-empty",
+            "No extensions yet",
+            Some("Write a Luau script or a YAML check; saved ones are listed here."),
+            Some(
+                ui::button(cx, "extensions-installed-new", "New script", Kind::Quiet)
+                    .icon(Builtin::Plus)
+                    .on_press(|app: &mut App, _| new_script(app))
+                    .build(cx),
+            ),
+        ));
+    } else if rows_data.is_empty() {
+        rows = rows.child(ui::empty_state(
+            cx,
+            "extensions-installed-none",
+            "No extensions match",
+            Some("Clear the search to list every extension."),
+            Some(
+                ui::button(
+                    cx,
+                    "extensions-installed-clear",
+                    "Clear search",
+                    Kind::Quiet,
+                )
+                .on_press(|app: &mut App, _| app.extensions.installed_query.clear())
+                .build(cx),
+            ),
+        ));
+    }
+    for r in &rows_data {
+        let key_id = match &r.id {
+            Installed::Script(id) => format!("script-{id}"),
+            Installed::Check(id) => format!("check-{id}"),
+        };
+        let enabled_cell = match (&r.id, r.enabled) {
+            (Installed::Check(id), Some(on)) => {
+                let id = id.clone();
+                Switch::new(
+                    format!("extensions-installed-on-{key_id}"),
+                    format!("Enable {}", r.name),
+                )
+                .on(on)
+                .size(SwitchSize::Small)
+                .hide_label()
+                .on_change(move |app: &mut App, _, v| set_template_enabled_action(app, &id, v))
+                .build(cx)
+            }
+            _ => super::workflows::cell_words(t, "Manual", ink.muted)
+                .tooltip("Scripts run when you run them"),
+        };
+        let mut cells = vec![
+            grid::cell(&ink, 0, on_w, Some(enabled_cell)),
+            grid::cell(
+                &ink,
+                1,
+                type_w,
+                Some(super::workflows::cell_words(t, r.kind, ink.body)),
+            ),
+            grid::cell(
+                &ink,
+                2,
+                cols[2].1,
+                Some(
+                    super::workflows::cell_words(t, r.name.as_str(), ink.strong)
+                        .tooltip(r.name.clone()),
+                ),
+            ),
+            grid::cell(
+                &ink,
+                3,
+                status_w,
+                Some(match &r.error {
+                    Some(err) => super::workflows::cell_words(t, "Invalid", t.colors.danger)
+                        .tooltip(err.clone()),
+                    None => super::workflows::cell_words(t, "Valid", ink.body),
+                }),
+            ),
+        ];
+        if wide {
+            cells.push(grid::cell(
+                &ink,
+                4,
+                upd_w,
+                Some(
+                    grid::data(&ink, stamp(r.updated_at_ms), ink.muted).text_align(TextAlign::End),
+                ),
+            ));
+        }
+        let id_press = r.id.clone();
+        rows = rows.child(
+            grid::row_of(&ink, selected.as_ref() == Some(&r.id), None, 0.0, cells)
+                .key(format!("extensions-installed-row-{key_id}"))
+                .label(r.name.clone())
+                .cursor(Cursor::Pointer)
+                .on_press(move |app: &mut App| {
+                    app.extensions.installed_sel = Some(id_press.clone())
+                }),
+        );
+    }
+
+    let detail = selected
+        .as_ref()
+        .and_then(|sel| rows_data.iter().find(|r| &r.id == sel))
+        .map(|r| view_installed_detail(app, cx, size, r));
+
+    col()
+        .key("extensions-installed-tab")
+        .grow(1.0)
+        .h(0.0)
+        .w_full()
+        .child(bar)
+        .child(ui::divider(t))
+        .child(super::workflows::table_head(
+            cx,
+            "extensions-installed-head",
+            &cols,
+        ))
+        .child(table_over_detail(
+            app,
+            cx,
+            "extensions-installed-split",
+            size,
+            rows,
+            detail,
+        ))
+}
+
+/// A table over its chosen row's detail, the divider between them resizes.
+fn table_over_detail(
+    app: &App,
+    cx: &Cx,
+    key: &'static str,
+    size: Size,
+    table: El<App>,
+    detail: Option<El<App>>,
+) -> El<App> {
+    match detail {
+        Some(detail) => split(app, key, app.body_span(cx, Pane::Extensions))
+            .axis(ui::Axis::Vertical)
+            .initial(if size == Size::Compact { 0.45 } else { 0.55 })
+            .build(cx, col().child(table), detail, move |s| {
+                s.extensions.splits.at(key)
+            })
+            .grow(1.0)
+            .h(0.0),
+        None => table,
+    }
+}
+
+/// A split of this pane filling `span`, the divider kept in the pane's state.
+fn split(app: &App, key: &'static str, span: (f32, f32)) -> ui::Split {
+    ui::split(key, "Drag to resize", &app.extensions.splits.get(key), span)
+}
+
+fn view_installed_detail(app: &App, cx: &Cx, size: Size, r: &InstalledRow) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.extensions;
+    let views = ["Details", "Output", "Errors"];
+    let tabs = ui::segmented(
+        "extensions-installed-detail-tabs",
+        "Extension detail",
+        views,
+    )
+    .selected(Some(match st.installed_view {
+        InstalledView::Details => 0,
+        InstalledView::Output => 1,
+        InstalledView::Errors => 2,
+    }))
+    .on_select(|app, _, i| {
+        app.extensions.installed_view = match i {
+            1 => InstalledView::Output,
+            2 => InstalledView::Errors,
+            _ => InstalledView::Details,
+        };
+    })
+    .build(cx);
+    let id_edit = r.id.clone();
+    let edit = ui::button(cx, "extensions-installed-edit", "Edit", Kind::Quiet)
+        .icon(Builtin::Pencil)
+        .on_press(move |app: &mut App, _| match &id_edit {
+            Installed::Script(id) => {
+                let rec = app.extensions.scripts.iter().find(|s| &s.id == id).cloned();
+                app.extensions.select_script(rec.as_ref());
+                app.extensions.tab = ExtensionsTab::LuauScripts;
+            }
+            Installed::Check(id) => {
+                if let Some(rec) = app
+                    .extensions
+                    .templates
+                    .iter()
+                    .find(|t| &t.id == id)
+                    .cloned()
+                {
+                    app.extensions.select_template(&rec);
+                }
+                app.extensions.tab = ExtensionsTab::YamlTemplates;
+            }
+        })
+        .build(cx);
+    let head = row()
+        .key("extensions-installed-detail-head")
+        .w_full()
+        .pad_xy(tk.inset, tk.gap)
         .gap(tk.gap)
         .align(Align::Center)
+        .child(tabs)
+        .child(el().grow(1.0))
+        .child(edit);
+
+    let is_script_shown = matches!(&r.id, Installed::Script(id) if st.selected_script_id.as_deref() == Some(id.as_str()));
+    let body: El<App> = match st.installed_view {
+        InstalledView::Details => {
+            let mut facts = vec![
+                form::row(
+                    cx,
+                    "extensions-installed-name",
+                    size,
+                    "Name",
+                    "",
+                    super::workflows::value(t, r.name.clone()),
+                ),
+                form::row(
+                    cx,
+                    "extensions-installed-type",
+                    size,
+                    "Type",
+                    "",
+                    super::workflows::value(t, r.kind),
+                ),
+            ];
+            if let Some(sev) = &r.severity {
+                facts.push(form::row(
+                    cx,
+                    "extensions-installed-sev",
+                    size,
+                    "Severity",
+                    "",
+                    super::workflows::value(t, capitalized(sev))
+                        .color(super::workflows::tone_ink(t, severity_tone(sev))),
+                ));
+            }
+            facts.push(form::row(
+                cx,
+                "extensions-installed-loaded",
+                size,
+                "Runs",
+                "",
+                super::workflows::value(
+                    t,
+                    match r.enabled {
+                        Some(true) => "In check runs and scans",
+                        Some(false) => "Off",
+                        None => "When you run it from Scripts",
+                    },
+                ),
+            ));
+            facts.push(form::row(
+                cx,
+                "extensions-installed-size",
+                size,
+                "Size",
+                "",
+                ui::text::figure(t, format!("{} B", r.size)),
+            ));
+            facts.push(form::row(
+                cx,
+                "extensions-installed-updated",
+                size,
+                "Updated",
+                "",
+                ui::text::figure(t, stamp(r.updated_at_ms)),
+            ));
+            form::rows(cx, "extensions-installed-facts", facts)
+        }
+        InstalledView::Output => match (&r.id, &st.script_output) {
+            (Installed::Script(_), Some(out)) if is_script_shown && !out.failed => {
+                let version = ui::text_version(&out.output_pretty);
+                ui::code_view(
+                    "extensions-installed-output",
+                    out.output_pretty.clone(),
+                    version,
+                )
+                .build(cx)
+            }
+            (Installed::Check(id), _) => {
+                let n = st
+                    .check_matches
+                    .iter()
+                    .filter(|m| &m.template_id == id)
+                    .count();
+                role::body(
+                    t,
+                    if n == 0 {
+                        "No matches stored. Run it from Check runs.".to_string()
+                    } else {
+                        format!("{n} stored matches; Check runs lists them.")
+                    },
+                )
+                .color(t.colors.text_muted)
+            }
+            _ => role::body(t, "No output yet. Run the script from Scripts.")
+                .color(t.colors.text_muted),
+        },
+        InstalledView::Errors => match (&r.error, &st.script_output) {
+            (Some(err), _) => role::body(t, err.as_str()).color(t.colors.danger),
+            (None, Some(out)) if is_script_shown && out.failed => {
+                role::body(t, out.output_pretty.as_str()).color(t.colors.danger)
+            }
+            _ => role::body(t, "No errors.").color(t.colors.text_muted),
+        },
+    };
+    col()
+        .key("extensions-installed-detail")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .child(head)
         .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(
+                    cx,
+                    "extensions-installed-detail-scroll",
+                    ui::Surface::Island,
+                )
+                .pad_xy(tk.inset, tk.gap)
+                .child(body),
+        )
+}
+
+// ---- Store -------------------------------------------------------------------------------
+
+fn view_store(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.extensions;
+    let ink = grid::Ink::of(t);
+    let q = st.store_query.trim().to_ascii_lowercase();
+    let shown: Vec<&super::tools::LoadedPlugin> = st
+        .store_plugins
+        .iter()
+        .filter(|p| {
+            q.is_empty()
+                || p.name.to_ascii_lowercase().contains(&q)
+                || p.id.to_ascii_lowercase().contains(&q)
+                || p.summary.to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+
+    let search_w = if size == Size::Compact { 180.0 } else { 260.0 };
+    let count = format!("{} of {}", shown.len(), st.store_plugins.len());
+    let bar = ui::toolbar("extensions-store-toolbar", width)
+        .start(Item::new(
+            search_field(
+                cx,
+                "extensions-store-search",
+                "Search the store",
+                &st.store_query,
+                |s, v| {
+                    s.store_query = v;
+                },
+            )
+            .w(search_w),
+            search_w,
+        ))
+        .end(
+            Item::new(
+                role::label(t, count.clone()),
+                ui::text_w(tk.text.label.size, &count),
+            )
+            .fold_info(1, count),
+        )
+        .build(app, cx);
+
+    let (suite_w, ver_w, path_w) = (140.0, 80.0, 96.0);
+    let wide = size != Size::Compact;
+    let mut fixed = vec![ver_w, path_w];
+    if wide {
+        fixed.push(suite_w);
+    }
+    let mut cols: Vec<super::workflows::Column> =
+        vec![("Name", super::workflows::flex_w(width, &fixed), false)];
+    if wide {
+        cols.push(("Suite", suite_w, false));
+    }
+    cols.extend([("Version", ver_w, true), ("On PATH", path_w, false)]);
+
+    let selected = st
+        .store_sel
+        .as_deref()
+        .and_then(|id| shown.iter().copied().find(|p| p.id == id))
+        .or_else(|| shown.first().copied());
+
+    let mut rows = col()
+        .key("extensions-store-list")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "extensions-store-scroll", ui::Surface::Island);
+    if st.store_plugins.is_empty() {
+        rows = rows.child(ui::empty_state(
+            cx,
+            "extensions-store-empty",
+            "The store is empty",
+            Some("Penta lists registry/registry.json here; Refresh reads it again."),
+            Some(
+                ui::button(cx, "extensions-store-reload", "Refresh", Kind::Quiet)
+                    .on_press(|app: &mut App, _| refresh_workspace_data(app))
+                    .build(cx),
+            ),
+        ));
+    } else if shown.is_empty() {
+        rows = rows.child(ui::empty_state(
+            cx,
+            "extensions-store-none",
+            "Nothing matches",
+            Some("Clear the search to list the whole store."),
+            Some(
+                ui::button(cx, "extensions-store-clear", "Clear search", Kind::Quiet)
+                    .on_press(|app: &mut App, _| app.extensions.store_query.clear())
+                    .build(cx),
+            ),
+        ));
+    }
+    for p in &shown {
+        let mut cells = vec![grid::cell(
+            &ink,
+            0,
+            cols[0].1,
+            Some(
+                super::workflows::cell_words(t, p.name.as_str(), ink.strong)
+                    .tooltip(p.summary.clone()),
+            ),
+        )];
+        let mut c = 1;
+        if wide {
+            cells.push(grid::cell(
+                &ink,
+                c,
+                suite_w,
+                Some(super::workflows::cell_words(t, p.suite.as_str(), ink.body)),
+            ));
+            c += 1;
+        }
+        cells.push(grid::cell(
+            &ink,
+            c,
+            ver_w,
+            Some(grid::data(&ink, p.version.clone(), ink.body).text_align(TextAlign::End)),
+        ));
+        cells.push(grid::cell(
+            &ink,
+            c + 1,
+            path_w,
+            Some(if p.installed_on_path {
+                super::workflows::cell_words(t, "Installed", t.colors.success)
+            } else {
+                super::workflows::cell_words(t, "Missing", ink.muted)
+            }),
+        ));
+        let pid = p.id.clone();
+        rows = rows.child(
+            grid::row_of(
+                &ink,
+                selected.is_some_and(|s| s.id == p.id),
+                None,
+                0.0,
+                cells,
+            )
+            .key(format!("extensions-store-row-{}", p.id))
+            .label(p.name.clone())
+            .cursor(Cursor::Pointer)
+            .on_press(move |app: &mut App| app.extensions.store_sel = Some(pid.clone())),
+        );
+    }
+
+    let detail = selected.map(|p| {
+        let install = if p.installed_on_path {
+            format!("{} is on PATH; Tools runs it from Terminal.", p.id)
+        } else {
+            format!(
+                "Install {} with your package manager so `{}` is on PATH, then press Refresh.",
+                p.name, p.id
+            )
+        };
+        col()
+            .key("extensions-store-detail")
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .h(0.0)
+                    .fade_scroll_y(cx, "extensions-store-detail-scroll", ui::Surface::Island)
+                    .pad_xy(tk.inset, tk.block)
+                    .gap(tk.gap)
+                    .child(ui::text::title(t, p.name.as_str()))
+                    .child(role::body(t, p.summary.as_str()).color(t.colors.text_muted))
+                    .child(form::rows(
+                        cx,
+                        "extensions-store-facts",
+                        [
+                            form::stacked(
+                                cx,
+                                "extensions-store-install",
+                                "Install",
+                                "",
+                                role::body(t, install).w_full().min_w(0.0),
+                            ),
+                            form::stacked(
+                                cx,
+                                "extensions-store-caps",
+                                "Capabilities",
+                                "",
+                                role::body(
+                                    t,
+                                    if p.capabilities.is_empty() {
+                                        "—".to_string()
+                                    } else {
+                                        p.capabilities.join(", ")
+                                    },
+                                )
+                                .w_full()
+                                .min_w(0.0),
+                            ),
+                        ],
+                    )),
+            )
+    });
+
+    col()
+        .key("extensions-store-tab")
+        .grow(1.0)
+        .h(0.0)
+        .w_full()
+        .child(bar)
+        .child(ui::divider(t))
+        .child(super::workflows::table_head(
+            cx,
+            "extensions-store-head",
+            &cols,
+        ))
+        .child(table_over_detail(
+            app,
+            cx,
+            "extensions-store-split",
+            size,
+            rows,
+            detail,
+        ))
+}
+
+// ---- Scripts -----------------------------------------------------------------------------
+
+fn view_luau_scripts(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+    let t = cx.theme();
+    let st = &app.extensions;
+    let ink = grid::Ink::of(t);
+
+    let split_at = split(
+        app,
+        "extensions-scripts-split",
+        (width, app.below_toolbar(cx, Pane::Extensions)),
+    )
+    .master(size);
+    let list_w = split_at.layout().first.0;
+    let detail_w = split_at.layout().second.0;
+    let size_w = 72.0;
+    let cols: [super::workflows::Column; 2] = [
+        ("Script", super::workflows::flex_w(list_w, &[size_w]), false),
+        ("Size", size_w, true),
+    ];
+    let mut rows = col()
+        .key("extensions-scripts-list")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "extensions-scripts-left", ui::Surface::Island);
+    if st.scripts.is_empty() {
+        rows = rows.child(note_line(
+            cx,
+            "extensions-scripts-empty",
+            "No saved scripts. Save the one in the editor to keep it.",
+            t.colors.text_muted,
+        ));
+    }
+    for script in &st.scripts {
+        let chosen = st.selected_script_id.as_deref() == Some(script.id.as_str());
+        let script_clone = script.clone();
+        let cells = [
+            grid::cell(
+                &ink,
+                0,
+                cols[0].1,
+                Some(
+                    super::workflows::cell_words(t, script.name.as_str(), ink.strong)
+                        .tooltip(script.name.clone()),
+                ),
+            ),
+            grid::cell(
+                &ink,
+                1,
+                size_w,
+                Some(
+                    grid::data(&ink, format!("{} B", script.source.len()), ink.muted)
+                        .text_align(TextAlign::End),
+                ),
+            ),
+        ];
+        rows = rows.child(
+            grid::row_of(&ink, chosen, None, 0.0, cells)
+                .key(format!("extensions-script-row-{}", script.id))
+                .label(script.name.clone())
+                .cursor(Cursor::Pointer)
+                .on_press(move |app: &mut App| app.extensions.select_script(Some(&script_clone))),
+        );
+    }
+    let master = col()
+        .key("extensions-scripts-master")
+        .child(super::workflows::table_head(
+            cx,
+            "extensions-scripts-head",
+            &cols,
+        ))
+        .child(rows);
+
+    let has_selected = st.selected_script_id.is_some();
+    let mut history_opts = vec!["Sample exchange".to_string()];
+    history_opts.extend(st.history_choices.iter().map(|h| h.label.clone()));
+    let name_w = if size == Size::Wide { 220.0 } else { 160.0 };
+    let msg_w = if size == Size::Wide { 260.0 } else { 180.0 };
+    let bar = ui::toolbar("extensions-script-bar", detail_w)
+        .start(Item::new(
             ui::field(
                 cx,
                 "extensions-script-name",
                 "Script name",
-                app.extensions.script_name.as_str(),
+                st.script_name.as_str(),
             )
             .placeholder("Script name")
             .on_change(|app, _, v| app.extensions.script_name = v)
             .build(cx)
-            .grow(1.0)
-            .min_w(0.0),
-        )
-        .child(
+            .w(name_w),
+            name_w,
+        ))
+        .start(Item::new(
             ui::field(
                 cx,
                 "extensions-script-entry",
-                "Entry fn",
-                app.extensions.script_entry.as_str(),
+                "Entry function",
+                st.script_entry.as_str(),
             )
             .placeholder("run")
             .on_change(|app, _, v| app.extensions.script_entry = v)
             .build(cx)
-            .w(96.0),
+            .w(88.0),
+            88.0,
+        ))
+        .start(
+            Item::new(
+                ui::select("extensions-script-msg", "Message to run on")
+                    .options(history_opts)
+                    .selected(Some(st.script_history_idx))
+                    .open(st.open_menu == Some(OpenMenu::ScriptHistory))
+                    .on_open(|app, open| {
+                        app.extensions.open_menu = open.then_some(OpenMenu::ScriptHistory);
+                    })
+                    .on_choose(|app, idx| {
+                        app.extensions.script_history_idx = idx;
+                        app.extensions.open_menu = None;
+                    })
+                    .max_w(msg_w)
+                    .build(cx),
+                msg_w,
+            )
+            .fold(
+                1,
+                MenuOption::new("Run on the sample message")
+                    .on_press(|app: &mut App, _| app.extensions.script_history_idx = 0),
+            ),
         )
-        .child(
-            ui::button(cx, "extensions-script-save", "Save", Kind::Primary)
-                .disabled(app.extensions.script_name.trim().is_empty())
-                .on_press(|app, _| save_script_action(app, false))
-                .build(cx),
+        .more(
+            MenuOption::new("Duplicate")
+                .disabled(!has_selected)
+                .on_press(|app: &mut App, _| save_script_action(app, true)),
         )
-        .children((size != Size::Compact).then(|| {
-            ui::button(cx, "extensions-script-dup", "Duplicate", Kind::Quiet)
+        .more(
+            MenuOption::new("Delete script")
                 .disabled(!has_selected)
-                .on_press(|app, _| save_script_action(app, true))
-                .build(cx)
-        }))
-        .child(
-            ui::button(cx, "extensions-script-del", "Delete", Kind::Danger)
-                .disabled(!has_selected)
-                .on_press(|app, _| delete_script_action(app))
-                .build(cx),
-        );
+                .on_press(|app: &mut App, _| delete_script_action(app)),
+        )
+        .build(app, cx);
 
     let editor = ui::code_editor(
         cx,
@@ -1389,221 +2294,183 @@ fn view_luau_scripts(app: &App, cx: &Cx, size: Size) -> El<App> {
         CodeEditor::new(
             "extensions-luau-source",
             "Luau script source",
-            app.extensions.script_source.as_str(),
+            st.script_source.as_str(),
         )
         .language("lua")
         .on_change(|app: &mut App, _, next| app.extensions.script_source = next),
     );
 
-    let mut history_opts = vec!["Sample exchange (GET /api/invoices/101)".to_string()];
-    history_opts.extend(
-        app.extensions
-            .history_choices
-            .iter()
-            .map(|h| h.label.clone()),
-    );
-
-    let run_bar = row()
-        .key("extensions-script-runbar")
-        .shrink(0.0)
-        .w_full()
-        .pad_xy(tk.inset, space::SM)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(role::label(t, "Message"))
-        .child(
-            ui::select("extensions-script-msg", "Target exchange")
-                .options(history_opts)
-                .selected(Some(app.extensions.script_history_idx))
-                .open(app.extensions.open_menu == Some(OpenMenu::ScriptHistory))
-                .on_open(|app, open| {
-                    app.extensions.open_menu = open.then_some(OpenMenu::ScriptHistory);
-                })
-                .on_choose(|app, idx| app.extensions.script_history_idx = idx)
-                .max_w(if size == Size::Compact { 180.0 } else { 360.0 })
-                .build(cx),
-        )
-        .child(el().grow(1.0))
-        .child(
-            ui::button(
+    let (out_title, out_body): (String, El<App>) = match &st.script_output {
+        _ if st.script_running => (
+            "Output".to_string(),
+            note_line(
                 cx,
-                "extensions-script-run",
-                if app.extensions.script_running {
-                    "Running…"
-                } else {
-                    "Run Script"
-                },
-                Kind::Quiet,
+                "extensions-script-out-busy",
+                "Running…",
+                t.colors.text_muted,
+            ),
+        ),
+        Some(out) if out.failed => (
+            format!("Error after {} ms", out.duration_ms),
+            note_line(
+                cx,
+                "extensions-script-out-err",
+                out.output_pretty.clone(),
+                t.colors.danger,
+            ),
+        ),
+        Some(out) => {
+            let version = ui::text_version(&out.output_pretty);
+            (
+                format!("Output in {} ms", out.duration_ms),
+                col()
+                    .key("extensions-script-out-ok")
+                    .w_full()
+                    .grow(1.0)
+                    .h(0.0)
+                    .child(
+                        ui::code_view(
+                            "extensions-script-result",
+                            out.output_pretty.clone(),
+                            version,
+                        )
+                        .build(cx),
+                    ),
             )
-            .icon(Builtin::Play)
-            .disabled(app.extensions.script_running)
-            .on_press(|app, _| run_script_action(app))
-            .build(cx),
+        }
+        None => (
+            "Output".to_string(),
+            note_line(
+                cx,
+                "extensions-script-out-idle",
+                "Run shows what the script returns. Scripts run sandboxed, with no file or network access.",
+                t.colors.text_muted,
+            ),
+        ),
+    };
+    let output = col()
+        .key("extensions-script-output")
+        .w_full()
+        .h_full()
+        .child(ui::section_header(
+            cx,
+            "extensions-script-out-head",
+            &out_title,
+            [],
+        ))
+        .child(out_body);
+
+    let detail = col()
+        .key("extensions-scripts-right")
+        .child(bar)
+        .child(ui::divider(t))
+        .child(
+            split(app, "extensions-script-out-split", split_at.layout().second)
+                .axis(ui::Axis::Vertical)
+                .initial(0.65)
+                .build(cx, col().child(editor), output, |s| {
+                    s.extensions.splits.at("extensions-script-out-split")
+                })
+                .grow(1.0)
+                .h(0.0),
         );
 
-    let output_panel = match &app.extensions.script_output {
-        Some(out) if out.failed => col()
-            .key("extensions-script-out-err")
-            .shrink(0.0)
-            .w_full()
-            .pad_xy(tk.inset, space::SM)
-            .child(
-                Banner::callout(
-                    "extensions-script-err-banner",
-                    Tone::Danger,
-                    out.output_pretty.clone(),
-                )
-                .title(format!("Script error ({} ms)", out.duration_ms))
-                .build(cx),
-            ),
-        Some(out) => col()
-            .key("extensions-script-out-ok")
-            .shrink(0.0)
-            .w_full()
-            .h(180.0)
-            .child(ui::section_header(
-                cx,
-                "extensions-script-out-head",
-                "Script Result",
-                [ui::tag(cx, format!("{} ms", out.duration_ms), Tone::Success)],
-            ))
-            .child(ui::code_editor(
-                cx,
-                "extensions-script-result",
-                CodeEditor::new(
-                    "extensions-script-result-ed",
-                    "JSON Output",
-                    out.output_pretty.as_str(),
-                )
-                .language("json")
-                .read_only(true),
-            )),
-        None => col()
-            .key("extensions-script-out-idle")
-            .shrink(0.0)
-            .w_full()
-            .align(Align::Start)
-            .pad_xy(tk.inset, space::SM)
-            .child(
-                role::body(
-                    t,
-                    "Output appears here. Scripts run sandboxed (no OS/network access) with a hard instruction budget.",
-                )
-                .color(t.colors.text_muted),
-            ),
-    };
-
-    let right_pane = col()
-        .key("extensions-scripts-right")
+    col()
+        .key("extensions-luau-tab")
         .grow(1.0)
-        .child(name_bar)
-        .child(ui::divider(t))
-        .child(editor)
-        .child(ui::divider(t))
-        .child(run_bar)
-        .child(ui::divider(t))
-        .child(output_panel);
-    let right_pane = if size == Size::Compact {
-        right_pane.h(0.0).w_full()
-    } else {
-        right_pane.w(0.0).min_w(0.0).h_full()
-    };
-
-    if size == Size::Compact {
-        col()
-            .key("extensions-luau-tab")
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .child(left_pane)
-            .child(ui::divider(t))
-            .child(right_pane)
-    } else {
-        row()
-            .key("extensions-luau-tab")
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .child(left_pane)
-            .child(ui::vdivider(t))
-            .child(right_pane)
-    }
+        .h(0.0)
+        .w_full()
+        .child(
+            split_at
+                .build(cx, master, detail, |s| {
+                    s.extensions.splits.at("extensions-scripts-split")
+                })
+                .grow(1.0)
+                .h(0.0),
+        )
 }
 
-// ---- Sub-tab 2: YAML Templates -----------------------------------------------------------
+// ---- Checks ------------------------------------------------------------------------------
 
-fn view_yaml_templates(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn view_yaml_templates(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
+    let st = &app.extensions;
+    let ink = grid::Ink::of(t);
 
-    // Left list of saved audit templates
-    let mut list_col = col().key("extensions-tpl-list").w_full();
-    list_col = list_col.child(ui::section_header(
-        cx,
-        "extensions-tpl-list-head",
-        "YAML Checks",
-        [ui::tag(
+    let split_at = split(
+        app,
+        "extensions-tpl-split",
+        (width, app.below_toolbar(cx, Pane::Extensions)),
+    )
+    .master(size);
+    let list_w = split_at.layout().first.0;
+    let (mode_w, sev_w, del_w) = (72.0, 76.0, tk.control_h + 2.0 * tk.gap);
+    let cols: [super::workflows::Column; 4] = [
+        (
+            "Check",
+            super::workflows::flex_w(list_w, &[mode_w, sev_w, del_w]),
+            false,
+        ),
+        ("Mode", mode_w, false),
+        ("Severity", sev_w, false),
+        ("", del_w, false),
+    ];
+    let mut rows = col()
+        .key("extensions-tpl-list")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "extensions-tpl-left", ui::Surface::Island);
+    if st.templates.is_empty() {
+        rows = rows.child(note_line(
             cx,
-            format!("{} saved", app.extensions.templates.len()),
-            Tone::Neutral,
-        )],
-    ));
-
-    if app.extensions.templates.is_empty() {
-        list_col = list_col.child(
-            col()
-                .w_full()
-                .align(Align::Start)
-                .pad_xy(tk.inset, tk.block)
-                .child(
-                    role::body(t, "No YAML templates saved yet. Load a sample and save.")
-                        .color(t.colors.text_muted),
+            "extensions-tpl-empty",
+            "No saved checks. Save the one in the editor to keep it.",
+            t.colors.text_muted,
+        ));
+    }
+    for tpl in &st.templates {
+        let chosen = st.selected_template_id.as_deref() == Some(tpl.id.as_str());
+        let is_active = parse_yaml_template(&tpl.yaml_text)
+            .ok()
+            .is_some_and(|p| p.active.is_some());
+        let (tpl_click, tpl_del) = (tpl.clone(), tpl.id.clone());
+        let cells = [
+            grid::cell(
+                &ink,
+                0,
+                cols[0].1,
+                Some(
+                    super::workflows::cell_words(t, tpl.name.as_str(), ink.strong)
+                        .tooltip(tpl.id.clone()),
                 ),
-        );
-    } else {
-        for tpl in &app.extensions.templates {
-            let selected = app.extensions.selected_template_id.as_deref() == Some(tpl.id.as_str());
-            let is_active = parse_yaml_template(&tpl.yaml_text)
-                .ok()
-                .is_some_and(|p| p.active.is_some());
-            let tpl_click = tpl.clone();
-            let tpl_del = tpl.id.clone();
-
-            let mut item = row()
-                .key(format!("extensions-tpl-row-{}", tpl.id))
-                .role(Role::ListItem)
-                .w_full()
-                .h(tk.row_h + space::XS)
-                .pad_xy(tk.inset, 0.0)
-                .gap(space::SM)
-                .align(Align::Center)
-                .hover_fill(if selected {
-                    ui::color::selection(t)
-                } else {
-                    ui::color::hover(t)
-                })
-                .on_press(move |app: &mut App| app.extensions.select_template(&tpl_click))
-                .child(
-                    role::body_strong(t, tpl.name.clone())
-                        .tooltip(tpl.name.clone())
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .child(ui::tag(
-                    cx,
+            ),
+            grid::cell(
+                &ink,
+                1,
+                mode_w,
+                Some(super::workflows::cell_words(
+                    t,
                     if is_active { "Active" } else { "Passive" },
-                    if is_active {
-                        Tone::Accent
-                    } else {
-                        Tone::Neutral
-                    },
-                ))
-                .child(ui::tag(
-                    cx,
-                    tpl.severity.clone(),
-                    severity_tone(&tpl.severity),
-                ))
-                .child(
+                    ink.body,
+                )),
+            ),
+            grid::cell(
+                &ink,
+                2,
+                sev_w,
+                Some(super::workflows::cell_words(
+                    t,
+                    capitalized(&tpl.severity),
+                    super::workflows::tone_ink(t, severity_tone(&tpl.severity)),
+                )),
+            ),
+            grid::cell(
+                &ink,
+                3,
+                del_w,
+                Some(
                     ui::icon_button(
                         cx,
                         &format!("extensions-tpl-del-{}", tpl.id),
@@ -1611,785 +2478,845 @@ fn view_yaml_templates(app: &App, cx: &Cx, size: Size) -> El<App> {
                         Builtin::Trash,
                     )
                     .on_press(move |app, _| delete_yaml_template_action(app, tpl_del.clone()))
-                    .build(cx),
-                );
-            if selected {
-                item = item.fill(ui::color::selection(t));
-            }
-            list_col = list_col.child(item).child(ui::divider(t));
-        }
-    }
-
-    let left_pane = if size == Size::Compact {
-        col()
-            .key("extensions-tpl-left")
-            .w_full()
-            .h(160.0)
-            .scroll_y()
-            .child(list_col)
-    } else {
-        col()
-            .key("extensions-tpl-left")
-            .w(290.0)
-            .shrink(0.0)
-            .h_full()
-            .scroll_y()
-            .child(list_col)
-    };
-
-    // Right YAML editor with live validation
-    let action_bar = wrap_row()
-        .key("extensions-tpl-actions")
-        .shrink(0.0)
-        .w_full()
-        .pad_xy(tk.inset, space::SM)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::button(
-                cx,
-                "extensions-tpl-sample-passive",
-                "Load Sample Passive",
-                Kind::Quiet,
-            )
-            .on_press(|app, _| {
-                app.extensions.selected_template_id = None;
-                app.extensions.yaml_enabled = true;
-                app.extensions
-                    .set_yaml_draft(sample_audit_template_yaml().to_string());
-            })
-            .build(cx),
-        )
-        .child(
-            ui::button(
-                cx,
-                "extensions-tpl-sample-active",
-                "Load Sample Active",
-                Kind::Quiet,
-            )
-            .on_press(|app, _| {
-                app.extensions.selected_template_id = None;
-                app.extensions.yaml_enabled = true;
-                app.extensions
-                    .set_yaml_draft(sample_active_template_yaml().to_string());
-            })
-            .build(cx),
-        )
-        .child(
-            Checkbox::new("extensions-tpl-enabled", "Enabled")
-                .state(app.extensions.yaml_enabled)
-                .on_change(|app: &mut App, _, c| app.extensions.yaml_enabled = c.is_on())
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "extensions-tpl-save", "Save", Kind::Primary)
-                .disabled(app.extensions.yaml_validation.is_err())
-                .on_press(|app, _| save_yaml_template_action(app))
-                .build(cx),
+                    .build(cx)
+                    .tooltip("Delete"),
+                ),
+            ),
+        ];
+        rows = rows.child(
+            grid::row_of(&ink, chosen, None, 0.0, cells)
+                .key(format!("extensions-tpl-row-{}", tpl.id))
+                .label(tpl.name.clone())
+                .cursor(Cursor::Pointer)
+                .on_press(move |app: &mut App| app.extensions.select_template(&tpl_click)),
         );
+    }
+    let master = col()
+        .key("extensions-tpl-master")
+        .child(super::workflows::table_head(
+            cx,
+            "extensions-tpl-head",
+            &cols,
+        ))
+        .child(rows);
 
-    let validation_banner = match &app.extensions.yaml_validation {
-        Ok(parsed) => {
-            let mode = if parsed.active.is_some() {
-                "Active (runs in scans & bench)"
-            } else {
-                "Passive (runs offline over history)"
-            };
-            let summary = format!(
-                "id: {} — name: {} — severity: {} — {}",
-                parsed.id, parsed.name, parsed.severity, mode
-            );
-            col()
-                .key("extensions-yaml-valid")
-                .shrink(0.0)
-                .w_full()
-                .align(Align::Start)
-                .pad_xy(tk.inset, space::SM)
-                .gap(space::XS)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(space::SM)
-                        .align(Align::Center)
-                        .child(ui::tag(cx, "YAML valid", Tone::Success))
-                        .child(
-                            role::data_muted(t, parsed.id.as_str())
-                                .min_w(0.0)
-                                .tooltip(parsed.id.clone()),
-                        ),
-                )
-                .child(role::body(t, summary).color(t.colors.text_muted))
-        }
-        Err(err) => col()
-            .key("extensions-yaml-invalid")
-            .shrink(0.0)
-            .w_full()
-            .align(Align::Start)
-            .pad_xy(tk.inset, space::SM)
-            .gap(space::XS)
-            .child(ui::tag(cx, "YAML syntax / schema error", Tone::Danger))
-            .child(role::body(t, err.as_str()).color(t.colors.danger)),
+    let detail_w = split_at.layout().second.0;
+    let (passive_l, active_l) = ("Passive sample", "Active sample");
+    let on_l = "Enabled";
+    let bar = ui::toolbar("extensions-tpl-actions", detail_w)
+        .start(
+            Item::new(
+                ui::button(cx, "extensions-tpl-sample-passive", passive_l, Kind::Quiet)
+                    .on_press(|app, _| new_check(app))
+                    .build(cx),
+                ui::control_w(cx.theme(), passive_l, false),
+            )
+            .fold(
+                2,
+                MenuOption::new(passive_l).on_press(|app: &mut App, _| new_check(app)),
+            ),
+        )
+        .start(
+            Item::new(
+                ui::button(cx, "extensions-tpl-sample-active", active_l, Kind::Quiet)
+                    .on_press(|app, _| {
+                        app.extensions.selected_template_id = None;
+                        app.extensions.yaml_enabled = true;
+                        app.extensions
+                            .set_yaml_draft(sample_active_template_yaml().to_string());
+                    })
+                    .build(cx),
+                ui::control_w(cx.theme(), active_l, false),
+            )
+            .fold(
+                1,
+                MenuOption::new(active_l).on_press(|app: &mut App, _| {
+                    app.extensions.selected_template_id = None;
+                    app.extensions.yaml_enabled = true;
+                    app.extensions
+                        .set_yaml_draft(sample_active_template_yaml().to_string());
+                }),
+            ),
+        )
+        .end(Item::new(
+            Switch::new("extensions-tpl-enabled", on_l)
+                .on(st.yaml_enabled)
+                .on_change(|app: &mut App, _, v| app.extensions.yaml_enabled = v)
+                .build(cx),
+            ui::text_w(tk.text.body.size, on_l) + 2.0 * tk.control_h,
+        ))
+        .build(app, cx);
+
+    let validation = match &st.yaml_validation {
+        Ok(parsed) => note_line(
+            cx,
+            "extensions-yaml-valid",
+            format!(
+                "Valid. {} check {}, severity {}; {}.",
+                if parsed.active.is_some() {
+                    "Active"
+                } else {
+                    "Passive"
+                },
+                parsed.id,
+                parsed.severity,
+                if parsed.active.is_some() {
+                    "it runs in scans and the bench"
+                } else {
+                    "it runs over History without sending anything"
+                }
+            ),
+            t.colors.text_muted,
+        ),
+        Err(err) => note_line(cx, "extensions-yaml-invalid", err.clone(), t.colors.danger),
     };
 
-    let yaml_editor = ui::code_editor(
+    let editor = ui::code_editor(
         cx,
         "extensions-yaml-ed",
         CodeEditor::new(
             "extensions-yaml-source",
-            "YAML Check Template",
-            app.extensions.yaml_draft.as_str(),
+            "YAML check",
+            st.yaml_draft.as_str(),
         )
         .language("yaml")
         .on_change(|app: &mut App, _, next| app.extensions.set_yaml_draft(next)),
     );
 
-    let right_pane = col()
+    let detail = col()
         .key("extensions-tpl-right")
-        .grow(1.0)
-        .child(action_bar)
-        .child(validation_banner)
+        .child(bar)
         .child(ui::divider(t))
-        .child(yaml_editor);
-    let right_pane = if size == Size::Compact {
-        right_pane.h(0.0).w_full()
-    } else {
-        right_pane.w(0.0).min_w(0.0).h_full()
-    };
+        .child(validation)
+        .child(ui::divider(t))
+        .child(col().w_full().grow(1.0).h(0.0).child(editor));
 
-    if size == Size::Compact {
-        col()
-            .key("extensions-yaml-tab")
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .child(left_pane)
-            .child(ui::divider(t))
-            .child(right_pane)
-    } else {
-        row()
-            .key("extensions-yaml-tab")
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .child(left_pane)
-            .child(ui::vdivider(t))
-            .child(right_pane)
-    }
+    col()
+        .key("extensions-yaml-tab")
+        .grow(1.0)
+        .h(0.0)
+        .w_full()
+        .child(
+            split_at
+                .build(cx, master, detail, |s| {
+                    s.extensions.splits.at("extensions-tpl-split")
+                })
+                .grow(1.0)
+                .h(0.0),
+        )
 }
 
-// ---- Sub-tab 3: Check Runs ---------------------------------------------------------------
+// ---- Check runs --------------------------------------------------------------------------
 
-fn view_check_runs(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
+    let st = &app.extensions;
+    let ink = grid::Ink::of(t);
 
-    // Config panel (templates, hosts, limit, Run / Stop)
-    let mut cfg_col = col()
+    let passive: Vec<&AuditTemplateRecord> = st
+        .passive_templates()
+        .into_iter()
+        .filter(|t| t.enabled)
+        .collect();
+    let checks: El<App> = if passive.is_empty() {
+        col()
+            .w_full()
+            .gap(tk.gap)
+            .child(role::body(t, "No passive check is on.").color(t.colors.text_muted))
+            .child(
+                ui::button(cx, "extensions-runs-new-check", "New check", Kind::Quiet)
+                    .on_press(|app: &mut App, _| new_check(app))
+                    .build(cx),
+            )
+    } else {
+        let ids: Vec<String> = passive.iter().map(|t| t.id.clone()).collect();
+        let ids_all = ids.clone();
+        let mut list = ui::option_list("extensions-run-tpls", "Passive checks");
+        for tpl in &passive {
+            list = list.option(
+                format!("extensions-run-tpl-{}", tpl.id),
+                tpl.name.as_str(),
+                capitalized(&tpl.severity),
+                st.chosen_templates.contains(&tpl.id),
+            );
+        }
+        list.on_toggle(move |app: &mut App, _, i, on| {
+            let Some(id) = ids.get(i).cloned() else {
+                return;
+            };
+            if on {
+                app.extensions.chosen_templates.insert(id);
+            } else {
+                app.extensions.chosen_templates.remove(&id);
+            }
+        })
+        .on_all(move |app: &mut App, _, all| {
+            app.extensions.chosen_templates = if all {
+                ids_all.iter().cloned().collect()
+            } else {
+                BTreeSet::new()
+            };
+        })
+        .build(cx)
+    };
+
+    let hosts: El<App> = if st.hosts.is_empty() {
+        role::body(
+            t,
+            "No hosts captured yet; every stored exchange is checked.",
+        )
+        .color(t.colors.text_muted)
+    } else {
+        let mut list = ui::option_list("extensions-run-hosts", "Hosts");
+        for host in &st.hosts {
+            list = list.option(
+                format!("extensions-run-host-{host}"),
+                host.as_str(),
+                "",
+                st.chosen_hosts.contains(host),
+            );
+        }
+        list.on_toggle(|app: &mut App, _, i, on| {
+            let Some(host) = app.extensions.hosts.get(i).cloned() else {
+                return;
+            };
+            if on {
+                app.extensions.chosen_hosts.insert(host);
+            } else {
+                app.extensions.chosen_hosts.remove(&host);
+            }
+        })
+        .on_all(|app: &mut App, _, all| {
+            app.extensions.chosen_hosts = if all {
+                app.extensions.hosts.iter().cloned().collect()
+            } else {
+                BTreeSet::new()
+            };
+        })
+        .build(cx)
+    };
+
+    let split_at = split(
+        app,
+        "extensions-runs-split",
+        (width, app.below_toolbar(cx, Pane::Extensions)),
+    )
+    .master(size);
+    let config = col()
         .key("extensions-runs-cfg")
         .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
-
-    let mut tpl_box = col().w_full().align(Align::Start).gap(space::XS);
-    tpl_box = tpl_box.child(role::body_strong(t, "Passive YAML Templates"));
-    let passive = app.extensions.passive_templates();
-    if passive.is_empty() {
-        tpl_box = tpl_box.child(
-            role::body(
-                t,
-                "No passive templates saved. Create one under YAML Templates.",
-            )
-            .color(t.colors.text_muted),
-        );
-    } else {
-        for tpl in passive {
-            let checked = app.extensions.chosen_templates.contains(&tpl.id);
-            let id_cb = tpl.id.clone();
-            tpl_box = tpl_box.child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(
-                        Checkbox::new(format!("extensions-run-tpl-{}", tpl.id), tpl.name.as_str())
-                            .state(checked)
-                            .on_change(move |app: &mut App, _, c| {
-                                if c.is_on() {
-                                    app.extensions.chosen_templates.insert(id_cb.clone());
-                                } else {
-                                    app.extensions.chosen_templates.remove(&id_cb);
-                                }
-                            })
-                            .build(cx),
-                    )
-                    .child(el().grow(1.0))
-                    .child(ui::tag(
-                        cx,
-                        tpl.severity.clone(),
-                        severity_tone(&tpl.severity),
-                    )),
-            );
-        }
-    }
-
-    let mut host_box = col().w_full().gap(space::XS);
-    host_box = host_box.child(role::body_strong(t, "Hosts (none selected = all)"));
-    if app.extensions.hosts.is_empty() {
-        host_box = host_box.child(role::caption(t, "No captured traffic hosts yet."));
-    } else {
-        for host in &app.extensions.hosts {
-            let checked = app.extensions.chosen_hosts.contains(host);
-            let h_cb = host.clone();
-            host_box = host_box.child(
-                Checkbox::new(format!("extensions-run-host-{host}"), host.as_str())
-                    .state(checked)
-                    .on_change(move |app: &mut App, _, c| {
-                        if c.is_on() {
-                            app.extensions.chosen_hosts.insert(h_cb.clone());
-                        } else {
-                            app.extensions.chosen_hosts.remove(&h_cb);
-                        }
-                    })
-                    .build(cx),
-            );
-        }
-    }
-
-    let run_controls = row()
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::field(
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "extensions-runs-left", ui::Surface::Island)
+        .pad_xy(tk.inset, tk.inset)
+        .gap(space::XL)
+        .child(form::section(
+            cx,
+            "extensions-runs-checks",
+            "Checks",
+            None,
+            [checks],
+        ))
+        .child(form::section(
+            cx,
+            "extensions-runs-hosts",
+            "Hosts",
+            Some("With none chosen, every host is checked."),
+            [hosts],
+        ))
+        .child(form::section(
+            cx,
+            "extensions-runs-limits",
+            "Run",
+            Some("Checks stored responses; nothing is sent."),
+            [form::stacked(
                 cx,
-                "extensions-run-limit",
+                "extensions-run-limit-row",
                 "Max exchanges",
-                app.extensions.check_limit_text.as_str(),
-            )
-            .placeholder("1000")
-            .on_change(|app, _, v| app.extensions.check_limit_text = v)
-            .build(cx)
-            .w(110.0),
-        )
-        .child(
-            ui::button(
-                cx,
-                "extensions-run-start",
-                if app.extensions.check_running {
-                    "Running…"
-                } else {
-                    "Run over History"
-                },
-                Kind::Primary,
-            )
-            .icon(Builtin::Play)
-            .disabled(app.extensions.check_running || app.extensions.chosen_templates.is_empty())
-            .on_press(|app, _| start_check_run_action(app))
-            .build(cx),
-        )
-        .children(app.extensions.check_running.then(|| {
-            ui::button(cx, "extensions-run-stop", "Stop", Kind::Danger)
-                .on_press(|app, _| stop_check_run_action(app))
-                .build(cx)
-        }));
-
-    cfg_col = cfg_col
-        .child(tpl_box)
-        .child(ui::divider(t))
-        .child(host_box)
-        .child(ui::divider(t))
-        .child(run_controls)
-        .child(
-            col().w_full().align(Align::Start).child(
-                role::body(
-                    t,
-                    "Evaluates stored responses offline — zero network traffic is sent.",
+                "",
+                ui::field(
+                    cx,
+                    "extensions-run-limit",
+                    "Max exchanges",
+                    st.check_limit_text.as_str(),
                 )
-                .color(t.colors.text_muted),
-            ),
-        );
+                .placeholder("1000")
+                .on_change(|app, _, v| app.extensions.check_limit_text = v)
+                .build(cx)
+                .w(120.0),
+            )],
+        ));
+    let master = col().key("extensions-runs-master").child(config);
 
-    let left_pane = if size == Size::Compact {
-        col()
-            .key("extensions-runs-left")
-            .w_full()
-            .h(220.0)
-            .scroll_y()
-            .child(cfg_col)
+    let detail_w = split_at.layout().second.0;
+    let summary = if st.check_running {
+        "Running…".to_string()
     } else {
-        col()
-            .key("extensions-runs-left")
-            .w(300.0)
-            .shrink(0.0)
-            .h_full()
-            .scroll_y()
-            .child(cfg_col)
+        match &st.last_run_outcome {
+            Some(o) if o.stopped => {
+                format!("Stopped after {} exchanges, {} matched.", o.done, o.matched)
+            }
+            Some(o) => format!("Checked {} exchanges, {} matched.", o.done, o.matched),
+            None => format!("{} stored matches.", st.check_matches.len()),
+        }
     };
 
-    // Right matches view
-    let mut header_trailing = Vec::new();
-    if let Some(ref outcome) = app.extensions.last_run_outcome {
-        header_trailing.push(ui::tag(
-            cx,
-            format!("{} checked · {} matched", outcome.done, outcome.matched),
-            Tone::Accent,
-        ));
-    }
-    header_trailing.push(
-        ui::button(cx, "extensions-runs-clear", "Clear Results", Kind::Danger)
-            .disabled(app.extensions.check_matches.is_empty())
-            .on_press(|app, _| clear_check_results_action(app))
-            .build(cx),
-    );
-
-    let matches_head = ui::section_header(
-        cx,
-        "extensions-runs-matches-head",
-        "Matched Findings",
-        header_trailing,
-    );
-
-    let mut matches_list = col().key("extensions-runs-matches").w_full();
-    if app.extensions.check_matches.is_empty() {
-        matches_list = matches_list.child(ui::empty_state(
+    let (id_w, sev_w, status_w, check_w) = (88.0, 80.0, 72.0, 180.0);
+    let cols: [super::workflows::Column; 5] = [
+        ("Exchange", id_w, true),
+        ("Check", check_w, false),
+        ("Severity", sev_w, false),
+        ("Status", status_w, true),
+        (
+            "Request",
+            super::workflows::flex_w(detail_w, &[id_w, check_w, sev_w, status_w]),
+            false,
+        ),
+    ];
+    let mut rows = col()
+        .key("extensions-runs-matches")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "extensions-matches-scroll", ui::Surface::Island);
+    if st.check_matches.is_empty() {
+        rows = rows.child(ui::empty_state(
             cx,
             "extensions-runs-empty",
-            "No check matches yet",
-            Some("Pick one or more passive YAML templates on the left and click Run over History."),
-            None,
-        ));
-    } else {
-        for (idx, m) in app.extensions.check_matches.iter().rev().enumerate() {
-            let req_str = format!("{} {}{}", m.method, m.host, m.path);
-            let ev_str = m.evidence.clone();
-            matches_list = matches_list
-                .child(
-                    col()
-                        .key(format!("extensions-match-{}-{idx}", m.traffic_id))
-                        .w_full()
-                        .pad_xy(tk.inset, space::SM)
-                        .gap(space::XS)
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(tk.gap)
-                                .align(Align::Center)
-                                .child(role::data_muted(t, format!("#{}", m.traffic_id)))
-                                .child(
-                                    role::body_strong(t, m.template_name.clone())
-                                        .tooltip(m.template_id.clone())
-                                        .min_w(0.0),
-                                )
-                                .child(ui::tag(cx, m.severity.clone(), severity_tone(&m.severity)))
-                                .child(ui::tag(
-                                    cx,
-                                    format!("HTTP {}", m.status_code),
-                                    Tone::Neutral,
-                                ))
-                                .child(
-                                    role::data(t, req_str.clone())
-                                        .tooltip(req_str)
-                                        .min_w(0.0)
-                                        .grow(1.0),
-                                ),
-                        )
-                        .child(
-                            role::caption(t, ev_str.clone())
-                                .tooltip(ev_str)
-                                .min_w(0.0)
-                                .w_full(),
-                        ),
+            "No matches yet",
+            Some("Choose checks and run them over History."),
+            Some(
+                ui::button(
+                    cx,
+                    "extensions-runs-start-empty",
+                    "Run over History",
+                    Kind::Quiet,
                 )
-                .child(ui::divider(t));
-        }
+                .icon(Builtin::Play)
+                .disabled(st.check_running || st.chosen_templates.is_empty())
+                .on_press(|app: &mut App, _| start_check_run_action(app))
+                .build(cx),
+            ),
+        ));
     }
-
-    let right_pane = col()
-        .key("extensions-runs-right")
-        .grow(1.0)
-        .child(matches_head)
-        .child(
-            col()
-                .grow(1.0)
-                .h(0.0)
-                .w_full()
-                .scroll_y()
-                .child(matches_list),
+    let chosen = st.match_sel.filter(|i| *i < st.check_matches.len());
+    for (idx, m) in st.check_matches.iter().enumerate().rev() {
+        let req = format!("{} {}{}", m.method, m.host, m.path);
+        let cells = [
+            grid::cell(
+                &ink,
+                0,
+                id_w,
+                Some(
+                    grid::data(&ink, format!("#{}", m.traffic_id), ink.muted)
+                        .text_align(TextAlign::End),
+                ),
+            ),
+            grid::cell(
+                &ink,
+                1,
+                check_w,
+                Some(
+                    super::workflows::cell_words(t, m.template_name.as_str(), ink.strong)
+                        .tooltip(m.template_id.clone()),
+                ),
+            ),
+            grid::cell(
+                &ink,
+                2,
+                sev_w,
+                Some(super::workflows::cell_words(
+                    t,
+                    capitalized(&m.severity),
+                    super::workflows::tone_ink(t, severity_tone(&m.severity)),
+                )),
+            ),
+            grid::cell(
+                &ink,
+                3,
+                status_w,
+                Some(
+                    grid::data(&ink, m.status_code.to_string(), ink.body)
+                        .text_align(TextAlign::End),
+                ),
+            ),
+            grid::cell(
+                &ink,
+                4,
+                cols[4].1,
+                Some(grid::data(&ink, req.clone(), ink.body).tooltip(req)),
+            ),
+        ];
+        rows = rows.child(
+            grid::row_of(&ink, chosen == Some(idx), None, 0.0, cells)
+                .key(format!("extensions-match-{}-{idx}", m.traffic_id))
+                .label(m.template_name.clone())
+                .cursor(Cursor::Pointer)
+                .on_press(move |app: &mut App| app.extensions.match_sel = Some(idx)),
         );
-    let right_pane = if size == Size::Compact {
-        right_pane.h(0.0).w_full()
-    } else {
-        right_pane.w(0.0).min_w(0.0).h_full()
-    };
-
-    if size == Size::Compact {
-        col()
-            .key("extensions-runs-tab")
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .child(left_pane)
-            .child(ui::divider(t))
-            .child(right_pane)
-    } else {
-        row()
-            .key("extensions-runs-tab")
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .child(left_pane)
-            .child(ui::vdivider(t))
-            .child(right_pane)
     }
+    let evidence = chosen.and_then(|i| st.check_matches.get(i)).map(|m| {
+        col()
+            .key("extensions-match-detail")
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .h(0.0)
+                    .fade_scroll_y(cx, "extensions-match-detail-scroll", ui::Surface::Island)
+                    .pad_xy(tk.inset, tk.block)
+                    .gap(tk.gap)
+                    .child(ui::text::title(t, m.template_name.as_str()))
+                    .child(role::data(t, format!("{} {}{}", m.method, m.host, m.path)))
+                    .child(role::body(t, m.evidence.as_str())),
+            )
+    });
+
+    let detail = col()
+        .key("extensions-runs-right")
+        .child(note_line(
+            cx,
+            "extensions-runs-summary",
+            summary,
+            t.colors.text_muted,
+        ))
+        .child(ui::divider(t))
+        .child(super::workflows::table_head(
+            cx,
+            "extensions-runs-head",
+            &cols,
+        ))
+        .child(match evidence {
+            Some(evidence) => split(app, "extensions-match-split", split_at.layout().second)
+                .axis(ui::Axis::Vertical)
+                .initial(0.6)
+                .build(cx, col().child(rows), evidence, |s| {
+                    s.extensions.splits.at("extensions-match-split")
+                })
+                .grow(1.0)
+                .h(0.0),
+            None => rows,
+        });
+
+    col()
+        .key("extensions-runs-tab")
+        .grow(1.0)
+        .h(0.0)
+        .w_full()
+        .child(
+            split_at
+                .build(cx, master, detail, |s| {
+                    s.extensions.splits.at("extensions-runs-split")
+                })
+                .grow(1.0)
+                .h(0.0),
+        )
 }
 
-// ---- Sub-tab 4: Active Check Bench -------------------------------------------------------
+// ---- Check bench -------------------------------------------------------------------------
 
-fn view_active_bench(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
+    let st = &app.extensions;
+    let ink = grid::Ink::of(t);
 
-    let active_tpls: Vec<(String, String)> = app
-        .extensions
+    let active: Vec<(String, String)> = st
         .active_templates()
         .into_iter()
         .map(|tpl| (tpl.name.clone(), tpl.yaml_text.clone()))
         .collect();
-    let active_names: Vec<String> = active_tpls.iter().map(|(n, _)| n.clone()).collect();
-    let active_yamls: Vec<String> = active_tpls.iter().map(|(_, y)| y.clone()).collect();
-
-    let tpl_picker = (!active_names.is_empty()).then(|| {
-        ui::select("extensions-bench-tpl", "Saved active template")
-            .options(active_names)
-            .open(app.extensions.open_menu == Some(OpenMenu::BenchTemplate))
-            .on_open(|app, open| {
-                app.extensions.open_menu = open.then_some(OpenMenu::BenchTemplate);
-            })
-            .on_choose(move |app, idx| {
-                if let Some(yaml) = active_yamls.get(idx) {
-                    app.extensions.bench_yaml = yaml.clone();
-                    app.extensions.bench_error = None;
-                }
-            })
-            .max_w(210.0)
-            .build(cx)
-    });
-
-    let hist_labels: Vec<String> = app
-        .extensions
-        .history_choices
-        .iter()
-        .map(|h| h.label.clone())
-        .collect();
-    let hist_seeds: Vec<(String, String)> = app
-        .extensions
+    let active_names: Vec<String> = active.iter().map(|(n, _)| n.clone()).collect();
+    let active_yamls: Vec<String> = active.into_iter().map(|(_, y)| y).collect();
+    let hist_labels: Vec<String> = st.history_choices.iter().map(|h| h.label.clone()).collect();
+    let hist_seeds: Vec<(String, String)> = st
         .history_choices
         .iter()
         .map(|h| (h.origin.clone(), h.raw_request.clone()))
         .collect();
 
-    let history_picker = (!hist_labels.is_empty()).then(|| {
-        ui::select("extensions-bench-hist", "Load from History")
-            .options(hist_labels)
-            .open(app.extensions.open_menu == Some(OpenMenu::BenchHistory))
-            .on_open(|app, open| {
-                app.extensions.open_menu = open.then_some(OpenMenu::BenchHistory);
-            })
-            .on_choose(move |app, idx| {
-                if let Some((origin, raw)) = hist_seeds.get(idx) {
-                    app.extensions.bench_origin = origin.clone();
-                    app.extensions.bench_raw_request = raw.clone();
+    let sample_l = "Active sample";
+    let mut bar = ui::toolbar("extensions-bench-controls", width);
+    if !active_names.is_empty() {
+        bar = bar.start(Item::new(
+            ui::select("extensions-bench-tpl", "Saved active check")
+                .options(active_names)
+                .open(st.open_menu == Some(OpenMenu::BenchTemplate))
+                .on_open(|app, open| {
+                    app.extensions.open_menu = open.then_some(OpenMenu::BenchTemplate);
+                })
+                .on_choose(move |app, idx| {
+                    if let Some(yaml) = active_yamls.get(idx) {
+                        app.extensions.bench_yaml = yaml.clone();
+                        app.extensions.bench_error = None;
+                    }
+                    app.extensions.open_menu = None;
+                })
+                .max_w(200.0)
+                .build(cx),
+            200.0,
+        ));
+    }
+    bar = bar.start(
+        Item::new(
+            ui::button(cx, "extensions-bench-sample", sample_l, Kind::Quiet)
+                .on_press(|app, _| {
+                    app.extensions.bench_yaml = sample_active_template_yaml().to_string();
                     app.extensions.bench_error = None;
-                }
-            })
-            .max_w(240.0)
-            .build(cx)
-    });
-
-    let top_controls = wrap_row()
-        .key("extensions-bench-controls")
-        .shrink(0.0)
-        .w_full()
-        .pad_xy(tk.inset, space::SM)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .children(tpl_picker)
-        .child(
-            ui::button(
-                cx,
-                "extensions-bench-sample",
-                "Load Active Sample",
-                Kind::Quiet,
-            )
-            .on_press(|app, _| {
+                })
+                .build(cx),
+            ui::control_w(cx.theme(), sample_l, false),
+        )
+        .fold(
+            1,
+            MenuOption::new(sample_l).on_press(|app: &mut App, _| {
                 app.extensions.bench_yaml = sample_active_template_yaml().to_string();
                 app.extensions.bench_error = None;
-            })
-            .build(cx),
-        )
-        .children(history_picker)
-        .child(
-            ui::button(
-                cx,
-                "extensions-bench-run",
-                if app.extensions.bench_busy {
-                    "Running…"
-                } else {
-                    "Run Active Bench"
-                },
-                Kind::Primary,
-            )
-            .icon(Builtin::Play)
-            .disabled(app.extensions.bench_busy || app.host.is_none())
-            .on_press(|app, _| run_active_bench_action(app))
-            .build(cx),
-        );
+            }),
+        ),
+    );
+    if !hist_labels.is_empty() {
+        bar = bar.end(Item::new(
+            ui::select("extensions-bench-hist", "Request from History")
+                .options(hist_labels)
+                .open(st.open_menu == Some(OpenMenu::BenchHistory))
+                .on_open(|app, open| {
+                    app.extensions.open_menu = open.then_some(OpenMenu::BenchHistory);
+                })
+                .on_choose(move |app, idx| {
+                    if let Some((origin, raw)) = hist_seeds.get(idx) {
+                        app.extensions.bench_origin = origin.clone();
+                        app.extensions.bench_raw_request = raw.clone();
+                        app.extensions.bench_error = None;
+                    }
+                    app.extensions.open_menu = None;
+                })
+                .max_w(240.0)
+                .build(cx),
+            240.0,
+        ));
+    }
+    let bar = bar.build(app, cx);
 
-    let active_valid = parse_yaml_template(&app.extensions.bench_yaml)
+    let active_valid = parse_yaml_template(&st.bench_yaml)
         .ok()
         .is_some_and(|p| p.active.is_some());
     let yaml_pane = col()
         .key("extensions-bench-yaml-col")
-        .grow(1.0)
-        .h(if size == Size::Compact { 200.0 } else { 240.0 })
-        .w_full()
-        .child(ui::section_header(
+        .child(note_line(
             cx,
-            "extensions-bench-yaml-head",
-            "Active YAML Check",
-            [if active_valid {
-                ui::tag(cx, "Active valid", Tone::Success)
+            "extensions-bench-yaml-state",
+            if active_valid {
+                "A valid active check."
             } else {
-                ui::tag(cx, "Needs active YAML", Tone::Warning)
-            }],
+                "This YAML has no valid active section."
+            },
+            if active_valid {
+                t.colors.text_muted
+            } else {
+                t.colors.warning
+            },
         ))
-        .child(ui::code_editor(
-            cx,
-            "extensions-bench-yaml-ed",
-            CodeEditor::new(
-                "extensions-bench-yaml",
-                "Active Check YAML",
-                app.extensions.bench_yaml.as_str(),
-            )
-            .language("yaml")
-            .on_change(|app: &mut App, _, v| app.extensions.bench_yaml = v),
-        ));
+        .child(ui::divider(t))
+        .child(
+            col().w_full().grow(1.0).h(0.0).child(ui::code_editor(
+                cx,
+                "extensions-bench-yaml-ed",
+                CodeEditor::new(
+                    "extensions-bench-yaml",
+                    "Active check YAML",
+                    st.bench_yaml.as_str(),
+                )
+                .language("yaml")
+                .on_change(|app: &mut App, _, v| app.extensions.bench_yaml = v),
+            )),
+        );
 
-    // Side by side the request column is half the pane: the two fields only share a line
-    // when the pane is wide enough for both placeholders.
-    let wide = size == Size::Wide;
-    let target_fields = if wide { row() } else { col() };
-    let fit = |field: El<App>| {
-        if wide {
-            field.grow(1.0).min_w(0.0)
-        } else {
-            field.w_full()
-        }
-    };
     let req_pane = col()
         .key("extensions-bench-req-col")
-        .grow(1.0)
-        .w_full()
-        .pad_xy(tk.inset, space::SM)
-        .gap(space::SM)
-        .child(role::body_strong(
-            t,
-            "Target Request (scoped operator send)",
-        ))
-        .child(
-            target_fields
-                .w_full()
-                .gap(tk.gap)
-                .child(fit(ui::field(
+        .fade_scroll_y(cx, "extensions-bench-req-scroll", ui::Surface::Island)
+        .pad_xy(tk.inset, tk.inset)
+        .child(form::section(
+            cx,
+            "extensions-bench-target",
+            "Target request",
+            Some("Sent in scope, through the workspace pacer."),
+            [
+                form::stacked(
                     cx,
-                    "extensions-bench-origin",
-                    "Target origin",
-                    app.extensions.bench_origin.as_str(),
-                )
-                .placeholder("http://127.0.0.1:3000")
-                .on_change(|app, _, v| app.extensions.bench_origin = v)
-                .build(cx)))
-                .child(fit(ui::field(
+                    "extensions-bench-origin-row",
+                    "Origin",
+                    "",
+                    ui::field(
+                        cx,
+                        "extensions-bench-origin",
+                        "Target origin",
+                        st.bench_origin.as_str(),
+                    )
+                    .placeholder("http://127.0.0.1:3000")
+                    .on_change(|app, _, v| app.extensions.bench_origin = v)
+                    .build(cx)
+                    .w_full(),
+                ),
+                form::stacked(
                     cx,
-                    "extensions-bench-headers",
-                    "Extra header points",
-                    app.extensions.bench_extra_headers.as_str(),
-                )
-                .placeholder("X-Forwarded-Host, X-Original-URL")
-                .on_change(|app, _, v| app.extensions.bench_extra_headers = v)
-                .build(cx))),
-        )
-        .child(
-            text_area("extensions-bench-raw")
-                .label("Raw HTTP Request")
-                .value(app.extensions.bench_raw_request.as_str())
-                .family(weft::Family::Mono)
-                .font_size(ui::text::data_size(t))
-                .color(t.colors.text_body)
-                .fill(ui::color::well(t))
-                .pad(space::SM)
-                .w_full()
-                .h(140.0)
-                .on_change(|app: &mut App, _, v: &str| {
-                    app.extensions.bench_raw_request = v.to_string();
-                }),
-        );
+                    "extensions-bench-headers-row",
+                    "Extra insertion headers",
+                    "Comma separated.",
+                    ui::field(
+                        cx,
+                        "extensions-bench-headers",
+                        "Extra insertion headers",
+                        st.bench_extra_headers.as_str(),
+                    )
+                    .placeholder("X-Forwarded-Host, X-Original-URL")
+                    .on_change(|app, _, v| app.extensions.bench_extra_headers = v)
+                    .build(cx)
+                    .w_full(),
+                ),
+                form::stacked(
+                    cx,
+                    "extensions-bench-raw-row",
+                    "Raw request",
+                    "",
+                    ui::text_area(
+                        "extensions-bench-raw",
+                        "Raw HTTP request",
+                        st.bench_raw_request.as_str(),
+                    )
+                    .mono()
+                    .height(140.0)
+                    .on_change(|app: &mut App, _, v: String| app.extensions.bench_raw_request = v)
+                    .build(cx),
+                ),
+            ],
+        ));
 
-    let editors = if size == Size::Compact {
-        col()
-            .w_full()
-            .child(yaml_pane)
-            .child(ui::divider(t))
-            .child(req_pane)
-    } else {
-        row()
-            .w_full()
-            .child(yaml_pane)
-            .child(ui::vdivider(t))
-            .child(req_pane)
+    let editors_h = match size {
+        Size::Compact => 420.0,
+        Size::Regular => 340.0,
+        Size::Wide => 380.0,
     };
+    let editors = col().w_full().h(editors_h).shrink(0.0).child(
+        split(app, "extensions-bench-split", (width, editors_h))
+            .stack(size == Size::Compact)
+            .build(cx, yaml_pane, req_pane, |s| {
+                s.extensions.splits.at("extensions-bench-split")
+            }),
+    );
 
-    // Verdict & proof output section
-    let mut results_col = col()
+    let mut results = col()
         .key("extensions-bench-results")
         .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM);
-
-    if let Some(ref err) = app.extensions.bench_error {
-        results_col = results_col.child(
-            Banner::callout("extensions-bench-err", Tone::Danger, err.clone())
-                .title("Active Check Bench failed")
-                .build(cx),
-        );
-    }
-
-    if let Some(ref report) = app.extensions.bench_report {
-        let baseline_str = report
-            .baseline_status
-            .map_or_else(|| "no response".to_string(), |s| format!("HTTP {s}"));
-        let baseline_note = if report.baseline_matched {
-            " · baseline already matched (skipped)"
-        } else {
-            ""
-        };
-        let verdict_tone = if !report.issues.is_empty() {
-            Tone::Danger
-        } else if report.steps.iter().any(|s| s.matched) {
-            Tone::Warning
-        } else {
-            Tone::Success
-        };
-        results_col = results_col.child(
-            Banner::callout(
-                "extensions-bench-verdict",
-                verdict_tone,
-                format!(
-                    "Baseline: {baseline_str}{baseline_note} · {} probe request(s) sent · {} issue(s) confirmed",
-                    report.requests_sent,
-                    report.issues.len()
-                ),
-            )
-            .title(if report.issues.is_empty() {
-                "Verdict: No issue confirmed"
-            } else {
-                "Verdict: Issue confirmed"
-            })
-            .build(cx),
-        );
-
-        for (i, issue) in report.issues.iter().enumerate() {
-            let proof = if issue.evidence.is_empty() {
-                issue.detail.clone()
-            } else {
-                format!(
-                    "{} — evidence: {}",
-                    issue.detail,
-                    issue.evidence.join(" | ")
+        .pad_xy(tk.inset, tk.inset)
+        .gap(space::XL);
+    if st.bench_busy {
+        results = results.child(role::body(t, "Sending probes…").color(t.colors.text_muted));
+    } else if let Some(err) = &st.bench_error {
+        results = results.child(
+            row()
+                .key("extensions-bench-err")
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    role::body(t, err.as_str())
+                        .color(t.colors.danger)
+                        .min_w(0.0)
+                        .grow(1.0),
                 )
-            };
-            results_col = results_col.child(
+                .child(
+                    ui::button(cx, "extensions-bench-retry", "Retry", Kind::Quiet)
+                        .disabled(app.host.is_none())
+                        .on_press(|app: &mut App, _| run_active_bench_action(app))
+                        .build(cx),
+                ),
+        );
+    } else if let Some(report) = &st.bench_report {
+        let baseline = report
+            .baseline_status
+            .map_or_else(|| "No response".to_string(), |s| format!("HTTP {s}"));
+        let (verdict, color) = if !report.issues.is_empty() {
+            ("Issue confirmed", t.colors.danger)
+        } else if report.steps.iter().any(|s| s.matched) {
+            ("Probes matched, nothing confirmed", t.colors.warning)
+        } else {
+            ("No issue confirmed", t.colors.success)
+        };
+        results = results.child(form::section(
+            cx,
+            "extensions-bench-verdict",
+            "Verdict",
+            None,
+            [
+                form::row(
+                    cx,
+                    "extensions-bench-verdict-row",
+                    size,
+                    "Result",
+                    "",
+                    super::workflows::value(t, verdict).color(color),
+                ),
+                form::row(
+                    cx,
+                    "extensions-bench-baseline",
+                    size,
+                    "Baseline",
+                    if report.baseline_matched {
+                        "It already matched, so probes were skipped."
+                    } else {
+                        ""
+                    },
+                    super::workflows::value(t, baseline),
+                ),
+                form::row(
+                    cx,
+                    "extensions-bench-sent",
+                    size,
+                    "Requests sent",
+                    "",
+                    ui::text::figure(t, report.requests_sent.to_string()),
+                ),
+            ],
+        ));
+        if !report.issues.is_empty() {
+            let issues: Vec<El<App>> = report
+                .issues
+                .iter()
+                .enumerate()
+                .map(|(i, issue)| {
+                    let proof = if issue.evidence.is_empty() {
+                        issue.detail.clone()
+                    } else {
+                        format!("{} Evidence: {}", issue.detail, issue.evidence.join("; "))
+                    };
+                    col()
+                        .key(format!("extensions-bench-issue-{i}"))
+                        .w_full()
+                        .pad_xy(0.0, tk.gap)
+                        .gap(space::XXS)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(tk.gap)
+                                .child(role::body_strong(t, issue.title.as_str()).min_w(0.0))
+                                .child(role::label(t, capitalized(&issue.severity)).color(
+                                    super::workflows::tone_ink(t, severity_tone(&issue.severity)),
+                                ))
+                                .child(role::label(
+                                    t,
+                                    format!("{:?} confidence", issue.confidence),
+                                )),
+                        )
+                        .child(role::body(t, proof))
+                })
+                .collect();
+            results = results.child(form::section(
+                cx,
+                "extensions-bench-issues",
+                "Issues",
+                None,
+                issues,
+            ));
+        }
+        if !report.steps.is_empty() {
+            let results_w = width - 2.0 * tk.inset;
+            let (point_w, match_w, st_w, len_w) = (140.0, 72.0, 64.0, 80.0);
+            let cols: [super::workflows::Column; 5] = [
+                ("Insertion point", point_w, false),
+                ("Match", match_w, false),
+                ("Status", st_w, true),
+                ("Length", len_w, true),
+                (
+                    "Request",
+                    super::workflows::flex_w(results_w, &[point_w, match_w, st_w, len_w]),
+                    false,
+                ),
+            ];
+            let mut steps = col().key("extensions-bench-steps").w_full();
+            for (idx, step) in report.steps.iter().enumerate() {
+                let req = format!("{} {}", step.method, step.url);
+                let tip = format!("Payload {}\n{}", step.payload, step.evidence);
+                let cells = [
+                    grid::cell(
+                        &ink,
+                        0,
+                        point_w,
+                        Some(super::workflows::cell_words(
+                            t,
+                            step.insertion_point
+                                .clone()
+                                .unwrap_or_else(|| "Request".to_string()),
+                            ink.body,
+                        )),
+                    ),
+                    grid::cell(
+                        &ink,
+                        1,
+                        match_w,
+                        Some(if step.matched {
+                            super::workflows::cell_words(t, "Match", t.colors.warning)
+                        } else {
+                            super::workflows::cell_words(t, "None", ink.muted)
+                        }),
+                    ),
+                    grid::cell(
+                        &ink,
+                        2,
+                        st_w,
+                        Some(
+                            grid::data(
+                                &ink,
+                                step.status
+                                    .map_or_else(|| "—".to_string(), |c| c.to_string()),
+                                ink.body,
+                            )
+                            .text_align(TextAlign::End),
+                        ),
+                    ),
+                    grid::cell(
+                        &ink,
+                        3,
+                        len_w,
+                        Some(
+                            grid::data(&ink, step.length.to_string(), ink.body)
+                                .text_align(TextAlign::End),
+                        ),
+                    ),
+                    grid::cell(
+                        &ink,
+                        4,
+                        cols[4].1,
+                        Some(grid::data(&ink, req, ink.body).tooltip(tip)),
+                    ),
+                ];
+                steps = steps.child(
+                    grid::row_of(&ink, false, None, 0.0, cells)
+                        .key(format!("extensions-bench-step-{idx}")),
+                );
+            }
+            results = results.child(
                 col()
-                    .key(format!("extensions-bench-issue-{i}"))
+                    .key("extensions-bench-steps-section")
                     .w_full()
-                    .gap(space::XS)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(space::SM)
-                            .align(Align::Center)
-                            .child(role::body_strong(t, issue.title.clone()))
-                            .child(ui::tag(
-                                cx,
-                                issue.severity.clone(),
-                                severity_tone(&issue.severity),
-                            ))
-                            .child(ui::tag(cx, format!("{:?}", issue.confidence), Tone::Accent)),
-                    )
-                    .child(role::body(t, proof)),
+                    .gap(tk.gap)
+                    .child(ui::text::title(t, "Probe steps"))
+                    .child(super::workflows::table_head(
+                        cx,
+                        "extensions-bench-steps-head",
+                        &cols,
+                    ))
+                    .child(steps),
             );
         }
-
-        if !report.steps.is_empty() {
-            results_col = results_col.child(role::body_strong(t, "Probe Steps"));
-            for (idx, step) in report.steps.iter().enumerate() {
-                let point = step
-                    .insertion_point
-                    .as_deref()
-                    .unwrap_or("request")
-                    .to_string();
-                let req_summary = format!("{} {}", step.method, step.url);
-                let status_str = step
-                    .status
-                    .map_or_else(|| "—".to_string(), |c| format!("{c}"));
-                let ev = step.evidence.clone();
-                results_col = results_col
-                    .child(
-                        col()
-                            .key(format!("extensions-bench-step-{idx}"))
-                            .w_full()
-                            .gap(space::XXS)
-                            .child(
-                                row()
-                                    .w_full()
-                                    .gap(space::SM)
-                                    .align(Align::Center)
-                                    .child(ui::tag(cx, point, Tone::Neutral))
-                                    .child(ui::tag(
-                                        cx,
-                                        if step.matched { "MATCH" } else { "no match" },
-                                        if step.matched {
-                                            Tone::Warning
-                                        } else {
-                                            Tone::Neutral
-                                        },
-                                    ))
-                                    .child(role::data_muted(
-                                        t,
-                                        format!("{status_str} · {} B", step.length),
-                                    ))
-                                    .child(
-                                        role::data(t, req_summary.clone())
-                                            .tooltip(req_summary)
-                                            .min_w(0.0)
-                                            .grow(1.0),
-                                    ),
-                            )
-                            .child(
-                                role::caption(t, format!("payload: {} · {}", step.payload, ev))
-                                    .tooltip(format!("payload: {} · {}", step.payload, ev))
-                                    .min_w(0.0)
-                                    .w_full(),
-                            ),
-                    )
-                    .child(ui::divider(t));
-            }
-        }
-    } else if app.extensions.bench_error.is_none() {
-        results_col = results_col.child(role::caption(
-            t,
-            "Sends scoped active probes through the workspace pacer without persisting findings. Run Active Bench to view baseline, probes, and proof evidence.",
-        ));
+    } else {
+        results = results.child(
+            role::body(t, "Run sends the check's probes to the target and shows the baseline, each probe and the proof. Nothing is saved as a finding.")
+                .color(t.colors.text_muted),
+        );
     }
 
     col()
@@ -2397,12 +3324,18 @@ fn view_active_bench(app: &App, cx: &Cx, size: Size) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .w_full()
-        .scroll_y()
-        .child(top_controls)
+        .child(bar)
         .child(ui::divider(t))
         .child(editors)
         .child(ui::divider(t))
-        .child(results_col)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(cx, "extensions-bench-results-scroll", ui::Surface::Island)
+                .child(results),
+        )
 }
 
 // ---- Unit tests --------------------------------------------------------------------------
@@ -2412,6 +3345,51 @@ fn view_active_bench(app: &App, cx: &Cx, size: Size) -> El<App> {
 mod tests {
     use super::*;
     use penta_core::{TrafficScheme, TrafficState, TrafficTool};
+
+    #[test]
+    fn installed_lists_scripts_and_checks_and_flags_broken_yaml() {
+        let mut st = State {
+            scripts: vec![ScriptRecord {
+                id: "s1".into(),
+                name: "Inspect message".into(),
+                source: "function run(m) return m end".into(),
+                updated_at_ms: 1,
+            }],
+            templates: vec![
+                AuditTemplateRecord {
+                    id: "good".into(),
+                    name: "Server banner".into(),
+                    severity: "low".into(),
+                    enabled: false,
+                    yaml_text: sample_audit_template_yaml().to_string(),
+                    updated_at_ms: 2,
+                },
+                AuditTemplateRecord {
+                    id: "bad".into(),
+                    name: "Broken".into(),
+                    severity: "high".into(),
+                    enabled: true,
+                    yaml_text: "id: [".into(),
+                    updated_at_ms: 3,
+                },
+            ],
+            ..State::default()
+        };
+        let rows = installed_rows(&st);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].enabled, None, "scripts have no on switch");
+        assert_eq!(rows[1].enabled, Some(false));
+        assert!(rows[1].error.is_none());
+        assert!(
+            rows[2].error.is_some(),
+            "a check that does not parse reads Invalid"
+        );
+
+        st.installed_query = "passive".into();
+        let rows = installed_rows(&st);
+        assert!(rows.iter().all(|r| r.kind == "Passive check"));
+        assert_eq!(rows.len(), 2);
+    }
 
     #[test]
     fn luau_script_storage_enforces_caps_and_executes_sandboxed() {

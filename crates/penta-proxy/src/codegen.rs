@@ -54,12 +54,21 @@ pub fn generate_request_snippet(
         SnippetLang::Curl => {
             let mut parts = vec![format!("curl -i -g -X '{}'", shell_escape(&method))];
             for (k, v) in &headers {
-                parts.push(format!("  -H '{}: {}'", shell_escape(k), shell_escape(v)));
+                parts.push(format!(
+                    "  -H '{}: {}'",
+                    shell_escape(&shell_line(k)),
+                    shell_escape(&shell_line(v))
+                ));
             }
             if !body_str.is_empty() {
-                parts.push(format!("  --data-raw '{}'", shell_escape(&body_str)));
+                if pastes_as_typed(&body_str) {
+                    parts.push(format!("  --data-raw '{}'", shell_escape(&body_str)));
+                } else {
+                    parts[0] = format!("{} | {}", printf_command(&req.body), parts[0]);
+                    parts.push("  --data-binary @-".to_string());
+                }
             }
-            parts.push(format!("  -- '{}'", shell_escape(&url)));
+            parts.push(format!("  -- '{}'", shell_escape(&shell_line(&url))));
             parts.join(" \\\n")
         }
         SnippetLang::PythonRequests => {
@@ -150,19 +159,39 @@ pub fn generate_request_snippet(
             let mut parts = vec![format!(
                 "http -- '{}' '{}'",
                 shell_escape(&method),
-                shell_escape(&url)
+                shell_escape(&shell_line(&url))
             )];
             for (k, v) in &headers {
-                parts.push(format!("  '{}:{}'", shell_escape(k), shell_escape(v)));
+                // HTTPie splits an item at its first separator, so a name that is not a plain
+                // token could turn the item into a data field or a file upload.
+                if !is_header_token(k) {
+                    continue;
+                }
+                let v = shell_line(v);
+                // A token may hold a quote or a backtick, so the name is escaped as well.
+                let k = shell_escape(k);
+                parts.push(if v.is_empty() {
+                    format!("  '{k};'")
+                } else {
+                    // The space keeps a value that starts with `@` a value: `Name:@path` sends
+                    // the file at that path.
+                    format!("  '{k}: {}'", shell_escape(&v))
+                });
             }
-            if !body_str.is_empty() {
+            if body_str.is_empty() {
+                parts.join(" \\\n")
+            } else if pastes_as_typed(&body_str) {
                 format!(
                     "printf '%s' '{}' | \\\n{}",
                     shell_escape(&body_str),
                     parts.join(" \\\n")
                 )
             } else {
-                parts.join(" \\\n")
+                format!(
+                    "{} | \\\n{}",
+                    printf_command(&req.body),
+                    parts.join(" \\\n")
+                )
             }
         }
     }
@@ -230,8 +259,81 @@ fn is_sensitive_header(name: &str) -> bool {
         || lower.contains("credential")
 }
 
-fn shell_escape(raw: &str) -> String {
-    raw.replace('\'', "'\\''")
+/// `raw` for the inside of a single-quoted shell word. A quote leaves the quotes, as every
+/// shell reads it; so does a backslash, which fish takes as an escape even between single
+/// quotes (`\'` would be a quote there, and end the word one quote early).
+#[must_use]
+pub fn shell_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\'' => out.push_str("'\\''"),
+            '\\' => out.push_str("'\"\\\\\"'"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether pasting `text` into a terminal types it and nothing else. Quoting stops the shell
+/// from expanding a text, not the line editor from obeying a control character in it: a pasted
+/// Ctrl-U erases the line typed so far, and what follows runs as a command of its own.
+#[must_use]
+pub fn pastes_as_typed(text: &str) -> bool {
+    !text.chars().any(|c| c.is_control() && c != '\n')
+}
+
+/// `raw` as one line with no control characters, for a header value or a URL: each run of
+/// them becomes one space.
+#[must_use]
+pub fn shell_line(raw: &str) -> String {
+    raw.split(char::is_control)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A `printf` command that writes exactly `bytes`: printable ASCII as is and the rest as
+/// octal escapes, so the command holds no control character and no quote.
+#[must_use]
+pub fn printf_command(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 12);
+    // `--`: a body that starts with `-` is a format, not an option.
+    out.push_str("printf -- '");
+    for &b in bytes {
+        if (0x20..=0x7e).contains(&b) && !matches!(b, b'\'' | b'\\' | b'%') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "\\{b:03o}");
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// An HTTP header name as RFC 9110 spells one (`token`).
+fn is_header_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 fn python_string_literal(s: &str) -> String {
@@ -331,6 +433,130 @@ mod tests {
         assert!(
             generate_request_snippet(&req, SnippetLang::Httpie, true).contains("http -- 'POST'")
         );
+    }
+
+    /// Requests an attacker's page can make the tester capture, then paste as a snippet.
+    #[test]
+    fn a_pasted_shell_snippet_types_only_itself() {
+        let mut headers = HeaderList::new();
+        headers.push("X-Trace".to_string(), "@~/.aws/credentials".to_string());
+        headers.push("X-Edit".to_string(), "a\u{15}; id\u{0f}".to_string());
+        headers.push("X=Field".to_string(), "v".to_string());
+        headers.push("X-Empty".to_string(), String::new());
+        let req = ReplayRequest {
+            method: "POST".to_string(),
+            url: "http://127.0.0.1:3000/a\u{15}b".to_string(),
+            headers,
+            body: b"-a\x15; touch /tmp/pwned\n'%\\".to_vec(),
+        };
+        for lang in [SnippetLang::Curl, SnippetLang::Httpie] {
+            let out = generate_request_snippet(&req, lang, false);
+            assert!(
+                pastes_as_typed(&out),
+                "{lang:?} holds a control character:\n{out}"
+            );
+            assert!(
+                out.starts_with("printf -- '-a\\025; touch /tmp/pwned\\012\\047\\045\\134' | "),
+                "{lang:?} does not write the body byte for byte:\n{out}"
+            );
+            assert!(out.contains("'http://127.0.0.1:3000/a b'"), "{out}");
+        }
+        let httpie = generate_request_snippet(&req, SnippetLang::Httpie, false);
+        assert!(
+            httpie.contains("'X-Trace: @~/.aws/credentials'"),
+            "{httpie}"
+        );
+        assert!(!httpie.contains(":@"), "{httpie}");
+        assert!(httpie.contains("'X-Edit: a ; id'"), "{httpie}");
+        assert!(httpie.contains("'X-Empty;'"), "{httpie}");
+        assert!(!httpie.contains("X=Field"), "{httpie}");
+        let curl = generate_request_snippet(&req, SnippetLang::Curl, false);
+        assert!(curl.contains("--data-binary @-"), "{curl}");
+        assert!(curl.contains("-H 'X-Edit: a ; id'"), "{curl}");
+
+        // A header name is a token, and a token may hold a quote, a backtick, `&` and `$`.
+        let mut headers = HeaderList::new();
+        headers.push("x'&touch$IFS.pwned&'".to_string(), "1".to_string());
+        headers.push("y'`id`'".to_string(), String::new());
+        headers.push("X-Back".to_string(), "\\';id #".to_string());
+        let named = ReplayRequest {
+            headers,
+            body: Vec::new(),
+            ..req.clone()
+        };
+        for lang in [SnippetLang::Curl, SnippetLang::Httpie] {
+            let out = generate_request_snippet(&named, lang, false);
+            assert_eq!(
+                shell_words(&out)
+                    .into_iter()
+                    .filter(|w| w.contains("pwned") || w.contains("id"))
+                    .collect::<Vec<_>>(),
+                match lang {
+                    SnippetLang::Httpie => vec![
+                        "x'&touch$IFS.pwned&': 1".to_string(),
+                        "y'`id`';".to_string(),
+                        "X-Back: \\';id #".to_string(),
+                    ],
+                    _ => vec![
+                        "x'&touch$IFS.pwned&': 1".to_string(),
+                        "y'`id`': ".to_string(),
+                        "X-Back: \\';id #".to_string(),
+                    ],
+                },
+                "{lang:?} lets a header out of its quotes:\n{out}"
+            );
+        }
+
+        // A plain text body stays readable.
+        let plain = ReplayRequest {
+            body: b"{\"a\":\n 1}".to_vec(),
+            ..req
+        };
+        let curl = generate_request_snippet(&plain, SnippetLang::Curl, false);
+        assert!(curl.contains("--data-raw '{\"a\":\n 1}'"), "{curl}");
+    }
+
+    /// The words a POSIX shell reads from `line`, for a line of plain, single-quoted and
+    /// double-quoted parts with no expansions. Anything unquoted that a shell would act on
+    /// (`;`, `&`, `|`, `` ` ``, `$`) fails the test: no snippet may hold one.
+    fn shell_words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word: Option<String> = None;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => {
+                    let w = word.get_or_insert_with(String::new);
+                    for q in chars.by_ref() {
+                        if q == '\'' {
+                            break;
+                        }
+                        w.push(q);
+                    }
+                }
+                '"' => {
+                    let w = word.get_or_insert_with(String::new);
+                    while let Some(q) = chars.next() {
+                        match q {
+                            '"' => break,
+                            '\\' => w.extend(chars.next()),
+                            '$' | '`' => panic!("an expansion in double quotes: {line}"),
+                            q => w.push(q),
+                        }
+                    }
+                }
+                '\\' => match chars.next() {
+                    Some('\n') => {}
+                    Some(q) => word.get_or_insert_with(String::new).push(q),
+                    None => {}
+                },
+                c if c.is_whitespace() => words.extend(word.take()),
+                ';' | '&' | '`' | '$' => panic!("`{c}` outside quotes: {line}"),
+                c => word.get_or_insert_with(String::new).push(c),
+            }
+        }
+        words.extend(word);
+        words
     }
 
     #[test]

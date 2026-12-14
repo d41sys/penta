@@ -2,7 +2,7 @@
 focus repeater-target:input
 key a cmd
 type http://127.0.0.1:{echo}
-focus repeater-raw
+focus repeater-raw:area
 key a cmd
 type GET /json HTTP/1.1
 key Enter
@@ -32,10 +32,22 @@ tick 1500
 press repeater-history
 tick 100
 settle
-== redirect-select
+== settings
 key Escape
 tick 100
+press repeater-settings
+tick 100
+settle
+== redirect-select
 press repeater-redirect
+tick 100
+settle
+== more-menu
+key Escape
+tick 100
+press repeater-settings
+tick 100
+press repeater-toolbar-more
 tick 100
 settle
 == second-tab
@@ -55,9 +67,13 @@ settle
 == length-off
 press repeater-response-view:0
 tick 100
+press repeater-settings
+tick 100
 press repeater-auto-length
 tick 100
-focus repeater-raw
+press repeater-settings
+tick 100
+focus repeater-raw:area
 key End cmd
 type x
 tick 100
@@ -91,13 +107,13 @@ press repeater-curl-open
 tick 200
 settle
 == tab-menu
-secondary-press-at 90 106
+secondary-press-at 90 102
 tick 100
 settle
 == rename
 key Escape
 tick 100
-dblclick 380 106
+dblclick 380 102
 tick 100
 settle
 == renamed
@@ -107,7 +123,7 @@ key Enter
 tick 100
 settle
 == find-matches
-focus repeater-raw
+focus repeater-raw:area
 key a cmd
 type GET /json?a=1&b=1&c=11 HTTP/1.1
 press shell-find

@@ -1,27 +1,28 @@
 //! Decoder & JWT pane: byte-preserving transform pipeline with smart decode, plus live JWT
 //! inspection, claim/secret forging, and active JWT variant attack execution.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use penta_proxy::active::AuditRequest;
 use penta_proxy::decoder::is_printable_text;
 use penta_proxy::intruder::{AttackContext, AttackControl};
 use penta_proxy::jwt_attack::{
-    JwtAttackReport, JwtForgeOptions, JwtForgeResult, JwtVariant, forge_jwt_variants,
-    run_jwt_attack,
+    JwtAttackReport, JwtForgeOptions, JwtForgeResult, JwtProbeSummary, JwtVariant,
+    forge_jwt_variants, run_jwt_attack,
 };
 use penta_proxy::{
-    DecoderBytes, DecoderPipelineResult, DecoderStep, JwtAuditFinding, JwtInspectionResult,
-    inspect_jwt, run_decoder_pipeline, smart_decode,
+    DecoderBytes, DecoderPipelineResult, DecoderStep, JwtInspectionResult, inspect_jwt,
+    run_decoder_pipeline, smart_decode,
 };
 use serde_json::{Map, Value};
 use weft::kit::{Banner, Checkbox, MenuOption, Tone};
-use weft::{Act, Align, Builtin, Cx, El, Family, col, el, row, text, text_area, wrap_row};
+use weft::{Act, Align, Builtin, Cx, El, col, el, row};
 
 use crate::App;
 use crate::http_text::parse_request;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, space};
+use crate::panes::message::{Message, Part};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, space};
 
 const SAMPLE_JWT: &str =
     "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1c2VyLTEwMSIsInJvbGUiOiJhdWRpdG9yIn0.";
@@ -42,10 +43,9 @@ pub enum ByteView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Open {
-    StepOp,
+    StepOp(usize),
     InputView,
     OutputView,
-    StepView(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +106,40 @@ const STEP_SPECS: &[(StepKind, &str)] = &[
 ];
 
 impl StepKind {
+    fn of(step: &DecoderStep) -> StepKind {
+        match step {
+            DecoderStep::UrlEncode => Self::UrlEncode,
+            DecoderStep::UrlDecode => Self::UrlDecode,
+            DecoderStep::HtmlEncode => Self::HtmlEncode,
+            DecoderStep::HtmlDecode => Self::HtmlDecode,
+            DecoderStep::Base64Encode => Self::Base64Encode,
+            DecoderStep::Base64Decode => Self::Base64Decode,
+            DecoderStep::Base64UrlEncode => Self::Base64UrlEncode,
+            DecoderStep::Base64UrlDecode => Self::Base64UrlDecode,
+            DecoderStep::Base32Encode => Self::Base32Encode,
+            DecoderStep::Base32Decode => Self::Base32Decode,
+            DecoderStep::HexEncode => Self::HexEncode,
+            DecoderStep::HexDecode => Self::HexDecode,
+            DecoderStep::AsciiHexEncode => Self::AsciiHexEncode,
+            DecoderStep::AsciiHexDecode => Self::AsciiHexDecode,
+            DecoderStep::GzipCompress => Self::GzipCompress,
+            DecoderStep::GzipDecompress => Self::GzipDecompress,
+            DecoderStep::DeflateCompress => Self::DeflateCompress,
+            DecoderStep::DeflateDecompress => Self::DeflateDecompress,
+            DecoderStep::UnicodeEscape => Self::UnicodeEscape,
+            DecoderStep::UnicodeUnescape => Self::UnicodeUnescape,
+            DecoderStep::Md5 => Self::Md5,
+            DecoderStep::Sha1 => Self::Sha1,
+            DecoderStep::Sha256 => Self::Sha256,
+            DecoderStep::Sha512 => Self::Sha512,
+            DecoderStep::HmacSha256 { .. } => Self::HmacSha256,
+        }
+    }
+
+    fn index(self) -> usize {
+        STEP_SPECS.iter().position(|(k, _)| *k == self).unwrap_or(0)
+    }
+
     fn to_step(self, hmac_secret: &str) -> DecoderStep {
         match self {
             Self::UrlEncode => DecoderStep::UrlEncode,
@@ -146,10 +180,7 @@ pub struct State {
     input: String,
     input_view: ByteView,
     steps: Vec<DecoderStep>,
-    next_op: usize,
-    hmac_secret: String,
     output_view: Option<ByteView>,
-    step_views: HashMap<usize, ByteView>,
     pipeline_error: Option<String>,
     pipeline_result: DecoderPipelineResult,
     // JWT Workbench state
@@ -183,10 +214,7 @@ impl Default for State {
             input,
             input_view: ByteView::Text,
             steps,
-            next_op: 0,
-            hmac_secret: "lab-secret".to_string(),
             output_view: None,
-            step_views: HashMap::new(),
             pipeline_error: None,
             pipeline_result,
             jwt_input,
@@ -236,25 +264,9 @@ impl State {
         self.jwt_result = inspect_jwt(&self.jwt_input);
     }
 
-    fn selected_step_kind(&self) -> StepKind {
-        STEP_SPECS
-            .get(self.next_op)
-            .map_or(StepKind::UrlEncode, |(k, _)| *k)
-    }
-
     fn effective_output_view(&self) -> ByteView {
         self.output_view.unwrap_or_else(|| {
             if is_printable_text(&self.pipeline_result.final_output.0) {
-                ByteView::Text
-            } else {
-                ByteView::Hex
-            }
-        })
-    }
-
-    fn step_view(&self, index: usize, bytes: &[u8]) -> ByteView {
-        self.step_views.get(&index).copied().unwrap_or_else(|| {
-            if is_printable_text(bytes) {
                 ByteView::Text
             } else {
                 ByteView::Hex
@@ -329,6 +341,15 @@ pub fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
 /// take all of it.
 const MAX_OUTPUT_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_STEP_PREVIEW_BYTES: usize = 4 * 1024;
+/// The JWT header and claims wells grow with their JSON up to this, then scroll.
+const JSON_MAX_H: f32 = 240.0;
+/// The output well grows with its text up to this, then scrolls.
+const OUTPUT_MAX_H: f32 = 240.0;
+/// A step row: the room its number takes, and the widest its operation select grows.
+const STEP_NUM_W: f32 = 24.0;
+const STEP_OP_MAX_W: f32 = 240.0;
+/// A single-line field at the end of a form row.
+const FIELD_W: f32 = 260.0;
 
 /// At most the first `max` bytes of `bytes` as `view` shows them (text ends on a whole
 /// character), and how many bytes that is.
@@ -519,10 +540,12 @@ fn switch_input_view(app: &mut App, next: ByteView) {
     }
 }
 
+/// A new step at the chain's end: the operation of the last one, else Base64 decode.
 fn add_step(app: &mut App) {
     let d = &mut app.decoder;
-    let step = d.selected_step_kind().to_step(&d.hmac_secret);
+    let step = d.steps.last().cloned().unwrap_or(DecoderStep::Base64Decode);
     d.steps.push(step);
+    d.open = None;
     d.recompute_pipeline();
 }
 
@@ -530,7 +553,45 @@ fn remove_step(app: &mut App, index: usize) {
     let d = &mut app.decoder;
     if index < d.steps.len() {
         d.steps.remove(index);
-        d.step_views.clear();
+        d.open = None;
+        d.recompute_pipeline();
+    }
+}
+
+/// Move step `index` one place earlier (`up`) or later in the chain.
+fn move_step(d: &mut State, index: usize, up: bool) {
+    let to = if up {
+        index.checked_sub(1)
+    } else {
+        Some(index + 1).filter(|&to| to < d.steps.len())
+    };
+    if let Some(to) = to
+        && index < d.steps.len()
+    {
+        d.steps.swap(index, to);
+        d.recompute_pipeline();
+    }
+}
+
+/// Step `index` runs the operation `STEP_SPECS[op]`; an HMAC step keeps its secret.
+fn set_step_op(d: &mut State, index: usize, op: usize) {
+    let Some(&(kind, _)) = STEP_SPECS.get(op) else {
+        return;
+    };
+    d.open = None;
+    if let Some(step) = d.steps.get_mut(index) {
+        let secret = match step {
+            DecoderStep::HmacSha256 { secret } => std::mem::take(secret),
+            _ => String::new(),
+        };
+        *step = kind.to_step(&secret);
+        d.recompute_pipeline();
+    }
+}
+
+fn set_step_secret(d: &mut State, index: usize, value: String) {
+    if let Some(DecoderStep::HmacSha256 { secret }) = d.steps.get_mut(index) {
+        *secret = value;
         d.recompute_pipeline();
     }
 }
@@ -538,7 +599,6 @@ fn remove_step(app: &mut App, index: usize) {
 fn clear_steps(app: &mut App) {
     let d = &mut app.decoder;
     d.steps.clear();
-    d.step_views.clear();
     d.output_view = None;
     d.recompute_pipeline();
 }
@@ -557,7 +617,6 @@ fn run_smart_decode(app: &mut App) {
     d.steps = res.detected;
     d.pipeline_result = res.pipeline;
     d.pipeline_error = None;
-    d.step_views.clear();
     d.output_view = None;
     if found == 0 {
         app.toast(Tone::Neutral, "No recognised encoding layer was found.");
@@ -582,7 +641,6 @@ fn use_bytes_as_input(app: &mut App, bytes: Vec<u8>) {
         d.input_view = ByteView::Hex;
     }
     d.steps.clear();
-    d.step_views.clear();
     d.output_view = None;
     d.recompute_pipeline();
 }
@@ -736,19 +794,34 @@ fn button_w(tk: &Tokens, label: &str, icon: bool) -> f32 {
     ui::text_w(tk.text.body.size, label) + 2.0 * space::MD + glyph
 }
 
-fn select_w<'a>(tk: &Tokens, options: impl IntoIterator<Item = &'a str>) -> f32 {
-    let longest = options
-        .into_iter()
-        .map(|o| ui::text_w(tk.text.label.size, o))
-        .fold(0.0, f32::max);
-    (longest + space::LG + space::XXL).min(240.0)
-}
-
 fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
     move |s: &mut App, open: bool| s.decoder.open = open.then_some(which)
 }
 
 // ---- View ---------------------------------------------------------------------------------
+
+/// The island header's actions (`panes::header_actions`): Decoder's actions sit in its
+/// toolbar beside what they act on.
+pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
+    Vec::new()
+}
+
+/// Load one part of `msg` into this tool and show it (`panes::message::send`): the part's text
+/// becomes the Pipeline's input, run through the chain already set up.
+pub fn receive(app: &mut App, act: &mut Act, msg: &Message, part: Part) {
+    let text = match part {
+        Part::Request => msg.request.clone(),
+        Part::Response => msg.response.clone().unwrap_or_default(),
+    };
+    let d = &mut app.decoder;
+    d.tab = DecoderTab::Pipeline;
+    d.open = None;
+    d.input = text;
+    d.input_view = ByteView::Text;
+    d.output_view = None;
+    d.recompute_pipeline();
+    app.open_pane(act, Pane::Decoder);
+}
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
@@ -787,80 +860,38 @@ pub fn select_section(app: &mut App, index: usize) {
 }
 
 fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+    let tk = Tokens::of(cx.theme());
     let d = &app.decoder;
     let mut tb = ui::toolbar("decoder-toolbar", width);
 
     match d.tab {
         DecoderTab::Pipeline => {
-            let op_labels = STEP_SPECS.iter().map(|(_, l)| *l);
-            let op_select = ui::select("decoder-op", "Transform step")
-                .options(op_labels.clone())
-                .selected(Some(d.next_op))
-                .open(d.open == Some(Open::StepOp))
-                .on_open(opener(Open::StepOp))
-                .on_choose(|s: &mut App, i| {
-                    s.decoder.next_op = i.min(STEP_SPECS.len().saturating_sub(1));
-                })
-                .max_w(220.0)
-                .build(cx);
-            let op_menu: Vec<MenuOption<App>> = STEP_SPECS
-                .iter()
-                .enumerate()
-                .map(|(i, (_, label))| {
-                    MenuOption::new(*label)
-                        .checked(d.next_op == i)
-                        .on_press(move |s: &mut App, _| s.decoder.next_op = i)
-                })
-                .collect();
-            tb = tb.start(
-                Item::new(op_select, select_w(&tk, op_labels))
-                    .fold(2, MenuOption::new("Transform step").submenu(op_menu)),
-            );
-
-            if d.selected_step_kind() == StepKind::HmacSha256 {
-                let secret_field = ui::field(
-                    cx,
-                    "decoder-hmac-secret",
-                    "HMAC secret",
-                    d.hmac_secret.clone(),
-                )
-                .placeholder("HMAC secret")
-                .on_change(|s: &mut App, _, v| s.decoder.hmac_secret = v)
-                .build(cx)
-                .w(140.0);
-                tb = tb.start(Item::new(secret_field, 140.0));
-            }
-
             let add_btn = ui::button(cx, "decoder-add-step", "Add step", Kind::Quiet)
                 .icon(Builtin::Plus)
                 .on_press(|s: &mut App, _| add_step(s))
                 .build(cx);
-            tb = tb.start(Item::new(add_btn, button_w(&tk, "Add step", true)).fold(
-                3,
-                MenuOption::new("Add step").on_press(|s: &mut App, _| add_step(s)),
-            ));
-
-            let clear_btn = ui::button(cx, "decoder-clear-steps", "Clear steps", Kind::Ghost)
-                .icon(Builtin::Trash)
-                .disabled(d.steps.is_empty())
-                .on_press(|s: &mut App, _| clear_steps(s))
-                .build(cx);
-            tb = tb.start(
-                Item::new(clear_btn, button_w(&tk, "Clear steps", true)).fold(
-                    1,
-                    MenuOption::new("Clear steps")
-                        .disabled(d.steps.is_empty())
-                        .on_press(|s: &mut App, _| clear_steps(s)),
-                ),
-            );
-
-            let smart_btn = ui::button(cx, "decoder-smart", "Smart Decode", Kind::Primary)
+            let smart_btn = ui::button(cx, "decoder-smart", "Smart decode", Kind::Primary)
                 .icon(Builtin::Search)
                 .on_press(|s: &mut App, _| run_smart_decode(s))
                 .build(cx);
-            tb = tb.end(Item::new(smart_btn, button_w(&tk, "Smart Decode", true)));
+            let clear_btn = ui::button(cx, "decoder-clear-steps", "Clear steps", Kind::Ghost)
+                .disabled(d.steps.is_empty())
+                .on_press(|s: &mut App, _| clear_steps(s))
+                .build(cx);
+            tb = tb
+                .start(Item::new(smart_btn, button_w(&tk, "Smart decode", true)))
+                .start(Item::new(add_btn, button_w(&tk, "Add step", true)).fold(
+                    2,
+                    MenuOption::new("Add step").on_press(|s: &mut App, _| add_step(s)),
+                ))
+                .end(
+                    Item::new(clear_btn, button_w(&tk, "Clear steps", false)).fold(
+                        1,
+                        MenuOption::new("Clear steps")
+                            .disabled(d.steps.is_empty())
+                            .on_press(|s: &mut App, _| clear_steps(s)),
+                    ),
+                );
         }
         DecoderTab::Jwt => {
             let override_err = parse_claim_overrides(&d.claim_overrides).is_err();
@@ -869,11 +900,45 @@ fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
                 .disabled(override_err || strip_bearer(&d.jwt_input).is_empty())
                 .on_press(|s: &mut App, _| run_jwt_forge(s))
                 .build(cx);
-            tb = tb.end(Item::new(forge_btn, button_w(&tk, "Forge variants", true)));
+            tb = tb.start(Item::new(forge_btn, button_w(&tk, "Forge variants", true)));
         }
     }
 
     tb.build(app, cx)
+}
+
+fn format_toggle(
+    key: &str,
+    label: &str,
+    view: ByteView,
+    size: Size,
+    open: Open,
+    app: &App,
+    cx: &Cx,
+) -> El<App> {
+    ui::segmented(key, label, ["Text", "Hex"])
+        .selected(Some(usize::from(view == ByteView::Hex)))
+        .on_select(move |s: &mut App, _, i| {
+            let next = if i == 1 {
+                ByteView::Hex
+            } else {
+                ByteView::Text
+            };
+            if open == Open::InputView {
+                switch_input_view(s, next);
+            } else {
+                s.decoder.output_view = Some(next);
+                s.decoder.open = None;
+            }
+        })
+        .fold(size, app.decoder.open == Some(open), opener(open))
+        .build(cx)
+}
+
+fn muted_label(t: &weft::Theme, words: impl Into<String>) -> El<App> {
+    ui::text::label(t, words)
+        .color(t.colors.text_muted)
+        .shrink(0.0)
 }
 
 fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
@@ -884,156 +949,40 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
     let out_bytes = &d.pipeline_result.final_output.0;
     let (out_text, out_shown) = preview_text(out_bytes, out_view, MAX_OUTPUT_PREVIEW_BYTES);
 
-    let input_toggle = ui::segmented("decoder-input-view", "Input format", ["Text", "Hex"])
-        .selected(Some(usize::from(d.input_view == ByteView::Hex)))
-        .on_select(|s: &mut App, _, i| {
-            switch_input_view(
-                s,
-                if i == 1 {
-                    ByteView::Hex
-                } else {
-                    ByteView::Text
-                },
-            );
-        })
-        .fold(
-            size,
-            d.open == Some(Open::InputView),
-            opener(Open::InputView),
-        )
-        .build(cx);
-
-    let input_region = col()
-        .key("decoder-input-region")
+    let mut content = col()
         .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "decoder-pipeline-scroll", ui::Surface::Island)
         .child(ui::section_header(
             cx,
             "decoder-input-head",
             "Input",
             [
-                ui::tag(cx, input_size_label(d), Tone::Neutral),
-                input_toggle,
+                muted_label(t, input_size_label(d)),
+                format_toggle(
+                    "decoder-input-view",
+                    "Input format",
+                    d.input_view,
+                    size,
+                    Open::InputView,
+                    app,
+                    cx,
+                ),
             ],
         ))
         .child(
-            text_area("decoder-input")
-                .label("Decoder input")
-                .value(&d.input)
+            ui::text_area("decoder-input", "Decoder input", &d.input)
                 .placeholder(if d.input_view == ByteView::Hex {
                     "48 65 6c 6c 6f"
                 } else {
                     "Paste text to encode, decode, or hash"
                 })
-                .family(Family::Mono)
-                .font_size(ui::text::data_size(t))
-                .color(t.colors.text_body)
-                .spellcheck(false)
-                .on_change(|s: &mut App, _, v: &str| set_input(s, v))
-                .w_full()
-                .h(140.0)
-                .pad_xy(tk.inset, tk.block)
-                .fill(ui::color::well(t)),
+                .mono()
+                .height(140.0)
+                .on_change(|s: &mut App, _, v: String| set_input(s, &v))
+                .build(cx),
         );
-
-    let output_toggle = ui::segmented("decoder-output-view", "Output format", ["Text", "Hex"])
-        .selected(Some(usize::from(out_view == ByteView::Hex)))
-        .on_select(|s: &mut App, _, i| {
-            s.decoder.output_view = Some(if i == 1 {
-                ByteView::Hex
-            } else {
-                ByteView::Text
-            });
-            s.decoder.open = None;
-        })
-        .fold(
-            size,
-            d.open == Some(Open::OutputView),
-            opener(Open::OutputView),
-        )
-        .build(cx);
-
-    let output_region = col()
-        .key("decoder-output-region")
-        .w_full()
-        .child(ui::section_header(
-            cx,
-            "decoder-output-head",
-            "Output",
-            [
-                ui::tag(cx, format!("{} B", out_bytes.len()), Tone::Neutral),
-                output_toggle,
-                ui::button(cx, "decoder-use-output", "Use as input", Kind::Ghost)
-                    .disabled(out_bytes.is_empty())
-                    .on_press(|s: &mut App, _| {
-                        let bytes = s.decoder.pipeline_result.final_output.0.clone();
-                        use_bytes_as_input(s, bytes);
-                    })
-                    .build(cx),
-                ui::button(cx, "decoder-copy-output", "Copy", Kind::Quiet)
-                    .icon(Builtin::Copy)
-                    .disabled(out_bytes.is_empty())
-                    .on_press(|s: &mut App, act| {
-                        let d = &s.decoder;
-                        act.copy(render_bytes(
-                            &d.pipeline_result.final_output.0,
-                            d.effective_output_view(),
-                        ));
-                        s.toast(Tone::Neutral, "Copied decoder output.");
-                    })
-                    .build(cx),
-            ],
-        ))
-        .child(
-            col()
-                .key("decoder-output-well")
-                .gap(space::SM)
-                .w_full()
-                .h(140.0)
-                .scroll_y()
-                .pad_xy(tk.inset, tk.block)
-                .fill(ui::color::well(t))
-                .child(if out_text.is_empty() {
-                    ui::text::data_muted(t, "Output will appear here as you edit or add steps.")
-                } else {
-                    text(out_text)
-                        .family(Family::Mono)
-                        .font_size(ui::text::data_size(t))
-                        .line_height(tk.text.label.line)
-                        .color(t.colors.text_body)
-                        .wrap(true)
-                        .break_words(true)
-                        .selectable()
-                        .w_full()
-                })
-                .children(
-                    (out_shown < out_bytes.len()).then(|| cut_note(t, out_shown, out_bytes.len())),
-                ),
-        );
-
-    let io_pair = if size == Size::Compact {
-        col()
-            .w_full()
-            .shrink(0.0)
-            .child(input_region)
-            .child(ui::divider(t))
-            .child(output_region)
-    } else {
-        row()
-            .w_full()
-            .shrink(0.0)
-            .child(input_region.w(0.0).grow(1.0))
-            .child(ui::vdivider(t))
-            .child(output_region.w(0.0).grow(1.0))
-    };
-
-    let mut content = col()
-        .key("decoder-pipeline-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .child(io_pair)
-        .child(ui::divider(t));
 
     if let Some(err) = &d.pipeline_error {
         content = content.child(
@@ -1049,195 +998,256 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
         );
     }
 
-    // The transform chain: one row per step, its name on the inset and its remove at the end.
-    let mut chain_bar = col().key("decoder-step-chain").w_full().shrink(0.0);
+    let count = d.steps.len();
+    content = content.child(ui::section_header(
+        cx,
+        "decoder-chain-head",
+        "Steps",
+        [muted_label(
+            t,
+            format!("{count} {}", if count == 1 { "step" } else { "steps" }),
+        )],
+    ));
 
+    let mut chain = col().key("decoder-step-chain").w_full().shrink(0.0);
     if d.steps.is_empty() {
-        chain_bar = chain_bar.child(row().w_full().pad_xy(tk.inset, tk.block).child(
-            ui::text::label(
-                t,
-                "No transform steps in chain — add a step or click Smart Decode.",
-            ),
-        ));
-    } else {
-        for (idx, step) in d.steps.iter().enumerate() {
-            let label = format!("{}. {}", idx + 1, step.label());
-            if idx > 0 {
-                chain_bar = chain_bar.child(ui::divider(t));
-            }
-            chain_bar = chain_bar.child(
-                row()
-                    .key(format!("decoder-chain-chip-{idx}"))
-                    .w_full()
-                    .h(tk.control_h + 2.0 * space::XS)
-                    .pad_xy(tk.inset, 0.0)
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(
-                        ui::text::body(t, label.clone())
-                            .max_lines(1)
-                            .tooltip(label)
-                            .w(0.0)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(
-                        ui::icon_button(
-                            cx,
-                            &format!("decoder-remove-step-{idx}"),
-                            &format!("Remove step {}", idx + 1),
-                            Builtin::Close,
-                        )
-                        .on_press(move |s: &mut App, _| remove_step(s, idx))
-                        .build(cx),
-                    ),
-            );
-        }
-    }
-
-    content = content
-        .child(ui::section_header(
-            cx,
-            "decoder-chain-head",
-            "Transform chain",
-            [ui::tag(
-                cx,
-                format!(
-                    "{} {}",
-                    d.steps.len(),
-                    if d.steps.len() == 1 { "step" } else { "steps" }
-                ),
-                Tone::Neutral,
-            )],
-        ))
-        .child(chain_bar);
-
-    // Step-by-step intermediate preview
-    if !d.pipeline_result.steps.is_empty() {
-        content = content.child(ui::divider(t)).child(ui::section_header(
-            cx,
-            "decoder-trace-head",
-            "Step-by-step preview",
-            [],
-        ));
-        for st in &d.pipeline_result.steps {
-            let idx = st.step_index;
-            let bytes = &st.output.0;
-            let sview = d.step_view(idx, bytes);
-            let title = format!("Step {}: {}", idx + 1, st.label);
-
-            let mut head_row = row()
+        chain = chain.child(
+            row()
+                .key("decoder-chain-empty")
                 .w_full()
-                .h(tk.control_h + 2.0 * space::XS)
+                .h(tk.row_h)
                 .pad_xy(tk.inset, 0.0)
-                .gap(tk.gap)
                 .align(Align::Center)
                 .child(
-                    ui::text::body_strong(t, title.clone())
-                        .tooltip(title)
-                        .min_w(0.0),
-                )
-                .child(ui::tag(cx, format!("{} B", bytes.len()), Tone::Neutral))
-                .child(el().grow(1.0));
-
-            if st.error.is_some() {
-                head_row = head_row.child(ui::tag(cx, "error", Tone::Danger));
-            } else {
-                let toggle = ui::segmented(
-                    &format!("decoder-step-view-{idx}"),
-                    "Step format",
-                    ["Text", "Hex"],
-                )
-                .selected(Some(usize::from(sview == ByteView::Hex)))
-                .on_select(move |s: &mut App, _, i| {
-                    s.decoder.step_views.insert(
-                        idx,
-                        if i == 1 {
-                            ByteView::Hex
-                        } else {
-                            ByteView::Text
-                        },
-                    );
-                    s.decoder.open = None;
-                })
-                .fold(
-                    size,
-                    d.open == Some(Open::StepView(idx)),
-                    opener(Open::StepView(idx)),
-                )
-                .build(cx);
-                head_row = head_row.child(toggle).child(
-                    ui::button(
-                        cx,
-                        &format!("decoder-step-use-{idx}"),
-                        "Use as input",
-                        Kind::Ghost,
+                    ui::text::label(
+                        t,
+                        "No steps yet. Add a step, or press Smart decode to find the layers.",
                     )
-                    .on_press(move |s: &mut App, _| {
-                        let bytes = s
-                            .decoder
-                            .pipeline_result
-                            .steps
-                            .iter()
-                            .find(|st| st.step_index == idx)
-                            .map(|st| st.output.0.clone());
-                        if let Some(bytes) = bytes {
-                            use_bytes_as_input(s, bytes);
-                        }
-                    })
-                    .build(cx),
-                );
-            }
-
-            let mut preview = col()
-                .w_full()
-                .pad_xy(tk.inset, tk.block)
-                .gap(space::SM)
-                .fill(ui::color::well(t));
-            if let Some(err) = &st.error {
-                preview = preview.child(
-                    text(err.clone())
-                        .family(Family::Mono)
-                        .font_size(ui::text::data_size(t))
-                        .line_height(tk.text.label.line)
-                        .color(t.colors.danger)
-                        .wrap(true)
-                        .break_words(true)
-                        .w_full(),
-                );
-            } else {
-                let (shown, shown_len) = preview_text(bytes, sview, MAX_STEP_PREVIEW_BYTES);
-                preview = preview
-                    .child(
-                        text(shown)
-                            .family(Family::Mono)
-                            .font_size(ui::text::data_size(t))
-                            .line_height(tk.text.label.line)
-                            .color(t.colors.text_muted)
-                            .wrap(true)
-                            .break_words(true)
-                            .selectable()
-                            .w_full(),
-                    )
-                    .children(
-                        (shown_len < bytes.len()).then(|| cut_note(t, shown_len, bytes.len())),
-                    );
-            }
-
-            content = content
-                .child(
-                    col()
-                        .key(format!("decoder-trace-step-{idx}"))
-                        .w_full()
-                        .shrink(0.0)
-                        .child(head_row)
-                        .child(preview),
-                )
-                .child(ui::divider(t));
-        }
+                    .color(t.colors.text_muted),
+                ),
+        );
     }
+    for (idx, step) in d.steps.iter().enumerate() {
+        chain = chain
+            .child(step_row(app, idx, step, cx))
+            .child(ui::divider(t));
+    }
+    content = content.child(chain);
 
+    let out_head = ui::section_header(
+        cx,
+        "decoder-output-head",
+        "Output",
+        [
+            muted_label(t, format!("{} B", out_bytes.len())),
+            format_toggle(
+                "decoder-output-view",
+                "Output format",
+                out_view,
+                size,
+                Open::OutputView,
+                app,
+                cx,
+            ),
+            ui::button(cx, "decoder-use-output", "Use as input", Kind::Ghost)
+                .disabled(out_bytes.is_empty())
+                .on_press(|s: &mut App, _| {
+                    let bytes = s.decoder.pipeline_result.final_output.0.clone();
+                    use_bytes_as_input(s, bytes);
+                })
+                .build(cx),
+            ui::icon_button(cx, "decoder-copy-output", "Copy output", Builtin::Copy)
+                .disabled(out_bytes.is_empty())
+                .on_press(|s: &mut App, act| {
+                    let d = &s.decoder;
+                    act.copy(render_bytes(
+                        &d.pipeline_result.final_output.0,
+                        d.effective_output_view(),
+                    ));
+                    s.toast(Tone::Neutral, "Copied decoder output.");
+                })
+                .build(cx)
+                .tooltip("Copy output"),
+        ],
+    );
+    content = content.child(out_head);
+    content = if out_text.is_empty() {
+        content.child(
+            row()
+                .key("decoder-output-empty")
+                .w_full()
+                .h(tk.row_h)
+                .pad_xy(tk.inset, 0.0)
+                .align(Align::Center)
+                .child(muted_label(
+                    t,
+                    "The output appears here as you edit the input or the steps.",
+                )),
+        )
+    } else {
+        let version = ui::text_version(&out_text);
+        content
+            .child(
+                ui::code_view("decoder-output", out_text, version)
+                    .max_height(OUTPUT_MAX_H)
+                    .build(cx),
+            )
+            .children((out_shown < out_bytes.len()).then(|| {
+                row().w_full().pad_xy(tk.inset, space::SM).child(cut_note(
+                    t,
+                    out_shown,
+                    out_bytes.len(),
+                ))
+            }))
+    };
     content
+}
+
+/// One step of the chain: its number, operation, HMAC secret, size, reorder and remove, and
+/// under it what the step put out (or why it failed).
+fn step_row(app: &App, idx: usize, step: &DecoderStep, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let d = &app.decoder;
+    let n = idx + 1;
+    let last = d.steps.len().saturating_sub(1);
+    let traced = d
+        .pipeline_result
+        .steps
+        .iter()
+        .find(|st| st.step_index == idx);
+
+    let op = ui::select(
+        &format!("decoder-step-op-{idx}"),
+        &format!("Step {n} operation"),
+    )
+    .options(STEP_SPECS.iter().map(|(_, l)| *l))
+    .selected(Some(StepKind::of(step).index()))
+    .open(d.open == Some(Open::StepOp(idx)))
+    .on_open(opener(Open::StepOp(idx)))
+    .on_choose(move |s: &mut App, op| set_step_op(&mut s.decoder, idx, op))
+    .max_w(STEP_OP_MAX_W)
+    .build(cx);
+
+    let mut line = row()
+        .key(format!("decoder-step-{idx}"))
+        .w_full()
+        .h(tk.control_h + 2.0 * space::XS)
+        .pad_xy(tk.inset, 0.0)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            ui::text::figure(t, n.to_string())
+                .color(t.colors.text_muted)
+                .w(STEP_NUM_W)
+                .shrink(0.0),
+        )
+        .child(op);
+    if let DecoderStep::HmacSha256 { secret } = step {
+        line = line.child(
+            ui::field(
+                cx,
+                &format!("decoder-step-secret-{idx}"),
+                "HMAC secret",
+                secret.clone(),
+            )
+            .placeholder("HMAC secret")
+            .on_change(move |s: &mut App, _, v| set_step_secret(&mut s.decoder, idx, v))
+            .build(cx)
+            .w(160.0),
+        );
+    }
+    line = line.child(el().grow(1.0));
+    if let Some(st) = traced {
+        line = line.child(muted_label(t, format!("{} B", st.output.0.len())));
+    }
+    line = line
+        .child(
+            ui::button(
+                cx,
+                &format!("decoder-step-use-{idx}"),
+                "Use as input",
+                Kind::Ghost,
+            )
+            .disabled(traced.is_none_or(|st| st.error.is_some()))
+            .on_press(move |s: &mut App, _| {
+                let bytes = s
+                    .decoder
+                    .pipeline_result
+                    .steps
+                    .iter()
+                    .find(|st| st.step_index == idx)
+                    .map(|st| st.output.0.clone());
+                if let Some(bytes) = bytes {
+                    use_bytes_as_input(s, bytes);
+                }
+            })
+            .build(cx),
+        )
+        .child(
+            ui::icon_button(
+                cx,
+                &format!("decoder-step-up-{idx}"),
+                &format!("Move step {n} up"),
+                Builtin::ArrowUp,
+            )
+            .disabled(idx == 0)
+            .on_press(move |s: &mut App, _| move_step(&mut s.decoder, idx, true))
+            .build(cx)
+            .tooltip("Move up"),
+        )
+        .child(
+            ui::icon_button(
+                cx,
+                &format!("decoder-step-down-{idx}"),
+                &format!("Move step {n} down"),
+                Builtin::ArrowDown,
+            )
+            .disabled(idx >= last)
+            .on_press(move |s: &mut App, _| move_step(&mut s.decoder, idx, false))
+            .build(cx)
+            .tooltip("Move down"),
+        )
+        .child(
+            ui::icon_button(
+                cx,
+                &format!("decoder-remove-step-{idx}"),
+                &format!("Remove step {n}"),
+                Builtin::Close,
+            )
+            .on_press(move |s: &mut App, _| remove_step(s, idx))
+            .build(cx)
+            .tooltip("Remove step"),
+        );
+
+    // What the step put out, one line, under its operation.
+    let preview = traced.map(|st| match &st.error {
+        Some(err) => ui::text::label(t, err.clone()).color(t.colors.danger),
+        None => {
+            let bytes = &st.output.0;
+            let view = if is_printable_text(bytes) {
+                ByteView::Text
+            } else {
+                ByteView::Hex
+            };
+            let (shown, _) = preview_text(bytes, view, MAX_STEP_PREVIEW_BYTES);
+            let one_line: String = shown.lines().next().unwrap_or("").to_string();
+            ui::text::data_muted(t, one_line)
+        }
+    });
+    let mut out = col().w_full().shrink(0.0).child(line);
+    if let Some(preview) = preview {
+        out = out.child(
+            row()
+                .key(format!("decoder-trace-step-{idx}"))
+                .w_full()
+                .pad_start(tk.inset + STEP_NUM_W + tk.gap)
+                .pad_end(tk.inset)
+                .child(preview.max_lines(1).w(0.0).grow(1.0).min_w(0.0))
+                .h(tk.text.label.line + space::SM),
+        );
+    }
+    out
 }
 
 fn jwt_view(app: &App, size: Size, cx: &Cx) -> El<App> {
@@ -1246,234 +1256,197 @@ fn jwt_view(app: &App, size: Size, cx: &Cx) -> El<App> {
     let d = &app.decoder;
 
     let mut content = col()
-        .key("decoder-jwt-scroll")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
+        .fade_scroll_y(cx, "decoder-jwt-scroll", ui::Surface::Island)
         .child(ui::section_header(
             cx,
             "decoder-jwt-input-head",
-            "JWT token (raw or Bearer prefix)",
-            [],
+            "Token",
+            [muted_label(t, "Raw, or with a Bearer prefix")],
         ))
         .child(
-            text_area("decoder-jwt-input")
-                .label("JWT token input")
-                .value(&d.jwt_input)
-                .placeholder("eyJhbGciOi...")
-                .family(Family::Mono)
-                .font_size(ui::text::data_size(t))
-                .color(t.colors.text_body)
-                .spellcheck(false)
-                .on_change(|s: &mut App, _, v: &str| set_jwt_input(s, v))
-                .w_full()
-                .h(96.0)
-                .pad_xy(tk.inset, tk.block)
-                .fill(ui::color::well(t)),
-        )
-        .child(ui::divider(t));
+            ui::text_area("decoder-jwt-input", "JWT token input", &d.jwt_input)
+                .placeholder("eyJhbGciOi…")
+                .mono()
+                .height(96.0)
+                .on_change(|s: &mut App, _, v: String| set_jwt_input(s, &v))
+                .build(cx),
+        );
 
     match &d.jwt_result {
         Err(err) => {
             content = content.child(
                 col().w_full().shrink(0.0).pad_xy(tk.inset, tk.block).child(
                     Banner::callout("decoder-jwt-error", Tone::Danger, err.clone())
-                        .title("Invalid JWT")
+                        .title("Not a JWT")
                         .build(cx),
                 ),
             );
         }
         Ok(res) => {
-            content = content.child(jwt_inspection_section(res, size, cx));
+            content = content.child(jwt_parts(res, size, cx));
+            content = content.child(
+                col()
+                    .w_full()
+                    .shrink(0.0)
+                    .pad_xy(tk.inset, tk.block)
+                    .child(jwt_verification(res, size, cx)),
+            );
         }
     }
 
-    content = content
-        .child(ui::divider(t))
-        .child(jwt_forge_section(app, size, cx))
-        .child(ui::divider(t))
-        .child(jwt_attack_section(app, cx));
-
-    content
-}
-
-fn jwt_inspection_section(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-
-    let alg_tone = if is_insecure_alg(&res.algorithm) {
-        Tone::Danger
-    } else {
-        Tone::Accent
-    };
-    let sig_status = if res.signature_b64.is_empty() {
-        ("empty signature", Tone::Danger)
-    } else {
-        ("signed", Tone::Success)
-    };
-    let exp_status = match res.expired {
-        None => ("exp: none", Tone::Warning),
-        Some(true) => ("expired", Tone::Warning),
-        Some(false) => ("active", Tone::Success),
-    };
-    let findings_tone = if res.findings.is_empty() {
-        Tone::Success
-    } else if res.findings.iter().any(|f| f.severity == "high") {
-        Tone::Danger
-    } else {
-        Tone::Warning
-    };
-
-    let status_strip = wrap_row()
-        .key("decoder-jwt-badges")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(ui::tag(cx, format!("alg: {}", res.algorithm), alg_tone))
-        .child(ui::tag(cx, sig_status.0, sig_status.1))
-        .child(ui::tag(cx, exp_status.0, exp_status.1))
-        .child(ui::tag(
-            cx,
-            format!("{} audit checks flagged", res.findings.len()),
-            findings_tone,
-        ));
-
-    let mut out = col().w_full().shrink(0.0).child(status_strip);
-
-    if !res.findings.is_empty() {
-        let mut findings_col = col()
-            .key("decoder-jwt-findings")
-            .w_full()
-            .shrink(0.0)
-            .pad_xy(tk.inset, space::SM)
-            .gap(space::SM);
-        for (i, finding) in res.findings.iter().enumerate() {
-            findings_col = findings_col.child(jwt_finding_row(finding, i, cx));
-        }
-        out = out.child(findings_col);
-    }
-
-    let header_pretty =
-        serde_json::to_string_pretty(&res.header_json).unwrap_or_else(|_| "{}".to_string());
-    let payload_pretty =
-        serde_json::to_string_pretty(&res.payload_json).unwrap_or_else(|_| "{}".to_string());
-
-    let header_copy = header_pretty.clone();
-    let payload_copy = payload_pretty.clone();
-
-    let header_box = col()
-        .key("decoder-jwt-header-box")
-        .w_full()
-        .child(ui::section_header(
-            cx,
-            "decoder-jwt-header-head",
-            "Header JSON",
-            [
-                ui::button(cx, "decoder-jwt-copy-header", "Copy", Kind::Ghost)
-                    .icon(Builtin::Copy)
-                    .on_press(move |s: &mut App, act| {
-                        act.copy(header_copy.clone());
-                        s.toast(Tone::Neutral, "Copied JWT header JSON.");
-                    })
-                    .build(cx),
-            ],
-        ))
-        .child(
-            col()
-                .w_full()
-                .pad_xy(tk.inset, tk.block)
-                .fill(ui::color::well(t))
-                .child(
-                    text(header_pretty)
-                        .family(Family::Mono)
-                        .font_size(ui::text::data_size(t))
-                        .line_height(tk.text.label.line)
-                        .color(t.colors.text_body)
-                        .wrap(true)
-                        .break_words(true)
-                        .selectable()
-                        .w_full(),
-                ),
-        );
-
-    let payload_box = col()
-        .key("decoder-jwt-payload-box")
-        .w_full()
-        .child(ui::section_header(
-            cx,
-            "decoder-jwt-payload-head",
-            "Payload Claims JSON",
-            [
-                ui::button(cx, "decoder-jwt-copy-payload", "Copy", Kind::Ghost)
-                    .icon(Builtin::Copy)
-                    .on_press(move |s: &mut App, act| {
-                        act.copy(payload_copy.clone());
-                        s.toast(Tone::Neutral, "Copied JWT payload JSON.");
-                    })
-                    .build(cx),
-            ],
-        ))
-        .child(
-            col()
-                .w_full()
-                .pad_xy(tk.inset, tk.block)
-                .fill(ui::color::well(t))
-                .child(
-                    text(payload_pretty)
-                        .family(Family::Mono)
-                        .font_size(ui::text::data_size(t))
-                        .line_height(tk.text.label.line)
-                        .color(t.colors.text_body)
-                        .wrap(true)
-                        .break_words(true)
-                        .selectable()
-                        .w_full(),
-                ),
-        );
-
-    let json_pair = if size == Size::Compact {
+    content.child(
         col()
             .w_full()
-            .child(header_box)
-            .child(ui::divider(t))
-            .child(payload_box)
+            .shrink(0.0)
+            .pad_xy(tk.inset, tk.block)
+            .child(form::sections(
+                "decoder-jwt-sections",
+                [
+                    jwt_forge_section(app, size, cx),
+                    jwt_attack_section(app, size, cx),
+                ],
+            )),
+    )
+}
+
+/// The token's header and claims, side by side where there is room.
+fn jwt_parts(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let part = |key: &str, title: &str, json: &Value, toast: &'static str| {
+        let pretty = serde_json::to_string_pretty(json).unwrap_or_else(|_| "{}".to_string());
+        let copy = pretty.clone();
+        let version = ui::text_version(&pretty);
+        col()
+            .key(format!("{key}-box"))
+            .w_full()
+            .child(ui::section_header(
+                cx,
+                &format!("{key}-head"),
+                title,
+                [ui::icon_button(
+                    cx,
+                    &format!("{key}-copy"),
+                    &format!("Copy {title}"),
+                    Builtin::Copy,
+                )
+                .on_press(move |s: &mut App, act| {
+                    act.copy(copy.clone());
+                    s.toast(Tone::Neutral, toast);
+                })
+                .build(cx)
+                .tooltip(format!("Copy {}", title.to_ascii_lowercase()))],
+            ))
+            .child(
+                ui::code_view(format!("{key}-json"), pretty, version)
+                    .max_height(JSON_MAX_H)
+                    .build(cx),
+            )
+    };
+    let header = part(
+        "decoder-jwt-header",
+        "Header",
+        &res.header_json,
+        "Copied JWT header JSON.",
+    );
+    let claims = part(
+        "decoder-jwt-payload",
+        "Claims",
+        &res.payload_json,
+        "Copied JWT claims JSON.",
+    );
+    if size == Size::Compact {
+        col().w_full().shrink(0.0).child(header).child(claims)
     } else {
         row()
             .w_full()
-            .child(header_box.w(0.0).grow(1.0))
+            .shrink(0.0)
+            .child(header.w(0.0).grow(1.0))
             .child(ui::vdivider(t))
-            .child(payload_box.w(0.0).grow(1.0))
-    };
-
-    out.child(ui::divider(t)).child(json_pair)
+            .child(claims.w(0.0).grow(1.0))
+    }
 }
 
-fn jwt_finding_row(finding: &JwtAuditFinding, index: usize, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let tone = severity_tone(&finding.severity);
-    let tint = match tone {
-        Tone::Danger => t.colors.danger.with_alpha(0.08),
-        Tone::Warning => t.colors.warning.with_alpha(0.10),
-        _ => ui::color::well(t),
+fn jwt_verification(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
+    let alg_tone = if is_insecure_alg(&res.algorithm) {
+        Tone::Danger
+    } else {
+        Tone::Neutral
     };
-    row()
-        .key(format!("decoder-jwt-finding-{index}"))
-        .w_full()
-        .pad_xy(space::MD, space::SM)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .fill(tint)
-        .radius(tk.radius.control)
-        .child(ui::tag(
+    let (sig, sig_tone) = if res.signature_b64.is_empty() {
+        ("Empty", Tone::Danger)
+    } else {
+        ("Present", Tone::Neutral)
+    };
+    let (exp, exp_tone) = match res.expired {
+        None => ("No exp claim", Tone::Warning),
+        Some(true) => ("Expired", Tone::Warning),
+        Some(false) => ("Active", Tone::Success),
+    };
+    let mut rows = vec![
+        form::row(
             cx,
-            format!("{} · {}", finding.code, finding.severity),
-            tone,
-        ))
-        .child(ui::text::body(t, finding.message.clone()).w(0.0).grow(1.0))
+            "decoder-jwt-alg",
+            size,
+            "Algorithm",
+            "none, or no alg at all, passes a verifier that trusts the header.",
+            ui::tag(cx, res.algorithm.clone(), alg_tone),
+        ),
+        form::row(
+            cx,
+            "decoder-jwt-sig",
+            size,
+            "Signature",
+            "",
+            ui::tag(cx, sig, sig_tone),
+        ),
+        form::row(
+            cx,
+            "decoder-jwt-exp",
+            size,
+            "Expiry",
+            "",
+            ui::tag(cx, exp, exp_tone),
+        ),
+    ];
+    for (i, f) in res.findings.iter().enumerate() {
+        rows.push(form::row(
+            cx,
+            &format!("decoder-jwt-finding-{i}"),
+            size,
+            &f.code,
+            &f.message,
+            ui::tag(cx, sentence(&f.severity), severity_tone(&f.severity)),
+        ));
+    }
+    let flagged = res.findings.len();
+    let description = if flagged == 0 {
+        "No audit check flagged this token.".to_string()
+    } else {
+        format!(
+            "{flagged} audit {} flagged this token.",
+            if flagged == 1 { "check" } else { "checks" }
+        )
+    };
+    form::section(
+        cx,
+        "decoder-jwt-verify",
+        "Verification",
+        Some(&description),
+        rows,
+    )
+}
+
+/// `high` as `High`.
+fn sentence(word: &str) -> String {
+    let mut c = word.chars();
+    c.next().map_or_else(String::new, |f| {
+        f.to_uppercase()
+            .chain(c.flat_map(char::to_lowercase))
+            .collect()
+    })
 }
 
 fn jwt_forge_section(app: &App, size: Size, cx: &Cx) -> El<App> {
@@ -1482,488 +1455,424 @@ fn jwt_forge_section(app: &App, size: Size, cx: &Cx) -> El<App> {
     let d = &app.decoder;
     let override_problem = parse_claim_overrides(&d.claim_overrides).err();
 
-    let mut out = col()
-        .key("decoder-jwt-forge-section")
-        .w_full()
-        .shrink(0.0)
-        .child(ui::section_header(
+    let well = |key: &str, label: &str, value: &str, ph: &str, set: fn(&mut State, String)| {
+        ui::text_area(key, label, value)
+            .placeholder(ph)
+            .mono()
+            .height(84.0)
+            .on_change(move |s: &mut App, _, v: String| set(&mut s.decoder, v))
+            .build(cx)
+    };
+
+    let mut rows = vec![
+        form::stacked(
             cx,
-            "decoder-jwt-forge-head",
-            "Forge & Re-sign",
-            [],
-        ));
-
-    let overrides_col = col()
-        .w_full()
-        .gap(space::XS)
-        .child(ui::text::label(t, "Claim overrides (JSON object)"))
-        .child(
-            text_area("decoder-jwt-overrides")
-                .label("JWT claim overrides")
-                .value(&d.claim_overrides)
-                .placeholder(r#"{"role": "admin"}"#)
-                .family(Family::Mono)
-                .font_size(ui::text::data_size(t))
-                .color(t.colors.text_body)
-                .spellcheck(false)
-                .on_change(|s: &mut App, _, v: &str| s.decoder.claim_overrides = v.to_string())
-                .w_full()
-                .h(84.0)
-                .pad_xy(space::MD, space::SM)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control),
-        );
-
-    let pem_col = col()
-        .w_full()
-        .gap(space::XS)
-        .child(ui::text::label(
-            t,
-            "Public key PEM (RS/ES → HS256 confusion)",
-        ))
-        .child(
-            text_area("decoder-jwt-pem")
-                .label("JWT public key PEM")
-                .value(&d.public_key_pem)
-                .placeholder("-----BEGIN PUBLIC KEY-----")
-                .family(Family::Mono)
-                .font_size(ui::text::data_size(t))
-                .color(t.colors.text_body)
-                .spellcheck(false)
-                .on_change(|s: &mut App, _, v: &str| s.decoder.public_key_pem = v.to_string())
-                .w_full()
-                .h(84.0)
-                .pad_xy(space::MD, space::SM)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control),
-        );
-
-    let secrets_col = col()
-        .w_full()
-        .gap(space::XS)
-        .child(ui::text::label(
-            t,
-            "Extra HMAC secrets to brute-force (one per line)",
-        ))
-        .child(
-            text_area("decoder-jwt-secrets")
-                .label("JWT extra HMAC secrets")
-                .value(&d.extra_secrets)
-                .placeholder("my-secret\nstaging-jwt-key")
-                .family(Family::Mono)
-                .font_size(ui::text::data_size(t))
-                .color(t.colors.text_body)
-                .spellcheck(false)
-                .on_change(|s: &mut App, _, v: &str| s.decoder.extra_secrets = v.to_string())
-                .w_full()
-                .h(84.0)
-                .pad_xy(space::MD, space::SM)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control),
-        );
-
-    let callback_and_resign = col()
-        .w_full()
-        .gap(space::SM)
-        .child(
-            col()
-                .w_full()
-                .gap(space::XS)
-                .child(ui::text::label(t, "Callback URL (jku / x5u)"))
-                .child(
+            "decoder-jwt-overrides-row",
+            "Claim overrides",
+            "A JSON object merged into the claims of every variant.",
+            well(
+                "decoder-jwt-overrides",
+                "JWT claim overrides",
+                &d.claim_overrides,
+                r#"{"role": "admin"}"#,
+                |d, v| d.claim_overrides = v,
+            ),
+        ),
+        form::stacked(
+            cx,
+            "decoder-jwt-pem-row",
+            "Public key",
+            "PEM, for the RS or ES to HS256 key confusion variant.",
+            well(
+                "decoder-jwt-pem",
+                "JWT public key PEM",
+                &d.public_key_pem,
+                "-----BEGIN PUBLIC KEY-----",
+                |d, v| d.public_key_pem = v,
+            ),
+        ),
+        form::stacked(
+            cx,
+            "decoder-jwt-secrets-row",
+            "HMAC secrets to try",
+            "One per line, tried with the built-in list.",
+            well(
+                "decoder-jwt-secrets",
+                "JWT extra HMAC secrets",
+                &d.extra_secrets,
+                "my-secret\nstaging-jwt-key",
+                |d, v| d.extra_secrets = v,
+            ),
+        ),
+        form::row(
+            cx,
+            "decoder-jwt-callback-row",
+            size,
+            "Callback URL",
+            "Where the jku and x5u variants point.",
+            ui::field(
+                cx,
+                "decoder-jwt-callback",
+                "Callback URL",
+                d.callback_url.clone(),
+            )
+            .placeholder("https://…")
+            .on_change(|s: &mut App, _, v| s.decoder.callback_url = v)
+            .build(cx)
+            .w(FIELD_W),
+        ),
+        form::row(
+            cx,
+            "decoder-jwt-resign-row",
+            size,
+            "Re-sign with HS256",
+            "Signs the token with its claims and the overrides, using this secret.",
+            ui::controls(
+                cx,
+                [
                     ui::field(
                         cx,
-                        "decoder-jwt-callback",
-                        "Callback URL",
-                        d.callback_url.clone(),
+                        "decoder-jwt-resign-secret",
+                        "HS256 secret",
+                        d.resign_secret.clone(),
                     )
-                    .placeholder("https://…")
-                    .on_change(|s: &mut App, _, v| s.decoder.callback_url = v)
+                    .placeholder("Secret")
+                    .on_change(|s: &mut App, _, v| s.decoder.resign_secret = v)
                     .build(cx)
-                    .w_full(),
-                ),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(space::XS)
-                .child(ui::text::label(t, "Direct HS256 re-sign secret"))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .child(
-                            ui::field(
-                                cx,
-                                "decoder-jwt-resign-secret",
-                                "HS256 secret",
-                                d.resign_secret.clone(),
-                            )
-                            .placeholder("secret")
-                            .on_change(|s: &mut App, _, v| s.decoder.resign_secret = v)
-                            .build(cx)
-                            .w(0.0)
-                            .grow(1.0),
+                    .w(160.0),
+                    ui::button(cx, "decoder-jwt-resign-btn", "Re-sign", Kind::Quiet)
+                        .disabled(
+                            override_problem.is_some() || strip_bearer(&d.jwt_input).is_empty(),
                         )
-                        .child(
-                            ui::button(cx, "decoder-jwt-resign-btn", "Re-sign HS256", Kind::Quiet)
-                                .disabled(
-                                    override_problem.is_some()
-                                        || strip_bearer(&d.jwt_input).is_empty(),
-                                )
-                                .on_press(|s: &mut App, _| run_jwt_resign(s))
-                                .build(cx)
-                                .shrink(0.0),
-                        ),
-                ),
-        );
-
-    let pair1 = if size == Size::Compact {
-        col()
-            .w_full()
-            .gap(tk.block)
-            .child(overrides_col)
-            .child(pem_col)
-    } else {
-        row()
-            .w_full()
-            .gap(tk.block)
-            .child(overrides_col.w(0.0).grow(1.0))
-            .child(pem_col.w(0.0).grow(1.0))
-    };
-    let pair2 = if size == Size::Compact {
-        col()
-            .w_full()
-            .gap(tk.block)
-            .child(secrets_col)
-            .child(callback_and_resign)
-    } else {
-        row()
-            .w_full()
-            .gap(tk.block)
-            .child(secrets_col.w(0.0).grow(1.0))
-            .child(callback_and_resign.w(0.0).grow(1.0))
-    };
-
-    let mut form_body = col()
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(pair1)
-        .child(pair2);
+                        .on_press(|s: &mut App, _| run_jwt_resign(s))
+                        .build(cx),
+                ],
+            ),
+        ),
+    ];
 
     if let Some(err) = override_problem.or_else(|| d.forge_error.clone()) {
-        form_body = form_body.child(
-            Banner::callout("decoder-jwt-forge-error", Tone::Danger, err)
-                .title("Forge error")
-                .build(cx),
+        rows.push(
+            col().w_full().pad_xy(0.0, tk.block).child(
+                Banner::callout("decoder-jwt-forge-error", Tone::Danger, err)
+                    .title("Forge error")
+                    .build(cx),
+            ),
         );
     }
 
     if let Some(resigned) = &d.resigned_token {
         let copy_tok = resigned.clone();
         let load_tok = resigned.clone();
-        form_body = form_body.child(
+        let version = ui::text_version(resigned);
+        rows.push(
             col()
                 .key("decoder-jwt-resigned")
                 .w_full()
-                .pad_xy(space::MD, space::SM)
-                .gap(space::SM)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control)
+                .pad_xy(0.0, tk.block)
+                .gap(tk.gap)
                 .child(
                     row()
                         .w_full()
                         .gap(tk.gap)
                         .align(Align::Center)
-                        .child(ui::tag(cx, "Re-signed HS256 token", Tone::Success))
-                        .child(el().grow(1.0))
+                        .child(ui::text::body_strong(t, "Re-signed token").w(0.0).grow(1.0))
                         .child(
                             ui::button(cx, "decoder-jwt-resigned-load", "Inspect", Kind::Ghost)
                                 .on_press(move |s: &mut App, _| set_jwt_input(s, &load_tok))
                                 .build(cx),
                         )
                         .child(
-                            ui::button(cx, "decoder-jwt-resigned-copy", "Copy token", Kind::Quiet)
-                                .icon(Builtin::Copy)
-                                .on_press(move |s: &mut App, act| {
-                                    act.copy(copy_tok.clone());
-                                    s.toast(Tone::Neutral, "Copied re-signed JWT.");
-                                })
-                                .build(cx),
+                            ui::icon_button(
+                                cx,
+                                "decoder-jwt-resigned-copy",
+                                "Copy re-signed token",
+                                Builtin::Copy,
+                            )
+                            .on_press(move |s: &mut App, act| {
+                                act.copy(copy_tok.clone());
+                                s.toast(Tone::Neutral, "Copied re-signed JWT.");
+                            })
+                            .build(cx)
+                            .tooltip("Copy token"),
                         ),
                 )
                 .child(
-                    text(resigned.clone())
-                        .family(Family::Mono)
-                        .font_size(ui::text::data_size(t))
-                        .line_height(tk.text.label.line)
-                        .color(t.colors.text_body)
-                        .wrap(true)
-                        .break_words(true)
-                        .selectable()
-                        .w_full(),
+                    ui::code_view("decoder-jwt-resigned-token", resigned.clone(), version)
+                        .max_height(96.0)
+                        .build(cx),
                 ),
         );
     }
 
     if let Some(forged) = &d.forged {
         if let Some(secret) = &forged.cracked_secret {
-            form_body = form_body.child(
-                Banner::callout(
-                    "decoder-jwt-cracked",
-                    Tone::Danger,
-                    format!("The token is signed with HMAC secret \"{secret}\"."),
-                )
-                .title("Signing secret cracked")
-                .build(cx),
-            );
-        }
-        let chosen_count = d.chosen_variants().len();
-        let jwks_copy = forged.jwks_json.clone();
-        let mut variants_head = row()
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::Center)
-            .child(ui::text::body_strong(
-                t,
-                format!(
-                    "Forged variants · {chosen_count} of {} selected",
-                    forged.variants.len()
-                ),
-            ))
-            .child(el().grow(1.0));
-        if !forged.jwks_json.is_empty() {
-            variants_head = variants_head.child(
-                ui::button(cx, "decoder-jwt-copy-jwks", "Copy JWKS", Kind::Quiet)
-                    .icon(Builtin::Copy)
-                    .on_press(move |s: &mut App, act| {
-                        act.copy(jwks_copy.clone());
-                        s.toast(Tone::Neutral, "Copied JWKS JSON.");
-                    })
+            rows.push(
+                col().w_full().pad_xy(0.0, tk.block).child(
+                    Banner::callout(
+                        "decoder-jwt-cracked",
+                        Tone::Danger,
+                        format!("The token is signed with HMAC secret \"{secret}\"."),
+                    )
+                    .title("Signing secret cracked")
                     .build(cx),
+                ),
             );
         }
-        form_body = form_body.child(variants_head);
-
-        let mut list = col().key("decoder-jwt-variants").w_full();
-        for (i, variant) in forged.variants.iter().enumerate() {
-            let included = !d.excluded_variants.contains(&variant.id);
-            let vid = variant.id.clone();
-            let copy_tok = variant.token.clone();
-            let load_tok = variant.token.clone();
-            list = list
-                .child(
-                    row()
-                        .key(format!("decoder-jwt-variant-{i}"))
-                        .w_full()
-                        .pad_xy(0.0, space::SM)
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .child(
-                            Checkbox::new(
-                                format!("decoder-jwt-var-check-{i}"),
-                                format!("Send {}", variant.id),
-                            )
-                            .state(included)
-                            .hide_label()
-                            .on_change(move |s: &mut App, _, check| {
-                                if check.is_on() {
-                                    s.decoder.excluded_variants.remove(&vid);
-                                } else {
-                                    s.decoder.excluded_variants.insert(vid.clone());
-                                }
-                            })
-                            .build(cx),
-                        )
-                        .child(
-                            col()
-                                .w(0.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(space::XXS)
-                                .child(
-                                    ui::text::data(t, variant.id.clone())
-                                        .tooltip(variant.id.clone())
-                                        .min_w(0.0),
-                                )
-                                .child(
-                                    ui::text::caption(t, variant.description.clone())
-                                        .tooltip(variant.description.clone())
-                                        .min_w(0.0),
-                                ),
-                        )
-                        .child(
-                            ui::button(
-                                cx,
-                                &format!("decoder-jwt-var-inspect-{i}"),
-                                "Inspect",
-                                Kind::Ghost,
-                            )
-                            .on_press(move |s: &mut App, _| set_jwt_input(s, &load_tok))
-                            .build(cx)
-                            .shrink(0.0),
-                        )
-                        .child(
-                            ui::button(
-                                cx,
-                                &format!("decoder-jwt-var-copy-{i}"),
-                                "Copy token",
-                                Kind::Quiet,
-                            )
-                            .icon(Builtin::Copy)
-                            .on_press(move |s: &mut App, act| {
-                                act.copy(copy_tok.clone());
-                                s.toast(Tone::Neutral, "Copied forged JWT token.");
-                            })
-                            .build(cx)
-                            .shrink(0.0),
-                        ),
-                )
-                .child(ui::divider(t));
-        }
-        form_body = form_body.child(list);
+        rows.push(variants_list(app, forged, cx));
     }
 
-    out = out.child(form_body);
-    out
+    form::section(
+        cx,
+        "decoder-jwt-forge-section",
+        "Forge and re-sign",
+        Some("Forge variants builds every attack token; pick the ones to send below."),
+        rows,
+    )
 }
 
-fn jwt_attack_section(app: &App, cx: &Cx) -> El<App> {
+fn variants_list(app: &App, forged: &JwtForgeResult, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let d = &app.decoder;
+    let chosen_count = d.chosen_variants().len();
+    let jwks_copy = forged.jwks_json.clone();
+    let mut head = row()
+        .key("decoder-jwt-variants-head")
+        .w_full()
+        .h(tk.control_h + 2.0 * space::XS)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(ui::text::body_strong(t, "Forged variants").shrink(0.0))
+        .child(
+            muted_label(
+                t,
+                format!("{chosen_count} of {} chosen", forged.variants.len()),
+            )
+            .w(0.0)
+            .grow(1.0),
+        );
+    if !forged.jwks_json.is_empty() {
+        head = head.child(
+            ui::button(cx, "decoder-jwt-copy-jwks", "Copy JWKS", Kind::Quiet)
+                .icon(Builtin::Copy)
+                .on_press(move |s: &mut App, act| {
+                    act.copy(jwks_copy.clone());
+                    s.toast(Tone::Neutral, "Copied JWKS JSON.");
+                })
+                .build(cx),
+        );
+    }
+
+    let mut list = col().key("decoder-jwt-variants").w_full().child(head);
+    for (i, variant) in forged.variants.iter().enumerate() {
+        let included = !d.excluded_variants.contains(&variant.id);
+        let vid = variant.id.clone();
+        let copy_tok = variant.token.clone();
+        let load_tok = variant.token.clone();
+        list = list.child(ui::divider(t)).child(
+            row()
+                .key(format!("decoder-jwt-variant-{i}"))
+                .w_full()
+                .pad_xy(0.0, space::SM)
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    Checkbox::new(
+                        format!("decoder-jwt-var-check-{i}"),
+                        format!("Send {}", variant.id),
+                    )
+                    .state(included)
+                    .hide_label()
+                    .on_change(move |s: &mut App, _, check| {
+                        if check.is_on() {
+                            s.decoder.excluded_variants.remove(&vid);
+                        } else {
+                            s.decoder.excluded_variants.insert(vid.clone());
+                        }
+                    })
+                    .build(cx),
+                )
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(space::XXS)
+                        .child(
+                            ui::text::data(t, variant.id.clone())
+                                .tooltip(variant.id.clone())
+                                .min_w(0.0),
+                        )
+                        .child(
+                            ui::text::label(t, variant.description.clone())
+                                .color(t.colors.text_muted)
+                                .tooltip(variant.description.clone())
+                                .min_w(0.0),
+                        ),
+                )
+                .child(
+                    ui::button(
+                        cx,
+                        &format!("decoder-jwt-var-inspect-{i}"),
+                        "Inspect",
+                        Kind::Ghost,
+                    )
+                    .on_press(move |s: &mut App, _| set_jwt_input(s, &load_tok))
+                    .build(cx)
+                    .shrink(0.0),
+                )
+                .child(
+                    ui::icon_button(
+                        cx,
+                        &format!("decoder-jwt-var-copy-{i}"),
+                        "Copy token",
+                        Builtin::Copy,
+                    )
+                    .on_press(move |s: &mut App, act| {
+                        act.copy(copy_tok.clone());
+                        s.toast(Tone::Neutral, "Copied forged JWT token.");
+                    })
+                    .build(cx)
+                    .tooltip("Copy token")
+                    .shrink(0.0),
+                ),
+        );
+    }
+    list.pad_xy(0.0, tk.block)
+}
+
+fn jwt_attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let d = &app.decoder;
     let chosen_len = d.chosen_variants().len();
 
-    let mut body = col()
-        .key("decoder-jwt-attack-body")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(ui::text::body(
-            t,
-            "Each selected forged variant replaces the token in this request through workspace scope and pacing.",
-        ))
-        .child(
-            col()
-                .w_full()
-                .gap(space::XS)
-                .child(ui::text::label(
-                    t,
-                    "Target origin (used when the request line has only a path)",
-                ))
-                .child(
-                    ui::field(
-                        cx,
-                        "decoder-jwt-origin",
-                        "Target origin",
-                        d.attack_origin.clone(),
+    let mut rows = vec![
+        form::row(
+            cx,
+            "decoder-jwt-origin-row",
+            size,
+            "Target origin",
+            "Used when the request line has only a path.",
+            ui::field(
+                cx,
+                "decoder-jwt-origin",
+                "Target origin",
+                d.attack_origin.clone(),
+            )
+            .placeholder("https://app.example")
+            .on_change(|s: &mut App, _, v| s.decoder.attack_origin = v)
+            .build(cx)
+            .w(FIELD_W),
+        ),
+        form::stacked(
+            cx,
+            "decoder-jwt-raw-request-row",
+            "Request",
+            "The raw request whose token each variant replaces.",
+            ui::text_area(
+                "decoder-jwt-raw-request",
+                "JWT target raw request",
+                &d.attack_raw,
+            )
+            .placeholder("GET /api/me HTTP/1.1\nHost: app.example\nAuthorization: Bearer eyJ…")
+            .mono()
+            .height(120.0)
+            .on_change(|s: &mut App, _, v: String| s.decoder.attack_raw = v)
+            .build(cx),
+        ),
+        row()
+            .key("decoder-jwt-run-row")
+            .w_full()
+            .pad_xy(0.0, tk.block)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                ui::button(cx, "decoder-jwt-run-attack", "Run attack", Kind::Quiet)
+                    .icon(Builtin::Play)
+                    .loading(d.attack_busy)
+                    .disabled(
+                        d.attack_busy
+                            || chosen_len == 0
+                            || d.attack_raw.trim().is_empty()
+                            || app.host.is_none(),
                     )
-                    .placeholder("https://app.example")
-                    .on_change(|s: &mut App, _, v| s.decoder.attack_origin = v)
-                    .build(cx)
-                    .w_full(),
-                ),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(space::XS)
-                .child(ui::text::label(t, "Raw HTTP target request"))
-                .child(
-                    text_area("decoder-jwt-raw-request")
-                        .label("JWT target raw request")
-                        .value(&d.attack_raw)
-                        .placeholder("GET /api/me HTTP/1.1\nHost: app.example\nAuthorization: Bearer eyJ…")
-                        .family(Family::Mono)
-                        .font_size(ui::text::data_size(t))
-                        .color(t.colors.text_body)
-                        .spellcheck(false)
-                        .on_change(|s: &mut App, _, v: &str| s.decoder.attack_raw = v.to_string())
-                        .w_full()
-                        .h(120.0)
-                        .pad_xy(space::MD, space::SM)
-                        .fill(ui::color::well(t))
-                        .radius(tk.radius.control),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    ui::button(cx, "decoder-jwt-run-attack", "Run attack", Kind::Quiet)
-                        .icon(Builtin::Play)
-                        .loading(d.attack_busy)
-                        .disabled(
-                            d.attack_busy
-                                || chosen_len == 0
-                                || d.attack_raw.trim().is_empty()
-                                || app.host.is_none(),
-                        )
-                        .on_press(|s: &mut App, _| run_jwt_attack_cmd(s))
-                        .build(cx),
-                )
-                .child(ui::text::caption(
-                    t,
-                    if chosen_len == 0 {
-                        "Forge variants above first to enable active replay."
-                    } else {
-                        "Accepted variants are saved as workspace findings."
-                    },
-                )),
-        );
+                    .on_press(|s: &mut App, _| run_jwt_attack_cmd(s))
+                    .build(cx),
+            )
+            .child(muted_label(
+                t,
+                if chosen_len == 0 {
+                    "Forge variants first to send them."
+                } else {
+                    "Accepted variants are saved as workspace findings."
+                },
+            )),
+    ];
 
     if let Some(report) = &d.attack_report {
         if let Some(err) = &report.error {
-            body = body.child(
-                Banner::callout("decoder-jwt-attack-err", Tone::Danger, err.clone())
-                    .title("Attack error")
-                    .build(cx),
+            rows.push(
+                col().w_full().pad_xy(0.0, tk.block).child(
+                    Banner::callout("decoder-jwt-attack-err", Tone::Danger, err.clone())
+                        .title("Attack error")
+                        .build(cx),
+                ),
             );
         }
         if report.inconclusive {
-            body = body.child(
-                Banner::callout(
-                    "decoder-jwt-attack-inconclusive",
-                    Tone::Warning,
-                    "The endpoint answers the same with a tampered signature; pick a request that needs the token.",
-                )
-                .title("Inconclusive")
-                .build(cx),
+            rows.push(
+                col().w_full().pad_xy(0.0, tk.block).child(
+                    Banner::callout(
+                        "decoder-jwt-attack-inconclusive",
+                        Tone::Warning,
+                        "The endpoint answers the same with a tampered signature; pick a request that needs the token.",
+                    )
+                    .title("Inconclusive")
+                    .build(cx),
+                ),
             );
         }
+        let probe = |p: Option<&JwtProbeSummary>| {
+            p.map_or_else(
+                || "no response".to_string(),
+                |p| format!("{}, {} B", p.status, p.length),
+            )
+        };
         let accepted = report.results.iter().filter(|r| r.accepted).count();
-        let baseline_str = report.baseline.as_ref().map_or_else(
-            || "Valid token: no response".to_string(),
-            |p| format!("Valid token: {} · {} B", p.status, p.length),
-        );
-        let control_str = report.control.as_ref().map_or_else(
-            || "Tampered signature: no response".to_string(),
-            |p| format!("Tampered signature: {} · {} B", p.status, p.length),
-        );
-        body = body.child(
-            wrap_row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(ui::tag(cx, baseline_str, Tone::Neutral))
-                .child(ui::tag(cx, control_str, Tone::Neutral))
-                .child(ui::tag(
-                    cx,
-                    format!("{accepted} accepted · {} findings", report.findings.len()),
-                    if accepted > 0 {
-                        Tone::Danger
-                    } else {
-                        Tone::Success
-                    },
-                )),
-        );
-
+        rows.push(form::row(
+            cx,
+            "decoder-jwt-baseline",
+            size,
+            "Valid token",
+            "",
+            ui::text::data(t, probe(report.baseline.as_ref())),
+        ));
+        rows.push(form::row(
+            cx,
+            "decoder-jwt-control",
+            size,
+            "Tampered signature",
+            "",
+            ui::text::data(t, probe(report.control.as_ref())),
+        ));
+        rows.push(form::row(
+            cx,
+            "decoder-jwt-accepted",
+            size,
+            "Accepted",
+            format!("{} findings saved.", report.findings.len()),
+            ui::tag(
+                cx,
+                format!("{accepted} of {}", report.results.len()),
+                if accepted > 0 {
+                    Tone::Danger
+                } else {
+                    Tone::Success
+                },
+            ),
+        ));
         let mut table = col().key("decoder-jwt-attack-results").w_full();
         for (i, res) in report.results.iter().enumerate() {
             let status = res
@@ -1974,49 +1883,48 @@ fn jwt_attack_section(app: &App, cx: &Cx) -> El<App> {
                 .response
                 .as_ref()
                 .map_or_else(|| "—".to_string(), |p| format!("{} B", p.length));
-            table = table
-                .child(
-                    row()
-                        .key(format!("decoder-jwt-attack-row-{i}"))
-                        .w_full()
-                        .h(tk.row_h)
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .child(
-                            ui::text::data(t, res.id.clone())
-                                .tooltip(res.description.clone())
-                                .w(0.0)
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .child(ui::text::figure(t, status).w(56.0))
-                        .child(ui::text::figure(t, len).w(72.0))
-                        .child(ui::tag(
-                            cx,
-                            if res.accepted { "accepted" } else { "rejected" },
-                            if res.accepted {
-                                Tone::Danger
-                            } else {
-                                Tone::Neutral
-                            },
-                        )),
-                )
-                .child(ui::divider(t));
+            if i > 0 {
+                table = table.child(ui::divider(t));
+            }
+            table = table.child(
+                row()
+                    .key(format!("decoder-jwt-attack-row-{i}"))
+                    .w_full()
+                    .h(tk.row_h)
+                    .gap(tk.gap)
+                    .align(Align::Center)
+                    .child(
+                        ui::text::data(t, res.id.clone())
+                            .tooltip(res.description.clone())
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(ui::text::figure(t, status).w(56.0))
+                    .child(ui::text::figure(t, len).w(72.0))
+                    .child(ui::tag(
+                        cx,
+                        if res.accepted { "Accepted" } else { "Rejected" },
+                        if res.accepted {
+                            Tone::Danger
+                        } else {
+                            Tone::Neutral
+                        },
+                    )),
+            );
         }
-        body = body.child(table);
+        rows.push(table);
     }
 
-    col()
-        .key("decoder-jwt-attack-section")
-        .w_full()
-        .shrink(0.0)
-        .child(ui::section_header(
-            cx,
-            "decoder-jwt-attack-head",
-            "Target request attack",
-            [],
-        ))
-        .child(body)
+    form::section(
+        cx,
+        "decoder-jwt-attack-section",
+        "Send to a target",
+        Some(
+            "Each chosen variant replaces the token in this request, within workspace scope and pacing.",
+        ),
+        rows,
+    )
 }
 
 /// The text the shown section edits, for find and replace: the Pipeline's input, or the JWT
@@ -2224,6 +2132,61 @@ mod tests {
                 .iter()
                 .any(|v| v.id == "weak-secret-resigned")
         );
+    }
+
+    #[test]
+    fn a_received_response_becomes_the_input_and_runs_through_the_chain() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut app = App::new(ws.path(), true);
+        let mut act = Act::default();
+        app.decoder.tab = DecoderTab::Jwt;
+        app.decoder.steps = vec![DecoderStep::Base64Decode];
+        let msg = Message {
+            request: "GET / HTTP/1.1\n\n".to_string(),
+            response: Some("aGk=".to_string()),
+            ..Message::default()
+        };
+        receive(&mut app, &mut act, &msg, Part::Response);
+        assert_eq!(app.decoder.tab, DecoderTab::Pipeline);
+        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Decoder);
+        assert_eq!(app.decoder.input, "aGk=");
+        assert_eq!(app.decoder.pipeline_result.final_output.0, b"hi");
+
+        receive(&mut app, &mut act, &msg, Part::Request);
+        assert_eq!(app.decoder.input, "GET / HTTP/1.1\n\n");
+    }
+
+    #[test]
+    fn steps_reorder_and_change_operation_keeping_an_hmac_secret() {
+        let mut d = State {
+            input: "a b".to_string(),
+            steps: vec![DecoderStep::UrlEncode, DecoderStep::Base64Encode],
+            ..State::default()
+        };
+        d.recompute_pipeline();
+        let encoded = d.pipeline_result.final_output.0.clone();
+        move_step(&mut d, 1, true);
+        assert_eq!(
+            d.steps,
+            vec![DecoderStep::Base64Encode, DecoderStep::UrlEncode]
+        );
+        assert_ne!(d.pipeline_result.final_output.0, encoded);
+        // The ends do not move past themselves.
+        move_step(&mut d, 0, true);
+        move_step(&mut d, 1, false);
+        assert_eq!(d.steps[0], DecoderStep::Base64Encode);
+
+        let hmac = StepKind::HmacSha256.index();
+        set_step_op(&mut d, 0, hmac);
+        set_step_secret(&mut d, 0, "k".to_string());
+        set_step_op(&mut d, 0, hmac);
+        assert_eq!(
+            d.steps[0],
+            DecoderStep::HmacSha256 {
+                secret: "k".to_string()
+            }
+        );
+        assert_eq!(StepKind::of(&d.steps[1]), StepKind::UrlEncode);
     }
 
     #[test]

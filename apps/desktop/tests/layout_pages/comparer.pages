@@ -2,23 +2,43 @@
 press comparer-mode:0
 == bytes
 press comparer-mode:2
-== side-by-side
+== lines
 press comparer-mode:1
+== side-by-side
 press comparer-layout:1
-== ignore-ws
-press comparer-ignore-ws
-== load-left-open
-press comparer-load-left
+== more
+press comparer-toolbar-more
 tick 100
 settle
-== load-left-chosen
-press comparer-load-left:list:0
+== ignore-ws
+press comparer-toolbar-more:menu:0
+tick 100
+== add-open
+press comparer-add
+tick 100
+settle
+== add-recent-chosen
+press comparer-add-recent-0
 tick 300
 settle
 == multibyte
-focus comparer-right-input
-select-all
-type héllo wörld 🔥 tail
+press comparer-add
 tick 100
+focus comparer-add-text:area
+type héllo wörld 🔥 tail
+press comparer-add-text-save
+tick 100
+settle
+== swapped
+press comparer-swap
+== pick-one
+press comparer-item-1-a
+press comparer-item-1-a
+tick 100
+== unified
+press comparer-layout:0
 == empty
-press comparer-clear
+press comparer-toolbar-more
+tick 100
+press comparer-toolbar-more:menu:2
+tick 100

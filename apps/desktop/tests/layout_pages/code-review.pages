@@ -1,30 +1,69 @@
-== diff-view
-press code-review-repo-right-mode:1
+== repo-error
+focus code-review-repo-path:input
+key a cmd
+type /nonexistent/penta-layout-lint
+press code-review-open-repo
+tick 500
+settle
+== repo-opened
+focus code-review-repo-path:input
+key a cmd
+type {fixtures}/review-repo
+press code-review-open-repo
+tick 500
+settle
+tick 500
+settle
+== file-open
+press code-review-file-row-0
+tick 300
+settle
+tick 300
+settle
+== files-filtered-empty
+focus code-review-file-filter:input
+type zzzz-no-such-file
 tick 100
 settle
-== diff-empty-parse
+== diff
+focus code-review-file-filter:input
+key a cmd
+key Backspace
+press code-review-tabs:1
+tick 100
+settle
+== diff-file
+press code-review-diff-file-1
+tick 100
+settle
+== diff-more
+press code-review-toolbar-more
+tick 100
+settle
+== diff-paste
+press code-review-toolbar-more:menu:0
+tick 200
+settle
+== diff-paste-error
 focus code-review-diff-input:area
 key a cmd
 key Backspace
 press code-review-diff-parse
 tick 100
 settle
-== diff-sample
-press code-review-diff-sample
+== diff-error
+press code-review-diff-cancel
 tick 100
 settle
-== repo-opened
-press code-review-repo-right-mode:0
-focus code-review-repo-path:input
-key a cmd
-type /Users/d41sy/.cargo/bin/git/checkouts/weft-45d62052f90b3cb8/e8e15ba/kit
-press code-review-open-repo
-tick 500
+== diff-sample
+press code-review-toolbar-more
+tick 100
 settle
-tick 500
+press code-review-toolbar-more:menu:1
+tick 100
 settle
 == hotspots
-press code-review-tabs:1
+press code-review-tabs:2
 tick 100
 settle
 == hotspots-scanned
@@ -33,11 +72,35 @@ tick 500
 settle
 tick 1000
 settle
-== routes
-press code-review-tabs:2
+== hotspot-open
+press code-review-hotspot-0
+tick 300
+settle
+tick 300
+settle
+== annotate-dialog
+press code-review-hs-annotate
+tick 200
+settle
+== annotations
+press code-review-ann-cancel
+press code-review-hs-view:1
 tick 100
 settle
-== routes-run
+== category-select
+press code-review-hs-view:0
+press code-review-hs-category
+tick 100
+settle
+== category-chosen
+press code-review-hs-category:list:1
+tick 100
+settle
+== variants
+press code-review-tabs:3
+tick 100
+settle
+== variants-run
 press code-review-extract-routes
 tick 500
 settle
@@ -49,19 +112,49 @@ tick 500
 settle
 tick 1000
 settle
+== rule-dialog
+press code-review-variant-edit
+tick 200
+settle
 == triage
-press code-review-tabs:3
+press code-review-variant-cancel
+press code-review-tabs:4
 tick 100
 settle
 == triage-built
 press code-review-build-triage
 tick 100
 settle
-== threat-model
-press code-review-w14-subtab:1
+== triage-markdown
+press code-review-triage-view:1
+tick 100
+settle
+== triage-more
+press code-review-toolbar-more
+tick 100
+settle
+== triage-error
+press code-review-toolbar-more
+press code-review-triage-view:0
+focus code-review-triage-json:area
+key a cmd
+type not json
+press code-review-build-triage
+tick 100
+settle
+== threat
+press code-review-tabs:5
 tick 100
 settle
 == threat-generated
 press code-review-generate-threat-model
+tick 100
+settle
+== threat-row
+press code-review-stride-0
+tick 100
+settle
+== threat-mermaid
+press code-review-threat-preview-mode:1
 tick 100
 settle

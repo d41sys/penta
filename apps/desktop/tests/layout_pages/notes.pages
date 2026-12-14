@@ -37,3 +37,18 @@ settle
 press notes-skill-mode:1
 tick 100
 settle
+== kb-framework
+press notes-tabs:2
+tick 300
+press notes-kb-framework
+tick 100
+settle
+== files-new
+key Escape
+tick 100
+press notes-tabs:1
+tick 300
+focus notes-new-file-input:input
+type reports/summary.md
+tick 100
+settle

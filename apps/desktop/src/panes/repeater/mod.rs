@@ -7,7 +7,7 @@
 
 mod curl;
 mod host;
-mod message;
+pub(crate) mod message;
 mod saved;
 pub(crate) mod view;
 mod wire;
@@ -26,6 +26,7 @@ use crate::App;
 use crate::host::Detail;
 use crate::http_text::{parse_request, request_text};
 use crate::panes::Pane;
+use crate::ui;
 
 pub use view::view;
 use wire::{
@@ -208,10 +209,11 @@ pub enum Busy {
 pub enum Open {
     History,
     Redirect,
-    Snippet,
     /// The request or response view switch, folded into a menu in a narrow region.
     RequestView,
     ResponseView,
+    /// The request settings popover (redirects, HTTP version, Content-Length, race, probe).
+    Settings,
 }
 
 pub const SNIPPETS: [(SnippetLang, &str); 5] = [
@@ -265,6 +267,10 @@ pub struct State {
     snippet: usize,
     tab_menu: ContextMenuModel,
     menu_tab: Option<String>,
+    /// The response's message menu.
+    response_menu: ContextMenuModel,
+    /// The request's share of the split, beside (or over) the response.
+    split: ui::SplitState,
     /// The tab being renamed and its name so far.
     renaming: Option<(String, String)>,
     /// The From cURL dialog's command, while it is open.
@@ -295,6 +301,8 @@ impl Default for State {
             snippet: 0,
             tab_menu: ContextMenuModel::default(),
             menu_tab: None,
+            response_menu: ContextMenuModel::default(),
+            split: ui::SplitState::new(0.5),
             renaming: None,
             curl: None,
             session: Session::default(),
@@ -1132,6 +1140,45 @@ pub(crate) fn find_request(app: &App) -> Option<&str> {
     app.repeater.tab().map(|t| t.text.as_str())
 }
 
+/// The header's sub-tabs (`panes::subtabs`): none; the request tabs are the pane's documents
+/// and stay in its own strip.
+pub fn subtabs(_app: &App) -> Vec<super::SubTab> {
+    Vec::new()
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(_app: &mut App, _index: usize) {}
+
+/// The island header's actions (`panes::header_actions`): New tab and From cURL.
+pub fn header_actions(_app: &App, cx: &weft::Cx) -> Vec<weft::El<App>> {
+    vec![
+        crate::ui::chrome_button("repeater-new", "New tab", weft::Builtin::Plus)
+            .on_press(|s: &mut App, _| new_tab(s))
+            .build(cx)
+            .tooltip("New tab"),
+        crate::ui::chrome_button(
+            "repeater-from-curl",
+            "From cURL",
+            weft::Builtin::SquareTerminal,
+        )
+        .on_press(|s: &mut App, _| s.repeater.curl = Some(String::new()))
+        .build(cx)
+        .tooltip("New tab from a curl command (bash, cmd or Firefox)"),
+    ]
+}
+
+/// Load `msg` into this tool and show it (`panes::message::send`): its request goes into a
+/// tab (the active one when untouched, else a new one) aimed at its origin, its body sent as
+/// the exact bytes while the editor's body is unedited.
+pub fn receive(app: &mut App, act: &mut Act, msg: &super::message::Message) {
+    let body = msg.request_body.clone().unwrap_or_else(|| {
+        parse_request(&msg.request)
+            .map(|p| p.body.into_bytes())
+            .unwrap_or_default()
+    });
+    load_request(app, act, &msg.url, msg.request.clone(), body);
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1198,6 +1245,50 @@ mod tests {
         // Written: quitting again writes nothing more.
         assert!(start_save(&mut app, false).is_none());
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_received_message_opens_in_a_tab_aimed_at_its_origin() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut app = App::new(&dir, true);
+        app.repeater.load = Load::Loaded;
+        let msg = super::super::message::Message {
+            method: "POST".into(),
+            url: "https://shop.test:8443/cart?x=1".into(),
+            host: "shop.test:8443".into(),
+            request: "POST /cart?x=1 HTTP/1.1\nHost: shop.test:8443\n\nqty=2".into(),
+            request_body: Some(b"qty=2".to_vec()),
+            ..Default::default()
+        };
+        super::super::message::send(
+            &mut app,
+            &mut Act::default(),
+            Pane::Repeater,
+            &msg,
+            super::super::message::Part::Request,
+        );
+        let tab = app.repeater.tab().unwrap();
+        assert_eq!(tab.target, "https://shop.test:8443");
+        assert_eq!(tab.text, msg.request);
+        assert_eq!(
+            tab.held.as_ref().map(|h| h.bytes.as_slice()),
+            Some(&b"qty=2"[..])
+        );
+        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Repeater);
+
+        // The first tab now holds a request: a second message opens a new tab.
+        super::super::message::send(
+            &mut app,
+            &mut Act::default(),
+            Pane::Repeater,
+            &msg,
+            super::super::message::Part::Request,
+        );
+        assert_eq!(app.repeater.tabs.len(), 2);
+        assert_eq!(app.repeater.active, 1);
     }
 
     #[test]

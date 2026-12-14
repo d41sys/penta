@@ -2,16 +2,40 @@
 press dynamic-re-proto-dissect
 tick 100
 settle
+== proto-more
+press dynamic-re-toolbar-more
+tick 100
+settle
 == ble
-press dynamic-re-sample-ble
+press dynamic-re-toolbar-more:menu:1
 tick 100
 settle
 == modbus
-press dynamic-re-sample-modbus
+press dynamic-re-toolbar-more
+tick 100
+settle
+press dynamic-re-toolbar-more:menu:2
 tick 100
 settle
 == pcap
-press dynamic-re-sample-pcap
+press dynamic-re-toolbar-more
+tick 100
+settle
+press dynamic-re-toolbar-more:menu:3
+tick 100
+settle
+== proto-error
+focus dynamic-re-proto-input:area
+key a cmd
+type zz
+press dynamic-re-proto-dissect
+tick 100
+settle
+== proto-empty
+press dynamic-re-proto-format
+tick 100
+settle
+press dynamic-re-proto-format:list:0
 tick 100
 settle
 == crash
@@ -26,17 +50,53 @@ settle
 press dynamic-re-crash-promote
 tick 300
 settle
-== analysis
+== crash-error
+focus dynamic-re-crash-input:area
+key a cmd
+type nothing here
+press dynamic-re-crash-parse
+tick 100
+settle
+== observer
 press dynamic-re-tabs:2
 tick 100
 settle
-== analysis-built
+== observer-rendered
 press dynamic-re-observer-render
 tick 100
 settle
+== observer-error
+focus dynamic-re-observer-symbol:input
+type a;b
+press dynamic-re-observer-render
+tick 100
+settle
+== debugger
+press dynamic-re-tabs:3
 press dynamic-re-debugger-build
 tick 100
 settle
+== debugger-error
+focus dynamic-re-debugger-timeout:input
+key a cmd
+type 0
+press dynamic-re-debugger-build
+tick 100
+settle
+== fuzzer
+press dynamic-re-tabs:4
 press dynamic-re-fuzzer-build
+tick 100
+settle
+== firmware
+press dynamic-re-tabs:5
+tick 100
+settle
+== firmware-check
+press dynamic-re-fw-check-fw-fs-integrity
+tick 100
+settle
+== toolchain
+press dynamic-re-tabs:6
 tick 100
 settle

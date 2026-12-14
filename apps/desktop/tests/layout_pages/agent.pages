@@ -10,11 +10,28 @@ settle
 press agent-mode:3
 tick 100
 settle
+== btw-prompt
+press agent-btw-empty-prompt-0
+tick 100
+settle
 == autonomous
 press agent-mode:0
 tick 100
 settle
-== auto-task
-press agent-auto-new-btn
-tick 300
+== auto-mode-open
+press agent-auto-task-mode
+tick 100
+settle
+== auto-prompt
+press agent-auto-empty-prompt-1
+tick 100
+settle
+== auto-sent
+focus agent-auto-prompt:area
+key Enter
+tick 1500
+settle
+== auto-chats-hidden
+press agent-auto-chats
+tick 100
 settle

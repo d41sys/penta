@@ -93,21 +93,14 @@ const HISTORY_PAGES: &[(&str, &str)] = &[
     ("filter", "press history-chip-filter\n"),
     ("columns", "press history-chip-columns\n"),
 ];
-/// Intercept with the proxy off: every tab the store or a file fills, and the rewrite dialog.
+/// Intercept with the proxy off: the held and handled lists, and the rules panel.
 const INTERCEPT_PAGES: &[(&str, &str)] = &[
-    ("queue", "press intercept-tab-queue\n"),
-    ("rules", "press intercept-tab-rules\n"),
-    ("history", "press intercept-tab-history\n"),
-    ("rewrite", "press intercept-tab-rewrite\n"),
+    ("queue", "press intercept-mode:0\n"),
+    ("rules", "press intercept-rules-open\ntick 100\nsettle\n"),
     (
-        "rewrite-dialog",
-        "press intercept-rewrite-add\ntick 100\nsettle\n",
+        "history",
+        "key Escape\ntick 100\nsettle\npress intercept-mode:1\n",
     ),
-    (
-        "ws",
-        "press intercept-rewrite-cancel\ntick 100\nsettle\npress intercept-tab-ws\n",
-    ),
-    ("luau", "press intercept-tab-luau\n"),
 ];
 
 const CASES: [Case; 4] = [
@@ -256,7 +249,7 @@ fn run(slot: &str, case: &str, setup: &str, pages: &[(&str, &str)], unreadable: 
         "the {case} case did not run:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    wanted
+    let shots = wanted
         .into_iter()
         .map(|(page, size, dark, file)| {
             let raw = std::fs::read_to_string(&file).unwrap();
@@ -269,7 +262,11 @@ fn run(slot: &str, case: &str, setup: &str, pages: &[(&str, &str)], unreadable: 
                 tree: Node::from(&json),
             }
         })
-        .collect()
+        .collect();
+    // A case that ran leaves nothing behind: its workspace, home and trees are tens of
+    // megabytes, and there is one per pane. One that failed above keeps them to be read.
+    std::fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+    shots
 }
 
 /// Every pane the app has, as (id, title), read from the `Pane` enum's own tables so a new pane
@@ -297,16 +294,28 @@ fn panes() -> Vec<(String, String)> {
 /// A pane's pages beyond the one it opens on: `tests/layout_pages/<id>.pages`, blocks of
 /// `== name` over the script steps that reach the page from the one before. In the steps,
 /// `{echo}` is the port of a server that answers every request, and `{free1}` and `{free2}` are
-/// ports nothing listens on: a page never names a port of its own.
+/// ports nothing listens on: a page never names a port of its own. `{fixtures}` is the
+/// absolute path of `tests/fixtures`: a page never names a path of the machine it was written on.
 fn pane_pages(id: &str) -> Vec<(String, String)> {
     let mut pages = vec![(String::new(), String::new())];
     let file = Path::new("tests/layout_pages").join(format!("{id}.pages"));
     let steps = std::fs::read_to_string(file).unwrap_or_default();
+    assert!(
+        !steps.contains("/Users/") && !steps.contains("/home/"),
+        "{id}.pages names a path of one machine; use {{fixtures}} or the workspace"
+    );
     let steps = if steps.contains('{') {
         steps
             .replace("{echo}", &ECHO.to_string())
             .replace("{free1}", &net::free_port().to_string())
             .replace("{free2}", &net::free_port().to_string())
+            .replace(
+                "{fixtures}",
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures")
+                    .display()
+                    .to_string(),
+            )
     } else {
         steps
     };
@@ -773,6 +782,7 @@ struct Lint<'a> {
     typer: &'a mut Typer,
     lines: Vec<f32>,
     place: String,
+    window: Rect,
     out: Vec<Finding>,
 }
 
@@ -785,6 +795,45 @@ impl Lint<'_> {
             element: node.name(),
             detail,
         });
+    }
+
+    /// Rule 5, an open menu: its panel is inside the window and every item of its own inside
+    /// the panel (a menu the kit cut to the room beside the pointer draws its last items past
+    /// its edge).
+    fn menu(&mut self, menu: &Node, ctx: &Ctx) {
+        fn items<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+            for k in &n.kids {
+                // A submenu is a menu of its own.
+                if k.role == "menu" || k.leaving {
+                    continue;
+                }
+                if k.role == "menuitem" && !k.b.empty() {
+                    out.push(k);
+                }
+                items(k, out);
+            }
+        }
+        let inside = |inner: &Rect, outer: &Rect| {
+            inner.x >= outer.x - EPS
+                && inner.y >= outer.y - EPS
+                && inner.right() <= outer.right() + EPS
+                && inner.bottom() <= outer.bottom() + EPS
+        };
+        if !inside(&menu.b, &self.window) {
+            self.report(ctx, Rule::Clip, menu, "leaves the window".to_string());
+        }
+        let mut own = Vec::new();
+        items(menu, &mut own);
+        for item in own {
+            if !inside(&item.b, &menu.b) {
+                self.report(
+                    ctx,
+                    Rule::Clip,
+                    item,
+                    "drawn past its menu's panel".to_string(),
+                );
+            }
+        }
     }
 
     fn walk(&mut self, n: &Node, ctx: &Ctx) {
@@ -835,6 +884,34 @@ impl Lint<'_> {
                 h: f32::MAX / 4.0,
             };
             ctx.clip_by = "window".to_string();
+        }
+        if n.role == "menu" {
+            self.menu(n, &ctx);
+        }
+        // Rule 5, a scroll fade: it is drawn from a point of the view it fades, in that view's
+        // own layer. One lifted to the window is drawn under the popup that holds its view,
+        // and over whatever lies beside a view scrolled out of sight.
+        for fade in n.kids.iter().filter(|k| k.key.contains("-fade-")) {
+            let b = &fade.b;
+            let inside = b.x >= n.b.x - EPS
+                && b.y >= n.b.y - EPS
+                && b.x <= n.b.right() + EPS
+                && b.y <= n.b.bottom() + EPS;
+            if fade.overlay {
+                self.report(
+                    &ctx,
+                    Rule::Clip,
+                    fade,
+                    "a fade lifted out of its scroll view's layer".to_string(),
+                );
+            } else if !inside {
+                self.report(
+                    &ctx,
+                    Rule::Clip,
+                    fade,
+                    format!("a fade drawn outside the view it fades ({})", n.key),
+                );
+            }
         }
         // The Settings popup is a page of its own: its panel is judged as a pane's body is.
         if n.key == "settings-popup" {
@@ -1324,7 +1401,9 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
             if !(-EPS..28.0).contains(&off) {
                 continue;
             }
-            let flush_well = (leaf.multiline || code_editor(leaf)) && off.abs() <= EPS;
+            // A well and a pan-and-zoom canvas may fill their region edge to edge.
+            let flush_well =
+                (leaf.multiline || code_editor(leaf) || canvas(leaf)) && off.abs() <= EPS;
             if !flush_well && (off - INSET).abs() > EPS {
                 lint.report(
                     &ctx,
@@ -1359,6 +1438,14 @@ fn collect_vlines(n: &Node, out: &mut Vec<(f32, f32, f32)>) {
     for k in &n.kids {
         // An editor's parts (its one-pixel source node, its caret) are not rules of the pane.
         if code_editor(k) || markdown(k) || canvas(k) {
+            continue;
+        }
+        // A split's divider is a bar with its rule in the middle: the region on its far side
+        // starts where the bar ends, as the one before it ends where the bar starts.
+        if k.role == "splitter" {
+            if k.b.h > k.b.w {
+                out.push((k.b.right(), k.b.y, k.b.bottom()));
+            }
             continue;
         }
         if k.vline() || k.role == "separator" && k.b.h > k.b.w {
@@ -1425,17 +1512,18 @@ fn find<'a>(n: &'a Node, pred: &dyn Fn(&Node) -> bool, out: &mut Vec<&'a Node>) 
 
 fn lint_shot(typer: &mut Typer, shot: &Shot) -> Vec<Finding> {
     let lines = single_lines(typer);
-    let mut lint = Lint {
-        typer,
-        lines,
-        place: shot.place(),
-        out: Vec::new(),
-    };
     let window = Rect {
         x: 0.0,
         y: 0.0,
         w: shot.size.0 as f32,
         h: shot.size.1 as f32,
+    };
+    let mut lint = Lint {
+        typer,
+        lines,
+        place: shot.place(),
+        window,
+        out: Vec::new(),
     };
     let ctx = Ctx {
         owner: "shell".to_string(),

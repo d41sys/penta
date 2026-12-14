@@ -16,19 +16,25 @@ expect shell-island-privacy w > 300
 expect privacy-root w > 300
 expect privacy-lineage-body w > 300
 
-# Tab 1: Shadow-PII & LINDDUN — multi-surface lineage, 7-category matrix, AI gov alerts & Mermaid DFD
+# Tab 1: Shadow PII and LINDDUN: multi-surface lineage, 7-category matrix, AI gov alerts & Mermaid DFD
 expect privacy-lineage-metrics w > 200
 expect privacy-linddun-matrix w > 200
 expect privacy-ai-gov-alerts w > 200
 expect privacy-flow-0 w > 200
 expect privacy-mermaid-panel w > 200
 
-press privacy-lineage-sample-clean
+press privacy-lineage-bar-more
+tick 100
+settle
+press privacy-lineage-bar-more:menu:1
 tick 100
 settle
 expect privacy-ai-gov-clean w > 200
 
-press privacy-lineage-sample-full
+press privacy-lineage-bar-more
+tick 100
+settle
+press privacy-lineage-bar-more:menu:0
 tick 100
 settle
 expect privacy-ai-alert-0 w > 200
@@ -42,21 +48,26 @@ press privacy-copy-mermaid
 tick 100
 settle
 
-# Tab 2: Trackers & DSAR Verifier — pre-consent auditor & scoped DSAR verifier
+# Tab 2: Trackers and erasure: pre-consent auditor & scoped DSAR verifier
 press privacy-tabs:1
 tick 100
 settle
 expect privacy-trackers-body w > 300
 expect privacy-preconsent-metrics w > 200
 expect privacy-preconsent-finding-0 w > 200
-expect privacy-dsar-panel w > 200
 
-press privacy-preconsent-sample-clean
+press privacy-trackers-bar-more
+tick 100
+settle
+press privacy-trackers-bar-more:menu:1
 tick 100
 settle
 expect privacy-preconsent-clean w > 200
 
-press privacy-preconsent-sample-vuln
+press privacy-trackers-bar-more
+tick 100
+settle
+press privacy-trackers-bar-more:menu:0
 tick 100
 settle
 expect privacy-preconsent-finding-0 w > 200
@@ -67,43 +78,65 @@ settle
 expect privacy-preconsent-finding-0 w > 200
 
 # Trigger live scoped DSAR verification (fail-closed ScopePolicy check over default workspace)
+press privacy-trackers-view
+tick 100
+settle
+press privacy-trackers-view:list:1
+tick 100
+settle
+expect privacy-dsar-panel w > 200
+expect privacy-dsar-idle w > 200
 press privacy-dsar-run
 tick 200
 settle
 expect privacy-dsar-error w > 200
 
-# Tab 3: ROPA / DPIA Exports — mandatory redaction gate, 4 formats, frameworks & W18 DAG
+# Tab 3: ROPA and DPIA exports: mandatory redaction gate, 4 formats, frameworks & W18 DAG
 press privacy-tabs:2
 tick 100
 settle
 expect privacy-export-body w > 300
 expect privacy-export-metrics w > 200
-expect privacy-export-frameworks w > 200
 expect privacy-export-panel w > 200
 expect privacy-export-controls w > 200
 expect privacy-w18-dag w > 200
 
-press privacy-export-fmt:1
+press privacy-export-fmt
+tick 100
+settle
+press privacy-export-fmt:list:1
 tick 100
 settle
 expect privacy-export-panel w > 200
 
-press privacy-export-fmt:2
+press privacy-export-fmt
+tick 100
+settle
+press privacy-export-fmt:list:2
 tick 100
 settle
 expect privacy-export-panel w > 200
 
-press privacy-export-fmt:3
+press privacy-export-fmt
+tick 100
+settle
+press privacy-export-fmt:list:3
 tick 100
 settle
 expect privacy-export-panel w > 200
 
-press privacy-export-sample-clean
+press privacy-export-bar-more
+tick 100
+settle
+press privacy-export-bar-more:menu:1
 tick 100
 settle
 expect privacy-export-panel w > 200
 
-press privacy-export-sample-demo
+press privacy-export-bar-more
+tick 100
+settle
+press privacy-export-bar-more:menu:0
 tick 100
 settle
 expect privacy-export-run w > 60

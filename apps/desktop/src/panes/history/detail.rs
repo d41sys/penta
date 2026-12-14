@@ -7,14 +7,15 @@
 
 use std::sync::Arc;
 
-use weft::kit::Tone;
+use weft::kit::{ContextMenu, ContextMenuModel, Tone};
 use weft::{Align, Color, Cx, El, Family, Theme, col, el, list, memo, rich, row, span, text};
 
 use super::host::HistoryDetail;
-use super::{Open, State, open_message_menu};
+use super::{Open, State};
 use crate::App;
+use crate::panes::Pane;
 use crate::theme::{self, Syntax};
-use crate::ui::{self, Size, Tokens};
+use crate::ui::{self, FadeScroll, Size, Tokens};
 
 /// Bytes the Hex view dumps at most (`MAX_HEX_DUMP_BYTES`).
 const MAX_HEX_BYTES: usize = 16_384;
@@ -400,17 +401,33 @@ impl Ink {
     }
 }
 
-/// Line `i` of `side` in `mode`.
-fn line(side: &SideView, mode: Mode, i: usize, ink: Ink, key: String) -> El<App> {
+/// Line `i` of `side` in `mode`, find's `marks` on it (relative to the line's start).
+fn line(
+    t: &Theme,
+    side: &SideView,
+    mode: Mode,
+    i: usize,
+    ink: Ink,
+    key: String,
+    marks: &[(std::ops::Range<usize>, bool)],
+) -> El<App> {
     let base = row()
         .h(ink.line_h + 2.0 * ink.lead)
         .align(Align::Center)
         .pad_xy(ink.inset, 0.0);
+    // A plain line with marks over it: the runs split at the marks.
+    let marked = |words: &str| ink.set(rich(ui::marked_spans(t, [(words, ink.body)], marks)));
     match mode {
         Mode::Pretty => {
             let runs = side.pretty.get(i).map(Vec::as_slice).unwrap_or_default();
             let body = if runs.is_empty() {
                 ink.mono(" ")
+            } else if !marks.is_empty() {
+                ink.set(rich(ui::marked_spans(
+                    t,
+                    runs.iter().map(|(s, k)| (s.as_str(), ink.of_syntax(*k))),
+                    marks,
+                )))
             } else {
                 ink.set(rich(runs.iter().map(|(s, k)| {
                     let sp = span(s.clone()).color(ink.of_syntax(*k));
@@ -422,6 +439,13 @@ fn line(side: &SideView, mode: Mode, i: usize, ink: Ink, key: String) -> El<App>
                 })))
             };
             base.child(body.key(key))
+        }
+        Mode::Raw | Mode::Hex if !marks.is_empty() => {
+            let words = match mode {
+                Mode::Raw => side.raw.get(i),
+                _ => side.hex.get(i),
+            };
+            base.child(marked(words.map_or("", String::as_str)).key(key))
         }
         Mode::Raw => base.child(
             ink.mono(side.raw.get(i).cloned().unwrap_or_default())
@@ -494,21 +518,38 @@ pub struct Keys {
 }
 
 /// One side's lines in `mode` in a well, built as they come into sight: the note (a binary
-/// body, a cut dump) on top, the lines scrolling both ways under it. `version` moves when the
-/// view, the mode or the appearance does.
+/// body, a cut dump) on top, the lines scrolling both ways under it, find's `marks` (over
+/// [`SideView::find_text`]) on them. `version` moves when the view, the mode or the appearance
+/// does. The Headers table takes no marks: its cells are cut to their columns.
 pub fn message(
-    t: &Theme,
+    cx: &Cx,
     keys: Keys,
     view: Arc<DetailView>,
     request: bool,
     mode: Mode,
     version: u64,
+    marks: Option<ui::Marks>,
 ) -> El<App> {
+    let t = cx.theme();
     let side = if request {
         &view.request
     } else {
         &view.response
     };
+    // Where each line starts in the text find searched.
+    let marks = marks.filter(|_| mode != Mode::Headers).map(|m| {
+        let lens: Vec<usize> = (0..side.lines(mode))
+            .map(|i| match mode {
+                Mode::Pretty => side.pretty[i].iter().map(|(s, _)| s.len()).sum(),
+                Mode::Raw => side.raw[i].len(),
+                _ => side.hex[i].len(),
+            })
+            .collect();
+        (
+            std::rc::Rc::new(m),
+            std::rc::Rc::<[_]>::from(ui::line_ranges(lens)),
+        )
+    });
     let ink = Ink::of(t);
     let tk = Tokens::of(t);
     let count = side.lines(mode);
@@ -545,14 +586,13 @@ pub fn message(
         memo: memo_key,
         ..
     } = keys;
+    let theme = t.clone();
     out.child(
         col()
-            .key(scroll)
             .w_full()
             .grow(1.0)
             .h(0.0)
-            .scroll_y()
-            .scroll_x()
+            .fade_scroll(cx, &scroll, ui::Surface::Well)
             .pad_xy(0.0, tk.gap)
             .child(
                 list(
@@ -562,14 +602,23 @@ pub fn message(
                     move |_: &App, _: &Cx, i| {
                         let view = Arc::clone(&view);
                         let text_key = format!("{text_key}{i}");
-                        memo(format!("{memo_key}{i}"), version, move || {
-                            let side = if request {
-                                &view.request
-                            } else {
-                                &view.response
-                            };
-                            line(side, mode, i, ink, text_key)
-                        })
+                        let on = marks
+                            .as_ref()
+                            .and_then(|(m, lines)| lines.get(i).map(|r| m.within(r.clone())))
+                            .unwrap_or_default();
+                        let theme = theme.clone();
+                        memo(
+                            format!("{memo_key}{i}"),
+                            version ^ ui::marks_version(&on),
+                            move || {
+                                let side = if request {
+                                    &view.request
+                                } else {
+                                    &view.response
+                                };
+                                line(&theme, side, mode, i, ink, text_key, &on)
+                            },
+                        )
                     },
                 )
                 .min_w(content_w),
@@ -626,7 +675,17 @@ fn body(app: &App, cx: &Cx, which: Which) -> El<App> {
         memo: format!("history-{id}-m"),
         well: key,
     };
-    message(t, keys, view, which == Which::Request, mode, version)
+    let marks =
+        crate::shell::find::marks(app, Pane::History, usize::from(which == Which::Response));
+    message(
+        cx,
+        keys,
+        view,
+        which == Which::Request,
+        mode,
+        version,
+        marks,
+    )
 }
 
 /// A message's memo version from the detail's revision, the mode and the appearance.
@@ -652,8 +711,8 @@ pub fn empty(t: &Theme, key: &str, words: &str) -> El<App> {
         )
 }
 
-/// A side's header: its title, what it is about, its menu, and its view tabs (a menu when
-/// the side is `size` compact).
+/// A side's header, one compact row: its title, the response's status, and its view tabs (a
+/// menu when the side is `size` compact).
 fn header(app: &App, cx: &Cx, which: Which, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -679,72 +738,43 @@ fn header(app: &App, cx: &Cx, which: Which, size: Size) -> El<App> {
     // The one text that may be long (a failure's reason) takes the room left and is cut.
     let mut grows = false;
     let record = h.selected_row().map(|r| &r.record);
-    match (which, record) {
-        (Which::Request, Some(r)) => {
+    if let (Which::Response, Some(r)) = (which, record) {
+        if r.status_code > 0 {
+            let tone = match r.status_code {
+                500.. => Tone::Danger,
+                400..=499 => Tone::Warning,
+                300..=399 => Tone::Accent,
+                _ => Tone::Success,
+            };
+            let status = format!("HTTP {}", r.status_code);
             head = head.child(
-                ui::text::data_muted(t, format!("#{}", r.id))
-                    .key("history-request-id")
+                ui::tag(cx, status.clone(), tone)
+                    .key("history-response-status")
+                    .label(status)
                     .shrink(0.0),
             );
         }
-        (Which::Response, Some(r)) => {
-            if r.status_code > 0 {
-                let tone = match r.status_code {
-                    500.. => Tone::Danger,
-                    400..=499 => Tone::Warning,
-                    300..=399 => Tone::Accent,
-                    _ => Tone::Success,
-                };
-                head = head.child(
-                    ui::tag(cx, format!("HTTP {}", r.status_code), tone)
-                        .key("history-response-status")
-                        .shrink(0.0),
-                );
+        let state = match r.state {
+            penta_core::TrafficState::Pending => {
+                Some("pending: waiting for the response".to_string())
             }
-            let state = match r.state {
-                penta_core::TrafficState::Pending => {
-                    Some("pending: waiting for the response".to_string())
-                }
-                penta_core::TrafficState::Complete if r.status_code == 0 => {
-                    Some("no response".to_string())
-                }
-                penta_core::TrafficState::Complete => None,
-                s if r.state_reason.is_empty() => Some(s.as_db_str().to_string()),
-                s => Some(format!("{}: {}", s.as_db_str(), r.state_reason)),
-            };
-            // A compact side has no room for the version; the message's first line shows it.
-            if !r.http_version.is_empty() && size != Size::Compact {
-                head = head.child(
-                    ui::text::data_muted(t, r.http_version.clone())
-                        .key("history-response-version")
-                        .shrink(0.0),
-                );
+            penta_core::TrafficState::Complete if r.status_code == 0 => {
+                Some("no response".to_string())
             }
-            if let Some(state) = state {
-                grows = true;
-                head = head.child(
-                    ui::text::data_muted(t, state.clone())
-                        .key("history-response-state")
-                        .tooltip(state)
-                        .w(0.0)
-                        .grow(1.0),
-                );
-            }
+            penta_core::TrafficState::Complete => None,
+            s if r.state_reason.is_empty() => Some(s.as_db_str().to_string()),
+            s => Some(format!("{}: {}", s.as_db_str(), r.state_reason)),
+        };
+        if let Some(state) = state {
+            grows = true;
+            head = head.child(
+                ui::text::data_muted(t, state.clone())
+                    .key("history-response-state")
+                    .tooltip(state)
+                    .w(0.0)
+                    .grow(1.0),
+            );
         }
-        (_, None) => {}
-    }
-    if let Some(id) = h.selected() {
-        head = head.child(
-            ui::icon_button(
-                cx,
-                &format!("history-{}-menu", which.id()),
-                &format!("HTTP {} actions", which.id()),
-                weft::Builtin::ChevronDown,
-            )
-            .on_press(move |s: &mut App, a| open_message_menu(s, a, id))
-            .build(cx)
-            .shrink(0.0),
-        );
     }
     if !grows {
         head = head.child(el().grow(1.0));
@@ -789,13 +819,35 @@ pub fn side(app: &App, cx: &Cx, request: bool, size: Size) -> El<App> {
     } else {
         Which::Response
     };
+    let h = &app.history;
+    let (model, get): (_, fn(&mut App) -> &mut ContextMenuModel) = match which {
+        Which::Request => (&h.request_menu, |s| &mut s.history.request_menu),
+        Which::Response => (&h.response_menu, |s| &mut s.history.response_menu),
+    };
+    // The shown exchange's message menu, built only while it is open.
+    let shown = h
+        .detail
+        .as_ref()
+        .filter(|_| h.selected().is_some())
+        .map(|d| d.detail.record.id);
+    let items = match shown.filter(|_| model.is_open()) {
+        Some(id) => super::actions::menu(app, cx, id),
+        None => Vec::new(),
+    };
+    let mut lines = body(app, cx, which);
+    if shown.is_some() {
+        lines = ContextMenu::new(format!("history-{}-menu", which.id()), lines)
+            .items(items)
+            .bind(model, get)
+            .build(cx);
+    }
     col()
         .key(format!("history-{}", which.id()))
         .w_full()
         .h_full()
         .child(header(app, cx, which, size))
         .child(ui::divider(cx.theme()))
-        .child(body(app, cx, which))
+        .child(lines)
 }
 
 /// The detail just read becomes the shown one.

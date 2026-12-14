@@ -1,3 +1,7 @@
+== identities-empty
+press authz-tab:1
+tick 100
+settle
 == vault-role-open
 press authz-vault-store-role
 tick 100
@@ -9,7 +13,7 @@ focus authz-id-0-name:input
 type Low-privilege user with a name long enough to be cut in the matrix
 focus authz-id-0-cookie:input
 type sid=user_b_session; role=viewer
-focus authz-id-0-headers
+focus authz-id-0-headers:area
 type Authorization: Bearer abc
 key Enter
 type not a header
@@ -29,7 +33,8 @@ settle
 focus authz-similarity:input
 key a cmd
 type 0.9
-focus authz-id-0-headers
+scroll authz-settings-scroll -5000
+focus authz-id-0-headers:area
 key a cmd
 type Authorization: Bearer abc
 press authz-opt-unauth
@@ -80,6 +85,10 @@ settle
 press authz-inspector-side:1
 tick 100
 settle
+== filter-open
+press authz-filter
+tick 100
+settle
 == sort-open
 press authz-sort
 tick 100
@@ -91,6 +100,7 @@ tick 100
 settle
 == filter-search
 press authz-filter-all
+press authz-filter
 focus authz-search:input
 type products
 tick 100

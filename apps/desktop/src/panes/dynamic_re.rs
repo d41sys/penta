@@ -8,50 +8,97 @@
 use std::collections::BTreeMap;
 
 use penta_core::crash_triage::{CrashTriageReport, parse_crash_trace, promote_crash_to_finding};
-use penta_core::protocols::{
-    CaptureFormat, ProtocolCaptureReport, ProtocolError, ProtocolFinding, dissect_capture,
-};
+use penta_core::protocols::{CaptureFormat, ProtocolCaptureReport, ProtocolError, dissect_capture};
 use penta_core::{Actor, EventKind, FindingRecord};
 use penta_plugins::{
-    DebuggerBatchPlan, DebuggerKind, DynamicReError, FirmwareAuditCheckItem,
-    FirmwareAuditChecklist, FuzzRunConfig, FuzzerEngine, HardeningCategory, HardeningSeverity,
-    MAX_DEBUGGER_TIMEOUT_SECS, MAX_FUZZ_CORPUS_INPUTS, MAX_FUZZ_RSS_MIB, MAX_FUZZ_TIME_SECS,
-    MIN_FUZZ_RSS_MIB, RenderedTelemetryObserver, TelemetryObserverTemplate,
-    build_debugger_batch_argv, build_fuzzer_argv, default_firmware_hardening_checklist,
-    render_telemetry_observer, validate_symbol_identifier,
+    DebuggerBatchPlan, DebuggerKind, DynamicReError, FirmwareAuditChecklist, FuzzRunConfig,
+    FuzzerEngine, HardeningCategory, HardeningSeverity, MAX_DEBUGGER_TIMEOUT_SECS,
+    MAX_FUZZ_CORPUS_INPUTS, MAX_FUZZ_RSS_MIB, MAX_FUZZ_TIME_SECS, MIN_FUZZ_RSS_MIB,
+    RenderedTelemetryObserver, TelemetryObserverTemplate, build_debugger_batch_argv,
+    build_fuzzer_argv, default_firmware_hardening_checklist, render_telemetry_observer,
+    validate_symbol_identifier,
 };
 use penta_policy::ActionRisk;
 use penta_workflow::{WorkflowSpec, find_builtin_workflow};
-use weft::kit::{Banner, CodeEditor, MenuOption, Textarea, Tone};
-use weft::{Act, Align, Builtin, Cx, El, col, row, wrap_row};
+use weft::kit::{Banner, CodeEditor, MenuOption, Tone};
+use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::{Pane, tools};
-use crate::ui::{self, Item, Kind, Size, Tokens, space};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid};
 
-const TAB_LABELS: [&str; 3] = ["Protocol Dissector", "Crash Triage", "Analysis & Firmware"];
+const TAB_LABELS: [&str; 7] = [
+    "Protocols",
+    "Crash triage",
+    "Observer",
+    "Debugger",
+    "Fuzzer",
+    "Firmware",
+    "Toolchain",
+];
 
 const PROTOCOL_FORMAT_LABELS: [&str; 4] = [
-    "CAN-bus (candump / UDS)",
-    "BLE GATT (JSON / dump)",
-    "Modbus TCP (Hex ADU)",
-    "PCAP Hex (Ethernet / TCP)",
+    "CAN bus (candump, UDS)",
+    "BLE GATT (JSON, dump)",
+    "Modbus TCP (hex ADU)",
+    "PCAP hex (Ethernet, TCP)",
 ];
 
 const CRASH_SAMPLE_LABELS: [&str; 5] = [
-    "ASan Heap-Use-After-Free (CWE-416)",
-    "ASan Heap-Buffer-Overflow (CWE-122)",
-    "UBSan Signed Integer Overflow (CWE-190)",
-    "Frida Native Exception JSON (CWE-476)",
-    "GDB SIGSEGV Backtrace (CWE-476)",
+    "ASan heap use-after-free (CWE-416)",
+    "ASan heap buffer overflow (CWE-122)",
+    "UBSan signed integer overflow (CWE-190)",
+    "Frida native exception JSON (CWE-476)",
+    "GDB SIGSEGV backtrace (CWE-476)",
 ];
 
 const OBSERVER_TEMPLATE_LABELS: [&str; 4] = [
-    "TLS Pinning Audit",
-    "Crypto API Inventory",
-    "File I/O Boundary Audit",
-    "Symbol Call Observer",
+    "TLS pinning audit",
+    "Crypto API inventory",
+    "File I/O boundary audit",
+    "Symbol call observer",
 ];
+
+/// An external tool a plan runs, and how to install it when it is not on PATH.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingTool {
+    pub bin: &'static str,
+    pub install: &'static str,
+}
+
+/// The tool `argv` runs and how to install it; `None` when `argv` runs the target itself
+/// (libFuzzer) or a program this pane does not know.
+#[must_use]
+pub fn required_tool(argv: &[String]) -> Option<MissingTool> {
+    let tool = |bin, install| Some(MissingTool { bin, install });
+    match argv.first().map(String::as_str)? {
+        "gdb" => tool("gdb", "brew install gdb"),
+        "lldb" => tool("lldb", "xcode-select --install"),
+        "afl-fuzz" => tool("afl-fuzz", "brew install afl++"),
+        "cargo" if argv.get(1).is_some_and(|a| a == "fuzz") => {
+            tool("cargo-fuzz", "cargo install cargo-fuzz")
+        }
+        "forge" => tool(
+            "forge",
+            "curl -L https://foundry.paradigm.xyz | bash, then foundryup",
+        ),
+        "echidna" => tool("echidna", "brew install echidna"),
+        _ => None,
+    }
+}
+
+/// The tool `argv` needs when it is not on PATH.
+fn missing_tool(argv: &[String]) -> Option<MissingTool> {
+    required_tool(argv).filter(|t| !tools::is_binary_on_path(t.bin))
+}
+
+/// Frida, which runs an observer script, when it is not on PATH.
+fn missing_frida() -> Option<MissingTool> {
+    (!tools::is_binary_on_path("frida")).then_some(MissingTool {
+        bin: "frida",
+        install: "pip install frida-tools",
+    })
+}
 
 const DEBUGGER_KIND_LABELS: [&str; 2] = ["GDB (--batch --nx)", "LLDB (--batch --no-lldbinit)"];
 
@@ -72,7 +119,11 @@ pub enum DynamicReTab {
     #[default]
     Protocols,
     CrashTriage,
-    AnalysisFirmware,
+    Observer,
+    Debugger,
+    Fuzzer,
+    Firmware,
+    Toolchain,
 }
 
 impl DynamicReTab {
@@ -80,14 +131,22 @@ impl DynamicReTab {
         match self {
             Self::Protocols => 0,
             Self::CrashTriage => 1,
-            Self::AnalysisFirmware => 2,
+            Self::Observer => 2,
+            Self::Debugger => 3,
+            Self::Fuzzer => 4,
+            Self::Firmware => 5,
+            Self::Toolchain => 6,
         }
     }
 
     fn from_index(idx: usize) -> Self {
         match idx {
             1 => Self::CrashTriage,
-            2 => Self::AnalysisFirmware,
+            2 => Self::Observer,
+            3 => Self::Debugger,
+            4 => Self::Fuzzer,
+            5 => Self::Firmware,
+            6 => Self::Toolchain,
             _ => Self::Protocols,
         }
     }
@@ -648,6 +707,7 @@ pub struct State {
     protocol_input: String,
     protocol_report: Option<ProtocolCaptureReport>,
     protocol_error: Option<String>,
+    selected_proto_finding: Option<usize>,
 
     // Tab 2: Crash Triage
     crash_sample: CrashSample,
@@ -665,6 +725,7 @@ pub struct State {
     observer_symbol_input: String,
     observer_rendered: Option<RenderedTelemetryObserver>,
     observer_error: Option<String>,
+    observer_missing: Option<MissingTool>,
 
     debugger_kind: DebuggerKind,
     debugger_kind_open: bool,
@@ -674,6 +735,7 @@ pub struct State {
     debugger_args_input: String,
     debugger_argv: Option<Vec<String>>,
     debugger_error: Option<String>,
+    debugger_missing: Option<MissingTool>,
 
     fuzzer_engine: FuzzerEngine,
     fuzzer_engine_open: bool,
@@ -686,8 +748,12 @@ pub struct State {
     fuzzer_minimize: bool,
     fuzzer_argv: Option<Vec<String>>,
     fuzzer_error: Option<String>,
+    fuzzer_missing: Option<MissingTool>,
 
     firmware_checklist: FirmwareAuditChecklist,
+    selected_check: Option<usize>,
+    /// Where each split's divider was left.
+    splits: ui::Splits,
     track3_plugins: Vec<Track3PluginSummary>,
     w15_workflow: Option<WorkflowSpec>,
 }
@@ -735,6 +801,7 @@ impl Default for State {
             protocol_input,
             protocol_report,
             protocol_error: None,
+            selected_proto_finding: None,
 
             crash_sample,
             crash_sample_open: false,
@@ -750,6 +817,7 @@ impl Default for State {
             observer_symbol_input: String::new(),
             observer_rendered,
             observer_error: None,
+            observer_missing: None,
 
             debugger_kind: DebuggerKind::Gdb,
             debugger_kind_open: false,
@@ -759,6 +827,7 @@ impl Default for State {
             debugger_args_input: "--input samples/crash.bin".to_string(),
             debugger_argv,
             debugger_error: None,
+            debugger_missing: None,
 
             fuzzer_engine: FuzzerEngine::AflPlusPlus,
             fuzzer_engine_open: false,
@@ -771,8 +840,11 @@ impl Default for State {
             fuzzer_minimize: true,
             fuzzer_argv,
             fuzzer_error: None,
+            fuzzer_missing: None,
 
             firmware_checklist: default_firmware_hardening_checklist(),
+            selected_check: None,
+            splits: ui::Splits::default(),
             track3_plugins: Vec::new(),
             w15_workflow: w15_workflow_summary(),
         }
@@ -787,6 +859,10 @@ pub fn opened(app: &mut App, _act: &mut Act) {
     }
     app.dynamic_re.loaded = true;
     app.dynamic_re.w15_workflow = w15_workflow_summary();
+    let st = &mut app.dynamic_re;
+    st.observer_missing = missing_frida();
+    st.debugger_missing = st.debugger_argv.as_deref().and_then(missing_tool);
+    st.fuzzer_missing = st.fuzzer_argv.as_deref().and_then(missing_tool);
     refresh_plugins_action(app);
 }
 
@@ -802,6 +878,7 @@ fn choose_protocol_format(st: &mut State, preset: ProtocolPreset) {
         st.protocol_preset = preset;
         st.protocol_report = None;
         st.protocol_error = None;
+        st.selected_proto_finding = None;
     }
 }
 
@@ -820,6 +897,7 @@ fn dissect_protocol_action(app: &mut App) {
         Ok(report) => {
             let packets = report.packet_count;
             let findings = report.findings.len();
+            app.dynamic_re.selected_proto_finding = (findings > 0).then_some(0);
             app.dynamic_re.protocol_report = Some(report);
             app.dynamic_re.protocol_error = None;
             app.toast(
@@ -924,6 +1002,7 @@ fn render_observer_action(app: &mut App) {
             let sym = rendered.target_symbol.clone();
             app.dynamic_re.observer_rendered = Some(rendered);
             app.dynamic_re.observer_error = None;
+            app.dynamic_re.observer_missing = missing_frida();
             app.toast(
                 Tone::Success,
                 format!("Rendered read-only observer for symbol '{sym}'."),
@@ -977,6 +1056,7 @@ fn build_debugger_plan_action(app: &mut App) {
     match build_debugger_batch_argv(&plan) {
         Ok(argv) => {
             let count = argv.len();
+            app.dynamic_re.debugger_missing = missing_tool(&argv);
             app.dynamic_re.debugger_argv = Some(argv);
             app.dynamic_re.debugger_error = None;
             app.toast(
@@ -1048,6 +1128,7 @@ fn build_fuzzer_plan_action(app: &mut App) {
     match build_fuzzer_argv(&cfg) {
         Ok(argv) => {
             let count = argv.len();
+            app.dynamic_re.fuzzer_missing = missing_tool(&argv);
             app.dynamic_re.fuzzer_argv = Some(argv);
             app.dynamic_re.fuzzer_error = None;
             app.toast(
@@ -1135,37 +1216,6 @@ fn risk_label(risk: ActionRisk) -> &'static str {
     }
 }
 
-fn metric_tile(
-    cx: &Cx,
-    key: &str,
-    title: &str,
-    value: String,
-    caption: String,
-    tone: Tone,
-) -> El<App> {
-    let t = cx.theme();
-    col()
-        .key(key)
-        .min_w(140.0)
-        .gap(space::XXS)
-        .child(
-            row()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(
-                    ui::text::label(t, title)
-                        .min_w(0.0)
-                        .tooltip(title.to_string()),
-                )
-                .child(ui::tag(cx, value, tone)),
-        )
-        .child(
-            ui::text::caption(t, caption.clone())
-                .min_w(0.0)
-                .tooltip(caption),
-        )
-}
-
 // ---- Main View ----------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
@@ -1178,148 +1228,156 @@ pub fn select_section(app: &mut App, index: usize) {
     app.dynamic_re.tab = DynamicReTab::from_index(index);
 }
 
+/// The island header's actions (`panes::header_actions`): the Run of a section whose only
+/// control it is (Observer, Debugger, Fuzzer); the other sections keep theirs at the end of
+/// their toolbar.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let (key, label, run): (&str, &str, fn(&mut App)) = match app.dynamic_re.tab {
+        DynamicReTab::Observer => (
+            "dynamic-re-observer-render",
+            "Render",
+            render_observer_action,
+        ),
+        DynamicReTab::Debugger => (
+            "dynamic-re-debugger-build",
+            "Build plan",
+            build_debugger_plan_action,
+        ),
+        DynamicReTab::Fuzzer => (
+            "dynamic-re-fuzzer-build",
+            "Build plan",
+            build_fuzzer_plan_action,
+        ),
+        _ => return Vec::new(),
+    };
+    vec![
+        ui::chrome_button(key, label, Builtin::Play)
+            .on_press(move |s: &mut App, _| run(s))
+            .build(cx)
+            .tooltip(label),
+    ]
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::DynamicRe);
     let size = app.pane_size(cx, Pane::DynamicRe);
-    let mut tb = ui::toolbar("dynamic-re-toolbar", pane_w);
-
-    match app.dynamic_re.tab {
-        DynamicReTab::Protocols => {
-            let active_preset = app.dynamic_re.protocol_preset;
-            tb = tb
-                .end(
-                    Item::new(
-                        ui::button(
-                            cx,
-                            "dynamic-re-proto-load-sample",
-                            "Load Sample",
-                            Kind::Quiet,
-                        )
-                        .icon(Builtin::Download)
-                        .on_press(move |s: &mut App, _| {
-                            load_protocol_sample_action(s, active_preset)
-                        })
-                        .build(cx),
-                        126.0,
-                    )
-                    .fold(
-                        1,
-                        MenuOption::new("Load Sample Capture").on_press(move |s: &mut App, _| {
-                            load_protocol_sample_action(s, active_preset);
-                        }),
-                    ),
-                )
-                .end(Item::new(
-                    ui::button(
-                        cx,
-                        "dynamic-re-proto-dissect",
-                        "Dissect Capture",
-                        Kind::Primary,
-                    )
-                    .icon(Builtin::Play)
-                    .on_press(|s: &mut App, _| dissect_protocol_action(s))
-                    .build(cx),
-                    148.0,
-                ));
-        }
-        DynamicReTab::CrashTriage => {
-            let promote_label = if app.dynamic_re.promoting_crash {
-                "Promoting…"
-            } else {
-                "Promote to Finding"
-            };
-            let can_promote =
-                app.dynamic_re.crash_report.is_some() && !app.dynamic_re.promoting_crash;
-            tb = tb
-                .end(
-                    Item::new(
-                        ui::button(cx, "dynamic-re-crash-parse", "Parse Trace", Kind::Quiet)
-                            .icon(Builtin::Search)
-                            .on_press(|s: &mut App, _| parse_crash_action(s))
-                            .build(cx),
-                        120.0,
-                    )
-                    .fold(
-                        1,
-                        MenuOption::new("Parse Crash Trace").on_press(|s: &mut App, _| {
-                            parse_crash_action(s);
-                        }),
-                    ),
-                )
-                .end(Item::new(
-                    ui::button(cx, "dynamic-re-crash-promote", promote_label, Kind::Primary)
-                        .icon(Builtin::Bug)
-                        .disabled(!can_promote)
-                        .on_press(|s: &mut App, _| promote_crash_action(s))
-                        .build(cx),
-                    166.0,
-                ));
-        }
-        DynamicReTab::AnalysisFirmware => {
-            tb = tb
-                .end(
-                    Item::new(
-                        ui::button(
-                            cx,
-                            "dynamic-re-refresh-plugins",
-                            "Refresh Plugins",
-                            Kind::Quiet,
-                        )
-                        .icon(Builtin::Refresh)
-                        .on_press(|s: &mut App, _| refresh_plugins_action(s))
-                        .build(cx),
-                        144.0,
-                    )
-                    .fold(
-                        1,
-                        MenuOption::new("Refresh Track 3 Plugins").on_press(|s: &mut App, _| {
-                            refresh_plugins_action(s);
-                        }),
-                    ),
-                )
-                .end(Item::new(
-                    ui::button(
-                        cx,
-                        "dynamic-re-rebuild-plans",
-                        "Rebuild Plans",
-                        Kind::Primary,
-                    )
-                    .icon(Builtin::Check)
-                    .on_press(|s: &mut App, _| {
-                        render_observer_action(s);
-                        build_debugger_plan_action(s);
-                        build_fuzzer_plan_action(s);
-                    })
-                    .build(cx),
-                    136.0,
-                ));
-        }
-    }
-
-    let body = match app.dynamic_re.tab {
-        DynamicReTab::Protocols => view_protocols_tab(app, cx, size),
-        DynamicReTab::CrashTriage => view_crash_triage_tab(app, cx, size),
-        DynamicReTab::AnalysisFirmware => view_analysis_firmware_tab(app, cx, size),
+    let st = &app.dynamic_re;
+    let (bar, body) = match st.tab {
+        DynamicReTab::Protocols => (
+            Some(protocols_toolbar(app, cx, pane_w)),
+            view_protocols(app, cx),
+        ),
+        DynamicReTab::CrashTriage => (
+            Some(crash_toolbar(app, cx, pane_w)),
+            view_crash(app, cx, size),
+        ),
+        DynamicReTab::Observer => (None, view_observer(app, cx, size)),
+        DynamicReTab::Debugger => (None, view_debugger(app, cx, size)),
+        DynamicReTab::Fuzzer => (None, view_fuzzer(app, cx, size)),
+        DynamicReTab::Firmware => (None, view_firmware(app, cx)),
+        DynamicReTab::Toolchain => (None, view_toolchain(app, cx)),
     };
-
-    col()
-        .key("dynamic-re-root")
-        .w_full()
-        .h_full()
-        .child(tb.build(app, cx))
-        .child(ui::divider(t))
-        .child(body)
+    let mut root = col().key("dynamic-re-root").w_full().h_full();
+    if let Some(bar) = bar {
+        root = root.child(bar).child(ui::divider(t));
+    }
+    root.child(body)
 }
 
-// ---- Tab 1: Protocol Dissector ------------------------------------------------------------
+/// The accent Run button at the end of a section's toolbar.
+fn run_button(cx: &Cx, key: &str, label: &str, run: fn(&mut App)) -> (El<App>, f32) {
+    let w = ui::control_w(cx.theme(), label, true);
+    (
+        ui::button(cx, key, label, Kind::Primary)
+            .icon(Builtin::Play)
+            .on_press(move |s: &mut App, _| run(s))
+            .build(cx),
+        w,
+    )
+}
 
-fn view_protocols_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// A form that scrolls inside its region, on the region's inset.
+fn form_body(cx: &Cx, scroll_key: &str, form: El<App>) -> El<App> {
+    col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, scroll_key, ui::Surface::Island)
+        .child(inset(cx, form))
+}
+
+/// `el` on the region's side inset.
+fn inset(cx: &Cx, el: El<App>) -> El<App> {
+    col()
+        .w_full()
+        .pad_xy(Tokens::of(cx.theme()).inset, 0.0)
+        .child(el)
+}
+
+/// The least width that keeps a form row's label (200) and a 208-wide control on one line,
+/// with the gap and the side insets.
+const FORM_MIN_W: f32 = ui::form::LABEL_MIN_W + 208.0 + 48.0;
+
+/// A form beside its output: the form side wide enough for one-line rows.
+fn form_split(app: &App, cx: &Cx, key: &'static str, form: El<App>, output: El<App>) -> El<App> {
+    place(app, cx, key)
+        .list_detail(FORM_MIN_W, 0.0)
+        .build(cx, form, output, move |s| s.dynamic_re.splits.at(key))
+        .grow(1.0)
+        .h(0.0)
+}
+
+/// A split of this pane under its toolbar (stacked when compact), its divider kept in the
+/// pane's state.
+fn place(app: &App, cx: &Cx, key: &'static str) -> ui::Split {
+    ui::split(
+        key,
+        "Resize the two sides",
+        &app.dynamic_re.splits.get(key),
+        (
+            app.pane_width(cx, Pane::DynamicRe),
+            app.below_toolbar(cx, Pane::DynamicRe),
+        ),
+    )
+    .stack(app.pane_size(cx, Pane::DynamicRe) == Size::Compact)
+}
+
+/// The line saying a plan's tool is not on PATH, and how to install it.
+fn missing_line(cx: &Cx, key: &str, tool: MissingTool) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    col().w_full().shrink(0.0).pad_xy(tk.inset, tk.block).child(
+        Banner::callout(
+            key,
+            Tone::Warning,
+            format!(
+                "{} is not on PATH, so this plan cannot run here. Install it with: {}",
+                tool.bin, tool.install
+            ),
+        )
+        .build(cx),
+    )
+}
+
+fn text_field(
+    cx: &Cx,
+    key: &str,
+    label: &str,
+    value: &str,
+    w: f32,
+    set: fn(&mut State, String),
+) -> El<App> {
+    ui::field(cx, key, label, value.to_string())
+        .on_change(move |s: &mut App, _, v| set(&mut s.dynamic_re, v))
+        .build(cx)
+        .w(w)
+}
+
+// ---- Protocols ----------------------------------------------------------------------------
+
+fn protocols_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
     let st = &app.dynamic_re;
-
-    let format_select = ui::select("dynamic-re-proto-format", "Capture format")
+    let format = ui::select("dynamic-re-proto-format", "Capture format")
         .options(PROTOCOL_FORMAT_LABELS)
         .selected(Some(st.protocol_preset.index()))
         .open(st.protocol_format_open)
@@ -1327,1259 +1385,1080 @@ fn view_protocols_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .on_choose(|s, idx| {
             choose_protocol_format(&mut s.dynamic_re, ProtocolPreset::from_index(idx))
         })
-        .max_w(280.0)
         .build(cx);
-
-    let quick_samples = wrap_row()
-        .gap(space::XS)
-        .align(Align::Center)
-        .child(
-            ui::button(cx, "dynamic-re-sample-can", "CAN-bus", Kind::Ghost)
-                .on_press(|s: &mut App, _| load_protocol_sample_action(s, ProtocolPreset::CanBus))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "dynamic-re-sample-ble", "BLE GATT", Kind::Ghost)
-                .on_press(|s: &mut App, _| load_protocol_sample_action(s, ProtocolPreset::BleGatt))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "dynamic-re-sample-modbus", "Modbus TCP", Kind::Ghost)
-                .on_press(|s: &mut App, _| {
-                    load_protocol_sample_action(s, ProtocolPreset::ModbusTcp)
-                })
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "dynamic-re-sample-pcap", "PCAP Hex", Kind::Ghost)
-                .on_press(|s: &mut App, _| load_protocol_sample_action(s, ProtocolPreset::PcapHex))
-                .build(cx),
-        );
-
-    let input_hint = match st.protocol_preset {
-        ProtocolPreset::CanBus => {
-            "Paste candump lines (e.g. can0 7E0#0227010000000000) or prefix with 'hex:' for raw 16-byte Linux can_frame records."
-        }
-        ProtocolPreset::BleGatt => {
-            "Paste BLE GATT JSON ({ \"mitm\": false, \"characteristics\": [...] }) or line dump (0x0012 fff1 read,write value)."
-        }
-        ProtocolPreset::ModbusTcp => {
-            "Paste Modbus/TCP ADU bytes in hex (comments starting with # are ignored)."
-        }
-        ProtocolPreset::PcapHex => {
-            "Paste classic PCAP or PCAPNG bytes in hex (comments starting with # are ignored)."
-        }
-    };
-
-    let mut left_scroll = col()
-        .key("dynamic-re-proto-editor-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(format_select)
-                .child(quick_samples),
-        )
-        .child(ui::text::body(t, input_hint).color(t.colors.text_muted))
-        .child(
-            Textarea::new(
-                "dynamic-re-proto-input",
-                "Protocol capture input",
-                st.protocol_input.clone(),
-            )
-            .min_height(260.0)
-            .on_change(|s: &mut App, _, v| s.dynamic_re.protocol_input = v)
-            .build(cx),
-        );
-
-    if let Some(err) = &st.protocol_error {
-        left_scroll = left_scroll
-            .child(Banner::callout("dynamic-re-proto-error", Tone::Danger, err.clone()).build(cx));
-    }
-
-    let left_col = col()
-        .key("dynamic-re-proto-left")
-        .child(ui::section_header(
-            cx,
-            "dynamic-re-proto-input-head",
-            "Protocol Capture Input",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(left_scroll);
-
-    let mut right_scroll = col()
-        .key("dynamic-re-proto-report-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
-
-    if let Some(report) = &st.protocol_report {
-        let finding_tone = if report.findings.is_empty() {
-            Tone::Success
-        } else if report.findings.iter().any(|f| {
-            f.severity.eq_ignore_ascii_case("critical") || f.severity.eq_ignore_ascii_case("high")
-        }) {
-            Tone::Danger
-        } else {
-            Tone::Warning
-        };
-
-        let metrics_row = wrap_row()
-            .key("dynamic-re-proto-metrics")
-            .gap(space::LG)
-            .child(metric_tile(
-                cx,
-                "dynamic-re-proto-packets",
-                "Packets / Frames",
-                report.packet_count.to_string(),
-                format!("Format: {:?}", report.format),
-                Tone::Neutral,
-            ))
-            .child(metric_tile(
-                cx,
-                "dynamic-re-proto-findings-count",
-                "Security Findings",
-                report.findings.len().to_string(),
-                if report.findings.is_empty() {
-                    "No protocol anomalies flagged".to_string()
-                } else {
-                    "Deduplicated with CWE & offset".to_string()
-                },
-                finding_tone,
-            ))
-            .child(metric_tile(
-                cx,
-                "dynamic-re-proto-truncated",
-                "Capture Bounds",
-                if report.truncated {
-                    "Truncated".to_string()
-                } else {
-                    "Complete".to_string()
-                },
-                "Zero-unsafe bounded parser".to_string(),
-                if report.truncated {
-                    Tone::Warning
-                } else {
-                    Tone::Success
-                },
-            ));
-
-        let mut seen_row = wrap_row()
-            .key("dynamic-re-proto-seen")
-            .gap(space::XS)
-            .align(Align::Center)
-            .child(ui::text::label(t, "Protocols seen:"));
-        if report.protocols_seen.is_empty() {
-            seen_row = seen_row.child(ui::tag(cx, "none", Tone::Neutral));
-        } else {
-            for proto in &report.protocols_seen {
-                seen_row = seen_row.child(ui::tag(cx, proto.clone(), Tone::Neutral));
-            }
-        }
-
-        right_scroll = right_scroll.child(metrics_row).child(seen_row);
-
-        if report.findings.is_empty() {
-            right_scroll = right_scroll.child(ui::empty_state(
-                cx,
-                "dynamic-re-proto-clean",
-                "No protocol findings detected",
-                Some("Capture parsed cleanly without plaintext credentials, unauthenticated writes, or privileged UDS services."),
-                None,
-            ));
-        } else {
-            right_scroll = right_scroll.child(ui::text::body_strong(
-                t,
-                format!("Protocol Findings ({})", report.findings.len()),
-            ));
-            for (idx, finding) in report.findings.iter().enumerate() {
-                right_scroll = right_scroll
-                    .child(ui::divider(t))
-                    .child(view_protocol_finding_card(cx, idx, finding));
-            }
-        }
-    } else {
-        right_scroll = right_scroll.child(ui::empty_state(
-            cx,
-            "dynamic-re-proto-empty",
-            "No capture dissected yet",
-            Some("Choose CAN-bus, BLE GATT, Modbus TCP, or PCAP Hex and press Dissect Capture."),
-            None,
+    let (run, run_w) = run_button(
+        cx,
+        "dynamic-re-proto-dissect",
+        "Dissect",
+        dissect_protocol_action,
+    );
+    let mut bar = ui::toolbar("dynamic-re-toolbar", pane_w)
+        .start(Item::new(format, 220.0))
+        .end(Item::new(run, run_w));
+    for (idx, label) in PROTOCOL_FORMAT_LABELS.iter().enumerate() {
+        bar = bar.more(MenuOption::new(format!("Load {label} sample")).on_press(
+            move |s: &mut App, _| {
+                load_protocol_sample_action(s, ProtocolPreset::from_index(idx));
+            },
         ));
     }
-
-    let right_col = col()
-        .key("dynamic-re-proto-right")
-        .child(ui::section_header(
-            cx,
-            "dynamic-re-proto-report-head",
-            "Dissection Report & Findings",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(right_scroll);
-
-    if size == Size::Wide {
-        row()
-            .key("dynamic-re-proto-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.w(440.0).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_col.grow(1.0).w(0.0).h_full())
-    } else {
-        col()
-            .key("dynamic-re-proto-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.h(300.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_col.grow(1.0).h(0.0))
-    }
+    bar.build(app, cx)
 }
 
-fn view_protocol_finding_card(cx: &Cx, idx: usize, finding: &ProtocolFinding) -> El<App> {
-    let t = cx.theme();
-    col()
-        .key(format!("dynamic-re-proto-finding-{idx}"))
-        .w_full()
-        .gap(space::XS)
-        .child(
-            wrap_row()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(ui::tag(
-                    cx,
-                    sentence_case(&finding.severity),
-                    severity_tone(&finding.severity),
-                ))
-                .child(ui::tag(cx, finding.cwe.clone(), Tone::Neutral))
-                .child(ui::tag(
-                    cx,
-                    format!("offset {}", finding.offset),
-                    Tone::Neutral,
-                ))
-                .child(
-                    ui::tag(cx, truncate_chars(&finding.id, 28), Tone::Neutral)
-                        .tooltip(finding.id.clone()),
-                ),
-        )
-        .child(
-            ui::text::body_strong(t, finding.title.as_str())
-                .min_w(0.0)
-                .tooltip(finding.title.clone()),
-        )
-        .child(ui::text::body(t, finding.summary.as_str()).align_self(Align::Start))
-}
+const PROTO_COLS: [grid::Col<'static>; 5] = [
+    grid::Col::text("Severity", 88.0),
+    grid::Col::text("Id", 96.0),
+    grid::Col::fill("Finding", 140.0),
+    grid::Col::text("CWE", 88.0),
+    grid::Col::num("Offset", 64.0),
+];
 
-// ---- Tab 2: Crash Triage & Finding Promotion ----------------------------------------------
-
-fn view_crash_triage_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn view_protocols(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let st = &app.dynamic_re;
+    let capture = ui::region(
+        cx,
+        "dynamic-re-proto-left",
+        "Capture",
+        Vec::new(),
+        ui::text_area(
+            "dynamic-re-proto-input",
+            "Capture",
+            st.protocol_input.clone(),
+        )
+        .placeholder("Paste a candump log, BLE GATT JSON, Modbus ADU hex or PCAP hex…")
+        .mono()
+        .fill()
+        .on_change(|s: &mut App, _, v| s.dynamic_re.protocol_input = v)
+        .build(cx),
+    );
+    let caption = st
+        .protocol_report
+        .as_ref()
+        .map(|r| {
+            let mut words = format!("{} packets", r.packet_count);
+            if !r.protocols_seen.is_empty() {
+                words.push_str(&format!(", {}", r.protocols_seen.join(", ")));
+            }
+            if r.truncated {
+                words.push_str(", truncated");
+            }
+            words
+        })
+        .unwrap_or_default();
+    let findings = ui::region(
+        cx,
+        "dynamic-re-proto-right",
+        "Findings",
+        vec![
+            ui::text::caption(t, caption.clone())
+                .key("dynamic-re-proto-metrics")
+                .min_w(0.0)
+                .shrink(1.0)
+                .tooltip(caption),
+        ],
+        protocol_findings(app, cx),
+    );
+    place(app, cx, "dynamic-re-proto-body")
+        .list_detail(240.0, grid::cols_w(&PROTO_COLS))
+        .build(cx, capture, findings, |s| {
+            s.dynamic_re.splits.at("dynamic-re-proto-body")
+        })
+        .grow(1.0)
+        .h(0.0)
+}
 
-    let sample_select = ui::select("dynamic-re-crash-sample", "Sample crash trace")
+fn protocol_findings(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let t = cx.theme();
+    let st = &app.dynamic_re;
+    if let Some(err) = &st.protocol_error {
+        return ui::error_state(cx, "dynamic-re-proto-error", err, |s: &mut App, _| {
+            dissect_protocol_action(s)
+        });
+    }
+    let Some(report) = &st.protocol_report else {
+        return ui::empty_state(
+            cx,
+            "dynamic-re-proto-empty",
+            "Not dissected yet",
+            Some("Paste a capture in the chosen format, then choose Dissect."),
+            None,
+        );
+    };
+    if report.findings.is_empty() {
+        return ui::empty_state(
+            cx,
+            "dynamic-re-proto-clean",
+            "No findings",
+            Some("The dissector flagged nothing in this capture."),
+            None,
+        );
+    }
+    let rows = report
+        .findings
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            grid::Table::new(&ink, &PROTO_COLS)
+                .row(
+                    st.selected_proto_finding == Some(idx),
+                    vec![
+                        Some(ui::tag(
+                            cx,
+                            sentence_case(&f.severity),
+                            severity_tone(&f.severity),
+                        )),
+                        Some(grid::mono(&ink, f.id.clone(), ink.body)),
+                        Some(grid::words(&ink, f.title.clone(), ink.body)),
+                        Some(grid::mono(&ink, f.cwe.clone(), ink.body)),
+                        Some(grid::figure(&ink, f.offset.to_string())),
+                    ],
+                )
+                .key(format!("dynamic-re-proto-finding-{idx}"))
+                .on_press(move |s: &mut App| s.dynamic_re.selected_proto_finding = Some(idx))
+        })
+        .collect();
+    let table = grid::Table::new(&ink, &PROTO_COLS).list(
+        cx,
+        "dynamic-re-proto-findings",
+        "dynamic-re-proto-report-scroll",
+        rows,
+        None,
+    );
+    let Some(f) = st
+        .selected_proto_finding
+        .and_then(|i| report.findings.get(i))
+    else {
+        return table;
+    };
+    let strip = ui::strip(cx, "dynamic-re-proto-detail")
+        .child(
+            ui::text::body_strong(t, f.title.as_str())
+                .min_w(0.0)
+                .tooltip(f.title.clone()),
+        )
+        .child(ui::text::body(t, f.summary.as_str()));
+    place(app, cx, "dynamic-re-proto-split")
+        .over(0.62)
+        .build(
+            cx,
+            table,
+            col()
+                .fade_scroll_y(cx, "dynamic-re-proto-split-scroll", ui::Surface::Island)
+                .child(strip),
+            |s| s.dynamic_re.splits.at("dynamic-re-proto-split"),
+        )
+        .grow(1.0)
+        .h(0.0)
+}
+
+// ---- Crash triage -------------------------------------------------------------------------
+
+fn crash_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+    let st = &app.dynamic_re;
+    let sample = ui::select("dynamic-re-crash-sample", "Sample trace")
         .options(CRASH_SAMPLE_LABELS)
         .selected(Some(st.crash_sample.index()))
         .open(st.crash_sample_open)
         .on_open(|s, open| s.dynamic_re.crash_sample_open = open)
         .on_choose(|s, idx| load_crash_sample_action(s, CrashSample::from_index(idx)))
-        .max_w(320.0)
         .build(cx);
-
-    let target_field = ui::labeled_field(
-        cx,
-        "Target",
-        ui::field(
-            cx,
-            "dynamic-re-crash-target",
-            "Target label",
-            st.crash_target_label.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.crash_target_label = v)
-        .build(cx)
-        .w(180.0),
-    );
-
-    let mut left_scroll = col()
-        .key("dynamic-re-crash-input-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(sample_select)
-                .child(target_field),
-        )
-        .child(
-            ui::text::body(
-                t,
-                "Paste an ASan, UBSan, Frida native exception (JSON or text), GDB, or LLDB backtrace.",
-            )
-            .color(t.colors.text_muted),
-        )
-        .child(
-            Textarea::new(
-                "dynamic-re-crash-input",
-                "Crash trace input",
-                st.crash_input.clone(),
-            )
-            .min_height(260.0)
-            .on_change(|s: &mut App, _, v| s.dynamic_re.crash_input = v)
-            .build(cx),
-        );
-
-    if let Some(err) = &st.crash_error {
-        left_scroll = left_scroll
-            .child(Banner::callout("dynamic-re-crash-error", Tone::Danger, err.clone()).build(cx));
-    }
-
-    let left_col = col()
-        .key("dynamic-re-crash-left")
-        .child(ui::section_header(
-            cx,
-            "dynamic-re-crash-input-head",
-            "Crash Trace Input",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(left_scroll);
-
-    let mut right_scroll = col()
-        .key("dynamic-re-crash-report-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
-
-    if let Some(promoted) = &st.promoted_finding {
-        right_scroll = right_scroll
-            .child(
-                Banner::callout(
-                    "dynamic-re-crash-promoted-banner",
-                    Tone::Success,
-                    format!(
-                        "Promoted finding '{}' ({} · {}) to active workspace ledger.",
-                        promoted.id, promoted.vuln_class, promoted.severity
-                    ),
-                )
-                .build(cx),
-            )
-            .child(
-                wrap_row().gap(space::SM).align(Align::Center).child(
-                    ui::button(cx, "dynamic-re-open-findings", "Open Findings", Kind::Quiet)
-                        .icon(Builtin::Bug)
-                        .on_press(|s: &mut App, act: &mut Act| s.open_pane(act, Pane::Findings))
-                        .build(cx),
-                ),
-            );
-    }
-
-    if let Some(report) = &st.crash_report {
-        let fp_copy = report.fingerprint.clone();
-        let fp_short = truncate_chars(&report.fingerprint, 20);
-
-        let badges = wrap_row()
-            .key("dynamic-re-crash-badges")
-            .gap(space::XS)
-            .align(Align::Center)
-            .child(ui::tag(
-                cx,
-                sentence_case(&report.severity),
-                severity_tone(&report.severity),
-            ))
-            .child(ui::tag(cx, report.cwe.clone(), Tone::Neutral))
-            .child(ui::tag(cx, report.bug_class.clone(), Tone::Warning))
-            .child(ui::tag(
-                cx,
-                format!("sanitizer: {}", report.sanitizer),
-                Tone::Neutral,
-            ))
-            .child(ui::tag(
-                cx,
-                format!("{} frame(s)", report.frames.len()),
-                Tone::Neutral,
-            ));
-
-        let fp_card = col()
-            .key("dynamic-re-crash-fingerprint")
-            .w_full()
-            .gap(space::XS)
-            .child(
-                row()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(
-                        ui::text::body_strong(t, "BLAKE3 Deduplication Fingerprint")
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .tooltip(
-                                "ASLR- and temp-path-normalized BLAKE3 crash fingerprint"
-                                    .to_string(),
-                            ),
-                    )
-                    .child(ui::tag(cx, fp_short, Tone::Success).tooltip(report.fingerprint.clone()))
-                    .child(
-                        ui::button(cx, "dynamic-re-copy-fp", "Copy Hash", Kind::Ghost)
-                            .icon(Builtin::Copy)
-                            .on_press(move |s: &mut App, act: &mut Act| {
-                                act.copy(fp_copy.clone());
-                                s.toast(Tone::Success, "Copied BLAKE3 crash fingerprint.");
-                            })
-                            .build(cx),
-                    ),
-            )
-            .child(
-                ui::text::data_muted(t, report.fingerprint.clone())
-                    .min_w(0.0)
-                    .tooltip(report.fingerprint.clone()),
-            )
-            .child(ui::text::body(t, report.summary.as_str()).align_self(Align::Start));
-
-        right_scroll = right_scroll
-            .child(badges)
-            .child(ui::divider(t))
-            .child(fp_card)
-            .child(ui::divider(t))
-            .child(ui::text::body_strong(
-                t,
-                format!("Normalized Stack Frames ({})", report.frames.len()),
-            ));
-
-        let mut frames_col = col().key("dynamic-re-crash-frames").w_full().gap(space::SM);
-        for frame in &report.frames {
-            frames_col = frames_col.child(ui::divider(t)).child(
-                col()
-                    .key(format!("dynamic-re-crash-frame-{}", frame.index))
-                    .w_full()
-                    .gap(space::XXS)
-                    .child(
-                        wrap_row()
-                            .gap(space::XS)
-                            .align(Align::Center)
-                            .child(ui::tag(cx, format!("#{}", frame.index), Tone::Neutral))
-                            .child(
-                                ui::text::body_strong(t, frame.function.as_str())
-                                    .min_w(0.0)
-                                    .tooltip(frame.function.clone()),
-                            ),
-                    )
-                    .child(
-                        ui::text::data_muted(t, frame.location.as_str())
-                            .min_w(0.0)
-                            .tooltip(frame.location.clone()),
-                    ),
-            );
-        }
-        right_scroll = right_scroll.child(frames_col);
-    } else {
-        right_scroll = right_scroll.child(ui::empty_state(
-            cx,
-            "dynamic-re-crash-empty",
-            "No crash triaged yet",
-            Some("Load a sample ASan/UBSan/Frida/GDB trace or paste your own, then press Parse Trace."),
-            None,
-        ));
-    }
-
-    let right_col = col()
-        .key("dynamic-re-crash-right")
-        .child(ui::section_header(
-            cx,
-            "dynamic-re-crash-report-head",
-            "Triage Classification & Stack Frames",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(right_scroll);
-
-    if size == Size::Wide {
-        row()
-            .key("dynamic-re-crash-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.w(440.0).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_col.grow(1.0).w(0.0).h_full())
-    } else {
-        col()
-            .key("dynamic-re-crash-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.h(300.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_col.grow(1.0).h(0.0))
-    }
+    let (run, run_w) = run_button(cx, "dynamic-re-crash-parse", "Parse", parse_crash_action);
+    ui::toolbar("dynamic-re-toolbar", pane_w)
+        .start(Item::new(sample, 280.0))
+        .end(Item::new(run, run_w))
+        .build(app, cx)
 }
 
-// ---- Tab 3: Analysis, Bounded Argv Plans, Firmware Checklist & Track 3 Plugins ------------
+const FRAME_COLS: [grid::Col<'static>; 3] = [
+    grid::Col::num("#", 48.0),
+    grid::Col::fill("Function", 140.0),
+    grid::Col::text("Location", 200.0),
+];
 
-fn view_analysis_firmware_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+fn view_crash(app: &App, cx: &Cx, size: Size) -> El<App> {
     let st = &app.dynamic_re;
-
-    // --- Left Column: Observer Generator + Debugger Argv + Fuzzer Argv ---
-    let observer_select = ui::select("dynamic-re-observer-template", "Observer template")
-        .options(OBSERVER_TEMPLATE_LABELS)
-        .selected(Some(observer_template_index(st.observer_template)))
-        .open(st.observer_template_open)
-        .on_open(|s, open| s.dynamic_re.observer_template_open = open)
-        .on_choose(|s, idx| {
-            let tmpl = observer_template_from_index(idx);
-            s.dynamic_re.observer_template = tmpl;
-            s.dynamic_re.observer_template_open = false;
-            if tmpl == TelemetryObserverTemplate::SymbolCallObserver
-                && s.dynamic_re.observer_symbol_input.trim().is_empty()
-            {
-                s.dynamic_re.observer_symbol_input = "parse_packet".to_string();
-            }
-            render_observer_action(s);
-        })
-        .max_w(240.0)
-        .build(cx);
-
-    let observer_sym_field = ui::labeled_field(
+    let form = ui::form::rows(
         cx,
-        "Symbol",
-        ui::field(
+        "dynamic-re-crash-form",
+        [ui::form::row(
             cx,
-            "dynamic-re-observer-symbol",
-            "Symbol override (optional)",
-            st.observer_symbol_input.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.observer_symbol_input = v)
-        .build(cx)
-        .w(200.0),
-    );
-
-    let observer_script_copy = st
-        .observer_rendered
-        .as_ref()
-        .map(|r| r.observer_script.clone())
-        .unwrap_or_default();
-
-    let mut left_scroll = col()
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(ui::text::body_strong(
-            t,
-            "Read-Only Telemetry Observer Template",
-        ))
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(observer_select)
-                .child(observer_sym_field)
-                .child(
-                    ui::button(
-                        cx,
-                        "dynamic-re-observer-render",
-                        "Render Observer",
-                        Kind::Quiet,
-                    )
-                    .icon(Builtin::CodeXml)
-                    .on_press(|s: &mut App, _| render_observer_action(s))
-                    .build(cx),
-                )
-                .child(
-                    ui::button(cx, "dynamic-re-observer-copy", "Copy Script", Kind::Ghost)
-                        .icon(Builtin::Copy)
-                        .disabled(observer_script_copy.is_empty())
-                        .on_press(move |s: &mut App, act: &mut Act| {
-                            act.copy(observer_script_copy.clone());
-                            s.toast(Tone::Success, "Copied read-only telemetry observer script.");
-                        })
-                        .build(cx),
-                ),
-        );
-
-    let mut observer_editor = None;
-    if let Some(err) = &st.observer_error {
-        left_scroll = left_scroll.child(
-            Banner::callout("dynamic-re-observer-error", Tone::Danger, err.clone()).build(cx),
-        );
-    } else if let Some(rendered) = &st.observer_rendered {
-        let editor = CodeEditor::new(
-            "dynamic-re-observer-editor",
-            "Read-only telemetry observer script",
-            rendered.observer_script.clone(),
-        )
-        .language("javascript")
-        .read_only(true)
-        .line_numbers(false)
-        .min_height(150.0);
-
-        left_scroll = left_scroll.child(
-            col()
-                .key("dynamic-re-observer-preview")
-                .w_full()
-                .gap(space::XS)
-                .child(
-                    wrap_row()
-                        .gap(space::XS)
-                        .align(Align::Center)
-                        .child(ui::tag(
-                            cx,
-                            if rendered.read_only {
-                                "read_only: true"
-                            } else {
-                                "read_only: false"
-                            },
-                            Tone::Success,
-                        ))
-                        .child(ui::tag(cx, rendered.target_symbol.clone(), Tone::Neutral))
-                        .child(ui::tag(cx, rendered.template.as_str(), Tone::Neutral)),
-                )
-                .child(
-                    ui::text::body(t, rendered.description.as_str())
-                        .color(t.colors.text_muted)
-                        .align_self(Align::Start),
-                ),
-        );
-        observer_editor = Some(ui::code_editor(cx, "dynamic-re-observer-code", editor));
-    }
-
-    // The observer script is an editor region: edge to edge between hairlines.
-    let mut plans_scroll = col()
-        .key("dynamic-re-plans-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .child(left_scroll);
-    if let Some(editor) = observer_editor {
-        plans_scroll = plans_scroll
-            .child(ui::divider(t))
-            .child(col().w_full().h(176.0).shrink(0.0).child(editor));
-    }
-    plans_scroll = plans_scroll.child(ui::divider(t));
-
-    // Bounded Debugger Batch Plan
-    let mut left_scroll = col()
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(ui::text::body_strong(
-            t,
-            "Bounded Batch Debugger Plan (GDB / LLDB)",
-        ));
-
-    let dbg_select = ui::select("dynamic-re-debugger-kind", "Debugger engine")
-        .options(DEBUGGER_KIND_LABELS)
-        .selected(Some(debugger_kind_index(st.debugger_kind)))
-        .open(st.debugger_kind_open)
-        .on_open(|s, open| s.dynamic_re.debugger_kind_open = open)
-        .on_choose(|s, idx| {
-            s.dynamic_re.debugger_kind = debugger_kind_from_index(idx);
-            s.dynamic_re.debugger_kind_open = false;
-            build_debugger_plan_action(s);
-        })
-        .max_w(240.0)
-        .build(cx);
-
-    let dbg_bin_field = ui::labeled_field(
-        cx,
-        "Binary",
-        ui::field(
-            cx,
-            "dynamic-re-debugger-binary",
-            "Relative binary path",
-            st.debugger_binary_input.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_binary_input = v)
-        .build(cx)
-        .w(190.0),
-    );
-
-    let dbg_core_field = ui::labeled_field(
-        cx,
-        "Core",
-        ui::field(
-            cx,
-            "dynamic-re-debugger-core",
-            "Core dump path (optional)",
-            st.debugger_core_input.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_core_input = v)
-        .build(cx)
-        .w(190.0),
-    );
-
-    let dbg_timeout_field = ui::labeled_field(
-        cx,
-        "Timeout",
-        ui::field(
-            cx,
-            "dynamic-re-debugger-timeout",
-            "Timeout s",
-            st.debugger_timeout_input.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_timeout_input = v)
-        .build(cx)
-        .w(96.0),
-    );
-
-    let dbg_args_field = ui::labeled_field(
-        cx,
-        "Args",
-        ui::field(
-            cx,
-            "dynamic-re-debugger-args",
-            "Target args",
-            st.debugger_args_input.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.debugger_args_input = v)
-        .build(cx)
-        .w(200.0),
-    );
-
-    let dbg_copy = st
-        .debugger_argv
-        .as_deref()
-        .map(format_argv_shell_preview)
-        .unwrap_or_default();
-
-    left_scroll = left_scroll
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(dbg_select)
-                .child(dbg_bin_field)
-                .child(dbg_timeout_field),
-        )
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(dbg_core_field)
-                .child(dbg_args_field)
-                .child(
-                    ui::button(
-                        cx,
-                        "dynamic-re-debugger-build",
-                        "Preview Debugger",
-                        Kind::Quiet,
-                    )
-                    .icon(Builtin::SquareTerminal)
-                    .on_press(|s: &mut App, _| build_debugger_plan_action(s))
-                    .build(cx),
-                )
-                .child(
-                    ui::button(cx, "dynamic-re-debugger-copy", "Copy", Kind::Ghost)
-                        .icon(Builtin::Copy)
-                        .disabled(dbg_copy.is_empty())
-                        .on_press(move |s: &mut App, act: &mut Act| {
-                            act.copy(dbg_copy.clone());
-                            s.toast(Tone::Success, "Copied bounded debugger command.");
-                        })
-                        .build(cx),
-                ),
-        );
-
-    if let Some(err) = &st.debugger_error {
-        left_scroll = left_scroll.child(
-            Banner::callout("dynamic-re-debugger-error", Tone::Danger, err.clone()).build(cx),
-        );
-    } else if let Some(argv) = &st.debugger_argv {
-        let preview = format_argv_shell_preview(argv);
-        left_scroll = left_scroll.child(
-            col()
-                .key("dynamic-re-debugger-preview")
-                .w_full()
-                .gap(space::XS)
-                .child(
-                    wrap_row()
-                        .gap(space::XS)
-                        .align(Align::Center)
-                        .child(ui::tag(cx, "non-shell argv", Tone::Success))
-                        .child(ui::tag(cx, format!("{} args", argv.len()), Tone::Neutral))
-                        .child(ui::tag(
-                            cx,
-                            format!("max {MAX_DEBUGGER_TIMEOUT_SECS}s"),
-                            Tone::Neutral,
-                        )),
-                )
-                .child(
-                    ui::text::data(t, preview.clone())
-                        .min_w(0.0)
-                        .tooltip(preview),
-                ),
-        );
-    }
-
-    // Bounded QA Fuzzer Plan
-    left_scroll = left_scroll.child(ui::divider(t)).child(
-        ui::text::body_strong(
-            t,
-            "Bounded QA Fuzzer Plan (libFuzzer / AFL++ / cargo-fuzz / Foundry / Echidna)",
-        )
-        .min_w(0.0)
-        .tooltip("Bounded QA Fuzzer Plan (libFuzzer / AFL++ / cargo-fuzz / Foundry / Echidna)"),
-    );
-
-    let fuzz_select = ui::select("dynamic-re-fuzzer-engine", "Fuzzer engine")
-        .options(FUZZER_ENGINE_LABELS)
-        .selected(Some(fuzzer_engine_index(st.fuzzer_engine)))
-        .open(st.fuzzer_engine_open)
-        .on_open(|s, open| s.dynamic_re.fuzzer_engine_open = open)
-        .on_choose(|s, idx| {
-            s.dynamic_re.fuzzer_engine = fuzzer_engine_from_index(idx);
-            s.dynamic_re.fuzzer_engine_open = false;
-            build_fuzzer_plan_action(s);
-        })
-        .max_w(190.0)
-        .build(cx);
-
-    let fuzz_target_field = ui::labeled_field(
-        cx,
-        "Target",
-        ui::field(
-            cx,
-            "dynamic-re-fuzzer-target",
-            "Relative target",
-            st.fuzzer_target_input.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_target_input = v)
-        .build(cx)
-        .w(190.0),
-    );
-
-    let fuzz_corpus_field = ui::labeled_field(
-        cx,
-        "Corpus",
-        ui::field(
-            cx,
-            "dynamic-re-fuzzer-corpus",
-            "Corpus dir",
-            st.fuzzer_corpus_input.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_corpus_input = v)
-        .build(cx)
-        .w(170.0),
-    );
-
-    let fuzz_out_field = ui::labeled_field(
-        cx,
-        "Output",
-        ui::field(
-            cx,
-            "dynamic-re-fuzzer-output",
-            "Output dir",
-            st.fuzzer_output_input.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_output_input = v)
-        .build(cx)
-        .w(160.0),
-    );
-
-    let fuzz_time_field = ui::labeled_field(
-        cx,
-        "Max sec",
-        ui::field(
-            cx,
-            "dynamic-re-fuzzer-time",
-            "Max sec",
-            st.fuzzer_time_input.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_time_input = v)
-        .build(cx)
-        .w(96.0),
-    );
-
-    let fuzz_rss_field = ui::labeled_field(
-        cx,
-        "RSS MiB",
-        ui::field(
-            cx,
-            "dynamic-re-fuzzer-rss",
-            "RSS MiB",
-            st.fuzzer_rss_input.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_rss_input = v)
-        .build(cx)
-        .w(96.0),
-    );
-
-    let fuzz_runs_field = ui::labeled_field(
-        cx,
-        "Runs",
-        ui::field(
-            cx,
-            "dynamic-re-fuzzer-runs",
-            "Max runs",
-            st.fuzzer_runs_input.clone(),
-        )
-        .on_change(|s: &mut App, _, v| s.dynamic_re.fuzzer_runs_input = v)
-        .build(cx)
-        .w(108.0),
-    );
-
-    let fuzz_copy = st
-        .fuzzer_argv
-        .as_deref()
-        .map(format_argv_shell_preview)
-        .unwrap_or_default();
-
-    left_scroll = left_scroll
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(fuzz_select)
-                .child(fuzz_target_field),
-        )
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(fuzz_corpus_field)
-                .child(fuzz_out_field),
-        )
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(fuzz_time_field)
-                .child(fuzz_rss_field)
-                .child(fuzz_runs_field)
-                .child(
-                    ui::chip_toggle(
-                        cx,
-                        "dynamic-re-fuzzer-minimize",
-                        "Minimize Crashes",
-                        st.fuzzer_minimize,
-                    )
-                    .on_change(|s: &mut App, _, on| {
-                        s.dynamic_re.fuzzer_minimize = on;
-                        build_fuzzer_plan_action(s);
-                    })
-                    .build(cx),
-                )
-                .child(
-                    ui::button(cx, "dynamic-re-fuzzer-build", "Preview Fuzzer", Kind::Quiet)
-                        .icon(Builtin::Zap)
-                        .on_press(|s: &mut App, _| build_fuzzer_plan_action(s))
-                        .build(cx),
-                )
-                .child(
-                    ui::button(cx, "dynamic-re-fuzzer-copy", "Copy", Kind::Ghost)
-                        .icon(Builtin::Copy)
-                        .disabled(fuzz_copy.is_empty())
-                        .on_press(move |s: &mut App, act: &mut Act| {
-                            act.copy(fuzz_copy.clone());
-                            s.toast(Tone::Success, "Copied bounded fuzzer command.");
-                        })
-                        .build(cx),
-                ),
-        );
-
-    if let Some(err) = &st.fuzzer_error {
-        left_scroll = left_scroll
-            .child(Banner::callout("dynamic-re-fuzzer-error", Tone::Danger, err.clone()).build(cx));
-    } else if let Some(argv) = &st.fuzzer_argv {
-        let preview = format_argv_shell_preview(argv);
-        left_scroll = left_scroll.child(
-            col()
-                .key("dynamic-re-fuzzer-preview")
-                .w_full()
-                .gap(space::XS)
-                .child(
-                    wrap_row()
-                        .gap(space::XS)
-                        .align(Align::Center)
-                        .child(ui::tag(cx, "bounded non-shell argv", Tone::Success))
-                        .child(ui::tag(cx, format!("{} args", argv.len()), Tone::Neutral))
-                        .child(ui::tag(
-                            cx,
-                            format!(
-                                "caps: <= {MAX_FUZZ_TIME_SECS}s · <= {MAX_FUZZ_RSS_MIB} MiB · <= {MAX_FUZZ_CORPUS_INPUTS} runs"
-                            ),
-                            Tone::Neutral,
-                        )),
-                )
-                .child(
-                    ui::text::data(t, preview.clone())
-                        .min_w(0.0)
-                        .tooltip(preview),
-                ),
-        );
-    }
-
-    let left_col = col()
-        .key("dynamic-re-analysis-left")
-        .child(ui::section_header(
-            cx,
-            "dynamic-re-plans-head",
-            "Observer Templates & Bounded Argv Plans",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(plans_scroll.child(left_scroll));
-
-    // --- Right Column: Firmware Hardening Checklist + 6 Track 3 Plugins + W15 Workflow ---
-    let mut right_scroll = col()
-        .key("dynamic-re-firmware-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
-
-    let fw_heading = format!(
-        "Firmware & Isolation Hardening Checklist ({})",
-        st.firmware_checklist.items.len()
-    );
-    right_scroll = right_scroll.child(
-        wrap_row()
-            .gap(space::SM)
-            .align(Align::Center)
-            .child(
-                ui::text::body_strong(t, fw_heading.clone())
-                    .min_w(0.0)
-                    .tooltip(fw_heading),
-            )
-            .child(ui::tag(
+            "dynamic-re-crash-target-row",
+            size,
+            "Target",
+            "The name the promoted finding is filed under.",
+            text_field(
                 cx,
-                format!("schema v{}", st.firmware_checklist.schema_version),
-                Tone::Neutral,
-            )),
+                "dynamic-re-crash-target",
+                "Target label",
+                &st.crash_target_label,
+                200.0,
+                |s, v| s.crash_target_label = v,
+            ),
+        )],
     );
-
-    for (idx, item) in st.firmware_checklist.items.iter().enumerate() {
-        if idx > 0 {
-            right_scroll = right_scroll.child(ui::divider(t));
-        }
-        right_scroll = right_scroll.child(view_firmware_check_card(cx, item));
-    }
-
-    right_scroll = right_scroll.child(ui::divider(t));
-
-    let plugins = if st.track3_plugins.is_empty() {
-        load_track3_plugins_summary()
-    } else {
-        st.track3_plugins.clone()
-    };
-
-    right_scroll = right_scroll.child(
-        row()
-            .gap(space::SM)
-            .align(Align::Center)
+    let trace = ui::region(
+        cx,
+        "dynamic-re-crash-left",
+        "Trace",
+        Vec::new(),
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .child(inset(cx, form))
             .child(
-                ui::text::body_strong(t, format!("Track 3 Dynamic RE Plugins ({})", plugins.len()))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .tooltip("frida, ghidra, aflpp, foundry, binwalk, qemu".to_string()),
-            )
-            .child(
-                ui::button(cx, "dynamic-re-open-tools", "Open Tools", Kind::Quiet)
-                    .icon(Builtin::Wrench)
-                    .on_press(|s: &mut App, act: &mut Act| s.open_pane(act, Pane::Tools))
-                    .build(cx),
+                ui::text_area(
+                    "dynamic-re-crash-input",
+                    "Crash trace",
+                    st.crash_input.clone(),
+                )
+                .placeholder("Paste an ASan, UBSan, Frida or GDB crash trace…")
+                .mono()
+                .fill()
+                .on_change(|s: &mut App, _, v| s.dynamic_re.crash_input = v)
+                .build(cx),
             ),
     );
-
-    for (idx, plugin) in plugins.iter().enumerate() {
-        if idx > 0 {
-            right_scroll = right_scroll.child(ui::divider(t));
-        }
-        let mut tags = wrap_row()
-            .gap(space::XS)
-            .align(Align::Center)
-            .child(ui::tag(cx, format!("v{}", plugin.version), Tone::Neutral))
-            .child(ui::tag(cx, format!("Tier {}", plugin.tier), Tone::Neutral))
-            .child(ui::tag(cx, risk_label(plugin.risk), risk_tone(plugin.risk)))
-            .child(ui::tag(
-                cx,
-                if plugin.installed_on_path {
-                    "On PATH"
-                } else {
-                    "Not installed"
-                },
-                if plugin.installed_on_path {
-                    Tone::Success
-                } else {
-                    Tone::Neutral
-                },
-            ));
-        for cap in &plugin.capabilities {
-            tags = tags.child(ui::tag(cx, cap.clone(), Tone::Neutral));
-        }
-
-        right_scroll = right_scroll.child(
-            col()
-                .key(format!("dynamic-re-plugin-{}", plugin.id))
-                .w_full()
-                .gap(space::XS)
-                .child(
-                    ui::text::body_strong(t, plugin.name.as_str())
-                        .min_w(0.0)
-                        .tooltip(plugin.name.clone()),
-                )
-                .child(tags)
-                .child(ui::text::body(t, plugin.summary.as_str()).align_self(Align::Start)),
-        );
-    }
-
-    right_scroll = right_scroll.child(ui::divider(t));
-
-    if let Some(wf) = &st.w15_workflow {
-        let mut wf_tags = wrap_row()
-            .gap(space::XS)
-            .align(Align::Center)
-            .child(ui::tag(cx, wf.id.clone(), Tone::Neutral))
-            .child(ui::tag(
-                cx,
-                format!("{} nodes", wf.nodes.len()),
-                Tone::Neutral,
-            ))
-            .child(ui::tag(
-                cx,
-                format!("max_risk: {}", risk_label(wf.safety.max_risk)),
-                risk_tone(wf.safety.max_risk),
-            ));
-        for std_ref in &wf.standards {
-            wf_tags = wf_tags.child(ui::tag(cx, std_ref.clone(), Tone::Neutral));
-        }
-
-        right_scroll = right_scroll
-            .child(
-                row()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(
-                        ui::text::body_strong(t, wf.name.as_str())
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .tooltip(wf.name.clone()),
-                    )
-                    .child(
-                        ui::button(
-                            cx,
-                            "dynamic-re-open-workflows",
-                            "Open Workflows",
-                            Kind::Quiet,
-                        )
-                        .icon(Builtin::ListChecks)
-                        .on_press(|s: &mut App, act: &mut Act| s.open_pane(act, Pane::Workflows))
-                        .build(cx),
-                    ),
-            )
-            .child(wf_tags)
-            .child(ui::text::body(t, wf.summary.as_str()).align_self(Align::Start));
-
-        for (idx, node) in wf.nodes.iter().enumerate() {
-            if idx > 0 {
-                right_scroll = right_scroll.child(ui::divider(t));
-            }
-            let next_str = if node.next.is_empty() {
-                "terminal".to_string()
-            } else {
-                format!("-> {}", node.next.join(", "))
-            };
-            right_scroll = right_scroll.child(
-                col()
-                    .key(format!("dynamic-re-w15-node-{idx}"))
-                    .w_full()
-                    .gap(space::XXS)
-                    .child(
-                        wrap_row()
-                            .gap(space::XS)
-                            .align(Align::Center)
-                            .child(ui::tag(cx, node.id.clone(), Tone::Neutral))
-                            .child(ui::tag(cx, risk_label(node.risk), risk_tone(node.risk)))
-                            .child(ui::tag(cx, next_str, Tone::Neutral)),
-                    )
-                    .child(
-                        ui::text::body_strong(t, node.title.as_str())
-                            .min_w(0.0)
-                            .tooltip(node.title.clone()),
-                    ),
-            );
-        }
-    }
-
-    let right_col = col()
-        .key("dynamic-re-analysis-right")
-        .child(ui::section_header(
-            cx,
-            "dynamic-re-firmware-head",
-            "Firmware Checklist, Track 3 Plugins & W15 DAG",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(right_scroll);
-
-    if size == Size::Wide {
-        row()
-            .key("dynamic-re-analysis-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.w(470.0).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_col.grow(1.0).w(0.0).h_full())
-    } else {
-        col()
-            .key("dynamic-re-analysis-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.h(340.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_col.grow(1.0).h(0.0))
-    }
+    let title = st
+        .crash_report
+        .as_ref()
+        .map_or("Crash", |r| r.bug_class.as_str());
+    let can_promote = st.crash_report.is_some() && !st.promoting_crash;
+    let promote = ui::button(
+        cx,
+        "dynamic-re-crash-promote",
+        if st.promoting_crash {
+            "Promoting…"
+        } else {
+            "Promote to finding"
+        },
+        Kind::Quiet,
+    )
+    .icon(Builtin::Bug)
+    .disabled(!can_promote)
+    .on_press(|s: &mut App, _| promote_crash_action(s))
+    .build(cx);
+    let report = ui::region(
+        cx,
+        "dynamic-re-crash-right",
+        title,
+        vec![promote],
+        crash_body(app, cx),
+    );
+    form_split(app, cx, "dynamic-re-crash-body", trace, report)
 }
 
-fn view_firmware_check_card(cx: &Cx, item: &FirmwareAuditCheckItem) -> El<App> {
+fn crash_body(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
     let t = cx.theme();
+    let st = &app.dynamic_re;
+    if let Some(err) = &st.crash_error {
+        return ui::error_state(cx, "dynamic-re-crash-error", err, |s: &mut App, _| {
+            parse_crash_action(s)
+        });
+    }
+    let Some(report) = &st.crash_report else {
+        return ui::empty_state(
+            cx,
+            "dynamic-re-crash-empty",
+            "Not parsed yet",
+            Some("Paste a crash trace, then choose Parse."),
+            None,
+        );
+    };
+    let fp = report.fingerprint.clone();
+    let mut strip = ui::strip(cx, "dynamic-re-crash-badges")
+        .child(ui::strip_head(
+            cx,
+            vec![
+                ui::tag(
+                    cx,
+                    sentence_case(&report.severity),
+                    severity_tone(&report.severity),
+                ),
+                ui::text::label(t, format!("{}, {}", report.sanitizer, report.cwe)),
+                ui::text::data_muted(t, report.fingerprint.as_str())
+                    .key("dynamic-re-crash-fingerprint")
+                    .min_w(0.0)
+                    .shrink(1.0)
+                    .tooltip(report.fingerprint.clone()),
+            ],
+            vec![
+                ui::icon_button(cx, "dynamic-re-copy-fp", "Copy fingerprint", Builtin::Copy)
+                    .on_press(move |s: &mut App, act: &mut Act| {
+                        act.copy(fp.clone());
+                        s.toast(Tone::Success, "Copied the crash fingerprint.");
+                    })
+                    .build(cx)
+                    .tooltip("Copy fingerprint"),
+            ],
+        ))
+        .child(ui::text::body(t, report.summary.as_str()));
+    if let Some(promoted) = &st.promoted_finding {
+        strip = strip.child(ui::strip_head(
+            cx,
+            vec![{
+                let filed = format!(
+                    "Filed as finding {} ({}, {}).",
+                    promoted.id, promoted.vuln_class, promoted.severity
+                );
+                ui::text::caption(t, filed.clone())
+                    .key("dynamic-re-crash-promoted-banner")
+                    .min_w(0.0)
+                    .shrink(1.0)
+                    .tooltip(filed)
+            }],
+            vec![
+                ui::button(cx, "dynamic-re-open-findings", "Open Findings", Kind::Ghost)
+                    .on_press(|s: &mut App, act: &mut Act| s.open_pane(act, Pane::Findings))
+                    .build(cx),
+            ],
+        ));
+    }
+    let rows = report
+        .frames
+        .iter()
+        .map(|f| {
+            grid::Table::new(&ink, &FRAME_COLS)
+                .row(
+                    false,
+                    vec![
+                        Some(grid::figure(&ink, f.index.to_string())),
+                        Some(grid::mono(&ink, f.function.clone(), ink.body)),
+                        Some(grid::mono(&ink, f.location.clone(), ink.body)),
+                    ],
+                )
+                .key(format!("dynamic-re-crash-frame-{}", f.index))
+        })
+        .collect();
     col()
-        .key(format!("dynamic-re-fw-check-{}", item.id))
         .w_full()
-        .gap(space::XS)
-        .child(
-            wrap_row()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(ui::tag(
+        .grow(1.0)
+        .h(0.0)
+        .child(strip)
+        .child(ui::divider(t))
+        .child(grid::Table::new(&ink, &FRAME_COLS).list(
+            cx,
+            "dynamic-re-crash-frames",
+            "dynamic-re-crash-report-scroll",
+            rows,
+            None,
+        ))
+}
+
+// ---- Observer -----------------------------------------------------------------------------
+
+fn view_observer(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let t = cx.theme();
+    let st = &app.dynamic_re;
+    let form = ui::form::rows(
+        cx,
+        "dynamic-re-observer-form",
+        [
+            ui::form::row(
+                cx,
+                "dynamic-re-observer-template-row",
+                size,
+                "Template",
+                "What the read-only script records.",
+                ui::select("dynamic-re-observer-template", "Observer template")
+                    .options(OBSERVER_TEMPLATE_LABELS)
+                    .selected(Some(observer_template_index(st.observer_template)))
+                    .open(st.observer_template_open)
+                    .on_open(|s, open| s.dynamic_re.observer_template_open = open)
+                    .on_choose(|s, idx| {
+                        s.dynamic_re.observer_template = observer_template_from_index(idx);
+                    })
+                    .build(cx),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-observer-symbol-row",
+                size,
+                "Symbol",
+                "An identifier such as SSL_write; empty uses the template's own.",
+                text_field(
                     cx,
-                    sentence_case(hardening_severity_label(item.severity)),
-                    hardening_severity_tone(item.severity),
-                ))
-                .child(ui::tag(
+                    "dynamic-re-observer-symbol",
+                    "Target symbol",
+                    &st.observer_symbol_input,
+                    200.0,
+                    |s, v| s.observer_symbol_input = v,
+                ),
+            ),
+        ],
+    );
+    let input = ui::region(
+        cx,
+        "dynamic-re-observer-left",
+        "Input",
+        Vec::new(),
+        form_body(cx, "dynamic-re-observer-scroll", form),
+    );
+    let mut trailing = Vec::new();
+    if let Some(r) = &st.observer_rendered {
+        let script = r.observer_script.clone();
+        trailing.push(
+            ui::icon_button(cx, "dynamic-re-observer-copy", "Copy script", Builtin::Copy)
+                .on_press(move |s: &mut App, act: &mut Act| {
+                    act.copy(script.clone());
+                    s.toast(Tone::Success, "Copied the observer script.");
+                })
+                .build(cx)
+                .tooltip("Copy script"),
+        );
+    }
+    let body = if let Some(err) = &st.observer_error {
+        ui::error_state(cx, "dynamic-re-observer-error", err, |s: &mut App, _| {
+            render_observer_action(s)
+        })
+    } else if let Some(r) = &st.observer_rendered {
+        let editor = CodeEditor::new(
+            "dynamic-re-observer-editor",
+            "Frida observer script",
+            r.observer_script.clone(),
+        )
+        .language("javascript")
+        .read_only(true);
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .children(
+                st.observer_missing
+                    .map(|m| missing_line(cx, "dynamic-re-observer-missing", m)),
+            )
+            .child(
+                ui::strip(cx, "dynamic-re-observer-preview")
+                    .child(ui::text::body(t, r.description.as_str()))
+                    .child(ui::text::caption(
+                        t,
+                        format!(
+                            "Hooks {}{}",
+                            r.target_symbol,
+                            if r.read_only { ", read-only" } else { "" }
+                        ),
+                    )),
+            )
+            .child(ui::divider(t))
+            .child(ui::code_editor(cx, "dynamic-re-observer-code", editor))
+    } else {
+        ui::empty_state(
+            cx,
+            "dynamic-re-observer-empty",
+            "No script yet",
+            Some("Pick a template and a symbol, then choose Render."),
+            None,
+        )
+    };
+    let output = ui::region(cx, "dynamic-re-observer-right", "Script", trailing, body);
+    form_split(app, cx, "dynamic-re-observer-body", input, output)
+}
+
+// ---- Debugger and fuzzer plans ------------------------------------------------------------
+
+/// A bounded argv plan as text: the shell line, then each argument on its own numbered line.
+fn plan_text(argv: &[String]) -> String {
+    let mut out = format_argv_shell_preview(argv);
+    out.push_str("\n\n");
+    for (i, arg) in argv.iter().enumerate() {
+        out.push_str(&format!("{i:>3}  {arg}\n"));
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// A plan's output region: the missing-tool line, then the plan, or its error with Retry.
+fn plan_region(
+    cx: &Cx,
+    key: &str,
+    argv: Option<&[String]>,
+    error: Option<&str>,
+    missing: Option<MissingTool>,
+    retry: fn(&mut App),
+) -> El<App> {
+    let mut trailing = Vec::new();
+    if let Some(argv) = argv {
+        let line = format_argv_shell_preview(argv);
+        trailing.push(
+            ui::icon_button(cx, &format!("{key}-copy"), "Copy command", Builtin::Copy)
+                .on_press(move |s: &mut App, act: &mut Act| {
+                    act.copy(line.clone());
+                    s.toast(Tone::Success, "Copied the command.");
+                })
+                .build(cx)
+                .tooltip("Copy command"),
+        );
+    }
+    let body = if let Some(err) = error {
+        ui::error_state(cx, &format!("{key}-error"), err, move |s: &mut App, _| {
+            retry(s)
+        })
+    } else if let Some(argv) = argv {
+        let text = plan_text(argv);
+        let version = ui::text_version(&text);
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .children(missing.map(|m| missing_line(cx, &format!("{key}-missing"), m)))
+            .child(ui::code_view(format!("{key}-preview"), text, version).build(cx))
+    } else {
+        ui::empty_state(
+            cx,
+            &format!("{key}-empty"),
+            "No plan yet",
+            Some("Fill in the form, then choose Build plan."),
+            None,
+        )
+    };
+    ui::region(cx, &format!("{key}-right"), "Plan", trailing, body)
+}
+
+fn view_debugger(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let st = &app.dynamic_re;
+    let form = ui::form::rows(
+        cx,
+        "dynamic-re-debugger-form",
+        [
+            ui::form::row(
+                cx,
+                "dynamic-re-debugger-kind-row",
+                size,
+                "Debugger",
+                "Runs in batch mode with no init files.",
+                ui::select("dynamic-re-debugger-kind", "Debugger")
+                    .options(DEBUGGER_KIND_LABELS)
+                    .selected(Some(debugger_kind_index(st.debugger_kind)))
+                    .open(st.debugger_kind_open)
+                    .on_open(|s, open| s.dynamic_re.debugger_kind_open = open)
+                    .on_choose(|s, idx| s.dynamic_re.debugger_kind = debugger_kind_from_index(idx))
+                    .build(cx),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-debugger-binary-row",
+                size,
+                "Binary",
+                "",
+                text_field(
                     cx,
-                    hardening_category_label(item.category),
-                    Tone::Neutral,
-                ))
-                .child(ui::tag(cx, item.standard_ref.clone(), Tone::Neutral))
-                .child(ui::tag(cx, item.id.clone(), Tone::Neutral)),
+                    "dynamic-re-debugger-binary",
+                    "Binary path",
+                    &st.debugger_binary_input,
+                    208.0,
+                    |s, v| s.debugger_binary_input = v,
+                ),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-debugger-core-row",
+                size,
+                "Core dump",
+                "Optional.",
+                text_field(
+                    cx,
+                    "dynamic-re-debugger-core",
+                    "Core dump path",
+                    &st.debugger_core_input,
+                    208.0,
+                    |s, v| s.debugger_core_input = v,
+                ),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-debugger-timeout-row",
+                size,
+                "Timeout",
+                format!("Seconds, 1 to {MAX_DEBUGGER_TIMEOUT_SECS}."),
+                text_field(
+                    cx,
+                    "dynamic-re-debugger-timeout",
+                    "Timeout seconds",
+                    &st.debugger_timeout_input,
+                    96.0,
+                    |s, v| s.debugger_timeout_input = v,
+                ),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-debugger-args-row",
+                size,
+                "Arguments",
+                "Passed to the binary, split on spaces.",
+                text_field(
+                    cx,
+                    "dynamic-re-debugger-args",
+                    "Target arguments",
+                    &st.debugger_args_input,
+                    208.0,
+                    |s, v| s.debugger_args_input = v,
+                ),
+            ),
+        ],
+    );
+    let input = ui::region(
+        cx,
+        "dynamic-re-debugger-left",
+        "Input",
+        Vec::new(),
+        form_body(cx, "dynamic-re-debugger-scroll", form),
+    );
+    let output = plan_region(
+        cx,
+        "dynamic-re-debugger",
+        st.debugger_argv.as_deref(),
+        st.debugger_error.as_deref(),
+        st.debugger_missing,
+        build_debugger_plan_action,
+    );
+    form_split(app, cx, "dynamic-re-debugger-body", input, output)
+}
+
+fn view_fuzzer(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let st = &app.dynamic_re;
+    let form = ui::form::rows(
+        cx,
+        "dynamic-re-fuzzer-form",
+        [
+            ui::form::row(
+                cx,
+                "dynamic-re-fuzzer-engine-row",
+                size,
+                "Engine",
+                "",
+                ui::select("dynamic-re-fuzzer-engine", "Fuzzer engine")
+                    .options(FUZZER_ENGINE_LABELS)
+                    .selected(Some(fuzzer_engine_index(st.fuzzer_engine)))
+                    .open(st.fuzzer_engine_open)
+                    .on_open(|s, open| s.dynamic_re.fuzzer_engine_open = open)
+                    .on_choose(|s, idx| s.dynamic_re.fuzzer_engine = fuzzer_engine_from_index(idx))
+                    .build(cx),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-fuzzer-target-row",
+                size,
+                "Target",
+                "The harness binary or project.",
+                text_field(
+                    cx,
+                    "dynamic-re-fuzzer-target",
+                    "Fuzz target",
+                    &st.fuzzer_target_input,
+                    208.0,
+                    |s, v| s.fuzzer_target_input = v,
+                ),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-fuzzer-corpus-row",
+                size,
+                "Corpus",
+                "",
+                text_field(
+                    cx,
+                    "dynamic-re-fuzzer-corpus",
+                    "Corpus folder",
+                    &st.fuzzer_corpus_input,
+                    208.0,
+                    |s, v| s.fuzzer_corpus_input = v,
+                ),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-fuzzer-output-row",
+                size,
+                "Output",
+                "Where crashes are written.",
+                text_field(
+                    cx,
+                    "dynamic-re-fuzzer-output",
+                    "Output folder",
+                    &st.fuzzer_output_input,
+                    208.0,
+                    |s, v| s.fuzzer_output_input = v,
+                ),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-fuzzer-time-row",
+                size,
+                "Time limit",
+                format!("Seconds, 1 to {MAX_FUZZ_TIME_SECS}."),
+                text_field(
+                    cx,
+                    "dynamic-re-fuzzer-time",
+                    "Max time seconds",
+                    &st.fuzzer_time_input,
+                    96.0,
+                    |s, v| s.fuzzer_time_input = v,
+                ),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-fuzzer-rss-row",
+                size,
+                "Memory limit",
+                format!("MiB, {MIN_FUZZ_RSS_MIB} to {MAX_FUZZ_RSS_MIB}."),
+                text_field(
+                    cx,
+                    "dynamic-re-fuzzer-rss",
+                    "Max RSS MiB",
+                    &st.fuzzer_rss_input,
+                    96.0,
+                    |s, v| s.fuzzer_rss_input = v,
+                ),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-fuzzer-runs-row",
+                size,
+                "Corpus limit",
+                format!("Inputs, 1 to {MAX_FUZZ_CORPUS_INPUTS}."),
+                text_field(
+                    cx,
+                    "dynamic-re-fuzzer-runs",
+                    "Max corpus inputs",
+                    &st.fuzzer_runs_input,
+                    96.0,
+                    |s, v| s.fuzzer_runs_input = v,
+                ),
+            ),
+            ui::form::row(
+                cx,
+                "dynamic-re-fuzzer-minimize-row",
+                size,
+                "Minimize",
+                "Shrink each crash to its smallest input.",
+                ui::chip_toggle(
+                    cx,
+                    "dynamic-re-fuzzer-minimize",
+                    "Minimize crashes",
+                    st.fuzzer_minimize,
+                )
+                .on_change(|s: &mut App, _, on| s.dynamic_re.fuzzer_minimize = on)
+                .build(cx),
+            ),
+        ],
+    );
+    let input = ui::region(
+        cx,
+        "dynamic-re-fuzzer-left",
+        "Input",
+        Vec::new(),
+        form_body(cx, "dynamic-re-fuzzer-scroll", form),
+    );
+    let output = plan_region(
+        cx,
+        "dynamic-re-fuzzer",
+        st.fuzzer_argv.as_deref(),
+        st.fuzzer_error.as_deref(),
+        st.fuzzer_missing,
+        build_fuzzer_plan_action,
+    );
+    form_split(app, cx, "dynamic-re-fuzzer-body", input, output)
+}
+
+// ---- Firmware -----------------------------------------------------------------------------
+
+const CHECK_COLS: [grid::Col<'static>; 4] = [
+    grid::Col::text("Severity", 88.0),
+    grid::Col::text("Category", 160.0),
+    grid::Col::fill("Check", 140.0),
+    grid::Col::text("Standard", 120.0),
+];
+
+fn view_firmware(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let t = cx.theme();
+    let st = &app.dynamic_re;
+    let items = &st.firmware_checklist.items;
+    let list_body = if items.is_empty() {
+        ui::empty_state(
+            cx,
+            "dynamic-re-firmware-empty",
+            "No checks",
+            Some("This build ships no firmware hardening checklist."),
+            None,
         )
-        .child(
-            ui::text::body_strong(t, item.title.as_str())
-                .min_w(0.0)
-                .tooltip(item.title.clone()),
+    } else {
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                grid::Table::new(&ink, &CHECK_COLS)
+                    .row(
+                        st.selected_check == Some(idx),
+                        vec![
+                            Some(ui::tag(
+                                cx,
+                                sentence_case(hardening_severity_label(item.severity)),
+                                hardening_severity_tone(item.severity),
+                            )),
+                            Some(grid::words(
+                                &ink,
+                                sentence_case(
+                                    &hardening_category_label(item.category).replace('-', " "),
+                                ),
+                                ink.body,
+                            )),
+                            Some(grid::words(&ink, item.title.clone(), ink.body)),
+                            Some(grid::mono(&ink, item.standard_ref.clone(), ink.body)),
+                        ],
+                    )
+                    .key(format!("dynamic-re-fw-check-{}", item.id))
+                    .on_press(move |s: &mut App| s.dynamic_re.selected_check = Some(idx))
+            })
+            .collect();
+        grid::Table::new(&ink, &CHECK_COLS).list(
+            cx,
+            "dynamic-re-firmware",
+            "dynamic-re-firmware-scroll",
+            rows,
+            None,
         )
-        .child(ui::text::body(t, item.verification_goal.as_str()).align_self(Align::Start))
+    };
+    let list = ui::region(
+        cx,
+        "dynamic-re-firmware-left",
+        "Hardening checklist",
+        vec![
+            ui::text::caption(t, format!("{} checks", items.len())),
+            ui::icon_button(
+                cx,
+                "dynamic-re-firmware-copy",
+                "Copy checklist",
+                Builtin::Copy,
+            )
+            .on_press(|s: &mut App, act: &mut Act| {
+                let text = s
+                    .dynamic_re
+                    .firmware_checklist
+                    .items
+                    .iter()
+                    .map(|i| {
+                        format!(
+                            "{}\t{}\t{}\t{}",
+                            i.id,
+                            hardening_severity_label(i.severity),
+                            i.title,
+                            i.standard_ref
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                act.copy(text);
+                s.toast(Tone::Success, "Copied the hardening checklist.");
+            })
+            .build(cx)
+            .tooltip("Copy checklist"),
+        ],
+        list_body,
+    );
+    let detail_body = match st.selected_check.and_then(|i| items.get(i)) {
+        Some(item) => col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "dynamic-re-firmware-detail-scroll", ui::Surface::Island)
+            .child(
+                ui::strip(cx, "dynamic-re-firmware-detail")
+                    .child(ui::text::data_muted(
+                        t,
+                        format!("{}, {}", item.id, item.standard_ref),
+                    ))
+                    .child(ui::text::body(t, item.verification_goal.as_str())),
+            ),
+        None => ui::empty_state(
+            cx,
+            "dynamic-re-firmware-none",
+            "No check chosen",
+            Some("Pick a check to read how to verify it."),
+            None,
+        ),
+    };
+    let title = st
+        .selected_check
+        .and_then(|i| items.get(i))
+        .map_or("Check", |item| item.title.as_str());
+    let detail = ui::region(
+        cx,
+        "dynamic-re-firmware-right",
+        title,
+        Vec::new(),
+        detail_body,
+    );
+    place(app, cx, "dynamic-re-firmware-body")
+        .over(0.62)
+        .build(cx, list, detail, |s| {
+            s.dynamic_re.splits.at("dynamic-re-firmware-body")
+        })
+        .grow(1.0)
+        .h(0.0)
+}
+
+// ---- Toolchain ----------------------------------------------------------------------------
+
+const PLUGIN_COLS: [grid::Col<'static>; 5] = [
+    grid::Col::fill("Plugin", 120.0),
+    grid::Col::text("Version", 72.0),
+    grid::Col::num("Tier", 48.0),
+    grid::Col::text("Risk", 88.0),
+    grid::Col::text("Status", 112.0),
+];
+
+const NODE_COLS: [grid::Col<'static>; 4] = [
+    grid::Col::fill("Step", 120.0),
+    grid::Col::text("Id", 120.0),
+    grid::Col::text("Risk", 88.0),
+    grid::Col::text("Next", 120.0),
+];
+
+fn view_toolchain(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let st = &app.dynamic_re;
+    let loaded;
+    let plugins = if st.track3_plugins.is_empty() {
+        loaded = load_track3_plugins_summary();
+        &loaded
+    } else {
+        &st.track3_plugins
+    };
+    let rows = plugins
+        .iter()
+        .map(|p| {
+            let (status, tone) = if p.installed_on_path {
+                ("On PATH", Tone::Success)
+            } else {
+                ("Not installed", Tone::Neutral)
+            };
+            grid::Table::new(&ink, &PLUGIN_COLS)
+                .row(
+                    false,
+                    vec![
+                        Some(grid::words(&ink, p.name.clone(), ink.body)),
+                        Some(grid::mono(&ink, p.version.clone(), ink.body)),
+                        Some(grid::figure(&ink, p.tier.to_string())),
+                        Some(ui::tag(
+                            cx,
+                            sentence_case(risk_label(p.risk)),
+                            risk_tone(p.risk),
+                        )),
+                        Some(ui::tag(cx, status.to_string(), tone)),
+                    ],
+                )
+                .key(format!("dynamic-re-plugin-{}", p.id))
+                .tooltip(format!("{} Can: {}.", p.summary, p.capabilities.join(", ")))
+        })
+        .collect();
+    let plugins = ui::region(
+        cx,
+        "dynamic-re-analysis-left",
+        "Track 3 plugins",
+        vec![
+            ui::icon_button(
+                cx,
+                "dynamic-re-refresh-plugins",
+                "Refresh plugins",
+                Builtin::Refresh,
+            )
+            .on_press(|s: &mut App, _| refresh_plugins_action(s))
+            .build(cx)
+            .tooltip("Refresh plugins"),
+            ui::icon_button(cx, "dynamic-re-open-tools", "Open Tools", Builtin::Wrench)
+                .on_press(|s: &mut App, act: &mut Act| s.open_pane(act, Pane::Tools))
+                .build(cx)
+                .tooltip("Open Tools"),
+        ],
+        grid::Table::new(&ink, &PLUGIN_COLS).list(
+            cx,
+            "dynamic-re-plugins",
+            "dynamic-re-plugins-scroll",
+            rows,
+            None,
+        ),
+    );
+    let workflow_body = match &st.w15_workflow {
+        Some(wf) => {
+            let rows = wf
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(idx, node)| {
+                    let next = if node.next.is_empty() {
+                        "End".to_string()
+                    } else {
+                        node.next.join(", ")
+                    };
+                    grid::Table::new(&ink, &NODE_COLS)
+                        .row(
+                            false,
+                            vec![
+                                Some(grid::words(&ink, node.title.clone(), ink.body)),
+                                Some(grid::mono(&ink, node.id.clone(), ink.body)),
+                                Some(ui::tag(
+                                    cx,
+                                    sentence_case(risk_label(node.risk)),
+                                    risk_tone(node.risk),
+                                )),
+                                Some(grid::mono(&ink, next, ink.body)),
+                            ],
+                        )
+                        .key(format!("dynamic-re-w15-node-{idx}"))
+                })
+                .collect();
+            grid::Table::new(&ink, &NODE_COLS).list(
+                cx,
+                "dynamic-re-w15",
+                "dynamic-re-plans-scroll",
+                rows,
+                Some(format!(
+                    "{}. Standards: {}. Highest risk: {}.",
+                    wf.summary.trim_end_matches('.'),
+                    wf.standards.join(", "),
+                    risk_label(wf.safety.max_risk)
+                )),
+            )
+        }
+        None => ui::empty_state(
+            cx,
+            "dynamic-re-w15-empty",
+            "No workflow",
+            Some("The W15 workflow is not in this build's catalog."),
+            None,
+        ),
+    };
+    let title = st
+        .w15_workflow
+        .as_ref()
+        .map_or("Workflow", |wf| wf.name.as_str());
+    let workflow = ui::region(
+        cx,
+        "dynamic-re-analysis-right",
+        title,
+        vec![
+            ui::icon_button(
+                cx,
+                "dynamic-re-open-workflows",
+                "Open Workflows",
+                Builtin::ListChecks,
+            )
+            .on_press(|s: &mut App, act: &mut Act| s.open_pane(act, Pane::Workflows))
+            .build(cx)
+            .tooltip("Open Workflows"),
+        ],
+        workflow_body,
+    );
+    place(app, cx, "dynamic-re-analysis-body")
+        .over(0.5)
+        .build(cx, plugins, workflow, |s| {
+            s.dynamic_re.splits.at("dynamic-re-analysis-body")
+        })
+        .grow(1.0)
+        .h(0.0)
 }
 
 // ---- Unit Tests ---------------------------------------------------------------------------
@@ -2836,6 +2715,50 @@ mod tests {
         assert_eq!(st.protocol_preset, ProtocolPreset::ModbusTcp);
         assert_eq!(st.protocol_input, "00 01 00 00 00 06 01 03 00 00 00 01");
         assert!(st.protocol_report.is_none());
+    }
+
+    #[test]
+    fn each_plan_names_the_tool_it_needs_and_how_to_install_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fuzz = |engine| {
+            build_fuzzer_argv(&FuzzRunConfig {
+                engine,
+                target: "fuzz_target".to_string(),
+                corpus_dir: "corpus".to_string(),
+                output_dir: "out".to_string(),
+                max_time_secs: 60,
+                max_rss_mib: 1024,
+                max_corpus_inputs: 100,
+                minimize_crashes: false,
+            })
+        };
+        let bin = |argv: Vec<String>| required_tool(&argv).map(|t| t.bin);
+        assert_eq!(bin(fuzz(FuzzerEngine::AflPlusPlus)?), Some("afl-fuzz"));
+        assert_eq!(bin(fuzz(FuzzerEngine::CargoFuzz)?), Some("cargo-fuzz"));
+        assert_eq!(bin(fuzz(FuzzerEngine::Foundry)?), Some("forge"));
+        assert_eq!(bin(fuzz(FuzzerEngine::Echidna)?), Some("echidna"));
+        // libFuzzer runs the target binary itself: there is no tool to install.
+        assert_eq!(bin(fuzz(FuzzerEngine::LibFuzzer)?), None);
+        let debug = |debugger| {
+            build_debugger_batch_argv(&DebuggerBatchPlan {
+                debugger,
+                binary_path: "bin/target".to_string(),
+                core_dump_path: None,
+                target_args: Vec::new(),
+                timeout_secs: 30,
+            })
+        };
+        assert_eq!(
+            required_tool(&debug(DebuggerKind::Gdb)?).map(|t| t.install),
+            Some("brew install gdb")
+        );
+        assert_eq!(
+            required_tool(&debug(DebuggerKind::Lldb)?).map(|t| t.install),
+            Some("xcode-select --install")
+        );
+        // A plain `cargo` command is not cargo-fuzz.
+        assert_eq!(bin(vec!["cargo".to_string(), "build".to_string()]), None);
+        Ok(())
     }
 
     #[test]

@@ -4,9 +4,15 @@
 //!
 //! [`Ink`] is copied out of the theme once per frame, so a cached row (History builds its rows
 //! once per change and keeps them) owns what it needs and costs nothing to rebuild.
+//!
+//! A plain table is a [`Table`]: one column model ([`Col`]: words, a figure, or a column that
+//! fills), its head, and its rows; the columns that do not fit leave by their drop priority.
 
-use weft::{Align, Color, El, Family, Role, TextAlign, Theme, el, row, text};
+use std::rc::Rc;
 
+use weft::{Align, Color, Cursor, Cx, El, Family, Role, TextAlign, Theme, col, el, row, text};
+
+use super::scroll::{FadeScroll, Surface};
 use super::tokens::{REGULAR, SEMIBOLD, Tokens, color};
 
 /// What a grid's cells and rows draw with.
@@ -102,6 +108,252 @@ pub fn data<S>(ink: &Ink, s: impl Into<String>, color: Color) -> El<S> {
         .max_lines(1)
         .w(0.0)
         .grow(1.0)
+}
+
+/// Sans words of a cell, one line, cut with "…" under their tooltip.
+pub fn words<S>(ink: &Ink, s: impl Into<String>, color: Color) -> El<S> {
+    let s = super::text::sanitize_display(s);
+    data(ink, s.clone(), color).family(Family::Text).tooltip(s)
+}
+
+/// Mono words of a cell (a path, an id), one line, cut with "…" under their tooltip.
+pub fn mono<S>(ink: &Ink, s: impl Into<String>, color: Color) -> El<S> {
+    let s = super::text::sanitize_display(s);
+    data(ink, s.clone(), color).tooltip(s)
+}
+
+/// A figure of a numeric column: mono, tabular, right-aligned.
+pub fn figure<S>(ink: &Ink, s: impl Into<String>) -> El<S> {
+    data(ink, s, ink.body).text_align(TextAlign::End)
+}
+
+/// A table column: its head, its width (the least width when it fills), whether it holds
+/// figures (head and cells right-aligned in mono), whether it takes the room the others
+/// leave, and when it leaves a narrow table (0 never; the highest leaves first).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Col<'a> {
+    pub title: &'a str,
+    pub w: f32,
+    pub numeric: bool,
+    pub fill: bool,
+    pub drop: u8,
+}
+
+impl<'a> Col<'a> {
+    /// Words, `w` wide.
+    pub const fn text(title: &'a str, w: f32) -> Col<'a> {
+        Col {
+            title,
+            w,
+            numeric: false,
+            fill: false,
+            drop: 0,
+        }
+    }
+
+    /// Figures, `w` wide.
+    pub const fn num(title: &'a str, w: f32) -> Col<'a> {
+        Col {
+            numeric: true,
+            ..Col::text(title, w)
+        }
+    }
+
+    /// Words taking the room the other columns leave, `min_w` at least.
+    pub const fn fill(title: &'a str, min_w: f32) -> Col<'a> {
+        Col {
+            fill: true,
+            ..Col::text(title, min_w)
+        }
+    }
+
+    /// Leaves a table too narrow for every column, the highest `at` first.
+    pub const fn drops(self, at: u8) -> Col<'a> {
+        Col { drop: at, ..self }
+    }
+}
+
+/// The least width a table of `cols` keeps.
+pub fn cols_w(cols: &[Col]) -> f32 {
+    cols.iter().map(|c| c.w).sum()
+}
+
+/// A plain table: its columns fitted to a width, its head and its rows on one [`Ink`].
+pub struct Table<'a> {
+    ink: Ink,
+    cols: &'a [Col<'a>],
+    keep: Vec<usize>,
+}
+
+impl<'a> Table<'a> {
+    /// A table of every column in `cols`.
+    pub fn new(ink: &Ink, cols: &'a [Col<'a>]) -> Table<'a> {
+        Table {
+            ink: *ink,
+            cols,
+            keep: (0..cols.len()).collect(),
+        }
+    }
+
+    /// The columns that fit in `width` stay; the others leave by their drop priority.
+    pub fn fit(mut self, width: f32) -> Table<'a> {
+        let cols = self.cols;
+        let w = |keep: &[usize]| keep.iter().map(|&i| cols[i].w).sum::<f32>();
+        while w(&self.keep) > width {
+            let Some(at) = self
+                .keep
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| cols[**i].drop > 0)
+                .max_by_key(|(_, i)| (cols[**i].drop, **i))
+                .map(|(at, _)| at)
+            else {
+                break;
+            };
+            self.keep.remove(at);
+        }
+        self
+    }
+
+    /// The least width the shown columns keep.
+    pub fn min_w(&self) -> f32 {
+        self.keep.iter().map(|&i| self.cols[i].w).sum()
+    }
+
+    fn sized<S>(c: &Col, cell: El<S>) -> El<S> {
+        if c.fill {
+            cell.w(0.0).grow(1.0).min_w(c.w)
+        } else {
+            cell
+        }
+    }
+
+    /// The head: a muted label per shown column, the hairline under it.
+    pub fn head<S>(&self) -> El<S> {
+        let ink = &self.ink;
+        let cells = self.keep.iter().enumerate().map(|(d, &i)| {
+            let c = &self.cols[i];
+            Self::sized(c, header_cell(ink, d, c.w, c.title, c.numeric))
+        });
+        row()
+            .role(Role::Row)
+            .w_full()
+            .min_w(self.min_w())
+            .h(ink.row_h)
+            .shrink(0.0)
+            .align(Align::Center)
+            .children(cells)
+            .child(
+                el().absolute()
+                    .left(0.0)
+                    .right(0.0)
+                    .bottom(0.0)
+                    .h(1.0)
+                    .fill(ink.line),
+            )
+    }
+
+    /// A row of `cells`, one per column of the model (the cells of columns that left are
+    /// dropped), with the one selection style.
+    pub fn row<S: 'static>(
+        &self,
+        selected: bool,
+        cells: impl IntoIterator<Item = Option<El<S>>>,
+    ) -> El<S> {
+        let mut cells: Vec<Option<El<S>>> = cells.into_iter().collect();
+        let ink = &self.ink;
+        let shown = self.keep.iter().enumerate().map(|(d, &i)| {
+            let c = &self.cols[i];
+            let inner = cells.get_mut(i).and_then(Option::take);
+            Self::sized(c, cell(ink, d, c.w, inner))
+        });
+        row_of(ink, selected, None, self.min_w(), shown.collect::<Vec<_>>())
+    }
+
+    /// The head over a row per line, as tall as its rows (inside a scroll of its own).
+    pub fn block<S: 'static>(&self, key: &str, lines: Vec<Line<S>>) -> El<S> {
+        col()
+            .key(key)
+            .w_full()
+            .shrink(0.0)
+            .child(self.head())
+            .children(lines.into_iter().map(|line| {
+                let r = self
+                    .row(line.selected, line.cells.into_iter().map(Some))
+                    .key(line.key);
+                match line.press {
+                    Some(press) => r
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut S| press(s)),
+                    None => r,
+                }
+            }))
+    }
+
+    /// The head over `rows` scrolling under it in `scroll_key`, filling its region; `note`
+    /// (how many rows it draws of how many) closes the list.
+    pub fn list<S: 'static>(
+        &self,
+        cx: &Cx,
+        key: &str,
+        scroll_key: &str,
+        rows: Vec<El<S>>,
+        note: Option<String>,
+    ) -> El<S> {
+        let tk = Tokens::of(cx.theme());
+        let note = note.filter(|n| !n.is_empty()).map(|n| {
+            col()
+                .w_full()
+                .pad_xy(tk.inset, super::space::SM)
+                .child(super::text::caption(cx.theme(), n).w_full().max_lines(4))
+        });
+        col()
+            .key(key)
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .min_h(0.0)
+            .child(self.head())
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .h(0.0)
+                    .fade_scroll_y(cx, scroll_key, Surface::Island)
+                    .children(rows)
+                    .children(note),
+            )
+    }
+}
+
+/// What a press on a [`Line`] does.
+type Press<S> = Rc<dyn Fn(&mut S)>;
+
+/// A row of a [`Table::block`]: its key, whether it is the chosen one, a cell per column, and
+/// what a press on it does.
+pub struct Line<S> {
+    key: String,
+    selected: bool,
+    cells: Vec<El<S>>,
+    press: Option<Press<S>>,
+}
+
+impl<S> Line<S> {
+    pub fn new(key: impl Into<String>, cells: Vec<El<S>>) -> Line<S> {
+        Line {
+            key: key.into(),
+            selected: false,
+            cells,
+            press: None,
+        }
+    }
+
+    /// Whether the line is the chosen one, and what a press on it does.
+    pub fn chosen(mut self, selected: bool, press: impl Fn(&mut S) + 'static) -> Line<S> {
+        self.selected = selected;
+        self.press = Some(Rc::new(press));
+        self
+    }
 }
 
 /// A row of `cells`: the selection tint when `selected`, a `tint` of its own (a highlight)

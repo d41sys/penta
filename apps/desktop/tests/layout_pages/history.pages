@@ -21,13 +21,54 @@ press history-grid:r47
 tick 100
 settle
 == row-menu
-secondary-press-at 600 435
+secondary-press-at 600 339
 tick 100
 settle
-== message-menu
+== scope-added
+press history-menu:menu:2
+tick 200
+settle
+secondary-press-at 600 339
+tick 100
+settle
+== row-menu-send-to
+hover history-menu:menu:5
+tick 600
+settle
+== row-menu-annotate
+hover history-menu:menu:7
+tick 600
+settle
+== row-menu-highlight
+hover history-menu:menu:8
+tick 600
+settle
+== row-menu-copy-as
+hover history-menu:menu:11
+tick 600
+settle
+== body-menu
 key Escape
 tick 100
-press history-request-menu
+key Escape
+tick 100
+secondary-press-at 300 760
+tick 100
+settle
+== body-menu-highlight
+hover history-request-menu:menu:8
+tick 600
+settle
+== response-menu
+key Escape
+tick 100
+secondary-press-at 1100 760
+tick 100
+settle
+== more-menu
+key Escape
+tick 100
+press history-search-row-more
 tick 100
 settle
 == filter-panel
@@ -45,6 +86,8 @@ settle
 == httpql-error
 press history-chip-columns
 tick 100
+press history-chip-filter
+tick 100
 focus history-httpql:input
 type stauts >= 500
 key Enter
@@ -52,6 +95,8 @@ tick 100
 settle
 == no-match
 press history-httpql-clear
+tick 100
+press history-chip-filter
 tick 100
 focus history-search:input
 type zzzz-no-such-thing

@@ -12,24 +12,19 @@ use penta_workflow::{
     SuiteId, WorkflowMode, WorkflowNodeKind, WorkflowSpec, analyze_cbom_text, builtin_workflows,
     run_regression_benchmark,
 };
-use weft::kit::{Banner, CodeEditor, MenuOption, Textarea, Tone};
-use weft::{Act, Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
+use weft::kit::{MenuOption, Tone};
+use weft::{Act, Align, Builtin, Cursor, Cx, El, Role, TextAlign, col, el, row};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, space};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
 
 const DEFAULT_CBOM_INPUT: &str = "ssl_ecdh_curve X25519MLKEM768;\n\
 legacy_cert RSA-2048;\n\
 legacy_hash MD5;\n\
 cipher AES-256-GCM;";
 
-const TAB_LABELS: [&str; 4] = [
-    "Canonical Workflows",
-    "Domain Suites",
-    "Regression Bench",
-    "PQC CBOM",
-];
+const TAB_LABELS: [&str; 4] = ["Workflows", "Domain suites", "Regression bench", "PQC CBOM"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkflowsTab {
@@ -90,7 +85,9 @@ pub struct State {
     loaded: bool,
     tab: WorkflowsTab,
     workflows: Vec<WorkflowSpec>,
+    query: String,
     suite_filter: Option<SuiteId>,
+    suite_open: bool,
     selected_workflow_id: Option<String>,
     dry_run: Option<DryRunPreview>,
     registry: PluginRegistry,
@@ -104,6 +101,7 @@ pub struct State {
     cbom_location: String,
     cbom_report: Option<CbomReadinessReport>,
     cbom_show_json: bool,
+    splits: ui::Splits,
 }
 
 impl Default for State {
@@ -119,7 +117,9 @@ impl Default for State {
             loaded: false,
             tab: WorkflowsTab::Canonical,
             workflows,
+            query: String::new(),
             suite_filter: None,
+            suite_open: false,
             selected_workflow_id,
             dry_run: None,
             registry,
@@ -133,6 +133,7 @@ impl Default for State {
             cbom_location,
             cbom_report,
             cbom_show_json: false,
+            splits: ui::Splits::default(),
         }
     }
 }
@@ -559,8 +560,8 @@ fn mode_label(mode: WorkflowMode) -> &'static str {
         WorkflowMode::Deterministic => "Deterministic",
         WorkflowMode::Hybrid => "Hybrid",
         WorkflowMode::Autonomous => "Autonomous",
-        WorkflowMode::PassiveOnly => "Passive Only",
-        WorkflowMode::AssumeBreach => "Assume Breach",
+        WorkflowMode::PassiveOnly => "Passive only",
+        WorkflowMode::AssumeBreach => "Assume breach",
     }
 }
 
@@ -582,24 +583,24 @@ fn risk_tone(risk: ActionRisk) -> Tone {
 
 fn node_kind_label(kind: WorkflowNodeKind) -> &'static str {
     match kind {
-        WorkflowNodeKind::PolicyLock => "Policy Lock",
-        WorkflowNodeKind::Tier0Probe => "Tier-0 Probe",
-        WorkflowNodeKind::WhiteBoxCorrelate => "White-Box Correlate",
-        WorkflowNodeKind::BaselineDiff => "Baseline Diff",
-        WorkflowNodeKind::ProtectScan => "Protect Scan",
-        WorkflowNodeKind::AgentIntent => "Agent Intent",
-        WorkflowNodeKind::ApprovalGate => "Approval Gate",
+        WorkflowNodeKind::PolicyLock => "Policy lock",
+        WorkflowNodeKind::Tier0Probe => "Tier-0 probe",
+        WorkflowNodeKind::WhiteBoxCorrelate => "White-box correlate",
+        WorkflowNodeKind::BaselineDiff => "Baseline diff",
+        WorkflowNodeKind::ProtectScan => "Protect scan",
+        WorkflowNodeKind::AgentIntent => "Agent intent",
+        WorkflowNodeKind::ApprovalGate => "Approval gate",
         WorkflowNodeKind::VerifyPoc => "Verify PoC",
-        WorkflowNodeKind::ExportReport => "Export Report",
+        WorkflowNodeKind::ExportReport => "Export report",
     }
 }
 
 fn posture_label_tone(posture: QuantumPosture) -> (&'static str, Tone) {
     match posture {
-        QuantumPosture::QuantumSafePqc => ("PQC Ready", Tone::Success),
-        QuantumPosture::SymmetricStrong => ("Symmetric Strong", Tone::Accent),
-        QuantumPosture::QuantumVulnerableAsymmetric => ("Quantum Vulnerable", Tone::Warning),
-        QuantumPosture::DeprecatedWeak => ("Deprecated / Weak", Tone::Danger),
+        QuantumPosture::QuantumSafePqc => ("PQC ready", Tone::Success),
+        QuantumPosture::SymmetricStrong => ("Symmetric strong", Tone::Accent),
+        QuantumPosture::QuantumVulnerableAsymmetric => ("Quantum vulnerable", Tone::Warning),
+        QuantumPosture::DeprecatedWeak => ("Deprecated or weak", Tone::Danger),
     }
 }
 
@@ -615,243 +616,314 @@ pub fn select_section(app: &mut App, index: usize) {
     app.workflows.tab = WorkflowsTab::from_index(index);
 }
 
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let pane_w = app.pane_width(cx, Pane::Workflows);
-    let size = app.pane_size(cx, Pane::Workflows);
-    let mut tb = ui::toolbar("workflows-toolbar", pane_w);
-
-    match app.workflows.tab {
+/// The island header's actions (`panes::header_actions`): the section's primary actions.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.workflows;
+    let action = |key: &str, label: &str, glyph: Builtin| ui::chrome_button(key, label, glyph);
+    match st.tab {
         WorkflowsTab::Canonical => {
-            let count_tag = ui::tag(
-                cx,
-                format!("{} Canonical", app.workflows.workflows.len()),
-                Tone::Neutral,
-            );
-            tb = tb.end(Item::new(count_tag, 96.0));
+            let chosen = selected_workflow(st).map(|w| w.id.clone());
+            let cli = chosen
+                .as_deref()
+                .map(|id| build_workflow_cli_command(&workspace_dir(app), id));
+            let dry = chosen.clone();
+            vec![
+                action("workflows-copy-cli", "Copy CLI command", Builtin::Copy)
+                    .disabled(cli.is_none())
+                    .on_press(move |s: &mut App, act: &mut Act| {
+                        if let Some(cmd) = &cli {
+                            act.copy(cmd.clone());
+                            s.toast(Tone::Success, "Copied the workflow's CLI command.");
+                        }
+                    })
+                    .build(cx)
+                    .tooltip("Copy CLI command"),
+                action("workflows-dry-run", "Dry run", Builtin::Play)
+                    .disabled(dry.is_none())
+                    .on_press(move |s: &mut App, _| {
+                        if let Some(id) = &dry {
+                            trigger_dry_run(s, id.clone());
+                        }
+                    })
+                    .build(cx)
+                    .tooltip("Dry run"),
+            ]
         }
-        WorkflowsTab::Suites => {
-            let refresh_btn = ui::button(cx, "workflows-suites-refresh", "Refresh", Kind::Quiet)
-                .icon(Builtin::Refresh)
-                .on_press(|s: &mut App, _| reload_registry(s))
-                .build(cx);
-            tb = tb.end(Item::new(refresh_btn, 96.0).fold(
-                1,
-                MenuOption::new("Refresh registry").on_press(|s: &mut App, _| reload_registry(s)),
-            ));
-        }
-        WorkflowsTab::Bench => {
-            let label = if app.workflows.bench_running {
-                "Running…"
-            } else {
-                "Run penta-bench"
-            };
-            let run_btn = ui::button(cx, "workflows-bench-run", label, Kind::Primary)
-                .icon(Builtin::Play)
-                .disabled(app.workflows.bench_running)
+        WorkflowsTab::Suites => vec![
+            action(
+                "workflows-suites-refresh",
+                "Refresh registry",
+                Builtin::Refresh,
+            )
+            .on_press(|s: &mut App, _| reload_registry(s))
+            .build(cx)
+            .tooltip("Refresh registry"),
+        ],
+        WorkflowsTab::Bench => vec![
+            action("workflows-bench-run", "Run penta-bench", Builtin::Play)
+                .disabled(st.bench_running)
                 .on_press(|s: &mut App, _| trigger_benchmark(s))
-                .build(cx);
-            tb = tb.end(Item::new(run_btn, 148.0));
-        }
-        WorkflowsTab::Cbom => {
-            let analyze_btn =
-                ui::button(cx, "workflows-cbom-run", "Analyze PQC CBOM", Kind::Primary)
-                    .icon(Builtin::Play)
-                    .disabled(app.workflows.cbom_input.trim().is_empty())
-                    .on_press(|s: &mut App, _| run_cbom_analysis(s))
-                    .build(cx);
-            tb = tb.end(Item::new(analyze_btn, 160.0));
-        }
+                .build(cx)
+                .tooltip("Run penta-bench"),
+        ],
+        WorkflowsTab::Cbom => vec![
+            action(
+                "workflows-cbom-copy-json",
+                "Copy CycloneDX JSON",
+                Builtin::Copy,
+            )
+            .disabled(st.cbom_report.is_none())
+            .on_press(copy_cbom_json)
+            .build(cx)
+            .tooltip("Copy CycloneDX JSON"),
+            action("workflows-cbom-run", "Analyze", Builtin::Play)
+                .disabled(st.cbom_input.trim().is_empty())
+                .on_press(|s: &mut App, _| run_cbom_analysis(s))
+                .build(cx)
+                .tooltip("Analyze"),
+        ],
     }
-
-    let body = match app.workflows.tab {
-        WorkflowsTab::Canonical => view_canonical(app, cx, size),
-        WorkflowsTab::Suites => view_suites(app, cx, size),
-        WorkflowsTab::Bench => view_bench(app, cx),
-        WorkflowsTab::Cbom => view_cbom(app, cx, size),
-    };
-
-    col()
-        .key("workflows-root")
-        .w_full()
-        .h_full()
-        .child(tb.build(app, cx))
-        .child(ui::divider(t))
-        .child(body)
 }
 
-fn view_canonical(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn workspace_dir(app: &App) -> String {
+    app.host
+        .as_ref()
+        .map(|h| h.workspace_dir.display().to_string())
+        .unwrap_or_else(|| "~/.penta/workspace".to_string())
+}
+
+/// The workflows the suite filter and the search leave.
+fn shown_workflows(st: &State) -> Vec<&WorkflowSpec> {
+    let q = st.query.trim().to_ascii_lowercase();
+    st.workflows
+        .iter()
+        .filter(|w| st.suite_filter.is_none_or(|f| w.suite == f))
+        .filter(|w| {
+            q.is_empty()
+                || w.name.to_ascii_lowercase().contains(&q)
+                || w.id.to_ascii_lowercase().contains(&q)
+                || w.summary.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// The workflow the detail shows: the chosen one while it is shown, else the first shown.
+fn selected_workflow(st: &State) -> Option<&WorkflowSpec> {
+    let shown = shown_workflows(st);
+    st.selected_workflow_id
+        .as_deref()
+        .and_then(|id| shown.iter().copied().find(|w| w.id == id))
+        .or_else(|| shown.first().copied())
+}
+
+/// What the last run of `wf` says, in words.
+fn last_run_words(st: &State, wf: &WorkflowSpec) -> (&'static str, Tone) {
+    match st.dry_run.as_ref().filter(|d| d.workflow_id == wf.id) {
+        Some(d) if d.dag_valid => ("Dry run ready", Tone::Success),
+        Some(_) => ("DAG invalid", Tone::Danger),
+        None => ("Not run", Tone::Neutral),
+    }
+}
+
+/// The ink of a state shown as words.
+pub(super) fn tone_ink(t: &weft::Theme, tone: Tone) -> weft::Color {
+    match tone {
+        Tone::Danger => t.colors.danger,
+        Tone::Warning => t.colors.warning,
+        Tone::Success => t.colors.success,
+        _ => t.colors.text_body,
+    }
+}
+
+/// A table column: its head, its width and whether it holds figures.
+pub(super) type Column = (&'static str, f32, bool);
+
+/// The width a table's one flexible column takes in `total` beside its `fixed` columns.
+pub(super) fn flex_w(total: f32, fixed: &[f32]) -> f32 {
+    (total - fixed.iter().sum::<f32>()).max(120.0)
+}
+
+/// A table's head row on the region's hairline.
+pub(super) fn table_head(cx: &Cx, key: &str, cols: &[Column]) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let min_w: f32 = cols.iter().map(|c| c.1).sum();
+    let mut head = row()
+        .key(key)
+        .role(Role::Row)
+        .w_full()
+        .min_w(min_w)
+        .h(ink.row_h)
+        .shrink(0.0)
+        .align(Align::Center);
+    for (d, (title, w, numeric)) in cols.iter().enumerate() {
+        head = head.child(grid::header_cell(&ink, d, *w, title, *numeric));
+    }
+    head.child(
+        el().absolute()
+            .left(0.0)
+            .right(0.0)
+            .bottom(0.0)
+            .h(1.0)
+            .fill(ink.line),
+    )
+}
+
+/// Sans words in a table cell.
+pub(super) fn cell_words(t: &weft::Theme, s: impl Into<String>, color: weft::Color) -> El<App> {
+    ui::text::label(t, s).color(color).w(0.0).grow(1.0)
+}
+
+/// A read-only value at the end of a form row.
+pub(super) fn value(t: &weft::Theme, s: impl Into<String>) -> El<App> {
+    ui::text::body(t, s).max_lines(1)
+}
+
+pub fn view(app: &App, cx: &Cx) -> El<App> {
+    let pane_w = app.pane_width(cx, Pane::Workflows);
+    let size = app.pane_size(cx, Pane::Workflows);
+    let body = match app.workflows.tab {
+        WorkflowsTab::Canonical => view_canonical(app, cx, size, pane_w),
+        WorkflowsTab::Suites => view_suites(app, cx, size),
+        WorkflowsTab::Bench => view_bench(app, cx, size),
+        WorkflowsTab::Cbom => view_cbom(app, cx, size, pane_w),
+    };
+    col().key("workflows-root").w_full().h_full().child(body)
+}
+
+fn view_canonical(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.workflows;
+    let shown = shown_workflows(st);
+    let selected = selected_workflow(st);
 
-    // Suite filter strip: one row; the chips that do not fit leave for "More".
-    let mut filter_bar = ui::toolbar(
-        "workflows-suite-filters",
-        app.pane_width(cx, Pane::Workflows),
-    )
-    .start(suite_chip(
+    let search_w = if size == Size::Compact { 160.0 } else { 240.0 };
+    let search = ui::field(
         cx,
-        "workflows-filter-all",
-        "All 6 Suites",
-        None,
-        st,
-    ));
-    for (at, suite) in ALL_SUITES.into_iter().enumerate() {
-        let key = format!("workflows-filter-{}", suite.as_str());
-        let priority = u8::try_from(ALL_SUITES.len() - at).unwrap_or(u8::MAX);
-        filter_bar = filter_bar.start(suite_chip(
-            cx,
-            &key,
-            suite_short_name(suite),
-            Some((suite, priority)),
-            st,
-        ));
-    }
+        "workflows-search",
+        "Search workflows",
+        st.query.as_str(),
+    )
+    .placeholder("Search workflows")
+    .on_change(|s: &mut App, _, v| s.workflows.query = v)
+    .build(cx)
+    .w(search_w);
+    let mut suites = vec!["All suites".to_string()];
+    suites.extend(ALL_SUITES.iter().map(|s| suite_short_name(*s).to_string()));
+    let suite_at = st
+        .suite_filter
+        .and_then(|f| ALL_SUITES.iter().position(|s| *s == f))
+        .map_or(0, |i| i + 1);
+    let suite_select = ui::select("workflows-suite-filter", "Suite")
+        .options(suites)
+        .selected(Some(suite_at))
+        .open(st.suite_open)
+        .on_open(|s, o| s.workflows.suite_open = o)
+        .on_choose(|s, i| {
+            s.workflows.suite_open = false;
+            filter_suite(s, i.checked_sub(1).and_then(|i| ALL_SUITES.get(i).copied()));
+        })
+        .max_w(200.0)
+        .build(cx);
+    let count = format!("{} of {}", shown.len(), st.workflows.len());
+    let count_w = ui::text_w(tk.text.label.size, &count);
+    let bar = ui::toolbar("workflows-toolbar", pane_w)
+        .start(Item::new(search, search_w))
+        .start(Item::new(suite_select, 200.0).fold(
+            1,
+            MenuOption::new("Show all suites").on_press(|s: &mut App, _| filter_suite(s, None)),
+        ))
+        .end(Item::new(ui::text::label(t, count.clone()), count_w).fold_info(2, count))
+        .build(app, cx);
 
-    let filtered: Vec<&WorkflowSpec> = st
-        .workflows
-        .iter()
-        .filter(|w| st.suite_filter.is_none_or(|f| w.suite == f))
-        .collect();
-
-    let selected = st
-        .selected_workflow_id
-        .as_deref()
-        .and_then(|id| filtered.iter().copied().find(|w| w.id == id))
-        .or_else(|| filtered.first().copied());
-
-    // Left list of canonical workflows
-    let mut list_col = col()
-        .key("workflows-list-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-
-    if filtered.is_empty() {
-        list_col = list_col.child(ui::empty_state(
+    let split = ui::split(
+        "workflows-canonical-split",
+        "Drag to resize",
+        &st.splits.get("workflows-canonical-split"),
+        app.body_span(cx, Pane::Workflows),
+    )
+    .master(size);
+    let list_w = split.layout().first.0;
+    let (steps_w, run_w) = (64.0, 112.0);
+    let cols: [Column; 3] = [
+        ("Workflow", flex_w(list_w, &[steps_w, run_w]), false),
+        ("Steps", steps_w, true),
+        ("Last run", run_w, false),
+    ];
+    let ink = grid::Ink::of(t);
+    let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
+        cx,
+        "workflows-list-scroll",
+        ui::Surface::Island,
+    );
+    if shown.is_empty() {
+        rows = rows.child(ui::empty_state(
             cx,
             "workflows-list-empty",
             "No workflows match",
-            Some("Clear the suite filter to view all canonical DAG workflows."),
-            None,
+            Some("Clear the search or show all suites."),
+            Some(
+                ui::button(cx, "workflows-list-clear", "Show all", Kind::Quiet)
+                    .on_press(|s: &mut App, _| {
+                        s.workflows.query.clear();
+                        filter_suite(s, None);
+                    })
+                    .build(cx),
+            ),
         ));
     } else {
-        for wf in &filtered {
-            let is_selected = selected.is_some_and(|s| s.id == wf.id);
-            let wf_id = wf.id.clone();
-            let row_bg = if is_selected {
-                ui::color::selection(t)
-            } else {
-                weft::Color::TRANSPARENT
-            };
-            let item = col()
-                .key(format!("workflows-item-{}", wf.id))
-                .role(Role::Option)
-                .label(wf.name.clone())
-                .selected(is_selected)
-                .focusable()
-                .focus_ring(t.colors.focus_ring)
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .gap(space::XS)
-                .fill(row_bg)
-                .hover_fill(if is_selected {
-                    ui::color::selection(t)
-                } else {
-                    ui::color::hover(t)
-                })
-                .on_press(move |s: &mut App| {
-                    s.workflows.selected_workflow_id = Some(wf_id.clone());
-                    s.workflows.dry_run = None;
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .gap(space::SM)
-                        .align(Align::Center)
-                        .child(
-                            ui::text::body_strong(t, wf.name.as_str())
-                                .min_w(0.0)
-                                .grow(1.0)
-                                .tooltip(wf.name.clone()),
-                        )
-                        .child(ui::tag(
-                            cx,
-                            risk_label(wf.safety.max_risk),
-                            risk_tone(wf.safety.max_risk),
-                        )),
-                )
-                .child(
-                    wrap_row()
-                        .gap(space::XS)
-                        .align(Align::Center)
-                        .child(ui::tag(cx, suite_short_name(wf.suite), Tone::Accent))
-                        .child(ui::tag(cx, mode_label(wf.mode), Tone::Neutral))
-                        .child(ui::tag(
-                            cx,
-                            format!("{} stages", wf.nodes.len()),
-                            Tone::Neutral,
-                        ))
-                        .children(
-                            wf.safety
-                                .passive_only_lock
-                                .then(|| ui::tag(cx, "Passive-Lock", Tone::Warning)),
-                        ),
-                )
-                .child(
-                    ui::text::caption(t, wf.summary.as_str())
-                        .min_w(0.0)
-                        .tooltip(wf.summary.clone()),
-                );
-            list_col = list_col.child(item).child(ui::divider(t));
+        for wf in &shown {
+            let chosen = selected.is_some_and(|s| s.id == wf.id);
+            let (run, tone) = last_run_words(st, wf);
+            let id = wf.id.clone();
+            let cells = [
+                grid::cell(
+                    &ink,
+                    0,
+                    cols[0].1,
+                    Some(cell_words(t, wf.name.as_str(), ink.strong).tooltip(wf.summary.clone())),
+                ),
+                grid::cell(
+                    &ink,
+                    1,
+                    cols[1].1,
+                    Some(
+                        grid::data(&ink, wf.nodes.len().to_string(), ink.body)
+                            .text_align(TextAlign::End),
+                    ),
+                ),
+                grid::cell(
+                    &ink,
+                    2,
+                    cols[2].1,
+                    Some(cell_words(t, run, tone_ink(t, tone))),
+                ),
+            ];
+            rows = rows.child(
+                grid::row_of(&ink, chosen, None, 0.0, cells)
+                    .key(format!("workflows-item-{}", wf.id))
+                    .label(wf.name.clone())
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut App| {
+                        s.workflows.selected_workflow_id = Some(id.clone());
+                    }),
+            );
         }
     }
-
-    let list_pane = col()
+    let master = col()
         .key("workflows-list-pane")
-        .child(ui::section_header(
-            cx,
-            "workflows-list-head",
-            "Canonical DAG Specs",
-            [ui::text::caption(t, format!("{} shown", filtered.len()))],
-        ))
-        .child(list_col);
+        .child(table_head(cx, "workflows-list-head", &cols))
+        .child(rows);
 
-    // Right detail pane
-    let detail_pane = match selected {
-        Some(wf) => view_workflow_detail(app, cx, wf),
+    let detail = match selected {
+        Some(wf) => view_workflow_detail(app, cx, size, wf),
         None => ui::empty_state(
             cx,
             "workflows-detail-empty",
-            "Select a workflow",
-            Some(
-                "Choose a canonical DAG workflow to inspect its stages, safety policy, and CLI command.",
-            ),
+            "No workflow chosen",
+            Some("Choose a workflow to see its steps and run settings."),
             None,
         ),
-    };
-
-    let split = if size == Size::Compact {
-        col()
-            .key("workflows-canonical-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(list_pane.w_full().h(220.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(detail_pane.w_full().grow(1.0).h(0.0))
-    } else {
-        let list_w = if size == Size::Wide { 380.0 } else { 300.0 };
-        row()
-            .key("workflows-canonical-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(list_pane.w(list_w).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(detail_pane.grow(1.0).w(0.0).h_full())
     };
 
     col()
@@ -859,9 +931,16 @@ fn view_canonical(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(filter_bar.build(app, cx))
+        .child(bar)
         .child(ui::divider(t))
-        .child(split)
+        .child(
+            split
+                .build(cx, master, detail, |s| {
+                    s.workflows.splits.at("workflows-canonical-split")
+                })
+                .grow(1.0)
+                .h(0.0),
+        )
 }
 
 /// Shows only `suite`'s workflows (all of them for `None`) and selects the first one shown.
@@ -879,227 +958,256 @@ fn filter_suite(app: &mut App, suite: Option<SuiteId>) {
             .iter()
             .find(|w| suite.is_none_or(|f| w.suite == f))
             .map(|w| w.id.clone());
-        st.dry_run = None;
     }
 }
 
-/// A suite filter chip; `fold` is the suite and how late it leaves for "More" (the chip that
-/// is on and "All" never leave).
-fn suite_chip(cx: &Cx, key: &str, label: &str, fold: Option<(SuiteId, u8)>, st: &State) -> Item {
-    let tk = Tokens::of(cx.theme());
-    let suite = fold.map(|(s, _)| s);
-    let on = st.suite_filter == suite;
-    let el = ui::chip_toggle(cx, key, label, on)
-        .on_change(move |s: &mut App, _, _| filter_suite(s, suite))
-        .build(cx);
-    let item = Item::new(el, ui::text_w(tk.text.body.size, label) + 2.0 * tk.block);
-    match fold {
-        Some((_, priority)) if !on => item.fold(
-            priority,
-            MenuOption::new(label).on_press(move |s: &mut App, _| filter_suite(s, suite)),
-        ),
-        _ => item,
-    }
-}
-
-fn view_workflow_detail(app: &App, cx: &Cx, wf: &WorkflowSpec) -> El<App> {
+fn view_workflow_detail(app: &App, cx: &Cx, size: Size, wf: &WorkflowSpec) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let ws_dir = app
-        .host
-        .as_ref()
-        .map(|h| h.workspace_dir.display().to_string())
-        .unwrap_or_else(|| "~/.penta/workspace".to_string());
-    let cli_cmd = build_workflow_cli_command(&ws_dir, &wf.id);
-    let cli_for_copy = cli_cmd.clone();
-    let wf_id_for_dry = wf.id.clone();
+    let st = &app.workflows;
+    let cli = build_workflow_cli_command(&workspace_dir(app), &wf.id);
+    let preview = st.dry_run.as_ref().filter(|d| d.workflow_id == wf.id);
 
-    let header = ui::section_header(
-        cx,
-        "workflows-detail-head",
-        &wf.name,
-        [
-            ui::button(cx, "workflows-copy-cli", "Copy CLI", Kind::Quiet)
-                .icon(Builtin::Copy)
-                .on_press(move |s: &mut App, act: &mut Act| {
-                    act.copy(cli_for_copy.clone());
-                    s.toast(Tone::Success, "Copied workflow CLI command.");
-                })
-                .build(cx),
-            ui::button(cx, "workflows-dry-run", "Dry-Run Preview", Kind::Primary)
-                .icon(Builtin::Play)
-                .on_press(move |s: &mut App, _| trigger_dry_run(s, wf_id_for_dry.clone()))
-                .build(cx),
-        ],
-    );
-
-    let mut content = col()
-        .key("workflows-detail-scroll")
+    let head = col()
         .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
+        .gap(space::XS)
+        .child(ui::text::title(t, wf.name.as_str()).tooltip(wf.name.clone()))
+        .child(ui::text::body(t, wf.summary.as_str()).color(t.colors.text_muted));
 
-    // Summary & metadata
-    let mut meta_tags = wrap_row()
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(ui::tag(cx, wf.id.clone(), Tone::Neutral))
-        .child(ui::tag(cx, suite_short_name(wf.suite), Tone::Accent))
-        .child(ui::tag(cx, mode_label(wf.mode), Tone::Neutral))
-        .child(ui::tag(
-            cx,
-            format!("Max risk: {}", risk_label(wf.safety.max_risk)),
-            risk_tone(wf.safety.max_risk),
-        ))
-        .child(ui::tag(
-            cx,
-            format!("Noise: {}", wf.safety.noise_profile),
-            Tone::Neutral,
-        ))
-        .child(ui::tag(
-            cx,
-            format!("Budget: {} tok", wf.safety.token_budget),
-            Tone::Neutral,
-        ));
-    if wf.safety.passive_only_lock {
-        meta_tags = meta_tags.child(ui::tag(cx, "Passive-Lock (NIST 800-82)", Tone::Warning));
-    }
-
-    content = content
-        .child(ui::text::body(t, wf.summary.as_str()))
-        .child(meta_tags);
-
-    if !wf.standards.is_empty() {
-        let mut stds = wrap_row().gap(space::XS).align(Align::Center);
-        for st_ref in &wf.standards {
-            stds = stds.child(ui::tag(cx, st_ref.clone(), Tone::Neutral));
-        }
-        content = content.child(stds);
-    }
-
-    // CLI command well
-    content = content.child(
-        col()
-            .w_full()
-            .gap(space::XS)
-            .child(ui::text::label(t, "CLI Command"))
-            .child(
-                row().w_full().child(
-                    ui::text::data(t, cli_cmd.as_str())
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .tooltip(cli_cmd),
-                ),
-            ),
-    );
-
-    // Dry-run banner if present for this workflow
-    if let Some(preview) = app
-        .workflows
-        .dry_run
-        .as_ref()
-        .filter(|d| d.workflow_id == wf.id)
-    {
-        let tone = if preview.dag_valid {
-            Tone::Success
-        } else {
-            Tone::Danger
-        };
-        content = content.child(
-            Banner::callout("workflows-dry-run-banner", tone, preview.summary.clone()).build(cx),
-        );
-    }
-
-    // Visual DAG stages / nodes in topological order
+    // The steps, in the order they run.
     let order = wf
         .validate()
         .unwrap_or_else(|_| wf.nodes.iter().map(|n| n.id.clone()).collect());
-    let mut stages_col = col().w_full().gap(space::SM).child(ui::text::body_strong(
-        t,
-        format!("Execution DAG Stages ({})", order.len()),
-    ));
-
-    for (idx, node_id) in order.iter().enumerate() {
+    let mut steps = Vec::with_capacity(order.len());
+    for (at, node_id) in order.iter().enumerate() {
         let Some(node) = wf.nodes.iter().find(|n| &n.id == node_id) else {
             continue;
         };
-        let dry_stage = app
-            .workflows
-            .dry_run
-            .as_ref()
-            .filter(|d| d.workflow_id == wf.id)
-            .and_then(|d| d.stages.iter().find(|s| s.node_id == node.id));
-
-        let node_title = if node.title.is_empty() {
+        let title = if node.title.is_empty() {
             node.id.as_str()
         } else {
             node.title.as_str()
         };
-
-        let mut head = wrap_row()
-            .gap(space::SM)
+        let stage = preview.and_then(|d| d.stages.iter().find(|s| s.node_id == node.id));
+        let next = if node.next.is_empty() {
+            "Last step".to_string()
+        } else {
+            format!("Then {}", node.next.join(", "))
+        };
+        let mut params = vec![node.id.clone(), next];
+        if !node.skills.is_empty() {
+            params.push(format!("Skills {}", node.skills.join(", ")));
+        }
+        let params = params.join("  ");
+        let mut line = row()
+            .w_full()
+            .gap(tk.gap)
             .align(Align::Center)
-            .child(ui::tag(cx, format!("Stage {}", idx + 1), Tone::Accent))
-            .child(ui::text::body_strong(t, node_title).tooltip(node_title.to_string()))
-            .child(ui::tag(cx, node_kind_label(node.kind), Tone::Neutral))
-            .child(ui::tag(cx, risk_label(node.risk), risk_tone(node.risk)));
-
-        if let Some(ds) = dry_stage {
-            let st_tone = match ds.status_label {
+            .child(
+                ui::text::data_muted(t, format!("{}", at + 1))
+                    .w(24.0)
+                    .shrink(0.0)
+                    .text_align(TextAlign::End),
+            )
+            .child(
+                ui::text::body_strong(t, title)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .tooltip(title.to_string()),
+            )
+            .child(ui::text::label(t, node_kind_label(node.kind)).shrink(0.0))
+            .child(
+                ui::text::label(t, risk_label(node.risk))
+                    .color(tone_ink(t, risk_tone(node.risk)))
+                    .shrink(0.0),
+            );
+        if let Some(s) = stage {
+            let tone = match s.status_label {
                 "Ready" => Tone::Success,
                 "Approval Required" => Tone::Warning,
                 _ => Tone::Danger,
             };
-            head = head.child(ui::tag(cx, ds.status_label, st_tone));
-        }
-
-        let mut meta_parts = vec![format!("id: {}", node.id)];
-        if !node.next.is_empty() {
-            meta_parts.push(format!("next -> {}", node.next.join(", ")));
-        } else {
-            meta_parts.push("terminal".to_string());
-        }
-        if !node.skills.is_empty() {
-            meta_parts.push(format!("skills: {}", node.skills.join(", ")));
-        }
-        let meta_line = meta_parts.join(" · ");
-
-        let mut stage_row = col()
-            .key(format!("workflows-stage-{}-{}", wf.id, node.id))
-            .w_full()
-            .shrink(0.0)
-            .gap(space::XS)
-            .child(head)
-            .child(
-                ui::text::data_muted(t, meta_line.as_str())
-                    .max_lines(1)
-                    .min_w(0.0)
-                    .tooltip(meta_line),
+            line = line.child(
+                ui::text::label(t, s.status_label)
+                    .color(tone_ink(t, tone))
+                    .shrink(0.0),
             );
-
-        if let Some(ds) = dry_stage {
-            stage_row =
-                stage_row.child(ui::text::caption(t, ds.note.as_str()).tooltip(ds.note.clone()));
         }
-
-        stages_col = stages_col.child(ui::divider(t)).child(stage_row);
+        steps.push(
+            col()
+                .key(format!("workflows-stage-{}-{}", wf.id, node.id))
+                .w_full()
+                .pad_xy(0.0, tk.gap)
+                .gap(space::XXS)
+                .child(line)
+                .child(
+                    row().w_full().pad_start(24.0 + tk.gap).child(
+                        ui::text::data_muted(t, params.as_str())
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .tooltip(params),
+                    ),
+                ),
+        );
     }
 
-    content = content.child(stages_col);
+    let lock = if wf.safety.passive_only_lock {
+        "On (NIST 800-82)"
+    } else {
+        "Off"
+    };
+    let standards = if wf.standards.is_empty() {
+        "None".to_string()
+    } else {
+        wf.standards.join(", ")
+    };
+    let settings = [
+        form::row(
+            cx,
+            "workflows-set-suite",
+            size,
+            "Suite",
+            "",
+            value(t, suite_short_name(wf.suite)),
+        ),
+        form::row(
+            cx,
+            "workflows-set-mode",
+            size,
+            "Mode",
+            "",
+            value(t, mode_label(wf.mode)),
+        ),
+        form::row(
+            cx,
+            "workflows-set-risk",
+            size,
+            "Highest risk",
+            "No step goes beyond this.",
+            value(t, risk_label(wf.safety.max_risk))
+                .color(tone_ink(t, risk_tone(wf.safety.max_risk))),
+        ),
+        form::row(
+            cx,
+            "workflows-set-noise",
+            size,
+            "Noise profile",
+            "",
+            value(t, wf.safety.noise_profile.clone()),
+        ),
+        form::row(
+            cx,
+            "workflows-set-budget",
+            size,
+            "Token budget",
+            "",
+            ui::text::figure(t, wf.safety.token_budget.to_string()),
+        ),
+        form::row(
+            cx,
+            "workflows-set-lock",
+            size,
+            "Passive lock",
+            "",
+            value(t, lock),
+        ),
+        form::stacked(
+            cx,
+            "workflows-set-standards",
+            "Standards",
+            "",
+            ui::text::body(t, standards),
+        ),
+        form::stacked(
+            cx,
+            "workflows-set-cli",
+            "Command",
+            "Runs this workflow from a terminal.",
+            ui::code_view("workflows-cli", cli.as_str(), ui::text_version(&cli))
+                .max_height(80.0)
+                .build(cx),
+        ),
+    ];
+
+    let last_run = match preview {
+        Some(d) => {
+            let mut out = format!("{}\n", d.summary);
+            for s in &d.stages {
+                out.push_str(&format!(
+                    "\n{:>2}  {:<18} {:<9} {}\n    {}",
+                    s.order,
+                    s.status_label,
+                    risk_label(s.risk),
+                    s.title,
+                    s.note
+                ));
+            }
+            let version = ui::text_version(&out);
+            ui::code_view("workflows-last-run", out, version)
+                .max_height(260.0)
+                .build(cx)
+        }
+        None => row()
+            .key("workflows-last-run-empty")
+            .w_full()
+            .pad_xy(0.0, tk.block)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                ui::text::body(t, "A dry run shows each step's plan here.")
+                    .color(t.colors.text_muted)
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .child(
+                ui::button(cx, "workflows-last-run-dry", "Dry run", Kind::Quiet)
+                    .icon(Builtin::Play)
+                    .on_press({
+                        let id = wf.id.clone();
+                        move |s: &mut App, _| trigger_dry_run(s, id.clone())
+                    })
+                    .build(cx),
+            ),
+    };
 
     col()
         .key("workflows-detail-pane")
-        .child(header)
-        .child(content)
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "workflows-detail-scroll", ui::Surface::Island)
+        .pad_xy(tk.inset, tk.inset)
+        .gap(space::XL)
+        .child(head)
+        .child(form::section(
+            cx,
+            "workflows-steps",
+            "Steps",
+            Some(&format!("{} steps, in the order they run.", steps.len())),
+            steps,
+        ))
+        .child(form::section(
+            cx,
+            "workflows-settings",
+            "Run settings",
+            None,
+            settings,
+        ))
+        .child(
+            col()
+                .key("workflows-last-run-section")
+                .w_full()
+                .gap(tk.gap)
+                .child(ui::text::title(t, "Last run"))
+                .child(last_run),
+        )
 }
 
 fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.workflows;
+    let ink = grid::Ink::of(t);
 
     let selected_suite = st
         .selected_suite_id
@@ -1107,425 +1215,425 @@ fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
         .and_then(|id| st.registry.suites.iter().find(|s| s.id == id))
         .or_else(|| st.registry.suites.first());
 
-    let mut left_list = col()
-        .key("workflows-suites-list")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-
+    let split = ui::split(
+        "workflows-suites-split",
+        "Drag to resize",
+        &st.splits.get("workflows-suites-split"),
+        app.body_span(cx, Pane::Workflows),
+    )
+    .master(size);
+    let list_w = split.layout().first.0;
+    let num_w = 64.0;
+    let cols: [Column; 3] = [
+        ("Suite", flex_w(list_w, &[num_w, num_w]), false),
+        ("Flows", num_w, true),
+        ("Tools", num_w, true),
+    ];
+    let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
+        cx,
+        "workflows-suites-list",
+        ui::Surface::Island,
+    );
+    if st.registry.suites.is_empty() {
+        rows = rows.child(ui::empty_state(
+            cx,
+            "workflows-suites-empty",
+            "No domain suites loaded",
+            Some("Refresh the plugin registry to list its suites."),
+            Some(
+                ui::button(cx, "workflows-suites-reload", "Refresh", Kind::Quiet)
+                    .on_press(|s: &mut App, _| reload_registry(s))
+                    .build(cx),
+            ),
+        ));
+    }
     for suite in &st.registry.suites {
-        let tool_count = st
+        let tools = st
             .tool_availability
             .iter()
             .filter(|a| a.entry.suite == suite.id)
             .count();
-        let avail_count = st
-            .tool_availability
-            .iter()
-            .filter(|a| a.entry.suite == suite.id && a.in_path)
-            .count();
-        let wf_count = st
+        let flows = st
             .workflows
             .iter()
             .filter(|w| w.suite.as_str() == suite.id)
             .count();
-        let is_selected = selected_suite.is_some_and(|s| s.id == suite.id);
+        let chosen = selected_suite.is_some_and(|s| s.id == suite.id);
         let sid = suite.id.clone();
-
-        let item = col()
-            .key(format!("workflows-suite-{}", suite.id))
-            .role(Role::Option)
-            .label(suite.name.clone())
-            .selected(is_selected)
-            .focusable()
-            .focus_ring(t.colors.focus_ring)
-            .w_full()
-            .align(Align::Start)
-            .pad_xy(tk.inset, space::SM)
-            .gap(space::XS)
-            .fill(if is_selected {
-                ui::color::selection(t)
-            } else {
-                weft::Color::TRANSPARENT
-            })
-            .hover_fill(if is_selected {
-                ui::color::selection(t)
-            } else {
-                ui::color::hover(t)
-            })
-            .on_press(move |s: &mut App| {
-                s.workflows.selected_suite_id = Some(sid.clone());
-            })
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(
-                        ui::text::body_strong(t, suite.name.as_str())
-                            .min_w(0.0)
-                            .grow(1.0)
-                            .tooltip(suite.name.clone()),
-                    )
-                    .child(ui::tag(cx, format!("{tool_count} tools"), Tone::Neutral)),
-            )
-            .child(
-                wrap_row()
-                    .w_full()
-                    .gap(space::XS)
-                    .align(Align::Center)
-                    .child(ui::tag(cx, format!("{wf_count} workflows"), Tone::Accent))
-                    .child(ui::tag(
-                        cx,
-                        format!("{avail_count}/{tool_count} on PATH"),
-                        if avail_count > 0 {
-                            Tone::Success
-                        } else {
-                            Tone::Neutral
-                        },
-                    ))
-                    .children(
-                        suite
-                            .default_passive_only
-                            .then(|| ui::tag(cx, "Passive-Lock", Tone::Warning)),
-                    ),
-            )
-            .child(
-                ui::text::caption(t, suite.summary.as_str())
-                    .min_w(0.0)
-                    .tooltip(suite.summary.clone()),
-            );
-
-        left_list = left_list.child(item).child(ui::divider(t));
+        let cells = [
+            grid::cell(
+                &ink,
+                0,
+                cols[0].1,
+                Some(cell_words(t, suite.name.as_str(), ink.strong).tooltip(suite.summary.clone())),
+            ),
+            grid::cell(
+                &ink,
+                1,
+                num_w,
+                Some(grid::data(&ink, flows.to_string(), ink.body).text_align(TextAlign::End)),
+            ),
+            grid::cell(
+                &ink,
+                2,
+                num_w,
+                Some(grid::data(&ink, tools.to_string(), ink.body).text_align(TextAlign::End)),
+            ),
+        ];
+        rows = rows.child(
+            grid::row_of(&ink, chosen, None, 0.0, cells)
+                .key(format!("workflows-suite-{}", suite.id))
+                .label(suite.name.clone())
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut App| s.workflows.selected_suite_id = Some(sid.clone())),
+        );
     }
-
-    let left_pane = col()
+    let master = col()
         .key("workflows-suites-left")
-        .child(ui::section_header(
-            cx,
-            "workflows-suites-head",
-            "Domain Suites",
-            [ui::text::caption(
-                t,
-                format!(
-                    "v{} · {} tools",
-                    st.registry.registry_version,
-                    st.registry.plugins.len()
-                ),
-            )],
-        ))
-        .child(left_list);
+        .child(table_head(cx, "workflows-suites-head", &cols))
+        .child(rows);
 
-    let right_pane = match selected_suite {
+    let detail = match selected_suite {
         Some(suite) => {
-            let suite_tools: Vec<&ToolAvailability> = st
+            let tools: Vec<&ToolAvailability> = st
                 .tool_availability
                 .iter()
                 .filter(|a| a.entry.suite == suite.id)
                 .collect();
-
-            let mut detail = col()
-                .key("workflows-suite-detail-scroll")
-                .w_full()
-                .align(Align::Start)
-                .grow(1.0)
-                .h(0.0)
-                .scroll_y()
-                .pad_xy(tk.inset, tk.block)
-                .gap(tk.block)
-                .child(ui::text::body(t, suite.summary.as_str()))
-                .child(
-                    ui::text::caption(t, format!("Registry source: {}", st.registry_source))
+            let on_path = tools.iter().filter(|a| a.in_path).count();
+            let standards = if suite.standards.is_empty() {
+                "None".to_string()
+            } else {
+                suite.standards.join(", ")
+            };
+            let facts = [
+                form::row(
+                    cx,
+                    "workflows-suite-id",
+                    size,
+                    "Id",
+                    "",
+                    ui::text::data(t, suite.id.clone()),
+                ),
+                form::row(
+                    cx,
+                    "workflows-suite-lock",
+                    size,
+                    "Passive lock",
+                    "Whether its workflows start passive only.",
+                    value(
+                        t,
+                        if suite.default_passive_only {
+                            "On"
+                        } else {
+                            "Off"
+                        },
+                    ),
+                ),
+                form::stacked(
+                    cx,
+                    "workflows-suite-source",
+                    "Registry",
+                    "",
+                    value(t, st.registry_source.clone())
+                        .w_full()
                         .min_w(0.0)
                         .tooltip(st.registry_source.clone()),
-                );
-
-            if !suite.standards.is_empty() {
-                let mut stds = wrap_row().w_full().gap(space::XS).align(Align::Center);
-                for sref in &suite.standards {
-                    stds = stds.child(ui::tag(cx, sref.clone(), Tone::Neutral));
-                }
-                detail = detail.child(stds);
-            }
-
-            if suite_tools.is_empty() {
-                detail = detail.child(
-                    Banner::callout(
-                        "workflows-suite-no-tools",
-                        Tone::Neutral,
-                        "No external plugin manifests are registered in this suite yet (loaded fallback or empty plugin list).",
-                    )
-                    .build(cx)
-                    .w_full(),
-                );
-            } else {
-                let mut tools_list =
+                ),
+                form::stacked(
+                    cx,
+                    "workflows-suite-standards",
+                    "Standards",
+                    "",
+                    ui::text::body(t, standards),
+                ),
+            ];
+            let mut tool_rows = Vec::with_capacity(tools.len());
+            for avail in &tools {
+                let p = &avail.entry;
+                let (state, tone) = if avail.in_path {
+                    ("On PATH", Tone::Success)
+                } else {
+                    ("Missing", Tone::Neutral)
+                };
+                let path = avail
+                    .resolved_path
+                    .clone()
+                    .unwrap_or_else(|| "Install it from Tools, or put it on PATH.".to_string());
+                tool_rows.push(
                     col()
-                        .w_full()
-                        .align(Align::Start)
-                        .gap(space::SM)
-                        .child(ui::text::body_strong(
-                            t,
-                            format!("Registered Tools ({})", suite_tools.len()),
-                        ));
-                for avail in suite_tools {
-                    let p = &avail.entry;
-                    let tier_label = format!("Tier {}", p.tier);
-                    let status_tag = if avail.in_path {
-                        ui::tag(cx, "Available", Tone::Success)
-                    } else {
-                        ui::tag(cx, "Not on PATH", Tone::Warning)
-                    };
-                    let caps = if p.capabilities.is_empty() {
-                        "No capabilities declared".to_string()
-                    } else {
-                        p.capabilities.join(" · ")
-                    };
-                    let path_info = avail
-                        .resolved_path
-                        .as_deref()
-                        .unwrap_or("Install via Tools & Guides or add binary to PATH");
-
-                    let tool_row = col()
                         .key(format!("workflows-suite-tool-{}", p.id))
                         .w_full()
-                        .align(Align::Start)
-                        .gap(space::XS)
+                        .pad_xy(0.0, tk.gap)
+                        .gap(space::XXS)
                         .child(
-                            wrap_row()
+                            row()
                                 .w_full()
-                                .gap(space::SM)
+                                .gap(tk.gap)
                                 .align(Align::Center)
                                 .child(
                                     ui::text::body_strong(t, p.name.as_str())
-                                        .tooltip(p.name.clone()),
+                                        .min_w(0.0)
+                                        .grow(1.0)
+                                        .tooltip(p.summary.clone()),
                                 )
-                                .child(ui::text::data_muted(t, format!("v{}", p.version)))
-                                .child(ui::tag(cx, tier_label, Tone::Accent))
-                                .child(ui::tag(cx, risk_label(p.risk), risk_tone(p.risk)))
-                                .child(status_tag)
-                                .children(
-                                    p.ephemeral_supported
-                                        .then(|| ui::tag(cx, "Ephemeral", Tone::Neutral)),
+                                .child(ui::text::data_muted(t, p.version.clone()).shrink(0.0))
+                                .child(ui::text::label(t, format!("Tier {}", p.tier)).shrink(0.0))
+                                .child(
+                                    ui::text::label(t, risk_label(p.risk))
+                                        .color(tone_ink(t, risk_tone(p.risk)))
+                                        .shrink(0.0),
+                                )
+                                .child(
+                                    ui::text::label(t, state)
+                                        .color(tone_ink(t, tone))
+                                        .shrink(0.0),
                                 ),
                         )
-                        .child(ui::text::body(t, p.summary.as_str()))
                         .child(
-                            ui::text::data_muted(t, caps.as_str())
+                            ui::text::data_muted(t, path.as_str())
                                 .min_w(0.0)
-                                .tooltip(caps),
-                        )
-                        .child(
-                            ui::text::caption(t, path_info)
-                                .min_w(0.0)
-                                .tooltip(path_info.to_string()),
-                        );
-                    tools_list = tools_list.child(ui::divider(t)).child(tool_row);
-                }
-                detail = detail.child(tools_list);
+                                .tooltip(path),
+                        ),
+                );
             }
-
+            let tools_section = if tool_rows.is_empty() {
+                col()
+                    .key("workflows-suite-no-tools")
+                    .w_full()
+                    .gap(tk.gap)
+                    .child(ui::text::title(t, "Tools"))
+                    .child(
+                        ui::text::body(t, "No plugin in the registry belongs to this suite.")
+                            .color(t.colors.text_muted),
+                    )
+            } else {
+                form::section(
+                    cx,
+                    "workflows-suite-tools",
+                    "Tools",
+                    Some(&format!("{on_path} of {} on PATH.", tool_rows.len())),
+                    tool_rows,
+                )
+            };
             col()
                 .key("workflows-suite-detail")
-                .child(ui::section_header(
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(cx, "workflows-suite-detail-scroll", ui::Surface::Island)
+                .pad_xy(tk.inset, tk.inset)
+                .gap(space::XL)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(space::XS)
+                        .child(ui::text::title(t, suite.name.as_str()))
+                        .child(
+                            ui::text::body(t, suite.summary.as_str()).color(t.colors.text_muted),
+                        ),
+                )
+                .child(tools_section)
+                .child(form::section(
                     cx,
-                    "workflows-suite-detail-head",
-                    &suite.name,
-                    [ui::tag(cx, suite.id.clone(), Tone::Neutral)],
+                    "workflows-suite-facts",
+                    "Suite",
+                    None,
+                    facts,
                 ))
-                .child(detail)
         }
         None => ui::empty_state(
             cx,
-            "workflows-suites-empty",
-            "No domain suites loaded",
-            Some("Refresh the plugin registry to inspect suite coverage."),
+            "workflows-suite-detail-empty",
+            "No suite chosen",
+            Some("Choose a suite to see its tools."),
             None,
         ),
     };
 
-    if size == Size::Compact {
-        col()
-            .key("workflows-suites-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.w_full().h(220.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_pane.w_full().grow(1.0).h(0.0))
-    } else {
-        let left_w = if size == Size::Wide { 360.0 } else { 290.0 };
-        row()
-            .key("workflows-suites-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.w(left_w).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_pane.grow(1.0).w(0.0).h_full())
-    }
+    split
+        .build(cx, master, detail, |s| {
+            s.workflows.splits.at("workflows-suites-split")
+        })
+        .grow(1.0)
+        .h(0.0)
 }
 
-fn view_bench(app: &App, cx: &Cx) -> El<App> {
+fn view_bench(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.workflows;
 
-    let mut body = col()
-        .key("workflows-bench-scroll")
+    let error = st.bench_error.as_ref().map(|err| {
+        row()
+            .key("workflows-bench-error")
+            .w_full()
+            .pad_xy(tk.inset, tk.gap)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                ui::text::body(t, err.clone())
+                    .color(t.colors.danger)
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .child(
+                ui::button(cx, "workflows-bench-retry", "Retry", Kind::Quiet)
+                    .on_press(|s: &mut App, _| trigger_benchmark(s))
+                    .build(cx),
+            )
+    });
+
+    let Some(report) = &st.bench_report else {
+        let body = if st.bench_running {
+            ui::empty_state(
+                cx,
+                "workflows-bench-empty",
+                "Running penta-bench…",
+                Some("The regression checks run in-process."),
+                None,
+            )
+        } else {
+            ui::empty_state(
+                cx,
+                "workflows-bench-empty",
+                "No benchmark run yet",
+                Some(
+                    "Run penta-bench to check scope guardrails, vault hygiene and the regression assertions.",
+                ),
+                Some(
+                    ui::button(cx, "workflows-bench-start", "Run penta-bench", Kind::Quiet)
+                        .icon(Builtin::Play)
+                        .on_press(|s: &mut App, _| trigger_benchmark(s))
+                        .build(cx),
+                ),
+            )
+        };
+        return col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .children(error.map(|e| col().w_full().child(e).child(ui::divider(t))))
+            .child(body);
+    };
+
+    let yes_no = |b: bool| if b { "Yes" } else { "No" };
+    let mut summary = vec![
+        form::row(
+            cx,
+            "workflows-bench-passed",
+            size,
+            "Passed",
+            "",
+            ui::text::figure(
+                t,
+                format!("{} of {}", report.passed_checks, report.total_checks),
+            )
+            .color(tone_ink(
+                t,
+                if report.all_passed {
+                    Tone::Success
+                } else {
+                    Tone::Danger
+                },
+            )),
+        ),
+        form::row(
+            cx,
+            "workflows-bench-failed",
+            size,
+            "Failed",
+            "",
+            ui::text::figure(t, report.failed_checks.to_string()),
+        ),
+        form::row(
+            cx,
+            "workflows-bench-time",
+            size,
+            "Total time",
+            "",
+            ui::text::figure(t, format!("{} ms", report.total_duration_ms)),
+        ),
+        form::row(
+            cx,
+            "workflows-bench-det",
+            size,
+            "Deterministic",
+            "",
+            value(t, yes_no(report.all_deterministic)),
+        ),
+        form::row(
+            cx,
+            "workflows-bench-budget",
+            size,
+            "Within budgets",
+            "Latency and context caps.",
+            value(t, yes_no(report.budget_satisfied)),
+        ),
+    ];
+    if let Some(f1) = report.macro_f1 {
+        summary.push(form::row(
+            cx,
+            "workflows-bench-f1",
+            size,
+            "Macro F1",
+            "",
+            ui::text::figure(t, format!("{f1:.3}")),
+        ));
+    }
+
+    let checks: Vec<El<App>> = report
+        .checks
+        .iter()
+        .map(|c| view_bench_check(cx, c))
+        .collect();
+
+    col()
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(ui::text::body(
-            t,
-            "Deterministic guardrail, zero-leak vault, precision/recall, latency, and distilled context-cap regression harness (penta-bench).",
-        ));
-
-    if let Some(err) = &st.bench_error {
-        body = body
-            .child(Banner::callout("workflows-bench-error", Tone::Danger, err.clone()).build(cx));
-    }
-
-    let Some(report) = &st.bench_report else {
-        let msg = if st.bench_running {
-            "Running deterministic regression assertions in-process…"
-        } else {
-            "Click Run penta-bench to verify scope guardrails, zero-leak vault hygiene, and deterministic regression assertions."
-        };
-        return body.child(ui::empty_state(
-            cx,
-            "workflows-bench-empty",
-            if st.bench_running {
-                "Running penta-bench…"
-            } else {
-                "No benchmark run recorded yet"
-            },
-            Some(msg),
-            None,
-        ));
-    };
-
-    let mut summary_tags = wrap_row()
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(ui::tag(
-            cx,
-            format!("{}/{} Passed", report.passed_checks, report.total_checks),
-            if report.all_passed {
-                Tone::Success
-            } else {
-                Tone::Danger
-            },
-        ))
-        .child(ui::tag(
-            cx,
-            format!("{} Failed", report.failed_checks),
-            if report.failed_checks == 0 {
-                Tone::Neutral
-            } else {
-                Tone::Danger
-            },
-        ))
-        .child(ui::tag(
-            cx,
-            format!("Total: {}ms", report.total_duration_ms),
-            Tone::Neutral,
-        ))
-        .child(ui::tag(
-            cx,
-            if report.all_deterministic {
-                "Deterministic"
-            } else {
-                "Non-Deterministic"
-            },
-            if report.all_deterministic {
-                Tone::Success
-            } else {
-                Tone::Warning
-            },
-        ))
-        .child(ui::tag(
-            cx,
-            if report.budget_satisfied {
-                "Within Budgets"
-            } else {
-                "Budget Exceeded"
-            },
-            if report.budget_satisfied {
-                Tone::Success
-            } else {
-                Tone::Warning
-            },
-        ));
-
-    if let Some(f1) = report.macro_f1 {
-        summary_tags = summary_tags.child(ui::tag(cx, format!("Macro F1: {f1:.3}"), Tone::Accent));
-    }
-
-    let mut checks = col().w_full().gap(space::SM);
-    for (at, check) in report.checks.iter().enumerate() {
-        if at > 0 {
-            checks = checks.child(ui::divider(t));
-        }
-        checks = checks.child(view_bench_check(cx, check));
-    }
-
-    body.child(summary_tags).child(checks)
+        .children(error.map(|e| col().w_full().child(e).child(ui::divider(t))))
+        .child(
+            col()
+                .key("workflows-bench-report")
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(cx, "workflows-bench-scroll", ui::Surface::Island)
+                .pad_xy(tk.inset, tk.inset)
+                .gap(space::XL)
+                .child(form::section(cx, "workflows-bench-summary", "Summary", None, summary))
+                .child(form::section(
+                    cx,
+                    "workflows-bench-checks",
+                    "Checks",
+                    Some("Guardrails, zero-leak vault, precision and recall, latency and context caps."),
+                    checks,
+                )),
+        )
 }
 
 fn view_bench_check(cx: &Cx, check: &BenchmarkCheckResult) -> El<App> {
     let t = cx.theme();
-    let badge_text = format!(
-        "{} ({}ms)",
-        if check.passed { "Pass" } else { "Fail" },
-        check.duration_ms
-    );
-
-    let mut card = col()
-        .key(format!("workflows-bench-check-{}", check.id))
-        .w_full()
-        .gap(space::XS)
-        .child(
-            row()
-                .w_full()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(ui::text::data_muted(t, check.id.as_str()).tooltip(check.id.clone()))
-                .child(
-                    ui::text::body_strong(t, check.name.as_str())
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .tooltip(check.name.clone()),
-                )
-                .child(ui::tag(
-                    cx,
-                    badge_text,
-                    if check.passed {
-                        Tone::Success
-                    } else {
-                        Tone::Danger
-                    },
-                )),
-        )
-        .child(ui::text::body(t, check.detail.as_str()));
-
+    let tk = Tokens::of(t);
+    let (result, tone) = if check.passed {
+        ("Pass", Tone::Success)
+    } else {
+        ("Fail", Tone::Danger)
+    };
     let mut extras = Vec::new();
     if !check.deterministic {
-        extras.push("non-deterministic".to_string());
+        extras.push("Not deterministic".to_string());
     }
     if !check.within_latency_budget {
-        extras.push(format!("exceeded {}ms budget", check.max_latency_ms));
+        extras.push(format!("Over the {} ms budget", check.max_latency_ms));
     }
     if let (Some(bytes), Some(cap)) = (check.context_bytes, check.max_context_bytes) {
-        extras.push(format!("context: {bytes}/{cap} B"));
+        extras.push(format!("Context {bytes} of {cap} B"));
     }
     if let Some(m) = &check.metrics {
         extras.push(format!(
-            "TP={} FP={} TN={} FN={} · P={:.2} R={:.2} F1={:.3}",
+            "TP {} FP {} TN {} FN {}  P {:.2} R {:.2} F1 {:.3}",
             m.true_positives,
             m.false_positives,
             m.true_negatives,
@@ -1535,223 +1643,260 @@ fn view_bench_check(cx: &Cx, check: &BenchmarkCheckResult) -> El<App> {
             m.f1_score
         ));
     }
-    if !extras.is_empty() {
-        let line = extras.join(" · ");
-        card = card.child(
+    col()
+        .key(format!("workflows-bench-check-{}", check.id))
+        .w_full()
+        .pad_xy(0.0, tk.gap)
+        .gap(space::XXS)
+        .child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    ui::text::body_strong(t, check.name.as_str())
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .tooltip(check.id.clone()),
+                )
+                .child(
+                    ui::text::label(t, result)
+                        .color(tone_ink(t, tone))
+                        .shrink(0.0),
+                )
+                .child(
+                    ui::text::figure(t, format!("{} ms", check.duration_ms))
+                        .w(72.0)
+                        .shrink(0.0),
+                ),
+        )
+        .child(ui::text::body(t, check.detail.as_str()).color(t.colors.text_muted))
+        .children((!extras.is_empty()).then(|| {
+            let line = extras.join("  ");
             ui::text::data_muted(t, line.as_str())
                 .min_w(0.0)
-                .tooltip(line),
-        );
-    }
-
-    card
+                .tooltip(line)
+        }))
 }
 
-fn view_cbom(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn view_cbom(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.workflows;
 
-    let loc_field = ui::labeled_field(
+    let loc_w = if size == Size::Compact { 160.0 } else { 220.0 };
+    let location = ui::field(
         cx,
-        "Source",
-        ui::field(
-            cx,
-            "workflows-cbom-location",
-            "Source location",
-            st.cbom_location.clone(),
-        )
-        .on_change(|s: &mut App, _, v| {
-            s.workflows.cbom_location = v;
-        })
-        .build(cx)
-        .w(180.0),
-    );
-
-    let input_area = Textarea::new(
-        "workflows-cbom-input",
-        "TLS / cryptographic configuration or CBOM text",
-        st.cbom_input.clone(),
+        "workflows-cbom-location",
+        "Source location",
+        st.cbom_location.clone(),
     )
-    .min_height(140.0)
-    .on_change(|s: &mut App, _, v| {
-        s.workflows.cbom_input = v;
-    })
-    .build(cx);
-
-    let input_col = col()
-        .key("workflows-cbom-input-pane")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM)
-        .child(
-            row()
-                .w_full()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(loc_field)
-                .child(el().grow(1.0))
-                .child(
-                    ui::button(cx, "workflows-cbom-sample", "Load Sample", Kind::Quiet)
-                        .on_press(|s: &mut App, _| {
-                            s.workflows.cbom_input = DEFAULT_CBOM_INPUT.to_string();
-                            s.workflows.cbom_location = "editor".to_string();
-                            run_cbom_analysis(s);
-                        })
-                        .build(cx),
-                ),
-        )
-        .child(input_area);
-
-    let mut report_col = col()
-        .key("workflows-cbom-report-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
-
-    if let Some(report) = &st.cbom_report {
-        let score = compute_quantum_readiness_score(report);
-        let score_tone = if score >= 80 {
-            Tone::Success
-        } else if score >= 45 {
-            Tone::Warning
-        } else {
-            Tone::Danger
-        };
-
-        report_col = report_col.child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(ui::tag(
-                    cx,
-                    format!("Quantum Readiness: {score}%"),
-                    score_tone,
-                ))
-                .child(ui::tag(
-                    cx,
-                    format!("PQC-Ready: {}", report.pqc_ready_count),
-                    Tone::Success,
-                ))
-                .child(ui::tag(
-                    cx,
-                    format!("Quantum-Vulnerable: {}", report.quantum_vulnerable_count),
-                    Tone::Warning,
-                ))
-                .child(ui::tag(
-                    cx,
-                    format!("Deprecated/Weak: {}", report.deprecated_weak_count),
-                    Tone::Danger,
-                ))
-                .child(
-                    ui::chip_toggle(
-                        cx,
-                        "workflows-cbom-json-toggle",
-                        "CycloneDX JSON",
-                        st.cbom_show_json,
-                    )
-                    .on_change(|s: &mut App, _, on| {
-                        s.workflows.cbom_show_json = on;
-                    })
-                    .build(cx),
-                )
-                .child(
-                    ui::button(
-                        cx,
-                        "workflows-cbom-copy-json",
-                        "Copy CycloneDX",
-                        Kind::Quiet,
-                    )
-                    .icon(Builtin::Copy)
-                    .on_press(copy_cbom_json)
-                    .build(cx),
-                ),
+    .placeholder("Source, e.g. nginx.conf")
+    .on_change(|s: &mut App, _, v| s.workflows.cbom_location = v)
+    .build(cx)
+    .w(loc_w);
+    let sample_label = "Load sample";
+    let sample = ui::button(cx, "workflows-cbom-sample", sample_label, Kind::Quiet)
+        .on_press(|s: &mut App, _| {
+            s.workflows.cbom_input = DEFAULT_CBOM_INPUT.to_string();
+            s.workflows.cbom_location = "editor".to_string();
+            run_cbom_analysis(s);
+        })
+        .build(cx);
+    let mut bar = ui::toolbar("workflows-cbom-toolbar", pane_w)
+        .start(Item::new(location, loc_w))
+        .start(
+            Item::new(sample, ui::control_w(cx.theme(), sample_label, false)).fold(
+                1,
+                MenuOption::new(sample_label).on_press(|s: &mut App, _| {
+                    s.workflows.cbom_input = DEFAULT_CBOM_INPUT.to_string();
+                    s.workflows.cbom_location = "editor".to_string();
+                    run_cbom_analysis(s);
+                }),
+            ),
         );
-
-        // Migration recommendations
-        let recs = cbom_migration_recommendations(report);
-        for (idx, rec) in recs.iter().enumerate() {
-            let tone = if report.deprecated_weak_count > 0 && idx == 0 {
-                Tone::Danger
-            } else if report.quantum_vulnerable_count > 0 {
-                Tone::Warning
-            } else {
-                Tone::Success
-            };
-            report_col = report_col.child(
-                Banner::callout(format!("workflows-cbom-rec-{idx}"), tone, rec.clone()).build(cx),
-            );
-        }
-
-        // Detected assets
-        if report.assets.is_empty() {
-            report_col = report_col.child(ui::empty_state(
-                cx,
-                "workflows-cbom-no-assets",
-                "No cryptographic primitives detected",
-                Some("Paste TLS cipher suites, SSH config, certificate key algorithms, or hash names and click Analyze PQC CBOM."),
-                None,
-            ));
-        } else {
-            let mut assets_box = col().w_full().gap(space::SM).child(ui::text::body_strong(
-                t,
-                format!("Detected Cryptographic Assets ({})", report.assets.len()),
-            ));
-            for (idx, asset) in report.assets.iter().enumerate() {
-                assets_box = assets_box
-                    .child(ui::divider(t))
-                    .child(view_cbom_asset(cx, idx, asset));
-            }
-            report_col = report_col.child(assets_box);
-        }
-
-        if st.cbom_show_json {
-            let editor = CodeEditor::new(
-                "workflows-cbom-json-view",
-                "CycloneDX 1.6 CBOM JSON",
-                cbom_json(report),
-            )
-            .language("json")
-            .read_only(true)
-            .min_height(200.0);
-            report_col = report_col.child(col().w_full().h(240.0).child(ui::code_editor(
-                cx,
-                "workflows-cbom-json",
-                editor,
-            )));
-        }
-    } else {
-        report_col = report_col.child(ui::empty_state(
-            cx,
-            "workflows-cbom-empty",
-            "No CBOM report generated yet",
-            Some("Paste TLS, SSH, or cryptographic config snippets and click Analyze PQC CBOM to classify post-quantum readiness."),
-            None,
+    if st.cbom_report.is_some() {
+        let views = ["Report", "CycloneDX JSON"];
+        let seg_w: f32 = views
+            .iter()
+            .map(|v| ui::text_w(tk.text.label.size, v) + 2.0 * tk.block)
+            .sum();
+        bar = bar.end(Item::new(
+            ui::segmented("workflows-cbom-view", "Report view", views)
+                .selected(Some(usize::from(st.cbom_show_json)))
+                .on_select(|s, _, i| s.workflows.cbom_show_json = i == 1)
+                .build(cx),
+            seg_w,
         ));
     }
 
-    if size == Size::Wide {
-        row()
-            .key("workflows-cbom-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(input_col.w(420.0).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(report_col.grow(1.0).w(0.0).h_full())
+    let input = col().key("workflows-cbom-input-pane").child(
+        ui::text_area(
+            "workflows-cbom-input",
+            "Configuration or CBOM text",
+            st.cbom_input.clone(),
+        )
+        .placeholder("Paste TLS, SSH or certificate configuration…")
+        .mono()
+        .fill()
+        .on_change(|s: &mut App, _, v| s.workflows.cbom_input = v)
+        .build(cx),
+    );
+
+    let report = match &st.cbom_report {
+        None => ui::empty_state(
+            cx,
+            "workflows-cbom-empty",
+            "No CBOM report yet",
+            Some(
+                "Paste configuration on the left, then analyze it to rate its post-quantum readiness.",
+            ),
+            Some(
+                ui::button(cx, "workflows-cbom-analyze", "Analyze", Kind::Quiet)
+                    .icon(Builtin::Play)
+                    .disabled(st.cbom_input.trim().is_empty())
+                    .on_press(|s: &mut App, _| run_cbom_analysis(s))
+                    .build(cx),
+            ),
+        ),
+        Some(r) if st.cbom_show_json => {
+            let json = cbom_json(r);
+            let version = ui::text_version(&json);
+            col()
+                .key("workflows-cbom-json")
+                .child(ui::code_view("workflows-cbom-json-view", json, version).build(cx))
+        }
+        Some(r) => view_cbom_report(cx, size, r),
+    };
+
+    let compact = size == Size::Compact;
+    let split = ui::split(
+        "workflows-cbom-split",
+        "Drag to resize",
+        &st.splits.get("workflows-cbom-split"),
+        app.body_span(cx, Pane::Workflows),
+    )
+    .stack(compact)
+    .initial(if compact { 0.4 } else { 0.5 })
+    .build(cx, input, report, |s| {
+        s.workflows.splits.at("workflows-cbom-split")
+    })
+    .grow(1.0)
+    .h(0.0);
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .child(bar.build(app, cx))
+        .child(ui::divider(t))
+        .child(split)
+}
+
+fn view_cbom_report(cx: &Cx, size: Size, report: &CbomReadinessReport) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let score = compute_quantum_readiness_score(report);
+    let score_tone = if score >= 80 {
+        Tone::Success
+    } else if score >= 45 {
+        Tone::Warning
     } else {
+        Tone::Danger
+    };
+    let summary = [
+        form::row(
+            cx,
+            "workflows-cbom-score",
+            size,
+            "Quantum readiness",
+            "",
+            ui::text::figure(t, format!("{score}%")).color(tone_ink(t, score_tone)),
+        ),
+        form::row(
+            cx,
+            "workflows-cbom-pqc",
+            size,
+            "PQC ready",
+            "",
+            ui::text::figure(t, report.pqc_ready_count.to_string()),
+        ),
+        form::row(
+            cx,
+            "workflows-cbom-vulnerable",
+            size,
+            "Quantum vulnerable",
+            "",
+            ui::text::figure(t, report.quantum_vulnerable_count.to_string()),
+        ),
+        form::row(
+            cx,
+            "workflows-cbom-weak",
+            size,
+            "Deprecated or weak",
+            "",
+            ui::text::figure(t, report.deprecated_weak_count.to_string()),
+        ),
+    ];
+    let recs: Vec<El<App>> = cbom_migration_recommendations(report)
+        .into_iter()
+        .enumerate()
+        .map(|(i, rec)| {
+            row()
+                .key(format!("workflows-cbom-rec-{i}"))
+                .w_full()
+                .pad_xy(0.0, tk.gap)
+                .child(ui::text::body(t, rec).min_w(0.0).grow(1.0))
+        })
+        .collect();
+    let assets: Vec<El<App>> = report
+        .assets
+        .iter()
+        .enumerate()
+        .map(|(i, a)| view_cbom_asset(cx, i, a))
+        .collect();
+    let assets_section = if assets.is_empty() {
         col()
-            .key("workflows-cbom-split")
+            .key("workflows-cbom-no-assets")
             .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(input_col.shrink(0.0))
-            .child(ui::divider(t))
-            .child(report_col)
-    }
+            .gap(tk.gap)
+            .child(ui::text::title(t, "Assets"))
+            .child(
+                ui::text::body(t, "No cryptographic primitive was found in the text.")
+                    .color(t.colors.text_muted),
+            )
+    } else {
+        form::section(
+            cx,
+            "workflows-cbom-assets",
+            "Assets",
+            Some(&format!("{} found.", assets.len())),
+            assets,
+        )
+    };
+    col()
+        .key("workflows-cbom-report")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "workflows-cbom-report-scroll", ui::Surface::Island)
+        .pad_xy(tk.inset, tk.inset)
+        .gap(space::XL)
+        .child(form::section(
+            cx,
+            "workflows-cbom-summary",
+            "Readiness",
+            None,
+            summary,
+        ))
+        .child(form::section(
+            cx,
+            "workflows-cbom-recs",
+            "Migration",
+            None,
+            recs,
+        ))
+        .child(assets_section)
 }
 
 fn cbom_json(report: &CbomReadinessReport) -> String {
@@ -1775,16 +1920,17 @@ fn copy_cbom_json(app: &mut App, act: &mut Act) {
 
 fn view_cbom_asset(cx: &Cx, idx: usize, asset: &CryptoAssetFinding) -> El<App> {
     let t = cx.theme();
-    let (posture_label, tone) = posture_label_tone(asset.posture);
-    let detail = format!("{} · {}", asset.fips_target, asset.location);
+    let tk = Tokens::of(t);
+    let (posture, tone) = posture_label_tone(asset.posture);
     col()
         .key(format!("workflows-cbom-asset-{idx}"))
         .w_full()
-        .gap(space::XS)
+        .pad_xy(0.0, tk.gap)
+        .gap(space::XXS)
         .child(
             row()
                 .w_full()
-                .gap(space::SM)
+                .gap(tk.gap)
                 .align(Align::Center)
                 .child(
                     ui::text::body_strong(t, asset.algorithm.as_str())
@@ -1792,12 +1938,23 @@ fn view_cbom_asset(cx: &Cx, idx: usize, asset: &CryptoAssetFinding) -> El<App> {
                         .grow(1.0)
                         .tooltip(asset.algorithm.clone()),
                 )
-                .child(ui::tag(cx, posture_label, tone)),
+                .child(
+                    ui::text::label(t, posture)
+                        .color(tone_ink(t, tone))
+                        .shrink(0.0),
+                ),
         )
         .child(
-            ui::text::data_muted(t, detail.as_str())
+            ui::text::body(t, asset.fips_target.clone())
+                .color(t.colors.text_muted)
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            ui::text::data_muted(t, asset.location.clone())
+                .w_full()
                 .min_w(0.0)
-                .tooltip(detail),
+                .tooltip(asset.location.clone()),
         )
 }
 

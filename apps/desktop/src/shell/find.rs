@@ -182,7 +182,7 @@ fn section(app: &App, pane: Pane) -> usize {
 fn scopes(app: &App, pane: Pane) -> &'static [&'static str] {
     match pane {
         Pane::Repeater | Pane::History | Pane::Logger => &["Request", "Response"],
-        Pane::Comparer => &["Left", "Right"],
+        Pane::Comparer => &["A", "B"],
         Pane::Intercept if app.intercept.tab == intercept::Tab::Queue => &["Message"],
         Pane::Decoder => &["Input"],
         // Engagement notes, workspace files, playbook skills; not the Knowledge Base.
@@ -190,7 +190,7 @@ fn scopes(app: &App, pane: Pane) -> &'static [&'static str] {
         Pane::Intruder => match app.intruder.tab {
             intruder::Tab::Positions => &["Template"],
             intruder::Tab::Results => &["Request", "Response"],
-            intruder::Tab::Payloads => &[],
+            intruder::Tab::Payloads | intruder::Tab::Settings => &[],
         },
         Pane::CodeReview if code_review::find_viewer(app) => &["File"],
         Pane::Terminal => &["Output"],
@@ -230,7 +230,7 @@ fn target(app: &App, pane: Pane, scope: usize) -> Option<Target<'_>> {
     let first = scope == 0;
     match pane {
         Pane::Repeater if first => {
-            repeater::find_request(app).map(|t| edited(t, "repeater-raw", repeater::set_text))
+            repeater::find_request(app).map(|t| edited(t, "repeater-raw:area", repeater::set_text))
         }
         Pane::Repeater => repeater::view::find_response(app)
             .map(|b| shown(b, Some(repeater::view::find_reveal_response))),
@@ -253,19 +253,14 @@ fn target(app: &App, pane: Pane, scope: usize) -> Option<Target<'_>> {
             shown(b, Some(reveal))
         }),
         Pane::Decoder => Some(match decoder::find_input(app) {
-            (t, false) => edited(t, "decoder-input", decoder::set_input),
-            (t, true) => edited(t, "decoder-jwt-input", decoder::set_jwt_input),
+            (t, false) => edited(t, "decoder-input:area", decoder::set_input),
+            (t, true) => edited(t, "decoder-jwt-input:area", decoder::set_jwt_input),
         }),
-        Pane::Comparer if first => Some(edited(
-            comparer::find_side(app, true),
-            "comparer-left-input",
-            comparer::find_set_left,
-        )),
-        Pane::Comparer => Some(edited(
-            comparer::find_side(app, false),
-            "comparer-right-input",
-            comparer::find_set_right,
-        )),
+        // The two compared items are shown as a diff, not in a field: count only.
+        Pane::Comparer => Some(Target {
+            access: Access::ReadOnly { reveal: None },
+            text: Text::Held(comparer::find_side(app, first)),
+        }),
         Pane::Notes => notes::find_target(app).map(|(t, field, apply)| edited(t, field, apply)),
         Pane::Intruder if app.intruder.tab == intruder::Tab::Positions => Some(edited(
             app.intruder.raw.as_str(),
@@ -345,6 +340,20 @@ impl Found<'_> {
     fn moved(&self, st: &State) -> bool {
         st.anchor.is_some_and(|(_, p)| p != self.print)
     }
+}
+
+/// What the open bar found in text `scope` of `pane` (its [`scopes`] order), for the view
+/// that shows that text to mark: `None` unless the bar is open on it with a query.
+pub fn marks(app: &App, pane: Pane, scope: usize) -> Option<ui::Marks> {
+    let st = &app.shell.find;
+    if st.open != Some(pane) || st.query.is_empty() || scope_of(app, pane) != scope {
+        return None;
+    }
+    let f = found(app)?;
+    let current = f.current;
+    let ranges = f.matches.ok()?;
+    let current = (current < ranges.len()).then_some(current);
+    Some(ui::Marks { ranges, current })
 }
 
 /// Open the bar for the focused pane, or close it when it is open.

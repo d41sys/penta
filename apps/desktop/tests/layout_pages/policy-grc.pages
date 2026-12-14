@@ -1,26 +1,58 @@
+== policy-kind-open
+press policy-grc-input-kind
+tick 100
+settle
+== policy-sspm-editor
+press policy-grc-input-kind:list:3
+tick 100
+settle
 == policy-hardened
-press policy-grc-sample-hardened
+press policy-grc-policy-bar-more
+tick 100
+settle
+press policy-grc-policy-bar-more:menu:1
+tick 100
+settle
+== policy-vuln
+press policy-grc-policy-bar-more
+tick 100
+settle
+press policy-grc-policy-bar-more:menu:0
+tick 100
+settle
+== policy-domain-open
+press policy-grc-domain-filter
 tick 100
 settle
 == policy-vuln-sspm
-press policy-grc-sample-vuln
-tick 100
-settle
-press policy-grc-domain-filter:2
+press policy-grc-domain-filter:list:2
 tick 100
 settle
 == policy-audit-run
-press policy-grc-domain-filter:0
+press policy-grc-domain-filter
+tick 100
+settle
+press policy-grc-domain-filter:list:0
 tick 100
 settle
 press policy-grc-audit-run
+tick 100
+settle
+press policy-grc-finding-1
 tick 100
 settle
 == ace
 press policy-grc-tabs:1
 tick 100
 settle
+== ace-scenario-open
+press policy-grc-ace-scenario
+tick 100
+settle
 == ace-run
+press policy-grc-ace-scenario:list:0
+tick 100
+settle
 press policy-grc-ace-run
 tick 100
 settle
@@ -28,24 +60,44 @@ settle
 press policy-grc-tabs:2
 tick 100
 settle
+== compliance-input-open
+press policy-grc-cm-editor-kind
+tick 100
+settle
 == compliance-run
+press policy-grc-cm-editor-kind:list:2
+tick 100
+settle
 press policy-grc-cm-run
+tick 100
+settle
+press policy-grc-tprm-ans-1
 tick 100
 settle
 == export
 press policy-grc-tabs:3
 tick 100
 settle
+== export-fmt-open
+press policy-grc-export-fmt
+tick 100
+settle
 == export-html
-press policy-grc-export-fmt:1
+press policy-grc-export-fmt:list:1
 tick 100
 settle
 == export-board
-press policy-grc-export-fmt:2
+press policy-grc-export-fmt
+tick 100
+settle
+press policy-grc-export-fmt:list:2
 tick 100
 settle
 == export-run
-press policy-grc-attest-sample-demo
+press policy-grc-export-bar-more
+tick 100
+settle
+press policy-grc-export-bar-more:menu:0
 tick 100
 settle
 press policy-grc-export-run

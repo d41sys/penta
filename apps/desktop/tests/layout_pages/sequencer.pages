@@ -2,7 +2,7 @@
 press sequencer-mode:0
 == samples-few
 press sequencer-mode:1
-focus sequencer-samples-input
+focus sequencer-samples-input:area
 type a1b2c3
 key Enter
 type a1b2c4
@@ -19,7 +19,7 @@ press sequencer-report-tab:2
 == bits-few
 press sequencer-report-tab:3
 == identical-typed
-focus sequencer-samples-input
+focus sequencer-samples-input:area
 select-all
 type aaaa
 key Enter

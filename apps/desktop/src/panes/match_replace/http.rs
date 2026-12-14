@@ -1,19 +1,19 @@
-//! The Rewrite sub-tab (`RewriteRulesTab`): workspace variables for `{{name}}` placeholders,
-//! then the match & replace rules in the order the proxy applies them, edited in a dialog. The
-//! rules are stored as the Tauri commands store them and handed to the running proxy, which
-//! also loads them itself when it starts.
+//! HTTP match and replace (`RewriteRulesTab`): the rules in the order the proxy applies them,
+//! the selected one edited below the table, and the workspace variables for `{{name}}`
+//! placeholders in a dialog. The rules are stored as the Tauri commands store them and handed
+//! to the running proxy, which also loads them itself when it starts.
 
 use std::collections::BTreeMap;
 
 use penta_proxy::{
     RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, validate_rewrite_rule,
 };
-use weft::kit::{Banner, Checkbox, Dialog, Tone};
-use weft::{Align, Builtin, Cx, El, Role, col, el, row};
+use weft::kit::{Checkbox, Dialog, Switch, SwitchSize, Tone};
+use weft::{Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
 
-use super::{W, bar, cell, control_w, data, empty, fit, hint, table_head, table_row, words};
 use crate::App;
-use crate::ui::{self, Size, Tokens, grid, space, text as role, text_w};
+use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, row_of, words};
+use crate::ui::{self, FadeScroll, Kind as Button, Size, Tokens, form, grid, space, text as role};
 
 /// Placeholders the proxy fills itself (`BUILTIN_VARIABLES` in penta-proxy).
 const BUILTIN_VARIABLES: [&str; 4] = ["timestamp", "timestamp_ms", "uuid", "random"];
@@ -138,11 +138,13 @@ pub struct State {
     vars_error: Option<String>,
     /// Saved variable names, for the placeholder line.
     var_names: Vec<String>,
-    /// The open rule dialog.
+    /// The rule shown in the editor (a new one has no id); `None` while none is chosen.
     editor: Option<Draft>,
     editor_error: Option<String>,
-    /// The select whose menu is open in the dialog.
+    /// The select whose menu is open in the editor.
     open: Option<&'static str>,
+    /// The variables dialog is open.
+    vars_open: bool,
     /// Rules added this session, so two added in one millisecond differ.
     next_id: u64,
 }
@@ -152,18 +154,18 @@ pub fn load(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.spawn(host.rewrite_rules(), |app, _, result| match result {
         Ok(view) => {
-            let s = &mut app.intercept.rewrite;
+            let s = &mut app.match_replace.http;
             s.rules = view.rules;
             s.problems = view.problems;
         }
         Err(e) => {
-            let s = &mut app.intercept.rewrite;
+            let s = &mut app.match_replace.http;
             s.problems = vec![e];
         }
     });
-    if !app.intercept.rewrite.vars_dirty {
+    if !app.match_replace.http.vars_dirty {
         app.spawn(host.rewrite_variables(), |app, _, vars| {
-            let s = &mut app.intercept.rewrite;
+            let s = &mut app.match_replace.http;
             if s.vars_dirty {
                 return;
             }
@@ -187,7 +189,7 @@ pub fn load(app: &mut App) {
 fn upsert(app: &mut App, changed: Vec<RewriteRule>) {
     let Some(host) = app.host.clone() else { return };
     for rule in &changed {
-        let rules = &mut app.intercept.rewrite.rules;
+        let rules = &mut app.match_replace.http.rules;
         rules.retain(|r| r.id != rule.id);
         rules.push(rule.clone());
         rules.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
@@ -202,7 +204,7 @@ fn upsert(app: &mut App, changed: Vec<RewriteRule>) {
 
 fn delete(app: &mut App, id: String) {
     let Some(host) = app.host.clone() else { return };
-    app.intercept.rewrite.rules.retain(|r| r.id != id);
+    app.match_replace.http.rules.retain(|r| r.id != id);
     app.spawn(host.delete_rewrite_rule(id), |app, _, result| {
         if let Err(e) = result {
             app.toast(Tone::Danger, e);
@@ -513,7 +515,7 @@ fn variables(rows: &[VarRow]) -> Result<BTreeMap<String, String>, String> {
 
 fn save_variables(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
-    let s = &mut app.intercept.rewrite;
+    let s = &mut app.match_replace.http;
     let vars = match variables(&s.vars) {
         Ok(vars) => vars,
         Err(e) => {
@@ -527,67 +529,80 @@ fn save_variables(app: &mut App) {
         host.save_rewrite_variables(vars),
         move |app, _, result| match result {
             Ok(()) => {
-                let s = &mut app.intercept.rewrite;
+                let s = &mut app.match_replace.http;
                 s.vars_dirty = false;
                 s.var_names = names;
                 app.toast(
                     Tone::Neutral,
                     format!(
-                        "Saved {count} rewrite variable{}.",
-                        if count == 1 { "" } else { "s" }
+                        "Saved {}.",
+                        ui::count_label(count, "rewrite variable", "rewrite variables")
                     ),
                 );
             }
-            Err(e) => app.intercept.rewrite.vars_error = Some(e),
+            Err(e) => app.match_replace.http.vars_error = Some(e),
         },
     );
 }
 
 fn edit_vars(app: &mut App, change: impl FnOnce(&mut Vec<VarRow>)) {
-    let s = &mut app.intercept.rewrite;
+    let s = &mut app.match_replace.http;
     change(&mut s.vars);
     s.vars_dirty = true;
     s.vars_error = None;
 }
 
-fn variables_section(app: &App, cx: &Cx) -> El<App> {
+fn add_var(app: &mut App) {
+    let r = &mut app.match_replace.http;
+    r.next_var += 1;
+    let key = r.next_var;
+    edit_vars(app, |rows| {
+        rows.push(VarRow {
+            key,
+            name: String::new(),
+            value: String::new(),
+        });
+    });
+}
+
+pub fn open_variables(app: &mut App) {
+    app.match_replace.http.vars_open = true;
+}
+
+fn close_variables(app: &mut App) {
+    app.match_replace.http.vars_open = false;
+}
+
+/// The variables dialog: a name and a value per row, Add variable and Save.
+pub fn variables_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let s = &app.match_replace.http;
+    if !s.vars_open {
+        return Vec::new();
+    }
     let t = cx.theme();
     let tk = Tokens::of(t);
     let ink = grid::Ink::of(t);
-    let s = &app.intercept.rewrite;
-    let top = bar(
-        "intercept-vars-bar",
-        cx,
-        row()
-            .w(0.0)
-            .grow(1.0)
-            .child(role::body_strong(t, "Variables").role(Role::Heading)),
-        [
-            ui::button(cx, "intercept-var-add", "Add variable", ui::Kind::Ghost)
-                .icon(Builtin::Plus)
-                .on_press(|s: &mut App, _| {
-                    let r = &mut s.intercept.rewrite;
-                    r.next_var += 1;
-                    let key = r.next_var;
-                    edit_vars(s, |rows| {
-                        rows.push(VarRow {
-                            key,
-                            name: String::new(),
-                            value: String::new(),
-                        });
-                    });
-                })
-                .build(cx),
-            ui::button(cx, "intercept-var-save", "Save variables", ui::Kind::Quiet)
-                .disabled(!s.vars_dirty)
-                .on_press(|s: &mut App, _| save_variables(s))
-                .build(cx),
-        ],
-    );
-    let mut section = col().key("intercept-vars").w_full().shrink(0.0).child(top);
-    if !s.vars.is_empty() {
-        let tools = W::Px(tk.control_h + ink.pad * 2.0);
-        section = section.child(table_head(
+    let tools = W::Px(tk.control_h + ink.pad * 2.0);
+    let mut body = col()
+        .key("intercept-vars")
+        .w_full()
+        .gap(tk.gap)
+        .child(
+            role::body(
+                t,
+                "Rules put a variable's value where they say {{name}}. The proxy fills {{timestamp}}, {{timestamp_ms}}, {{uuid}} and {{random}} itself.",
+            )
+            .color(t.colors.text_muted),
+        );
+    if s.vars.is_empty() {
+        body = body.child(note(
+            cx,
+            "intercept-vars-empty",
+            "No variables yet.",
+            t.colors.text_muted,
+        ));
+    } else {
+        body = body.child(head(
             "intercept-vars-head",
             cx,
             &ink,
@@ -645,7 +660,7 @@ fn variables_section(app: &App, cx: &Cx) -> El<App> {
             )
             .on_press(move |s: &mut App, _| edit_vars(s, |rows| rows.retain(|r| r.key != k)))
             .build(cx);
-            section = section.child(
+            body = body.child(
                 row()
                     .key(format!("intercept-var-{k}"))
                     .w_full()
@@ -658,219 +673,223 @@ fn variables_section(app: &App, cx: &Cx) -> El<App> {
         }
     }
     if let Some(e) = &s.vars_error {
-        section = section.child(
-            row()
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .child(hint("intercept-vars-error", e.clone(), cx).color(t.colors.danger)),
-        );
+        body = body.child(note(cx, "intercept-vars-error", e.clone(), t.colors.danger));
     }
-    section
+    body = body.child(
+        row()
+            .w_full()
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                ui::button(cx, "intercept-var-add", "Add variable", Button::Ghost)
+                    .icon(Builtin::Plus)
+                    .on_press(|s: &mut App, _| add_var(s))
+                    .build(cx),
+            )
+            .child(el().grow(1.0))
+            .child(
+                ui::button(cx, "intercept-var-save", "Save variables", Button::Primary)
+                    .disabled(!s.vars_dirty)
+                    .on_press(|s: &mut App, _| save_variables(s))
+                    .build(cx),
+            ),
+    );
+    Dialog::new("intercept-vars-dialog", "Rewrite variables")
+        .size(VARS_W)
+        .close_label("Close rewrite variables")
+        .child(body)
+        .on_dismiss(|s: &mut App, _| close_variables(s))
+        .build(cx)
+        .into()
 }
 
-/// The columns for a pane of `size`: Phase and Match leave a compact pane.
-fn columns(t: &weft::Theme, ink: &grid::Ink, size: Size) -> Vec<(&'static str, &'static str, W)> {
-    let tk = Tokens::of(t);
+/// The variables dialog's width.
+const VARS_W: f32 = 560.0;
+
+/// Whether `rule` reads as matching `query` (its name, match, actions or phase).
+fn matches(rule: &RewriteRule, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let q = query.to_lowercase();
+    rule.name.to_lowercase().contains(&q)
+        || describe_matcher(&rule.matcher).to_lowercase().contains(&q)
+        || rule
+            .actions
+            .iter()
+            .any(|a| describe_action(a).to_lowercase().contains(&q))
+}
+
+/// The columns for a pane of `size`: Type, Match and Scope leave a compact pane.
+fn columns(ink: &grid::Ink, size: Size) -> Vec<(&'static str, &'static str, W)> {
     let mut out = vec![
-        ("on", "On", fit(ink, 0, "On")),
+        ("on", "On", fit(ink, 0, "Switch")),
         ("name", "Rule", W::Share(0.6)),
     ];
     if size != Size::Compact {
-        out.push(("phase", "Phase", fit(ink, 2, "response")));
-        out.push(("match", "Match", W::Share(1.0)));
+        out.push(("type", "Type", fit(ink, 2, "Replace header line")));
+        out.push(("match", "Match", W::Share(0.8)));
     }
-    out.push(("action", "Action", W::Share(1.0)));
-    out.push((
-        "tools",
-        "",
-        W::Px(3.0 * tk.control_h + control_w(t, "Edit", false) + 3.0 * space::XS + 2.0 * ink.pad),
-    ));
+    out.push(("action", "Replace", W::Share(1.0)));
+    if size != Size::Compact {
+        let n = out.len();
+        out.push(("phase", "Scope", fit(ink, n, "response")));
+    }
     out
+}
+
+fn select_rule(app: &mut App, id: &str) {
+    let r = &mut app.match_replace.http;
+    if let Some(rule) = r.rules.iter().find(|x| x.id == id) {
+        r.editor = Some(draft_from_rule(rule));
+        r.editor_error = None;
+        r.open = None;
+    }
 }
 
 fn rule_row(app: &App, cx: &Cx, index: usize, rule: &RewriteRule, size: Size) -> El<App> {
     let t = cx.theme();
     let c = &t.colors;
     let ink = grid::Ink::of(t);
-    let last = app.intercept.rewrite.rules.len().saturating_sub(1);
     let n = index + 1;
     let key = |s: &str| format!("intercept-rewrite-{n}-{s}");
-    let (up_id, down_id, edit_id, del_id, on_id) = (
-        rule.id.clone(),
-        rule.id.clone(),
-        rule.id.clone(),
-        rule.id.clone(),
-        rule.id.clone(),
-    );
-    let tools = row()
-        .gap(space::XS)
-        .align(Align::Center)
-        .child(
-            ui::icon_button(
-                cx,
-                &key("up"),
-                &format!("Move rule {} up", rule.name),
-                Builtin::ArrowUp,
-            )
-            .disabled(index == 0)
-            .on_press(move |s: &mut App, _| {
-                let changed = move_rule(&s.intercept.rewrite.rules, &up_id, -1);
-                upsert(s, changed);
-            })
-            .build(cx),
-        )
-        .child(
-            ui::icon_button(
-                cx,
-                &key("down"),
-                &format!("Move rule {} down", rule.name),
-                Builtin::ArrowDown,
-            )
-            .disabled(index == last)
-            .on_press(move |s: &mut App, _| {
-                let changed = move_rule(&s.intercept.rewrite.rules, &down_id, 1);
-                upsert(s, changed);
-            })
-            .build(cx),
-        )
-        .child(
-            ui::button(cx, &key("edit"), "Edit", ui::Kind::Ghost)
-                .on_press(move |s: &mut App, _| {
-                    let r = &mut s.intercept.rewrite;
-                    if let Some(rule) = r.rules.iter().find(|x| x.id == edit_id) {
-                        r.editor = Some(draft_from_rule(rule));
-                        r.editor_error = None;
-                    }
-                })
-                .build(cx),
-        )
-        .child(
-            ui::icon_button(
-                cx,
-                &key("delete"),
-                &format!("Delete rule {}", rule.name),
-                Builtin::Trash,
-            )
-            .on_press(move |s: &mut App, _| delete(s, del_id.clone()))
-            .build(cx),
-        );
+    let chosen = app
+        .match_replace
+        .http
+        .editor
+        .as_ref()
+        .and_then(|d| d.id.as_deref())
+        == Some(rule.id.as_str());
+    let (on_id, pick_id) = (rule.id.clone(), rule.id.clone());
     let actions: Vec<String> = rule.actions.iter().map(describe_action).collect();
-    let mut tools = Some(tools);
+    let kind = draft_from_rule(rule).kind.label();
     let mut on = Some(
-        Checkbox::new(key("on"), format!("Enable rule {}", rule.name))
-            .state(rule.enabled)
+        Switch::new(key("on"), format!("Enable rule {}", rule.name))
+            .on(rule.enabled)
+            .size(SwitchSize::Small)
             .hide_label()
-            .on_change(move |s: &mut App, _, check| {
-                if let Some(r) = s.intercept.rewrite.rules.iter().find(|r| r.id == on_id) {
+            .on_change(move |s: &mut App, _, on| {
+                if let Some(r) = s.match_replace.http.rules.iter().find(|r| r.id == on_id) {
                     let mut r = r.clone();
-                    r.enabled = check.is_on();
+                    r.enabled = on;
                     upsert(s, vec![r]);
                 }
             })
             .build(cx),
     );
-    let cells = columns(t, &ink, size)
+    let cells = columns(&ink, size)
         .into_iter()
         .enumerate()
         .map(|(i, (col, _, w))| {
             let inner = match col {
                 "on" => on.take().unwrap_or_else(el),
                 "name" => words(&ink, rule.name.clone(), c.text_strong).key(key("name")),
-                "phase" => words(&ink, phase_word(rule.phase), c.text_body).key(key("phase")),
+                "type" => words(&ink, kind, c.text_body).key(key("type")),
                 "match" => {
                     data(&ink, describe_matcher(&rule.matcher), c.text_body).key(key("match"))
                 }
                 "action" => data(&ink, actions.join("; "), c.text_body).key(key("action")),
-                _ => tools.take().unwrap_or_else(el),
+                _ => words(&ink, phase_word(rule.phase), c.text_muted).key(key("phase")),
             };
             cell(&ink, i, w, inner)
         })
         .collect::<Vec<_>>();
-    table_row(format!("intercept-rewrite-{n}"), &ink, false, cells)
+    row_of(format!("intercept-rewrite-{n}"), &ink, chosen, cells)
+        .opacity(if rule.enabled { 1.0 } else { 0.55 })
+        .on_press(move |s: &mut App| select_rule(s, &pick_id))
 }
 
-pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
+/// The rules table, filtered by `query`; its empty state says how to fill it.
+pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let ink = grid::Ink::of(t);
-    let s = &app.intercept.rewrite;
-    let top = bar(
-        "intercept-rewrite-bar",
-        cx,
-        hint(
-            "intercept-rewrite-hint",
-            "Rules run top to bottom on every proxied message they match.",
-            cx,
-        ),
-        [
-            ui::button(cx, "intercept-rewrite-add", "Add rule", ui::Kind::Primary)
-                .icon(Builtin::Plus)
-                .on_press(|s: &mut App, _| {
-                    let r = &mut s.intercept.rewrite;
-                    r.editor = Some(Draft::default());
-                    r.editor_error = None;
-                })
-                .build(cx),
-        ],
-    );
-    let mut pane = col()
-        .key("intercept-rewrite")
-        .w_full()
-        .h_full()
-        .child(variables_section(app, cx))
-        .child(ui::divider(t))
-        .child(top)
-        .child(ui::divider(t));
+    let s = &app.match_replace.http;
+    let mut region = col().key("intercept-rewrite").w_full().h_full();
     if !s.problems.is_empty() {
-        pane = pane.child(
-            col().w_full().pad_xy(tk.inset, tk.block).child(
-                Banner::callout(
-                    "intercept-rewrite-problems",
-                    Tone::Warning,
-                    s.problems.join("\n"),
-                )
-                .title("Some saved rules are not applied")
-                .build(cx),
-            ),
+        region = region.child(
+            note(
+                cx,
+                "intercept-rewrite-problems",
+                format!("Not applied: {}", s.problems.join("; ")),
+                t.colors.warning,
+            )
+            .role(Role::Alert),
         );
     }
     if s.rules.is_empty() {
-        return pane.child(empty(
+        let add = ui::button(
+            cx,
+            "intercept-rewrite-empty-add",
+            "Add rule",
+            Button::Primary,
+        )
+        .icon(Builtin::Plus)
+        .on_press(|s: &mut App, _| add_rule(s))
+        .build(cx);
+        return region.child(empty(
             "intercept-rewrite-empty",
-            "No match & replace rules",
+            "No match and replace rules",
             "Add a rule to rewrite headers, the first line, the path or the body in flight.",
             cx,
+            Some(add),
         ));
     }
-    let cols: Vec<(&str, W)> = columns(t, &ink, size)
+    let cols: Vec<(&str, W)> = columns(&ink, size)
         .into_iter()
         .map(|(_, title, w)| (title, w))
         .collect();
     let mut rows = col().key("intercept-rewrite-rows").w_full();
+    let mut shown = 0;
     for (i, rule) in s.rules.iter().enumerate() {
-        rows = rows.child(rule_row(app, cx, i, rule, size));
+        if matches(rule, query) {
+            rows = rows.child(rule_row(app, cx, i, rule, size));
+            shown += 1;
+        }
     }
-    pane.child(table_head("intercept-rewrite-head", cx, &ink, &cols))
-        .child(
-            col()
-                .key("intercept-rewrite-scroll")
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .scroll_y()
-                .child(rows),
+    let list = if shown == 0 {
+        empty(
+            "intercept-rewrite-none",
+            "No rule matches the search",
+            "Clear the search to see every rule.",
+            cx,
+            None,
         )
+    } else {
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "intercept-rewrite-scroll", ui::Surface::Island)
+            .child(rows)
+    };
+    region
+        .child(head("intercept-rewrite-head", cx, &ink, &cols))
+        .child(list)
+}
+
+/// Whether the editor has something to show: a saved rule or a new one being written.
+pub fn has_rules_or_draft(app: &App) -> bool {
+    let s = &app.match_replace.http;
+    !s.rules.is_empty() || s.editor.is_some()
+}
+
+/// A new rule in the editor.
+pub fn add_rule(app: &mut App) {
+    let r = &mut app.match_replace.http;
+    r.editor = Some(Draft::default());
+    r.editor_error = None;
+    r.open = None;
 }
 
 fn close(app: &mut App) {
-    let r = &mut app.intercept.rewrite;
+    let r = &mut app.match_replace.http;
     r.editor = None;
     r.editor_error = None;
     r.open = None;
 }
 
-fn save_dialog(app: &mut App) {
-    let r = &mut app.intercept.rewrite;
+fn save_editor(app: &mut App) {
+    let r = &mut app.match_replace.http;
     r.next_id += 1;
     let Some(draft) = &r.editor else { return };
     let stamp = std::time::SystemTime::now()
@@ -879,111 +898,96 @@ fn save_dialog(app: &mut App) {
     match rule_from_draft(draft, &r.rules, format!("rule-{stamp}-{}", r.next_id)) {
         Ok(rule) => {
             let name = rule.name.clone();
-            close(app);
+            r.editor = Some(draft_from_rule(&rule));
+            r.editor_error = None;
             upsert(app, vec![rule]);
             app.toast(
                 Tone::Neutral,
-                format!("Saved match & replace rule \"{name}\"."),
+                format!("Saved match and replace rule \"{name}\"."),
             );
         }
         Err(e) => r.editor_error = Some(e),
     }
 }
 
+fn move_selected(app: &mut App, direction: isize) {
+    let Some(id) = app
+        .match_replace
+        .http
+        .editor
+        .as_ref()
+        .and_then(|d| d.id.clone())
+    else {
+        return;
+    };
+    let changed = move_rule(&app.match_replace.http.rules, &id, direction);
+    upsert(app, changed);
+}
+
+fn delete_selected(app: &mut App) {
+    let Some(id) = app
+        .match_replace
+        .http
+        .editor
+        .as_ref()
+        .and_then(|d| d.id.clone())
+    else {
+        return;
+    };
+    close(app);
+    delete(app, id);
+}
+
 fn with_draft(app: &mut App, change: impl FnOnce(&mut Draft)) {
-    if let Some(d) = &mut app.intercept.rewrite.editor {
+    if let Some(d) = &mut app.match_replace.http.editor {
         change(d);
     }
 }
 
-/// The dialog's labels, for the width of its label column.
-const LABELS: [&str; 12] = [
-    "Name",
-    "Enabled",
-    "Phase",
-    "Host regex",
-    "Method",
-    "Path regex",
-    "Response status",
-    "Action",
-    "Header name",
-    "Match regex",
-    "Replace with (empty removes)",
-    "Match mode",
-];
-
-/// One `label | control` line of the dialog's grid; in a compact pane the label is above.
-fn field(cx: &Cx, size: Size, label: &str, control: El<App>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let words = role::label(t, label.to_string()).color(t.colors.text_body);
-    if size == Size::Compact {
-        return col()
-            .w_full()
-            .gap(space::XS)
-            .child(words)
-            .child(row().w_full().child(control));
-    }
-    let label_w = LABELS
-        .iter()
-        .map(|l| text_w(tk.text.label.size, l))
-        .fold(0.0, f32::max);
-    row()
-        .w_full()
-        .min_h(tk.control_h)
-        .gap(tk.block)
-        .align(Align::Center)
-        .child(words.w(label_w).shrink(0.0))
-        .child(row().grow(1.0).w(0.0).min_w(0.0).child(control))
-}
+/// The narrowest an editor field is drawn.
+const FIELD_W: f32 = 200.0;
 
 fn draft_input(
     cx: &Cx,
-    size: Size,
     key: &str,
     label: &str,
     value: &str,
     placeholder: &str,
     set: fn(&mut Draft, String),
 ) -> El<App> {
-    field(
+    let key = format!("intercept-rewrite-{key}");
+    form::field(
         cx,
-        size,
+        &format!("{key}-field"),
         label,
-        ui::field(
-            cx,
-            &format!("intercept-rewrite-{key}"),
-            label,
-            value.to_string(),
-        )
-        .placeholder(placeholder.to_string())
-        .on_change(move |s: &mut App, _, v| with_draft(s, |d| set(d, v)))
-        .on_submit(|s: &mut App, _| save_dialog(s))
-        .build(cx)
-        .w_full(),
+        ui::field(cx, &key, label, value.to_string())
+            .placeholder(placeholder.to_string())
+            .on_change(move |s: &mut App, _, v| with_draft(s, |d| set(d, v)))
+            .on_submit(|s: &mut App, _| save_editor(s))
+            .build(cx)
+            .w(FIELD_W),
     )
+    .w(FIELD_W)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draft_select<T: Copy + PartialEq + 'static>(
     app: &App,
     cx: &Cx,
-    size: Size,
     key: &'static str,
     label: &str,
     options: &'static [(T, &'static str)],
     value: T,
     set: fn(&mut Draft, T),
 ) -> El<App> {
-    field(
+    form::field(
         cx,
-        size,
+        &format!("{key}-field"),
         label,
         ui::select(key, label)
             .options(options.iter().map(|(_, words)| *words))
             .selected(options.iter().position(|(v, _)| *v == value))
-            .open(app.intercept.rewrite.open == Some(key))
-            .on_open(move |s: &mut App, open| s.intercept.rewrite.open = open.then_some(key))
+            .open(app.match_replace.http.open == Some(key))
+            .on_open(move |s: &mut App, open| s.match_replace.http.open = open.then_some(key))
             .on_choose(move |s: &mut App, i| {
                 if let Some((v, _)) = options.get(i) {
                     with_draft(s, |d| set(d, *v));
@@ -991,13 +995,53 @@ fn draft_select<T: Copy + PartialEq + 'static>(
             })
             .build(cx),
     )
+    .w(FIELD_W)
 }
 
-/// The rule dialog (`RewriteRuleDialog`), as the two overlays the shell puts last.
-pub fn dialog(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
-    let s = &app.intercept.rewrite;
+fn check(
+    cx: &Cx,
+    key: &str,
+    label: &str,
+    words: &str,
+    on: bool,
+    set: fn(&mut Draft, bool),
+) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    form::field(
+        cx,
+        &format!("{key}-field"),
+        label,
+        row().h(tk.control_h).align(Align::Center).child(
+            Checkbox::new(key.to_string(), words.to_string())
+                .state(on)
+                .on_change(move |s: &mut App, _, c| with_draft(s, |d| set(d, c.is_on())))
+                .build(cx),
+        ),
+    )
+    .w(FIELD_W)
+}
+
+/// The selected rule's editor: its fields in a wrapping grid, the placeholders it may use,
+/// the save error, then Move up, Move down, Delete, Cancel and Save.
+pub fn editor(app: &App, cx: &Cx) -> El<App> {
+    let s = &app.match_replace.http;
     let Some(d) = &s.editor else {
-        return Vec::new();
+        let add = ui::button(
+            cx,
+            "intercept-rewrite-editor-add",
+            "Add rule",
+            Button::Quiet,
+        )
+        .icon(Builtin::Plus)
+        .on_press(|s: &mut App, _| add_rule(s))
+        .build(cx);
+        return empty(
+            "intercept-rewrite-editor-empty",
+            "No rule selected",
+            "Select a rule above to edit it, or add one.",
+            cx,
+            Some(add),
+        );
     };
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -1012,122 +1056,96 @@ pub fn dialog(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
         (_, true) => "Replace with (empty removes)",
         _ => "Header value",
     };
-    let mut grid = col()
-        .key("intercept-rewrite-form")
-        .w_full()
-        .gap(tk.gap)
-        .child(draft_input(
-            cx,
-            size,
-            "name",
-            "Name",
-            &d.name,
-            "",
-            |d, v| {
-                d.name = v;
-            },
-        ))
-        .child(field(
-            cx,
-            size,
-            "Enabled",
-            Checkbox::new("intercept-rewrite-enabled", "Apply this rule")
-                .state(d.enabled)
-                .on_change(|s: &mut App, _, c| with_draft(s, |d| d.enabled = c.is_on()))
-                .build(cx),
-        ))
-        .child(draft_select(
+    let mut fields = vec![
+        draft_input(cx, "name", "Name", &d.name, "Strip tracking", |d, v| {
+            d.name = v;
+        }),
+        draft_select(
             app,
             cx,
-            size,
-            "intercept-rewrite-phase",
-            "Phase",
-            PHASES,
-            d.phase,
-            |d, v| d.phase = v,
-        ))
-        .child(draft_input(
-            cx,
-            size,
-            "host",
-            "Host regex",
-            &d.host_regex,
-            "any host",
-            |d, v| d.host_regex = v,
-        ))
-        .child(draft_input(
-            cx,
-            size,
-            "method",
-            "Method",
-            &d.method,
-            "any method",
-            |d, v| d.method = v,
-        ))
-        .child(draft_input(
-            cx,
-            size,
-            "path",
-            "Path regex",
-            &d.path_regex,
-            "any path",
-            |d, v| d.path_regex = v,
-        ))
-        .child(draft_input(
-            cx,
-            size,
-            "status",
-            "Response status",
-            &d.status_code,
-            "any status (responses only)",
-            |d, v| d.status_code = v,
-        ))
-        .child(draft_select(
-            app,
-            cx,
-            size,
             "intercept-rewrite-kind",
             "Action",
             KINDS,
             d.kind,
             |d, v| d.kind = v,
-        ));
+        ),
+    ];
     if d.kind != Kind::SetStatus {
-        grid = grid.child(draft_input(
+        fields.push(draft_input(
             cx,
-            size,
             "target",
             target_label,
             &d.target,
             "",
-            |d, v| d.target = v,
+            |d, v| {
+                d.target = v;
+            },
         ));
     }
     if d.kind != Kind::RemoveHeader {
-        grid = grid.child(draft_input(
+        fields.push(draft_input(
             cx,
-            size,
             "value",
             value_label,
             &d.value,
             "",
-            |d, v| d.value = v,
+            |d, v| {
+                d.value = v;
+            },
         ));
     }
     if pattern {
-        grid = grid.child(field(
+        fields.push(check(
             cx,
-            size,
+            "intercept-rewrite-literal",
             "Match mode",
-            Checkbox::new(
-                "intercept-rewrite-literal",
-                "Literal text (no regex, no $1 groups)",
-            )
-            .state(d.literal)
-            .on_change(|s: &mut App, _, c| with_draft(s, |d| d.literal = c.is_on()))
-            .build(cx),
+            "Literal text",
+            d.literal,
+            |d, on| d.literal = on,
         ));
     }
+    fields.extend([
+        draft_select(
+            app,
+            cx,
+            "intercept-rewrite-phase",
+            "Scope",
+            PHASES,
+            d.phase,
+            |d, v| d.phase = v,
+        ),
+        draft_input(
+            cx,
+            "host",
+            "Host regex",
+            &d.host_regex,
+            "any host",
+            |d, v| {
+                d.host_regex = v;
+            },
+        ),
+        draft_input(cx, "method", "Method", &d.method, "any method", |d, v| {
+            d.method = v;
+        }),
+        draft_input(
+            cx,
+            "path",
+            "Path regex",
+            &d.path_regex,
+            "any path",
+            |d, v| {
+                d.path_regex = v;
+            },
+        ),
+        draft_input(
+            cx,
+            "status",
+            "Response status",
+            &d.status_code,
+            "any status",
+            |d, v| d.status_code = v,
+        ),
+    ]);
     let placeholders: Vec<String> = s
         .var_names
         .iter()
@@ -1140,57 +1158,86 @@ pub fn dialog(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
         d.kind.hint(),
         placeholders.join(" ")
     );
+    let saved = d.id.is_some();
+    let at =
+        d.id.as_ref()
+            .and_then(|id| s.rules.iter().position(|r| &r.id == id));
+    let last = s.rules.len().saturating_sub(1);
     let mut body = col()
-        .key("intercept-rewrite-dialog-body")
+        .key("intercept-rewrite-form")
         .w_full()
+        .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
-        .child(grid)
         .child(
-            role::body(t, hint_words.trim_start().to_string())
+            wrap_row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::End)
+                .children(fields),
+        )
+        .child(
+            role::label(t, hint_words.trim_start().to_string())
                 .key("intercept-rewrite-placeholders")
                 .color(t.colors.text_muted),
         );
     if let Some(e) = &s.editor_error {
         body = body.child(
-            Banner::callout("intercept-rewrite-error", Tone::Danger, e.clone())
-                .title("Rule not saved")
-                .build(cx),
+            role::label(t, e.clone())
+                .key("intercept-rewrite-error")
+                .role(Role::Alert)
+                .color(t.colors.danger),
         );
     }
-    body = body.child(
-        row()
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::Center)
-            .child(el().grow(1.0))
+    let mut tools = row().w_full().gap(tk.gap).align(Align::Center);
+    if saved {
+        tools = tools
             .child(
-                ui::button(cx, "intercept-rewrite-cancel", "Cancel", ui::Kind::Ghost)
-                    .on_press(|s: &mut App, _| close(s))
+                ui::icon_button(cx, "intercept-rewrite-up", "Move rule up", Builtin::ArrowUp)
+                    .disabled(at.is_none_or(|i| i == 0))
+                    .on_press(|s: &mut App, _| move_selected(s, -1))
                     .build(cx),
             )
             .child(
-                ui::button(cx, "intercept-rewrite-save", "Save rule", ui::Kind::Primary)
-                    .on_press(|s: &mut App, _| save_dialog(s))
-                    .build(cx),
-            ),
-    );
-    let title = if d.id.is_some() {
-        "Edit match & replace rule"
-    } else {
-        "Add match & replace rule"
-    };
-    Dialog::new("intercept-rewrite-dialog", title)
-        .size(DIALOG_W)
-        .close_label("Close rule editor")
-        .child(body)
-        .initial_focus("intercept-rewrite-name")
-        .on_dismiss(|s: &mut App, _| close(s))
-        .build(cx)
-        .into()
+                ui::icon_button(
+                    cx,
+                    "intercept-rewrite-down",
+                    "Move rule down",
+                    Builtin::ArrowDown,
+                )
+                .disabled(at.is_none_or(|i| i == last))
+                .on_press(|s: &mut App, _| move_selected(s, 1))
+                .build(cx),
+            )
+            .child(
+                ui::icon_button(
+                    cx,
+                    "intercept-rewrite-delete",
+                    "Delete rule",
+                    Builtin::Trash,
+                )
+                .on_press(|s: &mut App, _| delete_selected(s))
+                .build(cx),
+            );
+    }
+    tools = tools
+        .child(el().grow(1.0))
+        .child(
+            ui::button(cx, "intercept-rewrite-cancel", "Cancel", Button::Ghost)
+                .on_press(|s: &mut App, _| close(s))
+                .build(cx),
+        )
+        .child(
+            ui::button(cx, "intercept-rewrite-save", "Save rule", Button::Primary)
+                .on_press(|s: &mut App, _| save_editor(s))
+                .build(cx),
+        );
+    col()
+        .key("intercept-rewrite-editor")
+        .w_full()
+        .h_full()
+        .fade_scroll_y(cx, "intercept-rewrite-editor-scroll", ui::Surface::Island)
+        .child(body.child(tools))
 }
-
-/// React's `.modal` width for the rule editor.
-const DIALOG_W: f32 = 640.0;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

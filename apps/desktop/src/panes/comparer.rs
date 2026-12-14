@@ -1,5 +1,7 @@
-//! Comparer pane: live word, line (unified & side-by-side), and byte-level diffing with
-//! recent traffic quick-loaders from the workspace store.
+//! Comparer pane: a list of items (pasted, picked from recent traffic or sent from another
+//! tool), any two of them marked A and B, and their word, line or byte diff side by side.
+
+use std::rc::Rc;
 
 use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use penta_proxy::{
@@ -7,11 +9,14 @@ use penta_proxy::{
     compute_text_diff, compute_word_diff,
 };
 use weft::kit::{Banner, MenuOption, Tone};
-use weft::{Act, Align, Builtin, Cx, El, Family, col, rich, row, span, text, text_area, wrap_row};
+use weft::{
+    Act, Align, Builtin, Cursor, Cx, El, Family, Role, Span, col, el, rich, row, span, text,
+};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, space};
+use crate::panes::message::{Message, Part};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
 
 const DEFAULT_LEFT: &str =
     "HTTP/1.1 200 OK\nX-Role: user_a\n{\"invoice_id\": 101, \"owner\": \"alice\"}";
@@ -21,6 +26,23 @@ const MAX_HEX_VIEW_BYTES: usize = 8 * 1024;
 const MAX_LISTED_BYTE_RANGES: usize = 200;
 const MAX_RENDERED_DIFF_LINES: usize = 500;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+/// The item list beside the diff (wide) or over it (compact), px.
+const LIST_W: f32 = 360.0;
+/// An A or B mark: room for its letter.
+const MARK_W: f32 = 16.0;
+/// The recent exchanges in the Add panel scroll past this.
+const RECENT_MAX_H: f32 = 192.0;
+const LIST_H: f32 = 168.0;
+const ADD_PANEL_W: f32 = 420.0;
+const MODES: [&str; 3] = ["Words", "Lines", "Bytes"];
+const LAYOUTS: [&str; 2] = ["Unified", "Side by side"];
+
+/// How the text modes lay the diff out: one column of lines, or A beside B.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineLayout {
+    Unified,
+    SideBySide,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffMode {
@@ -30,29 +52,22 @@ pub enum DiffMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineLayout {
-    Unified,
-    SideBySide,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    Left,
-    Right,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Open {
     Mode,
-    Layout,
-    LoadLeft,
-    LoadRight,
 }
 
 #[derive(Debug, Clone)]
 pub struct RecentTraffic {
     pub id: i64,
     pub label: String,
+}
+
+/// One text to compare: where it came from and its words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComparerItem {
+    pub id: u64,
+    pub source: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,37 +113,141 @@ pub struct State {
     layout: LineLayout,
     ignore_whitespace: bool,
     open: Option<Open>,
-    left: String,
-    right: String,
+    items: Vec<ComparerItem>,
+    next_id: u64,
+    a: Option<u64>,
+    b: Option<u64>,
+    /// The item Remove acts on.
+    selected: Option<u64>,
+    adding: bool,
+    draft: String,
     recent: Vec<RecentTraffic>,
     recent_loaded: bool,
-    loading_side: Option<Side>,
-    computed: ComputedDiff,
+    recent_error: Option<String>,
+    loading_exchange: bool,
+    /// The diff of A and B, and the line rows the text modes lay side by side.
+    computed: Option<ComputedDiff>,
+    /// The line diff in order (Unified), and its rows paired up (Side by side).
+    lines: Rc<[DiffLine]>,
+    rows: Rc<[SideBySideRow]>,
+    /// The item list's share of the body, beside the diff (over it when the pane is narrow).
+    split: ui::SplitState,
 }
 
 impl Default for State {
     fn default() -> Self {
-        let left = DEFAULT_LEFT.to_string();
-        let right = DEFAULT_RIGHT.to_string();
-        let computed = ComputedDiff::Lines(compute_text_diff(&left, &right, false));
-        Self {
+        let mut s = Self {
             mode: DiffMode::Lines,
             layout: LineLayout::Unified,
             ignore_whitespace: false,
             open: None,
-            left,
-            right,
+            items: Vec::new(),
+            next_id: 1,
+            a: None,
+            b: None,
+            selected: None,
+            adding: false,
+            draft: String::new(),
             recent: Vec::new(),
             recent_loaded: false,
-            loading_side: None,
-            computed,
-        }
+            recent_error: None,
+            loading_exchange: false,
+            computed: None,
+            lines: Rc::from([]),
+            rows: Rc::from([]),
+            split: ui::SplitState::default(),
+        };
+        s.add("Example", DEFAULT_LEFT.to_string());
+        s.add("Example", DEFAULT_RIGHT.to_string());
+        s
     }
 }
 
 impl State {
+    fn item(&self, id: Option<u64>) -> Option<&ComparerItem> {
+        let id = id?;
+        self.items.iter().find(|i| i.id == id)
+    }
+
+    /// Add `text` as a new item. It fills A, then B; once both are taken, B moves to A and
+    /// the new item becomes B, so the newest two are compared.
+    fn add(&mut self, source: &str, text: String) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.push(ComparerItem {
+            id,
+            source: source.to_string(),
+            text,
+        });
+        match (self.a, self.b) {
+            (None, _) => self.a = Some(id),
+            (Some(_), None) => self.b = Some(id),
+            (Some(_), Some(b)) => {
+                self.a = Some(b);
+                self.b = Some(id);
+            }
+        }
+        self.selected = Some(id);
+        self.recompute();
+        id
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.items.retain(|i| i.id != id);
+        for slot in [&mut self.a, &mut self.b, &mut self.selected] {
+            if *slot == Some(id) {
+                *slot = None;
+            }
+        }
+        self.recompute();
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.a = None;
+        self.b = None;
+        self.selected = None;
+        self.recompute();
+    }
+
+    /// Mark `id` as A (`b` false) or B. An item is never both: taking the other's mark swaps.
+    fn mark(&mut self, id: u64, b: bool) {
+        let (this, other) = if b {
+            (&mut self.b, &mut self.a)
+        } else {
+            (&mut self.a, &mut self.b)
+        };
+        if *other == Some(id) {
+            *other = *this;
+        }
+        *this = Some(id);
+        self.recompute();
+    }
+
+    fn swap(&mut self) {
+        std::mem::swap(&mut self.a, &mut self.b);
+        self.recompute();
+    }
+
     fn recompute(&mut self) {
-        self.computed = compute_diff(self.mode, &self.left, &self.right, self.ignore_whitespace);
+        let pair = self.item(self.a).zip(self.item(self.b));
+        let Some((a, b)) = pair else {
+            self.computed = None;
+            self.lines = Rc::from([]);
+            self.rows = Rc::from([]);
+            return;
+        };
+        let (lines, rows): (Rc<[DiffLine]>, Rc<[SideBySideRow]>) = if self.mode == DiffMode::Bytes {
+            (Rc::from([]), Rc::from([]))
+        } else {
+            let diff = compute_text_diff(&a.text, &b.text, self.ignore_whitespace);
+            let rows = Rc::from(build_side_by_side_rows(&diff.lines));
+            (Rc::from(diff.lines), rows)
+        };
+        let computed = compute_diff(self.mode, &a.text, &b.text, self.ignore_whitespace);
+        self.lines = lines;
+        self.rows = rows;
+        self.computed = Some(computed);
     }
 }
 
@@ -282,7 +401,7 @@ pub fn summarize_diff(diff: &ComputedDiff) -> DiffSummary {
                 unchanged: d.equal_bytes,
                 left_bytes: d.left_len,
                 right_bytes: d.right_len,
-                unit: "B",
+                unit: "bytes",
                 truncated: d.truncated,
                 coarse: d.coarse,
             }
@@ -317,14 +436,6 @@ pub fn byte_change_masks(
     (left, right)
 }
 
-fn line_count(text: &str) -> usize {
-    if text.is_empty() {
-        0
-    } else {
-        text.lines().count()
-    }
-}
-
 fn byte_hex(b: u8) -> String {
     let mut s = String::with_capacity(3);
     s.push(char::from(HEX_DIGITS[usize::from(b >> 4)]));
@@ -333,12 +444,34 @@ fn byte_hex(b: u8) -> String {
     s
 }
 
+/// An item's first line, as the list shows it.
+fn first_line(text: &str) -> &str {
+    text.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
+}
+
 // ---- Actions ------------------------------------------------------------------------------
+
+/// Load one part of `msg` into this tool and show it (`panes::message::send`): the part's text
+/// becomes a new item, marked as the A or B it fills.
+pub fn receive(app: &mut App, act: &mut Act, msg: &Message, part: Part) {
+    let (text, what) = match part {
+        Part::Request => (msg.request.clone(), "request"),
+        Part::Response => (msg.response.clone().unwrap_or_default(), "response"),
+    };
+    let source = if msg.source.is_empty() {
+        what.to_string()
+    } else {
+        format!("{} {what}", msg.source)
+    };
+    app.comparer.add(&source, text);
+    app.open_pane(act, Pane::Comparer);
+}
 
 fn refresh_recent_traffic(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
     };
+    app.comparer.recent_error = None;
     let fut = host.query_traffic(
         TrafficQueryFilter::default(),
         false,
@@ -350,27 +483,31 @@ fn refresh_recent_traffic(app: &mut App) {
     );
     app.spawn(fut, |app, _, result| {
         app.comparer.recent_loaded = true;
-        if let Ok(res) = result {
-            app.comparer.recent = res
-                .rows
-                .into_iter()
-                .map(|r| {
-                    let rec = r.record;
-                    let short_path: String = rec.path.chars().take(36).collect();
-                    RecentTraffic {
-                        id: rec.id,
-                        label: format!(
-                            "#{} {} {} ({})",
-                            rec.id, rec.method, short_path, rec.status_code
-                        ),
-                    }
-                })
-                .collect();
+        match result {
+            Ok(res) => {
+                app.comparer.recent = res
+                    .rows
+                    .into_iter()
+                    .map(|r| {
+                        let rec = r.record;
+                        let short_path: String = rec.path.chars().take(36).collect();
+                        RecentTraffic {
+                            id: rec.id,
+                            label: format!(
+                                "#{} {} {} ({})",
+                                rec.id, rec.method, short_path, rec.status_code
+                            ),
+                        }
+                    })
+                    .collect();
+            }
+            Err(err) => app.comparer.recent_error = Some(err.to_string()),
         }
     });
 }
 
-fn load_traffic_into(app: &mut App, side: Side, index: usize) {
+fn add_exchange(app: &mut App, index: usize) {
+    app.comparer.open = None;
     let Some(entry) = app.comparer.recent.get(index) else {
         return;
     };
@@ -378,35 +515,32 @@ fn load_traffic_into(app: &mut App, side: Side, index: usize) {
     let Some(host) = app.host.clone() else {
         return;
     };
-    app.comparer.loading_side = Some(side);
+    app.comparer.loading_exchange = true;
     app.spawn(host.traffic_detail(id), move |app, _, result| {
-        app.comparer.loading_side = None;
+        app.comparer.loading_exchange = false;
         match result {
             Ok(detail) => {
-                let payload = if !detail.response_text.is_empty() {
-                    detail.response_text
+                let (payload, what) = if detail.response_text.is_empty() {
+                    (detail.request_text, "request")
                 } else {
-                    detail.request_text
+                    (detail.response_text, "response")
                 };
-                match side {
-                    Side::Left => app.comparer.left = payload,
-                    Side::Right => app.comparer.right = payload,
-                }
-                app.comparer.recompute();
-                app.toast(
-                    Tone::Neutral,
-                    format!(
-                        "Loaded exchange #{id} into {} side.",
-                        match side {
-                            Side::Left => "left",
-                            Side::Right => "right",
-                        }
-                    ),
-                );
+                app.comparer.add(&format!("#{id} {what}"), payload);
+                app.comparer.adding = false;
             }
             Err(err) => app.toast(Tone::Danger, format!("Could not load #{id}: {err}")),
         }
     });
+}
+
+fn add_draft(app: &mut App) {
+    let c = &mut app.comparer;
+    if c.draft.is_empty() {
+        return;
+    }
+    let text = std::mem::take(&mut c.draft);
+    c.add("Pasted", text);
+    c.adding = false;
 }
 
 fn set_mode(app: &mut App, mode: DiffMode) {
@@ -415,20 +549,20 @@ fn set_mode(app: &mut App, mode: DiffMode) {
     app.comparer.recompute();
 }
 
+fn set_layout(app: &mut App, layout: LineLayout) {
+    app.comparer.layout = layout;
+    app.comparer.open = None;
+}
+
 fn toggle_ignore_whitespace(app: &mut App) {
     app.comparer.ignore_whitespace = !app.comparer.ignore_whitespace;
     app.comparer.recompute();
 }
 
-fn swap_sides(app: &mut App) {
-    std::mem::swap(&mut app.comparer.left, &mut app.comparer.right);
-    app.comparer.recompute();
-}
-
-fn clear_sides(app: &mut App) {
-    app.comparer.left.clear();
-    app.comparer.right.clear();
-    app.comparer.recompute();
+fn remove_selected(app: &mut App) {
+    if let Some(id) = app.comparer.selected {
+        app.comparer.remove(id);
+    }
 }
 
 // ---- Sizing helpers -----------------------------------------------------------------------
@@ -438,30 +572,69 @@ fn button_w(tk: &Tokens, label: &str, icon: bool) -> f32 {
     ui::text_w(tk.text.body.size, label) + 2.0 * space::MD + glyph
 }
 
-/// How wide a `ui::select` showing `label` and `options` is: its longest words and chevron, up
-/// to the select's `max_w`.
-fn select_w<'a>(tk: &Tokens, options: impl IntoIterator<Item = &'a str>, max_w: f32) -> f32 {
-    let longest = options
-        .into_iter()
-        .map(|o| ui::text_w(tk.text.label.size, o))
-        .fold(0.0, f32::max);
-    (longest + space::LG + space::XXL).min(max_w)
-}
-
 fn segments_w(tk: &Tokens, labels: &[&str]) -> f32 {
     labels.iter().map(|l| button_w(tk, l, false)).sum::<f32>()
 }
 
-fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
-    move |s: &mut App, open: bool| s.comparer.open = open.then_some(which)
+// ---- View ---------------------------------------------------------------------------------
+
+/// The header's sub-tabs (`panes::subtabs`): Comparer is one view.
+pub fn subtabs(_app: &App) -> Vec<super::SubTab> {
+    Vec::new()
 }
 
-// ---- View ---------------------------------------------------------------------------------
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(_app: &mut App, _index: usize) {}
+
+/// The island header's actions (`panes::header_actions`): the diff runs as items change, so
+/// there is nothing to start.
+pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
+    Vec::new()
+}
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let width = app.pane_width(cx, Pane::Comparer);
     let size = Size::of(width);
+    let c = &app.comparer;
+
+    let body = if c.items.is_empty() && !c.loading_exchange {
+        ui::empty_state(
+            cx,
+            "comparer-empty",
+            "No items to compare",
+            Some(
+                "Send a request or response here from any message's menu, or press Add to paste text or pick a recent exchange.",
+            ),
+            None,
+        )
+    } else {
+        // The item list beside the diff; over it when the pane is narrow.
+        let split = ui::split(
+            "comparer-split",
+            "Resize item list",
+            &c.split,
+            (width, app.below_toolbar(cx, Pane::Comparer)),
+        );
+        let split = if size == Size::Compact {
+            split
+                .axis(ui::Axis::Vertical)
+                .initial_px(LIST_H)
+                .min(96.0, 160.0)
+                .max_first(360.0)
+        } else {
+            split.initial_px(LIST_W).min(220.0, 320.0).max_first(560.0)
+        }
+        .bounds(0.05, 0.95);
+        let diff_w = split.layout().second.0;
+        split
+            .build(cx, item_list(app, cx), diff_region(app, cx, diff_w), |s| {
+                &mut s.comparer.split
+            })
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+    };
 
     col()
         .key("comparer-pane")
@@ -469,23 +642,19 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .h_full()
         .child(toolbar(app, width, size, cx))
         .child(ui::divider(t))
-        .child(inputs_section(app, size, cx))
-        .child(ui::divider(t))
-        .child(diff_output_section(app, size, cx))
+        .child(body)
 }
 
 fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+    let tk = Tokens::of(cx.theme());
     let c = &app.comparer;
 
-    const MODES: [&str; 3] = ["Words", "Lines", "Bytes"];
     let mode_idx = match c.mode {
         DiffMode::Words => 0,
         DiffMode::Lines => 1,
         DiffMode::Bytes => 2,
     };
-    let mode_seg = ui::segmented("comparer-mode", "Diff mode", MODES)
+    let mode_seg = ui::segmented("comparer-mode", "Compare by", MODES)
         .selected(Some(mode_idx))
         .on_select(|s: &mut App, _, i| {
             set_mode(
@@ -497,7 +666,9 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
                 },
             );
         })
-        .fold(size, c.open == Some(Open::Mode), opener(Open::Mode))
+        .fold(size, c.open == Some(Open::Mode), |s: &mut App, open| {
+            s.comparer.open = open.then_some(Open::Mode);
+        })
         .build(cx);
     let mode_w = if size == Size::Compact {
         button_w(&tk, MODES[mode_idx], true)
@@ -505,310 +676,396 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
         segments_w(&tk, &MODES)
     };
 
-    let mut tb = ui::toolbar("comparer-toolbar", width).start(Item::new(mode_seg, mode_w));
+    let adding = c.adding;
+    let add_btn = ui::button(cx, "comparer-add", "Add", Kind::Quiet)
+        .icon(Builtin::Plus)
+        .on_press(move |s: &mut App, _| {
+            s.comparer.adding = !adding;
+            s.comparer.open = None;
+        })
+        .build(cx)
+        .children(adding.then(|| add_panel(app, cx)));
 
-    if c.mode == DiffMode::Lines {
-        const LAYOUTS: [&str; 2] = ["Unified", "Side by side"];
-        let lay_idx = usize::from(c.layout == LineLayout::SideBySide);
-        let lay_seg = ui::segmented("comparer-layout", "Line diff layout", LAYOUTS)
-            .selected(Some(lay_idx))
-            .on_select(|s: &mut App, _, i| {
-                s.comparer.layout = if i == 1 {
+    let can_swap = c.a.is_some() || c.b.is_some();
+    let swap_btn = ui::button(cx, "comparer-swap", "Swap A and B", Kind::Ghost)
+        .disabled(!can_swap)
+        .on_press(|s: &mut App, _| s.comparer.swap())
+        .build(cx);
+
+    let remove_btn = ui::icon_button(cx, "comparer-remove", "Remove item", Builtin::Trash)
+        .disabled(c.selected.is_none())
+        .on_press(|s: &mut App, _| remove_selected(s))
+        .build(cx)
+        .tooltip("Remove item");
+
+    let side = c.layout == LineLayout::SideBySide;
+    let layout_seg = ui::segmented("comparer-layout", "Layout", LAYOUTS)
+        .selected(Some(usize::from(side)))
+        .on_select(|s: &mut App, _, i| {
+            set_layout(
+                s,
+                if i == 1 {
                     LineLayout::SideBySide
                 } else {
                     LineLayout::Unified
-                };
-                s.comparer.open = None;
-            })
-            .fold(size, c.open == Some(Open::Layout), opener(Open::Layout))
-            .build(cx);
-        let lay_w = if size == Size::Compact {
-            button_w(&tk, LAYOUTS[lay_idx], true)
-        } else {
-            segments_w(&tk, &LAYOUTS)
-        };
-        let lay_menu = vec![
-            MenuOption::new("Unified")
-                .checked(c.layout == LineLayout::Unified)
-                .on_press(|s: &mut App, _| s.comparer.layout = LineLayout::Unified),
-            MenuOption::new("Side by side")
-                .checked(c.layout == LineLayout::SideBySide)
-                .on_press(|s: &mut App, _| s.comparer.layout = LineLayout::SideBySide),
-        ];
-        tb = tb
-            .start(Item::new(lay_seg, lay_w).fold(5, MenuOption::new("Layout").submenu(lay_menu)));
-    }
-
-    if c.mode != DiffMode::Bytes {
-        let ws_chip = ui::chip_toggle(
-            cx,
-            "comparer-ignore-ws",
-            "Ignore whitespace",
-            c.ignore_whitespace,
-        )
-        .on_change(|s: &mut App, _, _| toggle_ignore_whitespace(s))
+                },
+            );
+        })
         .build(cx);
-        tb = tb.start(
-            Item::new(ws_chip, button_w(&tk, "Ignore whitespace", false)).fold(
-                4,
-                MenuOption::new("Ignore whitespace")
-                    .checked(c.ignore_whitespace)
-                    .on_press(|s: &mut App, _| toggle_ignore_whitespace(s)),
+
+    let mut bar = ui::toolbar("comparer-toolbar", width);
+    // Bytes has its own hex layout; the choice is for the text modes.
+    if c.mode != DiffMode::Bytes {
+        bar = bar.end(
+            Item::new(layout_seg, segments_w(&tk, &LAYOUTS)).fold(
+                2,
+                MenuOption::new("Side by side")
+                    .checked(side)
+                    .on_press(move |s: &mut App, _| {
+                        set_layout(
+                            s,
+                            if side {
+                                LineLayout::Unified
+                            } else {
+                                LineLayout::SideBySide
+                            },
+                        );
+                    }),
             ),
         );
     }
-
-    const LOAD_MAX_W: f32 = 190.0;
-    let recent_labels: Vec<String> = c.recent.iter().map(|r| r.label.clone()).collect();
-    let recent_w = |label: &str| {
-        select_w(
-            &tk,
-            std::iter::once(label).chain(recent_labels.iter().map(String::as_str)),
-            LOAD_MAX_W,
+    bar.start(Item::new(mode_seg, mode_w))
+        .start(Item::new(add_btn, button_w(&tk, "Add", true)))
+        .start(
+            Item::new(swap_btn, button_w(&tk, "Swap A and B", false)).fold(
+                1,
+                MenuOption::new("Swap A and B")
+                    .disabled(!can_swap)
+                    .on_press(|s: &mut App, _| s.comparer.swap()),
+            ),
         )
-    };
-    let left_select = ui::select("comparer-load-left", "Load Left…")
-        .options(recent_labels.iter().cloned())
-        .open(c.open == Some(Open::LoadLeft))
-        .on_open(opener(Open::LoadLeft))
-        .on_choose(|s: &mut App, i| load_traffic_into(s, Side::Left, i))
-        .max_w(LOAD_MAX_W)
-        .build(cx);
-    let left_menu: Vec<MenuOption<App>> = c
-        .recent
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            MenuOption::new(r.label.clone())
-                .on_press(move |s: &mut App, _| load_traffic_into(s, Side::Left, i))
-        })
-        .collect();
-    tb = tb.start(
-        Item::new(left_select, recent_w("Load Left…")).fold(
-            2,
-            MenuOption::new("Load traffic into Left")
-                .disabled(left_menu.is_empty())
-                .submenu(left_menu),
-        ),
-    );
-
-    let right_select = ui::select("comparer-load-right", "Load Right…")
-        .options(recent_labels.iter().cloned())
-        .open(c.open == Some(Open::LoadRight))
-        .on_open(opener(Open::LoadRight))
-        .on_choose(|s: &mut App, i| load_traffic_into(s, Side::Right, i))
-        .max_w(LOAD_MAX_W)
-        .build(cx);
-    let right_menu: Vec<MenuOption<App>> = c
-        .recent
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            MenuOption::new(r.label.clone())
-                .on_press(move |s: &mut App, _| load_traffic_into(s, Side::Right, i))
-        })
-        .collect();
-    tb = tb.start(
-        Item::new(right_select, recent_w("Load Right…")).fold(
-            1,
-            MenuOption::new("Load traffic into Right")
-                .disabled(right_menu.is_empty())
-                .submenu(right_menu),
-        ),
-    );
-
-    let refresh_btn = ui::icon_button(
-        cx,
-        "comparer-refresh-traffic",
-        "Refresh recent traffic",
-        Builtin::Refresh,
-    )
-    .on_press(|s: &mut App, _| refresh_recent_traffic(s))
-    .build(cx);
-    tb = tb.end(
-        Item::new(refresh_btn, tk.control_h).fold(
-            0,
+        .end(Item::new(remove_btn, tk.control_h))
+        .more(
+            MenuOption::new("Ignore whitespace")
+                .checked(c.ignore_whitespace)
+                .disabled(c.mode == DiffMode::Bytes)
+                .on_press(|s: &mut App, _| toggle_ignore_whitespace(s)),
+        )
+        .more(
             MenuOption::new("Refresh recent traffic")
+                .icon(Builtin::Refresh)
                 .on_press(|s: &mut App, _| refresh_recent_traffic(s)),
-        ),
-    );
-
-    let swap_btn = ui::button(cx, "comparer-swap", "Swap", Kind::Quiet)
-        .on_press(|s: &mut App, _| swap_sides(s))
-        .build(cx);
-    tb = tb.end(Item::new(swap_btn, button_w(&tk, "Swap", false)).fold(
-        6,
-        MenuOption::new("Swap sides").on_press(|s: &mut App, _| swap_sides(s)),
-    ));
-
-    let clear_btn = ui::button(cx, "comparer-clear", "Clear", Kind::Ghost)
-        .icon(Builtin::Trash)
-        .disabled(c.left.is_empty() && c.right.is_empty())
-        .on_press(|s: &mut App, _| clear_sides(s))
-        .build(cx);
-    tb = tb.end(
-        Item::new(clear_btn, button_w(&tk, "Clear", true)).fold(
-            3,
-            MenuOption::new("Clear both sides")
-                .disabled(c.left.is_empty() && c.right.is_empty())
-                .on_press(|s: &mut App, _| clear_sides(s)),
-        ),
-    );
-
-    tb.build(app, cx)
+        )
+        .more(
+            MenuOption::new("Clear all items")
+                .icon(Builtin::Trash)
+                .disabled(c.items.is_empty())
+                .on_press(|s: &mut App, _| s.comparer.clear()),
+        )
+        .build(app, cx)
 }
 
-fn inputs_section(app: &App, size: Size, cx: &Cx) -> El<App> {
+/// The Add panel: paste a text, or pick a recent exchange.
+fn add_panel(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let c = &app.comparer;
 
-    let meta = |side: Side, text: &str| {
-        if c.loading_side == Some(side) {
-            ui::tag(cx, "Loading…", Tone::Accent)
-        } else {
-            ui::tag(
-                cx,
-                format!("{} B · {} lines", text.len(), line_count(text)),
-                Tone::Neutral,
-            )
-        }
-    };
-    let editor_h = if size == Size::Compact { 96.0 } else { 128.0 };
+    let paste = form::field(
+        cx,
+        "comparer-add-text-field",
+        "Text",
+        ui::text_area("comparer-add-text", "Text to add", &c.draft)
+            .placeholder("Paste a request, a response or any text")
+            .mono()
+            .height(120.0)
+            .on_change(|s: &mut App, _, v: String| s.comparer.draft = v)
+            .build(cx),
+    );
+    let add_text = row().w_full().child(el().grow(1.0)).child(
+        ui::button(cx, "comparer-add-text-save", "Add item", Kind::Primary)
+            .disabled(c.draft.is_empty())
+            .on_press(|s: &mut App, _| add_draft(s))
+            .build(cx),
+    );
 
-    let left_box = col()
-        .key("comparer-left-box")
-        .w_full()
-        .child(ui::section_header(
-            cx,
-            "comparer-left-head",
-            "Left",
-            [meta(Side::Left, &c.left)],
-        ))
-        .child(
-            text_area("comparer-left-input")
-                .label("Comparer left input")
-                .value(&c.left)
-                .placeholder("Paste left text or pick a recent exchange…")
-                .family(Family::Mono)
-                .font_size(ui::text::data_size(t))
-                .color(t.colors.text_body)
-                .spellcheck(false)
-                .on_change(|s: &mut App, _, v: &str| {
-                    s.comparer.left = v.to_string();
-                    s.comparer.recompute();
-                })
-                .w_full()
-                .h(editor_h)
-                .pad_xy(tk.inset, tk.block)
-                .fill(ui::color::well(t)),
-        );
-
-    let right_box = col()
-        .key("comparer-right-box")
-        .w_full()
-        .child(ui::section_header(
-            cx,
-            "comparer-right-head",
-            "Right",
-            [meta(Side::Right, &c.right)],
-        ))
-        .child(
-            text_area("comparer-right-input")
-                .label("Comparer right input")
-                .value(&c.right)
-                .placeholder("Paste right text or pick a recent exchange…")
-                .family(Family::Mono)
-                .font_size(ui::text::data_size(t))
-                .color(t.colors.text_body)
-                .spellcheck(false)
-                .on_change(|s: &mut App, _, v: &str| {
-                    s.comparer.right = v.to_string();
-                    s.comparer.recompute();
-                })
-                .w_full()
-                .h(editor_h)
-                .pad_xy(tk.inset, tk.block)
-                .fill(ui::color::well(t)),
-        );
-
-    if size == Size::Compact {
-        col()
-            .key("comparer-inputs")
-            .w_full()
-            .shrink(0.0)
-            .child(left_box)
-            .child(ui::divider(t))
-            .child(right_box)
-    } else {
+    let recent: El<App> = if let Some(err) = &c.recent_error {
         row()
-            .key("comparer-inputs")
+            .key("comparer-add-recent-error")
             .w_full()
-            .shrink(0.0)
-            .child(left_box.w(0.0).grow(1.0))
-            .child(ui::vdivider(t))
-            .child(right_box.w(0.0).grow(1.0))
-    }
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                ui::text::label(t, format!("Recent traffic did not load: {err}"))
+                    .color(t.colors.danger)
+                    .w(0.0)
+                    .grow(1.0),
+            )
+            .child(
+                ui::button(cx, "comparer-add-recent-retry", "Retry", Kind::Quiet)
+                    .on_press(|s: &mut App, _| refresh_recent_traffic(s))
+                    .build(cx),
+            )
+    } else if !c.recent_loaded && app.host.is_some() {
+        ui::text::label(t, "Loading recent traffic…").color(t.colors.text_muted)
+    } else if c.recent.is_empty() {
+        ui::text::label(
+            t,
+            "No traffic recorded yet. Browse through the proxy to add some.",
+        )
+        .color(t.colors.text_muted)
+    } else {
+        // Pressing an exchange adds it: a list, not a select, since nothing stays chosen.
+        let mut list = col()
+            .key("comparer-add-recent")
+            .w_full()
+            .max_h(RECENT_MAX_H)
+            .fade_scroll_y(cx, "comparer-add-recent-scroll", ui::Surface::Raised);
+        for (i, r) in c.recent.iter().enumerate() {
+            list = list.child(
+                row()
+                    .key(format!("comparer-add-recent-{i}"))
+                    .role(Role::Button)
+                    .label(format!("Add {}", r.label))
+                    .w_full()
+                    .h(tk.row_h)
+                    .align(Align::Center)
+                    .radius(t.radii.small)
+                    .hover_fill(ui::color::hover(t))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut App| add_exchange(s, i))
+                    .child(
+                        ui::text::data(t, r.label.clone())
+                            .max_lines(1)
+                            .tooltip(r.label.clone())
+                            .w(0.0)
+                            .min_w(0.0)
+                            .grow(1.0),
+                    ),
+            );
+        }
+        list
+    };
+    let recent = form::field(cx, "comparer-add-recent-field", "Recent exchange", recent);
+
+    ui::popover_panel("comparer-add-panel", "comparer-add", "Add item")
+        .width(ADD_PANEL_W)
+        .child(paste)
+        .child(add_text)
+        .child(recent)
+        .on_close(|s: &mut App, _| {
+            s.comparer.adding = false;
+            s.comparer.open = None;
+        })
+        .build(cx)
 }
 
-fn diff_output_section(app: &App, size: Size, cx: &Cx) -> El<App> {
+/// The items, one row each: its A and B marks, length, source and first line.
+fn item_list(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let ink = grid::Ink::of(t);
+    let c = &app.comparer;
+    // The first mark column holds the region's inset before its glyph.
+    let a_w = ink.inset + MARK_W + ink.pad;
+    let b_w = MARK_W + 2.0 * ink.pad;
+    let len_w = 64.0;
+    let src_w = 96.0;
+
+    let head = row()
+        .role(Role::Row)
+        .w_full()
+        .h(ink.row_h)
+        .align(Align::Center)
+        .child(grid::header_cell(&ink, 0, a_w, "A", false))
+        .child(grid::header_cell(&ink, 1, b_w, "B", false))
+        .child(grid::header_cell(&ink, 2, len_w, "Length", true))
+        .child(grid::header_cell(&ink, 3, src_w, "Source", false))
+        .child(
+            grid::header_cell(&ink, 4, 0.0, "Data", false)
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            el().absolute()
+                .left(0.0)
+                .right(0.0)
+                .bottom(0.0)
+                .h(1.0)
+                .fill(ink.line),
+        );
+
+    let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
+        cx,
+        "comparer-items-scroll",
+        ui::Surface::Island,
+    );
+    for (n, item) in c.items.iter().enumerate() {
+        let id = item.id;
+        let is_a = c.a == Some(id);
+        let is_b = c.b == Some(id);
+        let mark = |b: bool, on: bool, d: usize, w: f32| {
+            let letter = if b { "B" } else { "A" };
+            let name = format!("Use item {} as {letter}", n + 1);
+            let toggle = row()
+                .key(format!(
+                    "comparer-item-{id}-{}",
+                    letter.to_ascii_lowercase()
+                ))
+                .role(Role::Button)
+                .label(name.clone())
+                .selected(on)
+                .w(MARK_W)
+                .h(tk.control_h)
+                .align(Align::Center)
+                .cursor(Cursor::Pointer)
+                .tooltip(name)
+                .on_press(move |s: &mut App| s.comparer.mark(id, b))
+                .child(
+                    grid::data(&ink, if on { letter } else { "" }, t.colors.accent)
+                        .a11y_hidden(true),
+                );
+            grid::cell(&ink, d, w, Some(toggle))
+        };
+        let line = first_line(&item.text);
+        let cells = vec![
+            mark(false, is_a, 0, a_w),
+            mark(true, is_b, 1, b_w),
+            grid::cell(
+                &ink,
+                2,
+                len_w,
+                Some(
+                    grid::data(&ink, item.text.len().to_string(), ink.muted)
+                        .text_align(weft::TextAlign::End),
+                ),
+            ),
+            grid::cell(
+                &ink,
+                3,
+                src_w,
+                Some(grid::data(&ink, item.source.clone(), ink.muted).tooltip(item.source.clone())),
+            ),
+            grid::cell(
+                &ink,
+                4,
+                0.0,
+                Some(grid::data(&ink, line, ink.body).tooltip(line)),
+            )
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0),
+        ];
+
+        rows = rows.child(
+            grid::row_of(&ink, c.selected == Some(id), None, 0.0, cells)
+                .key(format!("comparer-item-{id}"))
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut App| s.comparer.selected = Some(id)),
+        );
+    }
+    if c.loading_exchange {
+        rows = rows.child(
+            row()
+                .key("comparer-items-loading")
+                .w_full()
+                .h(ink.row_h)
+                .pad_xy(tk.inset, 0.0)
+                .align(Align::Center)
+                .child(ui::text::label(t, "Loading exchange…").color(t.colors.text_muted)),
+        );
+    }
+
+    col()
+        .key("comparer-items")
+        .w_full()
+        .h_full()
+        .child(head)
+        .child(rows)
+}
+
+fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let c = &app.comparer;
 
-    if c.left.is_empty() && c.right.is_empty() {
+    let (Some(a), Some(b), Some(computed)) = (c.item(c.a), c.item(c.b), c.computed.as_ref()) else {
         return ui::empty_state(
             cx,
-            "comparer-empty",
-            "Nothing to compare",
-            Some("Paste two payloads above or load recent exchanges from the toolbar."),
+            "comparer-pick",
+            "Pick two items",
+            Some("Mark one item A and another B in the list to compare them."),
             None,
         );
-    }
+    };
 
-    let summary = summarize_diff(&c.computed);
-    let summary_bar = wrap_row()
-        .key("comparer-summary")
+    let summary = summarize_diff(computed);
+    let index_of = |id: u64| c.items.iter().position(|i| i.id == id).map_or(0, |p| p + 1);
+    let legend_part = |sign: &str, color: weft::Color, words: String| {
+        row()
+            .gap(space::XS)
+            .align(Align::Center)
+            .shrink(0.0)
+            .child(ui::text::data(t, sign).color(color))
+            .child(ui::text::label(t, words))
+    };
+    let legend = row()
+        .key("comparer-legend")
         .w_full()
         .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
-        .gap(tk.gap)
+        .h(tk.control_h + 2.0 * space::XS)
+        .pad_xy(tk.inset, 0.0)
+        .gap(tk.block)
         .align(Align::Center)
-        .child(ui::tag(
-            cx,
-            format!("+{} added", summary.added),
-            Tone::Success,
+        .child(
+            ui::text::label(
+                t,
+                format!("A is item {}, B is item {}", index_of(a.id), index_of(b.id)),
+            )
+            .color(t.colors.text_muted)
+            .max_lines(1)
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .child(legend_part(
+            "-",
+            t.colors.danger,
+            format!("{} removed", summary.removed),
         ))
-        .child(ui::tag(
-            cx,
-            format!("-{} removed", summary.removed),
-            Tone::Danger,
+        .child(legend_part(
+            "+",
+            t.colors.success,
+            format!("{} added", summary.added),
         ))
-        .child(ui::tag(
-            cx,
-            format!("~{} changed", summary.changed),
-            if summary.changed > 0 {
-                Tone::Warning
-            } else {
-                Tone::Neutral
-            },
+        .child(legend_part(
+            "~",
+            t.colors.warning,
+            format!("{} changed", summary.changed),
         ))
-        .child(ui::tag(
-            cx,
-            format!("{} unchanged {}", summary.unchanged, summary.unit),
-            Tone::Neutral,
-        ))
-        .child(ui::text::data_muted(
-            t,
-            format!("{} B vs {} B", summary.left_bytes, summary.right_bytes),
-        ));
+        .child(
+            ui::text::label(
+                t,
+                format!(
+                    "{} {} same",
+                    summary.unchanged,
+                    if summary.unchanged == 1 {
+                        summary.unit.trim_end_matches('s')
+                    } else {
+                        summary.unit
+                    }
+                ),
+            )
+            .color(t.colors.text_muted)
+            .shrink(0.0),
+        );
 
     let mut out = col()
         .key("comparer-diff-area")
         .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(summary_bar)
+        .h_full()
+        .child(legend)
         .child(ui::divider(t));
 
     if summary.coarse || summary.truncated {
@@ -817,7 +1074,7 @@ fn diff_output_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             msg.push_str("Large diff fell back to coarse alignment. ");
         }
         if summary.truncated {
-            msg.push_str("Input exceeded per-mode diff cap and was truncated.");
+            msg.push_str("Input exceeded the diff limit and was cut.");
         }
         out = out.child(
             col()
@@ -831,43 +1088,52 @@ fn diff_output_section(app: &App, size: Size, cx: &Cx) -> El<App> {
         );
     }
 
-    let detail = match &c.computed {
-        ComputedDiff::Lines(diff) => match c.layout {
-            LineLayout::Unified => unified_lines_view(diff, cx),
-            LineLayout::SideBySide => side_by_side_lines_view(diff, size, cx),
-        },
-        ComputedDiff::Words(diff) => word_diff_view(diff, size, cx),
+    let body = match computed {
         ComputedDiff::Bytes(diff) => {
-            byte_diff_view(diff, c.left.as_bytes(), c.right.as_bytes(), size, cx)
+            byte_rows(diff, a.text.as_bytes(), b.text.as_bytes(), width, cx)
         }
+        _ => match c.layout {
+            LineLayout::Unified => unified_rows(&c.lines, c.mode == DiffMode::Words, cx),
+            LineLayout::SideBySide => {
+                line_rows(&c.rows, c.mode == DiffMode::Words, c.ignore_whitespace, cx)
+            }
+        },
     };
-
-    out.child(detail)
+    out.child(body)
 }
 
-fn unified_lines_view(diff: &DiffResult, cx: &Cx) -> El<App> {
+/// Text modes, Unified: the line diff in order, each line with its A and B numbers and a
+/// +/- gutter.
+fn unified_rows(lines: &[DiffLine], words: bool, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let add_bg = t.colors.success.with_alpha(0.14);
-    let rem_bg = t.colors.danger.with_alpha(0.14);
+    let alpha = if words { 0.08 } else { 0.14 };
+    let rem_bg = t.colors.danger.with_alpha(alpha);
+    let add_bg = t.colors.success.with_alpha(alpha);
 
     let mut list = col()
-        .key("comparer-unified-lines")
+        .key("comparer-diff")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .fill(ui::color::well(t));
+        .fade_scroll_y(cx, "comparer-diff-scroll", ui::Surface::Well)
+        .fill(ui::color::well(t))
+        .pad_xy(0.0, space::SM);
 
-    let shown = diff.lines.len().min(MAX_RENDERED_DIFF_LINES);
-    for (idx, ln) in diff.lines.iter().take(shown).enumerate() {
-        let (bg, marker, marker_color) = match ln.op {
-            DiffOp::Added => (Some(add_bg), "+", t.colors.success),
-            DiffOp::Removed => (Some(rem_bg), "-", t.colors.danger),
-            DiffOp::Equal => (None, " ", t.colors.text_muted),
+    let number = |n: Option<usize>| {
+        ui::text::figure(t, n.map_or_else(String::new, |n| n.to_string()))
+            .color(t.colors.text_muted)
+            .text_align(weft::TextAlign::End)
+            .w(36.0)
+            .shrink(0.0)
+    };
+    let shown = lines.len().min(MAX_RENDERED_DIFF_LINES);
+    for (idx, ln) in lines.iter().take(shown).enumerate() {
+        let (sign, color, fill) = match ln.op {
+            DiffOp::Removed => ("-", t.colors.danger, Some(rem_bg)),
+            DiffOp::Added => ("+", t.colors.success, Some(add_bg)),
+            DiffOp::Equal => (" ", t.colors.text_muted, None),
         };
-        let lnum = ln.left_line.map_or_else(String::new, |n| n.to_string());
-        let rnum = ln.right_line.map_or_else(String::new, |n| n.to_string());
         let mut r = row()
             .key(format!("comparer-u-line-{idx}"))
             .w_full()
@@ -876,153 +1142,182 @@ fn unified_lines_view(diff: &DiffResult, cx: &Cx) -> El<App> {
             .gap(space::SM)
             .align(Align::Start)
             .child(
-                ui::text::figure(t, lnum)
-                    .color(t.colors.text_muted)
-                    .w(36.0)
+                ui::text::data(t, sign)
+                    .color(color)
+                    .w(space::MD)
                     .shrink(0.0),
             )
-            .child(
-                ui::text::figure(t, rnum)
-                    .color(t.colors.text_muted)
-                    .w(36.0)
-                    .shrink(0.0),
-            )
-            .child(
-                ui::text::data(t, marker)
-                    .color(marker_color)
-                    .w(12.0)
-                    .shrink(0.0),
-            )
-            .child(
-                text(ln.text.clone())
-                    .family(Family::Mono)
-                    .font_size(ui::text::data_size(t))
-                    .line_height(tk.text.label.line)
-                    .color(t.colors.text_body)
-                    .wrap(true)
-                    .break_words(true)
-                    .selectable()
-                    .w(0.0)
-                    .grow(1.0),
-            );
-        if let Some(fill) = bg {
+            .child(number(ln.left_line))
+            .child(number(ln.right_line))
+            .child(mono_words(cx, ln.text.clone()).w(0.0).grow(1.0));
+        if let Some(fill) = fill {
             r = r.fill(fill);
         }
         list = list.child(r);
     }
-
-    if diff.lines.len() > shown {
+    if lines.len() > shown {
         list = list.child(
             row()
                 .w_full()
                 .pad_xy(tk.inset, space::SM)
                 .child(ui::text::caption(
                     t,
-                    format!("Showing first {shown} of {} diff lines.", diff.lines.len()),
+                    format!("Showing the first {shown} of {} lines.", lines.len()),
                 )),
         );
     }
     list
 }
 
-fn side_by_side_lines_view(diff: &DiffResult, size: Size, cx: &Cx) -> El<App> {
-    if size == Size::Compact {
-        return unified_lines_view(diff, cx);
-    }
+/// One side of a text row: its +/- gutter, line number and words.
+fn side_cell(
+    cx: &Cx,
+    sign: &str,
+    sign_color: weft::Color,
+    line: Option<usize>,
+    words: El<App>,
+    fill: Option<weft::Color>,
+) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let add_bg = t.colors.success.with_alpha(0.14);
-    let rem_bg = t.colors.danger.with_alpha(0.14);
-    let chg_bg = t.colors.warning.with_alpha(0.10);
-    let rows = build_side_by_side_rows(&diff.lines);
+    let mut cell = row()
+        .w(0.0)
+        .grow(1.0)
+        .pad_xy(tk.gap, space::XXS)
+        .pad_start(tk.inset)
+        .gap(space::SM)
+        .align(Align::Start)
+        .child(
+            ui::text::data(t, sign)
+                .color(sign_color)
+                .w(space::MD)
+                .shrink(0.0),
+        )
+        .child(
+            ui::text::figure(t, line.map_or_else(String::new, |n| n.to_string()))
+                .color(t.colors.text_muted)
+                .w(36.0)
+                .shrink(0.0),
+        )
+        .child(words.w(0.0).grow(1.0));
+    if let Some(fill) = fill {
+        cell = cell.fill(fill);
+    }
+    cell
+}
+
+fn mono_words(cx: &Cx, words: String) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    text(words)
+        .family(Family::Mono)
+        .font_size(ui::text::data_size(t))
+        .line_height(tk.text.label.line)
+        .color(t.colors.text_body)
+        .wrap(true)
+        .break_words(true)
+        .selectable()
+}
+
+/// The two lines' words, the ones that differ marked (Words mode on a changed pair).
+fn word_spans(cx: &Cx, left: &str, right: &str, ignore_ws: bool) -> (Vec<Span>, Vec<Span>) {
+    let t = cx.theme();
+    let size = ui::text::data_size(t);
+    let diff = compute_word_diff(left, right, ignore_ws);
+    let side = |skip: DiffOp, mark: DiffOp, tint: weft::Color| -> Vec<Span> {
+        diff.spans
+            .iter()
+            .filter(|s| s.op != skip)
+            .map(|s| {
+                let sp = span(s.text.clone())
+                    .mono()
+                    .size(size)
+                    .color(t.colors.text_body);
+                if s.op == mark {
+                    sp.background(tint)
+                } else {
+                    sp
+                }
+            })
+            .collect()
+    };
+    (
+        side(
+            DiffOp::Added,
+            DiffOp::Removed,
+            t.colors.danger.with_alpha(0.28),
+        ),
+        side(
+            DiffOp::Removed,
+            DiffOp::Added,
+            t.colors.success.with_alpha(0.28),
+        ),
+    )
+}
+
+/// Text modes: one row per line pair, A left and B right, in one scroll so both sides move
+/// together.
+fn line_rows(rows: &[SideBySideRow], words: bool, ignore_ws: bool, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let alpha = if words { 0.08 } else { 0.14 };
+    let rem_bg = t.colors.danger.with_alpha(alpha);
+    let add_bg = t.colors.success.with_alpha(alpha);
 
     let mut list = col()
-        .key("comparer-sbs-lines")
+        .key("comparer-diff")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .fill(ui::color::well(t));
+        .fade_scroll_y(cx, "comparer-diff-scroll", ui::Surface::Well)
+        .fill(ui::color::well(t))
+        .pad_xy(0.0, space::SM);
 
     let shown = rows.len().min(MAX_RENDERED_DIFF_LINES);
     for (idx, r) in rows.iter().take(shown).enumerate() {
-        let l_bg = match r.left_kind {
-            SideCellKind::Removed => Some(rem_bg),
-            SideCellKind::Empty if r.right_kind == SideCellKind::Added => Some(chg_bg),
-            _ => None,
-        };
-        let r_bg = match r.right_kind {
-            SideCellKind::Added => Some(add_bg),
-            SideCellKind::Empty if r.left_kind == SideCellKind::Removed => Some(chg_bg),
-            _ => None,
-        };
-        let lnum = r.left_line.map_or_else(String::new, |n| n.to_string());
-        let rnum = r.right_line.map_or_else(String::new, |n| n.to_string());
-
-        let mut left_cell = row()
-            .w(0.0)
-            .grow(1.0)
-            .pad_xy(tk.inset, space::XXS)
-            .gap(space::SM)
-            .align(Align::Start)
-            .child(
-                ui::text::figure(t, lnum)
-                    .color(t.colors.text_muted)
-                    .w(36.0)
-                    .shrink(0.0),
+        let paired = r.left_kind == SideCellKind::Removed && r.right_kind == SideCellKind::Added;
+        let (left_words, right_words) = if words && paired {
+            let (l, rr) = word_spans(cx, &r.left_text, &r.right_text, ignore_ws);
+            (
+                rich(l).wrap(true).break_words(true).selectable(),
+                rich(rr).wrap(true).break_words(true).selectable(),
             )
-            .child(
-                text(r.left_text.clone())
-                    .family(Family::Mono)
-                    .font_size(ui::text::data_size(t))
-                    .line_height(tk.text.label.line)
-                    .color(t.colors.text_body)
-                    .wrap(true)
-                    .break_words(true)
-                    .selectable()
-                    .w(0.0)
-                    .grow(1.0),
-            );
-        if let Some(fill) = l_bg {
-            left_cell = left_cell.fill(fill);
-        }
-
-        let mut right_cell = row()
-            .w(0.0)
-            .grow(1.0)
-            .pad_xy(tk.inset, space::XXS)
-            .gap(space::SM)
-            .align(Align::Start)
-            .child(
-                ui::text::figure(t, rnum)
-                    .color(t.colors.text_muted)
-                    .w(36.0)
-                    .shrink(0.0),
+        } else {
+            (
+                mono_words(cx, r.left_text.clone()),
+                mono_words(cx, r.right_text.clone()),
             )
-            .child(
-                text(r.right_text.clone())
-                    .family(Family::Mono)
-                    .font_size(ui::text::data_size(t))
-                    .line_height(tk.text.label.line)
-                    .color(t.colors.text_body)
-                    .wrap(true)
-                    .break_words(true)
-                    .selectable()
-                    .w(0.0)
-                    .grow(1.0),
-            );
-        if let Some(fill) = r_bg {
-            right_cell = right_cell.fill(fill);
-        }
-
+        };
+        let (l_sign, l_fill) = match r.left_kind {
+            SideCellKind::Removed => ("-", Some(rem_bg)),
+            _ => (" ", None),
+        };
+        let (r_sign, r_fill) = match r.right_kind {
+            SideCellKind::Added => ("+", Some(add_bg)),
+            _ => (" ", None),
+        };
         list = list.child(
             row()
-                .key(format!("comparer-sbs-row-{idx}"))
+                .key(format!("comparer-row-{idx}"))
                 .w_full()
                 .shrink(0.0)
-                .child(left_cell)
+                .child(side_cell(
+                    cx,
+                    l_sign,
+                    t.colors.danger,
+                    r.left_line,
+                    left_words,
+                    l_fill,
+                ))
                 .child(ui::vdivider(t))
-                .child(right_cell),
+                .child(side_cell(
+                    cx,
+                    r_sign,
+                    t.colors.success,
+                    r.right_line,
+                    right_words,
+                    r_fill,
+                )),
         );
     }
 
@@ -1033,162 +1328,115 @@ fn side_by_side_lines_view(diff: &DiffResult, size: Size, cx: &Cx) -> El<App> {
                 .pad_xy(tk.inset, space::SM)
                 .child(ui::text::caption(
                     t,
-                    format!("Showing first {shown} of {} diff rows.", rows.len()),
+                    format!("Showing the first {shown} of {} rows.", rows.len()),
                 )),
         );
     }
     list
 }
 
-fn word_diff_view(diff: &WordDiffResult, size: Size, cx: &Cx) -> El<App> {
+/// Bytes: hex rows, A's bytes left and B's right at the same offsets, changed bytes marked,
+/// then the changed ranges.
+fn byte_rows(diff: &ByteDiffResult, left: &[u8], right: &[u8], width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let font_sz = ui::text::data_size(t);
-    let rem_bg = t.colors.danger.with_alpha(0.22);
-    let add_bg = t.colors.success.with_alpha(0.22);
-
-    let left_spans: Vec<_> = diff
-        .spans
-        .iter()
-        .filter(|s| s.op != DiffOp::Added)
-        .map(|s| {
-            let mut sp = span(s.text.clone())
-                .mono()
-                .size(font_sz)
-                .color(t.colors.text_body);
-            if s.op == DiffOp::Removed {
-                sp = sp.background(rem_bg);
-            }
-            sp
-        })
-        .collect();
-
-    let right_spans: Vec<_> = diff
-        .spans
-        .iter()
-        .filter(|s| s.op != DiffOp::Removed)
-        .map(|s| {
-            let mut sp = span(s.text.clone())
-                .mono()
-                .size(font_sz)
-                .color(t.colors.text_body);
-            if s.op == DiffOp::Added {
-                sp = sp.background(add_bg);
-            }
-            sp
-        })
-        .collect();
-
-    let left_panel = col()
-        .key("comparer-word-left")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .fill(ui::color::well(t))
-        .child(
-            rich(left_spans)
-                .wrap(true)
-                .break_words(true)
-                .selectable()
-                .w_full(),
-        );
-
-    let right_panel = col()
-        .key("comparer-word-right")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .fill(ui::color::well(t))
-        .child(
-            rich(right_spans)
-                .wrap(true)
-                .break_words(true)
-                .selectable()
-                .w_full(),
-        );
-
-    if size == Size::Compact {
-        col()
-            .key("comparer-word-diff")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_panel)
-            .child(ui::divider(t))
-            .child(right_panel)
-    } else {
-        row()
-            .key("comparer-word-diff")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_panel.w(0.0).grow(1.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_panel.w(0.0).grow(1.0).h_full())
-    }
-}
-
-fn byte_diff_view(
-    diff: &ByteDiffResult,
-    left: &[u8],
-    right: &[u8],
-    size: Size,
-    cx: &Cx,
-) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let rem_bg = t.colors.danger.with_alpha(0.22);
-    let add_bg = t.colors.success.with_alpha(0.22);
+    let size = ui::text::data_size(t);
+    let rem_bg = t.colors.danger.with_alpha(0.28);
+    let add_bg = t.colors.success.with_alpha(0.28);
 
     let mut scroll = col()
-        .key("comparer-byte-diff")
+        .key("comparer-diff")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y();
+        .fade_scroll_y(cx, "comparer-diff-scroll", ui::Surface::Well)
+        .fill(ui::color::well(t))
+        .pad_xy(0.0, space::SM);
 
-    let too_large = left.len() > MAX_HEX_VIEW_BYTES || right.len() > MAX_HEX_VIEW_BYTES;
-    if !too_large {
-        let (l_mask, r_mask) = byte_change_masks(diff, left.len(), right.len());
-        let left_hex = hex_dump_panel("comparer-hex-left", left, &l_mask, rem_bg, cx);
-        let right_hex = hex_dump_panel("comparer-hex-right", right, &r_mask, add_bg, cx);
-        let hex_pair = if size == Size::Compact {
-            col()
-                .w_full()
-                .shrink(0.0)
-                .child(left_hex)
-                .child(ui::divider(t))
-                .child(right_hex)
-        } else {
-            row()
-                .w_full()
-                .shrink(0.0)
-                .child(left_hex.w(0.0).grow(1.0))
-                .child(ui::vdivider(t))
-                .child(right_hex.w(0.0).grow(1.0))
-        };
-        scroll = scroll.child(hex_pair).child(ui::divider(t));
-    } else {
+    if left.len() > MAX_HEX_VIEW_BYTES || right.len() > MAX_HEX_VIEW_BYTES {
         scroll = scroll.child(
             col()
                 .w_full()
                 .shrink(0.0)
                 .pad_xy(tk.inset, space::SM)
                 .child(
-                    Banner::callout(
-                        "comparer-byte-large",
-                        Tone::Warning,
-                        format!(
-                            "Inputs larger than {MAX_HEX_VIEW_BYTES} bytes show changed byte ranges only."
-                        ),
-                    )
-                    .build(cx),
-                ),
+                Banner::callout(
+                    "comparer-byte-large",
+                    Tone::Warning,
+                    format!(
+                        "Items larger than {MAX_HEX_VIEW_BYTES} bytes show the changed ranges only."
+                    ),
+                )
+                .build(cx),
+            ),
         );
+    } else {
+        // As many bytes a row as fit in half the region beside the gutter, offset and line.
+        let byte_w = ui::data_w(size, "00 ");
+        let fixed =
+            tk.inset + space::MD + space::SM + ui::data_w(size, "00000000") + space::SM + tk.gap;
+        let room = (width / 2.0 - fixed - 1.0).max(byte_w * 4.0);
+        let per_row = match (room / byte_w) as usize {
+            n if n >= 16 => 16,
+            n if n >= 8 => 8,
+            _ => 4,
+        };
+        let (l_mask, r_mask) = byte_change_masks(diff, left.len(), right.len());
+        let rows = left.len().max(right.len()).div_ceil(per_row);
+        let side = |bytes: &[u8], mask: &[bool], at: usize, tint: weft::Color| -> (bool, El<App>) {
+            let end = (at + per_row).min(bytes.len());
+            let chunk = if at < end { &bytes[at..end] } else { &[][..] };
+            let mut any = false;
+            let spans: Vec<Span> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| {
+                    let sp = span(byte_hex(b))
+                        .mono()
+                        .size(size)
+                        .color(t.colors.text_body);
+                    if mask.get(at + i).copied().unwrap_or(false) {
+                        any = true;
+                        sp.background(tint)
+                    } else {
+                        sp
+                    }
+                })
+                .collect();
+            (any, rich(spans).selectable())
+        };
+        for r in 0..rows {
+            let at = r * per_row;
+            let (l_any, l_el) = side(left, &l_mask, at, rem_bg);
+            let (r_any, r_el) = side(right, &r_mask, at, add_bg);
+            let offset = format!("{at:08x}");
+            let cell = |sign: &str, color: weft::Color, el: El<App>| {
+                row()
+                    .w(0.0)
+                    .grow(1.0)
+                    .pad_xy(tk.gap, space::XXS)
+                    .pad_start(tk.inset)
+                    .gap(space::SM)
+                    .align(Align::Start)
+                    .child(
+                        ui::text::data(t, sign)
+                            .color(color)
+                            .w(space::MD)
+                            .shrink(0.0),
+                    )
+                    .child(ui::text::data_muted(t, offset.clone()).shrink(0.0))
+                    .child(el.w(0.0).grow(1.0))
+            };
+            scroll = scroll.child(
+                row()
+                    .key(format!("comparer-hex-row-{r}"))
+                    .w_full()
+                    .shrink(0.0)
+                    .child(cell(if l_any { "-" } else { " " }, t.colors.danger, l_el))
+                    .child(ui::vdivider(t))
+                    .child(cell(if r_any { "+" } else { " " }, t.colors.success, r_el)),
+            );
+        }
     }
 
     let changed: Vec<_> = diff
@@ -1196,140 +1444,70 @@ fn byte_diff_view(
         .iter()
         .filter(|r| r.op != DiffOp::Equal)
         .collect();
-    scroll = scroll.child(ui::section_header(
-        cx,
-        "comparer-byte-ranges-head",
-        "Changed byte ranges",
-        [ui::tag(
-            cx,
-            format!("{} ranges", changed.len()),
-            Tone::Neutral,
-        )],
-    ));
-
+    scroll = scroll.child(
+        row()
+            .key("comparer-byte-ranges-head")
+            .w_full()
+            .shrink(0.0)
+            .h(tk.row_h)
+            .pad_xy(tk.inset, 0.0)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(ui::text::body_strong(t, "Changed ranges"))
+            .child(ui::text::label(t, changed.len().to_string()).color(t.colors.text_muted)),
+    );
     if changed.is_empty() {
         scroll = scroll.child(
             row()
                 .w_full()
-                .pad_xy(tk.inset, tk.block)
-                .child(ui::text::label(t, "Inputs are byte-for-byte identical.")),
+                .h(tk.row_h)
+                .pad_xy(tk.inset, 0.0)
+                .align(Align::Center)
+                .child(ui::text::label(t, "A and B are byte for byte the same.")),
         );
-    } else {
-        scroll = scroll
-            .child(
-                row()
-                    .w_full()
-                    .shrink(0.0)
-                    .h(tk.row_h)
-                    .pad_xy(tk.inset, 0.0)
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(ui::text::label(t, "Op").w(32.0))
-                    .child(ui::text::label(t, "Left offset").w(104.0))
-                    .child(ui::text::label(t, "Right offset").w(104.0))
-                    .child(ui::text::label(t, "Length").w(80.0)),
-            )
-            .child(ui::divider(t));
-
-        for (i, r) in changed.iter().take(MAX_LISTED_BYTE_RANGES).enumerate() {
-            let (op_str, op_color, row_bg) = match r.op {
-                DiffOp::Added => ("+", t.colors.success, t.colors.success.with_alpha(0.12)),
-                DiffOp::Removed => ("-", t.colors.danger, t.colors.danger.with_alpha(0.12)),
-                DiffOp::Equal => (" ", t.colors.text_muted, weft::Color::TRANSPARENT),
-            };
-            scroll = scroll
-                .child(
-                    row()
-                        .key(format!("comparer-byte-range-{i}"))
-                        .w_full()
-                        .shrink(0.0)
-                        .h(tk.row_h)
-                        .pad_xy(tk.inset, 0.0)
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .fill(row_bg)
-                        .child(ui::text::data(t, op_str).color(op_color).w(32.0))
-                        .child(ui::text::data(t, format!("0x{:08x}", r.left_offset)).w(104.0))
-                        .child(ui::text::data(t, format!("0x{:08x}", r.right_offset)).w(104.0))
-                        .child(ui::text::figure(t, format!("{} B", r.len)).w(80.0)),
-                )
-                .child(ui::divider(t));
-        }
     }
-
+    for (i, r) in changed.iter().take(MAX_LISTED_BYTE_RANGES).enumerate() {
+        let (sign, color, words) = match r.op {
+            DiffOp::Added => ("+", t.colors.success, "added in B at"),
+            _ => ("-", t.colors.danger, "removed from A at"),
+        };
+        let offset = if r.op == DiffOp::Added {
+            r.right_offset
+        } else {
+            r.left_offset
+        };
+        scroll = scroll.child(
+            row()
+                .key(format!("comparer-byte-range-{i}"))
+                .w_full()
+                .shrink(0.0)
+                .h(tk.row_h)
+                .pad_xy(tk.inset, 0.0)
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(
+                    ui::text::data(t, sign)
+                        .color(color)
+                        .w(space::MD)
+                        .shrink(0.0),
+                )
+                .child(ui::text::data(t, format!("{} B", r.len)).shrink(0.0))
+                .child(
+                    ui::text::label(t, words)
+                        .color(t.colors.text_muted)
+                        .shrink(0.0),
+                )
+                .child(ui::text::data(t, format!("0x{offset:08x}")).shrink(0.0)),
+        );
+    }
     scroll
 }
 
-fn hex_dump_panel(
-    key: &str,
-    bytes: &[u8],
-    mask: &[bool],
-    highlight: weft::Color,
-    cx: &Cx,
-) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let font_sz = ui::text::data_size(t);
-    let mut out = col()
-        .key(key)
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::XXS)
-        .fill(ui::color::well(t));
-
-    if bytes.is_empty() {
-        return out.child(ui::text::data_muted(t, "(empty)"));
-    }
-
-    for (row_idx, chunk) in bytes.chunks(16).enumerate() {
-        let offset = row_idx * 16;
-        let mut spans = Vec::with_capacity(chunk.len() + 1);
-        spans.push(
-            span(format!("{offset:08x}  "))
-                .mono()
-                .size(font_sz)
-                .color(t.colors.text_muted),
-        );
-        for (i, &b) in chunk.iter().enumerate() {
-            let mut sp = span(byte_hex(b))
-                .mono()
-                .size(font_sz)
-                .color(t.colors.text_body);
-            if mask.get(offset + i).copied().unwrap_or(false) {
-                sp = sp.background(highlight);
-            }
-            spans.push(sp);
-        }
-        out = out.child(
-            rich(spans)
-                .wrap(true)
-                .break_words(true)
-                .selectable()
-                .w_full(),
-        );
-    }
-    out
-}
-
-/// The left and right inputs, for find and replace.
+/// A's and B's texts, for find's read-only A and B scopes.
 pub(crate) fn find_side(app: &App, left: bool) -> &str {
-    if left {
-        &app.comparer.left
-    } else {
-        &app.comparer.right
-    }
-}
-
-/// Find and replace's change of the left input: what typing in it does.
-pub(crate) fn find_set_left(app: &mut App, text: &str) {
-    app.comparer.left = text.to_string();
-    app.comparer.recompute();
-}
-
-/// Find and replace's change of the right input: what typing in it does.
-pub(crate) fn find_set_right(app: &mut App, text: &str) {
-    app.comparer.right = text.to_string();
-    app.comparer.recompute();
+    let c = &app.comparer;
+    c.item(if left { c.a } else { c.b })
+        .map_or("", |i| i.text.as_str())
 }
 
 #[cfg(test)]
@@ -1390,6 +1568,67 @@ mod tests {
         } else {
             panic!("expected byte diff");
         }
+    }
+
+    #[test]
+    fn received_parts_fill_a_then_b_then_the_newest_two_are_compared() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut app = App::new(ws.path(), true);
+        let mut act = Act::default();
+        app.comparer.clear();
+        let msg = Message {
+            request: "GET /a HTTP/1.1\n\n".to_string(),
+            response: Some("HTTP/1.1 200 OK\n\nfirst".to_string()),
+            source: "History".to_string(),
+            ..Message::default()
+        };
+        receive(&mut app, &mut act, &msg, Part::Response);
+        receive(&mut app, &mut act, &msg, Part::Request);
+        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Comparer);
+        let c = &app.comparer;
+        assert_eq!(c.items.len(), 2);
+        assert_eq!(c.items[0].text, "HTTP/1.1 200 OK\n\nfirst");
+        assert_eq!(c.items[0].source, "History response");
+        assert_eq!(c.items[1].text, "GET /a HTTP/1.1\n\n");
+        assert_eq!((c.a, c.b), (Some(c.items[0].id), Some(c.items[1].id)));
+        assert!(c.computed.is_some());
+
+        receive(&mut app, &mut act, &msg, Part::Response);
+        let c = &app.comparer;
+        assert_eq!((c.a, c.b), (Some(c.items[1].id), Some(c.items[2].id)));
+        assert_eq!(find_side(&app, true), "GET /a HTTP/1.1\n\n");
+    }
+
+    #[test]
+    fn unified_is_the_default_layout_and_keeps_the_line_diff_in_order() {
+        let mut c = State::default();
+        assert_eq!(c.layout, LineLayout::Unified);
+        c.clear();
+        c.add("x", "same\nold\n".to_string());
+        c.add("y", "same\nnew\n".to_string());
+        let ops: Vec<DiffOp> = c.lines.iter().map(|l| l.op).collect();
+        assert_eq!(ops, vec![DiffOp::Equal, DiffOp::Removed, DiffOp::Added]);
+        // Side by side pairs the same diff into rows.
+        assert_eq!(c.rows.len(), 2);
+
+        c.mode = DiffMode::Bytes;
+        c.recompute();
+        assert!(c.lines.is_empty());
+    }
+
+    #[test]
+    fn marks_swap_instead_of_doubling_and_removing_a_marked_item_stops_the_diff() {
+        let mut c = State::default();
+        let (one, two) = (c.items[0].id, c.items[1].id);
+        let three = c.add("Pasted", "third".to_string());
+        assert_eq!((c.a, c.b), (Some(two), Some(three)));
+        c.mark(three, false);
+        assert_eq!((c.a, c.b), (Some(three), Some(two)));
+        c.mark(one, true);
+        assert_eq!((c.a, c.b), (Some(three), Some(one)));
+        c.remove(one);
+        assert_eq!(c.b, None);
+        assert!(c.computed.is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Intruder pane: Target & Positions, Payloads & Grep, and live Results & Execution wired
+//! Intruder pane: Positions, Payloads, Settings (request engine and grep) and Results, wired
 //! directly to `penta_proxy::preview_intruder_attack`, `penta_proxy::builtin_intruder_presets`,
 //! and `penta_proxy::run_intruder_attack` under workspace `ScopePolicy` and `EgressPacer`.
 
@@ -16,13 +16,14 @@ use penta_proxy::{
     IntruderRow, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS, ResourcePool,
     builtin_intruder_presets, preview_intruder_attack,
 };
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Align, Cx, El, Family, Theme, col, row};
+use weft::kit::{ContextMenuModel, Tone};
+use weft::{Act, Align, Builtin, Cx, El, Family, Theme, col, row};
 
 use crate::App;
 use crate::host::Detail;
 use crate::http_text::parse_request;
 use crate::panes::Pane;
+use crate::panes::message::Message;
 use crate::ui::{self, Item, Kind, Size, Tokens, grid, space, text_w};
 
 use host::ControlAction;
@@ -48,28 +49,48 @@ pub enum Tab {
     #[default]
     Positions,
     Payloads,
+    Settings,
     Results,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Positions, Tab::Payloads, Tab::Results];
+    const ALL: [Tab; 4] = [Tab::Positions, Tab::Payloads, Tab::Settings, Tab::Results];
 
     fn id(self) -> &'static str {
         match self {
             Tab::Positions => "positions",
             Tab::Payloads => "payloads",
+            Tab::Settings => "settings",
             Tab::Results => "results",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Tab::Positions => "Target & Positions",
+            Tab::Positions => "Positions",
             Tab::Payloads => "Payloads",
+            Tab::Settings => "Settings",
             Tab::Results => "Results",
         }
     }
 }
+
+/// The Results toolbar's open panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Panel {
+    #[default]
+    None,
+    Filter,
+    Columns,
+}
+
+/// The Results table's columns that can be hidden, in the table's order.
+pub const OPTIONAL_COLUMNS: [(&str, &str); 4] = [
+    ("length", "Length"),
+    ("duration", "Duration"),
+    ("grep", "Grep match"),
+    ("error", "Error"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttackStatus {
@@ -151,7 +172,18 @@ pub struct State {
     pub flagged_only: bool,
     pub sort_key: ResultSortKey,
     pub sort_desc: bool,
-    pub sort_open: bool,
+    pub panel: Panel,
+    /// The result row whose message menu is open, and the menu.
+    pub menu_row: Option<usize>,
+    pub row_menu: ContextMenuModel,
+    /// Whether each of [`OPTIONAL_COLUMNS`] is shown.
+    pub shown_columns: [bool; 4],
+    /// The table's share of the Results body over the selected result.
+    pub results_split: ui::SplitState,
+    /// The request's share of the selected result, beside (or over) the response.
+    pub detail_split: ui::SplitState,
+    /// The payload the Add field holds.
+    pub add_payload: String,
     pub selected_row: Option<usize>,
     pub selected_detail: Option<Detail>,
     pub detail_error: Option<String>,
@@ -205,7 +237,13 @@ impl Default for State {
             flagged_only: false,
             sort_key: ResultSortKey::Index,
             sort_desc: false,
-            sort_open: false,
+            panel: Panel::None,
+            menu_row: None,
+            row_menu: ContextMenuModel::default(),
+            shown_columns: [true; 4],
+            results_split: ui::SplitState::new(0.55),
+            detail_split: ui::SplitState::new(0.5),
+            add_payload: String::new(),
             selected_row: None,
             selected_detail: None,
             detail_error: None,
@@ -288,76 +326,184 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
+/// The island header's actions (`panes::header_actions`): none. Start attack sits at the end
+/// of every section's toolbar, so it is in reach from each.
+pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
+    Vec::new()
+}
+
+/// `msg`'s request as a text template these tools can edit and send, or why it cannot be one.
+///
+/// `msg.request` is display text: a body the recorder decoded (gzip, br) shows decoded under
+/// its `Content-Encoding` header, and a binary body shows as a placeholder. The decoded text is
+/// what an attack edits, so the header that no longer describes it goes; a body the text
+/// cannot hold (not UTF-8, not a decoding of the bytes) is refused.
+pub(crate) fn editable_request(msg: &Message) -> Result<String, String> {
+    let Some(bytes) = msg.request_body.as_deref().filter(|b| !b.is_empty()) else {
+        return Ok(msg.request.clone());
+    };
+    let (head, sep, text) = match msg.request.find("\r\n\r\n") {
+        Some(at) => (&msg.request[..at], "\r\n\r\n", &msg.request[at + 4..]),
+        None => match msg.request.find("\n\n") {
+            Some(at) => (&msg.request[..at], "\n\n", &msg.request[at + 2..]),
+            None => (msg.request.as_str(), "\n\n", ""),
+        },
+    };
+    if text.as_bytes() == bytes {
+        return Ok(msg.request.clone());
+    }
+    let is_encoding = |line: &str| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("content-encoding"))
+    };
+    let encoded = head.lines().any(is_encoding);
+    // What the recorder shows for a body it could not turn into text.
+    let placeholder = text == format!("[Binary body, {} bytes]", bytes.len());
+    if encoded && !placeholder && !text.is_empty() {
+        let nl = if sep == "\r\n\r\n" { "\r\n" } else { "\n" };
+        let kept: Vec<&str> = head
+            .lines()
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !is_encoding(l))
+            .collect();
+        return Ok(format!("{}{sep}{text}", kept.join(nl)));
+    }
+    if !encoded && let Ok(body) = std::str::from_utf8(bytes) {
+        return Ok(format!("{head}{sep}{body}"));
+    }
+    Err(format!(
+        "The request body is {} bytes of binary data, and these tools edit requests as text. Send it to Repeater, which keeps the exact bytes.",
+        bytes.len()
+    ))
+}
+
+/// Load `msg` into this tool and show it (`panes::message::send`): its origin becomes the
+/// target and its request the template, with positions auto-marked (query, cookie and body
+/// values) as Auto § does. A body the template cannot hold as text is refused with a toast.
+pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
+    let request = match editable_request(msg) {
+        Ok(r) => r,
+        Err(why) => {
+            app.toast(Tone::Warning, format!("Not sent to Intruder: {why}"));
+            return;
+        }
+    };
+    let s = &mut app.intruder;
+    if let Ok(origin) = parse_target_origin(&msg.url) {
+        s.target = origin;
+    } else if !msg.host.is_empty() {
+        s.target = format!("http://{}", msg.host);
+    }
+    s.raw = auto_markers(&request);
+    s.tab = Tab::Positions;
+    s.refresh_preview();
+    app.open_pane(act, Pane::Intruder);
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Intruder);
     let size = Size::of(width);
     let s = &app.intruder;
-
-    let running = s.is_running();
-    let positions = s.position_count();
-    let planned = s.preview.as_ref().map_or(0, |p| p.planned_requests);
-    let badge_text = format!("{positions} § · {planned} req");
-    let badge_w = text_w(tk.text.label.size, &badge_text) + space::LG;
-
-    let can_start = s.build_error.is_none()
-        && s.preview
-            .as_ref()
-            .is_some_and(|p| p.error.is_none() && p.planned_requests > 0);
-
-    let mut tb = ui::toolbar("intruder-toolbar", width).end(
-        Item::new(
-            ui::tag(cx, badge_text.clone(), Tone::Neutral).key("intruder-summary-tag"),
-            badge_w,
-        )
-        .fold(1, MenuOption::new(badge_text).disabled(true)),
-    );
-
-    if running {
-        if s.status == Some(AttackStatus::Paused) {
-            let resume_btn = ui::button(cx, "intruder-resume", "Resume", Kind::Primary)
-                .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Resume))
-                .build(cx);
-            tb = tb.end(Item::new(resume_btn, control_w(t, "Resume", false)));
-        } else {
-            let pause_btn = ui::button(cx, "intruder-pause", "Pause", Kind::Quiet)
-                .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Pause))
-                .build(cx);
-            tb = tb.end(Item::new(pause_btn, control_w(t, "Pause", false)));
-        }
-        let cancel_btn = ui::button(cx, "intruder-cancel", "Cancel", Kind::Danger)
-            .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Cancel))
-            .build(cx);
-        tb = tb.end(Item::new(cancel_btn, control_w(t, "Cancel", false)));
-    } else {
-        let start_btn = ui::button(cx, "intruder-start", "Start attack", Kind::Primary)
-            .disabled(!can_start)
-            .on_press(|app: &mut App, _| results::start_attack(app))
-            .build(cx);
-        tb = tb.end(Item::new(start_btn, control_w(t, "Start attack", false)));
-    }
-
     let body = match s.tab {
-        Tab::Positions => positions::view(app, cx, size),
-        Tab::Payloads => payloads::view(app, cx, size),
+        Tab::Positions => positions::view(app, cx, size, width),
+        Tab::Payloads => payloads::view(app, cx, size, width),
+        Tab::Settings => payloads::settings_view(app, cx, size, width),
         Tab::Results => results::view(app, cx, size, width),
     };
+    col().key("intruder-pane").w_full().h_full().child(
+        col()
+            .key(format!("intruder-body-{}", s.tab.id()))
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .child(body),
+    )
+}
 
-    col()
-        .key("intruder-pane")
-        .w_full()
-        .h_full()
-        .child(tb.build(app, cx))
-        .child(ui::divider(t))
-        .child(
-            col()
-                .key(format!("intruder-body-{}", s.tab.id()))
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .child(body),
-        )
+/// Whether the attack as configured can start.
+fn can_start(s: &State) -> bool {
+    s.build_error.is_none()
+        && s.preview
+            .as_ref()
+            .is_some_and(|p| p.error.is_none() && p.planned_requests > 0)
+}
+
+/// `2 positions, 10 requests`: what the attack as configured would do.
+pub(super) fn plan_summary(s: &State) -> String {
+    let positions = s.position_count();
+    let planned = s.preview.as_ref().map_or(0, |p| p.planned_requests);
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    format!(
+        "{}, {}",
+        plural(positions, "position", "positions"),
+        plural(planned, "request", "requests")
+    )
+}
+
+/// The end of every section's toolbar: Start attack (the pane's one primary action), or while
+/// an attack runs its progress, Pause or Resume, and Stop. Also how wide they are together.
+pub(super) fn attack_items(app: &App, cx: &Cx) -> (Vec<Item>, f32) {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.intruder;
+    if !s.is_running() {
+        let start = ui::button(cx, "intruder-start", "Start attack", Kind::Primary)
+            .icon(Builtin::Play)
+            .disabled(!can_start(s))
+            .on_press(|app: &mut App, _| results::start_attack(app))
+            .build(cx)
+            .tooltip("Run the attack; its rows appear in Results");
+        let w = control_w(t, "Start attack", true);
+        return (vec![Item::new(start, w)], w);
+    }
+    let (sent, planned, _) = results::run_progress(s);
+    let progress = if s.status == Some(AttackStatus::Paused) {
+        format!("Paused at {sent} of {planned}")
+    } else {
+        format!("{sent} of {planned} sent")
+    };
+    let progress_w = text_w(tk.text.label.size, &progress);
+    let toggle = if s.status == Some(AttackStatus::Paused) {
+        ui::button(cx, "intruder-resume", "Resume", Kind::Quiet)
+            .icon(Builtin::Play)
+            .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Resume))
+            .build(cx)
+    } else {
+        ui::button(cx, "intruder-pause", "Pause", Kind::Quiet)
+            .icon(Builtin::Pause)
+            .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Pause))
+            .build(cx)
+    };
+    let stop = ui::button(cx, "intruder-cancel", "Stop", Kind::Danger)
+        .icon(Builtin::CircleX)
+        .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Cancel))
+        .build(cx)
+        .tooltip("Stop the attack; the rows sent so far stay");
+    let (toggle_w, stop_w) = (control_w(t, "Resume", true), control_w(t, "Stop", true));
+    (
+        vec![
+            Item::new(
+                ui::text::label(t, progress.clone())
+                    .key("intruder-progress")
+                    .label(progress),
+                progress_w,
+            ),
+            Item::new(toggle, toggle_w),
+            Item::new(stop, stop_w),
+        ],
+        progress_w + toggle_w + stop_w + 2.0 * tk.gap,
+    )
+}
+
+/// About how wide a select of `options` is.
+pub(super) fn select_w<'a>(t: &Theme, options: impl IntoIterator<Item = &'a str>) -> f32 {
+    let tk = Tokens::of(t);
+    let longest = options
+        .into_iter()
+        .map(|o| text_w(tk.text.label.size, o))
+        .fold(0.0, f32::max);
+    longest + space::LG + space::XXL
 }
 
 // ---- Pure Intruder domain helpers --------------------------------------------------------
@@ -798,18 +944,17 @@ fn px(w: W) -> f32 {
     }
 }
 
-pub(super) fn table_head(key: &str, cx: &Cx, ink: &grid::Ink, cols: &[(&str, W)]) -> El<App> {
+/// The table's head: each column's title, width and whether it holds figures.
+pub(super) fn table_head(key: &str, cx: &Cx, ink: &grid::Ink, cols: &[(&str, W, bool)]) -> El<App> {
     col()
         .key(key.to_string())
         .w_full()
         .shrink(0.0)
-        .child(
-            row().w_full().h(ink.row_h).align(Align::Center).children(
-                cols.iter().enumerate().map(|(i, (label, w))| {
-                    sized(grid::header_cell(ink, i, px(*w), label, false), *w)
-                }),
-            ),
-        )
+        .child(row().w_full().h(ink.row_h).align(Align::Center).children(
+            cols.iter().enumerate().map(|(i, (label, w, numeric))| {
+                sized(grid::header_cell(ink, i, px(*w), label, *numeric), *w)
+            }),
+        ))
         .child(ui::divider(cx.theme()))
 }
 
@@ -970,6 +1115,86 @@ mod tests {
         assert_eq!(marker_count(&auto_json), 2);
         assert!(auto_json.contains("\"§alice§\""));
         assert!(auto_json.contains("§7§"));
+    }
+
+    #[test]
+    fn a_received_message_becomes_the_target_and_an_auto_marked_template() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut app = App::new(&dir, true);
+        app.intruder.tab = Tab::Results;
+        let msg = Message {
+            method: "GET".into(),
+            url: "https://shop.test:8443/search?q=shoes".into(),
+            host: "shop.test:8443".into(),
+            request: "GET /search?q=§old§shoes HTTP/1.1\nHost: shop.test:8443\n\n".into(),
+            ..Message::default()
+        };
+        crate::panes::message::send(
+            &mut app,
+            &mut Act::default(),
+            Pane::Intruder,
+            &msg,
+            crate::panes::message::Part::Request,
+        );
+        let s = &app.intruder;
+        assert_eq!(s.target, "https://shop.test:8443");
+        assert_eq!(
+            s.raw,
+            "GET /search?q=§oldshoes§ HTTP/1.1\nHost: shop.test:8443\n\n"
+        );
+        assert_eq!(s.tab, Tab::Positions);
+        assert_eq!(s.position_count(), 1);
+        assert!(s.build_error.is_none());
+        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Intruder);
+
+        // A binary body is refused: the template stays as it was.
+        let binary = Message {
+            request: "POST /up HTTP/1.1\nHost: shop.test:8443\n\n[Binary body, 3 bytes]".into(),
+            request_body: Some(vec![0x00, 0xff, 0xfe]),
+            ..msg
+        };
+        receive(&mut app, &mut Act::default(), &binary);
+        assert_eq!(
+            app.intruder.raw,
+            "GET /search?q=§oldshoes§ HTTP/1.1\nHost: shop.test:8443\n\n"
+        );
+    }
+
+    #[test]
+    fn an_editable_request_matches_the_bytes_it_will_send() {
+        let base = Message {
+            request: "POST /a HTTP/1.1\r\nHost: a.test\r\nContent-Encoding: gzip\r\nAccept: */*\r\n\r\nq=1"
+                .into(),
+            request_body: Some(vec![0x1f, 0x8b, 0x08, 0x00]),
+            ..Message::default()
+        };
+        // Decoded for display: the text is what is sent, so the encoding header goes.
+        assert_eq!(
+            editable_request(&base).unwrap(),
+            "POST /a HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\n\r\nq=1"
+        );
+        // The text is the body: unchanged.
+        let plain = Message {
+            request: "POST /a HTTP/1.1\nHost: a.test\n\nq=1".into(),
+            request_body: Some(b"q=1".to_vec()),
+            ..Message::default()
+        };
+        assert_eq!(editable_request(&plain).unwrap(), plain.request);
+        // Bytes the text cannot hold, encoded or not, are refused.
+        for request in [
+            "POST /a HTTP/1.1\nHost: a.test\n\n[Binary body, 3 bytes]",
+            "POST /a HTTP/1.1\nHost: a.test\nContent-Encoding: br\n\n[Binary body, 3 bytes]",
+        ] {
+            let msg = Message {
+                request: request.into(),
+                request_body: Some(vec![0x00, 0xff, 0xfe]),
+                ..Message::default()
+            };
+            assert!(editable_request(&msg).is_err(), "{request}");
+        }
     }
 
     #[test]

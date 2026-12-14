@@ -16,13 +16,14 @@ use penta_proxy::{
     start_oast_catcher,
 };
 use serde::{Deserialize, Serialize};
-use weft::kit::{Banner, CodeEditor, MenuOption, Tone};
-use weft::{Act, Align, Builtin, Cx, El, Family, Role, TextAlign, col, el, row, wrap_row};
+use weft::kit::{Banner, Checkbox, ContextMenu, ContextMenuModel, MenuOption, Tone};
+use weft::{Act, Align, Builtin, ContextEvent, Cx, El, col, row};
 
 use crate::App;
 use crate::host::Host;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, grid, space, text as role};
+use crate::panes::scans::table::{self, W};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role};
 
 const SETTINGS_KV: &str = "collaborator_settings";
 const IDENTIFIERS_KV: &str = "collaborator_identifiers";
@@ -291,17 +292,48 @@ fn dns_query_type(interaction: &CollaboratorInteraction) -> String {
         })
 }
 
+/// Which interactions the type filter keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum KindFilter {
+    #[default]
+    All,
+    Http,
+    Dns,
+}
+
+impl KindFilter {
+    const ALL: [KindFilter; 3] = [KindFilter::All, KindFilter::Http, KindFilter::Dns];
+
+    fn label(self) -> &'static str {
+        match self {
+            KindFilter::All => "All",
+            KindFilter::Http => "HTTP",
+            KindFilter::Dns => "DNS",
+        }
+    }
+
+    fn keeps(self, item: &CollaboratorInteraction) -> bool {
+        match self {
+            KindFilter::All => true,
+            KindFilter::Http => !is_dns_interaction(item),
+            KindFilter::Dns => is_dns_interaction(item),
+        }
+    }
+}
+
 fn filter_interactions<'a>(
     interactions: &'a [CollaboratorInteraction],
     query: &str,
+    kind: KindFilter,
 ) -> Vec<&'a CollaboratorInteraction> {
     let needle = query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return interactions.iter().collect();
-    }
     interactions
         .iter()
+        .filter(|item| kind.keeps(item))
         .filter(|item| {
+            if needle.is_empty() {
+                return true;
+            }
             let haystack = format!(
                 "{}\n{}\n{}\n{}\n{}\n{}",
                 item.matched_identifier.as_deref().unwrap_or(""),
@@ -716,6 +748,35 @@ pub struct State {
     count_text: String,
     filter: String,
     selected_interaction_id: Option<i64>,
+    /// The header sub-tab shown.
+    tab: Tab,
+    /// The toolbar popover that is open.
+    panel: Panel,
+    kind_filter: KindFilter,
+    /// The payload the toolbar's Copy and the row menu act on.
+    selected_payload: Option<String>,
+    menu: ContextMenuModel,
+    /// The interactions table's share over the detail, and the facts' beside the request.
+    split_list: ui::SplitState,
+    split_detail: ui::SplitState,
+    /// Why the last poll failed; cleared by the next good one.
+    poll_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Interactions,
+    Payloads,
+}
+
+/// The toolbar popover that is open: at most one at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Panel {
+    #[default]
+    None,
+    Filter,
+    Settings,
 }
 
 impl Default for State {
@@ -741,6 +802,14 @@ impl Default for State {
             count_text: "1".to_string(),
             filter: String::new(),
             selected_interaction_id: None,
+            tab: Tab::Interactions,
+            panel: Panel::None,
+            kind_filter: KindFilter::All,
+            selected_payload: None,
+            menu: ContextMenuModel::new(),
+            split_list: ui::SplitState::default(),
+            split_detail: ui::SplitState::new(0.35),
+            poll_error: None,
         }
     }
 }
@@ -809,6 +878,7 @@ fn poll(app: &mut App, sync_form: bool, announce: bool) {
             app.collaborator.polling = false;
             match res {
                 Ok(snap) => {
+                    app.collaborator.poll_error = None;
                     let count = snap.interactions.len();
                     app.collaborator.apply_snapshot(snap, sync_form);
                     if announce {
@@ -818,7 +888,10 @@ fn poll(app: &mut App, sync_form: bool, announce: bool) {
                         );
                     }
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Collaborator poll failed: {e}")),
+                Err(e) => {
+                    app.toast(Tone::Danger, format!("Collaborator poll failed: {e}"));
+                    app.collaborator.poll_error = Some(e);
+                }
             }
             if app.collaborator.pending_poll {
                 app.collaborator.pending_poll = false;
@@ -1102,541 +1175,581 @@ fn btn_w(cx: &Cx, label: &str, with_icon: bool) -> f32 {
         + if with_icon { tk.icon + space::XS } else { 0.0 }
 }
 
-fn tag_w(cx: &Cx, label: &str) -> f32 {
-    let tk = Tokens::of(cx.theme());
-    ui::text_w(tk.text.label.size, label) + space::LG
+/// The header's sub-tabs (`panes::subtabs`): what called back, and the payloads handed out.
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections(
+        "collaborator-tab",
+        ["Interactions", "Payloads"],
+        usize::from(app.collaborator.tab == Tab::Payloads),
+    )
 }
 
-fn top_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.collaborator.tab = if index == 1 {
+        Tab::Payloads
+    } else {
+        Tab::Interactions
+    };
+    app.collaborator.panel = Panel::None;
+}
+
+/// The island header's actions: none; the toolbar carries this pane's actions.
+pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
+    Vec::new()
+}
+
+pub fn view(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let width = app.pane_width(cx, Pane::Collaborator);
+    let size = Size::of(width);
     let s = &app.collaborator;
-    let status = s.snapshot.as_ref().map(|sn| &sn.status);
-    let http_running = status.is_some_and(|st| st.running);
-    let dns_running = status.and_then(|st| st.dns.as_ref()).is_some();
-    let net_exposed = status
-        .is_some_and(|st| st.network_exposed || st.dns.as_ref().is_some_and(|d| d.network_exposed));
-    let has_ids = s
-        .snapshot
-        .as_ref()
-        .is_some_and(|sn| !sn.identifiers.is_empty());
-
-    let http_label = if http_running {
-        "HTTP running"
+    let body = if !s.loaded {
+        match &s.poll_error {
+            Some(err) => error_state(cx, err),
+            None => ui::empty_state(cx, "collaborator-loading", "Loading…", None, None),
+        }
     } else {
-        "HTTP stopped"
+        match s.tab {
+            Tab::Interactions => interactions_view(app, cx, size),
+            Tab::Payloads => payloads_view(app, cx, size),
+        }
     };
-    let dns_label = if dns_running {
-        "DNS running"
-    } else {
-        "DNS stopped"
-    };
-
-    let mut tb = ui::toolbar("collaborator-toolbar", width)
-        .start(Item::new(
-            ui::tag(
-                cx,
-                http_label,
-                if http_running {
-                    Tone::Success
-                } else {
-                    Tone::Neutral
-                },
-            ),
-            tag_w(cx, http_label),
-        ))
-        .start(Item::new(
-            ui::tag(
-                cx,
-                dns_label,
-                if dns_running {
-                    Tone::Success
-                } else {
-                    Tone::Neutral
-                },
-            ),
-            tag_w(cx, dns_label),
-        ));
-
-    if net_exposed {
-        tb = tb.start(Item::new(
-            ui::tag(cx, "Network exposed", Tone::Warning),
-            tag_w(cx, "Network exposed"),
-        ));
-    }
-
-    let poll_btn = ui::button(cx, "collaborator-poll", "Poll Now", Kind::Quiet)
-        .icon(Builtin::Refresh)
-        .disabled(s.busy)
-        .on_press(|app: &mut App, _| poll(app, false, true))
-        .build(cx);
-
-    let clear_btn = ui::button(cx, "collaborator-clear", "Clear View", Kind::Ghost)
-        .disabled(s.busy)
-        .on_press(|app: &mut App, _| clear_view(app))
-        .build(cx);
-
-    let forget_btn = ui::button(cx, "collaborator-forget", "Forget Identifiers", Kind::Ghost)
-        .disabled(s.busy || !has_ids)
-        .on_press(|app: &mut App, _| forget_identifiers(app))
-        .build(cx);
-
-    tb = tb
-        .end(Item::new(poll_btn, btn_w(cx, "Poll Now", true)).fold(
-            2,
-            MenuOption::new("Poll Now").on_press(|app: &mut App, _| poll(app, false, true)),
-        ))
-        .end(Item::new(clear_btn, btn_w(cx, "Clear View", false)).fold(
-            1,
-            MenuOption::new("Clear View").on_press(|app: &mut App, _| clear_view(app)),
-        ))
-        .end(
-            Item::new(forget_btn, btn_w(cx, "Forget Identifiers", false)).fold(
-                0,
-                MenuOption::new("Forget Identifiers")
-                    .disabled(!has_ids)
-                    .on_press(|app: &mut App, _| forget_identifiers(app)),
-            ),
-        );
-
-    tb.build(app, cx)
+    col()
+        .key("collaborator-pane")
+        .w_full()
+        .h_full()
+        .child(toolbar(app, cx, width))
+        .child(ui::divider(t))
+        .child(body)
 }
 
-fn catchers_section(app: &App, cx: &Cx) -> El<App> {
+fn error_state(cx: &Cx, err: &str) -> El<App> {
+    ui::empty_state(
+        cx,
+        "collaborator-error",
+        "Collaborator could not be read",
+        Some(err),
+        Some(
+            ui::button(cx, "collaborator-retry", "Try again", Kind::Quiet)
+                .on_press(|app: &mut App, _| poll(app, true, false))
+                .build(cx),
+        ),
+    )
+}
+
+/// The URL of the payload the toolbar's Copy takes: the chosen one, else the newest.
+fn copy_target(s: &State) -> Option<String> {
+    let ids = s.snapshot.as_ref().map(|sn| sn.identifiers.as_slice())?;
+    s.selected_payload
+        .as_deref()
+        .and_then(|sel| ids.iter().find(|r| r.identifier == sel))
+        .or_else(|| ids.first())
+        .map(|r| r.url.clone())
+}
+
+fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.collaborator;
     let status = s.snapshot.as_ref().map(|sn| &sn.status);
-    let http_running = status.is_some_and(|st| st.running);
-    let dns_status = status.and_then(|st| st.dns.as_ref());
-
-    let http_summary = match status {
-        Some(st) if st.running => format!(
-            "{} · {} hit(s) since start",
-            st.listen_addr.as_deref().unwrap_or(""),
-            st.hits_total
-        ),
-        _ => "Not listening".to_string(),
+    let http = status.is_some_and(|st| st.running);
+    let dns = status.and_then(|st| st.dns.as_ref()).is_some();
+    let listening = match (http, dns) {
+        (true, true) => "HTTP and DNS listening",
+        (true, false) => "HTTP listening",
+        (false, true) => "DNS listening",
+        (false, false) => "Not listening",
     };
+    let listening_w = ui::text_w(tk.text.label.size, listening) + space::XS;
+    let gen_w = btn_w(cx, "Generate payload", true);
+    let copy_w = btn_w(cx, "Copy", true);
+    let search_w =
+        (width - 2.0 * tk.inset - gen_w - copy_w - listening_w - 4.0 * tk.control_h - 7.0 * tk.gap)
+            .clamp(140.0, 280.0);
 
-    let dns_summary = match dns_status {
-        Some(d) => format!(
-            "{} · zone {} · {} lookup(s)",
-            d.listen_addr, d.zone, d.hits_total
-        ),
-        None => "Not listening".to_string(),
-    };
+    let search = ui::field(cx, "collaborator-filter", "Search interactions", &s.filter)
+        .placeholder("Search payload, path, address…")
+        .on_change(|app: &mut App, _, v: String| app.collaborator.filter = v)
+        .build(cx)
+        .w(search_w);
+    let generate = ui::button(
+        cx,
+        "collaborator-gen-btn",
+        "Generate payload",
+        Kind::Primary,
+    )
+    .icon(Builtin::Plus)
+    .disabled(s.busy)
+    .on_press(|app: &mut App, _| generate_payloads(app, false))
+    .build(cx);
+    let target = copy_target(s);
+    let copy_menu = target.clone();
+    let copy = ui::button(cx, "collaborator-copy", "Copy", Kind::Quiet)
+        .icon(Builtin::Copy)
+        .disabled(target.is_none())
+        .on_press(move |app: &mut App, act| {
+            if let Some(url) = target.clone() {
+                copy_text(app, act, url, "payload URL");
+            }
+        })
+        .build(cx);
+    let poll_btn = ui::icon_button(cx, "collaborator-poll", "Poll now", Builtin::Refresh)
+        .disabled(s.busy)
+        .on_press(|app: &mut App, _| poll(app, false, true))
+        .build(cx)
+        .tooltip("Poll now");
 
-    let mut http_controls = wrap_row()
-        .key("collaborator-http-controls")
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(ui::labeled_field(
+    let filter_panel = (s.panel == Panel::Filter).then(|| {
+        ui::popover_panel(
+            "collaborator-filter-panel",
+            "collaborator-type-filter",
+            "Filter",
+        )
+        .width(280.0)
+        .child(ui::form::field(
             cx,
-            "Bind",
-            ui::field(
-                cx,
-                "collaborator-http-bind",
-                "HTTP bind address",
-                &s.bind_address,
+            "collaborator-type-field",
+            "Type",
+            ui::segmented(
+                "collaborator-type",
+                "Interaction type",
+                KindFilter::ALL.map(KindFilter::label),
             )
-            .placeholder("127.0.0.1")
-            .on_change(|app: &mut App, _, v: String| {
-                app.collaborator.confirm_network = false;
-                app.collaborator.bind_address = v.trim().to_string();
-            })
-            .build(cx)
-            .w(140.0),
-        ))
-        .child(ui::labeled_field(
-            cx,
-            "Port",
-            ui::field(cx, "collaborator-http-port", "HTTP port", &s.port_text)
-                .placeholder("8799")
-                .on_change(|app: &mut App, _, v: String| {
-                    app.collaborator.port_text = v.trim().to_string();
-                })
-                .build(cx)
-                .w(84.0),
-        ))
-        .child(
-            ui::chip_toggle(
-                cx,
-                "collaborator-http-net",
-                "Allow network",
-                s.allow_network,
-            )
-            .on_change(|app: &mut App, _, on| {
-                app.collaborator.allow_network = on;
-                if on {
-                    app.collaborator.confirm_network = false;
+            .selected(KindFilter::ALL.iter().position(|k| *k == s.kind_filter))
+            .on_select(|app: &mut App, _, i| {
+                if let Some(&k) = KindFilter::ALL.get(i) {
+                    app.collaborator.kind_filter = k;
                 }
             })
             .build(cx),
-        )
-        .child(
-            ui::button(
-                cx,
-                "collaborator-http-start",
-                if http_running {
-                    "Restart HTTP"
-                } else {
-                    "Start HTTP"
-                },
-                Kind::Quiet,
-            )
-            .disabled(s.busy)
-            .on_press(|app: &mut App, _| start_http(app, false))
-            .build(cx),
-        );
+        ))
+        .on_reset(s.kind_filter != KindFilter::All, |app: &mut App, _| {
+            app.collaborator.kind_filter = KindFilter::All;
+        })
+        .on_close(|app: &mut App, _| app.collaborator.panel = Panel::None)
+        .build(cx)
+    });
 
+    let settings_open = s.panel == Panel::Settings;
+    let settings = ui::icon_button(
+        cx,
+        "collaborator-settings",
+        "Listener settings",
+        Builtin::Settings,
+    )
+    .selected(settings_open)
+    .expanded(settings_open)
+    .on_press(move |app: &mut App, _| {
+        app.collaborator.panel = if settings_open {
+            Panel::None
+        } else {
+            Panel::Settings
+        };
+    })
+    .build(cx)
+    .shrink(0.0)
+    .children(settings_open.then(|| settings_panel(app, cx)));
+
+    ui::toolbar("collaborator-toolbar", width)
+        .start(Item::new(search, search_w))
+        .start(Item::new(generate, gen_w))
+        .start(
+            Item::new(copy, copy_w).fold(
+                2,
+                MenuOption::new("Copy payload URL")
+                    .disabled(copy_menu.is_none())
+                    .on_press(move |app: &mut App, act| {
+                        if let Some(url) = copy_menu.clone() {
+                            copy_text(app, act, url, "payload URL");
+                        }
+                    }),
+            ),
+        )
+        .end(
+            Item::new(
+                role::label(t, listening).color(t.colors.text_muted),
+                listening_w,
+            )
+            .fold(1, MenuOption::new(listening).disabled(true)),
+        )
+        .end(Item::new(poll_btn, tk.control_h).fold(
+            3,
+            MenuOption::new("Poll now").on_press(|app: &mut App, _| poll(app, false, true)),
+        ))
+        .filter(
+            cx,
+            "collaborator-type-filter",
+            usize::from(s.kind_filter != KindFilter::All),
+            |app: &mut App, open| {
+                app.collaborator.panel = if open { Panel::Filter } else { Panel::None };
+            },
+            filter_panel,
+        )
+        .end(Item::new(settings, tk.control_h))
+        .more(
+            MenuOption::new("Clear view")
+                .disabled(s.busy)
+                .on_press(|app: &mut App, _| clear_view(app)),
+        )
+        .build(app, cx)
+}
+
+/// The gear popover: both listeners, the public base URL and how many payloads a press makes.
+fn settings_panel(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.collaborator;
+    // Each block is as wide as the panel's body, so a long status line truncates instead of
+    // widening the panel past its trigger.
+    let inner_w = SETTINGS_W - 2.0 * tk.inset;
+    let status = s.snapshot.as_ref().map(|sn| &sn.status);
+    let http_running = status.is_some_and(|st| st.running);
+    let dns_status = status.and_then(|st| st.dns.as_ref());
+
+    let heading = |title: &str, state: String| {
+        col()
+            .w_full()
+            .gap(space::XXS)
+            .child(role::body_strong(t, title))
+            .child(
+                role::label(t, state.clone())
+                    .color(t.colors.text_muted)
+                    .tooltip(state),
+            )
+    };
+
+    let http_state = match status {
+        Some(st) if st.running => format!(
+            "Listening on {}, {} hits since it started.",
+            st.listen_addr.as_deref().unwrap_or(""),
+            st.hits_total
+        ),
+        _ => "Stopped.".to_string(),
+    };
+    let mut http_buttons = vec![
+        ui::button(
+            cx,
+            "collaborator-http-start",
+            if http_running { "Restart" } else { "Start" },
+            Kind::Quiet,
+        )
+        .disabled(s.busy)
+        .on_press(|app: &mut App, _| start_http(app, false))
+        .build(cx),
+    ];
     if http_running {
-        http_controls = http_controls.child(
-            ui::button(cx, "collaborator-http-stop", "Stop HTTP", Kind::Danger)
+        http_buttons.push(
+            ui::button(cx, "collaborator-http-stop", "Stop", Kind::Ghost)
                 .disabled(s.busy)
                 .on_press(|app: &mut App, _| stop_http(app))
                 .build(cx),
         );
     }
-
-    let public_base_row = wrap_row()
-        .key("collaborator-public-base-row")
-        .w_full()
+    let mut http = col()
+        .key("collaborator-http-controls")
+        .w(inner_w)
         .gap(tk.gap)
-        .align(Align::Center)
+        .child(heading("HTTP listener", http_state))
         .child(
-            ui::labeled_field(
-                cx,
-                "Public base",
-                ui::field(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::End)
+                .child(ui::form::field(
                     cx,
-                    "collaborator-public-base",
-                    "Public base URL",
-                    &s.public_base,
-                )
-                .placeholder("https://callbacks.example.test")
-                .on_change(|app: &mut App, _, v: String| {
-                    app.collaborator.public_base = v;
-                })
-                .build(cx)
-                .w(0.0)
-                .min_w(220.0)
-                .grow(1.0),
-            )
-            .w(360.0)
-            .min_w(300.0)
-            .grow(1.0),
-        )
-        .child(
-            ui::button(cx, "collaborator-save-base", "Save Base", Kind::Quiet)
-                .disabled(s.busy)
-                .on_press(|app: &mut App, _| save_public_base(app))
-                .build(cx),
-        );
-
-    let payload_base_line = status.map_or_else(
-        || "Payload base: —".to_string(),
-        |st| format!("Payload base: {}/", st.payload_base),
-    );
-
-    let mut dns_controls = wrap_row()
-        .key("collaborator-dns-controls")
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::labeled_field(
-                cx,
-                "Zone",
-                ui::field(cx, "collaborator-dns-zone", "DNS zone", &s.dns_zone)
-                    .placeholder("oast.example.com")
+                    "collaborator-http-bind-field",
+                    "Address",
+                    ui::field(
+                        cx,
+                        "collaborator-http-bind",
+                        "HTTP address",
+                        &s.bind_address,
+                    )
+                    .placeholder("127.0.0.1")
                     .on_change(|app: &mut App, _, v: String| {
-                        app.collaborator.dns_zone = v.trim().to_string();
+                        app.collaborator.confirm_network = false;
+                        app.collaborator.bind_address = v.trim().to_string();
                     })
                     .build(cx)
-                    .w(0.0)
-                    .min_w(150.0)
-                    .grow(1.0),
-            )
-            .w(220.0)
-            .min_w(196.0)
-            .grow(1.0),
-        )
-        .child(ui::labeled_field(
-            cx,
-            "Bind",
-            ui::field(cx, "collaborator-dns-bind", "DNS bind address", &s.dns_bind)
-                .placeholder("127.0.0.1")
-                .on_change(|app: &mut App, _, v: String| {
-                    app.collaborator.confirm_dns_network = false;
-                    app.collaborator.dns_bind = v.trim().to_string();
-                })
-                .build(cx)
-                .w(130.0),
-        ))
-        .child(ui::labeled_field(
-            cx,
-            "Port",
-            ui::field(cx, "collaborator-dns-port", "DNS port", &s.dns_port_text)
-                .placeholder("8853")
-                .on_change(|app: &mut App, _, v: String| {
-                    app.collaborator.dns_port_text = v.trim().to_string();
-                })
-                .build(cx)
-                .w(84.0),
-        ))
-        .child(ui::labeled_field(
-            cx,
-            "Answer IP",
-            ui::field(
-                cx,
-                "collaborator-dns-answer",
-                "DNS answer IP",
-                &s.dns_answer_ip,
-            )
-            .placeholder("auto")
-            .on_change(|app: &mut App, _, v: String| {
-                app.collaborator.dns_answer_ip = v.trim().to_string();
-            })
-            .build(cx)
-            .w(120.0),
-        ))
-        .child(
-            ui::chip_toggle(
-                cx,
-                "collaborator-dns-net",
-                "Allow network",
-                s.allow_dns_network,
-            )
-            .on_change(|app: &mut App, _, on| {
-                app.collaborator.allow_dns_network = on;
-                if on {
-                    app.collaborator.confirm_dns_network = false;
-                }
-            })
-            .build(cx),
+                    .w(140.0),
+                ))
+                .child(ui::form::field(
+                    cx,
+                    "collaborator-http-port-field",
+                    "Port",
+                    ui::field(cx, "collaborator-http-port", "HTTP port", &s.port_text)
+                        .placeholder("8799")
+                        .on_change(|app: &mut App, _, v: String| {
+                            app.collaborator.port_text = v.trim().to_string();
+                        })
+                        .build(cx)
+                        .w(88.0),
+                )),
         )
         .child(
-            ui::button(
-                cx,
-                "collaborator-dns-start",
-                if dns_status.is_some() {
-                    "Restart DNS"
-                } else {
-                    "Start DNS"
-                },
-                Kind::Quiet,
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    Checkbox::new("collaborator-http-net", "Allow other machines")
+                        .state(s.allow_network)
+                        .on_change(|app: &mut App, _, c| {
+                            app.collaborator.allow_network = c.is_on();
+                            if c.is_on() {
+                                app.collaborator.confirm_network = false;
+                            }
+                        })
+                        .build(cx),
+                )
+                .child(weft::el().grow(1.0))
+                .children(http_buttons),
+        );
+    if s.confirm_network {
+        http = http.child(confirm(
+            cx,
+            "http",
+            format!(
+                "Anyone who can reach {}:{} can write interactions into this workspace. Expose it only for tests you may run.",
+                s.bind_address, s.port_text
+            ),
+            |app: &mut App| {
+                app.collaborator.allow_network = true;
+                start_http(app, true);
+            },
+            |app: &mut App| app.collaborator.confirm_network = false,
+        ));
+    }
+    if let Some(exposed) = status.and_then(network_callback_url) {
+        http = http.child(
+            Banner::callout(
+                "collaborator-exposed-banner",
+                Tone::Warning,
+                format!("Other machines can call {exposed}<identifier>."),
             )
-            .disabled(s.busy)
-            .on_press(|app: &mut App, _| start_dns(app, false))
             .build(cx),
         );
+    }
+    let payload_base = status.map_or_else(String::new, |st| format!("{}/", st.payload_base));
+    let base = col()
+        .key("collaborator-public-base-row")
+        .w(inner_w)
+        .gap(tk.gap)
+        .child(heading(
+            "Public base URL",
+            if payload_base.is_empty() {
+                "Where a tunnel or DNS name reaches the HTTP listener.".to_string()
+            } else {
+                format!("Payloads start with {payload_base}")
+            },
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    ui::field(
+                        cx,
+                        "collaborator-public-base",
+                        "Public base URL",
+                        &s.public_base,
+                    )
+                    .placeholder("https://callbacks.example.test")
+                    .on_change(|app: &mut App, _, v: String| app.collaborator.public_base = v)
+                    .build(cx)
+                    .w(0.0)
+                    .grow(1.0),
+                )
+                .child(
+                    ui::button(cx, "collaborator-save-base", "Save", Kind::Quiet)
+                        .disabled(s.busy)
+                        .on_press(|app: &mut App, _| save_public_base(app))
+                        .build(cx),
+                ),
+        );
 
+    let dns_state = match dns_status {
+        Some(d) => format!(
+            "Answering for {} on {}, {} lookups.",
+            d.zone, d.listen_addr, d.hits_total
+        ),
+        None => {
+            "Stopped. Internet lookups need the zone delegated (NS) to UDP port 53.".to_string()
+        }
+    };
+    let mut dns_buttons = vec![
+        ui::button(
+            cx,
+            "collaborator-dns-start",
+            if dns_status.is_some() {
+                "Restart"
+            } else {
+                "Start"
+            },
+            Kind::Quiet,
+        )
+        .disabled(s.busy)
+        .on_press(|app: &mut App, _| start_dns(app, false))
+        .build(cx),
+    ];
+    let has_zone = status.is_some_and(|st| !st.settings.dns_zone.is_empty());
     if dns_status.is_some() {
-        dns_controls = dns_controls.child(
-            ui::button(cx, "collaborator-dns-stop", "Stop DNS", Kind::Danger)
+        dns_buttons.push(
+            ui::button(cx, "collaborator-dns-stop", "Stop", Kind::Ghost)
                 .disabled(s.busy)
                 .on_press(|app: &mut App, _| stop_dns(app))
                 .build(cx),
         );
     }
-
-    let mut body = col()
-        .key("collaborator-catchers-body")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
+    let mut dns = col()
+        .key("collaborator-dns-controls")
+        .w(inner_w)
+        .gap(tk.gap)
+        .child(heading("DNS listener", dns_state))
         .child(
-            col()
+            row()
                 .w_full()
-                .gap(space::SM)
+                .gap(tk.gap)
+                .align(Align::End)
                 .child(
-                    row()
-                        .w_full()
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .child(role::body_strong(t, "HTTP Catcher"))
-                        .child(
-                            role::data_muted(t, http_summary.clone())
-                                .min_w(0.0)
-                                .grow(1.0)
-                                .tooltip(http_summary),
-                        ),
+                    ui::form::field(
+                        cx,
+                        "collaborator-dns-zone-field",
+                        "Zone",
+                        ui::field(cx, "collaborator-dns-zone", "DNS zone", &s.dns_zone)
+                            .placeholder("oast.example.com")
+                            .on_change(|app: &mut App, _, v: String| {
+                                app.collaborator.dns_zone = v.trim().to_string();
+                            })
+                            .build(cx)
+                            .w_full(),
+                    )
+                    .w(0.0)
+                    .grow(1.0),
                 )
-                .child(http_controls)
-                .child(public_base_row)
                 .child(
-                    role::data_muted(t, payload_base_line.clone())
-                        .min_w(0.0)
-                        .tooltip(payload_base_line),
+                    ui::button(
+                        cx,
+                        "collaborator-gen-dns-btn",
+                        "Copy a DNS payload",
+                        Kind::Quiet,
+                    )
+                    .icon(Builtin::Copy)
+                    .disabled(!has_zone || s.busy)
+                    .on_press(|app: &mut App, _| generate_payloads(app, true))
+                    .build(cx)
+                    .tooltip("Make a payload host name under the saved zone and copy it"),
                 ),
-        );
-
-    if s.confirm_network {
-        body = body.child(
-            col()
+        )
+        .child(
+            row()
                 .w_full()
-                .gap(space::SM)
-                .child(
-                    Banner::callout(
-                        "collaborator-confirm-http-net",
-                        Tone::Warning,
-                        format!(
-                            "Any host that can reach {}:{} can write interaction records into this workspace. Only expose this listener for authorized tests.",
-                            s.bind_address, s.port_text
-                        ),
-                    )
-                    .title("Expose HTTP catcher to the network?")
-                    .build(cx),
-                )
-                .child(ui::controls(
+                .gap(tk.gap)
+                .align(Align::End)
+                .child(ui::form::field(
                     cx,
-                    [
-                        ui::button(
+                    "collaborator-dns-bind-field",
+                    "Address",
+                    ui::field(cx, "collaborator-dns-bind", "DNS address", &s.dns_bind)
+                        .placeholder("127.0.0.1")
+                        .on_change(|app: &mut App, _, v: String| {
+                            app.collaborator.confirm_dns_network = false;
+                            app.collaborator.dns_bind = v.trim().to_string();
+                        })
+                        .build(cx)
+                        .w(120.0),
+                ))
+                .child(ui::form::field(
+                    cx,
+                    "collaborator-dns-port-field",
+                    "Port",
+                    ui::field(cx, "collaborator-dns-port", "DNS port", &s.dns_port_text)
+                        .placeholder("8853")
+                        .on_change(|app: &mut App, _, v: String| {
+                            app.collaborator.dns_port_text = v.trim().to_string();
+                        })
+                        .build(cx)
+                        .w(80.0),
+                ))
+                .child(
+                    ui::form::field(
+                        cx,
+                        "collaborator-dns-answer-field",
+                        "Answer",
+                        ui::field(
                             cx,
-                            "collaborator-confirm-http-allow",
-                            "Allow Network Access",
-                            Kind::Danger,
+                            "collaborator-dns-answer",
+                            "DNS answer address",
+                            &s.dns_answer_ip,
                         )
-                        .on_press(|app: &mut App, _| {
-                            app.collaborator.allow_network = true;
-                            start_http(app, true);
+                        .placeholder("This machine")
+                        .on_change(|app: &mut App, _, v: String| {
+                            app.collaborator.dns_answer_ip = v.trim().to_string();
+                        })
+                        .build(cx)
+                        .w(0.0)
+                        .grow(1.0),
+                    )
+                    .grow(1.0),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    Checkbox::new("collaborator-dns-net", "Allow other machines")
+                        .state(s.allow_dns_network)
+                        .on_change(|app: &mut App, _, c| {
+                            app.collaborator.allow_dns_network = c.is_on();
+                            if c.is_on() {
+                                app.collaborator.confirm_dns_network = false;
+                            }
                         })
                         .build(cx),
-                        ui::button(
-                            cx,
-                            "collaborator-confirm-http-cancel",
-                            "Cancel",
-                            Kind::Ghost,
-                        )
-                        .on_press(|app: &mut App, _| app.collaborator.confirm_network = false)
-                        .build(cx),
-                    ],
-                )),
-        );
-    }
-
-    if let Some(exposed) = status.and_then(network_callback_url) {
-        body = body.child(
-            Banner::callout(
-                "collaborator-exposed-banner",
-                Tone::Warning,
-                format!("Remote targets can call {exposed}<identifier>"),
-            )
-            .title("Reachable from the network")
-            .build(cx),
-        );
-    }
-
-    body = body.child(ui::divider(t)).child(
-        col()
-            .w_full()
-            .gap(space::SM)
-            .child(
-                row()
-                    .w_full()
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(role::body_strong(t, "DNS Catcher"))
-                    .child(
-                        role::data_muted(t, dns_summary.clone())
-                            .min_w(0.0)
-                            .grow(1.0)
-                            .tooltip(dns_summary),
-                    ),
-            )
-            .child(dns_controls)
-            .child(
-                role::body(
-                    t,
-                    "Answers lookups for <identifier>.<zone>. Loopback on port 8853 is for local testing; internet lookups require delegating the zone (NS) to UDP port 53.",
                 )
-                .color(t.colors.text_muted),
-            ),
-    );
-
+                .child(weft::el().grow(1.0))
+                .children(dns_buttons),
+        );
     if s.confirm_dns_network {
-        body = body.child(
-            col()
-                .w_full()
-                .gap(space::SM)
-                .child(
-                    Banner::callout(
-                        "collaborator-confirm-dns-net",
-                        Tone::Warning,
-                        format!(
-                            "Any host that can reach {}:{} over UDP can write DNS interaction records into this workspace.",
-                            s.dns_bind, s.dns_port_text
-                        ),
-                    )
-                    .title("Expose DNS catcher to the network?")
-                    .build(cx),
-                )
-                .child(ui::controls(
-                    cx,
-                    [
-                        ui::button(
-                            cx,
-                            "collaborator-confirm-dns-allow",
-                            "Allow Network Access",
-                            Kind::Danger,
-                        )
-                        .on_press(|app: &mut App, _| {
-                            app.collaborator.allow_dns_network = true;
-                            start_dns(app, true);
-                        })
-                        .build(cx),
-                        ui::button(
-                            cx,
-                            "collaborator-confirm-dns-cancel",
-                            "Cancel",
-                            Kind::Ghost,
-                        )
-                        .on_press(|app: &mut App, _| app.collaborator.confirm_dns_network = false)
-                        .build(cx),
-                    ],
-                )),
-        );
+        dns = dns.child(confirm(
+            cx,
+            "dns",
+            format!(
+                "Anyone who can reach {}:{} over UDP can write DNS interactions into this workspace.",
+                s.dns_bind, s.dns_port_text
+            ),
+            |app: &mut App| {
+                app.collaborator.allow_dns_network = true;
+                start_dns(app, true);
+            },
+            |app: &mut App| app.collaborator.confirm_dns_network = false,
+        ));
     }
 
-    col()
-        .key("collaborator-catchers")
-        .w_full()
-        .shrink(0.0)
-        .child(ui::section_header(
-            cx,
-            "collaborator-catchers-head",
-            "Listeners",
-            [],
-        ))
-        .child(body)
-}
-
-fn payloads_section(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.collaborator;
-    let has_dns_zone = s
-        .snapshot
-        .as_ref()
-        .is_some_and(|sn| !sn.status.settings.dns_zone.is_empty());
-    let identifiers = s
-        .snapshot
-        .as_ref()
-        .map_or(&[][..], |sn| sn.identifiers.as_slice());
-
-    let mut gen_row = wrap_row()
-        .key("collaborator-gen-controls")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
+    let count = row()
+        .w(inner_w)
         .gap(tk.gap)
         .align(Align::Center)
-        .child(ui::labeled_field(
-            cx,
-            "Count",
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .gap(space::XXS)
+                .child(role::body_strong(t, "Payloads per press"))
+                .child(
+                    role::label(t, "1 to 100. Generate copies them all.")
+                        .color(t.colors.text_muted),
+                ),
+        )
+        .child(
             ui::field(
                 cx,
                 "collaborator-gen-count",
-                "Payload count (1..100)",
+                "Payloads per press",
                 &s.count_text,
             )
             .placeholder("1")
@@ -1644,383 +1757,238 @@ fn payloads_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 app.collaborator.count_text = v.trim().to_string();
             })
             .build(cx)
-            .w(72.0),
-        ))
-        .child(
-            ui::button(
-                cx,
-                "collaborator-gen-btn",
-                "Generate Payloads",
-                Kind::Primary,
-            )
-            .icon(Builtin::Plus)
-            .disabled(s.busy)
-            .on_press(|app: &mut App, _| generate_payloads(app, false))
-            .build(cx),
+            .w(80.0),
         );
 
-    if has_dns_zone {
-        gen_row = gen_row.child(
-            ui::button(
-                cx,
-                "collaborator-gen-dns-btn",
-                "Generate & Copy DNS",
-                Kind::Quiet,
-            )
-            .disabled(s.busy)
-            .on_press(|app: &mut App, _| generate_payloads(app, true))
-            .build(cx),
-        );
-    }
-
-    let mut section = col()
-        .key("collaborator-payloads")
-        .w_full()
-        .shrink(0.0)
-        .child(ui::section_header(
-            cx,
-            "collaborator-payloads-head",
-            "Payload Generator",
-            [ui::tag(
-                cx,
-                format!("{} tracked", identifiers.len()),
-                Tone::Neutral,
-            )],
-        ))
-        .child(gen_row);
-
-    if identifiers.is_empty() {
-        return section.child(
-            row().w_full().pad_xy(tk.inset, space::SM).child(
-                role::body(
-                    t,
-                    "Generate unique payload identifiers to embed in requests; incoming callbacks are attributed here.",
-                )
-                .color(t.colors.text_muted),
-            ),
-        );
-    }
-
-    let ink = grid::Ink::of(t);
-    let compact = size == Size::Compact;
-
-    let mut head = row()
-        .key("collaborator-id-head")
-        .role(Role::Row)
-        .w_full()
-        .h(tk.row_h)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            role::label(t, "Identifier")
-                .w(0.0)
-                .grow(if compact { 2.0 } else { 1.6 })
-                .min_w(0.0),
-        );
-    if !compact {
-        head = head.child(role::label(t, "DNS host").w(0.0).grow(2.0).min_w(0.0));
-    }
-    head = head
-        .child(
-            role::label(t, "Hits")
-                .w(56.0)
-                .shrink(0.0)
-                .text_align(TextAlign::End),
-        )
-        .child(role::label(t, "Last hit").w(76.0).shrink(0.0))
-        .child(
-            role::label(t, "Copy")
-                .w(if has_dns_zone { 180.0 } else { 104.0 })
-                .shrink(0.0)
-                .text_align(TextAlign::End),
-        );
-
-    let mut rows_col = col()
-        .key("collaborator-id-rows")
-        .w_full()
-        .max_h(210.0)
-        .scroll_y();
-
-    for (idx, item) in identifiers.iter().enumerate() {
-        let url = item.url.clone();
-        let dns = item.dns_host.clone();
-        let id_str = item.identifier.clone();
-        let last_hit = item
-            .last_hit_ms
-            .map_or_else(|| "—".to_string(), format_time);
-
-        let mut actions = row().gap(space::XS).align(Align::Center).shrink(0.0).child(
-            ui::button(
-                cx,
-                &format!("collaborator-copy-url-{idx}"),
-                "Copy URL",
-                Kind::Ghost,
-            )
-            .on_press(move |app: &mut App, act| {
-                copy_text(app, act, url.clone(), "HTTP payload URL")
-            })
-            .build(cx),
-        );
-        if let Some(dns_val) = dns.clone() {
-            actions = actions.child(
-                ui::button(
-                    cx,
-                    &format!("collaborator-copy-dns-{idx}"),
-                    "Copy DNS",
-                    Kind::Ghost,
-                )
-                .on_press(move |app: &mut App, act| {
-                    copy_text(app, act, dns_val.clone(), "DNS payload hostname")
-                })
-                .build(cx),
-            );
-        }
-
-        let mut r = row()
-            .key(format!("collaborator-id-row-{idx}"))
-            .role(Role::Row)
-            .w_full()
-            .h(tk.control_h + space::XS)
-            .pad_xy(tk.inset, 0.0)
-            .gap(tk.gap)
-            .align(Align::Center)
-            .hover_fill(ink.hover)
-            .child(
-                role::data(t, id_str.clone())
-                    .w(0.0)
-                    .grow(if compact { 2.0 } else { 1.6 })
-                    .min_w(0.0)
-                    .tooltip(item.url.clone()),
-            );
-
-        if !compact {
-            let dns_text = dns.clone().unwrap_or_else(|| "—".to_string());
-            r = r.child(
-                role::data_muted(t, dns_text.clone())
-                    .w(0.0)
-                    .grow(2.0)
-                    .min_w(0.0)
-                    .tooltip(dns_text),
-            );
-        }
-
-        let hit_el = if item.hits > 0 {
-            row()
-                .w(56.0)
-                .shrink(0.0)
-                .align(Align::Center)
-                .child(el().grow(1.0))
-                .child(ui::tag(cx, item.hits.to_string(), Tone::Success))
-        } else {
-            role::figure(t, "0")
-                .color(t.colors.text_muted)
-                .w(56.0)
-                .shrink(0.0)
-        };
-
-        r = r
-            .child(hit_el)
-            .child(role::data_muted(t, last_hit).w(76.0).shrink(0.0))
-            .child(actions);
-
-        rows_col = rows_col.child(r).child(ui::divider(t));
-    }
-
-    section = section
-        .child(ui::divider(t))
-        .child(head)
-        .child(ui::divider(t))
-        .child(rows_col);
-    section
+    ui::popover_panel(
+        "collaborator-settings-panel",
+        "collaborator-settings",
+        "Listener settings",
+    )
+    .width(SETTINGS_W)
+    .child(http)
+    .child(ui::divider(t))
+    .child(base)
+    .child(ui::divider(t))
+    .child(dns)
+    .child(ui::divider(t))
+    .child(count)
+    .on_close(|app: &mut App, _| app.collaborator.panel = Panel::None)
+    .build(cx)
 }
 
-fn interactions_section(app: &App, cx: &Cx, size: Size) -> El<App> {
+/// The settings popover's width.
+const SETTINGS_W: f32 = 420.0;
+
+/// The question before a listener opens to other machines: what it means, Allow, Cancel.
+fn confirm(
+    cx: &Cx,
+    which: &str,
+    words: String,
+    allow: fn(&mut App),
+    cancel: fn(&mut App),
+) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    col()
+        .w_full()
+        .gap(tk.gap)
+        .child(
+            Banner::callout(
+                format!("collaborator-confirm-{which}-net"),
+                Tone::Warning,
+                words,
+            )
+            .title("Open the listener to other machines?")
+            .build(cx),
+        )
+        .child(ui::controls(
+            cx,
+            [
+                ui::button(
+                    cx,
+                    &format!("collaborator-confirm-{which}-allow"),
+                    "Allow",
+                    Kind::Danger,
+                )
+                .on_press(move |app: &mut App, _| allow(app))
+                .build(cx),
+                ui::button(
+                    cx,
+                    &format!("collaborator-confirm-{which}-cancel"),
+                    "Cancel",
+                    Kind::Ghost,
+                )
+                .on_press(move |app: &mut App, _| cancel(app))
+                .build(cx),
+            ],
+        ))
+}
+
+fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let s = &app.collaborator;
-    let all_interactions = s
+    let all = s
         .snapshot
         .as_ref()
         .map_or(&[][..], |sn| sn.interactions.as_slice());
-    let visible = filter_interactions(all_interactions, &s.filter);
+    let visible = filter_interactions(all, &s.filter, s.kind_filter);
     let selected = s
         .selected_interaction_id
         .and_then(|id| visible.iter().copied().find(|i| i.record.id == id))
         .or_else(|| visible.first().copied());
 
-    let filter_field = ui::field(cx, "collaborator-filter", "Filter interactions", &s.filter)
-        .placeholder("Filter identifier, path, IP…")
-        .on_change(|app: &mut App, _, v: String| app.collaborator.filter = v)
-        .build(cx)
-        .w(if size == Size::Compact { 200.0 } else { 260.0 });
-
-    let header = ui::section_header(
-        cx,
-        "collaborator-interactions-head",
-        "Live Interactions",
-        [
-            ui::tag(cx, format!("{} shown", visible.len()), Tone::Neutral),
-            filter_field,
-        ],
-    );
-
     if visible.is_empty() {
+        if !all.is_empty() {
+            return ui::empty_state(
+                cx,
+                "collaborator-interactions-empty",
+                "No matching interactions",
+                Some("Clear the search or set the type filter to All."),
+                None,
+            );
+        }
         let running = s
             .snapshot
             .as_ref()
             .is_some_and(|sn| sn.status.running || sn.status.dns.is_some());
-        let msg = if !s.filter.trim().is_empty() {
-            "No interactions match the current filter."
-        } else if running {
-            "Waiting for callbacks. Requests to a payload URL and lookups of a payload hostname will appear here live."
-        } else {
-            "Start the HTTP or DNS catcher above, generate a payload, and inject it into a target request."
-        };
-        return col()
-            .key("collaborator-interactions")
-            .w_full()
-            .grow(1.0)
-            .child(header)
-            .child(ui::empty_state(
+        let action = if running {
+            ui::button(
                 cx,
-                "collaborator-interactions-empty",
-                "No interactions recorded",
-                Some(msg),
-                None,
-            ));
+                "collaborator-empty-generate",
+                "Generate payload",
+                Kind::Primary,
+            )
+            .icon(Builtin::Plus)
+            .disabled(s.busy)
+            .on_press(|app: &mut App, _| generate_payloads(app, false))
+            .build(cx)
+        } else {
+            ui::button(
+                cx,
+                "collaborator-empty-start",
+                "Start the HTTP listener",
+                Kind::Primary,
+            )
+            .disabled(s.busy)
+            .on_press(|app: &mut App, _| start_http(app, false))
+            .build(cx)
+        };
+        return ui::empty_state(
+            cx,
+            "collaborator-interactions-empty",
+            "No interactions yet",
+            Some(if running {
+                "An interaction is a request or DNS lookup that reaches one of your payloads: proof the target called out. Put a payload in a request and anything that calls it appears here."
+            } else {
+                "An interaction is a request or DNS lookup that reaches one of your payloads: proof the target called out. Start a listener, then put a payload in a request."
+            }),
+            Some(action),
+        );
     }
 
     let ink = grid::Ink::of(t);
-    let compact = size == Size::Compact;
-    // The method column is as wide as its head, which is its longest word.
-    let method_w = ui::text_w(tk.text.label.size, "Protocol / Method").ceil();
-
-    let mut head = row()
-        .key("collaborator-hit-head")
-        .role(Role::Row)
-        .w_full()
-        .h(tk.row_h)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(role::label(t, "Time").w(72.0).shrink(0.0))
-        .child(role::label(t, "Identifier").w(0.0).grow(1.4).min_w(0.0))
-        .child(role::label(t, "Protocol / Method").w(method_w).shrink(0.0))
-        .child(role::label(t, "Path / Query").w(0.0).grow(2.2).min_w(0.0));
-    if !compact {
-        head = head.child(role::label(t, "Client IP").w(140.0).shrink(0.0));
+    let wide = size != Size::Compact;
+    let mut cols: Vec<table::Col> = vec![
+        ("Time", table::fit(&ink, "00:00:00"), false),
+        ("Type", table::fit(&ink, "HTTP"), false),
+        ("Payload", W::Grow(1.2), false),
+        ("Request", W::Grow(2.2), false),
+    ];
+    if wide {
+        cols.push(("From", table::fit(&ink, "255.255.255.255:65535"), false));
     }
-
-    let mut list_col = col()
-        .key("collaborator-hit-rows")
-        .w_full()
-        .max_h(240.0)
-        .scroll_y();
-
+    let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
+        cx,
+        "collaborator-hit-rows",
+        ui::Surface::Island,
+    );
     for hit in &visible {
         let id = hit.record.id;
-        let is_selected = selected.is_some_and(|sel| sel.record.id == id);
-        let time_s = format_time(hit.record.timestamp_ms);
-        let id_cell = match &hit.matched_identifier {
-            Some(matched) => row()
-                .w(0.0)
-                .grow(1.4)
-                .min_w(0.0)
-                .align(Align::Center)
-                .tooltip(matched.clone())
-                .child(ui::tag(cx, matched.clone(), Tone::Success)),
-            None => role::data_muted(t, hit.record.token.clone())
-                .w(0.0)
-                .grow(1.4)
-                .min_w(0.0)
-                .tooltip(hit.record.token.clone()),
-        };
-
-        let method_el = if is_dns_interaction(hit) {
-            row()
-                .w(method_w)
-                .shrink(0.0)
-                .align(Align::Center)
-                .child(ui::tag(cx, hit.record.method.clone(), Tone::Neutral))
+        let dns = is_dns_interaction(hit);
+        let payload = hit
+            .matched_identifier
+            .clone()
+            .unwrap_or_else(|| hit.record.token.clone());
+        let request = if dns {
+            format!("{} {}", dns_query_type(hit), hit.record.path)
         } else {
-            role::method(t, &hit.record.method)
-                .w(method_w)
-                .shrink(0.0)
-                .tooltip(hit.record.method.clone())
+            format!("{} {}", hit.record.method, hit.record.path)
         };
-
-        let mut r = row()
-            .key(format!("collaborator-hit-row-{id}"))
-            .role(Role::Row)
-            .selected(is_selected)
-            .w_full()
-            .h(tk.row_h)
-            .pad_xy(tk.inset, 0.0)
-            .gap(tk.gap)
-            .align(Align::Center)
-            .hover_fill(if is_selected {
-                ink.selection
-            } else {
-                ink.hover
-            })
-            .on_press(move |app: &mut App| app.collaborator.selected_interaction_id = Some(id))
-            .child(role::data_muted(t, time_s).w(72.0).shrink(0.0))
-            .child(id_cell)
-            .child(method_el)
-            .child(
-                role::data(t, hit.record.path.clone())
-                    .w(0.0)
-                    .grow(2.2)
-                    .min_w(0.0)
-                    .tooltip(hit.record.path.clone()),
-            );
-
-        if is_selected {
-            r = r.fill(ink.selection);
+        let mut cells = vec![
+            table::data(&ink, format_time(hit.record.timestamp_ms), ink.muted),
+            table::words(&ink, if dns { "DNS" } else { "HTTP" }, ink.body),
+            table::data(
+                &ink,
+                payload,
+                if hit.matched_identifier.is_some() {
+                    ink.body
+                } else {
+                    ink.muted
+                },
+            ),
+            table::data(&ink, request, ink.body),
+        ];
+        if wide {
+            cells.push(table::data(&ink, hit.record.remote_addr.clone(), ink.muted));
         }
-
-        if !compact {
-            r = r.child(
-                role::data_muted(t, hit.record.remote_addr.clone())
-                    .w(140.0)
-                    .shrink(0.0)
-                    .tooltip(hit.record.remote_addr.clone()),
-            );
-        }
-
-        list_col = list_col.child(r).child(ui::divider(t));
+        rows = rows.child(
+            table::row_of(
+                &ink,
+                format!("collaborator-hit-row-{id}"),
+                selected.is_some_and(|sel| sel.record.id == id),
+                &cols,
+                cells,
+            )
+            .on_press(move |app: &mut App| app.collaborator.selected_interaction_id = Some(id)),
+        );
     }
 
-    let mut out = col()
+    let table_region = col()
+        .w_full()
+        .h_full()
+        .child(table::head(cx, &ink, "collaborator-hit-head", &cols))
+        .child(rows);
+    let out = col()
         .key("collaborator-interactions")
         .w_full()
-        .shrink(0.0)
-        .child(header)
-        .child(head)
-        .child(ui::divider(t))
-        .child(list_col);
-
-    if let Some(hit) = selected {
-        out = out.child(interaction_detail(cx, hit, size));
+        .grow(1.0)
+        .h(0.0);
+    match selected {
+        Some(hit) => {
+            let split = ui::split(
+                "collaborator-split",
+                "Resize the interactions and the selected one",
+                &s.split_list,
+                (
+                    app.pane_width(cx, Pane::Collaborator),
+                    app.below_toolbar(cx, Pane::Collaborator),
+                ),
+            )
+            .axis(ui::Axis::Vertical);
+            let detail = interaction_detail(app, cx, hit, size, split.layout().second);
+            out.child(split.build(cx, table_region, col().child(detail), |app| {
+                &mut app.collaborator.split_list
+            }))
+        }
+        None => out.child(table_region),
     }
-    out
 }
 
-fn kv_row(cx: &Cx, key: &str, name: &str, value: &str) -> El<App> {
+/// A labelled fact of the detail: the name muted on the left, the value after it.
+fn fact(cx: &Cx, key: &str, name: &str, value: &str) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     row()
         .key(key)
         .w_full()
-        .pad_xy(tk.inset, space::XS)
+        .h(tk.row_h)
         .gap(tk.gap)
         .align(Align::Center)
         .child(
-            role::data_muted(t, name)
-                .w(140.0)
-                .shrink(0.0)
-                .tooltip(name.to_string()),
+            role::label(t, name)
+                .color(t.colors.text_muted)
+                .w(FACT_W)
+                .shrink(0.0),
         )
         .child(
             role::data(t, value)
@@ -2031,203 +1999,279 @@ fn kv_row(cx: &Cx, key: &str, name: &str, value: &str) -> El<App> {
         )
 }
 
-fn interaction_detail(cx: &Cx, hit: &CollaboratorInteraction, size: Size) -> El<App> {
+/// The width of a fact's name.
+const FACT_W: f32 = 112.0;
+
+fn interaction_detail(
+    app: &App,
+    cx: &Cx,
+    hit: &CollaboratorInteraction,
+    size: Size,
+    span: (f32, f32),
+) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let title = format!("{} {}", hit.record.method, hit.record.path);
-
-    let mut meta_parts = vec![
-        format!("Time {}", format_time(hit.record.timestamp_ms)),
-        format!("Source {}", hit.record.remote_addr),
-    ];
-    if let Some(id) = &hit.matched_identifier {
-        meta_parts.push(format!("Payload {id}"));
-    }
-    if !hit.record.label.is_empty() && !is_dns_interaction(hit) {
-        meta_parts.push(format!("Canary {}", hit.record.label));
-    }
-    let meta = meta_parts.join(" · ");
-
-    let detail_head = ui::section_header(
-        cx,
-        "collaborator-detail-head",
-        "Interaction Inspector",
-        [ui::tag(
+    let dns = is_dns_interaction(hit);
+    let mut facts = col()
+        .key("collaborator-detail-facts")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::SM)
+        .child(fact(
             cx,
-            if is_dns_interaction(hit) {
-                "DNS"
-            } else {
-                "HTTP"
-            },
-            Tone::Neutral,
-        )],
-    );
-
-    if is_dns_interaction(hit) {
-        let qtype = dns_query_type(hit);
-        let mut details = col()
-            .key("collaborator-dns-detail")
-            .w_full()
-            .child(kv_row(cx, "collaborator-dns-d-qtype", "Query type", &qtype))
-            .child(ui::divider(t))
-            .child(kv_row(
+            "collaborator-d-time",
+            "Time",
+            &format_time(hit.record.timestamp_ms),
+        ))
+        .child(fact(
+            cx,
+            "collaborator-d-peer",
+            if dns { "Resolver" } else { "From" },
+            &hit.record.remote_addr,
+        ));
+    if let Some(id) = &hit.matched_identifier {
+        facts = facts.child(fact(cx, "collaborator-d-id", "Payload", id));
+    }
+    if dns {
+        facts = facts
+            .child(fact(
+                cx,
+                "collaborator-dns-d-qtype",
+                "Query type",
+                &dns_query_type(hit),
+            ))
+            .child(fact(
                 cx,
                 "collaborator-dns-d-name",
-                "Queried name",
+                "Name",
                 &hit.record.path,
-            ))
-            .child(ui::divider(t))
-            .child(kv_row(
-                cx,
-                "collaborator-dns-d-peer",
-                "Resolver",
-                &hit.record.remote_addr,
-            ))
-            .child(ui::divider(t))
-            .child(kv_row(
-                cx,
-                "collaborator-dns-d-time",
-                "Timestamp",
-                &format_time(hit.record.timestamp_ms),
             ));
-        if let Some(id) = &hit.matched_identifier {
-            details = details.child(ui::divider(t)).child(kv_row(
-                cx,
-                "collaborator-dns-d-id",
-                "Matched payload",
-                id,
-            ));
-        }
+    } else if !hit.record.label.is_empty() {
+        facts = facts.child(fact(
+            cx,
+            "collaborator-d-canary",
+            "Canary",
+            &hit.record.label,
+        ));
+    }
+    let head = ui::section_header(
+        cx,
+        "collaborator-detail-head",
+        &if dns {
+            format!("DNS {}", hit.record.path)
+        } else {
+            format!("{} {}", hit.record.method, hit.record.path)
+        },
+        [],
+    );
+    if dns {
         return col()
             .key("collaborator-detail")
             .w_full()
-            .shrink(0.0)
-            .child(detail_head)
-            .child(details);
+            .grow(1.0)
+            .h(0.0)
+            .child(head)
+            .child(facts.fade_scroll_y(cx, "collaborator-dns-detail", ui::Surface::Island));
     }
 
     let headers = callback_headers(&hit.record.headers_json);
-    let mut headers_col = col()
-        .key("collaborator-http-headers")
-        .w_full()
-        .gap(space::XXS);
-    if headers.is_empty() {
-        headers_col = headers_col.child(
-            row()
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .child(role::label(t, "No headers captured.")),
-        );
-    } else {
-        for (i, (k, v)) in headers.iter().enumerate() {
-            headers_col = headers_col
-                .child(kv_row(cx, &format!("collaborator-hdr-{i}"), k, v))
-                .child(ui::divider(t));
-        }
-    }
+    let mut text = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.push_str("\n\n");
+    text.push_str(&role::sanitize_display(hit.record.body_preview.clone()));
+    let version = ui::text_version(&text);
+    let request = ui::code_view(
+        format!("collaborator-body-{}", hit.record.id),
+        text,
+        version,
+    )
+    .build(cx);
 
-    let headers_panel = col()
-        .key("collaborator-detail-headers-panel")
-        .w_full()
-        .child(
-            row()
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .child(role::body_strong(t, "Headers")),
+    let body = col().w_full().grow(1.0).h(0.0).child(
+        ui::split(
+            "collaborator-detail-split",
+            "Resize the facts and the request",
+            &app.collaborator.split_detail,
+            span,
         )
-        .child(ui::divider(t))
-        .child(headers_col);
-
-    let body_text = if hit.record.body_preview.is_empty() {
-        "(empty body)".to_string()
-    } else {
-        role::sanitize_display(hit.record.body_preview.clone())
-    };
-    let body_panel = col()
-        .key("collaborator-detail-body-panel")
-        .w_full()
-        .h(200.0)
-        .child(
-            row()
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .child(role::body_strong(t, "Body preview")),
-        )
-        .child(ui::divider(t))
-        .child(ui::code_editor(
+        .stack(size == Size::Compact)
+        .build(
             cx,
-            &format!("collaborator-body-{}", hit.record.id),
-            CodeEditor::new(
-                format!("collaborator-body-code-{}", hit.record.id),
-                "Callback body preview",
-                body_text,
-            )
-            .language("http")
-            .read_only(true),
-        ));
-
-    let split = if size == Size::Compact {
-        col()
-            .w_full()
-            .child(headers_panel)
-            .child(ui::divider(t))
-            .child(body_panel)
-    } else {
-        row()
-            .w_full()
-            .align(Align::Start)
-            .child(col().w(0.0).grow(1.0).min_w(0.0).child(headers_panel))
-            .child(ui::vdivider(t))
-            .child(col().w(0.0).grow(1.0).min_w(0.0).child(body_panel))
-    };
-
+            col().child(facts.fade_scroll_y(cx, "collaborator-facts-scroll", ui::Surface::Island)),
+            request,
+            |app| &mut app.collaborator.split_detail,
+        ),
+    );
     col()
         .key("collaborator-detail")
         .w_full()
-        .shrink(0.0)
-        .child(detail_head)
-        .child(
-            col()
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .gap(space::XXS)
-                .child(
-                    role::data(t, title.clone())
-                        .weight(ui::tokens::SEMIBOLD)
-                        .family(Family::Mono)
-                        .min_w(0.0)
-                        .tooltip(title),
-                )
-                .child(role::caption(t, meta.clone()).min_w(0.0).tooltip(meta)),
-        )
-        .child(ui::divider(t))
-        .child(split)
+        .grow(1.0)
+        .h(0.0)
+        .child(head)
+        .child(body)
 }
 
-pub fn view(app: &App, cx: &Cx) -> El<App> {
+fn payloads_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
-    let width = app.pane_width(cx, Pane::Collaborator);
-    let size = Size::of(width);
+    let s = &app.collaborator;
+    let ids = s
+        .snapshot
+        .as_ref()
+        .map_or(&[][..], |sn| sn.identifiers.as_slice());
+    if ids.is_empty() {
+        return ui::empty_state(
+            cx,
+            "collaborator-payloads-empty",
+            "No payloads yet",
+            Some(
+                "A payload is a unique URL or host name. Put it in a request; whatever calls it back is matched to it here.",
+            ),
+            Some(
+                ui::button(
+                    cx,
+                    "collaborator-payloads-generate",
+                    "Generate payload",
+                    Kind::Primary,
+                )
+                .icon(Builtin::Plus)
+                .disabled(s.busy)
+                .on_press(|app: &mut App, _| generate_payloads(app, false))
+                .build(cx),
+            ),
+        );
+    }
+    let ink = grid::Ink::of(t);
+    let wide = size != Size::Compact;
+    let mut cols: Vec<table::Col> = vec![("URL", W::Grow(2.0), false)];
+    if wide {
+        cols.push(("DNS host", W::Grow(1.6), false));
+    }
+    cols.push(("Hits", table::fit(&ink, "Hits"), true));
+    cols.push(("Last hit", table::fit(&ink, "00:00:00"), false));
 
-    col()
-        .key("collaborator-pane")
+    let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
+        cx,
+        "collaborator-id-rows",
+        ui::Surface::Island,
+    );
+    for (idx, item) in ids.iter().enumerate() {
+        let identifier = item.identifier.clone();
+        let mut cells = vec![table::data(&ink, item.url.clone(), ink.body)];
+        if wide {
+            cells.push(table::data(
+                &ink,
+                item.dns_host.clone().unwrap_or_default(),
+                ink.muted,
+            ));
+        }
+        cells.push(table::figure(&ink, item.hits.to_string()));
+        cells.push(table::data(
+            &ink,
+            item.last_hit_ms.map(format_time).unwrap_or_default(),
+            ink.muted,
+        ));
+        let menu_id = identifier.clone();
+        rows = rows.child(
+            table::row_of(
+                &ink,
+                format!("collaborator-id-row-{idx}"),
+                s.selected_payload.as_deref() == Some(identifier.as_str()),
+                &cols,
+                cells,
+            )
+            .on_press(move |app: &mut App| {
+                app.collaborator.selected_payload = Some(identifier.clone());
+            })
+            .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
+                app.collaborator.selected_payload = Some(menu_id.clone());
+                app.collaborator.menu.open_at(ev.at);
+            }),
+        );
+    }
+
+    let chosen = s
+        .selected_payload
+        .as_deref()
+        .and_then(|sel| ids.iter().find(|r| r.identifier == sel));
+    let mut items = Vec::new();
+    if let Some(item) = chosen {
+        let url = item.url.clone();
+        items.push(
+            MenuOption::new("Copy URL")
+                .icon(Builtin::Copy)
+                .on_press(move |app: &mut App, act| {
+                    copy_text(app, act, url.clone(), "payload URL")
+                }),
+        );
+        let dns = item.dns_host.clone();
+        items.push(
+            MenuOption::new("Copy DNS host")
+                .disabled(dns.is_none())
+                .on_press(move |app: &mut App, act| {
+                    if let Some(host) = dns.clone() {
+                        copy_text(app, act, host, "DNS host");
+                    }
+                }),
+        );
+        let id = item.identifier.clone();
+        items.push(
+            MenuOption::new("Show its interactions").on_press(move |app: &mut App, _| {
+                app.collaborator.filter = id.clone();
+                app.collaborator.tab = Tab::Interactions;
+            }),
+        );
+    }
+    let tk = Tokens::of(t);
+    let footer = row()
+        .key("collaborator-payloads-footer")
         .w_full()
-        .h_full()
-        .child(top_toolbar(app, cx, width))
-        .child(ui::divider(t))
+        .shrink(0.0)
+        .h(tk.control_h + 2.0 * space::SM)
+        .pad_xy(tk.inset, 0.0)
+        .gap(tk.gap)
+        .align(Align::Center)
         .child(
-            col()
-                .key("collaborator-scroll")
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .scroll_y()
-                .child(catchers_section(app, cx))
-                .child(ui::divider(t))
-                .child(payloads_section(app, cx, size))
-                .child(ui::divider(t))
-                .child(interactions_section(app, cx, size)),
+            role::label(
+                t,
+                format!(
+                    "{} {}, kept in this workspace",
+                    ids.len(),
+                    if ids.len() == 1 {
+                        "payload"
+                    } else {
+                        "payloads"
+                    }
+                ),
+            )
+            .color(t.colors.text_muted)
+            .w(0.0)
+            .grow(1.0),
         )
+        .child(
+            ui::button(cx, "collaborator-forget", "Forget all", Kind::Ghost)
+                .icon(Builtin::Trash)
+                .disabled(s.busy)
+                .on_press(|app: &mut App, _| forget_identifiers(app))
+                .build(cx),
+        );
+    ContextMenu::new(
+        "collaborator-payload-menu",
+        col()
+            .key("collaborator-payloads")
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .child(table::head(cx, &ink, "collaborator-id-head", &cols))
+            .child(rows)
+            .child(ui::divider(t))
+            .child(footer),
+    )
+    .items(items)
+    .bind(&s.menu, |app: &mut App| &mut app.collaborator.menu)
+    .build(cx)
 }
 
 #[cfg(test)]
@@ -2502,5 +2546,46 @@ mod tests {
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn hit(id: i64, label: &str, path: &str) -> CollaboratorInteraction {
+        CollaboratorInteraction {
+            record: OastCallbackRecord {
+                id,
+                token: format!("tok{id}"),
+                label: label.to_string(),
+                method: if label == "dns" { "DNS A" } else { "GET" }.to_string(),
+                path: path.to_string(),
+                headers_json: "[]".to_string(),
+                body_preview: String::new(),
+                remote_addr: "127.0.0.1:5000".to_string(),
+                timestamp_ms: 0,
+            },
+            matched_identifier: None,
+        }
+    }
+
+    #[test]
+    fn type_filter_keeps_only_that_protocol_and_composes_with_search() {
+        let hits = vec![
+            hit(1, "", "/cb/abc"),
+            hit(2, "dns", "abc.oast.test"),
+            hit(3, "", "/cb/xyz"),
+        ];
+        let ids =
+            |v: Vec<&CollaboratorInteraction>| v.iter().map(|h| h.record.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(filter_interactions(&hits, "", KindFilter::All)),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            ids(filter_interactions(&hits, "", KindFilter::Http)),
+            [1, 3]
+        );
+        assert_eq!(ids(filter_interactions(&hits, "", KindFilter::Dns)), [2]);
+        assert_eq!(
+            ids(filter_interactions(&hits, "abc", KindFilter::Http)),
+            [1]
+        );
     }
 }

@@ -1,42 +1,42 @@
+== added
+press decoder-add-step
 == op-open
-press decoder-op
+press decoder-step-op-0
 tick 100
 settle
 == hmac
-press decoder-op:list:24
+press decoder-step-op-0:list:24
 settle
-== added
+== reordered
 press decoder-add-step
+press decoder-step-op-1
+tick 100
+press decoder-step-op-1:list:0
+press decoder-step-down-0
 == hex-input
 press decoder-input-view:1
 == hex-error
-focus decoder-input
+focus decoder-input:area
 select-all
 type zz 4
 tick 100
 == smart
 press decoder-input-view:0
-focus decoder-input
+focus decoder-input:area
 select-all
 type eyJyb2xlIjoiYXVkaXRvciJ9
 press decoder-smart
 tick 100
 == step-error
 press decoder-clear-steps
-focus decoder-input
+focus decoder-input:area
 select-all
 type not base64 !!
-press decoder-op
-tick 100
-press decoder-op:list:5
 press decoder-add-step
-press decoder-op
 tick 100
-press decoder-op:list:0
-press decoder-add-step
 == empty-chain
 press decoder-clear-steps
-focus decoder-input
+focus decoder-input:area
 select-all
 key Backspace
 == jwt
@@ -51,7 +51,7 @@ type secret
 press decoder-jwt-resign-btn
 tick 100
 == jwt-invalid
-focus decoder-jwt-input
+focus decoder-jwt-input:area
 select-all
 type not-a-jwt
 tick 100

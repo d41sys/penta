@@ -12,6 +12,13 @@ tick 100
 settle
 scroll-to-end scans-wizard-scroll
 settle
+== preset-light
+press scans-wizard-preset:1
+tick 100
+settle
+== checks
+scroll scans-wizard-scroll 600
+settle
 == wizard-audit
 press scans-wizard-kind
 tick 100
@@ -124,8 +131,12 @@ settle
 press scans-task-rename
 tick 100
 settle
-== filter-running
+== filter-open
 press scans-rename-cancel
+press scans-filter
+tick 100
+settle
+== filter-running
 press scans-filter-state:1
 tick 100
 settle
@@ -135,6 +146,7 @@ tick 100
 settle
 == query-none
 press scans-filter-state:0
+press scans-filter
 focus scans-filter-query:input
 type zzz
 tick 100

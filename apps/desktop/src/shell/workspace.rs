@@ -8,7 +8,7 @@ use weft::{Align, Builtin, Cx, El, OpenOptions, col, el, icon, row};
 use super::footer::fit_middle;
 use super::{icons, now_ms, topbar::ago};
 use crate::App;
-use crate::ui::{self, Kind, Tokens, space, text};
+use crate::ui::{self, FadeScroll, Kind, Tokens, space, text};
 
 /// The dialog's width.
 const DIALOG_W: f32 = 640.0;
@@ -130,14 +130,13 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
     let err = app.shell.workspace_gate_error.as_ref();
 
     let mut list = col()
-        .key("shell-gate-list")
         .w_full()
         .max_h(LIST_MAX_H)
         .pad(space::XS)
         .gap(space::XXS)
         .radius(tk.radius.control)
         .fill(ui::color::well(t))
-        .scroll_y();
+        .fade_scroll_y(cx, "shell-gate-list", ui::Surface::Well);
     let current = app.host.as_ref().map(|h| h.folder.as_path());
     if let Some(h) = &app.host {
         let opened = app

@@ -1,5 +1,7 @@
 == canonical-filter-dfir
-press workflows-filter-dfir-purple
+press workflows-suite-filter
+tick 100
+press workflows-suite-filter:list:6
 tick 100
 settle
 == canonical-dry-run
@@ -9,11 +11,22 @@ press workflows-dry-run
 tick 400
 settle
 == canonical-filter-all
-press workflows-filter-all
+press workflows-suite-filter
+tick 100
+press workflows-suite-filter:list:0
 tick 100
 press workflows-item-hardware-ot-purple
 press workflows-dry-run
 tick 400
+settle
+== canonical-search-empty
+focus workflows-search:input
+type zz-no-such-workflow
+tick 100
+settle
+== canonical-search-cleared
+press workflows-list-clear
+tick 100
 settle
 == suites
 press workflows-tabs:1
@@ -36,11 +49,11 @@ press workflows-tabs:3
 tick 100
 settle
 == cbom-json
-press workflows-cbom-json-toggle
+press workflows-cbom-view:1
 tick 200
 settle
 == cbom-empty-input
-press workflows-cbom-json-toggle
+press workflows-cbom-view:0
 focus workflows-cbom-input:area
 key a cmd
 key Backspace

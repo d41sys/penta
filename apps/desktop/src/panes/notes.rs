@@ -3,7 +3,7 @@
 //!   with Edit / Split / Preview (`weft::md::Markdown` + `weft::kit::Mdx`)
 //! - Confined Workspace Files explorer (create, read, edit, save, delete; blocks traversal, symlinks,
 //!   and reserved internal workspace files)
-//! - Offline Security Knowledge Base (`penta_agent::search_knowledge`) with framework filter chips
+//! - Offline Security Knowledge Base (`penta_agent::search_knowledge`) with a framework select
 //!   and detail viewer
 //! - Methodology Playbook Skills (`penta_agent::list_playbook_skills` / `save_playbook_skill`)
 //!   with `SKILL.md` authoring and live Markdown preview
@@ -13,14 +13,14 @@ use std::path::{Component, Path, PathBuf};
 use penta_agent::{
     KnowledgeEntry, PlaybookSkill, list_playbook_skills, save_playbook_skill, search_knowledge,
 };
-use penta_policy::{FsConfinementError, WorkspaceRoot};
-use weft::kit::{Banner, Mdx, MenuOption, Textarea, Tone};
+use penta_policy::{EntryKind, FsConfinementError, WorkspaceRoot};
+use weft::kit::{Banner, Mdx, Tone};
 use weft::md::{CodeHeader, Markdown, MdStyle, Quote, TableRules};
 use weft::{Act, Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, space};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, space};
 
 /// Hard size cap for workspace notes and text files (4 MiB).
 pub const MAX_WORKSPACE_FILE_BYTES: usize = 4 * 1024 * 1024;
@@ -110,12 +110,12 @@ impl EditorMode {
 enum OpenMenu {
     NotesMode,
     SkillMode,
+    KbFramework,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceFileEntry {
     pub path: String,
-    pub is_dir: bool,
     pub bytes: u64,
 }
 
@@ -250,110 +250,80 @@ pub fn write_confined_workspace_file(
         .map_err(|e| e.to_string())
 }
 
-/// List non-reserved, non-symlink files inside `workspace_dir`.
+/// The deepest folder the file list walks into, and the most files it lists.
+const MAX_LIST_DEPTH: usize = 4;
+const MAX_LISTED_FILES: usize = 500;
+/// How many entries of one folder are read: room for the folders and skipped names among them.
+const MAX_DIR_ENTRIES: usize = 4 * MAX_LISTED_FILES;
+
+/// List non-reserved, non-symlink files inside `workspace_dir`, through
+/// `penta_policy::WorkspaceRoot` (symlinks are never listed or entered).
 pub fn list_confined_workspace_files(
     workspace_dir: &Path,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
-    let canonical_root = std::fs::canonicalize(workspace_dir)
-        .map_err(|e| format!("Failed to resolve workspace root: {e}"))?;
+    let root = WorkspaceRoot::open(workspace_dir)
+        .map_err(|e| format!("Failed to open workspace root: {e}"))?;
     let mut out = Vec::new();
-    collect_confined_dir(&canonical_root, &canonical_root, None, 0, &mut out);
+    collect_confined_dir(&root, None, 0, &mut out)?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 
 fn collect_confined_dir(
-    canonical_root: &Path,
-    dir: &Path,
+    root: &WorkspaceRoot,
     prefix: Option<&str>,
     depth: usize,
     out: &mut Vec<WorkspaceFileEntry>,
-) {
-    if depth > 4 || out.len() >= 500 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= 500 {
+) -> Result<(), String> {
+    let entries = root
+        .read_dir(prefix.map(Path::new), MAX_DIR_ENTRIES)
+        .map_err(|e| e.to_string())?;
+    for entry in entries {
+        if out.len() >= MAX_LISTED_FILES {
             break;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
         let rel_path = match prefix {
-            Some(p) => format!("{p}/{name}"),
-            None => name,
+            Some(p) => format!("{p}/{}", entry.name),
+            None => entry.name,
         };
         if validate_workspace_user_rel_path(&rel_path).is_err() {
             continue;
         }
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            if let Ok(canon) = std::fs::canonicalize(&path)
-                && canon.starts_with(canonical_root)
-            {
-                collect_confined_dir(canonical_root, &canon, Some(&rel_path), depth + 1, out);
+        match entry.kind {
+            EntryKind::Dir if depth < MAX_LIST_DEPTH => {
+                // A folder that cannot be read is left out, not the whole list.
+                let _ = collect_confined_dir(root, Some(&rel_path), depth + 1, out);
             }
-        } else if meta.is_file() {
-            out.push(WorkspaceFileEntry {
+            EntryKind::Dir => {}
+            EntryKind::File => out.push(WorkspaceFileEntry {
                 path: rel_path,
-                is_dir: false,
-                bytes: meta.len(),
-            });
+                bytes: entry.len,
+            }),
         }
     }
+    Ok(())
 }
 
-/// Delete a single regular, non-symlink user file inside `workspace_dir`.
+/// Delete a single regular, non-symlink user file inside `workspace_dir` through
+/// `penta_policy::WorkspaceRoot`. `false` when there is no such file.
 pub fn delete_confined_workspace_file(
     workspace_dir: &Path,
     rel_path: &str,
 ) -> Result<bool, String> {
     let clean_rel = validate_workspace_user_rel_path(rel_path)?;
-    let canonical_root = std::fs::canonicalize(workspace_dir)
-        .map_err(|e| format!("Failed to resolve workspace root: {e}"))?;
-
-    let components: Vec<_> = clean_rel.components().collect();
-    let mut current = canonical_root.clone();
-    for (idx, comp) in components.iter().enumerate() {
-        current.push(comp.as_os_str());
-        let meta = match std::fs::symlink_metadata(&current) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e.to_string()),
-        };
-        if meta.file_type().is_symlink() {
-            return Err(format!("Refused symlink in workspace path '{rel_path}'."));
+    let root = WorkspaceRoot::open(workspace_dir).map_err(|e| e.to_string())?;
+    match root.remove_file(&clean_rel) {
+        Ok(()) => Ok(true),
+        Err(FsConfinementError::Io(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+            ) =>
+        {
+            Ok(false)
         }
-        let is_last = idx + 1 == components.len();
-        if !is_last {
-            if !meta.is_dir() {
-                return Err(format!(
-                    "Workspace path parent is not a directory for '{rel_path}'."
-                ));
-            }
-        } else if !meta.is_file() {
-            return Ok(false);
-        }
+        Err(e) => Err(e.to_string()),
     }
-
-    let parent = current
-        .parent()
-        .ok_or_else(|| "Refused workspace path without parent.".to_string())?;
-    let canonical_parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
-    if !canonical_parent.starts_with(&canonical_root) {
-        return Err(format!(
-            "Refused workspace path outside workspace root '{rel_path}'."
-        ));
-    }
-    std::fs::remove_file(&current).map_err(|e| e.to_string())?;
-    Ok(true)
 }
 
 /// Search `penta_agent::search_knowledge` with support for both native frameworks
@@ -507,9 +477,15 @@ pub struct State {
     file_save_block: Option<String>,
     /// Listing the workspace files failed.
     list_error: Option<String>,
+    /// The file list has been read once (or failed to be), so an empty list means no files.
+    files_loaded: bool,
+    /// Shares the first side of each resizable split takes.
+    splits: ui::Splits,
     /// The file the operator was warned about leaving unsaved edits for; choosing it again
     /// discards them. Any edit or save disarms it.
     discard_armed_for: Option<String>,
+    /// The file whose Delete was pressed once; a second press on it deletes the file.
+    delete_armed_for: Option<String>,
     new_file_name: String,
     // Knowledge Base
     kb_query: String,
@@ -557,7 +533,10 @@ impl Default for State {
             file_error: None,
             file_save_block: None,
             list_error: None,
+            files_loaded: false,
+            splits: ui::Splits::default(),
             discard_armed_for: None,
+            delete_armed_for: None,
             new_file_name: String::new(),
             kb_query: String::new(),
             kb_framework: "all".to_string(),
@@ -684,6 +663,7 @@ fn apply_file_list(st: &mut State, res: Result<Vec<WorkspaceFileEntry>, String>)
         }
         Err(err) => st.list_error = Some(err),
     }
+    st.files_loaded = true;
 }
 
 /// What choosing `target` in the file list (or creating it) does.
@@ -713,6 +693,30 @@ fn leave_file(st: &mut State, target: &str) -> Leave {
     );
     st.discard_armed_for = Some(target.to_string());
     Leave::Warn(warning)
+}
+
+/// Delete pressed on `path`: the first press arms it, a second press on the same file says
+/// to delete (and disarms). Pressing Delete on another file arms that one instead.
+fn arm_delete(st: &mut State, path: &str) -> bool {
+    if st.delete_armed_for.as_deref() == Some(path) {
+        st.delete_armed_for = None;
+        true
+    } else {
+        st.delete_armed_for = Some(path.to_string());
+        false
+    }
+}
+
+/// The Delete button on a file row: asks for a second press naming the file before deleting.
+fn press_delete(app: &mut App, path: String) {
+    if arm_delete(&mut app.notes, &path) {
+        delete_workspace_file(app, path);
+    } else {
+        app.toast(
+            Tone::Warning,
+            format!("Press Delete on '{path}' again to delete it for good."),
+        );
+    }
 }
 
 /// The operator changed the open file's text: a warning given before no longer covers it.
@@ -1071,196 +1075,418 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
+/// The island header's actions (`panes::header_actions`): the shown tab's save, and its
+/// refresh or copy where it has one.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.notes;
+    match st.tab {
+        NotesTab::EngagementNotes => vec![
+            ui::chrome_button("notes-save", "Save notes.md", Builtin::Save)
+                .disabled(st.notes_saving || st.notes_save_block.is_some())
+                .on_press(|s: &mut App, _| save_engagement_notes(s))
+                .build(cx)
+                .tooltip("Save notes.md"),
+        ],
+        NotesTab::WorkspaceFiles => vec![
+            ui::chrome_button("notes-files-refresh", "Refresh files", Builtin::Refresh)
+                .on_press(|s: &mut App, _| refresh_workspace_files(s))
+                .build(cx)
+                .tooltip("Refresh files"),
+            ui::chrome_button("notes-file-save", "Save file", Builtin::Save)
+                .disabled(st.selected_file.is_none() || st.file_save_block.is_some())
+                .on_press(|s: &mut App, _| save_selected_workspace_file(s))
+                .build(cx)
+                .tooltip("Save file"),
+        ],
+        NotesTab::KnowledgeBase => {
+            let entry = selected_kb_entry(st);
+            let copy_text = entry.map(kb_entry_text);
+            vec![
+                ui::chrome_button("notes-kb-copy", "Copy entry", Builtin::Copy)
+                    .disabled(copy_text.is_none())
+                    .on_press(move |s: &mut App, act: &mut Act| {
+                        if let Some(text) = &copy_text {
+                            act.copy(text.clone());
+                            s.toast(Tone::Success, "Copied knowledge entry.");
+                        }
+                    })
+                    .build(cx)
+                    .tooltip("Copy entry"),
+            ]
+        }
+        NotesTab::PlaybookSkills => vec![
+            ui::chrome_button("notes-skill-save", "Save SKILL.md", Builtin::Save)
+                .disabled(st.selected_skill_id.is_none() || st.skill_saving)
+                .on_press(|s: &mut App, _| save_current_playbook_skill(s))
+                .build(cx)
+                .tooltip("Save SKILL.md"),
+        ],
+    }
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::Notes);
     let size = app.pane_size(cx, Pane::Notes);
-    let mut tb = ui::toolbar("notes-toolbar", pane_w);
-
-    match app.notes.tab {
-        NotesTab::EngagementNotes => {
-            let mode_seg = ui::segmented("notes-mode", "Notes view mode", EDITOR_MODE_LABELS)
-                .selected(Some(app.notes.notes_mode.index()))
-                .on_select(|s, _, idx| {
-                    s.notes.notes_mode = EditorMode::from_index(idx);
-                })
-                .fold(size, app.notes.open == Some(OpenMenu::NotesMode), |s, o| {
-                    s.notes.open = o.then_some(OpenMenu::NotesMode)
-                })
-                .build(cx);
-            let save_label = if app.notes.notes_saving {
-                "Saving…"
-            } else if app.notes.notes_dirty {
-                "Save*"
-            } else {
-                "Save"
-            };
-            let save_btn = ui::button(cx, "notes-save", save_label, Kind::Primary)
-                .icon(Builtin::Check)
-                .disabled(app.notes.notes_saving || app.notes.notes_save_block.is_some())
-                .on_press(|s: &mut App, _| save_engagement_notes(s))
-                .build(cx);
-            tb = tb
-                .end(Item::new(mode_seg, 180.0))
-                .end(Item::new(save_btn, 92.0));
-        }
-        NotesTab::WorkspaceFiles => {
-            let refresh_btn = ui::button(cx, "notes-files-refresh", "Refresh", Kind::Quiet)
-                .icon(Builtin::Refresh)
-                .on_press(|s: &mut App, _| refresh_workspace_files(s))
-                .build(cx);
-            tb = tb.end(
-                Item::new(refresh_btn, 96.0).fold(
-                    1,
-                    MenuOption::new("Refresh files")
-                        .on_press(|s: &mut App, _| refresh_workspace_files(s)),
-                ),
-            );
-        }
-        NotesTab::KnowledgeBase => {
-            let count_tag = ui::tag(
-                cx,
-                format!("{} entries", app.notes.kb_entries.len()),
-                Tone::Neutral,
-            );
-            tb = tb.end(Item::new(count_tag, 96.0));
-        }
-        NotesTab::PlaybookSkills => {
-            let save_btn = ui::button(
-                cx,
-                "notes-skill-save",
-                if app.notes.skill_saving {
-                    "Saving…"
-                } else {
-                    "Save SKILL.md"
-                },
-                Kind::Primary,
-            )
-            .icon(Builtin::Check)
-            .disabled(app.notes.selected_skill_id.is_none() || app.notes.skill_saving)
-            .on_press(|s: &mut App, _| save_current_playbook_skill(s))
-            .build(cx);
-            tb = tb.end(Item::new(save_btn, 136.0));
-        }
-    }
-
-    let body = match app.notes.tab {
-        NotesTab::EngagementNotes => view_engagement_notes(app, cx, size),
-        NotesTab::WorkspaceFiles => view_workspace_files(app, cx, size),
-        NotesTab::KnowledgeBase => view_knowledge_base(app, cx, size),
-        NotesTab::PlaybookSkills => view_playbook_skills(app, cx, size),
+    let (bar, body) = match app.notes.tab {
+        NotesTab::EngagementNotes => (
+            notes_toolbar(app, cx, pane_w),
+            view_engagement_notes(app, cx, size),
+        ),
+        NotesTab::WorkspaceFiles => (
+            files_toolbar(app, cx, pane_w),
+            view_workspace_files(app, cx, size),
+        ),
+        NotesTab::KnowledgeBase => (
+            kb_toolbar(app, cx, pane_w),
+            view_knowledge_base(app, cx, size),
+        ),
+        NotesTab::PlaybookSkills => (
+            skills_toolbar(app, cx, pane_w),
+            view_playbook_skills(app, cx, size),
+        ),
     };
-
     col()
         .key("notes-root")
         .w_full()
         .h_full()
-        .child(tb.build(app, cx))
+        .child(bar)
         .child(ui::divider(t))
         .child(body)
 }
 
-fn view_engagement_notes(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
+/// A caption at a toolbar's end, cut under a tooltip when the row is short.
+fn bar_caption(t: &weft::Theme, words: String) -> Item {
+    let w = ui::text_w(Tokens::of(t).text.caption.size, &words);
+    Item::new(
+        ui::text::caption(t, words.clone())
+            .tooltip(words)
+            .min_w(0.0),
+        w,
+    )
+}
+
+/// Edit, Split or Preview for the text `field` picks out of the state, folding to a menu
+/// (`menu`) in a compact pane.
+fn mode_segment(
+    app: &App,
+    cx: &Cx,
+    key: &str,
+    label: &str,
+    mode: EditorMode,
+    menu: OpenMenu,
+    field: fn(&mut State) -> &mut EditorMode,
+) -> El<App> {
+    let size = app.pane_size(cx, Pane::Notes);
+    ui::segmented(key, label, EDITOR_MODE_LABELS)
+        .selected(Some(mode.index()))
+        .on_select(move |s, _, idx| *field(&mut s.notes) = EditorMode::from_index(idx))
+        .fold(size, app.notes.open == Some(menu), move |s, o| {
+            s.notes.open = o.then_some(menu)
+        })
+        .build(cx)
+}
+
+fn mode_segment_w(t: &weft::Theme) -> f32 {
     let tk = Tokens::of(t);
+    EDITOR_MODE_LABELS
+        .iter()
+        .map(|l| ui::text_w(tk.text.label.size, l) + 2.0 * space::MD)
+        .sum::<f32>()
+        + 2.0 * space::XS
+}
+
+fn notes_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let t = cx.theme();
     let st = &app.notes;
-
-    let status_bar = row()
-        .w_full()
-        .pad_xy(tk.inset, space::XS)
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(ui::text::data_muted(t, NOTES_FILE_PATH))
-        .child(ui::text::caption(t, st.notes_status.as_str()).tooltip(st.notes_status.clone()))
-        .child(el().grow(1.0))
-        .child(ui::text::caption(
-            t,
-            format!("{} / 4 MiB", format_bytes(st.notes_text.len() as u64)),
-        ));
-
-    let editor_pane = col()
-        .key("notes-editor-col")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(ui::section_header(cx, "notes-editor-head", "Markdown", []))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .scroll_y()
-                .pad_xy(tk.inset, tk.block)
-                .child(
-                    Textarea::new(
-                        "notes-markdown-input",
-                        "Engagement notes markdown",
-                        st.notes_text.clone(),
-                    )
-                    .min_height(260.0)
-                    .on_change(|s: &mut App, _, v| {
-                        s.notes.notes_text = ui::text::sanitize_display(v);
-                        s.notes.notes_dirty = true;
-                        s.notes.notes_status = "Unsaved changes".to_string();
-                        s.notes.notes_md.set(&s.notes.notes_text);
-                    })
-                    .build(cx)
-                    .grow(1.0),
-                ),
-        );
-
-    let preview_pane = col()
-        .key("notes-preview-col")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(ui::section_header(cx, "notes-preview-head", "Preview", []))
-        .child(
-            col()
-                .key("notes-preview-scroll")
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .scroll_y()
-                .fill(ui::color::well(t))
-                .pad_xy(tk.inset, tk.block)
-                .child(st.notes_md.view(cx)),
-        );
-
-    let content = match st.notes_mode {
-        EditorMode::Edit => editor_pane,
-        EditorMode::Preview => preview_pane,
-        EditorMode::Split => {
-            if size == Size::Compact {
-                col()
-                    .key("notes-split")
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .child(editor_pane)
-                    .child(ui::divider(t))
-                    .child(preview_pane)
-            } else {
-                row()
-                    .key("notes-split")
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .child(editor_pane.w(0.0).grow(1.0).h_full())
-                    .child(ui::vdivider(t))
-                    .child(preview_pane.w(0.0).grow(1.0).h_full())
-            }
-        }
+    let mode = mode_segment(
+        app,
+        cx,
+        "notes-mode",
+        "Notes view",
+        st.notes_mode,
+        OpenMenu::NotesMode,
+        |s| &mut s.notes_mode,
+    );
+    let status = if st.notes_saving {
+        "Saving…".to_string()
+    } else {
+        st.notes_status.clone()
     };
+    ui::toolbar("notes-toolbar", width)
+        .start(Item::new(mode, mode_segment_w(t)))
+        .end(bar_caption(t, status))
+        .end(bar_caption(
+            t,
+            format!("{} of 4 MiB", format_bytes(st.notes_text.len() as u64)),
+        ))
+        .build(app, cx)
+}
 
+/// An editor region: the well edge to edge, filling what is left.
+fn editor_region(key: &str, area: El<App>) -> El<App> {
+    col().key(key).w_full().grow(1.0).h(0.0).child(area)
+}
+
+/// Rendered Markdown on the island, scrolling with fades.
+fn preview_region(cx: &Cx, key: &str, md: &Markdown<App>) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    col()
+        .key(key)
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, &format!("{key}-scroll"), ui::Surface::Island)
+        .pad_xy(tk.inset, tk.block)
+        .child(md.view(cx))
+}
+
+/// The box under a sub-tab's toolbar that its split fills.
+fn body_span(app: &App, cx: &Cx) -> (f32, f32) {
+    (
+        app.pane_width(cx, Pane::Notes),
+        app.below_toolbar(cx, Pane::Notes),
+    )
+}
+
+/// A list beside its detail (over it in a compact pane) filling `span`, the first side
+/// `initial` of it until the divider is dragged.
+fn body_split(
+    app: &App,
+    key: &'static str,
+    initial: f32,
+    compact: bool,
+    span: (f32, f32),
+) -> ui::Split {
+    ui::split(key, "Resize", &app.notes.splits.get(key), span)
+        .initial(initial)
+        .stack(compact)
+}
+
+/// Edit, Split or Preview of one Markdown text: the editor beside its preview when there is
+/// room, over it when not, the divider between them resizing.
+fn markdown_body(
+    app: &App,
+    cx: &Cx,
+    key: &'static str,
+    mode: EditorMode,
+    size: Size,
+    span: (f32, f32),
+    (editor, preview): (El<App>, El<App>),
+) -> El<App> {
+    match mode {
+        EditorMode::Edit => editor,
+        EditorMode::Preview => preview,
+        EditorMode::Split => col().w_full().grow(1.0).h(0.0).child(
+            body_split(app, key, 0.5, size == Size::Compact, span).build(
+                cx,
+                editor,
+                preview,
+                move |s| s.notes.splits.at(key),
+            ),
+        ),
+    }
+}
+
+fn view_engagement_notes(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let st = &app.notes;
+    let editor = editor_region(
+        "notes-editor-col",
+        ui::text_area(
+            "notes-markdown-input",
+            "Engagement notes markdown",
+            st.notes_text.clone(),
+        )
+        .placeholder("Scope, test accounts, observations…")
+        .fill()
+        .on_change(|s: &mut App, _, v| {
+            s.notes.notes_text = ui::text::sanitize_display(v);
+            s.notes.notes_dirty = true;
+            s.notes.notes_status = "Unsaved changes".to_string();
+            s.notes.notes_md.set(&s.notes.notes_text);
+        })
+        .build(cx),
+    );
+    let preview = preview_region(cx, "notes-preview-col", &st.notes_md);
     col()
         .key("notes-engagement-body")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(status_bar)
-        .child(ui::divider(t))
-        .child(content)
+        .child(markdown_body(
+            app,
+            cx,
+            "notes-split",
+            st.notes_mode,
+            size,
+            body_span(app, cx),
+            (editor, preview),
+        ))
+}
+
+fn files_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.notes;
+    const FIELD_W: f32 = 240.0;
+    let field = ui::field(
+        cx,
+        "notes-new-file-input",
+        "New file path",
+        st.new_file_name.clone(),
+    )
+    .placeholder("reports/summary.md")
+    .on_change(|s: &mut App, _, v| s.notes.new_file_name = v)
+    .on_submit(|s: &mut App, _| create_workspace_file(s))
+    .build(cx)
+    .w(FIELD_W);
+    let create_label = "Create file";
+    let create = ui::button(cx, "notes-new-file-btn", create_label, Kind::Quiet)
+        .icon(Builtin::Plus)
+        .disabled(st.new_file_name.trim().is_empty())
+        .on_press(|s: &mut App, _| create_workspace_file(s))
+        .build(cx);
+    let create_w = ui::text_w(tk.text.body.size, create_label) + tk.icon + 3.0 * space::MD;
+    let open = match &st.selected_file {
+        Some(path) if st.file_dirty => format!("{path}, unsaved"),
+        Some(path) => path.clone(),
+        None => match st.files.len() {
+            1 => "1 file".to_string(),
+            n => format!("{n} files"),
+        },
+    };
+    ui::toolbar("notes-files-toolbar", width)
+        .start(Item::new(field, FIELD_W))
+        .start(Item::new(create, create_w))
+        .end(bar_caption(t, open))
+        .build(app, cx)
+}
+
+/// A row of a list beside an editor: the whole row chooses, the chosen one is tinted.
+fn list_row(t: &weft::Theme, key: String, label: String, chosen: bool) -> El<App> {
+    let tk = Tokens::of(t);
+    let tint = |on| {
+        if on {
+            ui::color::selection(t)
+        } else {
+            weft::Color::TRANSPARENT
+        }
+    };
+    row()
+        .key(key)
+        .role(Role::Option)
+        .label(label)
+        .selected(chosen)
+        .focusable()
+        .focus_ring(t.colors.focus_ring)
+        .w_full()
+        .min_h(tk.row_h)
+        .pad_xy(tk.inset, space::XS)
+        .gap(space::SM)
+        .align(Align::Center)
+        .fill(tint(chosen))
+        .hover_fill(if chosen {
+            ui::color::selection(t)
+        } else {
+            ui::color::hover(t)
+        })
+}
+
+/// The workspace files as a tree: a folder row before the first file under it, every row
+/// indented by its depth.
+fn file_tree(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.notes;
+    let mut list = col().key("notes-files-tree").w_full();
+    let mut shown_dirs: Vec<&str> = Vec::new();
+    for f in &st.files {
+        let parts: Vec<&str> = f.path.split('/').collect();
+        let depth = parts.len() - 1;
+        // Folders not shown yet, from the outermost in.
+        for d in 0..depth {
+            let end = parts[..=d].iter().map(|p| p.len()).sum::<usize>() + d;
+            let dir = &f.path[..end];
+            if shown_dirs.contains(&dir) {
+                continue;
+            }
+            shown_dirs.push(dir);
+            list = list.child(
+                row()
+                    .key(format!("notes-dir-row-{dir}"))
+                    .w_full()
+                    .h(tk.row_h)
+                    .pad_xy(tk.inset, 0.0)
+                    .gap(space::SM)
+                    .align(Align::Center)
+                    .children((d > 0).then(|| el().w(d as f32 * space::LG).shrink(0.0)))
+                    .child(
+                        weft::icon(Builtin::Folder)
+                            .size(tk.icon)
+                            .color(t.colors.text_muted)
+                            .el()
+                            .shrink(0.0),
+                    )
+                    .child(
+                        ui::text::body(t, parts[d])
+                            .max_lines(1)
+                            .tooltip(dir.to_string())
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        let chosen = st.selected_file.as_deref() == Some(f.path.as_str());
+        let open_path = f.path.clone();
+        let del_path = f.path.clone();
+        let name = parts.last().copied().unwrap_or_default();
+        list = list.child(
+            list_row(
+                t,
+                format!("notes-file-row-{}", f.path),
+                f.path.clone(),
+                chosen,
+            )
+            .on_press(move |s: &mut App| open_workspace_file(s, open_path.clone()))
+            .children((depth > 0).then(|| el().w(depth as f32 * space::LG).shrink(0.0)))
+            .child(
+                weft::icon(Builtin::File)
+                    .size(tk.icon)
+                    .color(t.colors.text_muted)
+                    .el()
+                    .shrink(0.0),
+            )
+            .child(
+                ui::text::body(t, name)
+                    .max_lines(1)
+                    .tooltip(f.path.clone())
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .child(ui::text::figure(t, format_bytes(f.bytes)).shrink(0.0))
+            .child(
+                ui::icon_button(
+                    cx,
+                    &format!("notes-file-del-{}", f.path),
+                    &format!("Delete {}", f.path),
+                    if st.delete_armed_for.as_deref() == Some(f.path.as_str()) {
+                        Builtin::Warning
+                    } else {
+                        Builtin::Trash
+                    },
+                )
+                .on_press(move |s: &mut App, _| press_delete(s, del_path.clone()))
+                .build(cx)
+                .tooltip(
+                    if st.delete_armed_for.as_deref() == Some(f.path.as_str()) {
+                        format!("Press again to delete {}", f.path)
+                    } else {
+                        format!("Delete {}", f.path)
+                    },
+                ),
+            ),
+        );
+    }
+    list
 }
 
 fn view_workspace_files(app: &App, cx: &Cx, size: Size) -> El<App> {
@@ -1268,720 +1494,424 @@ fn view_workspace_files(app: &App, cx: &Cx, size: Size) -> El<App> {
     let tk = Tokens::of(t);
     let st = &app.notes;
 
-    let create_row = wrap_row()
-        .pad_xy(tk.inset, space::SM)
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(ui::labeled_field(
+    let list_body = if let Some(err) = &st.list_error {
+        ui::empty_state(
             cx,
-            "New file",
-            ui::field(
-                cx,
-                "notes-new-file-input",
-                "New file path",
-                st.new_file_name.clone(),
-            )
-            .placeholder("reports/summary.md")
-            .on_change(|s: &mut App, _, v| s.notes.new_file_name = v)
-            .build(cx)
-            .w(240.0),
-        ))
-        .child(
-            ui::button(cx, "notes-new-file-btn", "Create File", Kind::Quiet)
-                .icon(Builtin::Plus)
-                .disabled(st.new_file_name.trim().is_empty())
-                .on_press(|s: &mut App, _| create_workspace_file(s))
-                .build(cx),
+            "notes-files-list-err",
+            "Could not list files",
+            Some(err.as_str()),
+            Some(
+                ui::button(cx, "notes-files-retry", "Retry", Kind::Quiet)
+                    .icon(Builtin::Refresh)
+                    .on_press(|s: &mut App, _| refresh_workspace_files(s))
+                    .build(cx),
+            ),
         )
-        .child(ui::tag(cx, "WorkspaceRoot Confined", Tone::Accent));
-
-    let mut left_scroll = col()
-        .key("notes-files-list")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-
-    if st.files.is_empty() {
-        left_scroll = left_scroll.child(ui::empty_state(
+    } else if !st.files_loaded {
+        ui::empty_state(cx, "notes-files-loading", "Loading files…", None, None)
+    } else if st.files.is_empty() {
+        ui::empty_state(
             cx,
             "notes-files-empty",
-            "No user files yet",
-            Some("Create a confined workspace file above. Internal database, vault, and blob files are excluded."),
+            "No files yet",
+            Some("Name a file in the field above and create it."),
             None,
-        ));
+        )
     } else {
-        for f in &st.files {
-            let is_sel = st.selected_file.as_deref() == Some(f.path.as_str());
-            let open_path = f.path.clone();
-            let del_path = f.path.clone();
-            left_scroll = left_scroll
-                .child(
-                    row()
-                        .key(format!("notes-file-row-{}", f.path))
-                        .role(Role::Option)
-                        .label(f.path.clone())
-                        .selected(is_sel)
-                        .focusable()
-                        .focus_ring(t.colors.focus_ring)
-                        .w_full()
-                        .pad_xy(tk.inset, space::XS)
-                        .gap(space::SM)
-                        .align(Align::Center)
-                        .fill(if is_sel {
-                            ui::color::selection(t)
-                        } else {
-                            weft::Color::TRANSPARENT
-                        })
-                        .hover_fill(if is_sel {
-                            ui::color::selection(t)
-                        } else {
-                            ui::color::hover(t)
-                        })
-                        .on_press(move |s: &mut App| open_workspace_file(s, open_path.clone()))
-                        .child(
-                            ui::text::data(t, f.path.as_str())
-                                .min_w(0.0)
-                                .grow(1.0)
-                                .tooltip(f.path.clone()),
-                        )
-                        .child(ui::text::caption(t, format_bytes(f.bytes)))
-                        .child(
-                            ui::icon_button(
-                                cx,
-                                &format!("notes-file-del-{}", f.path),
-                                &format!("Delete {}", f.path),
-                                Builtin::Trash,
-                            )
-                            .on_press(move |s: &mut App, _| {
-                                delete_workspace_file(s, del_path.clone())
-                            })
-                            .build(cx),
-                        ),
-                )
-                .child(ui::divider(t));
-        }
-    }
-
-    let left_pane = col()
-        .key("notes-files-left")
-        .child(ui::section_header(
-            cx,
-            "notes-files-head",
-            "Workspace Files",
-            [ui::text::caption(t, format!("{} files", st.files.len()))],
-        ))
-        .children(st.list_error.as_ref().map(|err| {
-            col().pad_xy(tk.inset, space::SM).child(
-                Banner::callout(
-                    "notes-files-list-err",
-                    Tone::Danger,
-                    format!("Could not list workspace files: {err}"),
-                )
-                .build(cx),
-            )
-        }))
-        .child(left_scroll);
-
-    let right_pane = match &st.selected_file {
-        Some(path) => {
-            let mut pane = col()
-                .key("notes-file-editor-pane")
-                .child(ui::section_header(
-                    cx,
-                    "notes-file-editor-head",
-                    path,
-                    [ui::button(
-                        cx,
-                        "notes-file-save",
-                        if st.file_dirty {
-                            "Save File*"
-                        } else {
-                            "Save File"
-                        },
-                        Kind::Primary,
-                    )
-                    .icon(Builtin::Check)
-                    .disabled(st.file_save_block.is_some())
-                    .on_press(|s: &mut App, _| save_selected_workspace_file(s))
-                    .build(cx)],
-                ));
-            if let Some(err) = &st.file_error {
-                pane =
-                    pane.child(col().pad_xy(tk.inset, space::SM).child(
-                        Banner::callout("notes-file-err", Tone::Danger, err.clone()).build(cx),
-                    ));
-            }
-            pane.child(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .pad_xy(tk.inset, tk.block)
-                    .child(
-                        Textarea::new(
-                            "notes-file-content",
-                            "Workspace file content editor",
-                            st.file_content.clone(),
-                        )
-                        .min_height(260.0)
-                        .on_change(|s: &mut App, _, v| edit_file(&mut s.notes, v))
-                        .build(cx)
-                        .grow(1.0),
-                    ),
-            )
-        }
-        None => {
-            let mut empty = col().w_full().grow(1.0).h(0.0);
-            if let Some(err) = &st.file_error {
-                empty = empty.child(col().pad_xy(tk.inset, space::SM).child(
-                    Banner::callout("notes-file-err-empty", Tone::Danger, err.clone()).build(cx),
-                ));
-            }
-            empty.child(ui::empty_state(
-                cx,
-                "notes-file-editor-empty",
-                "Workspace File Explorer",
-                Some("Select a file on the left or create a new WorkspaceRoot-confined text file."),
-                None,
-            ))
-        }
-    };
-
-    let split = if size == Size::Compact {
         col()
-            .key("notes-files-split")
             .w_full()
             .grow(1.0)
             .h(0.0)
-            .child(left_pane.w_full().h(200.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_pane.w_full().grow(1.0).h(0.0))
-    } else {
-        let lw = if size == Size::Wide { 320.0 } else { 260.0 };
-        row()
-            .key("notes-files-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.w(lw).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_pane.grow(1.0).w(0.0).h_full())
+            .fade_scroll_y(cx, "notes-files-list", ui::Surface::Island)
+            .pad_xy(0.0, space::XS)
+            .child(file_tree(app, cx))
+    };
+    let left = col().key("notes-files-left").child(list_body);
+
+    let mut right = col().key("notes-file-editor-pane");
+    if let Some(err) = &st.file_error {
+        right = right.child(
+            row()
+                .key("notes-file-err-row")
+                .w_full()
+                .shrink(0.0)
+                .pad_xy(tk.inset, space::SM)
+                .child(Banner::callout("notes-file-err", Tone::Danger, err.clone()).build(cx)),
+        );
+    }
+    right = match &st.selected_file {
+        Some(_) => right.child(editor_region(
+            "notes-file-editor",
+            ui::text_area(
+                "notes-file-content",
+                "Workspace file content editor",
+                st.file_content.clone(),
+            )
+            .mono()
+            .fill()
+            .on_change(|s: &mut App, _, v| edit_file(&mut s.notes, v))
+            .build(cx),
+        )),
+        None => right.child(ui::empty_state(
+            cx,
+            "notes-file-editor-empty",
+            "No file open",
+            Some("Choose a file in the list to read and edit it here."),
+            None,
+        )),
     };
 
+    let split = body_split(
+        app,
+        "notes-files-split",
+        0.26,
+        size == Size::Compact,
+        body_span(app, cx),
+    )
+    .build(cx, left, right, |s| s.notes.splits.at("notes-files-split"));
     col()
         .key("notes-files-body")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(create_row)
-        .child(ui::divider(t))
         .child(split)
+}
+
+fn selected_kb_entry(st: &State) -> Option<&KnowledgeEntry> {
+    st.selected_kb_id
+        .as_deref()
+        .and_then(|id| st.kb_entries.iter().find(|e| e.id == id))
+        .or_else(|| st.kb_entries.first())
+}
+
+fn kb_entry_text(entry: &KnowledgeEntry) -> String {
+    format!(
+        "{} ({}): {}\n\nSummary:\n{}\n\nVerification focus:\n{}\n\nRemediation:\n{}",
+        entry.id,
+        entry.framework,
+        entry.title,
+        entry.summary,
+        entry.verification_focus,
+        entry.remediation
+    )
+}
+
+fn kb_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.notes;
+    const SEARCH_W: f32 = 240.0;
+    let search = ui::field(
+        cx,
+        "notes-kb-search",
+        "Search the knowledge base",
+        st.kb_query.clone(),
+    )
+    .placeholder("Search CWE, OWASP, ATT&CK…")
+    .on_change(|s: &mut App, _, v| {
+        s.notes.kb_query = v;
+        recompute_kb(s);
+    })
+    .build(cx)
+    .w(SEARCH_W);
+    let at = KB_FRAMEWORKS
+        .iter()
+        .position(|(id, _)| *id == st.kb_framework);
+    let framework = ui::select("notes-kb-framework", "Framework")
+        .options(KB_FRAMEWORKS.map(|(_, label)| label))
+        .selected(at)
+        .open(st.open == Some(OpenMenu::KbFramework))
+        .on_open(|s, o| s.notes.open = o.then_some(OpenMenu::KbFramework))
+        .on_choose(|s, i| {
+            if let Some((id, _)) = KB_FRAMEWORKS.get(i) {
+                s.notes.kb_framework = (*id).to_string();
+                recompute_kb(s);
+            }
+        })
+        .build(cx);
+    let widest = KB_FRAMEWORKS
+        .iter()
+        .map(|(_, l)| ui::text_w(tk.text.body.size, l))
+        .fold(0.0, f32::max);
+    ui::toolbar("notes-kb-toolbar", width)
+        .start(Item::new(search, SEARCH_W))
+        .start(Item::new(framework, widest + tk.icon + 3.0 * space::MD))
+        .end(bar_caption(t, format!("{} entries", st.kb_entries.len())))
+        .build(app, cx)
 }
 
 fn view_knowledge_base(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.notes;
+    let selected = selected_kb_entry(st);
 
-    let mut chips = wrap_row()
-        .pad_xy(tk.inset, space::SM)
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(
-            ui::field(
-                cx,
-                "notes-kb-search",
-                "Search CWE, OWASP, ATT&CK…",
-                st.kb_query.clone(),
-            )
-            .on_change(|s: &mut App, _, v| {
-                s.notes.kb_query = v;
-                recompute_kb(s);
-            })
-            .build(cx)
-            .w(240.0),
-        );
-
-    for (fw_id, label) in KB_FRAMEWORKS {
-        let active = st.kb_framework == fw_id;
-        chips = chips.child(
-            ui::chip_toggle(cx, &format!("notes-kb-fw-{fw_id}"), label, active)
-                .on_change(move |s: &mut App, _, _| {
-                    s.notes.kb_framework = fw_id.to_string();
-                    recompute_kb(s);
-                })
-                .build(cx),
-        );
-    }
-
-    let selected = st
-        .selected_kb_id
-        .as_deref()
-        .and_then(|id| st.kb_entries.iter().find(|e| e.id == id))
-        .or_else(|| st.kb_entries.first());
-
-    let mut list_scroll = col()
-        .key("notes-kb-list")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-
-    if st.kb_entries.is_empty() {
-        list_scroll = list_scroll.child(ui::empty_state(
+    let list_body = if st.kb_entries.is_empty() {
+        ui::empty_state(
             cx,
             "notes-kb-empty",
-            "No knowledge entries match",
-            Some("Try another keyword or reset the framework filter to All."),
+            "No entries match",
+            Some("Try another word, or set the framework to All."),
             None,
-        ));
+        )
     } else {
+        let mut list = col().key("notes-kb-list-rows").w_full();
         for entry in &st.kb_entries {
-            let is_sel = selected.is_some_and(|s| s.id == entry.id);
+            let chosen = selected.is_some_and(|s| s.id == entry.id);
             let eid = entry.id.clone();
-            list_scroll = list_scroll
+            list = list.child(
+                list_row(
+                    t,
+                    format!("notes-kb-item-{}", entry.id),
+                    entry.title.clone(),
+                    chosen,
+                )
+                .pad_xy(tk.inset, space::SM)
+                .on_press(move |s: &mut App| s.notes.selected_kb_id = Some(eid.clone()))
                 .child(
                     col()
-                        .key(format!("notes-kb-item-{}", entry.id))
-                        .role(Role::Option)
-                        .label(entry.title.clone())
-                        .selected(is_sel)
-                        .focusable()
-                        .focus_ring(t.colors.focus_ring)
-                        .w_full()
-                        .align(Align::Start)
-                        .pad_xy(tk.inset, space::SM)
-                        .gap(space::XS)
-                        .fill(if is_sel {
-                            ui::color::selection(t)
-                        } else {
-                            weft::Color::TRANSPARENT
-                        })
-                        .hover_fill(if is_sel {
-                            ui::color::selection(t)
-                        } else {
-                            ui::color::hover(t)
-                        })
-                        .on_press(move |s: &mut App| {
-                            s.notes.selected_kb_id = Some(eid.clone());
-                        })
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(space::SM)
-                                .align(Align::Center)
-                                .child(ui::tag(cx, entry.id.clone(), Tone::Accent))
-                                .child(ui::tag(cx, entry.framework.clone(), Tone::Neutral)),
-                        )
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(space::XXS)
                         .child(
                             ui::text::body_strong(t, entry.title.as_str())
-                                .min_w(0.0)
-                                .tooltip(entry.title.clone()),
+                                .max_lines(1)
+                                .tooltip(entry.title.clone())
+                                .min_w(0.0),
                         )
                         .child(
-                            ui::text::caption(t, entry.summary.as_str())
-                                .min_w(0.0)
-                                .tooltip(entry.summary.clone()),
+                            ui::text::caption(t, format!("{}, {}", entry.id, entry.framework))
+                                .tooltip(entry.summary.clone())
+                                .min_w(0.0),
                         ),
-                )
-                .child(ui::divider(t));
-        }
-    }
-
-    let left_pane = col()
-        .key("notes-kb-left")
-        .child(ui::section_header(
-            cx,
-            "notes-kb-list-head",
-            "Offline Taxonomy",
-            [ui::text::caption(
-                t,
-                format!("{} matches", st.kb_entries.len()),
-            )],
-        ))
-        .child(list_scroll);
-
-    let right_pane = match selected {
-        Some(entry) => {
-            let copy_text = format!(
-                "{} ({}) — {}\n\nSummary:\n{}\n\nVerification Focus:\n{}\n\nRemediation:\n{}",
-                entry.id,
-                entry.framework,
-                entry.title,
-                entry.summary,
-                entry.verification_focus,
-                entry.remediation
+                ),
             );
+        }
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "notes-kb-list", ui::Surface::Island)
+            .pad_xy(0.0, space::XS)
+            .child(list)
+    };
+    let left = col().key("notes-kb-left").child(list_body);
+
+    let right = match selected {
+        Some(entry) => {
+            let block = |key: &str, title: &str, body: &str| {
+                col()
+                    .key(key.to_string())
+                    .w_full()
+                    .gap(space::XS)
+                    .child(ui::text::body_strong(t, title))
+                    .child(ui::text::body(t, body.to_string()).align_self(Align::Start))
+            };
             let mut tags = wrap_row().gap(space::XS).align(Align::Center);
             for tag_val in &entry.tags {
                 tags = tags.child(ui::tag(cx, tag_val.clone(), Tone::Neutral));
             }
             col()
                 .key("notes-kb-detail")
-                .child(ui::section_header(
-                    cx,
-                    "notes-kb-detail-head",
-                    &entry.id,
-                    [
-                        ui::tag(cx, entry.framework.clone(), Tone::Accent),
-                        ui::button(cx, "notes-kb-copy", "Copy Entry", Kind::Quiet)
-                            .icon(Builtin::Copy)
-                            .on_press(move |s: &mut App, act: &mut Act| {
-                                act.copy(copy_text.clone());
-                                s.toast(Tone::Success, "Copied knowledge entry.");
-                            })
-                            .build(cx),
-                    ],
-                ))
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(cx, "notes-kb-detail-scroll", ui::Surface::Island)
+                .pad_xy(tk.inset, tk.block)
+                .gap(tk.block)
                 .child(
                     col()
-                        .key("notes-kb-detail-scroll")
                         .w_full()
-                        .grow(1.0)
-                        .h(0.0)
-                        .scroll_y()
-                        .pad_xy(tk.inset, tk.block)
-                        .gap(tk.block)
-                        .child(
-                            ui::text::title(t, entry.title.as_str())
-                                .align_self(Align::Start)
-                                .tooltip(entry.title.clone()),
-                        )
-                        .child(tags)
-                        .child(
-                            col()
-                                .w_full()
-                                .gap(space::XS)
-                                .child(ui::text::body_strong(t, "Summary"))
-                                .child(
-                                    ui::text::body(t, entry.summary.as_str())
-                                        .align_self(Align::Start),
-                                ),
-                        )
-                        .child(
-                            col()
-                                .key("notes-kb-verify")
-                                .w_full()
-                                .gap(space::XS)
-                                .child(ui::text::body_strong(t, "Verification Focus"))
-                                .child(
-                                    ui::text::body(t, entry.verification_focus.as_str())
-                                        .color(t.colors.text_muted)
-                                        .align_self(Align::Start),
-                                ),
-                        )
-                        .child(
-                            col()
-                                .w_full()
-                                .gap(space::XS)
-                                .child(ui::text::body_strong(t, "Remediation"))
-                                .child(
-                                    col()
-                                        .w_full()
-                                        .pad_xy(space::MD, space::SM)
-                                        .fill(ui::color::well(t))
-                                        .radius(tk.radius.control)
-                                        .child(
-                                            ui::text::body(t, entry.remediation.as_str())
-                                                .align_self(Align::Start),
-                                        ),
-                                ),
-                        ),
+                        .gap(space::XXS)
+                        .child(ui::text::title(t, entry.title.as_str()).align_self(Align::Start))
+                        .child(ui::text::caption(
+                            t,
+                            format!("{}, {}", entry.id, entry.framework),
+                        )),
                 )
+                .children((!entry.tags.is_empty()).then_some(tags))
+                .child(block("notes-kb-summary", "Summary", &entry.summary))
+                .child(block(
+                    "notes-kb-verify",
+                    "Verification focus",
+                    &entry.verification_focus,
+                ))
+                .child(block(
+                    "notes-kb-remediation",
+                    "Remediation",
+                    &entry.remediation,
+                ))
         }
         None => ui::empty_state(
             cx,
             "notes-kb-detail-empty",
-            "Select an entry",
-            Some(
-                "Inspect verification checklists and remediation guidance for CWE, OWASP, and MITRE ATT&CK.",
-            ),
+            "No entry chosen",
+            Some("Choose an entry to read its checks and remediation."),
             None,
         ),
     };
 
-    let split = if size == Size::Compact {
-        col()
-            .key("notes-kb-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.w_full().h(220.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_pane.w_full().grow(1.0).h(0.0))
-    } else {
-        let lw = if size == Size::Wide { 360.0 } else { 290.0 };
-        row()
-            .key("notes-kb-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.w(lw).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_pane.grow(1.0).w(0.0).h_full())
-    };
-
+    let split = body_split(
+        app,
+        "notes-kb-split",
+        0.3,
+        size == Size::Compact,
+        body_span(app, cx),
+    )
+    .build(cx, left, col().child(right), |s| {
+        s.notes.splits.at("notes-kb-split")
+    });
     col()
         .key("notes-kb-body")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(chips)
-        .child(ui::divider(t))
         .child(split)
+}
+
+fn skills_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.notes;
+    const FIELD_W: f32 = 220.0;
+    let field = ui::field(
+        cx,
+        "notes-skill-new-id",
+        "New playbook id",
+        st.new_skill_id.clone(),
+    )
+    .placeholder("custom-api-check")
+    .on_change(|s: &mut App, _, v| s.notes.new_skill_id = v)
+    .on_submit(|s: &mut App, _| create_new_playbook_skill(s))
+    .build(cx)
+    .w(FIELD_W);
+    let create_label = "New playbook";
+    let create = ui::button(cx, "notes-skill-create", create_label, Kind::Quiet)
+        .icon(Builtin::Plus)
+        .disabled(st.new_skill_id.trim().is_empty())
+        .on_press(|s: &mut App, _| create_new_playbook_skill(s))
+        .build(cx);
+    let create_w = ui::text_w(tk.text.body.size, create_label) + tk.icon + 3.0 * space::MD;
+    let mode = mode_segment(
+        app,
+        cx,
+        "notes-skill-mode",
+        "Playbook view",
+        st.skill_mode,
+        OpenMenu::SkillMode,
+        |s| &mut s.skill_mode,
+    );
+    ui::toolbar("notes-skills-toolbar", width)
+        .start(Item::new(field, FIELD_W))
+        .start(Item::new(create, create_w))
+        .end(Item::new(mode, mode_segment_w(t)))
+        .build(app, cx)
 }
 
 fn view_playbook_skills(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.notes;
-
     let active_skill = st
         .selected_skill_id
         .as_deref()
         .and_then(|id| st.skills.iter().find(|s| s.id == id))
         .or_else(|| st.skills.first());
 
-    let create_bar = wrap_row()
-        .pad_xy(tk.inset, space::SM)
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(ui::labeled_field(
+    let list_body = if st.skills.is_empty() {
+        ui::empty_state(
             cx,
-            "New SKILL",
-            ui::field(
-                cx,
-                "notes-skill-new-id",
-                "New playbook ID",
-                st.new_skill_id.clone(),
-            )
-            .placeholder("custom-api-check")
-            .on_change(|s: &mut App, _, v| s.notes.new_skill_id = v)
-            .build(cx)
-            .w(220.0),
-        ))
-        .child(
-            ui::button(cx, "notes-skill-create", "New Playbook", Kind::Quiet)
-                .icon(Builtin::Plus)
-                .disabled(st.new_skill_id.trim().is_empty())
-                .on_press(|s: &mut App, _| create_new_playbook_skill(s))
-                .build(cx),
+            "notes-skills-empty",
+            "No playbooks yet",
+            Some("Name one in the field above and create it."),
+            None,
         )
-        .child(ui::tag(
-            cx,
-            format!("{} playbooks", st.skills.len()),
-            Tone::Neutral,
-        ));
-
-    let mut list_scroll = col()
-        .key("notes-skills-list")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-
-    for skill in &st.skills {
-        let is_sel = active_skill.is_some_and(|a| a.id == skill.id);
-        let sid = skill.id.clone();
-        let md_src = skill.markdown.clone();
-        list_scroll = list_scroll
-            .child(
-                col()
-                    .key(format!("notes-skill-item-{}", skill.id))
-                    .role(Role::Option)
-                    .label(skill.name.clone())
-                    .selected(is_sel)
-                    .focusable()
-                    .focus_ring(t.colors.focus_ring)
-                    .w_full()
-                    .pad_xy(tk.inset, space::SM)
-                    .gap(space::XS)
-                    .fill(if is_sel {
-                        ui::color::selection(t)
-                    } else {
-                        weft::Color::TRANSPARENT
-                    })
-                    .hover_fill(if is_sel {
-                        ui::color::selection(t)
-                    } else {
-                        ui::color::hover(t)
-                    })
-                    .on_press(move |s: &mut App| {
-                        s.notes.selected_skill_id = Some(sid.clone());
-                        s.notes.skill_draft = ui::text::sanitize_display(md_src.as_str());
-                        s.notes.skill_md.set(&s.notes.skill_draft);
-                    })
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(space::SM)
-                            .align(Align::Center)
-                            .child(
-                                ui::text::body_strong(t, skill.name.as_str())
-                                    .min_w(0.0)
-                                    .grow(1.0)
-                                    .tooltip(skill.name.clone()),
-                            )
-                            .child(ui::tag(
-                                cx,
-                                skill.category.clone(),
-                                if skill.builtin {
-                                    Tone::Neutral
-                                } else {
-                                    Tone::Accent
-                                },
-                            )),
-                    )
-                    .child(
-                        ui::text::caption(t, skill.summary.as_str())
-                            .min_w(0.0)
-                            .tooltip(skill.summary.clone()),
-                    ),
-            )
-            .child(ui::divider(t));
-    }
-
-    let left_pane = col()
-        .key("notes-skills-left")
-        .child(ui::section_header(
-            cx,
-            "notes-skills-list-head",
-            "Playbook Skills",
-            [ui::tag(cx, "SKILL.md", Tone::Neutral)],
-        ))
-        .child(list_scroll);
-
-    let mode_seg = ui::segmented("notes-skill-mode", "Playbook view mode", EDITOR_MODE_LABELS)
-        .selected(Some(st.skill_mode.index()))
-        .on_select(|s, _, idx| {
-            s.notes.skill_mode = EditorMode::from_index(idx);
-        })
-        .fold(size, st.open == Some(OpenMenu::SkillMode), |s, o| {
-            s.notes.open = o.then_some(OpenMenu::SkillMode)
-        })
-        .build(cx);
-
-    let skill_editor = col()
-        .key("notes-skill-editor-col")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(ui::section_header(
-            cx,
-            "notes-skill-editor-head",
-            "Markdown",
-            [],
-        ))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .scroll_y()
-                .pad_xy(tk.inset, tk.block)
-                .child(
-                    Textarea::new(
-                        "notes-skill-textarea",
-                        "Playbook SKILL.md markdown",
-                        st.skill_draft.clone(),
-                    )
-                    .min_height(240.0)
-                    .on_change(|s: &mut App, _, v| {
-                        s.notes.skill_draft = ui::text::sanitize_display(v);
-                        s.notes.skill_md.set(&s.notes.skill_draft);
-                    })
-                    .build(cx)
-                    .grow(1.0),
-                ),
-        );
-
-    let skill_preview = col()
-        .key("notes-skill-preview-col")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(ui::section_header(
-            cx,
-            "notes-skill-preview-head",
-            "Preview",
-            [],
-        ))
-        .child(
-            col()
-                .key("notes-skill-preview-scroll")
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .scroll_y()
-                .fill(ui::color::well(t))
-                .pad_xy(tk.inset, tk.block)
-                .child(st.skill_md.view(cx)),
-        );
-
-    let right_body = match st.skill_mode {
-        EditorMode::Edit => skill_editor,
-        EditorMode::Preview => skill_preview,
-        EditorMode::Split => {
-            if size == Size::Compact {
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .child(skill_editor)
-                    .child(ui::divider(t))
-                    .child(skill_preview)
-            } else {
-                row()
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .child(skill_editor.w(0.0).grow(1.0).h_full())
-                    .child(ui::vdivider(t))
-                    .child(skill_preview.w(0.0).grow(1.0).h_full())
-            }
-        }
-    };
-
-    let right_title = active_skill.map_or("Playbook", |s| s.name.as_str());
-    let right_pane = col()
-        .key("notes-skill-detail")
-        .child(ui::section_header(
-            cx,
-            "notes-skill-detail-head",
-            right_title,
-            [mode_seg],
-        ))
-        .child(right_body);
-
-    let split = if size == Size::Compact {
-        col()
-            .key("notes-skills-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.w_full().h(200.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_pane.w_full().grow(1.0).h(0.0))
     } else {
-        let lw = if size == Size::Wide { 320.0 } else { 260.0 };
-        row()
-            .key("notes-skills-split")
+        let mut list = col().key("notes-skills-rows").w_full();
+        for skill in &st.skills {
+            let chosen = active_skill.is_some_and(|a| a.id == skill.id);
+            let sid = skill.id.clone();
+            let md_src = skill.markdown.clone();
+            let kind = if skill.builtin { "Built in" } else { "Custom" };
+            list = list.child(
+                list_row(
+                    t,
+                    format!("notes-skill-item-{}", skill.id),
+                    skill.name.clone(),
+                    chosen,
+                )
+                .pad_xy(tk.inset, space::SM)
+                .on_press(move |s: &mut App| {
+                    s.notes.selected_skill_id = Some(sid.clone());
+                    s.notes.skill_draft = ui::text::sanitize_display(md_src.as_str());
+                    s.notes.skill_md.set(&s.notes.skill_draft);
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(space::XXS)
+                        .child(
+                            ui::text::body_strong(t, skill.name.as_str())
+                                .max_lines(1)
+                                .tooltip(skill.name.clone())
+                                .min_w(0.0),
+                        )
+                        .child(
+                            ui::text::caption(t, format!("{}, {kind}", skill.category))
+                                .tooltip(skill.summary.clone())
+                                .min_w(0.0),
+                        ),
+                ),
+            );
+        }
+        col()
             .w_full()
             .grow(1.0)
             .h(0.0)
-            .child(left_pane.w(lw).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_pane.grow(1.0).w(0.0).h_full())
+            .fade_scroll_y(cx, "notes-skills-list", ui::Surface::Island)
+            .pad_xy(0.0, space::XS)
+            .child(list)
     };
+    let left = col().key("notes-skills-left").child(list_body);
 
+    let editor = editor_region(
+        "notes-skill-editor-col",
+        ui::text_area(
+            "notes-skill-textarea",
+            "Playbook SKILL.md markdown",
+            st.skill_draft.clone(),
+        )
+        .fill()
+        .on_change(|s: &mut App, _, v| {
+            s.notes.skill_draft = ui::text::sanitize_display(v);
+            s.notes.skill_md.set(&s.notes.skill_draft);
+        })
+        .build(cx),
+    );
+    let preview = preview_region(cx, "notes-skill-preview-col", &st.skill_md);
+    let split = body_split(
+        app,
+        "notes-skills-split",
+        0.26,
+        size == Size::Compact,
+        body_span(app, cx),
+    );
+    let right = col().key("notes-skill-detail").child(markdown_body(
+        app,
+        cx,
+        "notes-skill-split",
+        st.skill_mode,
+        size,
+        split.layout().second,
+        (editor, preview),
+    ));
+    let split = split.build(cx, left, right, |s| s.notes.splits.at("notes-skills-split"));
     col()
         .key("notes-skills-body")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(create_bar)
-        .child(ui::divider(t))
         .child(split)
 }
 
@@ -2112,6 +2042,64 @@ mod tests {
         assert!(delete_confined_workspace_file(dir.path(), "notes.md")?);
         assert!(list_confined_workspace_files(dir.path())?.is_empty());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_walks_folders_and_skips_symlinks() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        std::fs::write(outside.path().join("secret.md"), "s")?;
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("out"))?;
+        write_confined_workspace_file(dir.path(), "reports/q1/summary.md", "abc")?;
+        let files = list_confined_workspace_files(dir.path())?;
+        assert_eq!(
+            files,
+            vec![WorkspaceFileEntry {
+                path: "reports/q1/summary.md".into(),
+                bytes: 3
+            }]
+        );
+        assert!(delete_confined_workspace_file(dir.path(), "out/secret.md").is_err());
+        assert!(!delete_confined_workspace_file(dir.path(), "reports")?);
+        assert!(outside.path().join("secret.md").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_inside_the_root_are_not_listed_or_deleted_through()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        write_confined_workspace_file(dir.path(), "reports/x", "keep")?;
+        std::fs::create_dir_all(dir.path().join("blobs"))?;
+        std::fs::write(dir.path().join("blobs/x"), "blob")?;
+        std::os::unix::fs::symlink("reports", dir.path().join("alias"))?;
+        std::os::unix::fs::symlink("blobs", dir.path().join("blobalias"))?;
+        std::os::unix::fs::symlink(".", dir.path().join("here"))?;
+        let files = list_confined_workspace_files(dir.path())?;
+        assert_eq!(
+            files,
+            vec![WorkspaceFileEntry {
+                path: "reports/x".into(),
+                bytes: 4
+            }]
+        );
+        assert!(delete_confined_workspace_file(dir.path(), "alias/x").is_err());
+        assert!(delete_confined_workspace_file(dir.path(), "blobalias/x").is_err());
+        assert!(delete_confined_workspace_file(dir.path(), "here/reports/x").is_err());
+        assert!(dir.path().join("reports/x").exists());
+        assert!(dir.path().join("blobs/x").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn delete_needs_a_second_press_on_the_same_file() {
+        let mut st = State::default();
+        assert!(!arm_delete(&mut st, "a.md"), "the first press only arms");
+        assert!(!arm_delete(&mut st, "b.md"), "another file re-arms");
+        assert!(arm_delete(&mut st, "b.md"), "the second press deletes");
+        assert!(!arm_delete(&mut st, "b.md"), "and disarms");
     }
 
     fn is_warn(leave: Leave) -> bool {

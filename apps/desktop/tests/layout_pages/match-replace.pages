@@ -1,0 +1,79 @@
+== more
+press match-replace-toolbar-more
+tick 200
+settle
+== variables
+press match-replace-toolbar-more:menu:0
+tick 200
+settle
+== variables-error
+press intercept-var-add
+tick 100
+focus intercept-var-1-name:input
+type 1bad
+press intercept-var-save
+tick 200
+settle
+== rule-new
+key Escape
+tick 100
+press match-replace-add
+tick 200
+settle
+== rule-kind
+press intercept-rewrite-kind
+tick 100
+settle
+== rule-error
+press intercept-rewrite-kind:list:5
+tick 100
+focus intercept-rewrite-name:input
+type Broken
+focus intercept-rewrite-target:input
+type (unclosed
+press intercept-rewrite-save
+tick 200
+settle
+== rule-saved
+focus intercept-rewrite-target:input
+key a cmd
+type token=\w+
+press intercept-rewrite-save
+tick 300
+settle
+== search-none
+focus match-replace-search:input
+type nothing-matches-this
+tick 100
+settle
+== ws
+focus match-replace-search:input
+key a cmd
+key Backspace
+press match-replace-mode:1
+tick 300
+settle
+== ws-error
+press websockets-rule-submit
+tick 100
+settle
+== ws-added
+focus websockets-rule-pattern:input
+type "token":"[a-z0-9]{32}"
+focus websockets-rule-replacement:input
+type "token":"redacted-by-a-rather-long-replacement-value"
+focus websockets-rule-comment:input
+type Redact session tokens before they reach the server
+press websockets-rule-submit
+tick 200
+settle
+== ws-selected
+expect-missing websockets-rules-empty
+expect-missing websockets-rules-none
+press websockets-rule-row-0
+tick 100
+settle
+== script
+press match-replace-mode:2
+tick 300
+settle

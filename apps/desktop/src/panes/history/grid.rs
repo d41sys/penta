@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use penta_core::store::{TrafficQueryRow, TrafficSortColumn};
 use penta_core::{TrafficScheme, TrafficState};
-use weft::kit::{ContextMenu, MenuOption};
+use weft::kit::ContextMenu;
 use weft::{
     Act, Align, Builtin, Color, ContextEvent, Cursor, Cx, El, Family, KeyEvent, Role, ScrollState,
     SortOrder, Theme, col, el, icon, list, memo, rich, row, span,
@@ -26,7 +26,7 @@ use super::filter::tool_name;
 use super::{NoteEdit, State, actions};
 use crate::App;
 use crate::host::record_url;
-use crate::panes::Pane;
+use crate::panes::{Pane, message};
 use crate::theme;
 use crate::ui::{self, Tokens, grid, grid::Ink};
 
@@ -668,6 +668,14 @@ fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, page: usize) -> bool {
         act.view_unchanged();
         return false;
     }
+    if let Some(to) = message::send_key(ev) {
+        let Some(id) = h.grid.current() else {
+            act.view_unchanged();
+            return false;
+        };
+        actions::send_to(app, act, to, id);
+        return true;
+    }
     let last = n - 1;
     let at = h
         .grid
@@ -749,69 +757,6 @@ fn next_sort(h: &State, col: usize) -> Option<(usize, bool)> {
     Some((col, descending))
 }
 
-fn menu_items(app: &App) -> Vec<MenuOption<App>> {
-    let h = &app.history;
-    let target = actions::menu_target(app).and_then(|id| h.row(id));
-    let current = target.map(|r| r.color.as_str()).unwrap_or_default();
-    let has_note = target.is_some_and(|r| !r.note.is_empty());
-    let has_tags = target.is_some_and(|r| !r.tags.is_empty());
-    let bookmarked = target.is_some_and(|r| r.bookmarked);
-    let mut highlight: Vec<MenuOption<App>> = theme::HIGHLIGHTS
-        .into_iter()
-        .map(|name| {
-            MenuOption::new(title_case(name))
-                .disabled(current == name)
-                .on_press(move |s: &mut App, _| actions::annotate_color(s, name))
-        })
-        .collect();
-    highlight.push(MenuOption::separator());
-    highlight.push(
-        MenuOption::new("Clear highlight")
-            .disabled(current.is_empty())
-            .on_press(|s: &mut App, _| actions::annotate_color(s, "")),
-    );
-    let mut items = vec![
-        MenuOption::new("Highlight").submenu(highlight),
-        MenuOption::separator(),
-        MenuOption::new(if has_note {
-            "Edit note…"
-        } else {
-            "Add note…"
-        })
-        .on_press(|s: &mut App, a| actions::begin_note(s, a, false)),
-        MenuOption::new(if has_tags {
-            "Edit tags…"
-        } else {
-            "Add tags…"
-        })
-        .on_press(|s: &mut App, a| actions::begin_note(s, a, true)),
-    ];
-    if has_note {
-        items.push(MenuOption::new("Clear note").on_press(|s: &mut App, _| actions::clear_note(s)));
-    }
-    items.extend([
-        MenuOption::new(if bookmarked {
-            "Remove bookmark"
-        } else {
-            "Bookmark"
-        })
-        .on_press(move |s: &mut App, _| actions::bookmark(s, !bookmarked)),
-        MenuOption::separator(),
-        MenuOption::new("Send to Repeater")
-            .icon(Builtin::Send)
-            .on_press(|s: &mut App, a| actions::send_to_repeater(s, a, None)),
-        MenuOption::separator(),
-        MenuOption::new("Add host to scope")
-            .on_press(|s: &mut App, _| actions::change_scope(s, true)),
-        MenuOption::new("Remove host from scope")
-            .on_press(|s: &mut App, _| actions::change_scope(s, false)),
-        MenuOption::separator(),
-        MenuOption::new("Copy URL").on_press(|s: &mut App, a| actions::copy_url(s, a)),
-        MenuOption::new("Copy cURL").on_press(|s: &mut App, a| actions::copy_curl(s, a)),
-    ]);
-    items
-}
-
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let h = &app.history;
     let t = cx.theme();
@@ -846,57 +791,83 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     .w_full()
     .h_full()
     .scroll()
+    .hide_bar_x()
+    .hide_bar_y()
     .focusable()
     .focus_ring(t.colors.focus_ring)
     .on_key_with(move |s: &mut App, a: &mut Act, ev: &KeyEvent| on_key(s, a, ev, page))
     .on_scroll_with(|s: &mut App, a: &mut Act, st: ScrollState| {
-        // Scrolling moves what is drawn, not what the view reads, unless a page is read.
+        // Scrolling moves what is drawn, not what the view reads, unless a page is read or an
+        // edge's fade comes or goes.
         let near_end = st.content.h - (st.offset.y + st.viewport.h) < NEAR_END;
-        if !(near_end && super::load_more(s)) {
+        let edges = ui::Edges::of(&st);
+        let faded = std::mem::replace(&mut s.history.grid_edges, edges) != edges;
+        if !(near_end && super::load_more(s)) && !faded {
             a.view_unchanged();
         }
     });
     if let Some(id) = h.grid.active.filter(|id| h.grid.contains(*id)) {
         grid = grid.active_descendant(format!("{KEY}:r{id}"));
     }
-    ContextMenu::new("history-menu", grid)
-        .items(menu_items(app))
+    // The items are built only while the menu is open, on the row it was opened on.
+    let items = match actions::menu_target(app).filter(|_| h.menu.is_open()) {
+        Some(id) => actions::menu(app, cx, id),
+        None => Vec::new(),
+    };
+    let grid = ContextMenu::new("history-menu", grid)
+        .items(items)
         .bind(&app.history.menu, |s: &mut App| &mut s.history.menu)
-        .build(cx)
+        .build(cx);
+    // The fades lie over the grid, the top one under its sticky header row.
+    col().w_full().h_full().child(grid).children(ui::fades_over(
+        cx,
+        KEY,
+        ui::Surface::Island,
+        row_h,
+    ))
 }
 
-/// The grid, or what stands in its place when there are no rows.
+/// The grid, or what stands in its place when there are no rows: loading, a failed query
+/// with Retry, nothing captured, nothing matching.
 pub fn region(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let h = &app.history;
-    if h.rows.is_empty() && h.loaded {
-        let nothing = h.total == 0 && h.filter.describe().is_empty();
-        let e = col()
-            .key("history-empty-wrap")
-            .w_full()
-            .h_full()
-            .pad(Tokens::of(t).inset)
-            .center()
-            .gap(ui::space::SM);
-        return if nothing {
-            e.child(ui::text::title(t, "No HTTP traffic captured yet").key("history-empty"))
-                .child(
-                    ui::text::body(
-                        t,
-                        "Open a testing browser from Intercept, or send a request from Repeater.",
-                    )
-                    .color(t.colors.text_muted)
-                    .text_align(weft::TextAlign::Center),
-                )
-        } else {
-            e.child(
-                ui::text::body(t, "No exchanges match this filter.")
-                    .key("history-empty")
-                    .color(t.colors.text_muted),
-            )
-        };
+    if !h.rows.is_empty() {
+        return view(app, cx);
     }
-    view(app, cx)
+    if !h.loaded {
+        return ui::empty_state(cx, "history-loading", "Loading traffic", None, None);
+    }
+    if let Some(err) = &h.error {
+        let retry = ui::button(cx, "history-retry", "Retry", ui::Kind::Quiet)
+            .on_press(|s: &mut App, _| super::reload(s))
+            .build(cx);
+        return ui::empty_state(
+            cx,
+            "history-error",
+            "Traffic could not be read",
+            Some(err),
+            Some(retry),
+        );
+    }
+    if h.total == 0 && h.filter.describe().is_empty() && h.filter.expression.is_empty() {
+        return ui::empty_state(
+            cx,
+            "history-empty",
+            "No HTTP traffic captured yet",
+            Some("Open a testing browser from Intercept, or send a request from Repeater."),
+            None,
+        );
+    }
+    let clear = ui::button(cx, "history-empty-clear", "Clear filters", ui::Kind::Quiet)
+        .on_press(|s: &mut App, _| actions::reset_filter(s))
+        .build(cx);
+    ui::empty_state(
+        cx,
+        "history-empty",
+        "No exchanges match this filter",
+        None,
+        Some(clear),
+    )
 }
 
 /// Show the columns in `ids`, in catalog order.

@@ -13,14 +13,12 @@ use super::tabs::TabColor;
 use super::{Axis, Note, icons, menus, now_ms};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Kind, Tokens, space, text};
+use crate::ui::{self, FadeScroll, Kind, Tokens, space, text};
 
 /// A tab's widest.
 const TAB_MAX_W: f32 = 220.0;
 /// The popovers' width.
 const POPOVER_W: f32 = 320.0;
-/// The fade over a tab the strip's edge cuts.
-const TAB_FADE_W: f32 = space::XL;
 /// A tab's close button.
 const TAB_CLOSE: f32 = 16.0;
 /// The bell's unread mark.
@@ -428,11 +426,10 @@ fn notifications(app: &App, cx: &Cx) -> El<App> {
             .build(cx),
     );
     let mut list = col()
-        .key("shell-notes")
         .w_full()
         .max_h(360.0)
         .pad_xy(0.0, space::XS)
-        .scroll_y();
+        .fade_scroll_y(cx, "shell-notes", ui::Surface::Raised);
     if app.shell.notes.is_empty() {
         list = list.child(
             ui::empty_state(cx, "shell-notes-empty", "No notifications yet", None, None)
@@ -463,7 +460,7 @@ fn add_menu(cx: &Cx) -> El<App> {
         .max_h(440.0)
         .pad_xy(space::XS, space::XS)
         .gap(space::XXS)
-        .scroll_y()
+        .fade_scroll_y(cx, "shell-add-menu", ui::Surface::Raised)
         .child(
             row()
                 .w_full()
@@ -562,8 +559,7 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
 
 /// The tab strip with its group chips, and + right after the last tab.
 fn tab_strip(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+    let _t = cx.theme();
     let mut strip = row()
         .key("shell-tabs")
         .role(Role::TabList)
@@ -573,14 +569,12 @@ fn tab_strip(app: &App, cx: &Cx) -> El<App> {
     for item in tab_items(app, cx, false) {
         strip = strip.child(item);
     }
-    let mut scroller = row()
-        .key("shell-tab-scroll")
+    let scroller = row()
         .min_w(0.0)
         .shrink(1.0)
         .h_full()
         .align(Align::Center)
-        .scroll_x()
-        .hide_bar_x()
+        .fade_scroll_x(cx, "shell-tab-scroll", ui::Surface::Page)
         // The window or the tabs changed size: the active tab stays in view.
         .on_scroll_with(|s: &mut App, a, st| {
             let size = (st.viewport.w, st.content.w);
@@ -592,25 +586,6 @@ fn tab_strip(app: &App, cx: &Cx) -> El<App> {
             }
         })
         .child(strip);
-    // A tab cut by an edge of the strip fades out there, so the cut reads as "more".
-    if let Some(st) = cx.scroll("shell-tab-scroll") {
-        let page = t.colors.page;
-        let fade = |left: f32, angle: f32| {
-            el().absolute()
-                .left(left)
-                .top(0.0)
-                .w(TAB_FADE_W)
-                .h(tk.bar_h)
-                .linear_gradient(angle, [(0.0, page), (1.0, page.with_alpha(0.0))])
-        };
-        let max = st.content.w - st.viewport.w;
-        if st.offset.x > 0.5 {
-            scroller = scroller.child(fade(st.offset.x, 90.0));
-        }
-        if st.offset.x < max - 0.5 {
-            scroller = scroller.child(fade(st.offset.x + st.viewport.w - TAB_FADE_W, 270.0));
-        }
-    }
     let add = Dropdown::custom(
         "shell-add",
         "Open tab or split",

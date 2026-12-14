@@ -161,6 +161,7 @@ impl ScanRegistry {
             } else {
                 spec.name.trim().to_string()
             },
+            target: super::model::target_label(&spec),
             kind: spec.kind,
             state: match spec.kind {
                 ScanKind::Audit | ScanKind::Api | ScanKind::Desync | ScanKind::ParamDiscovery => {

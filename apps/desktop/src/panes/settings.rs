@@ -27,7 +27,7 @@ use crate::shell::browser::{BrowserPrefs, BrowserView, ProfileMode};
 use crate::shell::host::ProxyPage;
 use crate::shell::icons;
 use crate::theme::{Accent, BASE_FONT_SIZE, FONT_SIZE_RANGE};
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, space, text};
 
 /// The popup's size when the window has the room.
 const PANEL: (f32, f32) = (880.0, 620.0);
@@ -37,8 +37,6 @@ const PANEL_MARGIN: f32 = space::XL;
 const NAV_W: f32 = 220.0;
 /// Below this width the nav folds into a select above the section.
 const FOLD_W: f32 = 640.0;
-/// The words of a row beside its control never get narrower than this.
-const META_MIN_W: f32 = 200.0;
 const LOOPBACK: &str = "127.0.0.1";
 const ALL_INTERFACES: &str = "0.0.0.0";
 
@@ -684,12 +682,11 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         ),
     };
     let scroll = col()
-        .key("settings-scroll")
         .w_full()
         .grow(1.0)
         .h(0.0)
         .min_h(0.0)
-        .scroll_y()
+        .fade_scroll_y(cx, "settings-scroll", ui::Surface::Island)
         .pad_edges(Edges {
             top: 0.0,
             right: tk.inset,
@@ -811,7 +808,7 @@ fn nav(app: &App, cx: &Cx) -> El<App> {
                 section,
             ));
         }
-        return list.scroll_y();
+        return list.fade_scroll_y(cx, "settings-nav", ui::Surface::Well);
     }
     let found = hits(&s.query);
     if found.is_empty() {
@@ -849,7 +846,7 @@ fn nav(app: &App, cx: &Cx) -> El<App> {
             hit.section,
         ));
     }
-    list.scroll_y()
+    list.fade_scroll_y(cx, "settings-nav", ui::Surface::Well)
 }
 
 /// The folded nav: the sections in a select above the section.
@@ -881,69 +878,16 @@ fn section_select(app: &App, cx: &Cx) -> El<App> {
         .child(menu.w_full())
 }
 
-/// Groups of rows under their names: hairlines between the rows, no card round them.
+/// Groups of rows under their names ([`form::section`]); group `i`'s rows are keyed
+/// `<key>-<i>-rows`.
 fn groups(key: &str, cx: &Cx, parts: Vec<(&str, Vec<El<App>>)>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let mut c = col().key(key).w_full().gap(space::XL);
-    for (i, (name, rows)) in parts.into_iter().enumerate() {
-        c = c.child(
-            col()
-                .w_full()
-                .gap(tk.gap)
-                .child(text::title(t, name))
-                .child(list(&format!("{key}-{i}"), cx, rows)),
-        );
-    }
-    c
-}
-
-/// A row's name and what it does.
-fn meta(cx: &Cx, label: &str, hint: String) -> El<App> {
-    let t = cx.theme();
-    col()
-        .gap(space::XXS)
-        .grow(1.0)
-        .min_w(0.0)
-        .align(Align::Start)
-        .child(text::body_strong(t, label))
-        .child(text::label(t, hint).max_lines(4))
-}
-
-/// A row of a page: its name and hint, its control at the end; in a compact pane the control
-/// goes under the words.
-fn setting(
-    key: &str,
-    cx: &Cx,
-    size: Size,
-    label: &str,
-    hint: impl Into<String>,
-    control: El<App>,
-) -> El<App> {
-    if size == Size::Compact {
-        return stacked(key, cx, label, hint, control);
-    }
-    let tk = Tokens::of(cx.theme());
-    row()
-        .key(key)
-        .w_full()
-        .pad_xy(0.0, tk.block)
-        .gap(tk.inset)
-        .align(Align::Center)
-        .child(meta(cx, label, hint.into()).min_w(META_MIN_W))
-        .child(el().shrink(0.0).child(control))
-}
-
-/// A row whose control takes the row's width, under the words.
-fn stacked(key: &str, cx: &Cx, label: &str, hint: impl Into<String>, control: El<App>) -> El<App> {
-    let tk = Tokens::of(cx.theme());
-    col()
-        .key(key)
-        .w_full()
-        .pad_xy(0.0, tk.block)
-        .gap(tk.block)
-        .child(meta(cx, label, hint.into()))
-        .child(control)
+    form::sections(
+        key,
+        parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, rows))| form::section(cx, &format!("{key}-{i}"), name, None, rows)),
+    )
 }
 
 /// A row of controls that moves to a second line when the first is full.
@@ -968,16 +912,6 @@ fn footer(cx: &Cx, status: El<App>, actions: Vec<El<App>>) -> El<App> {
         .child(status.min_w(0.0).shrink(1.0))
         .child(el().grow(1.0))
         .children(actions)
-}
-
-/// Rows with hairlines between them.
-fn list(key: &str, cx: &Cx, rows: Vec<El<App>>) -> El<App> {
-    let t = cx.theme();
-    let mut c = col().key(key).w_full().child(ui::divider(t));
-    for r in rows {
-        c = c.child(r).child(ui::divider(t));
-    }
-    c
 }
 
 fn status_text(cx: &Cx, key: &str, words: String) -> El<App> {
@@ -1094,9 +1028,9 @@ fn appearance_section(app: &App, cx: &Cx, size: Size) -> El<App> {
     let themes: Vec<(ThemePref, &'static str)> =
         ThemePref::ALL.iter().map(|p| (*p, p.label())).collect();
     let look = vec![
-        setting(
-            "settings-row-theme",
+        form::row(
             cx,
+            "settings-row-theme",
             size,
             "Theme",
             "Light or dark, or follow macOS.",
@@ -1104,17 +1038,17 @@ fn appearance_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 ap.theme = v
             }),
         ),
-        setting(
-            "settings-row-accent",
+        form::row(
             cx,
+            "settings-row-accent",
             size,
             "Accent color",
             "The current selection, focus rings and the primary action.",
             swatches(app, cx),
         ),
-        setting(
-            "settings-row-corners",
+        form::row(
             cx,
+            "settings-row-corners",
             size,
             "Corners",
             "How round panes, controls and tags are.",
@@ -1128,9 +1062,9 @@ fn appearance_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 |ap, v| ap.look.corners = v,
             ),
         ),
-        setting(
-            "settings-row-font",
+        form::row(
             cx,
+            "settings-row-font",
             size,
             "UI font size",
             "The size every pane, bar and popup draws its words at.",
@@ -1138,9 +1072,9 @@ fn appearance_section(app: &App, cx: &Cx, size: Size) -> El<App> {
         ),
     ];
     let layout = vec![
-        setting(
-            "settings-row-layout",
+        form::row(
             cx,
+            "settings-row-layout",
             size,
             "Layout",
             "Panes as separate islands, or flush edge to edge.",
@@ -1154,9 +1088,9 @@ fn appearance_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 |ap, v| ap.layout = v,
             ),
         ),
-        setting(
-            "settings-row-density",
+        form::row(
             cx,
+            "settings-row-density",
             size,
             "Density",
             "The height of controls and the room between them.",
@@ -1170,9 +1104,9 @@ fn appearance_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 |ap, v| ap.look.density = v,
             ),
         ),
-        setting(
-            "settings-row-tabs",
+        form::row(
             cx,
+            "settings-row-tabs",
             size,
             "Tabs",
             "Along the top of the window, or in a column at its left.",
@@ -1186,9 +1120,9 @@ fn appearance_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 |ap, v| ap.tabs = v,
             ),
         ),
-        setting(
-            "settings-row-status-bar",
+        form::row(
             cx,
+            "settings-row-status-bar",
             size,
             "Status bar",
             "The bar along the window's bottom edge.",
@@ -1313,32 +1247,32 @@ fn target_section(app: &App, cx: &Cx, size: Size) -> El<App> {
     let s = &app.scope;
     let mut rows = Vec::new();
     if s.passive_only_lock {
-        rows.push(setting(
-            "settings-scope-lock",
+        rows.push(form::row(
             cx,
+            "settings-scope-lock",
             size,
             "Passive-only lock",
             "penta.yaml locks this workspace to passive actions. Saving here keeps the lock.",
             ui::tag(cx, "Locked", Tone::Warning),
         ));
     }
-    rows.push(stacked(
-        "settings-row-allow",
+    rows.push(form::stacked(
         cx,
+        "settings-row-allow",
         "Allowed hosts",
         "Comma-separated hosts, ports, or wildcards authorized for active testing.",
         hosts_field(app, cx, false),
     ));
-    rows.push(stacked(
-        "settings-row-deny",
+    rows.push(form::stacked(
         cx,
+        "settings-row-deny",
         "Denied hosts",
         "Never contacted, even from your browser. Overrides allowlist rules.",
         hosts_field(app, cx, true),
     ));
-    rows.push(setting(
-        "settings-row-loopback",
+    rows.push(form::row(
         cx,
+        "settings-row-loopback",
         size,
         "Allow loopback target",
         "Permit automated tools to reach 127.0.0.1 for local targets and the Practice Lab.",
@@ -1349,9 +1283,7 @@ fn target_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             .build(cx),
     ));
     let record = s.proxy.as_ref().map(|p| p.settings.record_out_of_scope);
-    rows.push(setting(
-        "settings-row-record",
-        cx,
+    rows.push(form::row(cx, "settings-row-record",
         size,
         "Record out-of-scope traffic",
         "Off: once scope is set, the proxy passes out-of-scope traffic through without recording it. On: History records everything; scope still decides what automated tools may touch.",
@@ -1363,15 +1295,13 @@ fn target_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             .build(cx),
     ));
     if !s.rules.is_empty() {
-        rows.push(stacked(
-            "settings-row-rules",
-            cx,
+        rows.push(form::stacked(cx, "settings-row-rules",
             "Advanced rules",
             "Include and exclude rules by protocol, host, port and path. A save keeps them; edit them in the Penta app.",
             rules(app, cx),
         ));
     }
-    list("settings-target", cx, rows)
+    form::rows(cx, "settings-target", rows)
 }
 
 fn scope_actions(app: &App, cx: &Cx) -> Option<El<App>> {
@@ -1478,9 +1408,9 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> El<App> {
         Some(addr) => format!("Running on {addr}."),
         None => "Not running. Used the next time the proxy or testing browser starts.".to_string(),
     };
-    stacked(
-        "settings-row-listener",
+    form::stacked(
         cx,
+        "settings-row-listener",
         "Listener",
         format!(
             "{hint} Keep it on loopback unless another device must send traffic through Penta."
@@ -1553,9 +1483,9 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> El<App> {
                     .build(cx),
             ],
         ));
-    stacked(
-        "settings-row-ca",
+    form::stacked(
         cx,
+        "settings-row-ca",
         "CA certificate",
         "Browsers and devices must trust this certificate before Penta can intercept HTTPS. The testing browser trusts it already. Through the proxy, open http://penta/ to download it on any device.",
         body,
@@ -1567,18 +1497,16 @@ fn browser_row(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let hint = "The browser Open browser starts, routed through the proxy with the Penta CA trusted. Chrome for Testing and Chromium do not auto-update or ask you to sign in, so runs stay repeatable.";
     let Some(view) = &app.scope.browsers else {
-        return stacked(
-            "settings-row-browser",
+        return form::stacked(
             cx,
+            "settings-row-browser",
             "Testing browser",
             hint,
             text::label(t, "Looking for browsers…"),
         );
     };
     if view.browsers.is_empty() {
-        return stacked(
-            "settings-row-browser",
-            cx,
+        return form::stacked(cx, "settings-row-browser",
             "Testing browser",
             hint,
             text::label(t, "No Chrome, Chromium, Edge or Brave found. Install one, or point another browser at the proxy and trust the CA certificate.")
@@ -1730,7 +1658,7 @@ fn browser_row(app: &App, cx: &Cx) -> El<App> {
         line = line.child(text::label(t, note).max_lines(3).grow(1.0).min_w(0.0));
         body = body.child(line);
     }
-    stacked("settings-row-browser", cx, "Testing browser", hint, body)
+    form::stacked(cx, "settings-row-browser", "Testing browser", hint, body)
 }
 
 // ---- Sections -----------------------------------------------------------------------------
@@ -1809,9 +1737,9 @@ fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<El<App>> {
     };
     let why = "This app cannot apply it, so it will not start the proxy while it is set. Change it in the Penta app.";
     vec![
-        stacked(
-            "settings-adv-passthrough",
+        form::stacked(
             cx,
+            "settings-adv-passthrough",
             "TLS pass-through",
             format!("Hosts tunneled without interception or recording. {why}"),
             value(
@@ -1819,9 +1747,9 @@ fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<El<App>> {
                 list_of(&a.tls_passthrough),
             ),
         ),
-        stacked(
-            "settings-adv-invisible",
+        form::stacked(
             cx,
+            "settings-adv-invisible",
             "Invisible TLS target port",
             format!(
                 "Where a TLS client that connects straight to the listener goes; 443 is the default. {why}"
@@ -1831,9 +1759,9 @@ fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<El<App>> {
                 a.invisible_tls_port.to_string(),
             ),
         ),
-        stacked(
-            "settings-adv-upstream",
+        form::stacked(
             cx,
+            "settings-adv-upstream",
             "Upstream proxy rules",
             format!(
                 "The first enabled rule whose destination matches routes the connection. {why}"

@@ -2,12 +2,12 @@
 //! of the current workspace via `penta_agent::answer_side_question`, with zero tool execution.
 
 use penta_agent::{ModelProfile, SideQuestionExchange, SideQuestionResponse, answer_side_question};
-use weft::kit::{Banner, Tone};
-use weft::{Align, Builtin, Cx, El, col, el, row};
+use weft::kit::Tone;
+use weft::{Align, Builtin, Cx, El, col, row};
 
-use super::settings;
+use super::{chat, settings};
 use crate::App;
-use crate::ui::{self, Kind, Tokens, color, space, text};
+use crate::ui::{self, space, text};
 
 #[derive(Debug, Clone)]
 pub struct SideEntry {
@@ -23,16 +23,25 @@ pub struct BtwState {
     pub entries: Vec<SideEntry>,
     pub next_id: u64,
     pub error: Option<String>,
+    pub md: chat::MdCache,
 }
 
 pub fn ask(app: &mut App) {
-    let question = app.agent.btw.input.trim().to_string();
+    let question = app.agent.btw.input.clone();
+    if ask_text(app, question) {
+        app.agent.btw.input.clear();
+    }
+}
+
+/// Asks `question`, whatever the composer holds. False when nothing was asked.
+fn ask_text(app: &mut App, question: String) -> bool {
+    let question = question.trim().to_string();
     if question.is_empty() || app.agent.btw.busy {
-        return;
+        return false;
     }
     let Some(host) = app.host.clone() else {
         app.toast(Tone::Danger, "Workspace is not open.");
-        return;
+        return false;
     };
 
     let history: Vec<SideQuestionExchange> = app
@@ -47,7 +56,6 @@ pub fn ask(app: &mut App) {
         })
         .collect();
 
-    app.agent.btw.input.clear();
     app.agent.btw.busy = true;
     app.agent.btw.error = None;
 
@@ -89,160 +97,145 @@ pub fn ask(app: &mut App) {
             });
         },
     );
+    true
 }
 
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// Example questions the empty chat offers.
+const EXAMPLE_QUESTIONS: [&str; 3] = [
+    "Which findings are still unverified, and what would verify each?",
+    "Which in-scope hosts have no coverage recorded yet?",
+    "What does CWE-639 mean for the invoice endpoints History has seen?",
+];
+
+fn fill_question(app: &mut App, words: String) {
+    app.agent.btw.input = words;
+}
+
+/// Asks the last question again, after an error; the composer is left as it is.
+fn retry(app: &mut App) {
+    if let Some(last) = app.agent.btw.entries.last() {
+        let question = last.question.clone();
+        ask_text(app, question);
+    }
+}
+
+/// The header actions: a new chat (clears the questions).
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     let b = &app.agent.btw;
+    vec![
+        ui::chrome_button("agent-btw-clear", "New chat", Builtin::SquarePen)
+            .disabled(b.entries.is_empty() || b.busy)
+            .on_press(|app: &mut App, _| {
+                app.agent.btw.entries.clear();
+                app.agent.btw.error = None;
+            })
+            .build(cx)
+            .tooltip("New chat"),
+    ]
+}
 
-    let header = ui::section_header(
-        cx,
-        "agent-btw-head",
-        "Side Question (/btw)",
-        [
-            ui::tag(cx, "read-only · zero tools", Tone::Neutral),
-            ui::button(cx, "agent-btw-clear", "Clear", Kind::Ghost)
-                .disabled(b.entries.is_empty() || b.busy)
-                .on_press(|app: &mut App, _| {
-                    app.agent.btw.entries.clear();
-                    app.agent.btw.error = None;
-                })
-                .build(cx),
-        ],
-    );
-
-    let body = if b.entries.is_empty() && !b.busy {
-        ui::empty_state(
+pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let b = &app.agent.btw;
+    let body = if b.entries.is_empty() && !b.busy && b.error.is_none() {
+        chat::empty_chat(
             cx,
             "agent-btw-empty",
-            "Context-isolated Q&A",
-            Some(
-                "Ask about captured findings, traffic, coverage gaps, or OWASP/CWE guidance without mutating the active agent transcript or executing tools.",
-            ),
-            None,
+            width,
+            "Ask about this workspace. Nothing runs and the agent's chat is left alone.",
+            &EXAMPLE_QUESTIONS,
+            fill_question,
         )
     } else {
-        let mut feed = col()
-            .key("agent-btw-feed")
-            .w_full()
-            .pad_xy(tk.inset, tk.block)
-            .gap(tk.block);
-
+        let mut turns = Vec::new();
         for entry in &b.entries {
+            turns.push(chat::user_turn(
+                cx,
+                &format!("agent-btw-q-{}", entry.id),
+                width,
+                &entry.question,
+                Vec::new(),
+            ));
+            turns.push(chat::assistant_turn(
+                cx,
+                &b.md,
+                &format!("agent-btw-entry-{}", entry.id),
+                &entry.response.answer,
+            ));
+            let source = if entry.response.used_llm {
+                "Answered by the model"
+            } else {
+                "Answered from the offline snapshot"
+            };
             let meta = format!(
-                "{} findings · {} traffic · {} coverage",
+                "{source} over {} findings, {} requests and {} coverage records",
                 entry.response.findings_count,
                 entry.response.traffic_count,
                 entry.response.coverage_count
             );
-            let mode_tag = if entry.response.used_llm {
-                ui::tag(cx, "LLM", Tone::Success)
-            } else {
-                ui::tag(cx, "Offline snapshot", Tone::Neutral)
-            };
-            let copy_answer = entry.response.answer.clone();
-            let card = col()
-                .key(format!("agent-btw-entry-{}", entry.id))
-                .w_full()
-                .shrink(0.0)
-                .gap(space::SM)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .child(
-                            text::body_strong(t, entry.question.clone())
-                                .tooltip(entry.question.clone())
-                                .min_w(0.0)
-                                .grow(1.0),
-                        )
-                        .child(mode_tag)
-                        .child(
-                            ui::icon_button(
-                                cx,
-                                &format!("agent-btw-copy-{}", entry.id),
-                                "Copy answer",
-                                Builtin::Copy,
-                            )
-                            .on_press(move |app: &mut App, act| {
-                                act.copy(copy_answer.clone());
-                                app.toast(Tone::Success, "Copied /btw answer.");
-                            })
-                            .build(cx),
-                        ),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .pad_xy(space::MD, space::SM)
-                        .radius(tk.radius.control)
-                        .fill(color::well(t))
-                        .gap(space::XS)
-                        .child(text::body(t, entry.response.answer.clone()))
-                        .child(text::caption(t, meta.clone()).tooltip(meta).min_w(0.0)),
-                )
-                .child(ui::divider(t));
-            feed = feed.child(card);
-        }
-
-        if b.busy {
-            feed = feed.child(
-                Banner::new(
-                    "agent-btw-busy",
-                    Tone::Accent,
-                    "Analyzing read-only workspace snapshot…",
-                )
-                .build(cx),
+            turns.push(
+                row()
+                    .w_full()
+                    .gap(space::SM)
+                    .align(Align::Center)
+                    .child(chat::copy_reply(
+                        cx,
+                        &format!("agent-btw-copy-{}", entry.id),
+                        &entry.response.answer,
+                    ))
+                    .child(
+                        text::caption(cx.theme(), meta.clone())
+                            .max_lines(1)
+                            .tooltip(meta)
+                            .min_w(0.0)
+                            .shrink(1.0),
+                    ),
             );
         }
-
-        col()
-            .key("agent-btw-scroll")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .scroll_y()
-            .child(feed)
+        if let Some(err) = &b.error {
+            turns.push(chat::error_turn(
+                cx,
+                "agent-btw-err",
+                err,
+                (!b.busy).then(|| chat::retry_button(cx, "agent-btw-retry", retry)),
+            ));
+        }
+        if b.busy {
+            turns.push(chat::status_line(
+                cx,
+                "agent-btw-busy",
+                "Reading the workspace snapshot…",
+            ));
+        }
+        chat::transcript(cx, "agent-btw-feed", width, turns)
     };
 
-    let composer = row()
-        .key("agent-btw-composer")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::field(cx, "agent-btw-input", "Side question", b.input.clone())
-                .placeholder("Ask /btw about findings, scope, or CWE…")
-                .on_change(|app: &mut App, _, v| app.agent.btw.input = v)
-                .on_submit(|app: &mut App, _| ask(app))
-                .build(cx)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(
-            ui::button(cx, "agent-btw-send", "Ask /btw", Kind::Primary)
-                .disabled(b.busy || b.input.trim().is_empty())
-                .on_press(|app: &mut App, _| ask(app))
-                .build(cx),
-        );
-
-    let mut root = col()
+    let composer = chat::composer(
+        cx,
+        width,
+        chat::Composer {
+            key: "agent-btw-input",
+            label: "Side question",
+            value: b.input.clone(),
+            placeholder: "Ask about findings, scope, coverage or a CWE",
+            on_change: |app, v| app.agent.btw.input = v,
+            on_send: ask,
+            controls: vec![text::caption(cx.theme(), "Read only, no tools")],
+            action: chat::send_button(
+                cx,
+                "agent-btw-send",
+                !b.busy && !b.input.trim().is_empty(),
+                ask,
+            ),
+            chips: None,
+        },
+    );
+    let out = col()
         .key("agent-btw-root")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(header);
-    if let Some(err) = &b.error {
-        root = root.child(
-            el().w_full()
-                .shrink(0.0)
-                .pad_xy(tk.inset, space::SM)
-                .child(Banner::new("agent-btw-err", Tone::Danger, err.as_str()).build(cx)),
-        );
-    }
-    root.child(body).child(ui::divider(t)).child(composer)
+        .child(body)
+        .child(composer);
+    b.md.sweep();
+    out
 }

@@ -34,6 +34,13 @@ static RADIO: LazyLock<Icon> = LazyLock::new(|| {
         Builtin::Wifi,
     )
 });
+static TRANSFER_HORIZONTAL: LazyLock<Icon> = LazyLock::new(|| {
+    solar(
+        "solar-transfer-horizontal",
+        r#"<path d="M20 10L4 10L9.5 4"/><path d="M4 14L20 14L14.5 20"/>"#,
+        Builtin::Refresh,
+    )
+});
 static SHIELD_WARNING: LazyLock<Icon> = LazyLock::new(|| {
     solar(
         "solar-shield-warning",
@@ -178,6 +185,10 @@ pub fn rows_2() -> Icon {
 
 pub fn radio() -> Icon {
     RADIO.clone()
+}
+
+pub fn transfer_horizontal() -> Icon {
+    TRANSFER_HORIZONTAL.clone()
 }
 
 pub fn shield_warning() -> Icon {

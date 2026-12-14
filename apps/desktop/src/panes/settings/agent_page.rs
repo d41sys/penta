@@ -12,9 +12,9 @@ use crate::panes::agent::settings::{
     AcpAgentConfig, AgentSettings, AgentSettingsView, LlmKind, LlmProvider, get_settings_view,
     save_settings,
 };
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use crate::ui::{self, Kind, Size, Tokens, form, space, text};
 
-use super::{controls, setting, stacked};
+use super::controls;
 
 #[derive(Debug, Default)]
 pub(super) struct AgentPageState {
@@ -604,17 +604,17 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
     }
 
     vec![
-        setting(
-            "settings-row-agent-default-provider",
+        form::row(
             cx,
+            "settings-row-agent-default-provider",
             size,
             "Default LLM provider",
             "Primary model used for autonomous pentest runs and /btw assistant queries.",
             default_picker,
         ),
-        stacked(
-            "settings-row-agent-providers",
+        form::stacked(
             cx,
+            "settings-row-agent-providers",
             "LLM providers",
             "Saved in ~/.penta/agent-settings.json; API keys live separately in owner-only (0600) storage.",
             list_col,
@@ -696,9 +696,9 @@ fn breakers_section(app: &App, cx: &Cx) -> El<App> {
         );
     }
 
-    stacked(
-        "settings-row-agent-breakers",
+    form::stacked(
         cx,
+        "settings-row-agent-breakers",
         "Circuit breakers",
         "Cooldown ladder (1m → 5m → 30m) protecting LLM failover pools from rate limits and auth errors.",
         body,
@@ -918,17 +918,17 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
     }
 
     vec![
-        setting(
-            "settings-row-agent-default-acp",
+        form::row(
             cx,
+            "settings-row-agent-default-acp",
             size,
             "Default ACP agent",
             "External coding/pentest CLI launched by default in the Agent Bridge.",
             acp_picker,
         ),
-        stacked(
-            "settings-row-agent-acp",
+        form::stacked(
             cx,
+            "settings-row-agent-acp",
             "ACP agents & detected presets",
             "Adapters resolved via penta-policy on your login PATH without invoking a shell.",
             body,

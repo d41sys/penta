@@ -1,18 +1,36 @@
-== yaml
+== store
 press extensions-subtab:1
 tick 300
 settle
-== runs
+== scripts
 press extensions-subtab:2
 tick 300
 settle
-== bench
+== luau-new
+press extensions-script-new
+tick 100
+settle
+== yaml
 press extensions-subtab:3
 tick 300
 settle
-== luau-new
+== yaml-saved
+press extensions-tpl-save
+tick 300
+settle
+== runs
+press extensions-subtab:4
+tick 300
+settle
+== bench
+press extensions-subtab:5
+tick 300
+settle
+== installed-check
 press extensions-subtab:0
-tick 100
-press extensions-script-new
+tick 300
+settle
+== installed-output
+press extensions-installed-detail-tabs:1
 tick 100
 settle

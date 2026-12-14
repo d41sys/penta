@@ -1,36 +1,76 @@
-== validate-spec
+== new-run
+press bench-new-run
+tick 200
+settle
+== spec-invalid
+focus bench-spec-json-input:area
+key a cmd
+type not json
 press bench-validate-spec
 tick 100
 settle
 == replay-run
+press bench-suite-template
+tick 100
+settle
+press bench-suite-template:list:0
+tick 100
+settle
 press bench-run-replay
 tick 300
 settle
-== paired
+== run-case
+press bench-sample-outcome-0
+tick 100
+settle
+== compare
 press bench-tabs:1
 tick 100
 settle
-== paired-run
+== compare-run
 press bench-run-compare
 tick 300
 settle
-== paired-regressed
-press bench-load-regressed-pair
+== compare-more
+press bench-toolbar-more
 tick 100
 settle
-press bench-run-compare
+== compare-regressed
+press bench-toolbar-more:menu:3
 tick 300
 settle
-== gate-run
-press bench-gate-eval-btn
-tick 300
+== bootstrap-settings
+press bench-toolbar-more
+tick 100
+settle
+press bench-toolbar-more:menu:1
+tick 200
+settle
+== gate-error
+press bench-bootstrap-done
+focus bench-gate-max-asr:input
+key a cmd
+type 0.1O
+press bench-run-gate
+tick 100
+settle
+== paste-dialog
+press bench-toolbar-more
+tick 100
+settle
+press bench-toolbar-more:menu:0
+tick 200
 settle
 == inspect
+press bench-paste-cancel
 press bench-tabs:2
 tick 100
 settle
 == inspect-tamper
-press bench-inspect-tamper-sim
+press bench-toolbar-more
+tick 100
+settle
+press bench-toolbar-more:menu:0
 tick 100
 settle
 == inspect-export
@@ -39,5 +79,13 @@ tick 100
 settle
 == inspect-import
 press bench-inspect-import
+tick 100
+settle
+== inspect-plugins
+press bench-inspect-view:1
+tick 100
+settle
+== inspect-workflow
+press bench-inspect-view:2
 tick 100
 settle
