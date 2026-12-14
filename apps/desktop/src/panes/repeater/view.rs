@@ -1,5 +1,6 @@
-//! The Repeater body, laid out as React's `RepeaterPane`: the tab strip, the target row, the
-//! controls, then the request and response side by side.
+//! The Repeater body: the request tabs (the pane's documents), one row for the target and the
+//! send controls, then the request and response side by side in a resizable split (one over
+//! the other in a narrow pane). New tab and From cURL are the island header's actions.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -7,10 +8,10 @@ use std::sync::Arc;
 
 use penta_proxy::race::LastByteRaceReport;
 use penta_proxy::replay::{HttpVersion, RedirectMode, RedirectStop};
-use weft::kit::{Banner, ContextMenu, Dialog, Dropdown, MenuOption, Textarea, Tone};
+use weft::kit::{Banner, Checkbox, ContextMenu, Dialog, MenuOption, Tone};
 use weft::{
-    Align, Builtin, Color, ContextEvent, Cross, Cx, El, Family, Shortcuts, Side, col, el, memo,
-    rich, row, span, text, text_area, wrap_row,
+    Align, Builtin, Color, ContextEvent, Cx, El, Family, Shortcuts, col, el, memo, rich, row, text,
+    wrap_row,
 };
 
 use super::message::{Run, hex_lines, message_bytes, parse_http, pretty_lines, raw_lines};
@@ -18,25 +19,30 @@ use super::wire::{content_length_mismatch, method_of};
 use super::{
     Busy, Hop, Open, RACE_MAX, RACE_MIN, Restored, SAVE_DELAY, SNIPPETS, Sent, Tab, add_cookie,
     cancel, close_others, close_race, close_tab, commit_rename, copy_code, curl, duplicate_tab,
-    flush, import_curl, move_tab, new_tab, probe, race, refresh_session, run_macro, save_macro,
+    flush, import_curl, move_tab, probe, race, race_count, refresh_session, run_macro, save_macro,
     select_tab, send, set_redirect, set_target, set_text, show_hop, show_send, start_rename, step,
     toggle_auto_length, toggle_http2,
 };
 use crate::App;
 use crate::http_text::response_text;
 use crate::panes::Pane;
+use crate::panes::message::{self, MenuKind, Message};
 use crate::theme::{Syntax, status_color, syntax_color};
-use crate::ui::{self, Item, Kind, Size, Tokens, space};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, space};
 
 const HTTP2_TITLE: &str = "Send over HTTP/2. Over HTTPS the server picks the protocol via ALPN, so it may fall back to HTTP/1.1; plain http uses HTTP/2 prior knowledge. Not used for plain http through an HTTP upstream proxy, or with Auto Content-Length off (exact bytes go over HTTP/1).";
 const AUTO_LENGTH_TITLE: &str = "On: Content-Length follows the body as you edit, and framing headers are recomputed on send. Off: the request is sent byte for byte as typed (request line, header case and order, duplicate or conflicting Content-Length and Transfer-Encoding), with CRLF line breaks.";
-const EMPTY_TEXT: &str =
-    "Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body.";
+const EMPTY_TEXT: &str = "Press Send (⌘↵) to see the response here.";
 const REDIRECTS: [(RedirectMode, &str); 3] = [
-    (RedirectMode::Never, "Redirects: never"),
-    (RedirectMode::SameHost, "Redirects: same host"),
-    (RedirectMode::Always, "Redirects: always"),
+    (RedirectMode::Never, "Never"),
+    (RedirectMode::SameHost, "On the same host"),
+    (RedirectMode::Always, "Always"),
 ];
+/// The settings popover's width.
+const SETTINGS_W: f32 = 320.0;
+/// A target field never narrower than this before the toolbar folds the history.
+const TARGET_MIN_W: f32 = 200.0;
+const SETTINGS_KEY: &str = "repeater-settings";
 const RESPONSE_VIEWS: [&str; 4] = ["Pretty", "Headers", "Raw", "Hex"];
 
 fn version_text(v: Option<HttpVersion>) -> &'static str {
@@ -67,7 +73,7 @@ fn history_label(n: usize, sent: &Sent) -> String {
         Some(hop) => format!("HTTP {}", hop.status),
         None => "failed".to_string(),
     };
-    format!("#{n} {outcome} · {}", clock(sent.sent_at_ms))
+    format!("#{n} {outcome} at {}", clock(sent.sent_at_ms))
 }
 
 /// The note under the response header about where the chain stopped.
@@ -104,7 +110,7 @@ fn grouped(n: u64) -> String {
     out
 }
 
-/// `10 requests released within 312 µs · 200×8, error×2` (`summarizeRace`).
+/// `10 requests released within 312 µs: 200×8, error×2` (`summarizeRace`).
 fn race_summary(report: &LastByteRaceReport) -> String {
     let mut counts: Vec<(String, usize)> = report
         .status_histogram
@@ -122,7 +128,7 @@ fn race_summary(report: &LastByteRaceReport) -> String {
     }
     let parts: Vec<String> = counts.iter().map(|(c, n)| format!("{c}×{n}")).collect();
     format!(
-        "{} requests released within {} µs · {}",
+        "{} requests released within {} µs: {}",
         report.outcomes.len(),
         grouped(report.release_spread_us),
         parts.join(", ")
@@ -175,27 +181,31 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .shortcuts(Shortcuts::new().bind("mod+enter", "repeater-send", |s: &mut App, _| send(s)))
-        .child(tab_strip(app, width, cx));
+        .child(tab_strip(app, cx))
+        .child(ui::divider(t));
     if let Some(tab) = r.tab() {
-        // React's `wb-split-h`: two equal halves and a line between; one over the other when
-        // the pane is narrow.
-        let split = if Size::of(width) == Size::Compact {
-            col()
-                .child(request_side(app, tab, width, cx).w_full().h(0.0).grow(1.0))
-                .child(ui::divider(t))
-                .child(response_side(app, tab, width, cx).w_full().h(0.0).grow(1.0))
-        } else {
-            let half = width / 2.0;
-            row()
-                .child(request_side(app, tab, half, cx).w(0.0).grow(1.0))
-                .child(ui::vdivider(t))
-                .child(response_side(app, tab, half, cx).w(0.0).grow(1.0))
-        };
+        // Side by side, one over the other when the pane is narrow; the divider resizes.
+        // Under the tab strip and the action bar.
+        let tk = Tokens::of(t);
+        let height = app.below_toolbar(cx, Pane::Repeater) - tk.control_h - 2.0 * space::XS - 1.0;
+        let split = ui::split(
+            "repeater-split",
+            "Resize request and response",
+            &r.split,
+            (width, height),
+        )
+        .stack(Size::of(width) == Size::Compact);
+        let l = split.layout();
+        let split = split.build(
+            cx,
+            request_side(app, tab, l.first.0, cx),
+            response_side(app, tab, l.second.0, cx),
+            |s| &mut s.repeater.split,
+        );
         pane = pane
-            .child(target_row(app, tab, cx))
-            .child(controls_bar(app, tab, width, cx))
+            .child(action_bar(app, tab, width, cx))
             .child(ui::divider(t))
-            .child(split.key("repeater-split").w_full().grow(1.0).h(0.0));
+            .child(col().w_full().grow(1.0).h(0.0).child(split));
     }
     if let Some(command) = &r.curl {
         pane = pane.children(curl_dialog(command, cx));
@@ -208,17 +218,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         );
     }
     pane
-}
-
-/// A row of controls one control high plus a step above and below, on the inset.
-fn bar(tk: &Tokens) -> El<App> {
-    row()
-        .w_full()
-        .shrink(0.0)
-        .h(tk.control_h + 2.0 * space::SM)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
 }
 
 /// About how wide a button of `label` is (an icon adds its box): what a toolbar fits by.
@@ -241,91 +240,48 @@ fn segments_w(tk: &Tokens, labels: &[&str]) -> f32 {
     labels.iter().map(|l| button_w(tk, l, false)).sum::<f32>()
 }
 
-fn tab_strip(app: &App, width: f32, cx: &Cx) -> El<App> {
+/// The request tabs: one compact strip that scrolls sideways when they do not fit.
+fn tab_strip(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let r = &app.repeater;
     let many = r.tabs.len() > 1;
-    let compact = Size::of(width) == Size::Compact;
     let mut tabs = row()
         .role(weft::Role::TabList)
         .label("Repeater tabs")
+        .h(tk.control_h)
+        .shrink(0.0)
         .gap(space::XS)
         .align(Align::Center);
     for (at, tab) in r.tabs.iter().enumerate() {
-        tabs = tabs.child(tab_pill_el(app, at, tab, many, compact, cx));
+        tabs = tabs.child(tab_pill_el(app, at, tab, many, cx));
     }
-    let mut strip = bar(&tk).key("repeater-tab-strip").child(
-        row()
-            .grow(1.0)
-            .min_w(0.0)
-            .h_full()
-            .align(Align::Center)
-            .scroll_x()
-            .child(tabs),
-    );
-    if compact {
-        let more_key = "repeater-tabs-more";
-        let open = app.shell.overflow.as_deref() == Some(more_key);
-        let trigger = ui::icon_button(cx, more_key, "More tab actions", Builtin::Dots)
-            .build(cx)
-            .shrink(0.0);
-        strip = strip
-            .child(
-                ui::icon_button(
-                    cx,
-                    "repeater-new",
-                    "New repeater request tab",
-                    Builtin::Plus,
-                )
-                .on_press(|s: &mut App, _| new_tab(s))
-                .build(cx)
-                .shrink(0.0),
-            )
-            .child(
-                Dropdown::custom(more_key, "More tab actions", trigger)
-                    .items(vec![MenuOption::new("From cURL…").on_press(
-                        |s: &mut App, _| {
-                            s.shell.overflow = None;
-                            s.repeater.curl = Some(String::new());
-                        },
-                    )])
-                    .open(open)
-                    .placement(Side::Bottom, Cross::End)
-                    .on_open(move |s: &mut App, o| {
-                        s.shell.overflow = o.then(|| more_key.to_string());
-                    })
-                    .build(cx),
-            );
-    } else {
-        strip = strip
-            .child(
-                ui::button(cx, "repeater-new", "New", Kind::Ghost)
-                    .icon(Builtin::Plus)
-                    .on_press(|s: &mut App, _| new_tab(s))
-                    .build(cx)
-                    .shrink(0.0)
-                    .tooltip("New repeater request tab"),
-            )
-            .child(
-                ui::button(cx, "repeater-from-curl", "From cURL…", Kind::Ghost)
-                    .on_press(|s: &mut App, _| s.repeater.curl = Some(String::new()))
-                    .build(cx)
-                    .shrink(0.0)
-                    .tooltip("Paste a curl command (bash, cmd or Firefox) into a new tab"),
-            );
-    }
-    strip
+    row()
+        .key("repeater-tab-strip")
+        .w_full()
+        .shrink(0.0)
+        .h(tk.control_h + 2.0 * space::XS)
+        .align(Align::Center)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .h_full()
+                .pad_xy(tk.inset, 0.0)
+                .align(Align::Center)
+                .fade_scroll_x(cx, "repeater-tab-scroll", ui::Surface::Island)
+                .child(tabs),
+        )
 }
 
-fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, compact: bool, cx: &Cx) -> El<App> {
+fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let r = &app.repeater;
     let active = at == r.active;
     let method = method_of(&tab.text);
     let key = format!("repeater-tab-{}", tab.id);
-    let gap = if compact { space::XS } else { space::SM };
+    let gap = space::SM;
     let mut pill = row()
         .key(key.clone())
         .role(weft::Role::Tab)
@@ -432,60 +388,101 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, compact: bool, cx: &
         .build(cx)
 }
 
-fn target_row(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let sending = app.repeater.busy == Some(Busy::Send);
-    let mut out = bar(&tk)
-        .key("repeater-target-row")
-        .child(ui::text::label(t, "Target").shrink(0.0))
-        .child(
-            ui::field(
-                cx,
-                "repeater-target",
-                "Replay target URL",
-                tab.target.clone(),
-            )
-            .placeholder("https://example.com:8443")
-            .on_change(|s: &mut App, _, v| set_target(s, &v))
-            .on_submit(|s: &mut App, _| send(s))
-            .build(cx)
-            .grow(1.0)
-            .min_w(0.0)
-            .tooltip("Connection origin for requests with a relative path"),
-        );
-    if sending {
-        out = out.child(
-            ui::button(cx, "repeater-cancel", "Cancel", Kind::Quiet)
-                .on_press(|s: &mut App, _| cancel(s))
-                .build(cx)
-                .shrink(0.0)
-                .tooltip("Stop waiting for this request; hops already answered stay in History"),
-        );
-    }
-    out.child(
-        ui::button(cx, "repeater-send", "Send", Kind::Primary)
-            .icon(Builtin::Play)
-            .loading(sending)
-            .disabled(app.repeater.busy.is_some() || app.host.is_none())
-            .on_press(|s: &mut App, _| send(s))
-            .build(cx)
-            .shrink(0.0)
-            .tooltip("Send DNS-pinned scoped HTTP request (Cmd+Enter)"),
-    )
-}
-
 /// Which select or folded segment is open, and the handler that opens or shuts it.
 fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
     move |s: &mut App, open: bool| s.repeater.open = open.then_some(which)
 }
 
-/// The controls row: one toolbar whose items leave for "More", the least used first.
-fn controls_bar(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
+/// The request settings popover: how the request goes out, the race size, and Probe.
+fn settings_panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
+    let r = &app.repeater;
+    let busy = r.busy.is_some();
+    let redirect = ui::select("repeater-redirect", "Follow redirects")
+        .options(REDIRECTS.map(|(_, l)| l))
+        .selected(REDIRECTS.iter().position(|(m, _)| *m == tab.redirect))
+        .open(r.open == Some(Open::Redirect))
+        .on_open(|s: &mut App, open| {
+            s.repeater.open = Some(if open { Open::Redirect } else { Open::Settings });
+        })
+        .on_choose(|s: &mut App, i| {
+            if let Some((mode, _)) = REDIRECTS.get(i) {
+                set_redirect(s, *mode);
+            }
+            s.repeater.open = Some(Open::Settings);
+        })
+        .build(cx);
+    let changed = tab.redirect != RedirectMode::Never || tab.http2 || !tab.auto_length;
+    ui::popover_panel("repeater-settings-panel", SETTINGS_KEY, "Request settings")
+        .width(SETTINGS_W)
+        .child(ui::form::field(
+            cx,
+            "repeater-redirect-field",
+            "Follow redirects",
+            redirect,
+        ))
+        .child(
+            Checkbox::new("repeater-http2", "Send over HTTP/2")
+                .state(tab.http2)
+                .on_change(|s: &mut App, _, _| toggle_http2(s))
+                .build(cx)
+                .tooltip(HTTP2_TITLE),
+        )
+        .child(
+            Checkbox::new("repeater-auto-length", "Update Content-Length")
+                .state(tab.auto_length)
+                .on_change(|s: &mut App, _, _| toggle_auto_length(s))
+                .build(cx)
+                .tooltip(AUTO_LENGTH_TITLE),
+        )
+        .child(ui::form::field(
+            cx,
+            "repeater-race-count-field",
+            &format!("Requests per race, {RACE_MIN} to {RACE_MAX}"),
+            ui::field(
+                cx,
+                "repeater-race-count",
+                "Race request count",
+                r.race_count.clone(),
+            )
+            .on_change(|s: &mut App, _, v| s.repeater.race_count = v)
+            .on_submit(|s: &mut App, _| race(s))
+            .build(cx)
+            .w(button_w(&Tokens::of(cx.theme()), "00000", false)),
+        ))
+        .child(
+            row().w_full().child(
+                ui::button(cx, "repeater-probe", "Probe target", Kind::Quiet)
+                    .icon(Builtin::Compass)
+                    .loading(r.busy == Some(Busy::Probe))
+                    .disabled(busy)
+                    .on_press(|s: &mut App, _| probe(s))
+                    .build(cx)
+                    .tooltip(
+                        "Fingerprint the URL with the built-in HTTP prober and add it to the Attack Graph",
+                    ),
+            ),
+        )
+        .on_reset(changed, |s: &mut App, _| {
+            set_redirect(s, RedirectMode::Never);
+            if s.repeater.tab().is_some_and(|t| t.http2) {
+                toggle_http2(s);
+            }
+            if s.repeater.tab().is_some_and(|t| !t.auto_length) {
+                toggle_auto_length(s);
+            }
+        })
+        .on_close(|s: &mut App, _| s.repeater.open = None)
+        .build(cx)
+}
+
+/// The one row over the request and response: the target, Send (the pane's one primary),
+/// the send history, the settings popover and More. The history leaves for More first.
+fn action_bar(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let r = &app.repeater;
     let busy = r.busy.is_some();
+    let sending = r.busy == Some(Busy::Send);
     let count = tab.sends.len();
     let can_back = tab.cursor.is_some_and(|c| c > 0);
     let can_forward = tab.cursor.is_some_and(|c| c + 1 < count);
@@ -519,32 +516,6 @@ fn controls_bar(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
                 .on_press(move |s: &mut App, _| show_send(s, i))
         })
         .collect();
-    let redirect = ui::select("repeater-redirect", "Redirects")
-        .options(REDIRECTS.map(|(_, l)| l))
-        .selected(REDIRECTS.iter().position(|(m, _)| *m == tab.redirect))
-        .open(open(Open::Redirect))
-        .on_open(opener(Open::Redirect))
-        .on_choose(|s: &mut App, i| {
-            if let Some((mode, _)) = REDIRECTS.get(i) {
-                set_redirect(s, *mode);
-            }
-        })
-        .build(cx);
-    let redirect_menu = REDIRECTS
-        .iter()
-        .map(|&(mode, l)| {
-            MenuOption::new(l)
-                .checked(tab.redirect == mode)
-                .on_press(move |s: &mut App, _| set_redirect(s, mode))
-        })
-        .collect();
-    let snippet = ui::select("repeater-snippet", "Code language")
-        .options(SNIPPETS.map(|(_, l)| l))
-        .selected(Some(r.snippet))
-        .open(open(Open::Snippet))
-        .on_open(opener(Open::Snippet))
-        .on_choose(|s: &mut App, i| s.repeater.snippet = i.min(SNIPPETS.len() - 1))
-        .build(cx);
     let snippet_menu = SNIPPETS
         .iter()
         .enumerate()
@@ -554,173 +525,149 @@ fn controls_bar(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
                 .on_press(move |s: &mut App, _| s.repeater.snippet = i)
         })
         .collect();
-    let race_counts = [RACE_MIN, 5, 10, 20, RACE_MAX]
-        .into_iter()
-        .map(|n| {
-            MenuOption::new(n.to_string())
-                .checked(r.race_count.trim() == n.to_string())
-                .on_press(move |s: &mut App, _| s.repeater.race_count = n.to_string())
-        })
-        .collect();
-    let http2 = ui::chip_toggle(cx, "repeater-http2", "HTTP/2", tab.http2)
-        .on_change(|s: &mut App, _, _| toggle_http2(s))
-        .build(cx)
-        .tooltip(HTTP2_TITLE);
-    let auto_length = ui::chip_toggle(
-        cx,
-        "repeater-auto-length",
-        "Auto Content-Length",
-        tab.auto_length,
-    )
-    .on_change(|s: &mut App, _, _| toggle_auto_length(s))
-    .build(cx)
-    .tooltip(AUTO_LENGTH_TITLE);
-    let probe_el = ui::button(cx, "repeater-probe", "Probe", Kind::Quiet)
-        .icon(Builtin::Compass)
-        .loading(r.busy == Some(Busy::Probe))
-        .disabled(busy)
-        .on_press(|s: &mut App, _| probe(s))
-        .build(cx)
-        .tooltip("Fingerprint URL with built-in Tier-0 HTTP prober and add to Attack Graph");
-    let race_el = ui::button(cx, "repeater-race", "Race", Kind::Quiet)
-        .icon(Builtin::Play)
-        .loading(r.busy == Some(Busy::Race))
-        .disabled(busy)
-        .on_press(|s: &mut App, _| race(s))
-        .build(cx)
-        .tooltip("Send N copies with last-byte sync: each request is held back by its final byte, then all are released together. Always HTTP/1.1, since the sync needs a separate HTTP/1.1 connection per request.");
-    let race_count = ui::field(
-        cx,
-        "repeater-race-count",
-        "Race request count",
-        r.race_count.clone(),
-    )
-    .on_change(|s: &mut App, _, v| s.repeater.race_count = v)
-    .on_submit(|s: &mut App, _| race(s))
-    .build(cx)
-    .w(button_w(&tk, "000", false))
-    .tooltip(format!("Requests to race ({RACE_MIN}–{RACE_MAX})"));
-    let copy = ui::button(cx, "repeater-copy-code", "Copy as Code", Kind::Quiet)
-        .icon(Builtin::Copy)
-        .on_press(copy_code)
-        .build(cx);
     let entry = |label: &str| MenuOption::new(label);
-    ui::toolbar("repeater-toolbar", width)
-        .start(
-            Item::new(
-                ui::icon_button(cx, "repeater-back", "Previous send", Builtin::ChevronLeft)
-                    .disabled(!can_back)
-                    .on_press(|s: &mut App, _| step(s, -1))
-                    .build(cx),
-                tk.control_h,
-            )
-            .fold(
-                9,
-                entry("Previous send")
-                    .disabled(!can_back)
-                    .on_press(|s: &mut App, _| step(s, -1)),
-            ),
+
+    let send_w = button_w(&tk, "Send", true);
+    let cancel_w = if sending {
+        button_w(&tk, "Cancel", false) + tk.gap
+    } else {
+        0.0
+    };
+    // The target takes what the always-shown items leave: Send, Cancel while sending, the
+    // settings button and More; the history items fold away before it gets narrower.
+    let fixed = send_w + cancel_w + 2.0 * tk.control_h + 3.0 * tk.gap;
+    let history_all = history_w + 2.0 * tk.control_h + 3.0 * tk.gap;
+    let room = width - 2.0 * tk.inset - fixed;
+    let target_w = if room - history_all >= TARGET_MIN_W {
+        room - history_all
+    } else {
+        room.max(TARGET_MIN_W)
+    }
+    .floor();
+    let target = ui::field(
+        cx,
+        "repeater-target",
+        "Replay target URL",
+        tab.target.clone(),
+    )
+    .placeholder("https://example.com:8443")
+    .on_change(|s: &mut App, _, v| set_target(s, &v))
+    .on_submit(|s: &mut App, _| send(s))
+    .build(cx)
+    .w(target_w)
+    .tooltip("Origin a request line with a path is sent to");
+
+    let mut bar = ui::toolbar("repeater-toolbar", width).start(Item::new(target, target_w));
+    if sending {
+        bar = bar.start(Item::new(
+            ui::button(cx, "repeater-cancel", "Cancel", Kind::Quiet)
+                .on_press(|s: &mut App, _| cancel(s))
+                .build(cx)
+                .tooltip("Stop waiting for this request; hops already answered stay in History"),
+            cancel_w - tk.gap,
+        ));
+    }
+    let settings_open = open(Open::Settings) || open(Open::Redirect);
+    let settings = ui::icon_button(cx, SETTINGS_KEY, "Request settings", Builtin::Settings)
+        .selected(settings_open)
+        .expanded(settings_open)
+        .on_press(move |s: &mut App, _| {
+            s.repeater.open = (!settings_open).then_some(Open::Settings);
+        })
+        .build(cx)
+        .tooltip("Redirects, HTTP/2, Content-Length, race size, probe")
+        .children(settings_open.then(|| settings_panel(app, tab, cx)));
+    bar.start(Item::new(
+        ui::button(cx, "repeater-send", "Send", Kind::Primary)
+            .icon(Builtin::Send)
+            .loading(sending)
+            .disabled(busy || app.host.is_none())
+            .on_press(|s: &mut App, _| send(s))
+            .build(cx)
+            .tooltip("Send the request through the scope policy (⌘↵)"),
+        send_w,
+    ))
+    .start(
+        Item::new(
+            ui::icon_button(cx, "repeater-back", "Previous send", Builtin::ChevronLeft)
+                .disabled(!can_back)
+                .on_press(|s: &mut App, _| step(s, -1))
+                .build(cx),
+            tk.control_h,
         )
-        .start(
-            Item::new(history, history_w)
-                .fold(10, entry("Sends").disabled(count == 0).submenu(sends_menu)),
+        .fold(
+            2,
+            entry("Previous send")
+                .disabled(!can_back)
+                .on_press(|s: &mut App, _| step(s, -1)),
+        ),
+    )
+    .start(
+        Item::new(history, history_w)
+            .fold(1, entry("Sends").disabled(count == 0).submenu(sends_menu)),
+    )
+    .start(
+        Item::new(
+            ui::icon_button(cx, "repeater-forward", "Next send", Builtin::ChevronRight)
+                .disabled(!can_forward)
+                .on_press(|s: &mut App, _| step(s, 1))
+                .build(cx),
+            tk.control_h,
         )
-        .start(
-            Item::new(
-                ui::icon_button(cx, "repeater-forward", "Next send", Builtin::ChevronRight)
-                    .disabled(!can_forward)
-                    .on_press(|s: &mut App, _| step(s, 1))
-                    .build(cx),
-                tk.control_h,
-            )
-            .fold(
-                9,
-                entry("Next send")
-                    .disabled(!can_forward)
-                    .on_press(|s: &mut App, _| step(s, 1)),
-            ),
-        )
-        .start(
-            Item::new(redirect, select_w(&tk, REDIRECTS.map(|(_, l)| l)))
-                .fold(6, entry("Redirects").submenu(redirect_menu)),
-        )
-        .start(
-            Item::new(http2, button_w(&tk, "HTTP/2", false)).fold(
-                8,
-                entry("HTTP/2")
-                    .checked(tab.http2)
-                    .on_press(|s: &mut App, _| toggle_http2(s)),
-            ),
-        )
-        .start(
-            Item::new(auto_length, button_w(&tk, "Auto Content-Length", false)).fold(
-                5,
-                entry("Auto Content-Length")
-                    .checked(tab.auto_length)
-                    .on_press(|s: &mut App, _| toggle_auto_length(s)),
-            ),
-        )
-        .start(
-            Item::new(probe_el, button_w(&tk, "Probe", true)).fold(
-                7,
-                entry("Probe")
-                    .disabled(busy)
-                    .on_press(|s: &mut App, _| probe(s)),
-            ),
-        )
-        .start(
-            Item::new(race_el, button_w(&tk, "Race", true)).fold(
-                4,
-                entry("Race")
-                    .disabled(busy)
-                    .on_press(|s: &mut App, _| race(s)),
-            ),
-        )
-        .start(
-            Item::new(race_count, button_w(&tk, "000", false))
-                .fold(3, entry("Race requests").submenu(race_counts)),
-        )
-        .start(
-            Item::new(snippet, select_w(&tk, SNIPPETS.map(|(_, l)| l)))
-                .fold(1, entry("Code language").submenu(snippet_menu)),
-        )
-        .start(
-            Item::new(copy, button_w(&tk, "Copy as Code", true))
-                .fold(2, entry("Copy as Code").on_press(copy_code)),
-        )
-        .build(app, cx)
+        .fold(
+            2,
+            entry("Next send")
+                .disabled(!can_forward)
+                .on_press(|s: &mut App, _| step(s, 1)),
+        ),
+    )
+    .end(Item::new(settings, tk.control_h))
+    .more(
+        entry(&format!(
+            "Copy as {}",
+            SNIPPETS[r.snippet.min(SNIPPETS.len() - 1)].1
+        ))
+        .icon(Builtin::Copy)
+        .on_press(copy_code),
+    )
+    .more(entry("Code language").submenu(snippet_menu))
+    .more(
+        entry(&format!("Race {} copies", race_count(&r.race_count)))
+            .icon(Builtin::Play)
+            .disabled(busy)
+            .on_press(|s: &mut App, _| race(s)),
+    )
+    .build(app, cx)
 }
 
-/// Tags that go in a region's header when they fit there, else in a strip under it.
+/// Tags for a region's header, most important first: the ones that do not fit leave the row
+/// for a `+N` tag that names them.
 struct Badges {
-    tags: Vec<El<App>>,
-    width: f32,
+    tags: Vec<(El<App>, f32, String)>,
 }
 
 impl Badges {
     fn new() -> Badges {
-        Badges {
-            tags: Vec::new(),
-            width: 0.0,
-        }
+        Badges { tags: Vec::new() }
     }
 
     fn push(&mut self, cx: &Cx, key: &str, label: String, tone: Tone) -> &mut El<App> {
         let tk = Tokens::of(cx.theme());
-        self.width += ui::text_w(tk.text.label.size, &label) + space::LG + tk.gap;
-        self.tags.push(
+        let w = ui::text_w(tk.text.label.size, &label) + space::LG + tk.gap;
+        self.tags.push((
             ui::tag(cx, label.clone(), tone)
                 .key(key.to_string())
-                .label(label)
+                .label(label.clone())
                 .shrink(0.0),
-        );
+            w,
+            label,
+        ));
         let at = self.tags.len() - 1;
-        &mut self.tags[at]
+        &mut self.tags[at].0
     }
 }
 
-/// A region's header (`title`, then `badges` and `switch` at the end) and, when the badges do
-/// not fit beside the title in `width`, a strip of them under it.
+/// A region's one header row: `title`, then the `badges` that fit and `switch` at the end.
 fn side_head(
     cx: &Cx,
     key: &str,
@@ -732,29 +679,35 @@ fn side_head(
     let t = cx.theme();
     let tk = Tokens::of(t);
     let (switch, switch_w) = switch;
-    let room =
+    let mut room =
         width - 2.0 * tk.inset - ui::text_w(tk.text.body.size, title) - switch_w - 2.0 * tk.gap;
-    if badges.width <= room {
-        return ui::section_header(cx, key, title, badges.tags.into_iter().chain([switch]));
+    let total: f32 = badges.tags.iter().map(|(_, w, _)| w).sum();
+    let mut shown = Vec::new();
+    let mut dropped = Vec::new();
+    if total > room {
+        // Keep room for the `+N` tag.
+        room -= ui::text_w(tk.text.label.size, "+9") + space::LG + tk.gap;
     }
-    let head = ui::section_header(cx, key, title, [switch]);
-    if badges.tags.is_empty() {
-        return head;
+    for (tag, w, label) in badges.tags {
+        if dropped.is_empty() && w <= room {
+            room -= w;
+            shown.push(tag);
+        } else {
+            dropped.push(label);
+        }
     }
-    col()
-        .w_full()
-        .shrink(0.0)
-        .child(head)
-        .child(
-            wrap_row()
-                .key(format!("{key}-badges"))
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .gap(space::XS)
-                .align(Align::Center)
-                .children(badges.tags),
-        )
-        .child(ui::divider(t))
+    if !dropped.is_empty() {
+        let n = dropped.len();
+        let names = dropped.join(", ");
+        shown.push(
+            ui::tag(cx, format!("+{n}"), Tone::Neutral)
+                .key(format!("{key}-more-badges"))
+                .label(names.clone())
+                .tooltip(names)
+                .shrink(0.0),
+        );
+    }
+    ui::section_header(cx, key, title, shown.into_iter().chain([switch]))
 }
 
 fn request_side(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
@@ -797,23 +750,19 @@ fn request_side(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
         session_view(app, size, cx)
     } else {
         col().w_full().grow(1.0).h(0.0).child(
-            text_area("repeater-raw")
-                .label("Raw HTTP request")
-                .value(&tab.text)
-                .family(Family::Mono)
-                .font_size(ui::text::data_size(t))
-                .color(t.colors.text_body)
-                .spellcheck(false)
-                .on_change(|s: &mut App, _, v: &str| set_text(s, v))
+            ui::text_area("repeater-raw", "Raw HTTP request", &tab.text)
+                .mono()
+                .on_change(|s: &mut App, _, v: String| set_text(s, &v))
                 .on_submit(|s: &mut App, _| send(s))
-                .w_full()
-                .grow(1.0)
-                .pad_xy(tk.inset, tk.block)
-                .fill(ui::color::well(t)),
+                .fill()
+                .build(cx)
+                .grow(1.0),
         )
     };
     col()
         .key("repeater-request-side")
+        .w_full()
+        .h_full()
         .child(side_head(
             cx,
             "repeater-request-head",
@@ -880,11 +829,10 @@ fn session_view(app: &App, size: Size, cx: &Cx) -> El<App> {
         );
     }
     let mut out = col()
-        .key("repeater-session")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
+        .fade_scroll_y(cx, "repeater-session", ui::Surface::Island)
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
         .child(ui::text::body_strong(
@@ -1066,14 +1014,18 @@ fn response_side(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
     } else {
         segments_w(&tk, &RESPONSE_VIEWS)
     };
-    let mut side = col().key("repeater-response-side").child(side_head(
-        cx,
-        "repeater-response-head",
-        "Response",
-        badges,
-        (switch, switch_w),
-        width,
-    ));
+    let mut side = col()
+        .key("repeater-response-side")
+        .w_full()
+        .h_full()
+        .child(side_head(
+            cx,
+            "repeater-response-head",
+            "Response",
+            badges,
+            (switch, switch_w),
+            width,
+        ));
     if let Some(sent) = sent {
         let note = chain_note(sent);
         if sent.hops.len() > 1 || note.is_some() {
@@ -1083,7 +1035,32 @@ fn response_side(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
     if let Some(report) = &tab.race {
         side = side.child(race_panel(report, cx));
     }
-    side.child(response_body(app, tab, cx))
+    let body = response_body(app, tab, cx);
+    let Some((sent, hop)) = sent.zip(hop.filter(|h| h.restored == Restored::Live)) else {
+        return side.child(body);
+    };
+    let body = body.on_context_menu(|s: &mut App, ev: ContextEvent| {
+        s.repeater.response_menu.open_at(ev.at);
+    });
+    if !r.response_menu.is_open() {
+        return side.child(body);
+    }
+    let mut msg = Message::from_raw(
+        &hop.url,
+        sent.raw.clone(),
+        Some(response_message(hop)),
+        "Repeater",
+    );
+    msg.method = hop.method.clone();
+    msg.record = Some(hop.traffic_id);
+    side.child(
+        ContextMenu::new("repeater-response-menu", body)
+            .items(message::menu(app, cx, &msg, MenuKind::default()))
+            .bind(&r.response_menu, |s: &mut App| {
+                &mut s.repeater.response_menu
+            })
+            .build(cx),
+    )
 }
 
 fn hop_row(tab: &Tab, sent: &Sent, note: Option<String>, cx: &Cx) -> El<App> {
@@ -1221,7 +1198,11 @@ fn race_panel(report: &LastByteRaceReport, cx: &Cx) -> El<App> {
                             .build(cx),
                         ),
                 )
-                .child(rows.max_h(tk.row_h * 7.0).scroll_y()),
+                .child(rows.max_h(tk.row_h * 7.0).fade_scroll_y(
+                    cx,
+                    "repeater-race-rows",
+                    ui::Surface::Island,
+                )),
         )
         .child(ui::divider(t))
 }
@@ -1316,7 +1297,14 @@ fn response_body(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
         // A restored hop is a new `Arc` (`Arc::make_mut`), so its address names its content.
         Shown::Live(hop) => (Arc::as_ptr(hop) as usize).hash(&mut h),
     }
-    memo("repeater-response", h.finish(), move || {
+    // Find's matches over the lines (not the Headers table, whose cells are cut to columns).
+    let marks = crate::shell::find::marks(app, Pane::Repeater, 1).filter(|_| mode != 1);
+    if let Some(m) = &marks {
+        m.ranges.hash(&mut h);
+        m.current.hash(&mut h);
+    }
+    let theme = t.clone();
+    let body = memo("repeater-response", h.finish(), move || {
         let (raw, body): (String, &[u8]) = match &shown {
             Shown::Failed(error) => (format!("Request failed: {error}"), &[]),
             Shown::Missing(status, id) => (
@@ -1329,33 +1317,52 @@ fn response_body(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
         let content = match (&shown, mode) {
             // A failure is words, not a message: no view of HTTP reads it.
             (Shown::Failed(_) | Shown::Missing(..), _) | (_, 2) => {
-                code_lines(raw_lines(&raw), &pal)
+                code_lines(&theme, raw_lines(&raw), &pal, marks.as_ref())
             }
             (_, 1) => headers_table(&raw, &pal),
-            (_, 3) => hex_view(&message_bytes(&raw, body), &pal),
-            _ => code_lines(pretty_lines(&raw), &pal),
+            (_, 3) => hex_view(&theme, &message_bytes(&raw, body), &pal, marks.as_ref()),
+            _ => code_lines(&theme, pretty_lines(&raw), &pal, marks.as_ref()),
         };
-        col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .scroll_y()
-            .pad_xy(pad_x, pad_y)
-            .child(content)
-    })
+        col().w_full().pad_xy(pad_x, pad_y).child(content)
+    });
+    col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "repeater-response-scroll", ui::Surface::Well)
+        .child(body)
 }
 
-/// Numbered lines of coloured runs, as React's `CodeViewer`.
-fn code_lines(lines: Vec<Vec<Run>>, pal: &Palette) -> El<App> {
+/// Numbered lines of coloured runs, as React's `CodeViewer`, find's `marks` over them.
+fn code_lines(
+    t: &weft::Theme,
+    lines: Vec<Vec<Run>>,
+    pal: &Palette,
+    marks: Option<&ui::Marks>,
+) -> El<App> {
     // The number in a column of its own: a long line wraps beside it, not under it.
     let digits = lines.len().to_string().len();
     let gutter = ui::data_w(pal.size, &"0".repeat(digits + 3));
+    let spans_of = ui::line_ranges(
+        lines
+            .iter()
+            .map(|runs| runs.iter().map(|(_, s)| s.len()).sum()),
+    );
     let mut out = col().w_full();
     for (i, runs) in lines.into_iter().enumerate() {
         let words: String = runs.iter().map(|(_, s)| s.as_str()).collect();
-        let spans = runs
-            .into_iter()
-            .map(|(k, s)| span(s).mono().size(pal.size).color(pal.color(k)));
+        let on = marks
+            .zip(spans_of.get(i))
+            .map(|(m, r)| m.within(r.clone()))
+            .unwrap_or_default();
+        let spans: Vec<_> = ui::marked_spans(
+            t,
+            runs.iter().map(|(k, s)| (s.as_str(), pal.color(*k))),
+            &on,
+        )
+        .into_iter()
+        .map(|s| s.mono().size(pal.size))
+        .collect();
         out = out.child(
             row()
                 .w_full()
@@ -1441,26 +1448,44 @@ fn headers_table(raw: &str, pal: &Palette) -> El<App> {
 
 /// The dump at its own width, scrolling sideways where the region is narrower: a cut line
 /// would hide bytes.
-fn hex_view(bytes: &[u8], pal: &Palette) -> El<App> {
+fn hex_view(t: &weft::Theme, bytes: &[u8], pal: &Palette, marks: Option<&ui::Marks>) -> El<App> {
     let lines = hex_lines(bytes);
+    let spans_of = ui::line_ranges(lines.iter().map(String::len));
     let mut dump = col().gap(space::XXS);
     for (i, l) in lines.into_iter().enumerate() {
-        dump = dump.child(
+        let on = marks
+            .zip(spans_of.get(i))
+            .map(|(m, r)| m.within(r.clone()))
+            .unwrap_or_default();
+        let line = if on.is_empty() {
             text(l.clone())
-                .key(format!("repeater-response-line-{}", i + 1))
-                .label(l)
                 .family(Family::Mono)
                 .font_size(pal.size)
                 .color(pal.body)
+        } else {
+            rich(
+                ui::marked_spans(t, [(l.as_str(), pal.body)], &on)
+                    .into_iter()
+                    .map(|s| s.mono().size(pal.size)),
+            )
+        };
+        dump = dump.child(
+            line.key(format!("repeater-response-line-{}", i + 1))
+                .label(l)
                 .max_lines(1)
                 .shrink(0.0)
                 .selectable(),
         );
     }
-    let mut out = col()
-        .w_full()
-        .gap(space::XXS)
-        .child(row().key("repeater-hex").w_full().scroll_x().child(dump));
+    // Built inside the response's memo, where `cx.scroll` is out of reach: no fade, no bar.
+    let mut out = col().w_full().gap(space::XXS).child(
+        row()
+            .key("repeater-hex")
+            .w_full()
+            .scroll_x()
+            .hide_bar_x()
+            .child(dump),
+    );
     if bytes.len() > super::message::MAX_HEX_BYTES {
         out = out.child(
             text(format!(
@@ -1483,7 +1508,7 @@ fn curl_dialog(command: &str, cx: &Cx) -> [El<App>; 2] {
         .initial_focus("repeater-curl-command")
         .on_dismiss(|s: &mut App, _| s.repeater.curl = None)
         .child(
-            Textarea::new("repeater-curl-command", "curl command", command.to_string())
+            ui::text_area("repeater-curl-command", "curl command", command.to_string())
                 .placeholder(
                     "curl 'https://example.com/api' -H 'Accept: application/json' --data-raw '…'",
                 )
@@ -1514,7 +1539,7 @@ fn curl_dialog(command: &str, cx: &Cx) -> [El<App>; 2] {
             }
             let req = &import.request;
             let summary = format!(
-                "{} {} · {} headers · {} byte body",
+                "{} {}, {} headers, {} byte body",
                 req.method,
                 req.url,
                 req.headers.len(),

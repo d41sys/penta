@@ -16,7 +16,7 @@ use super::{Axis, Dir, icons};
 use crate::App;
 use crate::panes::settings::{self, Section};
 use crate::panes::{Pane, intercept};
-use crate::ui::{self, Tokens, space, text};
+use crate::ui::{self, FadeScroll, Tokens, space, text};
 
 /// The panel's width, and how far down the window it sits.
 const PANEL_W: f32 = 640.0;
@@ -400,7 +400,8 @@ impl App {
 fn pane_keywords(p: Pane) -> &'static [&'static str] {
     match p {
         Pane::History => &["traffic", "http", "requests", "httpql"],
-        Pane::Intercept => &["proxy", "mitm", "breakpoints", "rewrite", "luau"],
+        Pane::Intercept => &["proxy", "mitm", "breakpoints"],
+        Pane::MatchReplace => &["rewrite", "replace", "regex", "luau", "script", "hooks"],
         Pane::Repeater => &["replay", "http2", "race", "curl"],
         Pane::SiteMap => &["target", "scope", "tree", "hosts"],
         Pane::WebSockets => &["ws", "frames", "realtime"],
@@ -679,7 +680,7 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
             bottom: space::SM,
             left: space::SM,
         })
-        .scroll_y();
+        .fade_scroll_y(cx, "shell-palette-list", ui::Surface::Raised);
     if rows.is_empty() {
         list = list.child(
             ui::empty_state(

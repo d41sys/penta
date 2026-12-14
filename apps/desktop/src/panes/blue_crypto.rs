@@ -28,38 +28,43 @@ use penta_core::{
 use penta_proxy::{
     CryptoAuditCategory, CryptoAuditFinding, CryptoAuditSeverity, CryptoVectorSuiteReport,
     MIN_TIMING_SAMPLES_PER_CLASS, NonceSample, OAuthFlowSample, TimingAnalysisReport,
-    WELCH_SIGNIFICANCE_THRESHOLD, analyze_timing_side_channel, audit_key_zeroization_source,
-    audit_oauth_oidc_flow, audit_saml_assertion, detect_nonce_iv_reuse, run_crypto_test_vectors,
+    analyze_timing_side_channel, audit_key_zeroization_source, audit_oauth_oidc_flow,
+    audit_saml_assertion, detect_nonce_iv_reuse, run_crypto_test_vectors,
 };
 use penta_workflow::{
     DetectionRuleInput, DetectionRuleKind, DetectionRulePack, DetectionTestCase,
     DetectionTestReport, export_detection_rule_pack, run_detection_test_suite,
 };
 use serde_json::json;
-use weft::kit::{Banner, CodeEditor, MenuOption, Textarea, Tone};
-use weft::{Act, Align, Builtin, Cx, El, col, row, wrap_row};
+use weft::kit::{CodeEditor, MenuOption, Tone};
+use weft::{Act, Align, Builtin, Cursor, Cx, El, Role, TextAlign, col, row};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, space};
+use crate::ui::tool::{
+    detail, note, option_row, preview, region, result_scroll, select_w, summary, tone_ink,
+};
+use crate::ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
 
 const TAB_LABELS: [&str; 4] = [
-    "Crypto & Protocols",
-    "Detection-as-Code",
-    "CTI & Forensics",
-    "IR Tabletop",
+    "Crypto and protocols",
+    "Detection as code",
+    "CTI and forensics",
+    "IR tabletop",
 ];
 
 const CRYPTO_TOOL_LABELS: [&str; 4] = [
-    "OAuth2 / OIDC Flow",
-    "SAML 2.0 XML",
-    "Nonce / IV & Timing",
-    "Key Zeroization",
+    "OAuth 2 and OIDC",
+    "SAML 2.0",
+    "Nonce and timing",
+    "Key zeroization",
 ];
 
-const DETECTION_ENGINE_LABELS: [&str; 3] = ["YARA", "Sigma YAML", "Falco YAML"];
+const DETECTION_ENGINE_LABELS: [&str; 3] = ["YARA", "Sigma", "Falco"];
 const EXPORT_FORMAT_LABELS: [&str; 3] = ["Sigma YAML", "Sentinel KQL", "Splunk SPL"];
-const AUDIT_SOURCE_LABELS: [&str; 3] = ["Okta System Log", "Microsoft Entra ID", "GitHub Audit"];
+const AUDIT_SOURCE_LABELS: [&str; 3] =
+    ["Okta system log", "Microsoft Entra ID", "GitHub audit log"];
+const CTI_VIEW_LABELS: [&str; 3] = ["Threat intel", "Audit log", "Purple team"];
 
 // ---- Domain Selectors ---------------------------------------------------------------------
 
@@ -117,6 +122,34 @@ impl CryptoTool {
             2 => Self::NonceAndTiming,
             3 => Self::KeyZeroization,
             _ => Self::OAuthOidc,
+        }
+    }
+}
+
+/// What the CTI and forensics section works on: the threat feeds, an identity provider's
+/// audit log, or purple-team simulation events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CtiView {
+    #[default]
+    ThreatIntel,
+    AuditLog,
+    PurpleTeam,
+}
+
+impl CtiView {
+    fn index(self) -> usize {
+        match self {
+            Self::ThreatIntel => 0,
+            Self::AuditLog => 1,
+            Self::PurpleTeam => 2,
+        }
+    }
+
+    fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::AuditLog,
+            2 => Self::PurpleTeam,
+            _ => Self::ThreatIntel,
         }
     }
 }
@@ -796,9 +829,11 @@ pub fn live_missed_controls(session: &TabletopSession) -> Vec<String> {
 pub struct State {
     loaded: bool,
     tab: BlueCryptoTab,
+    splits: ui::tool::Splits,
 
     // Tab 1: Crypto & Protocols (W16)
     crypto_tool: CryptoTool,
+    finding_sel: usize,
     crypto_tool_open: bool,
     oauth_input: String,
     saml_input: String,
@@ -819,9 +854,12 @@ pub struct State {
     det_report: Option<DetectionTestReport>,
     det_pack: Option<DetectionRulePack>,
     det_export_format: ExportFormat,
+    det_export_open: bool,
     det_error: Option<String>,
 
     // Tab 3: CTI & Forensics
+    cti_view: CtiView,
+    cti_view_open: bool,
     kev_input: String,
     stix_input: String,
     kev_entries: Vec<KevEntry>,
@@ -837,6 +875,7 @@ pub struct State {
     audit_input: String,
     audit_timeline: Option<ForensicTimeline>,
     audit_report: Option<CompromiseAssessmentReport>,
+    audit_sel: usize,
     audit_error: Option<String>,
 
     purple_input: String,
@@ -923,8 +962,10 @@ impl Default for State {
         Self {
             loaded: false,
             tab: BlueCryptoTab::CryptoAudit,
+            splits: ui::tool::Splits::default(),
 
             crypto_tool: CryptoTool::OAuthOidc,
+            finding_sel: 0,
             crypto_tool_open: false,
             oauth_input,
             saml_input,
@@ -944,8 +985,11 @@ impl Default for State {
             det_report,
             det_pack,
             det_export_format: ExportFormat::SigmaYaml,
+            det_export_open: false,
             det_error: None,
 
+            cti_view: CtiView::ThreatIntel,
+            cti_view_open: false,
             kev_input,
             stix_input,
             kev_entries,
@@ -961,6 +1005,7 @@ impl Default for State {
             audit_input,
             audit_timeline,
             audit_report,
+            audit_sel: 0,
             audit_error: None,
 
             purple_input,
@@ -1105,7 +1150,6 @@ fn run_timing_analysis_action(app: &mut App) {
 /// no variance leave t undefined: the test says nothing, which is not "constant-time".
 struct TimingVerdict {
     value: String,
-    caption: String,
     tag: &'static str,
     tone: Tone,
     toast: String,
@@ -1117,27 +1161,23 @@ impl TimingVerdict {
         if tr.insufficient_samples {
             let caption = format!("Needs {MIN_TIMING_SAMPLES_PER_CLASS}+ readings in each series");
             return Self {
-                value: "N/A".to_string(),
+                value: "Not enough readings".to_string(),
                 toast: format!("Welch's t-test inconclusive: {caption}."),
-                caption,
                 tag: "Insufficient samples",
                 tone: Tone::Warning,
             };
         }
         if tr.zero_variance {
-            let caption = "Both series have zero variance".to_string();
             return Self {
                 value: "|t| undefined".to_string(),
-                toast: format!("Welch's t-test inconclusive: {caption}."),
-                caption,
+                toast: "Welch's t-test inconclusive: both series have zero variance.".to_string(),
                 tag: "Zero variance",
                 tone: Tone::Warning,
             };
         }
         if tr.significant_leak {
             Self {
-                value: format!("|t|={t_abs:.2}"),
-                caption: format!("Leak >= {WELCH_SIGNIFICANCE_THRESHOLD:.1} (CWE-208)"),
+                value: format!("|t| {t_abs:.2}"),
                 tag: "Timing leak (CWE-208)",
                 tone: Tone::Danger,
                 toast: format!(
@@ -1146,8 +1186,7 @@ impl TimingVerdict {
             }
         } else {
             Self {
-                value: format!("|t|={t_abs:.2}"),
-                caption: format!("Below {WELCH_SIGNIFICANCE_THRESHOLD:.1} threshold"),
+                value: format!("|t| {t_abs:.2}"),
                 tag: "Constant-time OK",
                 tone: Tone::Success,
                 toast: format!(
@@ -1565,12 +1604,12 @@ fn crypto_severity_label(sev: CryptoAuditSeverity) -> &'static str {
 
 fn crypto_category_label(cat: CryptoAuditCategory) -> &'static str {
     match cat {
-        CryptoAuditCategory::OAuthOidc => "oauth-oidc",
-        CryptoAuditCategory::Saml => "saml",
-        CryptoAuditCategory::NonceIvReuse => "nonce-iv",
-        CryptoAuditCategory::TimingSideChannel => "timing",
-        CryptoAuditCategory::KeyZeroization => "zeroization",
-        CryptoAuditCategory::TestVector => "kat",
+        CryptoAuditCategory::OAuthOidc => "OAuth and OIDC",
+        CryptoAuditCategory::Saml => "SAML",
+        CryptoAuditCategory::NonceIvReuse => "Nonce and IV",
+        CryptoAuditCategory::TimingSideChannel => "Timing",
+        CryptoAuditCategory::KeyZeroization => "Zeroization",
+        CryptoAuditCategory::TestVector => "Known-answer test",
     }
 }
 
@@ -1599,81 +1638,6 @@ fn sentence_case(word: &str) -> String {
     })
 }
 
-/// The height of an editor well that shares a scroll with other sections.
-const STACKED_EDITOR_H: f32 = 180.0;
-
-/// An editor well edge to edge in a scroll of sections, where it cannot grow into the height.
-fn editor_well(cx: &Cx, key: &str, editor: CodeEditor<App>) -> El<App> {
-    col()
-        .w_full()
-        .h(STACKED_EDITOR_H)
-        .shrink(0.0)
-        .child(ui::code_editor(cx, key, editor))
-}
-
-/// A stat on the island: its label, the figure in the tone's ink, the figure's context under it.
-/// No box: stats sit side by side in a [`stats`] row.
-fn metric_tile(
-    cx: &Cx,
-    key: &str,
-    title: &str,
-    value: String,
-    caption: String,
-    tone: Tone,
-) -> El<App> {
-    let t = cx.theme();
-    let ink = match tone {
-        Tone::Danger => t.colors.danger,
-        Tone::Warning => t.colors.warning,
-        Tone::Success => t.colors.success,
-        _ => t.colors.text_strong,
-    };
-    col()
-        .key(key)
-        .min_w(0.0)
-        .max_w(STAT_MAX_W)
-        .align(Align::Start)
-        .gap(space::XXS)
-        .child(
-            ui::text::label(t, title)
-                .min_w(0.0)
-                .tooltip(title.to_string()),
-        )
-        .child(
-            ui::text::title(t, value.clone())
-                .tabular_nums()
-                .color(ink)
-                .min_w(0.0)
-                .tooltip(value),
-        )
-        .child(
-            ui::text::caption(t, caption.clone())
-                .min_w(0.0)
-                .tooltip(caption),
-        )
-}
-
-/// The widest a stat grows: a long figure (a digest) truncates under its tooltip.
-const STAT_MAX_W: f32 = 320.0;
-
-/// A row of [`metric_tile`] stats, 24 apart, wrapping when the region is narrow.
-fn stats(key: &str, tiles: impl IntoIterator<Item = El<App>>) -> El<App> {
-    wrap_row().key(key).w_full().gap(space::XL).children(tiles)
-}
-
-/// The rows of a list on the island: a hairline between each two, no box round any.
-fn hairline_rows(cx: &Cx, key: &str, rows: impl IntoIterator<Item = El<App>>) -> El<App> {
-    let t = cx.theme();
-    let mut list = col().key(key).w_full();
-    for (idx, r) in rows.into_iter().enumerate() {
-        if idx > 0 {
-            list = list.child(ui::divider(t));
-        }
-        list = list.child(r.pad_xy(0.0, space::SM));
-    }
-    list
-}
-
 // ---- Main View ----------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
@@ -1686,514 +1650,220 @@ pub fn select_section(app: &mut App, index: usize) {
     app.blue_crypto.tab = BlueCryptoTab::from_index(index);
 }
 
+/// The island header's actions (`panes::header_actions`): every section is a tool whose run
+/// sits on its input's bar, so the header has none.
+pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
+    Vec::new()
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let pane_w = app.pane_width(cx, Pane::BlueCrypto);
-    let size = app.pane_size(cx, Pane::BlueCrypto);
-    let mut tb = ui::toolbar("blue-crypto-toolbar", pane_w);
-
-    match app.blue_crypto.tab {
-        BlueCryptoTab::CryptoAudit => {
-            tb = tb
-                .end(
-                    Item::new(
-                        ui::button(cx, "blue-crypto-run-kat", "Run NIST/RFC KATs", Kind::Quiet)
-                            .icon(Builtin::Check)
-                            .on_press(|s: &mut App, _| run_kat_vectors_action(s))
-                            .build(cx),
-                        164.0,
-                    )
-                    .fold(
-                        1,
-                        MenuOption::new("Run NIST/RFC KATs").on_press(|s: &mut App, _| {
-                            run_kat_vectors_action(s);
-                        }),
-                    ),
-                )
-                .end(Item::new(
-                    ui::button(
-                        cx,
-                        "blue-crypto-run-audit",
-                        "Run Crypto Audit",
-                        Kind::Primary,
-                    )
-                    .icon(Builtin::Play)
-                    .on_press(|s: &mut App, _| run_active_crypto_tool_action(s))
-                    .build(cx),
-                    152.0,
-                ));
-        }
-        BlueCryptoTab::DetectionRunner => {
-            tb = tb
-                .end(
-                    Item::new(
-                        ui::button(
-                            cx,
-                            "blue-crypto-det-export",
-                            "Export Rule Pack",
-                            Kind::Quiet,
-                        )
-                        .icon(Builtin::Download)
-                        .on_press(|s: &mut App, _| export_detection_pack_action(s))
-                        .build(cx),
-                        146.0,
-                    )
-                    .fold(
-                        1,
-                        MenuOption::new("Export Rule Pack").on_press(|s: &mut App, _| {
-                            export_detection_pack_action(s);
-                        }),
-                    ),
-                )
-                .end(Item::new(
-                    ui::button(cx, "blue-crypto-det-run", "Run Test Suite", Kind::Primary)
-                        .icon(Builtin::Play)
-                        .on_press(|s: &mut App, _| run_detection_suite_action(s, true))
-                        .build(cx),
-                    140.0,
-                ));
-        }
-        BlueCryptoTab::CtiForensics => {
-            tb = tb
-                .end(
-                    Item::new(
-                        ui::button(cx, "blue-crypto-purple-run", "Compute MTTD", Kind::Quiet)
-                            .icon(Builtin::ChartLine)
-                            .on_press(|s: &mut App, _| run_purple_mttd_action(s, true))
-                            .build(cx),
-                        140.0,
-                    )
-                    .fold(
-                        1,
-                        MenuOption::new("Compute Purple MTTD").on_press(|s: &mut App, _| {
-                            run_purple_mttd_action(s, true);
-                        }),
-                    ),
-                )
-                .end(Item::new(
-                    ui::button(
-                        cx,
-                        "blue-crypto-cti-run-all",
-                        "Run CTI & DFIR",
-                        Kind::Primary,
-                    )
-                    .icon(Builtin::Shield)
-                    .on_press(|s: &mut App, _| {
-                        correlate_cti_action(s, true);
-                        run_audit_assessment_action(s, true);
-                        run_purple_mttd_action(s, false);
-                    })
-                    .build(cx),
-                    144.0,
-                ));
-        }
-        BlueCryptoTab::IrTabletop => {
-            let scenario_idx = app.blue_crypto.tabletop_scenario_idx;
-            let session_complete = app
-                .blue_crypto
-                .tabletop_session
-                .as_ref()
-                .is_some_and(TabletopSession::is_complete);
-            tb = tb.end(
-                Item::new(
-                    ui::button(cx, "blue-crypto-tt-restart", "Restart", Kind::Quiet)
-                        .icon(Builtin::Refresh)
-                        .on_press(move |s: &mut App, _| {
-                            start_tabletop_scenario_action(s, scenario_idx, true)
-                        })
-                        .build(cx),
-                    102.0,
-                )
-                .fold(
-                    1,
-                    MenuOption::new("Restart Scenario").on_press(move |s: &mut App, _| {
-                        start_tabletop_scenario_action(s, scenario_idx, true);
-                    }),
-                ),
-            );
-            if session_complete {
-                tb = tb.end(Item::new(
-                    ui::button(cx, "blue-crypto-tt-finalize", "Finalize AAR", Kind::Primary)
-                        .icon(Builtin::Check)
-                        .on_press(|s: &mut App, _| finalize_tabletop_action(s))
-                        .build(cx),
-                    136.0,
-                ));
-            } else {
-                tb = tb.end(Item::new(
-                    ui::button(
-                        cx,
-                        "blue-crypto-tt-submit",
-                        "Submit Decision",
-                        Kind::Primary,
-                    )
-                    .icon(Builtin::Play)
-                    .on_press(|s: &mut App, _| advance_tabletop_action(s))
-                    .build(cx),
-                    152.0,
-                ));
-            }
-        }
-    }
-
+    let width = app.pane_width(cx, Pane::BlueCrypto);
     let body = match app.blue_crypto.tab {
-        BlueCryptoTab::CryptoAudit => view_crypto_tab(app, cx, size),
-        BlueCryptoTab::DetectionRunner => view_detection_tab(app, cx, size),
-        BlueCryptoTab::CtiForensics => view_cti_forensics_tab(app, cx, size),
-        BlueCryptoTab::IrTabletop => view_tabletop_tab(app, cx, size),
+        BlueCryptoTab::CryptoAudit => view_crypto_tab(app, cx, width),
+        BlueCryptoTab::DetectionRunner => view_detection_tab(app, cx, width),
+        BlueCryptoTab::CtiForensics => view_cti_forensics_tab(app, cx, width),
+        BlueCryptoTab::IrTabletop => view_tabletop_tab(app, cx, width),
     };
+    col().key("blue-crypto-root").w_full().h_full().child(body)
+}
 
+/// This pane's tool split, bound to its models.
+fn tool(app: &App, cx: &Cx, key: &str, width: f32, input: El<App>, result: El<App>) -> El<App> {
+    let h = app.below_toolbar(cx, Pane::BlueCrypto);
+    app.blue_crypto
+        .splits
+        .build(cx, key, (width, h), input, result, |s| {
+            &mut s.blue_crypto.splits
+        })
+}
+
+/// The primary Run button on a tool's input bar, as a toolbar item.
+fn run_item(cx: &Cx, key: &str, label: &str, f: impl Fn(&mut App) + 'static) -> Item {
+    let t = cx.theme();
+    Item::new(
+        ui::button(cx, key, label, Kind::Primary)
+            .icon(Builtin::Play)
+            .on_press(move |s: &mut App, _| f(s))
+            .build(cx),
+        ui::control_w(t, label, true),
+    )
+}
+
+/// A select on a tool's input bar, as a toolbar item.
+fn select_item(cx: &Cx, select: El<App>, options: &[&str], max: f32) -> Item {
+    Item::new(select, select_w(cx.theme(), options, max))
+}
+
+/// An editor region under its header: the header names it, the well fills the rest.
+fn editor_region(cx: &Cx, key: &str, title: &str, editor: CodeEditor<App>) -> El<App> {
     col()
-        .key("blue-crypto-root")
         .w_full()
-        .h_full()
-        .child(tb.build(app, cx))
-        .child(ui::divider(t))
-        .child(body)
+        .grow(1.0)
+        .h(0.0)
+        .child(ui::section_header(
+            cx,
+            &format!("{key}-head"),
+            title,
+            std::iter::empty::<El<App>>(),
+        ))
+        .child(ui::code_editor(cx, key, editor))
 }
 
 // ---- Tab 1: Crypto & Protocols (W16) ------------------------------------------------------
 
-fn view_crypto_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let st = &app.blue_crypto;
+/// What each verifier's two samples are called in the input bar's More menu.
+fn sample_labels(tool: CryptoTool) -> [&'static str; 2] {
+    match tool {
+        CryptoTool::OAuthOidc => ["Load vulnerable flow", "Load hardened flow (RFC 9700)"],
+        CryptoTool::SamlXml => ["Load XSW and SHA-1 sample", "Load signed hardened sample"],
+        CryptoTool::NonceAndTiming => ["Load leaky timings", "Load constant-time timings"],
+        CryptoTool::KeyZeroization => ["Load unwiped key sample", "Load zeroizing guard sample"],
+    }
+}
 
-    let tool_select = ui::select("blue-crypto-tool-select", "Crypto verifier")
+fn load_crypto_sample(app: &mut App, hardened: bool) {
+    let st = &mut app.blue_crypto;
+    match st.crypto_tool {
+        CryptoTool::OAuthOidc => st.oauth_input = sample_oauth_flow_json(hardened),
+        CryptoTool::SamlXml => st.saml_input = sample_saml_xml(hardened),
+        CryptoTool::NonceAndTiming => {
+            let (b, c) = sample_timing_series(!hardened);
+            st.timing_baseline_input = b;
+            st.timing_candidate_input = c;
+        }
+        CryptoTool::KeyZeroization => st.zeroize_input = sample_zeroization_source(hardened),
+    }
+    run_active_crypto_tool_action(app);
+}
+
+fn view_crypto_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let t = cx.theme();
+    let st = &app.blue_crypto;
+    let [vulnerable, hardened] = sample_labels(st.crypto_tool);
+
+    let tool_select = ui::select("blue-crypto-tool-select", "Verifier")
         .options(CRYPTO_TOOL_LABELS)
         .selected(Some(st.crypto_tool.index()))
         .open(st.crypto_tool_open)
         .on_open(|s, open| s.blue_crypto.crypto_tool_open = open)
         .on_choose(|s, idx| {
             s.blue_crypto.crypto_tool = CryptoTool::from_index(idx);
-            s.blue_crypto.crypto_tool_open = false;
+            s.blue_crypto.finding_sel = 0;
             run_active_crypto_tool_action(s);
-        })
-        .max_w(240.0)
-        .build(cx);
-
-    let quick_tools = wrap_row()
-        .gap(space::XS)
-        .align(Align::Center)
-        .child(
-            ui::button(cx, "blue-crypto-tool-oauth", "OAuth/OIDC", Kind::Ghost)
-                .on_press(|s: &mut App, _| {
-                    s.blue_crypto.crypto_tool = CryptoTool::OAuthOidc;
-                    run_oauth_audit_action(s);
-                })
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "blue-crypto-tool-saml", "SAML XML", Kind::Ghost)
-                .on_press(|s: &mut App, _| {
-                    s.blue_crypto.crypto_tool = CryptoTool::SamlXml;
-                    run_saml_audit_action(s);
-                })
-                .build(cx),
-        )
-        .child(
-            ui::button(
-                cx,
-                "blue-crypto-tool-nonce-timing",
-                "Nonce & Timing",
-                Kind::Ghost,
-            )
-            .on_press(|s: &mut App, _| {
-                s.blue_crypto.crypto_tool = CryptoTool::NonceAndTiming;
-                run_active_crypto_tool_action(s);
-            })
-            .build(cx),
-        )
-        .child(
-            ui::button(cx, "blue-crypto-tool-zeroize", "Zeroization", Kind::Ghost)
-                .on_press(|s: &mut App, _| {
-                    s.blue_crypto.crypto_tool = CryptoTool::KeyZeroization;
-                    run_zeroization_audit_action(s);
-                })
-                .build(cx),
-        );
-
-    let mut left_scroll = col()
-        .key("blue-crypto-audit-input-scroll")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(tool_select)
-                .child(quick_tools),
-        );
+        });
+    let bar = ui::toolbar("blue-crypto-input-bar", st.splits.input_w(width))
+        .start(select_item(
+            cx,
+            tool_select.max_w(220.0).build(cx),
+            &CRYPTO_TOOL_LABELS,
+            220.0,
+        ))
+        .end(run_item(
+            cx,
+            "blue-crypto-run-audit",
+            "Run",
+            run_active_crypto_tool_action,
+        ))
+        .more(MenuOption::new(vulnerable).on_press(|s: &mut App, _| load_crypto_sample(s, false)))
+        .more(MenuOption::new(hardened).on_press(|s: &mut App, _| load_crypto_sample(s, true)))
+        .build(app, cx);
 
     let editor = match st.crypto_tool {
-        CryptoTool::OAuthOidc => {
-            left_scroll = left_scroll
-                .child(
-                    wrap_row()
-                        .gap(space::XS)
-                        .align(Align::Center)
-                        .child(
-                            ui::button(
-                                cx,
-                                "blue-crypto-oauth-vuln",
-                                "Load Vulnerable Flow",
-                                Kind::Quiet,
-                            )
-                            .on_press(|s: &mut App, _| {
-                                s.blue_crypto.oauth_input = sample_oauth_flow_json(false);
-                                run_oauth_audit_action(s);
-                            })
-                            .build(cx),
-                        )
-                        .child(
-                            ui::button(
-                                cx,
-                                "blue-crypto-oauth-safe",
-                                "Load RFC 9700 Hardened",
-                                Kind::Ghost,
-                            )
-                            .on_press(|s: &mut App, _| {
-                                s.blue_crypto.oauth_input = sample_oauth_flow_json(true);
-                                run_oauth_audit_action(s);
-                            })
-                            .build(cx),
-                        ),
-                )
-                .child(
-                    ui::text::body(
-                        t,
-                        "OAuthFlowSample JSON checked against RFC 9700 (PKCE S256, state/nonce reuse, exact redirect_uri, JWT alg).",
-                    )
-                    .color(t.colors.text_muted),
-                );
-            CodeEditor::new(
-                "blue-crypto-oauth-input",
-                "OAuth2/OIDC flow JSON",
-                st.oauth_input.as_str(),
-            )
-            .language("json")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.oauth_input = v)
-        }
-        CryptoTool::SamlXml => {
-            left_scroll = left_scroll
-                .child(
-                    wrap_row()
-                        .gap(space::XS)
-                        .align(Align::Center)
-                        .child(
-                            ui::button(
-                                cx,
-                                "blue-crypto-saml-xsw",
-                                "Load XSW / SHA-1 Sample",
-                                Kind::Quiet,
-                            )
-                            .on_press(|s: &mut App, _| {
-                                s.blue_crypto.saml_input = sample_saml_xml(false);
-                                run_saml_audit_action(s);
-                            })
-                            .build(cx),
-                        )
-                        .child(
-                            ui::button(
-                                cx,
-                                "blue-crypto-saml-safe",
-                                "Load Signed Hardened",
-                                Kind::Ghost,
-                            )
-                            .on_press(|s: &mut App, _| {
-                                s.blue_crypto.saml_input = sample_saml_xml(true);
-                                run_saml_audit_action(s);
-                            })
-                            .build(cx),
-                        ),
-                )
-                .child(
-                    ui::text::body(
-                        t,
-                        "Bounded SAML 2.0 XML inspector (XXE/DTD, missing Signature, multi-Assertion XSW, NameID comments, SHA-1).",
-                    )
-                    .color(t.colors.text_muted),
-                );
-            CodeEditor::new(
-                "blue-crypto-saml-input",
-                "SAML 2.0 XML assertion",
-                st.saml_input.as_str(),
-            )
-            .language("xml")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.saml_input = v)
-        }
-        CryptoTool::NonceAndTiming => {
-            left_scroll = left_scroll
-                .child(ui::text::body_strong(
-                    t,
-                    "Welch's t-test Timing Side-Channel Analyzer (|t| >= 4.5)",
-                ))
-                .child(
-                    wrap_row()
-                        .gap(space::XS)
-                        .align(Align::Center)
-                        .child(
-                            ui::button(
-                                cx,
-                                "blue-crypto-timing-leaky",
-                                "Load Leaky Sample",
-                                Kind::Quiet,
-                            )
-                            .on_press(|s: &mut App, _| {
-                                let (b, c) = sample_timing_series(true);
-                                s.blue_crypto.timing_baseline_input = b;
-                                s.blue_crypto.timing_candidate_input = c;
-                                run_timing_analysis_action(s);
-                            })
-                            .build(cx),
-                        )
-                        .child(
-                            ui::button(
-                                cx,
-                                "blue-crypto-timing-ct",
-                                "Load Constant-Time",
-                                Kind::Ghost,
-                            )
-                            .on_press(|s: &mut App, _| {
-                                let (b, c) = sample_timing_series(false);
-                                s.blue_crypto.timing_baseline_input = b;
-                                s.blue_crypto.timing_candidate_input = c;
-                                run_timing_analysis_action(s);
-                            })
-                            .build(cx),
-                        ),
-                )
-                .child(
-                    ui::labeled_field(
-                        cx,
-                        "Base ns",
-                        ui::field(
-                            cx,
-                            "blue-crypto-timing-baseline",
-                            "Baseline timing (ns, CSV)",
-                            st.timing_baseline_input.clone(),
-                        )
-                        .on_change(|s: &mut App, _, v| s.blue_crypto.timing_baseline_input = v)
-                        .build(cx)
-                        .grow(1.0)
-                        .min_w(0.0),
-                    )
-                    .w_full(),
-                )
-                .child(
-                    ui::labeled_field(
-                        cx,
-                        "Cand ns",
-                        ui::field(
-                            cx,
-                            "blue-crypto-timing-candidate",
-                            "Candidate timing (ns, CSV)",
-                            st.timing_candidate_input.clone(),
-                        )
-                        .on_change(|s: &mut App, _, v| s.blue_crypto.timing_candidate_input = v)
-                        .build(cx)
-                        .grow(1.0)
-                        .min_w(0.0),
-                    )
-                    .w_full(),
-                )
-                .child(ui::text::body_strong(
-                    t,
-                    "Nonce / IV Reuse & Predictability",
-                ));
-            CodeEditor::new(
-                "blue-crypto-nonce-input",
-                "NonceSample JSON array",
-                st.nonce_input.as_str(),
-            )
-            .language("json")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.nonce_input = v)
-        }
-        CryptoTool::KeyZeroization => {
-            left_scroll = left_scroll
-                .child(
-                    wrap_row()
-                        .gap(space::XS)
-                        .align(Align::Center)
-                        .child(
-                            ui::button(
-                                cx,
-                                "blue-crypto-zeroize-vuln",
-                                "Load Unwiped Sample",
-                                Kind::Quiet,
-                            )
-                            .on_press(|s: &mut App, _| {
-                                s.blue_crypto.zeroize_input = sample_zeroization_source(false);
-                                run_zeroization_audit_action(s);
-                            })
-                            .build(cx),
-                        )
-                        .child(
-                            ui::button(
-                                cx,
-                                "blue-crypto-zeroize-safe",
-                                "Load Zeroizing Guard",
-                                Kind::Ghost,
-                            )
-                            .on_press(|s: &mut App, _| {
-                                s.blue_crypto.zeroize_input = sample_zeroization_source(true);
-                                run_zeroization_audit_action(s);
-                            })
-                            .build(cx),
-                        ),
-                )
-                .child(
-                    ui::text::body(
-                        t,
-                        "Static source scanner flagging secret/key buffers missing Zeroize/explicit_bzero or using elidable memset.",
-                    )
-                    .color(t.colors.text_muted),
-                );
-            CodeEditor::new(
-                "blue-crypto-zeroize-input",
-                "Cryptographic source code",
-                st.zeroize_input.as_str(),
-            )
-            .language("rust")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.zeroize_input = v)
-        }
+        CryptoTool::OAuthOidc => CodeEditor::new(
+            "blue-crypto-oauth-input",
+            "OAuth 2 and OIDC flow JSON",
+            st.oauth_input.as_str(),
+        )
+        .language("json")
+        .on_change(|s: &mut App, _, v| s.blue_crypto.oauth_input = v),
+        CryptoTool::SamlXml => CodeEditor::new(
+            "blue-crypto-saml-input",
+            "SAML 2.0 assertion XML",
+            st.saml_input.as_str(),
+        )
+        .language("xml")
+        .on_change(|s: &mut App, _, v| s.blue_crypto.saml_input = v),
+        CryptoTool::NonceAndTiming => CodeEditor::new(
+            "blue-crypto-nonce-input",
+            "Nonce samples JSON",
+            st.nonce_input.as_str(),
+        )
+        .language("json")
+        .on_change(|s: &mut App, _, v| s.blue_crypto.nonce_input = v),
+        CryptoTool::KeyZeroization => CodeEditor::new(
+            "blue-crypto-zeroize-input",
+            "Key handling source",
+            st.zeroize_input.as_str(),
+        )
+        .language("rust")
+        .on_change(|s: &mut App, _, v| s.blue_crypto.zeroize_input = v),
     };
 
-    if let Some(err) = &st.crypto_error {
-        left_scroll = left_scroll
-            .child(Banner::callout("blue-crypto-audit-error", Tone::Danger, err.clone()).build(cx));
+    let mut options = Vec::new();
+    if st.crypto_tool == CryptoTool::NonceAndTiming {
+        options.push(option_row(
+            cx,
+            "blue-crypto-timing-baseline-row",
+            "Baseline ns",
+            ui::field(
+                cx,
+                "blue-crypto-timing-baseline",
+                "Baseline timings in ns, comma-separated",
+                st.timing_baseline_input.clone(),
+            )
+            .placeholder("Comma-separated readings")
+            .on_change(|s: &mut App, _, v| s.blue_crypto.timing_baseline_input = v)
+            .build(cx),
+        ));
+        options.push(option_row(
+            cx,
+            "blue-crypto-timing-candidate-row",
+            "Candidate ns",
+            ui::field(
+                cx,
+                "blue-crypto-timing-candidate",
+                "Candidate timings in ns, comma-separated",
+                st.timing_candidate_input.clone(),
+            )
+            .placeholder("Comma-separated readings")
+            .on_change(|s: &mut App, _, v| s.blue_crypto.timing_candidate_input = v)
+            .build(cx),
+        ));
+        options.push(ui::divider(t));
     }
+    options.push(ui::code_editor(cx, "blue-crypto-audit-editor", editor));
+    let input = region("blue-crypto-audit-left", t, bar, options);
 
-    // The timing form is taller than a short pane: it shares the height with the editor and
-    // scrolls; the other tools' controls keep their height.
-    left_scroll = if st.crypto_tool == CryptoTool::NonceAndTiming {
-        left_scroll.grow(1.0).h(0.0).scroll_y()
-    } else {
-        left_scroll.shrink(0.0)
-    };
-
-    let left_col = col()
-        .key("blue-crypto-audit-left")
+    let result = col()
+        .key("blue-crypto-audit-right")
+        .w_full()
+        .h_full()
         .child(ui::section_header(
             cx,
-            "blue-crypto-audit-input-head",
-            "Applied Cryptography Inputs (W16)",
+            "blue-crypto-audit-report-head",
+            "Findings",
             std::iter::empty::<El<App>>(),
         ))
-        .child(left_scroll)
-        .child(ui::divider(t))
-        .child(ui::code_editor(cx, "blue-crypto-audit-editor", editor));
+        .child(crypto_report(app, cx, st.splits.result_w(width)));
 
-    // Right column: Metrics, Welch's t-test, Findings, and NIST/RFC KAT suite
-    let mut right_scroll = col()
-        .key("blue-crypto-audit-report-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
+    tool(app, cx, "blue-crypto-audit-body", width, input, result)
+}
+
+/// The crypto verifier's result: the figures, the findings and the chosen one's account, the
+/// t-test's figures, and the known-answer tests.
+fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let st = &app.blue_crypto;
+    let mut scroll = result_scroll(cx, "blue-crypto-audit-report-scroll");
+
+    if let Some(err) = &st.crypto_error {
+        scroll = scroll.child(ui::tool::failed(
+            cx,
+            "blue-crypto-audit-error",
+            err,
+            |s: &mut App, _| run_active_crypto_tool_action(s),
+        ));
+    }
 
     let findings_tone = if st.crypto_findings.is_empty() {
         Tone::Success
@@ -2207,281 +1877,220 @@ fn view_crypto_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
     } else {
         Tone::Warning
     };
-
-    let (timing_val, timing_cap, timing_tone) = match &st.timing_report {
-        Some(tr) => {
-            let v = TimingVerdict::of(tr);
-            (v.value, v.caption, v.tone)
-        }
-        None => (
-            "N/A".to_string(),
-            "Run Welch's t-test".to_string(),
-            Tone::Neutral,
-        ),
-    };
-
-    let (kat_val, kat_cap, kat_tone) = match &st.kat_report {
-        Some(kat) => (
-            format!("{}/{}", kat.passed, kat.total),
-            if kat.all_passed {
-                "All NIST/RFC KATs passed".to_string()
-            } else {
-                format!("{} vector(s) failed", kat.failed)
-            },
+    let mut figures = vec![(
+        "Findings",
+        st.crypto_findings.len().to_string(),
+        findings_tone,
+    )];
+    if st.crypto_tool == CryptoTool::NonceAndTiming
+        && let Some(tr) = &st.timing_report
+    {
+        let v = TimingVerdict::of(tr);
+        figures.push(("Welch's t", v.value, v.tone));
+    }
+    if let Some(kat) = &st.kat_report {
+        figures.push((
+            "Known-answer tests",
+            format!("{} of {} passed", kat.passed, kat.total),
             if kat.all_passed {
                 Tone::Success
             } else {
                 Tone::Danger
             },
-        ),
-        None => (
-            "Pending".to_string(),
-            "Click Run NIST/RFC KATs".to_string(),
-            Tone::Neutral,
-        ),
-    };
-
-    right_scroll = right_scroll.child(stats(
-        "blue-crypto-metrics",
-        [
-            metric_tile(
-                cx,
-                "blue-crypto-metric-findings",
-                "Audit Findings",
-                st.crypto_findings.len().to_string(),
-                "Active verifier output".to_string(),
-                findings_tone,
-            ),
-            metric_tile(
-                cx,
-                "blue-crypto-metric-timing",
-                "Welch's t-test",
-                timing_val,
-                timing_cap,
-                timing_tone,
-            ),
-            metric_tile(
-                cx,
-                "blue-crypto-metric-kat",
-                "NIST/RFC KATs",
-                kat_val,
-                kat_cap,
-                kat_tone,
-            ),
-        ],
-    ));
-
-    if let Some(tr) = &st.timing_report {
-        right_scroll = right_scroll.child(
-            col()
-                .key("blue-crypto-timing-report")
-                .w_full()
-                .gap(space::XS)
-                .child(
-                    wrap_row()
-                        .gap(space::XS)
-                        .align(Align::Center)
-                        .child(ui::text::body_strong(
-                            t,
-                            "Welch's t-test Statistical Summary",
-                        ))
-                        .child({
-                            let v = TimingVerdict::of(tr);
-                            ui::tag(cx, v.tag, v.tone)
-                        }),
-                )
-                .child(
-                    ui::text::data_muted(
-                        t,
-                        format!(
-                            "base={:.1}ns (n={}) · cand={:.1}ns (n={}) · diff={:+.1}ns · t={:.3} · df={:.1}",
-                            tr.baseline_mean_ns,
-                            tr.baseline_count,
-                            tr.candidate_mean_ns,
-                            tr.candidate_count,
-                            tr.mean_diff_ns,
-                            tr.welch_t,
-                            tr.degrees_of_freedom
-                        ),
-                    )
-                    .min_w(0.0)
-                    .tooltip(format!(
-                        "Baseline mean {:.2} ns vs Candidate mean {:.2} ns (Welch t = {:.4}, df = {:.2}, threshold = {:.1})",
-                        tr.baseline_mean_ns,
-                        tr.candidate_mean_ns,
-                        tr.welch_t,
-                        tr.degrees_of_freedom,
-                        tr.threshold
-                    )),
-                ),
-        );
+        ));
     }
-
-    right_scroll = right_scroll.child(ui::text::body_strong(
-        t,
-        format!("Protocol & Crypto Findings ({})", st.crypto_findings.len()),
-    ));
+    scroll = scroll.child(summary(cx, "blue-crypto-metrics", figures));
 
     if st.crypto_findings.is_empty() {
-        right_scroll = right_scroll.child(ui::empty_state(
+        scroll = scroll.child(note(
             cx,
             "blue-crypto-findings-empty",
-            "No cryptographic findings flagged",
-            Some("The current sample satisfies all deterministic protocol and hygiene checks."),
+            "No findings: the input passes every check this verifier runs.",
             None,
         ));
     } else {
-        right_scroll = right_scroll.child(hairline_rows(
-            cx,
-            "blue-crypto-findings",
-            st.crypto_findings
+        let sel = st.finding_sel.min(st.crypto_findings.len() - 1);
+        let lines = st
+            .crypto_findings
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| {
+                grid::Line::new(
+                    format!("blue-crypto-finding-{idx}"),
+                    vec![
+                        grid::words(
+                            &ink,
+                            crypto_severity_label(f.severity),
+                            tone_ink(cx.theme(), crypto_severity_tone(f.severity)),
+                        ),
+                        grid::mono(&ink, f.cwe.as_str(), ink.body),
+                        grid::words(&ink, crypto_category_label(f.category), ink.body),
+                        grid::words(&ink, f.title.as_str(), ink.body),
+                        grid::mono(&ink, f.location.as_deref().unwrap_or(""), ink.body),
+                    ],
+                )
+                .chosen(idx == sel, move |s: &mut App| {
+                    s.blue_crypto.finding_sel = idx
+                })
+            })
+            .collect();
+        scroll = scroll.child(
+            grid::Table::new(
+                &grid::Ink::of(cx.theme()),
+                &[
+                    grid::Col::text("Severity", 96.0),
+                    grid::Col::text("CWE", 96.0).drops(1),
+                    grid::Col::text("Category", 120.0).drops(3),
+                    grid::Col::fill("Finding", 160.0),
+                    grid::Col::text("Location", 160.0).drops(2),
+                ],
+            )
+            .fit(width)
+            .block("blue-crypto-findings", lines),
+        );
+        if let Some(f) = st.crypto_findings.get(sel) {
+            scroll = scroll.child(detail(
+                cx,
+                "blue-crypto-finding-detail",
+                &f.title,
+                &[("", &f.detail), ("Remediation", &f.remediation)],
+            ));
+        }
+    }
+
+    if st.crypto_tool == CryptoTool::NonceAndTiming
+        && let Some(tr) = &st.timing_report
+    {
+        let v = TimingVerdict::of(tr);
+        scroll = scroll
+            .child(ui::section_header(
+                cx,
+                "blue-crypto-timing-head",
+                "Welch's t-test",
+                [ui::tag(cx, v.tag, v.tone)],
+            ))
+            .child(
+                grid::Table::new(
+                    &grid::Ink::of(cx.theme()),
+                    &[
+                        grid::Col::fill("Series", 160.0),
+                        grid::Col::num("Readings", 96.0),
+                        grid::Col::num("Mean ns", 120.0),
+                    ],
+                )
+                .fit(width)
+                .block(
+                    "blue-crypto-timing-report",
+                    vec![
+                        grid::Line::new(
+                            "blue-crypto-timing-baseline-line",
+                            vec![
+                                grid::words(&ink, "Baseline", ink.body),
+                                grid::figure(&ink, tr.baseline_count.to_string()),
+                                grid::figure(&ink, format!("{:.1}", tr.baseline_mean_ns)),
+                            ],
+                        ),
+                        grid::Line::new(
+                            "blue-crypto-timing-candidate-line",
+                            vec![
+                                grid::words(&ink, "Candidate", ink.body),
+                                grid::figure(&ink, tr.candidate_count.to_string()),
+                                grid::figure(&ink, format!("{:.1}", tr.candidate_mean_ns)),
+                            ],
+                        ),
+                    ],
+                ),
+            )
+            .child(summary(
+                cx,
+                "blue-crypto-timing-figures",
+                [
+                    (
+                        "Difference",
+                        format!("{:+.1} ns", tr.mean_diff_ns),
+                        Tone::Neutral,
+                    ),
+                    ("t", format!("{:.3}", tr.welch_t), v.tone),
+                    (
+                        "Degrees of freedom",
+                        format!("{:.1}", tr.degrees_of_freedom),
+                        Tone::Neutral,
+                    ),
+                    ("Threshold", format!("{:.1}", tr.threshold), Tone::Neutral),
+                ],
+            ));
+    }
+
+    let rerun = ui::button(cx, "blue-crypto-run-kat", "Run again", Kind::Quiet)
+        .icon(Builtin::Refresh)
+        .on_press(|s: &mut App, _| run_kat_vectors_action(s))
+        .build(cx);
+    scroll = scroll.child(ui::section_header(
+        cx,
+        "blue-crypto-kat-head",
+        "Known-answer tests",
+        [rerun],
+    ));
+    match &st.kat_report {
+        Some(kat) => {
+            let lines = kat
+                .results
                 .iter()
                 .enumerate()
-                .map(|(idx, finding)| view_crypto_finding_card(cx, idx, finding)),
-        ));
-    }
-
-    right_scroll = right_scroll.child(ui::divider(t));
-
-    if let Some(kat) = &st.kat_report {
-        let mut kat_panel = col()
-            .key("blue-crypto-kat-panel")
-            .w_full()
-            .gap(space::XS)
-            .child(
-                wrap_row()
-                    .gap(space::XS)
-                    .align(Align::Center)
-                    .child(ui::text::body_strong(
-                        t,
-                        format!(
-                            "Deterministic NIST / RFC Crypto Test Vectors ({}/{})",
-                            kat.passed, kat.total
-                        ),
-                    ))
-                    .child(ui::tag(
-                        cx,
-                        if kat.all_passed {
-                            "All pass"
-                        } else {
-                            "Failure"
-                        },
-                        if kat.all_passed {
-                            Tone::Success
-                        } else {
-                            Tone::Danger
-                        },
-                    )),
-            );
-        kat_panel = kat_panel.child(hairline_rows(
-            cx,
-            "blue-crypto-kat-rows",
-            kat.results.iter().enumerate().map(|(idx, vec_res)| {
-                col()
-                    .key(format!("blue-crypto-kat-row-{idx}"))
-                    .w_full()
-                    .align(Align::Start)
-                    .gap(space::XXS)
-                    .child(
-                        wrap_row()
-                            .gap(space::XS)
-                            .align(Align::Center)
-                            .child(ui::tag(
-                                cx,
-                                if vec_res.passed { "Pass" } else { "Fail" },
-                                if vec_res.passed {
-                                    Tone::Success
-                                } else {
-                                    Tone::Danger
-                                },
-                            ))
-                            .child(ui::tag(cx, vec_res.algorithm.clone(), Tone::Neutral))
-                            .child(ui::tag(cx, vec_res.standard.clone(), Tone::Neutral))
-                            .child(
-                                ui::text::data_muted(t, vec_res.id.as_str())
-                                    .min_w(0.0)
-                                    .tooltip(vec_res.id.clone()),
+                .map(|(idx, v)| {
+                    grid::Line::new(
+                        format!("blue-crypto-kat-row-{idx}"),
+                        vec![
+                            grid::words(
+                                &ink,
+                                if v.passed { "Pass" } else { "Fail" },
+                                tone_ink(
+                                    cx.theme(),
+                                    if v.passed {
+                                        Tone::Success
+                                    } else {
+                                        Tone::Danger
+                                    },
+                                ),
                             ),
+                            grid::words(&ink, v.algorithm.as_str(), ink.body),
+                            grid::words(&ink, v.standard.as_str(), ink.body),
+                            grid::words(&ink, v.detail.as_str(), ink.body),
+                        ],
                     )
-                    .child(ui::text::body(t, vec_res.detail.as_str()))
-            }),
-        ));
-        right_scroll = right_scroll.child(kat_panel);
+                })
+                .collect();
+            scroll = scroll.child(
+                grid::Table::new(
+                    &grid::Ink::of(cx.theme()),
+                    &[
+                        grid::Col::text("Result", 80.0),
+                        grid::Col::text("Algorithm", 120.0),
+                        grid::Col::text("Standard", 140.0).drops(1),
+                        grid::Col::fill("Vector", 160.0),
+                    ],
+                )
+                .fit(width)
+                .block("blue-crypto-kat-panel", lines),
+            );
+        }
+        None => {
+            scroll = scroll.child(note(
+                cx,
+                "blue-crypto-kat-empty",
+                "The NIST and RFC vectors have not run yet.",
+                None,
+            ));
+        }
     }
-
-    let right_col = col()
-        .key("blue-crypto-audit-right")
-        .child(ui::section_header(
-            cx,
-            "blue-crypto-audit-report-head",
-            "Verification Report, Timing & KAT Suite",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(right_scroll);
-
-    if size == Size::Wide {
-        row()
-            .key("blue-crypto-audit-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.w(460.0).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_col.grow(1.0).w(0.0).h_full())
-    } else {
-        col()
-            .key("blue-crypto-audit-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.h(320.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_col.grow(1.0).h(0.0))
-    }
-}
-
-fn view_crypto_finding_card(cx: &Cx, idx: usize, finding: &CryptoAuditFinding) -> El<App> {
-    let t = cx.theme();
-    let mut tags = wrap_row()
-        .gap(space::XS)
-        .align(Align::Center)
-        .child(ui::tag(
-            cx,
-            crypto_severity_label(finding.severity),
-            crypto_severity_tone(finding.severity),
-        ))
-        .child(ui::tag(cx, finding.cwe.clone(), Tone::Neutral))
-        .child(ui::tag(
-            cx,
-            crypto_category_label(finding.category),
-            Tone::Neutral,
-        ));
-    if let Some(loc) = &finding.location {
-        tags = tags.child(ui::tag(cx, truncate_chars(loc, 32), Tone::Neutral));
-    }
-    col()
-        .key(format!("blue-crypto-finding-{idx}"))
-        .w_full()
-        .align(Align::Start)
-        .gap(space::XS)
-        .child(tags)
-        .child(
-            ui::text::body_strong(t, finding.title.as_str())
-                .min_w(0.0)
-                .tooltip(finding.title.clone()),
-        )
-        .child(ui::text::body(t, finding.detail.as_str()))
-        .child(
-            ui::text::body(t, format!("Remediation: {}", finding.remediation))
-                .color(t.colors.text_muted),
-        )
+    scroll
 }
 
 // ---- Tab 2: Detection-as-Code (W17) -------------------------------------------------------
 
-fn view_detection_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn view_detection_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
+    let ink = grid::Ink::of(t);
     let st = &app.blue_crypto;
 
     let engine_select = ui::select("blue-crypto-det-engine", "Rule engine")
@@ -2489,352 +2098,279 @@ fn view_detection_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .selected(Some(detection_kind_index(st.det_kind)))
         .open(st.det_kind_open)
         .on_open(|s, open| s.blue_crypto.det_kind_open = open)
-        .on_choose(|s, idx| switch_detection_engine_action(s, detection_kind_from_index(idx)))
-        .max_w(200.0)
-        .build(cx);
-
-    let engine_buttons = wrap_row()
-        .gap(space::XS)
-        .align(Align::Center)
-        .child(
-            ui::button(cx, "blue-crypto-det-engine-yara", "YARA", Kind::Ghost)
-                .on_press(|s: &mut App, _| {
-                    switch_detection_engine_action(s, DetectionRuleKind::Yara)
-                })
-                .build(cx),
+        .on_choose(|s, idx| switch_detection_engine_action(s, detection_kind_from_index(idx)));
+    let bar = ui::toolbar("blue-crypto-det-bar", st.splits.input_w(width))
+        .start(select_item(
+            cx,
+            engine_select.max_w(160.0).build(cx),
+            &DETECTION_ENGINE_LABELS,
+            160.0,
+        ))
+        .end(run_item(cx, "blue-crypto-det-run", "Run tests", |s| {
+            run_detection_suite_action(s, true);
+        }))
+        .more(
+            MenuOption::new("Load sample rule and cases").on_press(|s: &mut App, _| {
+                let kind = s.blue_crypto.det_kind;
+                switch_detection_engine_action(s, kind);
+            }),
         )
-        .child(
-            ui::button(cx, "blue-crypto-det-engine-sigma", "Sigma", Kind::Ghost)
-                .on_press(|s: &mut App, _| {
-                    switch_detection_engine_action(s, DetectionRuleKind::Sigma)
-                })
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "blue-crypto-det-engine-falco", "Falco", Kind::Ghost)
-                .on_press(|s: &mut App, _| {
-                    switch_detection_engine_action(s, DetectionRuleKind::Falco)
-                })
-                .build(cx),
-        );
-
-    let mut left_scroll = col()
-        .key("blue-crypto-det-input-scroll")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(engine_select)
-                .child(engine_buttons),
-        );
-
-    if let Some(err) = &st.det_error {
-        left_scroll = left_scroll
-            .child(Banner::callout("blue-crypto-det-error", Tone::Danger, err.clone()).build(cx));
-    }
+        .build(app, cx);
 
     let rule_lang = match st.det_kind {
         DetectionRuleKind::Sigma | DetectionRuleKind::Falco => "yaml",
         DetectionRuleKind::Yara => "text",
     };
-    let left_col = col()
-        .key("blue-crypto-det-left")
-        .child(ui::section_header(
-            cx,
-            "blue-crypto-det-input-head",
-            "Detection-as-Code Rule & Fixtures (W17)",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(left_scroll)
-        .child(ui::divider(t))
-        .child(ui::section_header(
-            cx,
-            "blue-crypto-det-rule-head",
-            "Rule Source",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(ui::code_editor(
-            cx,
-            "blue-crypto-det-rule-code",
-            CodeEditor::new(
-                "blue-crypto-det-rule",
-                "Detection rule source",
-                st.det_rule_input.as_str(),
-            )
-            .language(rule_lang)
-            .on_change(|s: &mut App, _, v| s.blue_crypto.det_rule_input = v),
-        ))
-        .child(ui::divider(t))
-        .child(ui::section_header(
-            cx,
-            "blue-crypto-det-fixtures-head",
-            "Positive & Benign Test Fixtures (JSON)",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(ui::code_editor(
-            cx,
-            "blue-crypto-det-fixtures-code",
-            CodeEditor::new(
-                "blue-crypto-det-fixtures",
-                "Detection test cases JSON",
-                st.det_fixtures_input.as_str(),
-            )
-            .language("json")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.det_fixtures_input = v),
-        ));
-
-    // Right column: Pass/Fail, TP/FP/TN/FN, Precision/Recall, Per-Case Results, Rule Pack Export
-    let mut right_scroll = col()
-        .key("blue-crypto-det-report-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
-
-    if let Some(rep) = &st.det_report {
-        right_scroll = right_scroll
-            .child(stats(
-                "blue-crypto-det-metrics",
-                [
-                    metric_tile(
-                        cx,
-                        "blue-crypto-det-status",
-                        "Suite Status",
-                        if rep.passed {
-                            "Pass".to_string()
-                        } else {
-                            "Fail".to_string()
-                        },
-                        truncate_chars(&rep.rule_name, 26),
-                        if rep.passed {
-                            Tone::Success
-                        } else {
-                            Tone::Danger
-                        },
-                    ),
-                    metric_tile(
-                        cx,
-                        "blue-crypto-det-confusion",
-                        "Confusion Matrix",
-                        format!("TP {} · FP {}", rep.tp, rep.fp),
-                        format!("TN {} · FN {}", rep.tn, rep.fn_count),
-                        if rep.fp == 0 && rep.fn_count == 0 {
-                            Tone::Success
-                        } else {
-                            Tone::Warning
-                        },
-                    ),
-                    metric_tile(
-                        cx,
-                        "blue-crypto-det-pr",
-                        "Precision / Recall",
-                        format!("{:.0}% / {:.0}%", rep.precision * 100.0, rep.recall * 100.0),
-                        format!("{} total fixture(s)", rep.total_cases),
-                        Tone::Neutral,
-                    ),
-                ],
-            ))
-            .child(ui::text::body_strong(
-                t,
-                format!("Fixture Evaluation ({})", rep.case_results.len()),
-            ));
-
-        let cases = rep.case_results.iter().enumerate().map(|(idx, cr)| {
-            let mut tags = wrap_row()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(ui::tag(
-                    cx,
-                    if cr.correct { "Correct" } else { "Mismatch" },
-                    if cr.correct {
-                        Tone::Success
-                    } else {
-                        Tone::Danger
-                    },
-                ))
-                .child(ui::tag(
-                    cx,
-                    if cr.expected_match {
-                        "expect: match"
-                    } else {
-                        "expect: benign"
-                    },
-                    Tone::Neutral,
-                ))
-                .child(ui::tag(
-                    cx,
-                    if cr.actual_match {
-                        "actual: matched"
-                    } else {
-                        "actual: silent"
-                    },
-                    if cr.actual_match == cr.expected_match {
-                        Tone::Neutral
-                    } else {
-                        Tone::Danger
-                    },
-                ));
-            for ind in &cr.matched_indicators {
-                tags = tags.child(ui::tag(cx, truncate_chars(ind, 28), Tone::Neutral));
-            }
-            col()
-                .key(format!("blue-crypto-det-case-{idx}"))
-                .w_full()
-                .align(Align::Start)
-                .gap(space::XXS)
-                .child(
-                    ui::text::body_strong(t, cr.case_id.as_str())
-                        .min_w(0.0)
-                        .tooltip(cr.case_id.clone()),
+    let input = region(
+        "blue-crypto-det-left",
+        t,
+        bar,
+        [
+            editor_region(
+                cx,
+                "blue-crypto-det-rule-code",
+                "Rule",
+                CodeEditor::new(
+                    "blue-crypto-det-rule",
+                    "Detection rule source",
+                    st.det_rule_input.as_str(),
                 )
-                .child(tags)
-        });
-        right_scroll = right_scroll.child(hairline_rows(cx, "blue-crypto-det-cases", cases));
-    } else {
-        right_scroll = right_scroll.child(ui::empty_state(
+                .language(rule_lang)
+                .on_change(|s: &mut App, _, v| s.blue_crypto.det_rule_input = v),
+            ),
+            editor_region(
+                cx,
+                "blue-crypto-det-fixtures-code",
+                "Test cases",
+                CodeEditor::new(
+                    "blue-crypto-det-fixtures",
+                    "Detection test cases JSON",
+                    st.det_fixtures_input.as_str(),
+                )
+                .language("json")
+                .on_change(|s: &mut App, _, v| s.blue_crypto.det_fixtures_input = v),
+            ),
+        ],
+    );
+
+    let rw = st.splits.result_w(width);
+    let verdict: Vec<El<App>> = st
+        .det_report
+        .as_ref()
+        .map(|rep| {
+            ui::tag(
+                cx,
+                if rep.passed { "Passed" } else { "Failed" },
+                if rep.passed {
+                    Tone::Success
+                } else {
+                    Tone::Danger
+                },
+            )
+        })
+        .into_iter()
+        .collect();
+    let mut scroll = result_scroll(cx, "blue-crypto-det-report-scroll");
+    if let Some(err) = &st.det_error {
+        scroll = scroll.child(ui::tool::failed(
+            cx,
+            "blue-crypto-det-error",
+            err,
+            |s: &mut App, _| run_detection_suite_action(s, true),
+        ));
+    }
+    if let Some(rep) = &st.det_report {
+        let quiet_unless = |n: usize, tone: Tone| if n == 0 { Tone::Neutral } else { tone };
+        scroll = scroll.child(summary(
+            cx,
+            "blue-crypto-det-metrics",
+            [
+                ("Rule", rep.rule_name.clone(), Tone::Neutral),
+                ("True positives", rep.tp.to_string(), Tone::Neutral),
+                (
+                    "False positives",
+                    rep.fp.to_string(),
+                    quiet_unless(rep.fp, Tone::Warning),
+                ),
+                ("True negatives", rep.tn.to_string(), Tone::Neutral),
+                (
+                    "False negatives",
+                    rep.fn_count.to_string(),
+                    quiet_unless(rep.fn_count, Tone::Warning),
+                ),
+                (
+                    "Precision",
+                    format!("{:.0}%", rep.precision * 100.0),
+                    Tone::Neutral,
+                ),
+                (
+                    "Recall",
+                    format!("{:.0}%", rep.recall * 100.0),
+                    Tone::Neutral,
+                ),
+            ],
+        ));
+        let lines = rep
+            .case_results
+            .iter()
+            .enumerate()
+            .map(|(idx, cr)| {
+                let tone = |tone| tone_ink(cx.theme(), tone);
+                grid::Line::new(
+                    format!("blue-crypto-det-case-{idx}"),
+                    vec![
+                        grid::mono(&ink, cr.case_id.as_str(), ink.body),
+                        grid::words(
+                            &ink,
+                            if cr.expected_match { "Match" } else { "Benign" },
+                            ink.body,
+                        ),
+                        grid::words(
+                            &ink,
+                            if cr.actual_match { "Matched" } else { "Silent" },
+                            ink.body,
+                        ),
+                        grid::words(
+                            &ink,
+                            if cr.correct { "Correct" } else { "Mismatch" },
+                            tone(if cr.correct {
+                                Tone::Success
+                            } else {
+                                Tone::Danger
+                            }),
+                        ),
+                        grid::mono(&ink, cr.matched_indicators.join(", "), ink.body),
+                    ],
+                )
+            })
+            .collect();
+        scroll = scroll.child(
+            grid::Table::new(
+                &grid::Ink::of(cx.theme()),
+                &[
+                    grid::Col::fill("Case", 160.0),
+                    grid::Col::text("Expected", 88.0),
+                    grid::Col::text("Actual", 88.0),
+                    grid::Col::text("Result", 88.0),
+                    grid::Col::text("Indicators", 160.0).drops(1),
+                ],
+            )
+            .fit(rw)
+            .block("blue-crypto-det-cases", lines),
+        );
+    } else if st.det_error.is_none() {
+        scroll = scroll.child(note(
             cx,
             "blue-crypto-det-empty",
-            "No detection suite run yet",
-            Some("Choose YARA, Sigma, or Falco and press Run Test Suite."),
-            None,
+            "Run the tests to check the rule against its cases.",
+            Some(
+                ui::button(cx, "blue-crypto-det-empty-run", "Run tests", Kind::Quiet)
+                    .on_press(|s: &mut App, _| run_detection_suite_action(s, true))
+                    .build(cx),
+            ),
         ));
     }
 
-    right_scroll = right_scroll.child(ui::divider(t));
-
     if let Some(pack) = &st.det_pack {
-        let (export_text, export_lang) = match st.det_export_format {
-            ExportFormat::SigmaYaml => (pack.sigma_yaml.clone(), "yaml"),
-            ExportFormat::Kql => (pack.kql_query.clone(), "text"),
-            ExportFormat::Spl => (pack.spl_query.clone(), "text"),
+        let export_text = match st.det_export_format {
+            ExportFormat::SigmaYaml => pack.sigma_yaml.clone(),
+            ExportFormat::Kql => pack.kql_query.clone(),
+            ExportFormat::Spl => pack.spl_query.clone(),
         };
-        let export_copy = export_text.clone();
-        let editor = CodeEditor::new(
-            "blue-crypto-det-export-editor",
-            "Exported detection rule pack",
-            export_text,
-        )
-        .language(export_lang)
-        .read_only(true)
-        .min_height(160.0);
-
-        let format_tabs = ui::segmented(
-            "blue-crypto-det-export-fmt",
-            "Export query format",
-            EXPORT_FORMAT_LABELS,
-        )
-        .selected(Some(st.det_export_format.index()))
-        .on_select(|s, _, idx| s.blue_crypto.det_export_format = ExportFormat::from_index(idx))
-        .build(cx);
-
-        right_scroll = right_scroll.child(
-            col()
-                .key("blue-crypto-det-pack")
-                .w_full()
-                .gap(space::SM)
-                .child(
-                    wrap_row()
-                        .gap(space::SM)
-                        .align(Align::Center)
-                        .child(ui::text::body_strong(t, "Git-Ready SIEM / EDR Export"))
-                        .child(ui::tag(cx, pack.rule_id.clone(), Tone::Neutral))
-                        .child(format_tabs)
-                        .child(
-                            ui::button(
-                                cx,
-                                "blue-crypto-det-copy-export",
-                                "Copy Query",
-                                Kind::Ghost,
-                            )
-                            .icon(Builtin::Copy)
-                            .on_press(move |s: &mut App, act: &mut Act| {
-                                act.copy(export_copy.clone());
-                                s.toast(Tone::Success, "Copied exported detection query.");
-                            })
-                            .build(cx),
-                        ),
-                )
-                .child(col().w_full().h(190.0).child(ui::code_editor(
-                    cx,
-                    "blue-crypto-det-export-code",
-                    editor,
-                ))),
-        );
+        let copy = export_text.clone();
+        let format_select = ui::select("blue-crypto-det-export-fmt", "Export format")
+            .options(EXPORT_FORMAT_LABELS)
+            .selected(Some(st.det_export_format.index()))
+            .open(st.det_export_open)
+            .on_open(|s, open| s.blue_crypto.det_export_open = open)
+            .on_choose(|s, idx| s.blue_crypto.det_export_format = ExportFormat::from_index(idx))
+            .max_w(150.0)
+            .build(cx);
+        scroll = scroll
+            .child(ui::section_header(
+                cx,
+                "blue-crypto-det-pack-head",
+                "Export",
+                [
+                    format_select,
+                    ui::icon_button(
+                        cx,
+                        "blue-crypto-det-copy-export",
+                        "Copy query",
+                        Builtin::Copy,
+                    )
+                    .on_press(move |s: &mut App, act: &mut Act| {
+                        act.copy(copy.clone());
+                        s.toast(Tone::Success, "Copied exported detection query.");
+                    })
+                    .build(cx),
+                    ui::icon_button(
+                        cx,
+                        "blue-crypto-det-export",
+                        "Export the rule pack again",
+                        Builtin::Download,
+                    )
+                    .on_press(|s: &mut App, _| export_detection_pack_action(s))
+                    .build(cx),
+                ],
+            ))
+            .child(preview(cx, "blue-crypto-det-pack", &export_text));
     }
 
-    let right_col = col()
+    let result = col()
         .key("blue-crypto-det-right")
+        .w_full()
+        .h_full()
         .child(ui::section_header(
             cx,
             "blue-crypto-det-report-head",
-            "Confusion Matrix, Fixtures & SIEM Export",
-            std::iter::empty::<El<App>>(),
+            "Test results",
+            verdict,
         ))
-        .child(right_scroll);
+        .child(scroll);
 
-    if size == Size::Wide {
-        row()
-            .key("blue-crypto-det-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.w(470.0).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_col.grow(1.0).w(0.0).h_full())
-    } else {
-        col()
-            .key("blue-crypto-det-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.h(340.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_col.grow(1.0).h(0.0))
-    }
+    tool(app, cx, "blue-crypto-det-body", width, input, result)
 }
 
 // ---- Tab 3: CTI & Forensics ---------------------------------------------------------------
 
-fn view_cti_forensics_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let st = &app.blue_crypto;
+    let view_select = ui::select("blue-crypto-cti-view", "Source")
+        .options(CTI_VIEW_LABELS)
+        .selected(Some(st.cti_view.index()))
+        .open(st.cti_view_open)
+        .on_open(|s, open| s.blue_crypto.cti_view_open = open)
+        .on_choose(|s, idx| s.blue_crypto.cti_view = CtiView::from_index(idx));
+    let mut bar = ui::toolbar("blue-crypto-cti-bar", st.splits.input_w(width)).start(select_item(
+        cx,
+        view_select.max_w(160.0).build(cx),
+        &CTI_VIEW_LABELS,
+        160.0,
+    ));
+    let rw = st.splits.result_w(width);
 
-    // Left column: KEV + STIX inputs, Audit log selector/input, Purple MTTD input
-    let audit_select = ui::select("blue-crypto-audit-src", "Audit log source")
-        .options(AUDIT_SOURCE_LABELS)
-        .selected(Some(audit_source_index(st.audit_source)))
-        .open(st.audit_source_open)
-        .on_open(|s, open| s.blue_crypto.audit_source_open = open)
-        .on_choose(|s, idx| switch_audit_source_action(s, audit_source_from_index(idx)))
-        .max_w(210.0)
-        .build(cx);
-
-    // One scroll of sections: each a padded block of controls over its editor wells, edge to edge.
-    let block = || col().w_full().pad_xy(tk.inset, tk.block).gap(tk.block);
-    let mut left_scroll = col()
-        .key("blue-crypto-cti-input-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .child(
-            block().child(
-                wrap_row()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(ui::text::body_strong(t, "CISA KEV + STIX 2.1 Bundle"))
-                    .child(
+    let (input_body, result) = match st.cti_view {
+        CtiView::ThreatIntel => {
+            bar = bar.end(run_item(
+                cx,
+                "blue-crypto-cti-correlate",
+                "Correlate",
+                |s| {
+                    correlate_cti_action(s, true);
+                },
+            ));
+            let body = vec![
+                option_row(
+                    cx,
+                    "blue-crypto-cti-options",
+                    "Target",
+                    row().child(
                         ui::chip_toggle(
                             cx,
                             "blue-crypto-cti-sample-toggle",
-                            "Include Sample Target",
+                            "Include sample target",
                             st.cti_include_sample_target,
                         )
                         .on_change(|s: &mut App, _, on| {
@@ -2842,399 +2378,411 @@ fn view_cti_forensics_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                             correlate_cti_action(s, true);
                         })
                         .build(cx),
+                    ),
+                ),
+                ui::divider(t),
+                editor_region(
+                    cx,
+                    "blue-crypto-kev-input-code",
+                    "CISA KEV catalog",
+                    CodeEditor::new(
+                        "blue-crypto-kev-input",
+                        "CISA KEV JSON",
+                        st.kev_input.as_str(),
                     )
-                    .child(
+                    .language("json")
+                    .on_change(|s: &mut App, _, v| s.blue_crypto.kev_input = v),
+                ),
+                editor_region(
+                    cx,
+                    "blue-crypto-stix-input-code",
+                    "STIX 2.1 bundle",
+                    CodeEditor::new(
+                        "blue-crypto-stix-input",
+                        "STIX 2.1 bundle JSON",
+                        st.stix_input.as_str(),
+                    )
+                    .language("json")
+                    .on_change(|s: &mut App, _, v| s.blue_crypto.stix_input = v),
+                ),
+            ];
+            (body, cti_report(app, cx, rw))
+        }
+        CtiView::AuditLog => {
+            let src_select = ui::select("blue-crypto-audit-src", "Audit log source")
+                .options(AUDIT_SOURCE_LABELS)
+                .selected(Some(audit_source_index(st.audit_source)))
+                .open(st.audit_source_open)
+                .on_open(|s, open| s.blue_crypto.audit_source_open = open)
+                .on_choose(|s, idx| {
+                    s.blue_crypto.audit_sel = 0;
+                    switch_audit_source_action(s, audit_source_from_index(idx));
+                });
+            bar = bar
+                .start(select_item(
+                    cx,
+                    src_select.max_w(180.0).build(cx),
+                    &AUDIT_SOURCE_LABELS,
+                    180.0,
+                ))
+                .end(run_item(cx, "blue-crypto-audit-run", "Assess", |s| {
+                    run_audit_assessment_action(s, true);
+                }));
+            let body = vec![ui::code_editor(
+                cx,
+                "blue-crypto-audit-input-code",
+                CodeEditor::new(
+                    "blue-crypto-audit-input",
+                    "Audit log JSON or JSONL",
+                    st.audit_input.as_str(),
+                )
+                .language("json")
+                .on_change(|s: &mut App, _, v| s.blue_crypto.audit_input = v),
+            )];
+            (body, audit_report(app, cx, rw))
+        }
+        CtiView::PurpleTeam => {
+            bar = bar.end(run_item(cx, "blue-crypto-purple-run", "Compute", |s| {
+                run_purple_mttd_action(s, true);
+            }));
+            let body = vec![ui::code_editor(
+                cx,
+                "blue-crypto-purple-input-code",
+                CodeEditor::new(
+                    "blue-crypto-purple-input",
+                    "Purple-team simulation events JSON",
+                    st.purple_input.as_str(),
+                )
+                .language("json")
+                .on_change(|s: &mut App, _, v| s.blue_crypto.purple_input = v),
+            )];
+            (body, purple_report(app, cx, rw))
+        }
+    };
+    let input = region("blue-crypto-cti-left", t, bar.build(app, cx), input_body);
+    tool(app, cx, "blue-crypto-cti-body", width, input, result)
+}
+
+/// The threat-intel result: the feeds' figures, then the workspace findings and assets they
+/// match.
+fn cti_report(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let st = &app.blue_crypto;
+    let mut scroll = result_scroll(cx, "blue-crypto-cti-report-scroll");
+    if let Some(err) = &st.cti_error {
+        scroll = scroll.child(ui::tool::failed(
+            cx,
+            "blue-crypto-cti-error",
+            err,
+            |s: &mut App, _| correlate_cti_action(s, true),
+        ));
+    }
+    match &st.cti_report {
+        Some(corr) => {
+            let hits = |n: usize, tone: Tone| if n > 0 { tone } else { Tone::Neutral };
+            let stix = st.stix_summary.as_ref();
+            scroll = scroll.child(summary(
+                cx,
+                "blue-crypto-cti-metrics",
+                [
+                    (
+                        "KEV entries",
+                        st.kev_entries.len().to_string(),
+                        Tone::Neutral,
+                    ),
+                    (
+                        "KEV hits",
+                        corr.kev_hit_count.to_string(),
+                        hits(corr.kev_hit_count, Tone::Danger),
+                    ),
+                    (
+                        "STIX indicators",
+                        stix.map_or(0, |s| s.iocs.len()).to_string(),
+                        Tone::Neutral,
+                    ),
+                    (
+                        "Threat actors",
+                        stix.map_or(0, |s| s.threat_actors.len()).to_string(),
+                        Tone::Neutral,
+                    ),
+                    (
+                        "Indicator hits",
+                        corr.stix_ioc_hit_count.to_string(),
+                        hits(corr.stix_ioc_hit_count, Tone::Warning),
+                    ),
+                    (
+                        "Workspace assets",
+                        st.workspace_asset_count.to_string(),
+                        Tone::Neutral,
+                    ),
+                    (
+                        "Stored findings",
+                        st.workspace_finding_count.to_string(),
+                        Tone::Neutral,
+                    ),
+                ],
+            ));
+            if corr.matched_findings.is_empty() && corr.matched_assets.is_empty() {
+                scroll = scroll.child(note(
+                    cx,
+                    "blue-crypto-cti-empty",
+                    "No workspace asset or finding matches the KEV entries or STIX indicators.",
+                    (!st.cti_include_sample_target).then(|| {
                         ui::button(
                             cx,
-                            "blue-crypto-cti-correlate",
-                            "Correlate CTI",
+                            "blue-crypto-cti-empty-sample",
+                            "Include sample target",
                             Kind::Quiet,
                         )
-                        .icon(Builtin::Search)
-                        .on_press(|s: &mut App, _| correlate_cti_action(s, true))
-                        .build(cx),
-                    ),
-            ),
-        )
-        .child(ui::divider(t))
-        .child(ui::section_header(
-            cx,
-            "blue-crypto-kev-input-head",
-            "CISA KEV JSON",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(editor_well(
-            cx,
-            "blue-crypto-kev-input-code",
-            CodeEditor::new(
-                "blue-crypto-kev-input",
-                "CISA KEV JSON",
-                st.kev_input.as_str(),
-            )
-            .language("json")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.kev_input = v),
-        ))
-        .child(ui::divider(t))
-        .child(ui::section_header(
-            cx,
-            "blue-crypto-stix-input-head",
-            "STIX 2.1 Bundle JSON",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(editor_well(
-            cx,
-            "blue-crypto-stix-input-code",
-            CodeEditor::new(
-                "blue-crypto-stix-input",
-                "STIX 2.1 Bundle JSON",
-                st.stix_input.as_str(),
-            )
-            .language("json")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.stix_input = v),
-        ));
-
-    if let Some(err) = &st.cti_error {
-        left_scroll =
-            left_scroll.child(block().child(
-                Banner::callout("blue-crypto-cti-error", Tone::Danger, err.clone()).build(cx),
-            ));
-    }
-
-    let mut audit_block = block()
-        .child(ui::text::body_strong(
-            t,
-            "Audit-Log Compromise Assessment (DFIR)",
-        ))
-        .child(
-            wrap_row()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(audit_select)
-                .child(
-                    ui::button(cx, "blue-crypto-audit-src-okta", "Okta", Kind::Ghost)
                         .on_press(|s: &mut App, _| {
-                            switch_audit_source_action(s, AuditLogSource::Okta)
+                            s.blue_crypto.cti_include_sample_target = true;
+                            correlate_cti_action(s, true);
                         })
-                        .build(cx),
-                )
-                .child(
-                    ui::button(cx, "blue-crypto-audit-src-entra", "Entra ID", Kind::Ghost)
-                        .on_press(|s: &mut App, _| {
-                            switch_audit_source_action(s, AuditLogSource::EntraId)
-                        })
-                        .build(cx),
-                )
-                .child(
-                    ui::button(cx, "blue-crypto-audit-src-github", "GitHub", Kind::Ghost)
-                        .on_press(|s: &mut App, _| {
-                            switch_audit_source_action(s, AuditLogSource::GitHub)
-                        })
-                        .build(cx),
-                )
-                .child(
-                    ui::button(cx, "blue-crypto-audit-run", "Assess Logs", Kind::Quiet)
-                        .icon(Builtin::Play)
-                        .on_press(|s: &mut App, _| run_audit_assessment_action(s, true))
-                        .build(cx),
-                ),
-        );
-    if let Some(err) = &st.audit_error {
-        audit_block = audit_block
-            .child(Banner::callout("blue-crypto-audit-err", Tone::Danger, err.clone()).build(cx));
-    }
-
-    let mut purple_block = block().child(ui::text::body_strong(
-        t,
-        "Purple-Team ATT&CK Simulation Events (JSON)",
-    ));
-    if let Some(err) = &st.purple_error {
-        purple_block = purple_block
-            .child(Banner::callout("blue-crypto-purple-err", Tone::Danger, err.clone()).build(cx));
-    }
-
-    left_scroll = left_scroll
-        .child(ui::divider(t))
-        .child(audit_block)
-        .child(ui::divider(t))
-        .child(editor_well(
-            cx,
-            "blue-crypto-audit-input-code",
-            CodeEditor::new(
-                "blue-crypto-audit-input",
-                "Audit log JSON or JSONL",
-                st.audit_input.as_str(),
-            )
-            .language("json")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.audit_input = v),
-        ))
-        .child(ui::divider(t))
-        .child(purple_block)
-        .child(ui::divider(t))
-        .child(editor_well(
-            cx,
-            "blue-crypto-purple-input-code",
-            CodeEditor::new(
-                "blue-crypto-purple-input",
-                "PurpleSimulationEvent JSON array",
-                st.purple_input.as_str(),
-            )
-            .language("json")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.purple_input = v),
-        ));
-
-    let left_col = col()
-        .key("blue-crypto-cti-left")
-        .child(ui::section_header(
-            cx,
-            "blue-crypto-cti-input-head",
-            "CTI Feeds, Audit Logs & Purple Telemetry",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(left_scroll);
-
-    // Right column: CTI Correlation, Compromise Assessment Findings, Purple ATT&CK MTTD
-    let mut right_scroll = col()
-        .key("blue-crypto-cti-report-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
-
-    let stix_ioc_count = st.stix_summary.as_ref().map_or(0, |s| s.iocs.len());
-    let stix_actors = st
-        .stix_summary
-        .as_ref()
-        .map_or(0, |s| s.threat_actors.len());
-    let kev_hits = st.cti_report.as_ref().map_or(0, |r| r.kev_hit_count);
-    let ioc_hits = st.cti_report.as_ref().map_or(0, |r| r.stix_ioc_hit_count);
-
-    right_scroll = right_scroll
-        .child(ui::text::body_strong(
-            t,
-            "CTI Ingestion & Workspace Correlation",
-        ))
-        .child(stats(
-            "blue-crypto-cti-metrics",
-            [
-                metric_tile(
-                    cx,
-                    "blue-crypto-cti-kev-tile",
-                    "KEV Catalog",
-                    format!("{} CVEs", st.kev_entries.len()),
-                    format!("{kev_hits} correlated hit(s)"),
-                    if kev_hits > 0 {
-                        Tone::Danger
-                    } else {
-                        Tone::Neutral
-                    },
-                ),
-                metric_tile(
-                    cx,
-                    "blue-crypto-cti-stix-tile",
-                    "STIX 2.1 Bundle",
-                    format!("{stix_ioc_count} IOCs"),
-                    format!("{stix_actors} actor(s) · {ioc_hits} hit(s)"),
-                    if ioc_hits > 0 {
-                        Tone::Warning
-                    } else {
-                        Tone::Neutral
-                    },
-                ),
-                metric_tile(
-                    cx,
-                    "blue-crypto-cti-ws-tile",
-                    "Workspace Scope",
-                    format!("{} assets", st.workspace_asset_count),
-                    format!("{} stored finding(s)", st.workspace_finding_count),
-                    Tone::Neutral,
-                ),
-            ],
-        ));
-
-    if let Some(corr) = &st.cti_report {
-        if corr.matched_findings.is_empty() && corr.matched_assets.is_empty() {
-            right_scroll = right_scroll.child(
-                ui::text::body(
-                    t,
-                    "No workspace assets or findings currently match the ingested KEV CVEs / STIX IOCs (toggle Include Sample Target to test priority boosts).",
-                )
-                .color(t.colors.text_muted),
-            );
-        } else {
-            let finding_rows = corr.matched_findings.iter().enumerate().map(|(idx, mf)| {
-                col()
-                    .key(format!("blue-crypto-cti-finding-{idx}"))
-                    .w_full()
-                    .align(Align::Start)
-                    .gap(space::XXS)
-                    .child(
-                        wrap_row()
-                            .gap(space::XS)
-                            .align(Align::Center)
-                            .child(ui::tag(
-                                cx,
-                                format!(
-                                    "score {}/100 (+{})",
-                                    mf.recommended_priority_score, mf.priority_boost
-                                ),
-                                Tone::Danger,
-                            ))
-                            .child(ui::tag(
-                                cx,
+                        .build(cx)
+                    }),
+                ));
+            } else {
+                let findings = corr.matched_findings.iter().enumerate().map(|(idx, mf)| {
+                    grid::Line::new(
+                        format!("blue-crypto-cti-finding-{idx}"),
+                        vec![
+                            grid::words(&ink, "Finding", ink.body),
+                            grid::mono(&ink, mf.finding_id.as_str(), ink.body),
+                            grid::words(&ink, mf.title.as_str(), ink.body),
+                            grid::words(
+                                &ink,
                                 if mf.ransomware_linked {
-                                    "KEV ransomware"
+                                    "KEV, ransomware"
                                 } else if mf.in_kev {
                                     "CISA KEV"
                                 } else {
-                                    "STIX match"
+                                    "STIX indicator"
                                 },
-                                Tone::Warning,
-                            ))
-                            .child(ui::tag(cx, mf.finding_id.clone(), Tone::Neutral)),
+                                tone_ink(cx.theme(), Tone::Warning),
+                            ),
+                            grid::figure(&ink, format!("+{}", mf.priority_boost)),
+                            grid::figure(&ink, mf.recommended_priority_score.to_string()),
+                        ],
                     )
-                    .child(
-                        ui::text::body_strong(t, mf.title.as_str())
-                            .min_w(0.0)
-                            .tooltip(mf.title.clone()),
+                });
+                let assets = corr.matched_assets.iter().enumerate().map(|(idx, ma)| {
+                    grid::Line::new(
+                        format!("blue-crypto-cti-asset-{idx}"),
+                        vec![
+                            grid::words(&ink, "Asset", ink.body),
+                            grid::mono(&ink, ma.asset_id.as_str(), ink.body),
+                            grid::words(&ink, ma.asset_label.as_str(), ink.body),
+                            grid::words(&ink, "", ink.body),
+                            grid::figure(&ink, format!("+{}", ma.priority_boost)),
+                            grid::figure(&ink, ""),
+                        ],
                     )
-            });
-            let asset_rows = corr.matched_assets.iter().enumerate().map(|(idx, ma)| {
-                col()
-                    .key(format!("blue-crypto-cti-asset-{idx}"))
-                    .w_full()
-                    .align(Align::Start)
-                    .gap(space::XXS)
-                    .child(
-                        wrap_row()
-                            .gap(space::XS)
-                            .align(Align::Center)
-                            .child(ui::tag(
-                                cx,
-                                format!("asset boost +{}", ma.priority_boost),
-                                Tone::Warning,
-                            ))
-                            .child(ui::tag(cx, ma.asset_id.clone(), Tone::Neutral)),
+                });
+                scroll = scroll.child(
+                    grid::Table::new(
+                        &grid::Ink::of(cx.theme()),
+                        &[
+                            grid::Col::text("Kind", 72.0),
+                            grid::Col::text("ID", 120.0).drops(2),
+                            grid::Col::fill("Name", 160.0),
+                            grid::Col::text("Source", 120.0).drops(1),
+                            grid::Col::num("Boost", 64.0),
+                            grid::Col::num("Score", 64.0).drops(3),
+                        ],
                     )
-                    .child(
-                        ui::text::body_strong(t, ma.asset_label.as_str())
-                            .min_w(0.0)
-                            .tooltip(ma.asset_label.clone()),
-                    )
-            });
-            right_scroll = right_scroll.child(hairline_rows(
-                cx,
-                "blue-crypto-cti-matches",
-                finding_rows.chain(asset_rows),
-            ));
-        }
-    }
-
-    right_scroll = right_scroll.child(ui::divider(t));
-
-    // Compromise Assessment Section
-    if let Some(ca) = &st.audit_report {
-        let mut tech_row = wrap_row()
-            .key("blue-crypto-audit-techniques")
-            .gap(space::XS)
-            .align(Align::Center)
-            .child(ui::text::body_strong(
-                t,
-                format!("Compromise Assessment ({})", ca.source),
-            ))
-            .child(ui::tag(
-                cx,
-                format!("Risk {}/100", ca.risk_score),
-                if ca.risk_score >= 70 {
-                    Tone::Danger
-                } else if ca.risk_score > 0 {
-                    Tone::Warning
-                } else {
-                    Tone::Success
-                },
-            ));
-        for tech in &ca.attack_techniques_observed {
-            tech_row = tech_row.child(ui::tag(cx, tech.clone(), Tone::Neutral));
-        }
-
-        let timeline_caption = st.audit_timeline.as_ref().map_or_else(
-            || ca.summary.clone(),
-            |tl| {
-                format!(
-                    "{} ({} unique actor(s), {} source IP(s))",
-                    ca.summary, tl.unique_actors, tl.unique_source_ips
-                )
-            },
-        );
-
-        right_scroll = right_scroll.child(
-            col()
-                .w_full()
-                .align(Align::Start)
-                .gap(tk.block)
-                .child(tech_row)
-                .child(ui::text::body(t, timeline_caption)),
-        );
-
-        let audit_rows = ca.findings.iter().enumerate().map(|(idx, cf)| {
-            let mut tags = wrap_row()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(ui::tag(
-                    cx,
-                    forensic_severity_label(cf.severity),
-                    forensic_severity_tone(cf.severity),
-                ))
-                .child(ui::tag(cx, cf.id.clone(), Tone::Neutral))
-                .child(ui::tag(cx, cf.actor.clone(), Tone::Neutral));
-            for tech in &cf.attack_techniques {
-                tags = tags.child(ui::tag(cx, tech.clone(), Tone::Neutral));
+                    .fit(width)
+                    .block("blue-crypto-cti-matches", findings.chain(assets).collect()),
+                );
             }
-            col()
-                .key(format!("blue-crypto-audit-finding-{idx}"))
-                .w_full()
-                .align(Align::Start)
-                .gap(space::XS)
-                .child(tags)
-                .child(
-                    ui::text::body_strong(t, cf.title.as_str())
-                        .min_w(0.0)
-                        .tooltip(cf.title.clone()),
-                )
-                .child(ui::text::body(t, cf.summary.as_str()))
-                .child(
-                    ui::text::body(t, format!("Containment: {}", cf.recommended_containment))
-                        .color(t.colors.text_muted),
-                )
-        });
-        right_scroll =
-            right_scroll.child(hairline_rows(cx, "blue-crypto-audit-findings", audit_rows));
+        }
+        None if st.cti_error.is_none() => {
+            scroll = scroll.child(note(
+                cx,
+                "blue-crypto-cti-idle",
+                "Correlate the feeds with the workspace's assets and findings.",
+                None,
+            ));
+        }
+        None => {}
     }
+    col()
+        .key("blue-crypto-cti-right")
+        .w_full()
+        .h_full()
+        .child(ui::section_header(
+            cx,
+            "blue-crypto-cti-report-head",
+            "Matches",
+            std::iter::empty::<El<App>>(),
+        ))
+        .child(scroll)
+}
 
-    right_scroll = right_scroll.child(ui::divider(t));
+/// The audit-log result: the assessment's figures, its findings and the chosen one's account.
+fn audit_report(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let st = &app.blue_crypto;
+    let mut scroll = result_scroll(cx, "blue-crypto-audit-scroll");
+    let mut trailing = Vec::new();
+    if let Some(err) = &st.audit_error {
+        scroll = scroll.child(ui::tool::failed(
+            cx,
+            "blue-crypto-audit-err",
+            err,
+            |s: &mut App, _| run_audit_assessment_action(s, true),
+        ));
+    }
+    match &st.audit_report {
+        Some(ca) => {
+            let risk_tone = if ca.risk_score >= 70 {
+                Tone::Danger
+            } else if ca.risk_score > 0 {
+                Tone::Warning
+            } else {
+                Tone::Success
+            };
+            trailing.push(ui::tag(
+                cx,
+                format!("Risk {} of 100", ca.risk_score),
+                risk_tone,
+            ));
+            let tl = st.audit_timeline.as_ref();
+            scroll = scroll
+                .child(summary(
+                    cx,
+                    "blue-crypto-audit-summary",
+                    [
+                        (
+                            "Source",
+                            AUDIT_SOURCE_LABELS
+                                .get(audit_source_index(st.audit_source))
+                                .map_or_else(|| ca.source.to_string(), |l| (*l).to_string()),
+                            Tone::Neutral,
+                        ),
+                        ("Findings", ca.findings.len().to_string(), Tone::Neutral),
+                        (
+                            "Actors",
+                            tl.map_or(0, |t| t.unique_actors).to_string(),
+                            Tone::Neutral,
+                        ),
+                        (
+                            "Source IPs",
+                            tl.map_or(0, |t| t.unique_source_ips).to_string(),
+                            Tone::Neutral,
+                        ),
+                        (
+                            "Techniques",
+                            ca.attack_techniques_observed.join(", "),
+                            Tone::Neutral,
+                        ),
+                    ],
+                ))
+                .child(note(cx, "blue-crypto-audit-techniques", &ca.summary, None));
+            if ca.findings.is_empty() {
+                scroll = scroll.child(note(
+                    cx,
+                    "blue-crypto-audit-clean",
+                    "No sign of compromise in this log.",
+                    None,
+                ));
+            } else {
+                let sel = st.audit_sel.min(ca.findings.len() - 1);
+                let lines = ca
+                    .findings
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, cf)| {
+                        grid::Line::new(
+                            format!("blue-crypto-audit-finding-{idx}"),
+                            vec![
+                                grid::words(
+                                    &ink,
+                                    forensic_severity_label(cf.severity),
+                                    tone_ink(cx.theme(), forensic_severity_tone(cf.severity)),
+                                ),
+                                grid::mono(&ink, cf.id.as_str(), ink.body),
+                                grid::mono(&ink, cf.actor.as_str(), ink.body),
+                                grid::words(&ink, cf.title.as_str(), ink.body),
+                                grid::mono(&ink, cf.attack_techniques.join(", "), ink.body),
+                            ],
+                        )
+                        .chosen(idx == sel, move |s: &mut App| s.blue_crypto.audit_sel = idx)
+                    })
+                    .collect();
+                scroll = scroll.child(
+                    grid::Table::new(
+                        &grid::Ink::of(cx.theme()),
+                        &[
+                            grid::Col::text("Severity", 96.0),
+                            grid::Col::text("ID", 120.0).drops(2),
+                            grid::Col::text("Actor", 140.0).drops(1),
+                            grid::Col::fill("Finding", 160.0),
+                            grid::Col::text("Techniques", 120.0).drops(3),
+                        ],
+                    )
+                    .fit(width)
+                    .block("blue-crypto-audit-findings", lines),
+                );
+                if let Some(cf) = ca.findings.get(sel) {
+                    scroll = scroll.child(detail(
+                        cx,
+                        "blue-crypto-audit-detail",
+                        &cf.title,
+                        &[
+                            ("", &cf.summary),
+                            ("Containment", &cf.recommended_containment),
+                        ],
+                    ));
+                }
+            }
+        }
+        None if st.audit_error.is_none() => {
+            scroll = scroll.child(note(
+                cx,
+                "blue-crypto-audit-idle",
+                "Assess the log to look for signs of compromise.",
+                None,
+            ));
+        }
+        None => {}
+    }
+    col()
+        .key("blue-crypto-audit-right")
+        .w_full()
+        .h_full()
+        .child(ui::section_header(
+            cx,
+            "blue-crypto-audit-head",
+            "Compromise assessment",
+            trailing,
+        ))
+        .child(scroll)
+}
 
-    // Purple-Team ATT&CK MTTD Summary
-    if let Some(mttd) = &st.purple_report {
-        let med_str = mttd
-            .median_mttd_secs
-            .map_or_else(|| "N/A".to_string(), |v| format!("{v:.0}s"));
-        let p95_str = mttd
-            .p95_mttd_secs
-            .map_or_else(|| "N/A".to_string(), |v| format!("{v:.0}s"));
-
-        right_scroll = right_scroll
-            .child(ui::text::body_strong(t, "Purple-Team ATT&CK MTTD Summary"))
-            .child(stats(
+/// The purple-team result: detection figures, then each technique's rate and times.
+fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let st = &app.blue_crypto;
+    let mut scroll = result_scroll(cx, "blue-crypto-purple-scroll");
+    if let Some(err) = &st.purple_error {
+        scroll = scroll.child(ui::tool::failed(
+            cx,
+            "blue-crypto-purple-err",
+            err,
+            |s: &mut App, _| run_purple_mttd_action(s, true),
+        ));
+    }
+    let secs = |v: Option<f64>| v.map_or_else(|| "None".to_string(), |v| format!("{v:.0} s"));
+    match &st.purple_report {
+        Some(mttd) => {
+            scroll = scroll.child(summary(
+                cx,
                 "blue-crypto-purple-metrics",
                 [
-                    metric_tile(
-                        cx,
-                        "blue-crypto-purple-rate",
-                        "Detection Rate",
-                        format!("{:.0}%", mttd.detection_rate * 100.0),
+                    (
+                        "Detected",
                         format!(
-                            "{}/{} detected",
+                            "{} of {}",
                             mttd.detected_simulations, mttd.total_simulations
                         ),
                         if mttd.missed_simulations == 0 {
@@ -3243,21 +2791,21 @@ fn view_cti_forensics_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                             Tone::Warning
                         },
                     ),
-                    metric_tile(
-                        cx,
-                        "blue-crypto-purple-mttd",
-                        "Median / p95 MTTD",
-                        format!("{med_str} / {p95_str}"),
-                        "Time from execution to alert".to_string(),
+                    (
+                        "Rate",
+                        format!("{:.0}%", mttd.detection_rate * 100.0),
                         Tone::Neutral,
                     ),
-                    metric_tile(
-                        cx,
-                        "blue-crypto-purple-blind",
-                        "ATT&CK Blind Spots",
-                        mttd.blind_spots.len().to_string(),
+                    (
+                        "Median time to detect",
+                        secs(mttd.median_mttd_secs),
+                        Tone::Neutral,
+                    ),
+                    ("p95", secs(mttd.p95_mttd_secs), Tone::Neutral),
+                    (
+                        "Blind spots",
                         if mttd.blind_spots.is_empty() {
-                            "Full technique coverage".to_string()
+                            "None".to_string()
                         } else {
                             mttd.blind_spots.join(", ")
                         },
@@ -3269,303 +2817,322 @@ fn view_cti_forensics_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                     ),
                 ],
             ));
-
-        let tech_rows = mttd.per_technique.iter().enumerate().map(|(idx, tech)| {
-            let med = tech
-                .median_mttd_secs
-                .map_or_else(|| "—".to_string(), |v| format!("{v:.0}s"));
-            let p95 = tech
-                .p95_mttd_secs
-                .map_or_else(|| "—".to_string(), |v| format!("{v:.0}s"));
-            col()
-                .key(format!("blue-crypto-purple-tech-{idx}"))
-                .w_full()
-                .align(Align::Start)
-                .gap(space::XXS)
-                .child(
-                    wrap_row()
-                        .gap(space::XS)
-                        .align(Align::Center)
-                        .child(ui::tag(
-                            cx,
-                            tech.attack_technique_id.clone(),
-                            if tech.is_blind_spot {
-                                Tone::Danger
-                            } else {
-                                Tone::Neutral
-                            },
-                        ))
-                        .child(ui::tag(
-                            cx,
-                            if tech.is_blind_spot {
-                                "Blind spot".to_string()
-                            } else {
-                                format!("{:.0}% detected", tech.detection_rate * 100.0)
-                            },
-                            if tech.is_blind_spot {
-                                Tone::Danger
-                            } else {
-                                Tone::Success
-                            },
-                        ))
-                        .child(ui::tag(cx, format!("med {med} · p95 {p95}"), Tone::Neutral)),
+            let lines = mttd
+                .per_technique
+                .iter()
+                .enumerate()
+                .map(|(idx, tech)| {
+                    let status = if tech.is_blind_spot {
+                        ("Blind spot", Tone::Danger)
+                    } else {
+                        ("Detected", Tone::Success)
+                    };
+                    grid::Line::new(
+                        format!("blue-crypto-purple-tech-{idx}"),
+                        vec![
+                            grid::mono(&ink, tech.attack_technique_id.as_str(), ink.body),
+                            grid::words(&ink, tech.technique_name.as_str(), ink.body),
+                            grid::figure(&ink, format!("{:.0}%", tech.detection_rate * 100.0)),
+                            grid::figure(&ink, secs(tech.median_mttd_secs)),
+                            grid::figure(&ink, secs(tech.p95_mttd_secs)),
+                            grid::words(&ink, status.0, tone_ink(cx.theme(), status.1)),
+                        ],
+                    )
+                })
+                .collect();
+            scroll = scroll.child(
+                grid::Table::new(
+                    &grid::Ink::of(cx.theme()),
+                    &[
+                        grid::Col::text("Technique", 96.0),
+                        grid::Col::fill("Name", 160.0),
+                        grid::Col::num("Detected", 80.0),
+                        grid::Col::num("Median", 72.0).drops(2),
+                        grid::Col::num("p95", 72.0).drops(3),
+                        grid::Col::text("Status", 96.0).drops(1),
+                    ],
                 )
-                .child(
-                    ui::text::body_strong(t, tech.technique_name.as_str())
-                        .min_w(0.0)
-                        .tooltip(tech.technique_name.clone()),
-                )
-        });
-        right_scroll = right_scroll.child(hairline_rows(cx, "blue-crypto-purple-techs", tech_rows));
+                .fit(width)
+                .block("blue-crypto-purple-techs", lines),
+            );
+        }
+        None if st.purple_error.is_none() => {
+            scroll = scroll.child(note(
+                cx,
+                "blue-crypto-purple-idle",
+                "Compute detection times from the simulation events.",
+                None,
+            ));
+        }
+        None => {}
     }
-
-    let right_col = col()
-        .key("blue-crypto-cti-right")
+    col()
+        .key("blue-crypto-purple-right")
+        .w_full()
+        .h_full()
         .child(ui::section_header(
             cx,
-            "blue-crypto-cti-report-head",
-            "CTI Correlation, DFIR Findings & ATT&CK MTTD",
+            "blue-crypto-purple-head",
+            "Detection coverage",
             std::iter::empty::<El<App>>(),
         ))
-        .child(right_scroll);
-
-    if size == Size::Wide {
-        row()
-            .key("blue-crypto-cti-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.w(460.0).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_col.grow(1.0).w(0.0).h_full())
-    } else {
-        col()
-            .key("blue-crypto-cti-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.h(340.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_col.grow(1.0).h(0.0))
-    }
+        .child(scroll)
 }
 
 // ---- Tab 4: IR Tabletop Simulator (NIST SP 800-61r3) --------------------------------------
 
 fn tabletop_scenario_short_label(scenario: &TabletopScenario) -> String {
     match scenario.id.as_str() {
-        "ransomware-ad-compromise" => "Ransomware & AD Takeover".to_string(),
-        "oauth-supply-chain-token-leak" => "OAuth Supply-Chain Leak".to_string(),
-        "cloud-iam-escalation" => "Cloud IAM Privilege Pivot".to_string(),
-        "genai-prompt-injection-exfil" => "GenAI Prompt Exfiltration".to_string(),
+        "ransomware-ad-compromise" => "Ransomware and AD takeover".to_string(),
+        "oauth-supply-chain-token-leak" => "OAuth supply-chain leak".to_string(),
+        "cloud-iam-escalation" => "Cloud IAM privilege pivot".to_string(),
+        "genai-prompt-injection-exfil" => "GenAI prompt exfiltration".to_string(),
         _ => truncate_chars(&scenario.title, 28),
     }
 }
 
-fn view_tabletop_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.blue_crypto;
 
-    let scenario_titles: Vec<String> = st
+    let titles: Vec<String> = st
         .tabletop_scenarios
         .iter()
         .map(tabletop_scenario_short_label)
         .collect();
-
-    let scenario_select = ui::select("blue-crypto-tt-scenario", "Tabletop scenario")
-        .options(scenario_titles)
+    let title_refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+    let scenario_select = ui::select("blue-crypto-tt-scenario", "Scenario")
+        .options(titles.iter().cloned())
         .selected(Some(st.tabletop_scenario_idx))
         .open(st.tabletop_scenario_open)
         .on_open(|s, open| s.blue_crypto.tabletop_scenario_open = open)
-        .on_choose(|s, idx| start_tabletop_scenario_action(s, idx, true))
-        .max_w(340.0)
-        .build(cx);
-
-    let mut left_scroll = col()
-        .key("blue-crypto-tt-left-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(row().w_full().align(Align::Center).child(scenario_select));
-
-    if let Some(session) = &st.tabletop_session {
-        let scenario = session.scenario();
-        let total_injects = scenario.injects.len();
-        let completed = session.evaluations().len();
-
-        let mut header_tags = wrap_row()
-            .gap(space::XS)
-            .align(Align::Center)
-            .child(ui::tag(
-                cx,
-                sentence_case(scenario.difficulty.as_str()),
-                Tone::Warning,
-            ))
-            .child(ui::tag(
-                cx,
-                format!("Inject {}/{}", completed.min(total_injects), total_injects),
-                Tone::Neutral,
-            ));
-        for tech in &scenario.attack_techniques {
-            header_tags = header_tags.child(ui::tag(cx, tech.clone(), Tone::Neutral));
-        }
-
-        left_scroll = left_scroll
-            .child(
-                row().w_full().align(Align::Center).child(
-                    ui::text::body_strong(t, scenario.title.as_str())
-                        .min_w(0.0)
-                        .tooltip(scenario.title.clone()),
-                ),
-            )
-            .child(header_tags)
-            .child(ui::text::body(t, scenario.summary.as_str()))
-            .child(ui::divider(t));
-
-        if let Some(inject) = session.current_inject() {
-            let mut inject_card = col()
-                .key("blue-crypto-tt-inject")
-                .w_full()
-                .align(Align::Start)
-                .gap(space::XS)
-                .child(
-                    wrap_row()
-                        .gap(space::XS)
-                        .align(Align::Center)
-                        .child(ui::tag(cx, inject.phase.as_str(), Tone::Neutral))
-                        .child(ui::tag(
-                            cx,
-                            format!("T+{}m", inject.timestamp_offset_mins),
-                            Tone::Neutral,
-                        ))
-                        .child(ui::tag(
-                            cx,
-                            format!("max {} pts", inject.max_points()),
-                            Tone::Neutral,
-                        )),
-                )
-                .child(
-                    ui::text::body_strong(t, format!("#{} {}", inject.sequence, inject.title))
-                        .min_w(0.0)
-                        .tooltip(inject.title.clone()),
-                )
-                .child(ui::text::body(t, inject.narrative.as_str()));
-
-            for art in &inject.artifacts {
-                inject_card = inject_card.child(
-                    ui::text::data_muted(t, format!("• {art}"))
-                        .min_w(0.0)
-                        .tooltip(art.clone()),
-                );
-            }
-
-            left_scroll = left_scroll
-                .child(inject_card)
-                .child(ui::text::body_strong(t, "Response Choices"));
-
-            let choices = inject.choices.iter().enumerate().map(|(idx, choice)| {
-                let is_selected =
-                    st.tabletop_selected_choice.as_deref() == Some(choice.id.as_str());
-                let choice_id = choice.id.clone();
-                col()
-                    .key(format!("blue-crypto-tt-choice-{idx}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .align(Align::Start)
-                    .gap(space::XXS)
-                    .child(
-                        wrap_row()
-                            .gap(space::XS)
-                            .align(Align::Center)
-                            .child(ui::tag(
-                                cx,
-                                if is_selected { "Selected" } else { "Option" },
-                                if is_selected {
-                                    Tone::Accent
-                                } else {
-                                    Tone::Neutral
-                                },
-                            ))
-                            .child(
-                                ui::button(
-                                    cx,
-                                    &format!("blue-crypto-tt-pick-{idx}"),
-                                    "Choose",
-                                    Kind::Quiet,
-                                )
-                                .on_press(move |s: &mut App, _| {
-                                    s.blue_crypto.tabletop_selected_choice =
-                                        Some(choice_id.clone());
-                                })
-                                .build(cx),
-                            ),
-                    )
-                    .child(
-                        ui::text::body_strong(t, choice.label.as_str())
-                            .min_w(0.0)
-                            .tooltip(choice.label.clone()),
-                    )
-                    .child(ui::text::body(t, choice.description.as_str()))
-            });
-            left_scroll = left_scroll.child(hairline_rows(cx, "blue-crypto-tt-choices", choices));
-
-            left_scroll = left_scroll
-                .child(ui::text::body_strong(
-                    t,
-                    "Operator Rationale (Rubric Grading)",
-                ))
-                .child(
-                    Textarea::new(
-                        "blue-crypto-tt-rationale",
-                        "Document controls, containment, evidence preservation, and comms…",
-                        st.tabletop_rationale_input.clone(),
-                    )
-                    .min_height(100.0)
-                    .on_change(|s: &mut App, _, v| s.blue_crypto.tabletop_rationale_input = v)
-                    .build(cx),
-                );
-        } else {
-            // A callout holds a message without a title on one line; this one is a sentence pair.
-            left_scroll = left_scroll.child(
-                Banner::new(
-                    "blue-crypto-tt-complete-banner",
-                    Tone::Success,
-                    "All scenario injects completed. Press Finalize AAR in the toolbar to generate the NIST SP 800-61r3 Markdown After-Action Report.",
-                )
-                .build(cx),
-            );
-        }
-    }
-
-    if let Some(err) = &st.tabletop_error {
-        left_scroll = left_scroll
-            .child(Banner::callout("blue-crypto-tt-error", Tone::Danger, err.clone()).build(cx));
-    }
-
-    let left_col = col()
-        .key("blue-crypto-tt-left")
-        .child(ui::section_header(
+        .on_choose(|s, idx| start_tabletop_scenario_action(s, idx, true));
+    let complete = st
+        .tabletop_session
+        .as_ref()
+        .is_some_and(TabletopSession::is_complete);
+    let scenario_idx = st.tabletop_scenario_idx;
+    let mut bar = ui::toolbar("blue-crypto-tt-bar", st.splits.input_w(width))
+        .start(select_item(
             cx,
-            "blue-crypto-tt-left-head",
-            "NIST SP 800-61r3 Scenario & Injects",
-            std::iter::empty::<El<App>>(),
+            scenario_select.max_w(220.0).build(cx),
+            &title_refs,
+            220.0,
         ))
-        .child(left_scroll);
+        .end(
+            Item::new(
+                ui::button(cx, "blue-crypto-tt-restart", "Restart", Kind::Quiet)
+                    .on_press(move |s: &mut App, _| {
+                        start_tabletop_scenario_action(s, scenario_idx, true);
+                    })
+                    .build(cx),
+                ui::control_w(t, "Restart", false),
+            )
+            .fold(
+                1,
+                MenuOption::new("Restart").on_press(move |s: &mut App, _| {
+                    start_tabletop_scenario_action(s, scenario_idx, true);
+                }),
+            ),
+        );
+    bar = if complete {
+        bar.end(Item::new(
+            ui::button(cx, "blue-crypto-tt-finalize", "Finalize", Kind::Primary)
+                .icon(Builtin::Check)
+                .on_press(|s: &mut App, _| finalize_tabletop_action(s))
+                .build(cx),
+            ui::control_w(t, "Finalize", true),
+        ))
+    } else {
+        bar.end(run_item(
+            cx,
+            "blue-crypto-tt-submit",
+            "Submit",
+            advance_tabletop_action,
+        ))
+    };
 
-    // Right column: Live Phase Score, Missed Controls, Decision Log & Final Markdown AAR
-    let mut right_scroll = col()
-        .key("blue-crypto-tt-right-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
+    let mut body = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
+        cx,
+        "blue-crypto-tt-left-scroll",
+        ui::Surface::Island,
+    );
+    if let Some(err) = &st.tabletop_error {
+        body = body.child(ui::tool::failed(
+            cx,
+            "blue-crypto-tt-error",
+            err,
+            |s: &mut App, _| advance_tabletop_action(s),
+        ));
+    }
+    match &st.tabletop_session {
+        Some(session) => {
+            let scenario = session.scenario();
+            let total = scenario.injects.len();
+            let done = session.evaluations().len().min(total);
+            body = body
+                .child(detail(
+                    cx,
+                    "blue-crypto-tt-scenario-detail",
+                    &scenario.title,
+                    &[("", &scenario.summary)],
+                ))
+                .child(summary(
+                    cx,
+                    "blue-crypto-tt-scenario-facts",
+                    [
+                        (
+                            "Difficulty",
+                            sentence_case(scenario.difficulty.as_str()),
+                            Tone::Neutral,
+                        ),
+                        ("Inject", format!("{done} of {total}"), Tone::Neutral),
+                        (
+                            "Techniques",
+                            scenario.attack_techniques.join(", "),
+                            Tone::Neutral,
+                        ),
+                    ],
+                ))
+                .child(ui::divider(t));
+            match session.current_inject() {
+                Some(inject) => {
+                    body = body
+                        .child(
+                            col()
+                                .key("blue-crypto-tt-inject")
+                                .w_full()
+                                .shrink(0.0)
+                                .child(detail(
+                                    cx,
+                                    "blue-crypto-tt-inject-detail",
+                                    &format!("{}. {}", inject.sequence, inject.title),
+                                    &[("", &inject.narrative)],
+                                ))
+                                .child(summary(
+                                    cx,
+                                    "blue-crypto-tt-inject-facts",
+                                    [
+                                        ("Phase", inject.phase.as_str().to_string(), Tone::Neutral),
+                                        (
+                                            "At",
+                                            format!("T+{} min", inject.timestamp_offset_mins),
+                                            Tone::Neutral,
+                                        ),
+                                        (
+                                            "Worth",
+                                            format!("{} points", inject.max_points()),
+                                            Tone::Neutral,
+                                        ),
+                                    ],
+                                ))
+                                .children((!inject.artifacts.is_empty()).then(|| {
+                                    preview(
+                                        cx,
+                                        "blue-crypto-tt-artifacts",
+                                        &inject.artifacts.join("\n"),
+                                    )
+                                })),
+                        )
+                        .child(ui::section_header(
+                            cx,
+                            "blue-crypto-tt-choices-head",
+                            "Response",
+                            std::iter::empty::<El<App>>(),
+                        ));
+                    let mut choices = col().key("blue-crypto-tt-choices").w_full().shrink(0.0);
+                    for (idx, choice) in inject.choices.iter().enumerate() {
+                        let selected =
+                            st.tabletop_selected_choice.as_deref() == Some(choice.id.as_str());
+                        let id = choice.id.clone();
+                        let mut line = col()
+                            .key(format!("blue-crypto-tt-choice-{idx}"))
+                            .role(Role::Radio)
+                            .label(choice.label.clone())
+                            .checked(selected)
+                            .w_full()
+                            .pad_xy(tk.inset, tk.gap)
+                            .gap(space::XXS)
+                            .align(Align::Start)
+                            .cursor(Cursor::Pointer)
+                            .hover_fill(if selected {
+                                ui::color::selection(t)
+                            } else {
+                                ui::color::hover(t)
+                            })
+                            .on_press(move |s: &mut App| {
+                                s.blue_crypto.tabletop_selected_choice = Some(id.clone());
+                            })
+                            .child(
+                                ui::text::body_strong(t, choice.label.as_str())
+                                    .min_w(0.0)
+                                    .tooltip(choice.label.clone()),
+                            )
+                            .child(
+                                ui::text::body(t, choice.description.as_str())
+                                    .color(t.colors.text_muted),
+                            );
+                        if selected {
+                            line = line.fill(ui::color::selection(t));
+                        }
+                        choices = choices.child(line).child(ui::divider(t));
+                    }
+                    body = body.child(choices).child(
+                        col().w_full().shrink(0.0).pad_xy(tk.inset, tk.block).child(
+                            ui::text_area(
+                                "blue-crypto-tt-rationale",
+                                "Rationale",
+                                st.tabletop_rationale_input.clone(),
+                            )
+                            .placeholder(
+                                "Rationale: controls, containment, evidence and communications…",
+                            )
+                            .min_height(96.0)
+                            .on_change(|s: &mut App, _, v| {
+                                s.blue_crypto.tabletop_rationale_input = v;
+                            })
+                            .build(cx),
+                        ),
+                    );
+                }
+                None => {
+                    body = body.child(note(
+                        cx,
+                        "blue-crypto-tt-complete-banner",
+                        "Every inject is answered. Finalize to write the after-action report.",
+                        None,
+                    ));
+                }
+            }
+        }
+        None => {
+            body = body.child(note(
+                cx,
+                "blue-crypto-tt-idle",
+                "Choose a scenario to start the exercise.",
+                None,
+            ));
+        }
+    }
+    let input = region("blue-crypto-tt-left", t, bar.build(app, cx), [body]);
 
+    tool(
+        app,
+        cx,
+        "blue-crypto-tt-body",
+        width,
+        input,
+        tabletop_report(app, cx, st.splits.result_w(width)),
+    )
+}
+
+/// The exercise's score: the figures, each phase's points, the missed controls, the decisions
+/// so far and, once finalized, the after-action report.
+fn tabletop_report(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let st = &app.blue_crypto;
+    let mut scroll = result_scroll(cx, "blue-crypto-tt-right-scroll");
     if let Some(session) = &st.tabletop_session {
         let earned: u32 = session.evaluations().iter().map(|e| e.earned_points).sum();
         let max_so_far: u32 = session.evaluations().iter().map(|e| e.max_points).sum();
@@ -3583,224 +3150,226 @@ fn view_tabletop_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
             || live_missed_controls(session),
             |a| a.missed_controls.clone(),
         );
-
-        right_scroll = right_scroll
-            .child(stats(
-                "blue-crypto-tt-metrics",
-                [
-                    metric_tile(
-                        cx,
-                        "blue-crypto-tt-score-tile",
-                        "Live Score",
-                        format!("{pct}%"),
-                        format!("{earned}/{max_so_far} pts earned"),
-                        if pct >= 75 {
-                            Tone::Success
-                        } else if max_so_far == 0 {
-                            Tone::Neutral
-                        } else {
-                            Tone::Warning
-                        },
-                    ),
-                    metric_tile(
-                        cx,
-                        "blue-crypto-tt-progress-tile",
-                        "Progress",
-                        format!(
-                            "{}/{}",
-                            session.evaluations().len(),
-                            session.scenario().injects.len()
-                        ),
-                        "Injects evaluated".to_string(),
-                        Tone::Neutral,
-                    ),
-                    metric_tile(
-                        cx,
-                        "blue-crypto-tt-missed-tile",
-                        "Missed Controls",
-                        missed.len().to_string(),
-                        if missed.is_empty() {
-                            "No control gaps flagged".to_string()
-                        } else {
-                            "Review gaps below".to_string()
-                        },
-                        if missed.is_empty() {
-                            Tone::Success
-                        } else {
-                            Tone::Warning
-                        },
-                    ),
-                ],
-            ))
-            .child(ui::text::body_strong(t, "NIST SP 800-61r3 Phase Scores"));
-
-        let mut phase_wrap = wrap_row()
-            .key("blue-crypto-tt-phases")
-            .gap(space::XS)
-            .align(Align::Center);
-        for row_p in &phases {
-            let phase_tone = if row_p.inject_count == 0 {
-                Tone::Neutral
-            } else if row_p.score_percent >= 75 {
-                Tone::Success
-            } else {
-                Tone::Warning
-            };
-            phase_wrap = phase_wrap.child(ui::tag(
-                cx,
-                format!(
-                    "{}: {}% ({}/{})",
-                    row_p.phase, row_p.score_percent, row_p.earned_points, row_p.max_points
+        scroll = scroll.child(summary(
+            cx,
+            "blue-crypto-tt-metrics",
+            [
+                (
+                    "Score",
+                    format!("{pct}%"),
+                    if max_so_far == 0 {
+                        Tone::Neutral
+                    } else if pct >= 75 {
+                        Tone::Success
+                    } else {
+                        Tone::Warning
+                    },
                 ),
-                phase_tone,
+                ("Points", format!("{earned} of {max_so_far}"), Tone::Neutral),
+                (
+                    "Injects",
+                    format!(
+                        "{} of {}",
+                        session.evaluations().len(),
+                        session.scenario().injects.len()
+                    ),
+                    Tone::Neutral,
+                ),
+                (
+                    "Missed controls",
+                    missed.len().to_string(),
+                    if missed.is_empty() {
+                        Tone::Success
+                    } else {
+                        Tone::Warning
+                    },
+                ),
+            ],
+        ));
+        let lines = phases
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let tone = if p.inject_count == 0 {
+                    Tone::Neutral
+                } else if p.score_percent >= 75 {
+                    Tone::Success
+                } else {
+                    Tone::Warning
+                };
+                grid::Line::new(
+                    format!("blue-crypto-tt-phase-{idx}"),
+                    vec![
+                        grid::words(&ink, p.phase.to_string(), ink.body),
+                        grid::figure(&ink, p.inject_count.to_string()),
+                        grid::figure(&ink, format!("{} of {}", p.earned_points, p.max_points)),
+                        grid::data(
+                            &grid::Ink::of(cx.theme()),
+                            format!("{}%", p.score_percent),
+                            tone_ink(cx.theme(), tone),
+                        )
+                        .text_align(TextAlign::End),
+                    ],
+                )
+            })
+            .collect();
+        scroll = scroll
+            .child(ui::section_header(
+                cx,
+                "blue-crypto-tt-phases-head",
+                "Phases",
+                std::iter::empty::<El<App>>(),
+            ))
+            .child(
+                grid::Table::new(
+                    &grid::Ink::of(cx.theme()),
+                    &[
+                        grid::Col::fill("Phase", 160.0),
+                        grid::Col::num("Injects", 72.0),
+                        grid::Col::num("Points", 96.0),
+                        grid::Col::num("Score", 72.0),
+                    ],
+                )
+                .fit(width)
+                .block("blue-crypto-tt-phases", lines),
+            )
+            .child(ui::section_header(
+                cx,
+                "blue-crypto-tt-missed-head",
+                "Missed controls",
+                std::iter::empty::<El<App>>(),
             ));
-        }
-        right_scroll = right_scroll.child(phase_wrap);
-
-        // Missed controls list
-        let mut missed_col = col()
-            .key("blue-crypto-tt-missed")
-            .w_full()
-            .gap(space::XS)
-            .child(ui::text::body_strong(
-                t,
-                format!("Missed Controls ({})", missed.len()),
-            ));
-        if missed.is_empty() {
-            missed_col = missed_col.child(
-                ui::text::body(t, "No missed controls recorded yet.").color(t.colors.text_muted),
-            );
+        scroll = if missed.is_empty() {
+            scroll.child(note(
+                cx,
+                "blue-crypto-tt-missed",
+                "No control missed so far.",
+                None,
+            ))
         } else {
-            for ctrl in &missed {
-                missed_col = missed_col.child(ui::text::body(t, format!("• {ctrl}")));
-            }
-        }
-        right_scroll = right_scroll.child(missed_col);
-
-        // Decision History
+            scroll.child(
+                grid::Table::new(
+                    &grid::Ink::of(cx.theme()),
+                    &[grid::Col::fill("Control", 160.0)],
+                )
+                .fit(width)
+                .block(
+                    "blue-crypto-tt-missed",
+                    missed
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, c)| {
+                            grid::Line::new(
+                                format!("blue-crypto-tt-missed-{idx}"),
+                                vec![grid::words(&ink, c.as_str(), ink.body)],
+                            )
+                        })
+                        .collect(),
+                ),
+            )
+        };
         if !session.evaluations().is_empty() {
-            right_scroll = right_scroll.child(ui::text::body_strong(
-                t,
-                format!("Decision Log ({})", session.evaluations().len()),
-            ));
-            let evals = session.evaluations().iter().enumerate().map(|(idx, ev)| {
-                col()
-                    .key(format!("blue-crypto-tt-eval-{idx}"))
-                    .w_full()
-                    .align(Align::Start)
-                    .gap(space::XXS)
-                    .child(
-                        wrap_row()
-                            .gap(space::XS)
-                            .align(Align::Center)
-                            .child(ui::tag(cx, ev.phase.as_str(), Tone::Neutral))
-                            .child(ui::tag(
-                                cx,
-                                format!("{}/{} pts", ev.earned_points, ev.max_points),
-                                // The 75% bar the phase scores use.
-                                if u64::from(ev.earned_points) * 4 >= u64::from(ev.max_points) * 3 {
-                                    Tone::Success
-                                } else {
-                                    Tone::Warning
-                                },
-                            ))
-                            .child(ui::tag(
-                                cx,
-                                format!("rubric +{}", ev.rubric_points),
-                                Tone::Neutral,
-                            )),
+            let lines = session
+                .evaluations()
+                .iter()
+                .enumerate()
+                .map(|(idx, ev)| {
+                    let tone = if u64::from(ev.earned_points) * 4 >= u64::from(ev.max_points) * 3 {
+                        Tone::Success
+                    } else {
+                        Tone::Warning
+                    };
+                    grid::Line::new(
+                        format!("blue-crypto-tt-eval-{idx}"),
+                        vec![
+                            grid::words(&ink, ev.phase.to_string(), ink.body),
+                            grid::words(
+                                &ink,
+                                format!("{}. {}", ev.selected_choice_label, ev.feedback),
+                                ink.body,
+                            ),
+                            grid::data(
+                                &grid::Ink::of(cx.theme()),
+                                format!("{} of {}", ev.earned_points, ev.max_points),
+                                tone_ink(cx.theme(), tone),
+                            )
+                            .text_align(TextAlign::End),
+                            grid::figure(&ink, format!("+{}", ev.rubric_points)),
+                        ],
                     )
-                    .child(
-                        ui::text::body_strong(t, ev.selected_choice_label.as_str())
-                            .min_w(0.0)
-                            .tooltip(ev.selected_choice_label.clone()),
+                })
+                .collect();
+            scroll = scroll
+                .child(ui::section_header(
+                    cx,
+                    "blue-crypto-tt-evals-head",
+                    "Decisions",
+                    std::iter::empty::<El<App>>(),
+                ))
+                .child(
+                    grid::Table::new(
+                        &grid::Ink::of(cx.theme()),
+                        &[
+                            grid::Col::text("Phase", 120.0).drops(2),
+                            grid::Col::fill("Decision", 160.0),
+                            grid::Col::num("Points", 80.0),
+                            grid::Col::num("Rubric", 64.0).drops(1),
+                        ],
                     )
-                    .child(ui::text::body(t, ev.feedback.as_str()))
-            });
-            right_scroll = right_scroll.child(hairline_rows(cx, "blue-crypto-tt-evals", evals));
+                    .fit(width)
+                    .block("blue-crypto-tt-evals", lines),
+                );
         }
+    } else {
+        scroll = scroll.child(note(
+            cx,
+            "blue-crypto-tt-score-idle",
+            "The score appears once a scenario is running.",
+            None,
+        ));
     }
 
     if let Some(aar) = &st.tabletop_aar {
         let md = aar.export_markdown();
-        let md_copy = md.clone();
-        let editor = CodeEditor::new(
-            "blue-crypto-tt-aar-editor",
-            "Markdown After-Action Report",
-            md,
-        )
-        .language("markdown")
-        .read_only(true)
-        .min_height(200.0);
-
-        right_scroll = right_scroll.child(ui::divider(t)).child(
-            col()
-                .key("blue-crypto-tt-aar")
-                .w_full()
-                .gap(space::SM)
-                .child(
-                    wrap_row()
-                        .gap(space::SM)
-                        .align(Align::Center)
-                        .child(ui::text::body_strong(
-                            t,
-                            format!(
-                                "Final After-Action Report — {}/100 ({})",
-                                aar.score, aar.grade
-                            ),
-                        ))
-                        .child(
-                            ui::button(
-                                cx,
-                                "blue-crypto-tt-copy-aar",
-                                "Copy Markdown AAR",
-                                Kind::Quiet,
-                            )
-                            .icon(Builtin::Copy)
-                            .on_press(move |s: &mut App, act: &mut Act| {
-                                act.copy(md_copy.clone());
-                                s.toast(Tone::Success, "Copied NIST SP 800-61r3 Markdown AAR.");
-                            })
-                            .build(cx),
-                        ),
-                )
-                .child(col().w_full().h(220.0).child(ui::code_editor(
-                    cx,
-                    "blue-crypto-tt-aar-code",
-                    editor,
-                ))),
-        );
+        let copy = md.clone();
+        scroll = scroll
+            .child(ui::section_header(
+                cx,
+                "blue-crypto-tt-aar-head",
+                "After-action report",
+                [
+                    ui::tag(
+                        cx,
+                        format!("{} of 100, grade {}", aar.score, aar.grade),
+                        Tone::Neutral,
+                    ),
+                    ui::icon_button(
+                        cx,
+                        "blue-crypto-tt-copy-aar",
+                        "Copy report as Markdown",
+                        Builtin::Copy,
+                    )
+                    .on_press(move |s: &mut App, act: &mut Act| {
+                        act.copy(copy.clone());
+                        s.toast(Tone::Success, "Copied the after-action report.");
+                    })
+                    .build(cx),
+                ],
+            ))
+            .child(preview(cx, "blue-crypto-tt-aar", &md));
     }
 
-    let right_col = col()
+    col()
         .key("blue-crypto-tt-right")
+        .w_full()
+        .h_full()
         .child(ui::section_header(
             cx,
             "blue-crypto-tt-right-head",
-            "Live Phase Scores, Missed Controls & AAR",
+            "Score",
             std::iter::empty::<El<App>>(),
         ))
-        .child(right_scroll);
-
-    if size == Size::Wide {
-        row()
-            .key("blue-crypto-tt-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.w(470.0).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_col.grow(1.0).w(0.0).h_full())
-    } else {
-        col()
-            .key("blue-crypto-tt-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_col.h(340.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_col.grow(1.0).h(0.0))
-    }
+        .child(scroll)
 }
 
 // ---- Unit Tests ---------------------------------------------------------------------------
@@ -3808,6 +3377,7 @@ fn view_tabletop_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use penta_proxy::WELCH_SIGNIFICANCE_THRESHOLD;
 
     #[test]
     fn crypto_auditors_detect_real_flaws_and_all_nist_rfc_kats_pass()

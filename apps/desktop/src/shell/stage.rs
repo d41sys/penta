@@ -10,7 +10,7 @@ use weft::{
 use super::{Axis, Node, Zone, icons, topbar};
 use crate::App;
 use crate::panes::{self, Pane};
-use crate::ui::{self, Tokens, space, text};
+use crate::ui::{self, FadeScroll, Tokens, space, text};
 
 /// `--side-tabs-width`.
 const SIDE_TABS_W: f32 = 184.0;
@@ -203,34 +203,13 @@ fn subtab_strip(app: &App, cx: &Cx, pane: Pane) -> Option<El<App>> {
         a.scroll_into_view(keys[to].clone());
         true
     });
-    let mut scroller = row()
-        .key(scroll_key.as_str())
+    let scroller = row()
         .min_w(0.0)
         .shrink(1.0)
         .h_full()
         .align(Align::Center)
-        .scroll_x()
-        .hide_bar_x()
+        .fade_scroll_x(cx, &scroll_key, ui::Surface::Island)
         .child(strip);
-    // A tab cut by an edge fades out there, so the cut reads as "more".
-    if let Some(st) = cx.scroll(&scroll_key) {
-        let surface = ui::color::island(t);
-        let fade = |left: f32, angle: f32| {
-            el().absolute()
-                .left(left)
-                .top(0.0)
-                .w(space::XL)
-                .h(tk.bar_h)
-                .linear_gradient(angle, [(0.0, surface), (1.0, surface.with_alpha(0.0))])
-        };
-        let max = st.content.w - st.viewport.w;
-        if st.offset.x > 0.5 {
-            scroller = scroller.child(fade(st.offset.x, 90.0));
-        }
-        if st.offset.x < max - 0.5 {
-            scroller = scroller.child(fade(st.offset.x + st.viewport.w - space::XL, 270.0));
-        }
-    }
     Some(scroller)
 }
 
@@ -409,6 +388,11 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
             .child(strip);
     }
     bar = bar.child(el().grow(1.0).min_w(0.0));
+    bar = bar.children(
+        panes::header_actions(app, cx, pane)
+            .into_iter()
+            .map(|a| a.shrink(0.0)),
+    );
     if many {
         bar = bar.child(grip(cx, pane));
         bar = bar.child(
@@ -544,14 +528,13 @@ fn node(app: &App, cx: &Cx, n: &Node, size: (f32, f32), focus: Pane, alone: bool
 
 fn side_tabs(app: &App, cx: &Cx) -> El<App> {
     let mut list = col()
-        .key("shell-side-tabs")
         .role(Role::TabList)
         .label("Workspace tabs")
         .w(SIDE_TABS_W)
         .shrink(0.0)
         .h_full()
         .gap(space::XXS)
-        .scroll_y();
+        .fade_scroll_y(cx, "shell-side-tabs", ui::Surface::Page);
     for item in topbar::tab_items(app, cx, true) {
         list = list.child(item);
     }

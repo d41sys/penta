@@ -1,3 +1,10 @@
+== empty
+tick 100
+settle
+== settings-open
+press collaborator-settings
+tick 100
+settle
 == confirm-network
 focus collaborator-http-bind:input
 key a cmd
@@ -32,7 +39,7 @@ type 0.0.0.0
 press collaborator-dns-start
 tick 100
 settle
-scroll-to-end collaborator-scroll
+scroll-to-end collaborator-settings-panel-body
 settle
 == dns-running
 press collaborator-confirm-dns-cancel
@@ -56,6 +63,7 @@ press collaborator-save-base
 tick 300
 settle
 == interaction
+press collaborator-settings
 key , cmd
 tick 100
 settle
@@ -75,7 +83,7 @@ settle
 focus repeater-target:input
 key a cmd
 type http://127.0.0.1:{free1}
-focus repeater-raw
+focus repeater-raw:area
 key a cmd
 type GET /cb/manualprobe?x=1 HTTP/1.1
 key Enter
@@ -98,20 +106,34 @@ settle
 press collaborator-poll
 tick 300
 settle
-scroll-to-end collaborator-scroll
-settle
 == filter-none
 focus collaborator-filter:input
 type nothing-matches
 tick 100
 settle
-scroll-to-end collaborator-scroll
+== type-filter
+focus collaborator-filter:input
+key a cmd
+key Backspace
+press collaborator-type-filter
+tick 100
+settle
+press collaborator-type:2
+tick 100
 settle
 == stopped
+press collaborator-type-filter
+press collaborator-settings
+tick 100
 press collaborator-http-stop
 tick 300
 press collaborator-dns-stop
 tick 300
+settle
+== payloads-tab
+press collaborator-settings
+press collaborator-tab:1
+tick 100
 settle
 == forgotten
 press collaborator-forget

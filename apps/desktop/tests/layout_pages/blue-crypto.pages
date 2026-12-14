@@ -1,34 +1,68 @@
+== tool-select-open
+press blue-crypto-tool-select
+tick 100
+settle
 == saml
-press blue-crypto-tool-saml
+press blue-crypto-tool-select:list:1
+tick 100
+settle
+== samples-more
+press blue-crypto-input-bar-more
+tick 100
+settle
+== saml-hardened
+press blue-crypto-input-bar-more:menu:1
 tick 100
 settle
 == nonce-timing
-press blue-crypto-tool-nonce-timing
+press blue-crypto-tool-select
+tick 100
+settle
+press blue-crypto-tool-select:list:2
 tick 100
 settle
 == zeroize-kat
-press blue-crypto-tool-zeroize
+press blue-crypto-tool-select
+tick 100
+settle
+press blue-crypto-tool-select:list:3
 tick 100
 settle
 press blue-crypto-run-kat
+tick 100
+settle
+== finding-picked
+press blue-crypto-finding-1
 tick 100
 settle
 == detection
 press blue-crypto-tabs:1
 tick 100
 settle
+== detection-engine-open
+press blue-crypto-det-engine
+tick 100
+settle
 == detection-yara
-press blue-crypto-det-engine-yara
+press blue-crypto-det-engine:list:0
 tick 100
 settle
 == detection-run
-press blue-crypto-det-engine-falco
+press blue-crypto-det-engine
+tick 100
+settle
+press blue-crypto-det-engine:list:2
 tick 100
 settle
 press blue-crypto-det-run
 tick 100
 settle
-press blue-crypto-det-export-fmt:2
+== detection-format-open
+press blue-crypto-det-export-fmt
+tick 100
+settle
+== detection-spl
+press blue-crypto-det-export-fmt:list:2
 tick 100
 settle
 == cti
@@ -39,15 +73,37 @@ settle
 press blue-crypto-cti-sample-toggle
 tick 100
 settle
-press blue-crypto-audit-src-entra
+== cti-view-open
+press blue-crypto-cti-view
 tick 100
 settle
-== purple-run
+== audit-log
+press blue-crypto-cti-view:list:1
+tick 100
+settle
+== audit-entra
+press blue-crypto-audit-src
+tick 100
+settle
+press blue-crypto-audit-src:list:1
+tick 100
+settle
+== purple
+press blue-crypto-cti-view
+tick 100
+settle
+press blue-crypto-cti-view:list:2
+tick 100
+settle
 press blue-crypto-purple-run
 tick 100
 settle
 == tabletop
 press blue-crypto-tabs:3
+tick 100
+settle
+== tabletop-choice
+press blue-crypto-tt-choice-0
 tick 100
 settle
 == tabletop-step

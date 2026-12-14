@@ -264,37 +264,6 @@ impl Host {
         }
     }
 
-    pub fn set_ws_intercept_master(
-        &self,
-        enabled: bool,
-        to_server: bool,
-        to_client: bool,
-    ) -> impl Future<Output = Result<WsInterceptSnapshot, String>> + Send + 'static {
-        let controller = self.ws_controller();
-        async move {
-            let ws = controller.await.ok_or_else(|| {
-                "Start the proxy before intercepting WebSocket frames.".to_string()
-            })?;
-            if enabled {
-                let (c2s, s2c) = if !to_server && !to_client {
-                    (true, true)
-                } else {
-                    (to_server, to_client)
-                };
-                ws.set_intercept(WsDirection::ClientToServer, c2s);
-                ws.set_intercept(WsDirection::ServerToClient, s2c);
-            } else {
-                ws.disable();
-            }
-            Ok(WsInterceptSnapshot {
-                proxy_running: true,
-                to_server: ws.is_intercepting(WsDirection::ClientToServer),
-                to_client: ws.is_intercepting(WsDirection::ServerToClient),
-                held: ws.held(),
-            })
-        }
-    }
-
     pub fn forward_ws_frame(
         &self,
         id: u64,

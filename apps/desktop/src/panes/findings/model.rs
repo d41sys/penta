@@ -39,60 +39,19 @@ impl FindingsTab {
     pub const fn label(self) -> &'static str {
         match self {
             FindingsTab::Issues => "Issues",
-            FindingsTab::PassiveAlerts => "Passive Alerts",
-            FindingsTab::Coverage => "Coverage Ledger",
+            FindingsTab::PassiveAlerts => "Passive alerts",
+            FindingsTab::Coverage => "Coverage",
             FindingsTab::Export => "Export",
         }
     }
 }
 
-/// Severity filter values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SeverityFilter {
-    #[default]
-    All,
-    Critical,
-    High,
-    Medium,
-    Low,
-    Info,
-}
+/// The severity buckets the filter shows or hides, most severe first.
+pub const SEVERITIES: [&str; 5] = ["Critical", "High", "Medium", "Low", "Info"];
 
-impl SeverityFilter {
-    pub const ALL: [SeverityFilter; 6] = [
-        SeverityFilter::All,
-        SeverityFilter::Critical,
-        SeverityFilter::High,
-        SeverityFilter::Medium,
-        SeverityFilter::Low,
-        SeverityFilter::Info,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            SeverityFilter::All => "All",
-            SeverityFilter::Critical => "Critical",
-            SeverityFilter::High => "High",
-            SeverityFilter::Medium => "Medium",
-            SeverityFilter::Low => "Low",
-            SeverityFilter::Info => "Info",
-        }
-    }
-
-    pub fn matches(self, severity: &str) -> bool {
-        let s = severity.trim().to_ascii_lowercase();
-        match self {
-            SeverityFilter::All => true,
-            SeverityFilter::Critical => matches!(s.as_str(), "critical" | "crit"),
-            SeverityFilter::High => s == "high",
-            SeverityFilter::Medium => matches!(s.as_str(), "medium" | "med"),
-            SeverityFilter::Low => s == "low",
-            SeverityFilter::Info => !matches!(
-                s.as_str(),
-                "critical" | "crit" | "high" | "medium" | "med" | "low"
-            ),
-        }
-    }
+/// Which of [`SEVERITIES`] `severity` falls in: anything off the scale is info.
+pub fn severity_bucket(severity: &str) -> usize {
+    usize::from(severity_rank(severity))
 }
 
 /// Canonical triage states supported by `WorkspaceStore::set_findings_triage_state`.
@@ -114,49 +73,10 @@ pub fn triage_label(state: &str) -> &'static str {
     }
 }
 
-/// Triage filter option (`All` or one of the 5 triage states).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TriageFilter {
-    #[default]
-    All,
-    Pending,
-    Confirmed,
-    FalsePositive,
-    Fixed,
-    Duplicate,
-}
-
-impl TriageFilter {
-    pub const ALL: [TriageFilter; 6] = [
-        TriageFilter::All,
-        TriageFilter::Pending,
-        TriageFilter::Confirmed,
-        TriageFilter::FalsePositive,
-        TriageFilter::Fixed,
-        TriageFilter::Duplicate,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            TriageFilter::All => "All states",
-            TriageFilter::Pending => "New",
-            TriageFilter::Confirmed => "Confirmed",
-            TriageFilter::FalsePositive => "False positive",
-            TriageFilter::Fixed => "Fixed",
-            TriageFilter::Duplicate => "Duplicate",
-        }
-    }
-
-    pub fn matches(self, state: &str) -> bool {
-        match self {
-            TriageFilter::All => true,
-            TriageFilter::Pending => state.eq_ignore_ascii_case("pending") || state.is_empty(),
-            TriageFilter::Confirmed => state.eq_ignore_ascii_case("confirmed"),
-            TriageFilter::FalsePositive => state.eq_ignore_ascii_case("false_positive"),
-            TriageFilter::Fixed => state.eq_ignore_ascii_case("fixed"),
-            TriageFilter::Duplicate => state.eq_ignore_ascii_case("duplicate"),
-        }
-    }
+/// Which of [`TRIAGE_STATES`] `state` is: an empty or unknown state is new (`pending`).
+pub fn triage_bucket(state: &str) -> usize {
+    let s = state.trim().to_ascii_lowercase();
+    TRIAGE_STATES.iter().position(|&t| t == s).unwrap_or(0)
 }
 
 /// PoE levels selectable in triage and evidence binding.
@@ -184,7 +104,7 @@ impl ExportFormat {
 
     pub const fn label(self) -> &'static str {
         match self {
-            ExportFormat::Html => "HTML Executive Report",
+            ExportFormat::Html => "HTML report",
             ExportFormat::Markdown => "Markdown",
             ExportFormat::Json => "JSON",
             ExportFormat::Csv => "CSV",
@@ -241,6 +161,8 @@ pub struct IssueRow {
     pub retests: Vec<FindingRetestRecord>,
     pub cvss_score: f64,
     pub cvss_vector: String,
+    /// When the finding, its triage, evidence or a retest last changed.
+    pub updated_ms: i64,
 }
 
 impl IssueRow {
@@ -319,6 +241,7 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
             };
             let (host, path) = location.unzip();
             let triage = triages.remove(&finding.id);
+            let triage_updated = triage.as_ref().map(|t| t.updated_at_ms);
             let poc_req = finding
                 .poc_script
                 .as_deref()
@@ -361,6 +284,12 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
             let cvss = default_cvss4_for_finding(&finding.vuln_class, &finding.severity);
             let evidence = evidence_map.remove(&finding.id).unwrap_or_default();
             let retests = retest_map.remove(&finding.id).unwrap_or_default();
+            let updated_ms = evidence
+                .iter()
+                .map(|e| e.created_at_ms)
+                .chain(retests.iter().map(|r| r.timestamp_ms))
+                .chain(triage_updated)
+                .fold(finding.created_at_ms, i64::max);
             Ok(IssueRow {
                 finding,
                 triage_state,
@@ -373,6 +302,7 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 retests,
                 cvss_score: cvss.score,
                 cvss_vector: cvss.vector,
+                updated_ms,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -380,19 +310,19 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
     Ok(rows)
 }
 
-/// Filter issue rows by severity, triage state, and search text.
+/// The issue rows whose severity and triage state are shown and that hold the search text.
 pub fn filter_issues<'a>(
     issues: &'a [IssueRow],
-    sev: SeverityFilter,
-    triage: TriageFilter,
+    severities: &[bool; 5],
+    states: &[bool; 5],
     query: &str,
 ) -> Vec<&'a IssueRow> {
     let needle = query.trim().to_ascii_lowercase();
     issues
         .iter()
         .filter(|row| {
-            sev.matches(&row.finding.severity)
-                && triage.matches(&row.triage_state)
+            severities[severity_bucket(&row.finding.severity)]
+                && states[triage_bucket(&row.triage_state)]
                 && (needle.is_empty()
                     || row.finding.title.to_ascii_lowercase().contains(&needle)
                     || row

@@ -5,16 +5,21 @@
 mod acp;
 mod autonomous;
 mod btw;
+mod chat;
 mod mentor;
 pub(crate) mod settings;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod shots;
+
+use std::collections::BTreeSet;
 
 use penta_core::WorkspaceEvent;
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Builtin, Cx, El, col};
+use weft::kit::Tone;
+use weft::{Act, Cx, El, col};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Size, Tokens, space, text};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -35,10 +40,10 @@ impl Mode {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Mode::Autonomous => "Autonomous Agent",
-            Mode::AcpBridge => "ACP Bridge",
-            Mode::MentorLens => "Mentor Lens",
-            Mode::SideQuestion => "Side Question (/btw)",
+            Mode::Autonomous => "Autonomous",
+            Mode::AcpBridge => "ACP bridge",
+            Mode::MentorLens => "Mentor",
+            Mode::SideQuestion => "Side question",
         }
     }
 }
@@ -52,6 +57,8 @@ pub struct State {
     pub acp: acp::AcpState,
     pub mentor: mentor::MentorState,
     pub btw: btw::BtwState,
+    /// The folded rows (tool calls, thoughts) the operator opened, by key.
+    pub expanded: BTreeSet<String>,
 }
 
 /// Retires any active ACP subprocesses and cancels running autonomous tasks before switching
@@ -78,7 +85,7 @@ pub fn load_agent_settings(app: &mut App) {
                 app.agent.llm_label = view.settings.default_llm().map(|p| {
                     let key_slot = format!("llm:{}", p.id);
                     let suffix = if view.secrets_set.contains(&key_slot) {
-                        " · key set"
+                        ", key set"
                     } else {
                         ""
                     };
@@ -144,66 +151,30 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
+/// The island header's actions (`panes::header_actions`): the shown section's chat actions.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    match app.agent.mode {
+        Mode::Autonomous => autonomous::header_actions(app, cx),
+        Mode::AcpBridge => acp::header_actions(app, cx),
+        Mode::MentorLens => mentor::header_actions(app, cx),
+        Mode::SideQuestion => btw::header_actions(app, cx),
+    }
+}
+
+/// Reloads the agent settings, the playbook skills and the mentor cards.
+fn reload_all(app: &mut App) {
+    load_agent_settings(app);
+    autonomous::load_skills(app);
+    mentor::refresh(app);
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Agent);
-    let size = Size::of(width);
-    let s = &app.agent;
-
-    let llm_badge_text = s
-        .llm_label
-        .clone()
-        .unwrap_or_else(|| "ollama / llama3.1".to_string());
-    // The badge is `data` text: mono at the label size.
-    let badge_w = ui::data_w(tk.text.label.size, &llm_badge_text) + space::LG;
-    let llm_badge = text::data_muted(t, llm_badge_text.clone())
-        .tooltip(llm_badge_text.clone())
-        .min_w(0.0);
-
-    let reload_btn = ui::icon_button(
-        cx,
-        "agent-reload-settings",
-        "Reload agent settings",
-        Builtin::Refresh,
-    )
-    .on_press(|app: &mut App, _| {
-        load_agent_settings(app);
-        autonomous::load_skills(app);
-        mentor::refresh(app);
-    })
-    .build(cx);
-
-    let tb = ui::toolbar("agent-toolbar", width)
-        .end(
-            Item::new(llm_badge, badge_w).fold(
-                1,
-                MenuOption::new(format!("Provider: {llm_badge_text}"))
-                    .on_press(|app: &mut App, _| load_agent_settings(app)),
-            ),
-        )
-        .end(Item::new(reload_btn, tk.control_h).fold(
-            2,
-            MenuOption::new("Reload agent settings").on_press(|app: &mut App, _| {
-                load_agent_settings(app);
-                autonomous::load_skills(app);
-                mentor::refresh(app);
-            }),
-        ))
-        .build(app, cx);
-
-    let body = match s.mode {
-        Mode::Autonomous => autonomous::view(app, cx, size),
-        Mode::AcpBridge => acp::view(app, cx, size),
-        Mode::MentorLens => mentor::view(app, cx),
-        Mode::SideQuestion => btw::view(app, cx),
+    let body = match app.agent.mode {
+        Mode::Autonomous => autonomous::view(app, cx, width),
+        Mode::AcpBridge => acp::view(app, cx, width),
+        Mode::MentorLens => mentor::view(app, cx, width),
+        Mode::SideQuestion => btw::view(app, cx, width),
     };
-
-    col()
-        .key("agent-pane")
-        .w_full()
-        .h_full()
-        .child(tb)
-        .child(ui::divider(t))
-        .child(body)
+    col().key("agent-pane").w_full().h_full().child(body)
 }

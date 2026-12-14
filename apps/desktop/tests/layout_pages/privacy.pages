@@ -1,12 +1,23 @@
+== lineage-more
+press privacy-lineage-bar-more
+tick 100
+settle
 == lineage-clean
-press privacy-lineage-sample-clean
+press privacy-lineage-bar-more:menu:1
 tick 100
 settle
 == lineage-run
-press privacy-lineage-sample-full
+press privacy-lineage-bar-more
+tick 100
+settle
+press privacy-lineage-bar-more:menu:0
 tick 100
 settle
 press privacy-lineage-run
+tick 100
+settle
+== lineage-finding-picked
+press privacy-finding-1
 tick 100
 settle
 == trackers
@@ -14,17 +25,38 @@ press privacy-tabs:1
 tick 100
 settle
 == trackers-clean
-press privacy-preconsent-sample-clean
+press privacy-trackers-bar-more
+tick 100
+settle
+press privacy-trackers-bar-more:menu:1
 tick 100
 settle
 == trackers-run
-press privacy-preconsent-sample-vuln
+press privacy-trackers-bar-more
+tick 100
+settle
+press privacy-trackers-bar-more:menu:0
 tick 100
 settle
 press privacy-preconsent-run
 tick 100
 settle
+== trackers-view-open
+press privacy-trackers-view
+tick 100
+settle
+== erasure
+press privacy-trackers-view:list:1
+tick 100
+settle
+== erasure-method-open
+press privacy-dsar-method
+tick 100
+settle
 == dsar-run
+press privacy-dsar-method:list:0
+tick 100
+settle
 press privacy-dsar-run
 tick 100
 settle
@@ -32,20 +64,33 @@ settle
 press privacy-tabs:2
 tick 100
 settle
+== exports-fmt-open
+press privacy-export-fmt
+tick 100
+settle
 == exports-fmt1
-press privacy-export-fmt:1
+press privacy-export-fmt:list:1
 tick 100
 settle
 == exports-fmt2
-press privacy-export-fmt:2
+press privacy-export-fmt
+tick 100
+settle
+press privacy-export-fmt:list:2
 tick 100
 settle
 == exports-fmt3
-press privacy-export-fmt:3
+press privacy-export-fmt
+tick 100
+settle
+press privacy-export-fmt:list:3
 tick 100
 settle
 == exports-run
-press privacy-export-sample-demo
+press privacy-export-bar-more
+tick 100
+settle
+press privacy-export-bar-more:menu:0
 tick 100
 settle
 press privacy-export-run

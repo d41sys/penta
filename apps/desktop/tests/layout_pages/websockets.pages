@@ -1,36 +1,32 @@
-== intercept
-press websockets-tabs:1
-tick 100
-settle
-== rules
-press websockets-tabs:2
-tick 100
-settle
-== rule-empty-error
-press websockets-rule-submit
-tick 100
-settle
-== rule-added
-focus websockets-rule-pattern:input
-type "token":"[a-z0-9]{32}"
-focus websockets-rule-replacement:input
-type "token":"redacted-by-a-rather-long-replacement-value"
-focus websockets-rule-comment:input
-type Redact session tokens before they reach the server
-press websockets-rule-submit
+== filter
+press websockets-filter
 tick 200
 settle
-== rule-edit
-press websockets-rule-edit-0
+== filter-narrowed
+press websockets-filter-s2c
+tick 100
+press websockets-filter-control
 tick 100
 settle
-== repeater
-press websockets-rule-cancel
+== columns
+press websockets-filter-panel-done
 tick 100
-press websockets-tabs:3
-tick 100
+press websockets-columns
+tick 200
 settle
-== repeater-hex
+== more
+press websockets-columns-panel-done
+tick 100
+press websockets-toolbar-more
+tick 200
+settle
+== resend
+key Escape
+tick 100
+press websockets-detail-mode:2
+tick 200
+settle
+== resend-hex
 focus websockets-rep-url:input
 type wss://echo.example/socket?room=lobby
 press websockets-rep-mode:1
@@ -38,4 +34,12 @@ tick 100
 focus websockets-rep-payload:area
 type zz
 tick 100
+settle
+== security
+press websockets-detail-mode:3
+tick 200
+settle
+== sse
+press websockets-mode:1
+tick 300
 settle

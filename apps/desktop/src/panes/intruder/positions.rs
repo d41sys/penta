@@ -1,58 +1,48 @@
-//! Target & Positions sub-tab of Intruder: target URL, attack mode selector, raw HTTP
-//! template editor with `§marker§` helpers, concurrency & throttle controls, and live preview.
+//! Positions section of Intruder: the target row (target URL, attack mode, the attack's
+//! controls), one row of `§marker§` actions, and the raw HTTP template filling the rest.
 
-use penta_proxy::{IntruderMode, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS};
-use weft::kit::{Banner, Checkbox, CodeEditor, Tone};
-use weft::{Align, Cx, El, col, row, wrap_row};
+use penta_proxy::IntruderMode;
+use weft::kit::{Banner, CodeEditor, MenuOption, Tone};
+use weft::{Cx, El, col, wrap_row};
 
 use super::{
-    MODES, auto_markers, clear_markers, insert_marker_in_template, mode_desc, parse_throttle_list,
-    recompute_preview,
+    MODES, attack_items, auto_markers, clear_markers, control_w, insert_marker_in_template,
+    mode_desc, plan_summary, recompute_preview, select_w,
 };
 use crate::App;
-use crate::ui::{self, Kind, Size, Tokens, space, text as role};
+use crate::ui::{self, Item, Kind, Size, Tokens, space, text_w};
 
-fn named(cx: &Cx, label: &str, field: El<App>) -> El<App> {
-    let t = cx.theme();
-    col()
-        .gap(space::XS)
-        .min_w(0.0)
-        .child(role::label(t, label).tooltip(label).min_w(0.0))
-        .child(field)
+/// A target field never narrower than this before the toolbar folds the rest.
+const TARGET_MIN_W: f32 = 160.0;
+
+fn set_mode(app: &mut App, mode: IntruderMode) {
+    app.intruder.mode = mode;
+    app.intruder.mode_open = false;
+    recompute_preview(app);
 }
 
-fn clamp_usize(raw: &str, min: usize, max: usize, fallback: usize) -> usize {
-    raw.trim()
-        .parse::<usize>()
-        .map_or(fallback, |n| n.clamp(min, max))
+fn add_marker(app: &mut App) {
+    app.intruder.raw = insert_marker_in_template(&app.intruder.raw);
+    recompute_preview(app);
 }
 
-fn clamp_u64(raw: &str, min: u64, max: u64, fallback: u64) -> u64 {
-    raw.trim()
-        .parse::<u64>()
-        .map_or(fallback, |n| n.clamp(min, max))
+fn auto_mark(app: &mut App) {
+    app.intruder.raw = auto_markers(&app.intruder.raw);
+    recompute_preview(app);
 }
 
-fn clamp_u8(raw: &str, min: u8, max: u8, fallback: u8) -> u8 {
-    raw.trim()
-        .parse::<u8>()
-        .map_or(fallback, |n| n.clamp(min, max))
+fn clear(app: &mut App) {
+    app.intruder.raw = clear_markers(&app.intruder.raw);
+    recompute_preview(app);
 }
 
-pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
+pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.intruder;
 
     let mode_idx = MODES.iter().position(|(m, _)| *m == s.mode).unwrap_or(0);
-    let target_field = ui::field(cx, "intruder-target", "Target URL", s.target.clone())
-        .placeholder("https://target.example")
-        .on_change(|app: &mut App, _, v| {
-            app.intruder.target = v;
-            recompute_preview(app);
-        })
-        .build(cx);
-
+    let mode_w = select_w(t, MODES.iter().map(|(_, l)| *l));
     let mode_select = ui::select("intruder-mode", "Attack mode")
         .options(MODES.iter().map(|(_, l)| *l))
         .selected(Some(mode_idx))
@@ -60,197 +50,84 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .on_open(|app: &mut App, open| app.intruder.mode_open = open)
         .on_choose(|app: &mut App, i| {
             if let Some((m, _)) = MODES.get(i) {
-                app.intruder.mode = *m;
-                recompute_preview(app);
+                set_mode(app, *m);
             }
         })
-        .build(cx);
+        .build(cx)
+        .tooltip(mode_desc(s.mode));
+    let mode_menu = MODES
+        .iter()
+        .map(|&(m, l)| {
+            MenuOption::new(l)
+                .checked(s.mode == m)
+                .on_press(move |app: &mut App, _| set_mode(app, m))
+        })
+        .collect();
 
-    let top_row = if size == Size::Compact {
-        col()
-            .w_full()
-            .gap(tk.gap)
-            .child(named(cx, "Target URL", target_field.w_full()))
-            .child(named(cx, "Attack mode", mode_select))
-    } else {
-        row()
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::End)
-            .child(
-                named(cx, "Target URL", target_field.w_full())
-                    .w(0.0)
-                    .grow(1.0),
-            )
-            .child(named(cx, "Attack mode", mode_select).shrink(0.0))
-    };
-
-    let desc = mode_desc(s.mode);
-
-    let add_btn = ui::button(cx, "intruder-add-marker", "Add §", Kind::Quiet)
-        .on_press(|app: &mut App, _| {
-            app.intruder.raw = insert_marker_in_template(&app.intruder.raw);
+    let (attack, attack_w) = attack_items(app, cx);
+    let room = width - 2.0 * tk.inset - mode_w - attack_w - 2.0 * tk.gap;
+    let target_w = room.max(TARGET_MIN_W);
+    let target_field = ui::field(cx, "intruder-target", "Target URL", s.target.clone())
+        .placeholder("https://target.example")
+        .on_change(|app: &mut App, _, v| {
+            app.intruder.target = v;
             recompute_preview(app);
         })
-        .build(cx);
-    let auto_btn = ui::button(cx, "intruder-auto-marker", "Auto §", Kind::Quiet)
-        .on_press(|app: &mut App, _| {
-            app.intruder.raw = auto_markers(&app.intruder.raw);
-            recompute_preview(app);
-        })
-        .build(cx);
-    let clear_btn = ui::button(cx, "intruder-clear-marker", "Clear §", Kind::Ghost)
-        .on_press(|app: &mut App, _| {
-            app.intruder.raw = clear_markers(&app.intruder.raw);
-            recompute_preview(app);
-        })
-        .build(cx);
+        .build(cx)
+        .w(target_w)
+        .tooltip("Origin every request of the attack goes to");
 
-    let marker_bar = row()
-        .key("intruder-marker-controls")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(add_btn)
-        .child(auto_btn)
-        .child(clear_btn)
-        .child(
-            role::caption(
-                t,
-                "Wrap payload positions with §markers§. Content-Length is updated per request.",
-            )
-            .tooltip(
-                "Wrap payload positions with §markers§. Content-Length is updated per request.",
-            )
-            .min_w(0.0)
-            .grow(1.0),
+    let mut target_row = ui::toolbar("intruder-target-row", width)
+        .start(Item::new(target_field, target_w))
+        .start(
+            Item::new(mode_select, mode_w)
+                .fold(1, MenuOption::new("Attack mode").submenu(mode_menu)),
         );
-
-    let mut positions_strip = wrap_row()
-        .key("intruder-positions-tags")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::XS)
-        .gap(space::XS)
-        .align(Align::Center);
-    if let Some(preview) = &s.preview {
-        for (idx, val) in preview.positions.iter().enumerate() {
-            let shown = if val.is_empty() {
-                "(empty)"
-            } else {
-                val.as_str()
-            };
-            positions_strip = positions_strip.child(
-                ui::tag(cx, format!("§{} {shown}", idx + 1), Tone::Neutral)
-                    .key(format!("intruder-pos-tag-{idx}")),
-            );
-        }
+    for item in attack {
+        target_row = target_row.end(item);
     }
 
-    // Concurrency & throttle controls
-    let conc_field = ui::field(
-        cx,
-        "intruder-concurrency",
-        "Concurrency",
-        s.concurrency_text.clone(),
-    )
-    .on_change(|app: &mut App, _, v| {
-        app.intruder.concurrency_text = v.clone();
-        app.intruder.pool.concurrency = clamp_usize(&v, 1, MAX_INTRUDER_CONCURRENCY, 1);
-    })
-    .build(cx)
-    .w(88.0);
-
-    let delay_field = ui::field(cx, "intruder-delay", "Delay (ms)", s.delay_text.clone())
-        .on_change(|app: &mut App, _, v| {
-            app.intruder.delay_text = v.clone();
-            app.intruder.pool.delay_ms = clamp_u64(&v, 0, 600_000, 0);
-        })
-        .build(cx)
-        .w(96.0);
-
-    let jitter_field = ui::field(cx, "intruder-jitter", "Jitter (ms)", s.jitter_text.clone())
-        .on_change(|app: &mut App, _, v| {
-            app.intruder.jitter_text = v.clone();
-            app.intruder.pool.jitter_ms = clamp_u64(&v, 0, 600_000, 0);
-        })
-        .build(cx)
-        .w(96.0);
-
-    let max_req_field = ui::field(
-        cx,
-        "intruder-max-requests",
-        "Max requests",
-        s.max_requests_text.clone(),
-    )
-    .on_change(|app: &mut App, _, v| {
-        app.intruder.max_requests_text = v.clone();
-        app.intruder.max_requests = clamp_usize(&v, 1, MAX_INTRUDER_REQUESTS, 500);
-        recompute_preview(app);
-    })
-    .build(cx)
-    .w(104.0);
-
-    let retries_field = ui::field(cx, "intruder-retries", "Retries", s.retries_text.clone())
-        .on_change(|app: &mut App, _, v| {
-            app.intruder.retries_text = v.clone();
-            app.intruder.pool.retries = clamp_u8(&v, 0, 5, 0);
-        })
-        .build(cx)
-        .w(76.0);
-
-    let throttle_field = ui::field(
-        cx,
-        "intruder-throttle-statuses",
-        "Throttle on status",
-        s.throttle_text.clone(),
-    )
-    .placeholder("429, 503")
-    .on_change(|app: &mut App, _, v| {
-        app.intruder.throttle_text = v.clone();
-        app.intruder.pool.throttle_statuses = parse_throttle_list(&v);
-    })
-    .build(cx)
-    .w(128.0);
-
-    let baseline_check = row().h(tk.control_h).align(Align::Center).child(
-        Checkbox::new("intruder-send-baseline", "Send baseline request first")
-            .state(s.send_baseline)
-            .on_change(|app: &mut App, _, c| app.intruder.send_baseline = c.is_on())
-            .build(cx),
-    );
-
-    let pool_controls = wrap_row()
-        .key("intruder-pool-controls")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(named(cx, "Concurrency", conc_field))
-        .child(named(cx, "Delay (ms)", delay_field))
-        .child(named(cx, "Jitter (ms)", jitter_field))
-        .child(named(cx, "Max requests", max_req_field))
-        .child(named(cx, "Retries", retries_field))
-        .child(named(cx, "Throttle status", throttle_field))
-        .child(baseline_check);
+    let summary = plan_summary(s);
+    let summary_w = text_w(tk.text.label.size, &summary);
+    let marker_hint = "Wrap payload positions in §markers§; Content-Length follows each payload";
+    let marker_row = ui::toolbar("intruder-marker-controls", width)
+        .start(Item::new(
+            ui::button(cx, "intruder-add-marker", "Add §", Kind::Quiet)
+                .on_press(|app: &mut App, _| add_marker(app))
+                .build(cx)
+                .tooltip(marker_hint),
+            control_w(t, "Add §", false),
+        ))
+        .start(Item::new(
+            ui::button(cx, "intruder-auto-marker", "Auto §", Kind::Quiet)
+                .on_press(|app: &mut App, _| auto_mark(app))
+                .build(cx)
+                .tooltip("Mark query, cookie and body values"),
+            control_w(t, "Auto §", false),
+        ))
+        .start(Item::new(
+            ui::button(cx, "intruder-clear-marker", "Clear §", Kind::Ghost)
+                .on_press(|app: &mut App, _| clear(app))
+                .build(cx),
+            control_w(t, "Clear §", false),
+        ))
+        .end(
+            Item::new(
+                ui::text::label(t, summary.clone())
+                    .key("intruder-summary")
+                    .label(summary.clone()),
+                summary_w,
+            )
+            .fold(1, MenuOption::new(summary).disabled(true)),
+        )
+        .build(app, cx);
 
     let mut out = col()
         .key("intruder-positions")
         .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(
-            col()
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(tk.inset, space::SM)
-                .gap(space::XS)
-                .child(top_row)
-                .child(role::caption(t, desc).tooltip(desc).min_w(0.0)),
-        )
+        .h_full()
+        .child(target_row.build(app, cx))
+        .child(marker_row)
         .child(ui::divider(t));
 
     let err = s
@@ -262,7 +139,7 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
             col()
                 .w_full()
                 .shrink(0.0)
-                .pad_xy(tk.inset, space::XS)
+                .pad_xy(tk.inset, space::SM)
                 .child(Banner::callout("intruder-preview-error", Tone::Warning, msg).build(cx)),
         );
     }
@@ -281,33 +158,24 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
             recompute_preview(app);
         }),
     );
+    out = out.child(col().w_full().grow(1.0).h(0.0).child(editor));
 
-    let mut body = out
-        .child(marker_bar)
-        .child(ui::divider(t))
-        .child(col().w_full().grow(1.0).h(0.0).child(editor));
-
-    if s.preview.as_ref().is_some_and(|p| !p.positions.is_empty()) {
-        body = body.child(ui::divider(t)).child(positions_strip);
+    if let Some(preview) = s.preview.as_ref().filter(|p| !p.positions.is_empty()) {
+        let mut strip = wrap_row()
+            .key("intruder-positions-tags")
+            .w_full()
+            .shrink(0.0)
+            .pad_xy(tk.inset, space::SM)
+            .gap(space::XS);
+        let shown = if size == Size::Compact { 8 } else { 32 };
+        for (idx, val) in preview.positions.iter().take(shown).enumerate() {
+            let words = if val.is_empty() { "(empty)" } else { val };
+            strip = strip.child(
+                ui::tag(cx, format!("§{} {words}", idx + 1), Tone::Neutral)
+                    .key(format!("intruder-pos-tag-{idx}")),
+            );
+        }
+        out = out.child(ui::divider(t)).child(strip);
     }
-
-    body.child(ui::divider(t))
-        .child(ui::section_header(
-            cx,
-            "intruder-pool-head",
-            "Concurrency & throttling",
-            [ui::tag(
-                cx,
-                format!("Mode: {}", mode_label(s.mode)),
-                Tone::Neutral,
-            )],
-        ))
-        .child(pool_controls)
-}
-
-fn mode_label(mode: IntruderMode) -> &'static str {
-    MODES
-        .iter()
-        .find(|(m, _)| *m == mode)
-        .map_or("Sniper", |(_, l)| l)
+    out
 }

@@ -194,14 +194,18 @@ fn the_queue_over_a_live_proxy() {
         &mut rt,
         &shots,
         "size 1512 949\na11y on\nkey 2 cmd\ntick 100\nsettle\n\
-         expect intercept-empty label = Proxy is off\n\
+         expect intercept-empty label = The proxy is not running\n\
          expect intercept-enabled-label text = Intercept off\n\
          press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle\n\
          expect intercept-empty label = Intercept is off\n\
+         press intercept-rules-open\ntick 100\nsettle\n\
          expect intercept-requests checked = true\n\
          expect intercept-responses checked = false\n\
          expect intercept-in-scope checked = true\n\
-         expect intercept-tab-rules-count text = 1\n\
+         expect intercept-rule-1-match w > 10\n\
+         expect-missing intercept-rule-2\n\
+         key Escape\ntick 100\nsettle\n\
+         expect-missing intercept-rules-dialog\n\
          press intercept-enabled\ntick 100\nsettle\n\
          expect intercept-enabled checked = true\n\
          expect intercept-enabled-label text = Intercept on\n\
@@ -216,11 +220,12 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "settle\nexpect intercept-count text = 1 held\n\
-         expect intercept-tab-queue-count text = 1\n\
-         expect intercept-r1-path text = /a\n\
-         expect intercept-r1-phase text = Request\n\
-         expect-a11y intercept-queue:r1 states contains selected",
+        &format!(
+            "settle\nexpect intercept-queue:r1-url text = http://{server}/a\n\
+             expect intercept-queue:r1-direction text = Request\n\
+             expect intercept-queue:r1-type text = HTTP\n\
+             expect-a11y intercept-queue:r1 states contains selected"
+        ),
     );
     let b = get(proxy, server, "/b");
     until(&mut rt, "two held", |app| app.intercept.held == 2);
@@ -231,20 +236,19 @@ fn the_queue_over_a_live_proxy() {
         &mut rt,
         &shots,
         &format!(
-            "settle\nexpect intercept-count text = 3 held\n\
-             expect intercept-r3-path text = /c.json\n\
-             expect intercept-r2-method text = GET\n\
-             expect intercept-r2-host text = {server}\n\
-             expect intercept-target-url text = http://{server}/a\n\
+            "settle\nexpect intercept-queue:r3-url text = http://{server}/c.json\n\
+             expect intercept-queue:r2-method text = GET\n\
+             expect intercept-target text = Request to http://{server}/a\n\
              expect-a11y intercept-queue:r1 states contains selected\n\
              press intercept-editor:copy\n\
              expect-clipboard GET /a HTTP/1.1\\nhost: {server}\\nconnection: close\\n\\n\n\
-             expect-missing intercept-skip-ext\n\
              focus intercept-queue\nkey ArrowDown\ntick 100\nsettle\n\
              expect-a11y intercept-queue:r2 states contains selected\n\
              key End\ntick 100\nsettle\n\
              expect-a11y intercept-queue:r3 states contains selected\n\
-             expect intercept-skip-ext label = Skip .json\n\
+             press intercept-toolbar-more\ntick 100\nsettle\n\
+             expect intercept-toolbar-more:menu:4 label = Skip .json\n\
+             key Escape\ntick 100\nsettle\n\
              key Home\ntick 100\nsettle\n\
              expect-a11y intercept-queue:r1 states contains selected\n\
              {}",
@@ -262,7 +266,7 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "settle\nexpect intercept-count text = 2 held\nexpect-missing intercept-queue:r1\n\
+        "settle\nexpect-missing intercept-queue:r1\n\
          expect-a11y intercept-queue:r2 states contains selected",
     );
 
@@ -290,10 +294,9 @@ fn the_queue_over_a_live_proxy() {
          focus intercept-editor:input\nclick-letter 0 left\nkey End shift\n\
          type GET http://elsewhere.example/ HTTP/1.1\ntick 100\nsettle\n\
          expect intercept-forward disabled = true\n\
-         expect intercept-forward-hold disabled = true\n\
          expect intercept-target-error w > 10\n\
          key f cmd shift\ntick 100\nsettle\n\
-         expect intercept-count text = 1 held",
+         expect-a11y intercept-queue:r3 states contains selected",
     );
     still_waiting(&c);
     let tree = format!("{:?}", rt.tree());
@@ -320,8 +323,9 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "settle\nexpect intercept-responses checked = false\n\
-         press intercept-forward-hold\ntick 100\nsettle",
+        "settle\npress intercept-toolbar-more\ntick 100\nsettle\n\
+         expect intercept-toolbar-more:menu:0 label = Forward and hold response\n\
+         press intercept-toolbar-more:menu:0\ntick 100\nsettle",
     );
     until(&mut rt, "the response held", |app| {
         app.intercept
@@ -334,11 +338,13 @@ fn the_queue_over_a_live_proxy() {
         &mut rt,
         &shots,
         &format!(
-            "settle\nexpect intercept-r5-phase text = Response 200\n\
+            "settle\nexpect intercept-queue:r5-direction text = Response\n\
+             expect intercept-queue:r5-status text = 200\n\
+             press intercept-view:4\ntick 100\nsettle\n\
              expect intercept-held-by-you w > 10\n\
-             expect-missing intercept-forward-hold\n\
              press intercept-sent-request:copy\n\
              expect-clipboard GET /pair HTTP/1.1\\nhost: {server}\\nconnection: close\\n\\n\n\
+             press intercept-view:0\ntick 100\nsettle\n\
              press intercept-editor:copy\n\
              expect-clipboard HTTP/1.1 200 OK\\ncontent-type: text/plain\\ncontent-length: 11\\nconnection: close\\n\\nhello /pair\n\
              {}\n\
@@ -367,7 +373,9 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "settle\npress intercept-drop-all\ntick 100\nsettle",
+        "settle\npress intercept-toolbar-more\ntick 100\nsettle\n\
+         expect intercept-toolbar-more:menu:1 label = Drop all\n\
+         press intercept-toolbar-more:menu:1\ntick 100\nsettle",
     );
     assert!(reply(&h).starts_with("HTTP/1.1 502"));
     assert!(reply(&i).starts_with("HTTP/1.1 502"));
@@ -379,7 +387,8 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "settle\npress intercept-skip-ext\ntick 100\nsettle",
+        "settle\npress intercept-toolbar-more\ntick 100\nsettle\n\
+         press intercept-toolbar-more:menu:4\ntick 100\nsettle",
     );
     assert!(reply(&j).ends_with("hello /j.json"));
     assert!(reply(&get(proxy, server, "/k.json")).ends_with("hello /k.json"));
@@ -390,34 +399,34 @@ fn the_queue_over_a_live_proxy() {
         saved_rules(&folder)
     );
 
-    // The Rules tab lists it first; deleting it saves the list without it.
+    // The Rules dialog lists it first; deleting it saves the list without it.
     step(
         &mut rt,
         &shots,
         &format!(
-            "press intercept-tab-rules\ntick 100\nsettle\n\
-             expect intercept-tab-rules-count text = 2\n\
+            "press intercept-rules-open\ntick 100\nsettle\n\
              expect intercept-rule-1-match text = .json\n\
              expect intercept-rule-2-match text = .gif .jpg .jpeg .png .svg .ico .webp .css .js .mjs .map .woff .woff2 .ttf .otf .eot .mp4 .webm\n\
              {}\n\
              press intercept-rule-1-delete\ntick 100\nsettle\n\
-             expect intercept-tab-rules-count text = 1",
-            shots_of(&shots, "rules")
+             expect-missing intercept-rule-2\n\
+             key Escape\ntick 100\nsettle",
+            shots_of(&shots, "rules-dialog")
         ),
     );
     assert!(!saved_rules(&folder).contains("\"json\""));
 
-    // The History tab lists every decision, newest first.
+    // Handled lists every decision, newest first.
     step(
         &mut rt,
         &shots,
         &format!(
-            "press intercept-tab-history\ntick 100\nsettle\n\
+            "press intercept-mode:1\ntick 100\nsettle\n\
              expect intercept-decision-0-outcome text = Forwarded\n\
-             expect intercept-decision-0-url text = http://{server}/j.json\n\
+             expect intercept-decision-0-url text = {server}/j.json\n\
              expect intercept-decision-1-outcome text = Dropped\n\
              {}\n\
-             press intercept-tab-queue\ntick 100\nsettle",
+             press intercept-mode:0\ntick 100\nsettle",
             shots_of(&shots, "history")
         ),
     );
@@ -440,7 +449,7 @@ fn the_queue_over_a_live_proxy() {
         "settle\nexpect-missing shell-held\n\
          expect intercept-empty label = Intercept is off\n\
          press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle\n\
-         expect intercept-empty label = Proxy is off",
+         expect intercept-empty label = The proxy is not running",
     );
 }
 
@@ -496,7 +505,7 @@ fn seed_captures(folder: &Path) {
 }
 
 #[test]
-fn rewrite_rules_apply_through_the_proxy_and_the_capture_tabs_read_the_store() {
+fn match_and_replace_applies_through_the_proxy_and_the_capture_views_read_the_store() {
     let (server, seen) = server();
     let folder = workspace(server, "tabs");
     seed_captures(&folder);
@@ -511,35 +520,38 @@ fn rewrite_rules_apply_through_the_proxy_and_the_capture_tabs_read_the_store() {
     );
     crate::setup(&mut rt, true);
 
-    // A variable, then a rule that uses it, both from the Rewrite tab.
+    // A variable from More, then a rule that uses it, both in Match and replace.
     step(
         &mut rt,
         &shots,
         "size 1512 949\na11y on\nkey 2 cmd\ntick 100\nsettle\n\
          press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle\n\
-         press intercept-tab-rewrite\ntick 100\nsettle\n\
-         expect intercept-rewrite-empty label = No match & replace rules\n\
+         press shell-island-proxy-tabs:3\ntick 100\nsettle\n\
+         expect intercept-rewrite-empty label = No match and replace rules\n\
+         press match-replace-toolbar-more\ntick 100\nsettle\n\
+         expect match-replace-toolbar-more:menu:0 label = Variables…\n\
+         press match-replace-toolbar-more:menu:0\ntick 100\nsettle\n\
          expect intercept-var-save disabled = true\n\
          press intercept-var-add\ntick 50\nsettle\n\
          focus intercept-var-1-name:input\ntype token\n\
          focus intercept-var-1-value:input\ntype abc\ntick 50\nsettle\n\
          press intercept-var-save\ntick 100\nsettle\n\
          expect intercept-var-save disabled = true\n\
-         press intercept-rewrite-add\ntick 100\nsettle\n\
+         key Escape\ntick 100\nsettle\n\
+         expect-missing intercept-vars-dialog\n\
+         press match-replace-add\ntick 100\nsettle\n\
          focus intercept-rewrite-name:input\ntype Rename path\n\
          press intercept-rewrite-kind\ntick 50\nsettle\n\
          press intercept-rewrite-kind:list:4\ntick 50\nsettle\n\
          focus intercept-rewrite-target:input\ntype ^/before\n\
          focus intercept-rewrite-value:input\ntype /after-{{token}}\ntick 50\nsettle\n\
          press intercept-rewrite-save\ntick 100\nsettle\n\
-         expect-missing intercept-rewrite-dialog\n\
          expect intercept-rewrite-1-name text = Rename path\n\
          expect intercept-rewrite-1-match text = any\n\
-         expect intercept-rewrite-1-action text = Replace path (regex) ^/before → /after-{{token}}\n\
-         expect intercept-tab-rewrite-count text = 1",
+         expect intercept-rewrite-1-action text = Replace path (regex) ^/before → /after-{{token}}",
     );
     until(&mut rt, "the rule stored", |app| {
-        app.intercept.rewrite.rules.len() == 1
+        app.match_replace.http.rules.len() == 1
     });
     let proxy: SocketAddr = rt.state().proxy_addr.clone().unwrap().parse().unwrap();
     assert!(reply(&get(proxy, server, "/before?q=1")).ends_with("hello /after-abc?q=1"));
@@ -552,14 +564,14 @@ fn rewrite_rules_apply_through_the_proxy_and_the_capture_tabs_read_the_store() {
     step(
         &mut rt,
         &shots,
-        "press intercept-rewrite-add\ntick 100\nsettle\n\
+        "press match-replace-add\ntick 100\nsettle\n\
          focus intercept-rewrite-name:input\ntype Tag\n\
          focus intercept-rewrite-target:input\ntype X-Tag\n\
          focus intercept-rewrite-value:input\ntype penta\ntick 50\nsettle\n\
          press intercept-rewrite-save\ntick 100\nsettle",
     );
     until(&mut rt, "both rules stored", |app| {
-        app.intercept.rewrite.rules.len() == 2
+        app.match_replace.http.rules.len() == 2
     });
     step(
         &mut rt,
@@ -567,44 +579,49 @@ fn rewrite_rules_apply_through_the_proxy_and_the_capture_tabs_read_the_store() {
         &format!(
             "tick 100\nsettle\n\
              expect intercept-rewrite-2-name text = Tag\n\
-             press intercept-rewrite-2-up\ntick 100\nsettle\n\
+             press intercept-rewrite-up\ntick 100\nsettle\n\
              expect intercept-rewrite-1-name text = Tag\n\
              expect intercept-rewrite-1-action text = Set X-Tag: penta\n\
              expect intercept-rewrite-2-name text = Rename path\n\
              {}\n\
-             press intercept-rewrite-2-edit\ntick 100\nsettle\n\
+             press intercept-rewrite-2\ntick 100\nsettle\n\
              expect intercept-rewrite-target:input value = ^/before\n\
-             {}\n\
              press intercept-rewrite-cancel\ntick 100\nsettle\n\
+             expect intercept-rewrite-editor-empty w > 10\n\
              press intercept-rewrite-1-on\ntick 100\nsettle\n\
              expect intercept-rewrite-1-on checked = false\n\
-             press intercept-rewrite-1-delete\ntick 100\nsettle\n\
-             expect intercept-tab-rewrite-count text = 1\n\
-             expect intercept-rewrite-1-name text = Rename path",
+             press intercept-rewrite-1\ntick 100\nsettle\n\
+             press intercept-rewrite-delete\ntick 100\nsettle\n\
+             expect-missing intercept-rewrite-2\n\
+             expect intercept-rewrite-1-name text = Rename path\n\
+             press match-replace-toolbar-more\ntick 100\nsettle\n\
+             press match-replace-toolbar-more:menu:0\ntick 100\nsettle\n\
+             {}\n\
+             key Escape\ntick 100\nsettle",
             shots_of(&shots, "rewrite"),
-            shots_of(&shots, "rewrite-dialog"),
+            shots_of(&shots, "vars-dialog"),
         ),
     );
     until(&mut rt, "the delete stored", |app| {
-        app.intercept.rewrite.rules.len() == 1
+        app.match_replace.http.rules.len() == 1
     });
 
-    // Captured frames and events, then the saved hook, read only.
+    // Server-sent events in the WebSockets pane, then the saved hook in Script, read only.
     step(
         &mut rt,
         &shots,
         &format!(
-            "press intercept-tab-ws\ntick 100\nsettle\n\
-             expect intercept-tab-ws-count text = 3\n\
-             expect intercept-ws-1-direction text = client\n\
-             expect intercept-ws-1-payload text = {{\"op\":\"subscribe\",\"topic\":\"orders\"}}\n\
+            "press shell-island-proxy-tabs:2\ntick 100\nsettle\n\
+             press websockets-mode:1\ntick 100\nsettle\n\
              expect intercept-sse-2-type text = update\n\
              {}\n\
-             press intercept-tab-luau\ntick 100\nsettle\n\
+             press shell-island-proxy-tabs:3\ntick 100\nsettle\n\
+             press match-replace-mode:2\ntick 100\nsettle\n\
              expect intercept-hook-tag-requests w > 10\n\
              expect intercept-hooks-note w > 10\n\
+             expect intercept-hook-script w > 10\n\
              {}",
-            shots_of(&shots, "websockets"),
+            shots_of(&shots, "sse"),
             shots_of(&shots, "luau"),
         ),
     );

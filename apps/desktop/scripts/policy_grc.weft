@@ -16,26 +16,38 @@ expect shell-island-policy-grc w > 300
 expect policy-grc-root w > 300
 expect policy-grc-policy-body w > 300
 
-# Tab 1: Cloud Policy & SSPM — posture score, CIS/NIST/SOC2 findings, filters & BLAKE3 receipt
+# Tab 1: Policy and SSPM: posture score, CIS/NIST/SOC2 findings, filters & BLAKE3 receipt
 expect policy-grc-policy-metrics w > 200
 expect policy-grc-finding-0 w > 200
 
-press policy-grc-sample-hardened
+press policy-grc-policy-bar-more
+tick 100
+settle
+press policy-grc-policy-bar-more:menu:1
 tick 100
 settle
 expect policy-grc-policy-clean w > 200
 
-press policy-grc-sample-vuln
+press policy-grc-policy-bar-more
+tick 100
+settle
+press policy-grc-policy-bar-more:menu:0
 tick 100
 settle
 expect policy-grc-finding-0 w > 200
 
-press policy-grc-domain-filter:2
+press policy-grc-domain-filter
+tick 100
+settle
+press policy-grc-domain-filter:list:2
 tick 100
 settle
 expect policy-grc-finding-0 w > 200
 
-press policy-grc-domain-filter:0
+press policy-grc-domain-filter
+tick 100
+settle
+press policy-grc-domain-filter:list:0
 tick 100
 settle
 
@@ -44,7 +56,7 @@ tick 100
 settle
 expect policy-grc-finding-0 w > 200
 
-# Tab 2: Abuse Control (ACE) — fail-closed ScopePolicy check against default workspace
+# Tab 2: Abuse control: fail-closed ScopePolicy check against default workspace
 press policy-grc-tabs:1
 tick 100
 settle
@@ -56,7 +68,7 @@ tick 200
 settle
 expect policy-grc-ace-error w > 200
 
-# Tab 3: Compliance & Maturity — control-drift diff, TPRM questionnaire, SAMM & NIST CSF 2.0
+# Tab 3: Compliance and maturity: control-drift diff, TPRM questionnaire, SAMM & NIST CSF 2.0
 press policy-grc-tabs:2
 tick 100
 settle
@@ -73,7 +85,13 @@ tick 100
 settle
 expect policy-grc-drift-metrics w > 200
 
-# Tab 4: Attestation & Board Export — Markdown, HTML, Board GRC HTML, redaction gate & W19 DAG
+press policy-grc-cm-export
+tick 100
+settle
+expect policy-grc-export-body w > 300
+expect policy-grc-export-panel w > 200
+
+# Tab 4: Attestation and export: Markdown, HTML, Board GRC HTML, redaction gate & W19 DAG
 press policy-grc-tabs:3
 tick 100
 settle
@@ -83,22 +101,34 @@ expect policy-grc-export-panel w > 200
 expect policy-grc-retest-register w > 200
 expect policy-grc-w19-dag w > 200
 
-press policy-grc-export-fmt:1
+press policy-grc-export-fmt
+tick 100
+settle
+press policy-grc-export-fmt:list:1
 tick 100
 settle
 expect policy-grc-export-panel w > 200
 
-press policy-grc-export-fmt:2
+press policy-grc-export-fmt
+tick 100
+settle
+press policy-grc-export-fmt:list:2
 tick 100
 settle
 expect policy-grc-export-panel w > 200
 
-press policy-grc-attest-sample-clean
+press policy-grc-export-bar-more
+tick 100
+settle
+press policy-grc-export-bar-more:menu:1
 tick 100
 settle
 expect policy-grc-export-panel w > 200
 
-press policy-grc-attest-sample-demo
+press policy-grc-export-bar-more
+tick 100
+settle
+press policy-grc-export-bar-more:menu:0
 tick 100
 settle
 press policy-grc-export-run

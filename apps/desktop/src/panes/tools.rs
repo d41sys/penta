@@ -21,15 +21,15 @@ use penta_policy::{
 };
 use penta_proxy::{ReplayOptions, ReplayRequest, replay_with_options};
 use serde_json::{Value, json};
-use weft::kit::{Banner, Checkbox, CodeEditor, MenuOption, Tone};
+use weft::kit::{MenuOption, Switch, Tone};
 use weft::md::Markdown;
-use weft::{Act, Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
+use weft::{Act, Align, Builtin, Cursor, Cx, El, TextAlign, col, el, row};
 
 use crate::App;
 use crate::backend::approval_gate;
 use crate::host::{Host, VaultRoleSummary, now_ms};
 use crate::panes::{Pane, notes, terminal};
-use crate::ui::{self, Item, Kind, Size, Tokens, space, text as role};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
 
 const REMOTE_MCP_KV: &str = "remote_mcp_servers_json";
 const CUSTOM_TOOL_TIMEOUT_SECS: u64 = 15;
@@ -95,12 +95,7 @@ pub enum ToolsTab {
 }
 
 impl ToolsTab {
-    const LABELS: [&'static str; 4] = [
-        "Plugins & Guides",
-        "Custom Tools",
-        "Remote MCP",
-        "Practice Labs",
-    ];
+    const LABELS: [&'static str; 4] = ["Plugins", "Custom tools", "Remote MCP", "Practice labs"];
 
     fn index(self) -> usize {
         match self {
@@ -131,6 +126,7 @@ enum PluginFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpenMenu {
+    Filter,
     Suite,
     CustomKind,
     HttpMethod,
@@ -643,6 +639,8 @@ pub struct State {
     /// The operator pressed Discard once on the unreadable list; the next press erases it.
     mcp_discard_armed: bool,
     mcp_selected_id: Option<String>,
+    /// The detail shows the add-server form instead of the chosen server.
+    mcp_adding: bool,
     mcp_name: String,
     mcp_url: String,
     mcp_auth_header: String,
@@ -659,6 +657,9 @@ pub struct State {
     lab_scope_host: Option<String>,
     lab_busy: bool,
     lab_vault_seeded: bool,
+    /// The starter lab the detail shows.
+    lab_selected: usize,
+    splits: ui::Splits,
 }
 
 impl Default for State {
@@ -698,6 +699,7 @@ impl Default for State {
             mcp_load_error: None,
             mcp_discard_armed: false,
             mcp_selected_id: None,
+            mcp_adding: false,
             mcp_name: String::new(),
             mcp_url: String::new(),
             mcp_auth_header: String::new(),
@@ -713,6 +715,8 @@ impl Default for State {
             lab_scope_host: None,
             lab_busy: false,
             lab_vault_seeded: false,
+            lab_selected: 0,
+            splits: ui::Splits::default(),
         }
     }
 }
@@ -1778,449 +1782,314 @@ pub fn select_section(app: &mut App, index: usize) {
     app.tools.open_menu = None;
 }
 
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let width = app.pane_width(cx, Pane::Tools).max(320.0);
-    let size = Size::of(width);
-
-    let badge_text = match app.tools.tab {
-        ToolsTab::Plugins => {
-            let on_path = app
-                .tools
-                .plugins
-                .iter()
-                .filter(|p| p.installed_on_path)
-                .count();
-            format!("{on_path}/{} on PATH", app.tools.plugins.len())
-        }
-        ToolsTab::CustomTools => format!("{} saved", app.tools.custom_tools.len()),
-        ToolsTab::RemoteMcp => format!("{} servers", app.tools.mcp_servers.len()),
+/// The island header's actions (`panes::header_actions`): the section's primary actions.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.tools;
+    let refresh = || {
+        ui::chrome_button("tools-refresh", "Refresh", Builtin::Refresh)
+            .on_press(|app: &mut App, _| refresh_all(app))
+            .build(cx)
+            .tooltip("Reload the registry, saved tools and servers")
+    };
+    match st.tab {
+        ToolsTab::Plugins => vec![refresh()],
+        ToolsTab::CustomTools => vec![
+            ui::chrome_button("tools-ct-new", "New tool", Builtin::Plus)
+                .on_press(|app: &mut App, _| app.tools.reset_custom_tool_editor())
+                .build(cx)
+                .tooltip("New tool"),
+            ui::chrome_button("tools-ct-dryrun", "Dry run", Builtin::Eye)
+                .on_press(|app: &mut App, _| run_custom_tool_dry_run(app))
+                .build(cx)
+                .tooltip("Dry run: render the request and check policy"),
+            ui::chrome_button("tools-ct-exec", "Execute", Builtin::Play)
+                .disabled(st.ct_exec_busy)
+                .on_press(|app: &mut App, _| execute_custom_tool_action(app, false))
+                .build(cx)
+                .tooltip(if st.ct_exec_busy {
+                    "Running…"
+                } else {
+                    "Execute"
+                }),
+        ],
+        ToolsTab::RemoteMcp => vec![
+            refresh(),
+            ui::chrome_button("tools-mcp-new", "Add server", Builtin::Plus)
+                .selected(st.mcp_adding)
+                .on_press(|app: &mut App, _| app.tools.mcp_adding = true)
+                .build(cx)
+                .tooltip("Add server"),
+        ],
         ToolsTab::PracticeLabs => {
-            if app.tools.lab_running_url.is_some() {
-                "Lab running".to_string()
+            let lab = if st.lab_running_url.is_some() {
+                ui::chrome_button("tools-lab-stop", "Stop lab", Builtin::Stop)
+                    .disabled(st.lab_busy)
+                    .on_press(|app: &mut App, _| stop_lab_action(app))
+                    .build(cx)
+                    .tooltip(if st.lab_busy {
+                        "Stopping…"
+                    } else {
+                        "Stop lab"
+                    })
             } else {
-                format!("{} starter labs", STARTER_LABS.len())
-            }
+                ui::chrome_button("tools-lab-start", "Start lab", Builtin::Play)
+                    .disabled(st.lab_busy || app.host.is_none())
+                    .on_press(|app: &mut App, _| start_lab_action(app))
+                    .build(cx)
+                    .tooltip(if st.lab_busy {
+                        "Starting…"
+                    } else {
+                        "Start the practice lab on 127.0.0.1"
+                    })
+            };
+            vec![refresh(), lab]
         }
-    };
-    let badge_tone =
-        if app.tools.tab == ToolsTab::PracticeLabs && app.tools.lab_running_url.is_some() {
-            Tone::Success
-        } else {
-            Tone::Neutral
-        };
-    let badge = ui::tag(cx, badge_text.clone(), badge_tone);
-    let badge_w = ui::text_w(tk.text.label.size, &badge_text) + 20.0;
-
-    let refresh_btn = ui::icon_button(cx, "tools-refresh", "Refresh", Builtin::Refresh)
-        .on_press(|app, _| refresh_all(app))
-        .build(cx);
-
-    let top_tb = ui::toolbar("tools-toolbar", width)
-        .end(Item::new(badge, badge_w).fold(
-            1,
-            MenuOption::new(badge_text).on_press(|app, _| refresh_all(app)),
-        ))
-        .end(Item::new(refresh_btn, tk.control_h))
-        .build(app, cx);
-
-    let body = match app.tools.tab {
-        ToolsTab::Plugins => view_plugins(app, cx, width, size),
-        ToolsTab::CustomTools => view_custom_tools(app, cx, size),
-        ToolsTab::RemoteMcp => view_remote_mcp(app, cx, size),
-        ToolsTab::PracticeLabs => view_practice_labs(app, cx, size),
-    };
-
-    col()
-        .key("tools-root")
-        .w_full()
-        .h_full()
-        .child(top_tb)
-        .child(ui::divider(t))
-        .child(body)
+    }
 }
 
-// ---- Sub-tab 1: Plugins & Guides ---------------------------------------------------------
+pub fn view(app: &App, cx: &Cx) -> El<App> {
+    let width = app.pane_width(cx, Pane::Tools).max(320.0);
+    let size = Size::of(width);
+    let body = match app.tools.tab {
+        ToolsTab::Plugins => view_plugins(app, cx, width, size),
+        ToolsTab::CustomTools => view_custom_tools(app, cx, width, size),
+        ToolsTab::RemoteMcp => view_remote_mcp(app, cx, width, size),
+        ToolsTab::PracticeLabs => view_practice_labs(app, cx, width, size),
+    };
+    col().key("tools-root").w_full().h_full().child(body)
+}
+
+/// A policy decision in words and the colour it reads in.
+fn gate_words(t: &weft::Theme, decision: &PolicyDecision) -> (&'static str, weft::Color) {
+    match decision {
+        PolicyDecision::Allow => ("Allowed", t.colors.success),
+        PolicyDecision::RequireApproval { .. } => ("Needs approval", t.colors.warning),
+        PolicyDecision::Deny { .. } => ("Blocked", t.colors.danger),
+    }
+}
+
+/// A region's one-line note on the inset.
+fn note_line(cx: &Cx, key: &str, words: impl Into<String>, color: weft::Color) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    row()
+        .key(key)
+        .w_full()
+        .pad_xy(tk.inset, tk.block)
+        .child(role::body(t, words).color(color).min_w(0.0).grow(1.0))
+}
+
+// ---- Sub-tab 1: Plugins ------------------------------------------------------------------
 
 fn view_plugins(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let visible = app.tools.filtered_plugins();
-    let selected = shown_plugin(&visible, app.tools.selected_plugin_id.as_deref());
+    let st = &app.tools;
+    let ink = grid::Ink::of(t);
+    let visible = st.filtered_plugins();
+    let selected = shown_plugin(&visible, st.selected_plugin_id.as_deref());
+    let detected = st.plugins.iter().filter(|p| p.installed_on_path).count();
 
-    let detected_count = app
-        .tools
-        .plugins
-        .iter()
-        .filter(|p| p.installed_on_path)
-        .count();
-
+    let search_w = if size == Size::Compact { 160.0 } else { 240.0 };
     let search = ui::field(
         cx,
         "tools-plugin-search",
-        "Filter plugins",
-        app.tools.plugin_query.as_str(),
+        "Search plugins",
+        st.plugin_query.as_str(),
     )
-    .placeholder("Filter tools, suites, or capabilities…")
+    .placeholder("Search tools, suites or capabilities")
     .on_change(|app, _, v| app.tools.plugin_query = v)
     .build(cx)
-    .w(if size == Size::Compact { 160.0 } else { 220.0 });
+    .w(search_w);
 
     let mut suite_opts = vec!["All suites".to_string()];
-    suite_opts.extend(app.tools.suites.iter().map(|s| s.name.clone()));
+    suite_opts.extend(st.suites.iter().map(|s| s.name.clone()));
     let suite_select = ui::select("tools-plugin-suite", "Suite")
         .options(suite_opts)
-        .selected(Some(app.tools.suite_filter_idx))
-        .open(app.tools.open_menu == Some(OpenMenu::Suite))
-        .on_open(|app, open| {
-            app.tools.open_menu = open.then_some(OpenMenu::Suite);
+        .selected(Some(st.suite_filter_idx))
+        .open(st.open_menu == Some(OpenMenu::Suite))
+        .on_open(|app, open| app.tools.open_menu = open.then_some(OpenMenu::Suite))
+        .on_choose(|app, idx| {
+            app.tools.suite_filter_idx = idx;
+            app.tools.open_menu = None;
         })
-        .on_choose(|app, idx| app.tools.suite_filter_idx = idx)
         .max_w(180.0)
         .build(cx);
 
-    let chip_all = ui::chip_toggle(
-        cx,
-        "tools-filter-all",
-        "All",
-        app.tools.plugin_filter == PluginFilter::All,
-    )
-    .on_change(|app, _, _| app.tools.plugin_filter = PluginFilter::All)
-    .build(cx);
-    let on_path_label = format!("On PATH ({detected_count})");
-    let chip_path = ui::chip_toggle(
-        cx,
-        "tools-filter-path",
-        &on_path_label,
-        app.tools.plugin_filter == PluginFilter::OnPath,
-    )
-    .on_change(|app, _, _| app.tools.plugin_filter = PluginFilter::OnPath)
-    .build(cx);
-    let chip_tier1 = ui::chip_toggle(
-        cx,
-        "tools-filter-tier1",
-        "Tier 1",
-        app.tools.plugin_filter == PluginFilter::Tier1,
-    )
-    .on_change(|app, _, _| app.tools.plugin_filter = PluginFilter::Tier1)
-    .build(cx);
-
-    let filter_bar = ui::toolbar("tools-plugins-filterbar", width)
-        .start(Item::new(
-            search,
-            if size == Size::Compact { 160.0 } else { 220.0 },
-        ))
+    let panel = (st.open_menu == Some(OpenMenu::Filter)).then(|| {
+        let chip = |key: &str, label: String, target: PluginFilter| {
+            ui::chip_toggle(cx, key, label.as_str(), st.plugin_filter == target)
+                .on_change(move |app: &mut App, _, _| app.tools.plugin_filter = target)
+                .build(cx)
+        };
+        ui::popover_panel("tools-plugin-filter-panel", "tools-plugin-filter", "Filter")
+            .width(320.0)
+            .child(form::field(
+                cx,
+                "tools-plugin-filters",
+                "Show",
+                weft::wrap_row()
+                    .w_full()
+                    .gap(tk.gap)
+                    .child(chip(
+                        "tools-filter-all",
+                        format!("All {}", st.plugins.len()),
+                        PluginFilter::All,
+                    ))
+                    .child(chip(
+                        "tools-filter-path",
+                        format!("On PATH {detected}"),
+                        PluginFilter::OnPath,
+                    ))
+                    .child(chip(
+                        "tools-filter-tier1",
+                        "Tier 1".to_string(),
+                        PluginFilter::Tier1,
+                    )),
+            ))
+            .on_reset(st.plugin_filter != PluginFilter::All, |app: &mut App, _| {
+                app.tools.plugin_filter = PluginFilter::All;
+            })
+            .on_close(|app: &mut App, _| app.tools.open_menu = None)
+            .build(cx)
+    });
+    let count = format!("{} of {}", visible.len(), st.plugins.len());
+    let bar = ui::toolbar("tools-plugins-filterbar", width)
+        .start(Item::new(search, search_w))
         .start(
-            Item::new(suite_select, 160.0).fold(
-                2,
-                MenuOption::new("Reset suite filter")
+            Item::new(suite_select, 180.0).fold(
+                1,
+                MenuOption::new("All suites")
+                    .checked(st.suite_filter_idx == 0)
                     .on_press(|app: &mut App, _| app.tools.suite_filter_idx = 0),
             ),
         )
-        .start(
-            Item::new(chip_all, ui::text_w(tk.text.label.size, "All") + 24.0).fold(
-                1,
-                MenuOption::new("Show all plugins")
-                    .checked(app.tools.plugin_filter == PluginFilter::All)
-                    .on_press(|app: &mut App, _| app.tools.plugin_filter = PluginFilter::All),
-            ),
-        )
-        .start(
+        .end(
             Item::new(
-                chip_path,
-                ui::text_w(tk.text.label.size, &on_path_label) + 24.0,
+                role::label(t, count.clone()),
+                ui::text_w(tk.text.label.size, &count),
             )
-            .fold(
-                1,
-                MenuOption::new(on_path_label.clone())
-                    .checked(app.tools.plugin_filter == PluginFilter::OnPath)
-                    .on_press(|app: &mut App, _| app.tools.plugin_filter = PluginFilter::OnPath),
-            ),
+            .fold_info(2, count),
         )
-        .start(
-            Item::new(chip_tier1, ui::text_w(tk.text.label.size, "Tier 1") + 24.0).fold(
-                1,
-                MenuOption::new("Tier 1 binaries only")
-                    .checked(app.tools.plugin_filter == PluginFilter::Tier1)
-                    .on_press(|app: &mut App, _| app.tools.plugin_filter = PluginFilter::Tier1),
-            ),
+        .filter(
+            cx,
+            "tools-plugin-filter",
+            usize::from(st.plugin_filter != PluginFilter::All),
+            |app: &mut App, open| app.tools.open_menu = open.then_some(OpenMenu::Filter),
+            panel,
         )
         .build(app, cx);
 
-    // Left list of plugins
-    let mut list_rows = col().key("tools-plugin-list").w_full();
-    if visible.is_empty() {
-        list_rows = list_rows.child(ui::empty_state(
+    let split = master_split(app, cx, "tools-plugins-split", size, width);
+    let list_w = split.layout().first.0;
+    let (risk_w, path_w) = (84.0, 88.0);
+    let cols: [super::workflows::Column; 3] = [
+        (
+            "Plugin",
+            super::workflows::flex_w(list_w, &[risk_w, path_w]),
+            false,
+        ),
+        ("Risk", risk_w, false),
+        ("PATH", path_w, false),
+    ];
+    let mut rows = col()
+        .key("tools-plugin-list")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "tools-plugins-left", ui::Surface::Island);
+    if st.plugins.is_empty() {
+        rows = rows.child(ui::empty_state(
+            cx,
+            "tools-plugins-empty",
+            "No plugins in the registry",
+            Some("Penta reads registry/registry.json; Refresh reads it again."),
+            Some(
+                ui::button(cx, "tools-plugins-reload", "Refresh", Kind::Quiet)
+                    .on_press(|app: &mut App, _| refresh_all(app))
+                    .build(cx),
+            ),
+        ));
+    } else if visible.is_empty() {
+        rows = rows.child(ui::empty_state(
             cx,
             "tools-plugins-empty",
             "No matching plugins",
-            Some("Adjust the search filter or ensure registry/registry.json is present."),
-            None,
+            Some("Clear the search and filters to list every plugin."),
+            Some(
+                ui::button(cx, "tools-plugins-clear", "Clear filters", Kind::Quiet)
+                    .on_press(|app: &mut App, _| {
+                        app.tools.plugin_query.clear();
+                        app.tools.plugin_filter = PluginFilter::All;
+                        app.tools.suite_filter_idx = 0;
+                    })
+                    .build(cx),
+            ),
         ));
-    } else {
-        for plugin in &visible {
-            let is_selected = selected.is_some_and(|s| s.id == plugin.id);
-            let plugin_clone = (*plugin).clone();
-            let pid = plugin.id.clone();
-            let summary = plugin.summary.clone();
-            let path_tag = if plugin.installed_on_path {
-                ui::tag(cx, "On PATH", Tone::Success)
-            } else {
-                ui::tag(cx, "Not found", Tone::Neutral)
-            };
-            let mut item = col()
-                .key(format!("tools-plugin-row-{pid}"))
-                .role(Role::ListItem)
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .gap(space::XS)
-                .selected(is_selected)
-                .hover_fill(if is_selected {
-                    ui::color::selection(t)
+    }
+    for plugin in &visible {
+        let is_selected = selected.is_some_and(|s| s.id == plugin.id);
+        let plugin_clone = (*plugin).clone();
+        let cells = [
+            grid::cell(
+                &ink,
+                0,
+                cols[0].1,
+                Some(
+                    super::workflows::cell_words(t, plugin.name.as_str(), ink.strong)
+                        .tooltip(format!("{}\n{}", plugin.id, plugin.summary)),
+                ),
+            ),
+            grid::cell(
+                &ink,
+                1,
+                risk_w,
+                Some(super::workflows::cell_words(
+                    t,
+                    capitalize(plugin.risk_label()),
+                    super::workflows::tone_ink(t, plugin.risk_tone()),
+                )),
+            ),
+            grid::cell(
+                &ink,
+                2,
+                path_w,
+                Some(if plugin.installed_on_path {
+                    super::workflows::cell_words(t, "Installed", t.colors.success)
                 } else {
-                    ui::color::hover(t)
-                })
+                    super::workflows::cell_words(t, "Missing", ink.muted)
+                }),
+            ),
+        ];
+        rows = rows.child(
+            grid::row_of(&ink, is_selected, None, 0.0, cells)
+                .key(format!("tools-plugin-row-{}", plugin.id))
+                .label(plugin.name.clone())
+                .cursor(Cursor::Pointer)
                 .on_press(move |app: &mut App| {
                     let store = app.host.as_ref().map(|h| &h.store);
                     app.tools.select_plugin(&plugin_clone, store);
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .gap(space::SM)
-                        .align(Align::Center)
-                        .child(
-                            role::data(t, plugin.id.clone())
-                                .weight(ui::tokens::SEMIBOLD)
-                                .color(t.colors.text_strong)
-                                .tooltip(plugin.name.clone())
-                                .min_w(0.0),
-                        )
-                        .children(
-                            plugin
-                                .is_offline_static()
-                                .then(|| ui::tag(cx, "Offline Static", Tone::Accent)),
-                        )
-                        .child(el().grow(1.0))
-                        .child(ui::tag(cx, plugin.risk_label(), plugin.risk_tone()))
-                        .child(path_tag),
-                )
-                .child(
-                    role::caption(t, summary.clone())
-                        .tooltip(summary)
-                        .min_w(0.0)
-                        .w_full(),
-                );
-            if is_selected {
-                item = item.fill(ui::color::selection(t));
-            }
-            list_rows = list_rows.child(item).child(ui::divider(t));
-        }
+                }),
+        );
     }
-
-    let mut list_pane = col().key("tools-plugins-left").scroll_y().child(list_rows);
-    list_pane = if size == Size::Compact {
-        list_pane.w_full().h(200.0).shrink(0.0)
-    } else {
-        list_pane.grow(0.44).w(0.0).min_w(0.0).h_full()
-    };
-
-    // Right guide + gated command preview pane
-    let right_pane = if let Some(sel) = selected {
-        let mut head_tags = Vec::new();
-        if sel.is_offline_static() {
-            head_tags.push(ui::tag(cx, "Offline Static", Tone::Accent));
-        }
-        if sel.ephemeral_supported {
-            head_tags.push(ui::tag(cx, "Ephemeral", Tone::Neutral));
-        }
-        head_tags.push(ui::tag(cx, format!("Tier {}", sel.tier), Tone::Neutral));
-        head_tags.push(ui::tag(cx, format!("v{}", sel.version), Tone::Neutral));
-
-        let guide_head = ui::section_header(
+    let master = col()
+        .key("tools-plugins-left-pane")
+        .child(super::workflows::table_head(
             cx,
-            "tools-guide-head",
-            &format!("{} — Usage Guide", sel.name),
-            head_tags,
-        );
+            "tools-plugins-head",
+            &cols,
+        ))
+        .child(rows);
 
-        let gate_tag = match &app.tools.cmd_gate_preview {
-            Some(PolicyDecision::Allow) => Some(ui::tag(cx, "Gate: Allow", Tone::Success)),
-            Some(PolicyDecision::RequireApproval { .. }) => {
-                Some(ui::tag(cx, "Gate: Approval", Tone::Warning))
-            }
-            Some(PolicyDecision::Deny { .. }) => Some(ui::tag(cx, "Gate: Deny", Tone::Danger)),
-            None => None,
-        };
-
-        let mut quick_examples = wrap_row()
-            .key("tools-guide-examples")
-            .w_full()
-            .pad_xy(tk.inset, space::XS)
-            .gap(space::XS);
-        for (idx, ex) in sel.example_commands.iter().take(4).enumerate() {
-            let ex_cmd = ex.clone();
-            let cut = ex.chars().count() > 42;
-            let short = if cut {
-                format!("{}…", ex.chars().take(42).collect::<String>())
-            } else {
-                ex.clone()
-            };
-            let button = ui::button(cx, &format!("tools-guide-ex-{idx}"), &short, Kind::Ghost)
-                .on_press(move |app, _| {
-                    app.tools.cmd_preview = ex_cmd.clone();
-                    app.tools.cmd_gate_preview = app
-                        .host
-                        .as_ref()
-                        .map(|h| approval_gate::decide_command(&h.store, &ex_cmd));
-                })
-                .build(cx);
-            quick_examples = quick_examples.child(if cut {
-                button.tooltip(ex.clone())
-            } else {
-                button
-            });
-        }
-
-        let cmd_text = app.tools.cmd_preview.clone();
-        let install_cmd = format!(
-            "which {} || echo \"Install {} v{} (Tier {})\"",
-            sel.id, sel.name, sel.version, sel.tier
-        );
-
-        let cmd_bar = col()
-            .key("tools-cmd-preview-box")
-            .shrink(0.0)
-            .w_full()
-            .pad_xy(tk.inset, space::SM)
-            .gap(space::SM)
-            .child(
-                row()
-                    .w_full()
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(role::label(
-                        t,
-                        "Command preview (gated before terminal paste)",
-                    ))
-                    .child(el().grow(1.0))
-                    .children(gate_tag),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(
-                        ui::field(
-                            cx,
-                            "tools-cmd-preview",
-                            "Command preview",
-                            cmd_text.as_str(),
-                        )
-                        .placeholder("Command to check and paste into Terminal…")
-                        .on_change(|app, _, v| {
-                            app.tools.cmd_gate_preview = app
-                                .host
-                                .as_ref()
-                                .map(|h| approval_gate::decide_command(&h.store, &v));
-                            app.tools.cmd_preview = v;
-                        })
-                        .build(cx)
-                        .grow(1.0)
-                        .min_w(0.0),
-                    )
-                    .child(
-                        ui::button(cx, "tools-cmd-install", "Install Cmd", Kind::Quiet)
-                            .on_press(move |app, act| {
-                                app.tools.cmd_preview = install_cmd.clone();
-                                terminal::paste_command(app, act, &install_cmd);
-                            })
-                            .build(cx),
-                    )
-                    .child(
-                        ui::button(cx, "tools-cmd-paste", "Paste to Terminal", Kind::Primary)
-                            .disabled(cmd_text.trim().is_empty())
-                            .on_press(move |app, act| {
-                                if let Some(host) = &app.host {
-                                    let decision = approval_gate::gate_command(
-                                        &host.store,
-                                        &cmd_text,
-                                        "operator",
-                                    );
-                                    app.tools.cmd_gate_preview = Some(decision.clone());
-                                    if let PolicyDecision::Deny { reason } = decision {
-                                        app.toast(
-                                            Tone::Danger,
-                                            format!("Command blocked by gate: {reason}"),
-                                        );
-                                        return;
-                                    }
-                                }
-                                terminal::paste_command(app, act, &cmd_text);
-                            })
-                            .build(cx),
-                    ),
-            );
-
-        let guide_scroll = col()
-            .key("tools-guide-body")
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .scroll_y()
-            .pad_xy(tk.inset, tk.block)
-            .child(app.tools.guide_md.view(cx));
-
-        let right = col()
-            .key("tools-plugins-right")
-            .child(guide_head)
-            .child(guide_scroll)
-            .children((!sel.example_commands.is_empty()).then(|| ui::divider(t)))
-            .children((!sel.example_commands.is_empty()).then_some(quick_examples))
-            .child(ui::divider(t))
-            .child(cmd_bar);
-        if size == Size::Compact {
-            right.grow(1.0).h(0.0).w_full()
-        } else {
-            right.grow(0.56).w(0.0).min_w(0.0).h_full()
-        }
-    } else {
-        let right = col()
-            .key("tools-plugins-right")
-            .child(ui::empty_state(
-                cx,
-                "tools-guide-empty",
-                "Select a plugin",
-                Some("Choose a tool from the registry to inspect its beginner guide and paste gated commands into Terminal."),
-                None,
-            ));
-        if size == Size::Compact {
-            right.grow(1.0).h(0.0).w_full()
-        } else {
-            right.grow(0.56).w(0.0).min_w(0.0).h_full()
-        }
-    };
-
-    let split = if size == Size::Compact {
-        col()
-            .key("tools-plugins-split")
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .child(list_pane)
-            .child(ui::divider(t))
-            .child(right_pane)
-    } else {
-        row()
-            .key("tools-plugins-split")
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .child(list_pane)
-            .child(ui::vdivider(t))
-            .child(right_pane)
+    let detail = match selected {
+        Some(sel) => view_plugin_guide(app, cx, size, sel),
+        None => ui::empty_state(
+            cx,
+            "tools-guide-empty",
+            "No plugin chosen",
+            Some("Choose a plugin to read its guide and paste a checked command into Terminal."),
+            None,
+        ),
     };
 
     col()
@@ -2228,269 +2097,614 @@ fn view_plugins(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .w_full()
-        .child(filter_bar)
+        .child(bar)
         .child(ui::divider(t))
-        .child(split)
+        .child(
+            split
+                .build(cx, master, detail, |s| {
+                    s.tools.splits.at("tools-plugins-split")
+                })
+                .grow(1.0)
+                .h(0.0),
+        )
 }
 
-// ---- Sub-tab 2: Custom Tools -------------------------------------------------------------
+/// A list beside its detail under a sub-tab's toolbar, the divider kept in the pane's state.
+fn master_split(app: &App, cx: &Cx, key: &'static str, size: Size, width: f32) -> ui::Split {
+    ui::split(
+        key,
+        "Drag to resize",
+        &app.tools.splits.get(key),
+        (width, app.below_toolbar(cx, Pane::Tools)),
+    )
+    .master(size)
+}
 
-fn view_custom_tools(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    chars.next().map_or_else(String::new, |c| {
+        c.to_uppercase().collect::<String>() + chars.as_str()
+    })
+}
+
+fn view_plugin_guide(app: &App, cx: &Cx, size: Size, sel: &LoadedPlugin) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let is_http = app.tools.custom_kind() == "http";
+    let st = &app.tools;
+    let value = |s: String| super::workflows::value(t, s);
 
-    let kind_select = ui::select("tools-ct-kind", "Kind")
-        .options(["HTTP", "Command"])
-        .selected(Some(app.tools.ct_kind_idx))
-        .open(app.tools.open_menu == Some(OpenMenu::CustomKind))
-        .on_open(|app, open| {
-            app.tools.open_menu = open.then_some(OpenMenu::CustomKind);
-        })
-        .on_choose(|app, idx| {
-            app.tools.ct_kind_idx = idx;
-            app.tools.ct_dry_run = None;
-        })
-        .max_w(130.0)
-        .build(cx);
+    let mut facts = vec![
+        form::row(
+            cx,
+            "tools-guide-suite",
+            size,
+            "Suite",
+            "",
+            value(sel.suite.clone()),
+        ),
+        form::row(
+            cx,
+            "tools-guide-version",
+            size,
+            "Version",
+            "",
+            ui::text::figure(t, sel.version.clone()),
+        ),
+        form::row(
+            cx,
+            "tools-guide-tier",
+            size,
+            "Tier",
+            "",
+            ui::text::figure(t, sel.tier.to_string()),
+        ),
+        form::row(
+            cx,
+            "tools-guide-risk",
+            size,
+            "Risk",
+            "",
+            value(capitalize(sel.risk_label()))
+                .color(super::workflows::tone_ink(t, sel.risk_tone())),
+        ),
+        form::row(
+            cx,
+            "tools-guide-path",
+            size,
+            "On PATH",
+            "",
+            if sel.installed_on_path {
+                value("Installed".to_string()).color(t.colors.success)
+            } else {
+                value(format!("Missing: put {} on PATH, then Refresh", sel.id))
+                    .color(t.colors.text_muted)
+            },
+        ),
+    ];
+    if sel.is_offline_static() || sel.ephemeral_supported {
+        let mut traits = Vec::new();
+        if sel.is_offline_static() {
+            traits.push("Offline, static only");
+        }
+        if sel.ephemeral_supported {
+            traits.push("Runs ephemeral");
+        }
+        facts.push(form::row(
+            cx,
+            "tools-guide-traits",
+            size,
+            "Runs",
+            "",
+            value(traits.join(", ")),
+        ));
+    }
+    if !sel.capabilities.is_empty() {
+        facts.push(form::row(
+            cx,
+            "tools-guide-caps",
+            size,
+            "Capabilities",
+            "",
+            value(sel.capabilities.join(", ")),
+        ));
+    }
 
-    let method_select = ui::select("tools-ct-method", "Method")
-        .options(HTTP_METHODS)
-        .selected(Some(app.tools.ct_method_idx))
-        .open(app.tools.open_menu == Some(OpenMenu::HttpMethod))
-        .on_open(|app, open| {
-            app.tools.open_menu = open.then_some(OpenMenu::HttpMethod);
-        })
-        .on_choose(|app, idx| app.tools.ct_method_idx = idx)
-        .max_w(110.0)
-        .build(cx);
-
-    let header = ui::section_header(
-        cx,
-        "tools-ct-head",
-        "Custom Tool Builder",
-        [
-            ui::button(cx, "tools-ct-new", "New", Kind::Ghost)
-                .on_press(|app, _| app.tools.reset_custom_tool_editor())
-                .build(cx),
-            ui::button(cx, "tools-ct-dryrun", "Dry Run", Kind::Quiet)
-                .on_press(|app, _| run_custom_tool_dry_run(app))
-                .build(cx),
-            ui::button(
-                cx,
-                "tools-ct-exec",
-                if app.tools.ct_exec_busy {
-                    "Running…"
-                } else {
-                    "Execute"
-                },
-                Kind::Quiet,
-            )
-            .icon(Builtin::Play)
-            .disabled(app.tools.ct_exec_busy)
-            .on_press(|app, _| execute_custom_tool_action(app, false))
-            .build(cx),
-            ui::button(cx, "tools-ct-save", "Save", Kind::Primary)
-                .on_press(|app, _| save_custom_tool(app))
-                .build(cx),
-        ],
-    );
-
-    let form_row_1 = if size == Size::Compact {
-        col()
-            .w_full()
-            .gap(space::SM)
-            .child(
-                ui::field(cx, "tools-ct-name", "Name", app.tools.ct_name.as_str())
-                    .placeholder("Tool name")
-                    .on_change(|app, _, v| app.tools.ct_name = v)
-                    .build(cx)
-                    .w_full(),
-            )
-            .child(
-                ui::field(
-                    cx,
-                    "tools-ct-desc",
-                    "Description",
-                    app.tools.ct_description.as_str(),
+    let examples: Vec<El<App>> = sel
+        .example_commands
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(idx, ex)| {
+            let ex_cmd = ex.clone();
+            row()
+                .key(format!("tools-guide-ex-row-{idx}"))
+                .w_full()
+                .pad_xy(0.0, tk.gap)
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    role::data(t, ex.clone())
+                        .tooltip(ex.clone())
+                        .min_w(0.0)
+                        .grow(1.0),
                 )
-                .placeholder("Description (include 'passive' for read-only lock)")
-                .on_change(|app, _, v| app.tools.ct_description = v)
-                .build(cx)
-                .w_full(),
+                .child(
+                    ui::button(cx, &format!("tools-guide-ex-{idx}"), "Use", Kind::Ghost)
+                        .on_press(move |app, _| {
+                            app.tools.cmd_preview = ex_cmd.clone();
+                            app.tools.cmd_gate_preview = app
+                                .host
+                                .as_ref()
+                                .map(|h| approval_gate::decide_command(&h.store, &ex_cmd));
+                        })
+                        .build(cx),
+                )
+        })
+        .collect();
+
+    let body = col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "tools-guide-body", ui::Surface::Island)
+        .pad_xy(tk.inset, tk.inset)
+        .gap(space::XL)
+        .child(
+            col()
+                .w_full()
+                .gap(space::XS)
+                .child(ui::text::title(t, sel.name.as_str()))
+                .child(role::body(t, sel.summary.as_str()).color(t.colors.text_muted)),
+        )
+        .child(form::section(cx, "tools-guide-about", "About", None, facts))
+        .children(
+            (!examples.is_empty())
+                .then(|| form::section(cx, "tools-guide-examples", "Examples", None, examples)),
+        )
+        .child(
+            col()
+                .key("tools-guide-md-section")
+                .w_full()
+                .gap(tk.gap)
+                .child(ui::text::title(t, "Guide"))
+                .child(st.guide_md.view(cx)),
+        );
+
+    let cmd_text = st.cmd_preview.clone();
+    let install_cmd = format!(
+        "which {} || echo \"Install {} v{} (Tier {})\"",
+        sel.id, sel.name, sel.version, sel.tier
+    );
+    let gate = st.cmd_gate_preview.as_ref().map(|d| {
+        let (words, color) = gate_words(t, d);
+        role::label(t, words).color(color).shrink(0.0)
+    });
+    let cmd_bar = row()
+        .key("tools-cmd-preview-box")
+        .shrink(0.0)
+        .w_full()
+        .pad_xy(tk.inset, tk.gap)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            ui::field(
+                cx,
+                "tools-cmd-preview",
+                "Command to paste",
+                cmd_text.as_str(),
             )
+            .placeholder("Command to check and paste into Terminal")
+            .on_change(|app, _, v| {
+                app.tools.cmd_gate_preview = app
+                    .host
+                    .as_ref()
+                    .map(|h| approval_gate::decide_command(&h.store, &v));
+                app.tools.cmd_preview = v;
+            })
+            .build(cx)
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .children(gate)
+        .child(
+            ui::icon_button(
+                cx,
+                "tools-cmd-install",
+                "Paste install check",
+                Builtin::SquareTerminal,
+            )
+            .on_press(move |app, act| {
+                app.tools.cmd_preview = install_cmd.clone();
+                terminal::paste_command(app, act, &install_cmd);
+            })
+            .build(cx)
+            .tooltip("Paste an install check into Terminal"),
+        )
+        .child(
+            ui::button(cx, "tools-cmd-paste", "Paste to Terminal", Kind::Primary)
+                .disabled(cmd_text.trim().is_empty())
+                .on_press(move |app, act| {
+                    if let Some(host) = &app.host {
+                        let decision =
+                            approval_gate::gate_command(&host.store, &cmd_text, "operator");
+                        app.tools.cmd_gate_preview = Some(decision.clone());
+                        if let PolicyDecision::Deny { reason } = decision {
+                            app.toast(Tone::Danger, format!("Command blocked by gate: {reason}"));
+                            return;
+                        }
+                    }
+                    terminal::paste_command(app, act, &cmd_text);
+                })
+                .build(cx),
+        );
+
+    col()
+        .key("tools-plugins-right")
+        .child(body)
+        .child(ui::divider(t))
+        .child(cmd_bar)
+}
+
+// ---- Sub-tab 2: Custom tools -------------------------------------------------------------
+
+fn view_custom_tools(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+    let t = cx.theme();
+    let st = &app.tools;
+    let ink = grid::Ink::of(t);
+    let tk = Tokens::of(t);
+
+    let split = master_split(app, cx, "tools-ct-split", size, width);
+    let list_w = split.layout().first.0;
+    let (kind_w, del_w) = (88.0, tk.control_h + 2.0 * tk.gap);
+    let cols: [super::workflows::Column; 3] = [
+        (
+            "Saved tool",
+            super::workflows::flex_w(list_w, &[kind_w, del_w]),
+            false,
+        ),
+        ("Kind", kind_w, false),
+        ("", del_w, false),
+    ];
+    let mut rows = col()
+        .key("tools-ct-list")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "tools-ct-list-scroll", ui::Surface::Island);
+    if st.custom_tools.is_empty() {
+        rows = rows.child(ui::empty_state(
+            cx,
+            "tools-ct-empty",
+            "No saved tools",
+            Some("Fill in the form and save it to reuse it here."),
+            Some(
+                ui::button(cx, "tools-ct-save-empty", "Save this tool", Kind::Quiet)
+                    .on_press(|app: &mut App, _| save_custom_tool(app))
+                    .build(cx),
+            ),
+        ));
+    }
+    for rec in &st.custom_tools {
+        let chosen = st.ct_selected_id.as_deref() == Some(rec.id.as_str());
+        let rec_click = rec.clone();
+        let rec_del = rec.id.clone();
+        let target = serde_json::from_str::<CustomToolTemplate>(&rec.template_json)
+            .map(|tpl| tpl.target)
+            .unwrap_or_default();
+        let cells = [
+            grid::cell(
+                &ink,
+                0,
+                cols[0].1,
+                Some(
+                    super::workflows::cell_words(t, rec.name.as_str(), ink.strong)
+                        .tooltip(format!("{}\n{target}", rec.name)),
+                ),
+            ),
+            grid::cell(
+                &ink,
+                1,
+                kind_w,
+                Some(super::workflows::cell_words(
+                    t,
+                    if rec.kind.eq_ignore_ascii_case("command") {
+                        "Command"
+                    } else {
+                        "HTTP"
+                    },
+                    ink.body,
+                )),
+            ),
+            grid::cell(
+                &ink,
+                2,
+                del_w,
+                Some(
+                    ui::icon_button(
+                        cx,
+                        &format!("tools-ct-del-{}", rec.id),
+                        &format!("Delete {}", rec.name),
+                        Builtin::Trash,
+                    )
+                    .on_press(move |app, _| delete_custom_tool(app, rec_del.clone()))
+                    .build(cx)
+                    .tooltip("Delete"),
+                ),
+            ),
+        ];
+        rows = rows.child(
+            grid::row_of(&ink, chosen, None, 0.0, cells)
+                .key(format!("tools-ct-row-{}", rec.id))
+                .label(rec.name.clone())
+                .cursor(Cursor::Pointer)
+                .on_press(move |app: &mut App| app.tools.load_custom_tool_into_editor(&rec_click)),
+        );
+    }
+    let master = col()
+        .key("tools-ct-master")
+        .child(super::workflows::table_head(cx, "tools-ct-head", &cols))
+        .child(rows);
+
+    split
+        .build(cx, master, view_custom_tool_editor(app, cx, size), |s| {
+            s.tools.splits.at("tools-ct-split")
+        })
+        .grow(1.0)
+        .h(0.0)
+}
+
+fn view_custom_tool_editor(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.tools;
+    let is_http = st.custom_kind() == "http";
+    let field_w = 280.0;
+
+    let mut tool_rows = vec![
+        form::row(
+            cx,
+            "tools-ct-name-row",
+            size,
+            "Name",
+            "",
+            ui::field(cx, "tools-ct-name", "Name", st.ct_name.as_str())
+                .placeholder("Tool name")
+                .on_change(|app, _, v| app.tools.ct_name = v)
+                .build(cx)
+                .w(field_w),
+        ),
+        form::row(
+            cx,
+            "tools-ct-desc-row",
+            size,
+            "Description",
+            "Say passive to lock it to read-only methods.",
+            ui::field(
+                cx,
+                "tools-ct-desc",
+                "Description",
+                st.ct_description.as_str(),
+            )
+            .placeholder("What it does")
+            .on_change(|app, _, v| app.tools.ct_description = v)
+            .build(cx)
+            .w(field_w),
+        ),
+        form::row(
+            cx,
+            "tools-ct-kind-row",
+            size,
+            "Kind",
+            "",
+            ui::select("tools-ct-kind", "Kind")
+                .options(["HTTP", "Command"])
+                .selected(Some(st.ct_kind_idx))
+                .open(st.open_menu == Some(OpenMenu::CustomKind))
+                .on_open(|app, open| app.tools.open_menu = open.then_some(OpenMenu::CustomKind))
+                .on_choose(|app, idx| {
+                    app.tools.ct_kind_idx = idx;
+                    app.tools.ct_dry_run = None;
+                    app.tools.open_menu = None;
+                })
+                .max_w(160.0)
+                .build(cx),
+        ),
+    ];
+    if is_http {
+        tool_rows.push(form::row(
+            cx,
+            "tools-ct-method-row",
+            size,
+            "Method",
+            "",
+            ui::select("tools-ct-method", "Method")
+                .options(HTTP_METHODS)
+                .selected(Some(st.ct_method_idx))
+                .open(st.open_menu == Some(OpenMenu::HttpMethod))
+                .on_open(|app, open| app.tools.open_menu = open.then_some(OpenMenu::HttpMethod))
+                .on_choose(|app, idx| {
+                    app.tools.ct_method_idx = idx;
+                    app.tools.open_menu = None;
+                })
+                .max_w(160.0)
+                .build(cx),
+        ));
+    }
+    tool_rows.push(form::row(
+        cx,
+        "tools-ct-enabled-row",
+        size,
+        "Enabled",
+        "Agents can call it only while it is on.",
+        Switch::new("tools-ct-enabled", "Enabled")
+            .on(st.ct_enabled)
+            .hide_label()
+            .on_change(|app: &mut App, _, v| app.tools.ct_enabled = v)
+            .build(cx),
+    ));
+
+    let mut template_rows = vec![form::stacked(
+        cx,
+        "tools-ct-target-row",
+        if is_http {
+            "URL template"
+        } else {
+            "Command template"
+        },
+        "Write {{name}} where a parameter goes.",
+        ui::field(
+            cx,
+            "tools-ct-target",
+            "Target template",
+            st.ct_target.as_str(),
+        )
+        .placeholder(if is_http {
+            "http://127.0.0.1:3000/api/invoices/{{id}}"
+        } else {
+            "curl -sI {{url}}"
+        })
+        .on_change(|app, _, v| app.tools.ct_target = v)
+        .build(cx)
+        .w_full(),
+    )];
+    if is_http {
+        template_rows.push(form::stacked(
+            cx,
+            "tools-ct-body-row",
+            "Body template",
+            "Optional.",
+            ui::text_area("tools-ct-body", "Body template", st.ct_body.clone())
+                .placeholder("{\"id\":\"{{id}}\"}")
+                .mono()
+                .on_change(|app: &mut App, _, v| app.tools.ct_body = v)
+                .build(cx),
+        ));
+    }
+    let input_rows = [
+        form::stacked(
+            cx,
+            "tools-ct-params-row",
+            "Parameters",
+            "A JSON object; dry run and execute fill the template with it.",
+            ui::text_area("tools-ct-params", "Parameters JSON", st.ct_params.clone())
+                .placeholder("{\"id\":\"101\"}")
+                .mono()
+                .on_change(|app: &mut App, _, v| app.tools.ct_params = v)
+                .build(cx),
+        ),
+        form::stacked(
+            cx,
+            "tools-ct-schema-row",
+            "Parameter schema",
+            "Optional JSON Schema the parameters must match.",
+            ui::text_area("tools-ct-schema", "JSON Schema", st.ct_schema.clone())
+                .placeholder("{\"type\":\"object\"}")
+                .mono()
+                .on_change(|app: &mut App, _, v| app.tools.ct_schema = v)
+                .build(cx),
+        ),
+        row()
+            .key("tools-ct-save-row")
+            .w_full()
+            .pad_xy(0.0, tk.block)
+            .child(el().grow(1.0))
+            .child(
+                ui::button(cx, "tools-ct-save", "Save tool", Kind::Primary)
+                    .on_press(|app, _| save_custom_tool(app))
+                    .build(cx),
+            ),
+    ];
+
+    let approval = st.ct_pending_approval.as_ref().map(|approval| {
+        col()
+            .key("tools-ct-approval")
+            .w_full()
             .child(
                 row()
                     .w_full()
+                    .pad_xy(tk.inset, tk.gap)
                     .gap(tk.gap)
                     .align(Align::Center)
-                    .child(kind_select)
-                    .children(is_http.then_some(method_select))
                     .child(
-                        Checkbox::new("tools-ct-enabled", "Enabled")
-                            .state(app.tools.ct_enabled)
-                            .on_change(|app: &mut App, _, c| app.tools.ct_enabled = c.is_on())
+                        role::body(
+                            t,
+                            format!(
+                                "Running \"{}\" needs approval: {}",
+                                approval.tool_name, approval.reason
+                            ),
+                        )
+                        .color(t.colors.warning)
+                        .min_w(0.0)
+                        .grow(1.0),
+                    )
+                    .child(
+                        ui::button(cx, "tools-ct-approval-cancel", "Cancel", Kind::Ghost)
+                            .on_press(|app, _| app.tools.ct_pending_approval = None)
                             .build(cx),
-                    ),
-            )
-    } else {
-        row()
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::Center)
-            .child(
-                ui::field(cx, "tools-ct-name", "Name", app.tools.ct_name.as_str())
-                    .placeholder("Tool name")
-                    .on_change(|app, _, v| app.tools.ct_name = v)
-                    .build(cx)
-                    .w(200.0),
-            )
-            .child(kind_select)
-            .children(is_http.then_some(method_select))
-            .child(
-                ui::field(
-                    cx,
-                    "tools-ct-desc",
-                    "Description",
-                    app.tools.ct_description.as_str(),
-                )
-                .placeholder("Description (include 'passive' for read-only lock)")
-                .on_change(|app, _, v| app.tools.ct_description = v)
-                .build(cx)
-                .grow(1.0)
-                .min_w(0.0),
-            )
-            .child(
-                Checkbox::new("tools-ct-enabled", "Enabled")
-                    .state(app.tools.ct_enabled)
-                    .on_change(|app: &mut App, _, c| app.tools.ct_enabled = c.is_on())
-                    .build(cx),
-            )
-    };
-
-    let target_placeholder = if is_http {
-        "http://127.0.0.1:3000/api/invoices/{{id}}"
-    } else {
-        "curl -sI {{url}}"
-    };
-
-    let mut editor = col()
-        .key("tools-ct-editor")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM)
-        .child(form_row_1)
-        .child(
-            ui::field(
-                cx,
-                "tools-ct-target",
-                "Target template",
-                app.tools.ct_target.as_str(),
-            )
-            .placeholder(target_placeholder)
-            .on_change(|app, _, v| app.tools.ct_target = v)
-            .build(cx)
-            .w_full(),
-        )
-        .children(is_http.then(|| {
-            ui::field(
-                cx,
-                "tools-ct-body",
-                "HTTP body template",
-                app.tools.ct_body.as_str(),
-            )
-            .placeholder("Optional request body template (e.g. {\"id\":\"{{id}}\"})")
-            .on_change(|app, _, v| app.tools.ct_body = v)
-            .build(cx)
-            .w_full()
-        }))
-        .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    ui::field(
-                        cx,
-                        "tools-ct-params",
-                        "Parameters JSON",
-                        app.tools.ct_params.as_str(),
                     )
-                    .placeholder("{\"id\":\"101\"}")
-                    .on_change(|app, _, v| app.tools.ct_params = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    ui::field(
-                        cx,
-                        "tools-ct-schema",
-                        "JSON Schema (optional)",
-                        app.tools.ct_schema.as_str(),
-                    )
-                    .placeholder("Optional JSON Schema validation")
-                    .on_change(|app, _, v| app.tools.ct_schema = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                ),
-        );
-
-    if let Some(ref approval) = app.tools.ct_pending_approval {
-        editor = editor.child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    Banner::callout(
-                        "tools-ct-approval-banner",
-                        Tone::Warning,
-                        format!(
-                            "Approval required to run \"{}\": {}",
-                            approval.tool_name, approval.reason
-                        ),
-                    )
-                    .title("Approval gate")
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    ui::button(cx, "tools-ct-approval-cancel", "Cancel", Kind::Ghost)
-                        .on_press(|app, _| app.tools.ct_pending_approval = None)
-                        .build(cx),
-                )
-                .child(
-                    ui::button(cx, "tools-ct-approval-run", "Approve & Run", Kind::Primary)
+                    .child(
+                        ui::button(
+                            cx,
+                            "tools-ct-approval-run",
+                            "Approve and run",
+                            Kind::Primary,
+                        )
                         .on_press(|app, _| execute_custom_tool_action(app, true))
                         .build(cx),
-                ),
-        );
-    }
-
-    if let Some(ref dry) = app.tools.ct_dry_run {
-        let tone = match dry.policy_decision.as_str() {
-            "allow" => Tone::Success,
-            "ask" => Tone::Warning,
-            _ => Tone::Danger,
-        };
-        editor = editor.child(
-            Banner::callout(
-                "tools-ct-dryrun-banner",
-                tone,
-                format!("{} — Rendered: {}", dry.policy_reason, dry.rendered_target),
+                    ),
             )
-            .title(format!(
-                "Policy: {}",
-                dry.policy_decision.to_ascii_uppercase()
-            ))
-            .build(cx),
-        );
-    }
+            .child(ui::divider(t))
+    });
 
-    if let Some(ref res) = app.tools.ct_exec_result {
+    let mut body = col()
+        .key("tools-ct-editor")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "tools-ct-tab", ui::Surface::Island)
+        .pad_xy(tk.inset, tk.inset)
+        .gap(space::XL);
+
+    if let Some(dry) = &st.ct_dry_run {
+        let color = match dry.policy_decision.as_str() {
+            "allow" => t.colors.success,
+            "ask" => t.colors.warning,
+            _ => t.colors.danger,
+        };
+        body = body.child(form::section(
+            cx,
+            "tools-ct-dryrun-result",
+            "Dry run",
+            None,
+            [
+                form::row(
+                    cx,
+                    "tools-ct-dry-policy",
+                    size,
+                    "Policy",
+                    "",
+                    super::workflows::value(t, capitalize(&dry.policy_decision)).color(color),
+                ),
+                form::stacked(
+                    cx,
+                    "tools-ct-dry-reason",
+                    "Reason",
+                    "",
+                    role::body(t, dry.policy_reason.as_str()),
+                ),
+                form::stacked(
+                    cx,
+                    "tools-ct-dry-rendered",
+                    "Rendered",
+                    "",
+                    role::data(t, dry.rendered_target.as_str())
+                        .tooltip(dry.rendered_target.clone()),
+                ),
+            ],
+        ));
+    }
+    if let Some(res) = &st.ct_exec_result {
         let mut out_text = String::new();
         if !res.stdout.is_empty() {
             out_text.push_str(&bound_display_text(&res.stdout));
@@ -2504,29 +2718,31 @@ fn view_custom_tools(app: &App, cx: &Cx, size: Size) -> El<App> {
         if out_text.is_empty() {
             out_text = "(no output)".to_string();
         }
-        editor = editor
-            .child(
+        let status = match res.status_code {
+            Some(code) => format!("HTTP {code}"),
+            None => format!("Exit {}", res.exit_code),
+        };
+        let mut facts = format!("{status}, {} ms", res.duration_ms);
+        if res.truncated {
+            facts.push_str(", truncated");
+        }
+        let version = ui::text_version(&out_text);
+        body = body.child(form::section(
+            cx,
+            "tools-ct-output-section",
+            "Output",
+            None,
+            [
                 row()
+                    .key("tools-ct-output-facts")
                     .w_full()
+                    .pad_xy(0.0, tk.gap)
                     .gap(tk.gap)
                     .align(Align::Center)
-                    .child(role::body_strong(t, format!("Output — {}", res.tool_name)))
-                    .child(ui::tag(
-                        cx,
-                        match res.status_code {
-                            Some(code) => format!("HTTP {code}"),
-                            None => format!("exit {}", res.exit_code),
-                        },
-                        run_tone(res),
-                    ))
-                    .child(ui::tag(
-                        cx,
-                        format!("{} ms", res.duration_ms),
-                        Tone::Neutral,
-                    ))
-                    .children(
-                        res.truncated
-                            .then(|| ui::tag(cx, "truncated", Tone::Warning)),
+                    .child(role::body_strong(t, res.tool_name.as_str()).min_w(0.0))
+                    .child(
+                        ui::text::data(t, facts)
+                            .color(super::workflows::tone_ink(t, run_tone(res))),
                     )
                     .child(el().grow(1.0))
                     .child(
@@ -2534,231 +2750,47 @@ fn view_custom_tools(app: &App, cx: &Cx, size: Size) -> El<App> {
                             .on_press(|app, _| app.tools.ct_exec_result = None)
                             .build(cx),
                     ),
-            )
-            .child(
-                col().w_full().h(180.0).child(ui::code_editor(
-                    cx,
-                    "tools-ct-output",
-                    CodeEditor::new("tools-ct-output-ed", "Execution output", out_text)
-                        .language("text")
-                        .read_only(true),
-                )),
-            );
-    }
-
-    // Saved tools list
-    let mut saved_list = col().key("tools-ct-list").w_full();
-    saved_list = saved_list.child(ui::section_header(
-        cx,
-        "tools-ct-saved-head",
-        "Saved Custom Tools",
-        [ui::tag(
-            cx,
-            format!("{} tools", app.tools.custom_tools.len()),
-            Tone::Neutral,
-        )],
-    ));
-    if app.tools.custom_tools.is_empty() {
-        saved_list = saved_list.child(row().pad_xy(tk.inset, tk.block).child(role::body(
-            t,
-            "No custom tools saved yet. Configure one above and click Save.",
-        )));
-    } else {
-        for rec in &app.tools.custom_tools {
-            let selected = app.tools.ct_selected_id.as_deref() == Some(rec.id.as_str());
-            let rec_click = rec.clone();
-            let rec_del = rec.id.clone();
-            let target_preview = serde_json::from_str::<CustomToolTemplate>(&rec.template_json)
-                .map(|tpl| tpl.target)
-                .unwrap_or_default();
-            let mut row_el = row()
-                .key(format!("tools-ct-row-{}", rec.id))
-                .w_full()
-                .h(tk.row_h + space::SM)
-                .pad_xy(tk.inset, 0.0)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .hover_fill(if selected {
-                    ui::color::selection(t)
-                } else {
-                    ui::color::hover(t)
-                })
-                .on_press(move |app: &mut App| app.tools.load_custom_tool_into_editor(&rec_click))
-                .child(
-                    role::body_strong(t, rec.name.clone())
-                        .tooltip(rec.name.clone())
-                        .min_w(0.0)
-                        .w(180.0),
-                )
-                .child(ui::tag(cx, rec.kind.clone(), Tone::Accent))
-                .child(
-                    role::data_muted(t, target_preview.clone())
-                        .tooltip(target_preview)
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .child(
-                    ui::icon_button(
-                        cx,
-                        &format!("tools-ct-del-{}", rec.id),
-                        &format!("Delete {}", rec.name),
-                        Builtin::Trash,
-                    )
-                    .on_press(move |app, _| delete_custom_tool(app, rec_del.clone()))
+                ui::code_view("tools-ct-output", out_text, version)
+                    .max_height(220.0)
                     .build(cx),
-                );
-            if selected {
-                row_el = row_el.fill(ui::color::selection(t));
-            }
-            saved_list = saved_list.child(row_el).child(ui::divider(t));
-        }
+            ],
+        ));
     }
+    body = body
+        .child(form::section(cx, "tools-ct-tool", "Tool", None, tool_rows))
+        .child(form::section(
+            cx,
+            "tools-ct-template",
+            "Template",
+            None,
+            template_rows,
+        ))
+        .child(form::section(
+            cx,
+            "tools-ct-input",
+            "Run input",
+            None,
+            input_rows,
+        ));
 
-    col()
-        .key("tools-ct-tab")
-        .grow(1.0)
-        .h(0.0)
-        .w_full()
-        .scroll_y()
-        .child(header)
-        .child(editor)
-        .child(ui::divider(t))
-        .child(saved_list)
+    col().key("tools-ct-detail").children(approval).child(body)
 }
 
 // ---- Sub-tab 3: Remote MCP ---------------------------------------------------------------
 
-fn view_remote_mcp(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn view_remote_mcp(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
+    let st = &app.tools;
+    let ink = grid::Ink::of(t);
 
-    let add_bar = col()
-        .key("tools-mcp-add")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM)
-        .child(if size == Size::Compact {
-            col()
-                .w_full()
-                .gap(space::SM)
-                .child(
-                    ui::field(
-                        cx,
-                        "tools-mcp-name",
-                        "Server name",
-                        app.tools.mcp_name.as_str(),
-                    )
-                    .placeholder("Server name")
-                    .on_change(|app, _, v| app.tools.mcp_name = v)
-                    .build(cx)
-                    .w_full(),
-                )
-                .child(
-                    ui::field(
-                        cx,
-                        "tools-mcp-url",
-                        "Endpoint URL",
-                        app.tools.mcp_url.as_str(),
-                    )
-                    .placeholder("https://mcp.example.com/mcp")
-                    .on_change(|app, _, v| app.tools.mcp_url = v)
-                    .build(cx)
-                    .w_full(),
-                )
-        } else {
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    ui::field(
-                        cx,
-                        "tools-mcp-name",
-                        "Server name",
-                        app.tools.mcp_name.as_str(),
-                    )
-                    .placeholder("Server name")
-                    .on_change(|app, _, v| app.tools.mcp_name = v)
-                    .build(cx)
-                    .w(180.0)
-                    .shrink(0.0),
-                )
-                .child(
-                    ui::field(
-                        cx,
-                        "tools-mcp-url",
-                        "Endpoint URL",
-                        app.tools.mcp_url.as_str(),
-                    )
-                    .placeholder("https://mcp.example.com/mcp")
-                    .on_change(|app, _, v| app.tools.mcp_url = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-        })
-        .child({
-            let auth_field = ui::field(
-                cx,
-                "tools-mcp-auth",
-                "Auth header (optional)",
-                app.tools.mcp_auth_header.as_str(),
-            )
-            .placeholder("Optional Authorization header value (e.g. Bearer …)")
-            .on_change(|app, _, v| app.tools.mcp_auth_header = v)
-            .build(cx);
-            let local_cb = Checkbox::new("tools-mcp-local", "Allow local")
-                .state(app.tools.mcp_allow_local)
-                .on_change(|app: &mut App, _, c| app.tools.mcp_allow_local = c.is_on())
-                .build(cx)
-                .shrink(0.0);
-            let add_btn = ui::button(cx, "tools-mcp-add-btn", "Add Server", Kind::Primary)
-                .icon(Builtin::Plus)
-                .disabled(app.tools.mcp_url.trim().is_empty())
-                .on_press(|app, _| add_mcp_server(app))
-                .build(cx)
-                .shrink(0.0);
-            if size == Size::Compact {
-                col()
-                    .w_full()
-                    .gap(space::SM)
-                    .child(auth_field.w_full())
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(tk.gap)
-                            .align(Align::Center)
-                            .child(local_cb)
-                            .child(el().grow(1.0))
-                            .child(add_btn),
-                    )
-            } else {
-                row()
-                    .w_full()
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(auth_field.grow(1.0).min_w(0.0))
-                    .child(local_cb)
-                    .child(add_btn)
-            }
-        });
-
-    // Server list
-    let mut servers_col = col().key("tools-mcp-servers").w_full();
-    servers_col = servers_col.child(ui::section_header(
-        cx,
-        "tools-mcp-servers-head",
-        "Configured Remote MCP Servers",
-        [ui::tag(cx, "SSRF-guarded HTTP/SSE", Tone::Accent)],
-    ));
-
-    if let Some(err) = &app.tools.mcp_load_error {
+    let error = st.mcp_load_error.as_ref().map(|err| {
         // Refresh retries a read that failed for a passing reason; data that will never parse
         // can only be discarded, and that erases it, so it takes a second press.
-        let (words, actions) = if app.tools.mcp_discard_armed {
+        let (words, actions) = if st.mcp_discard_armed {
             (
                 format!(
-                    "{err}\n\nDiscard erases the saved list. The servers in it cannot be recovered here."
+                    "{err} Discard erases the saved list; its servers cannot be recovered here."
                 ),
                 vec![
                     ui::button(cx, "tools-mcp-discard-keep", "Keep", Kind::Quiet)
@@ -2771,473 +2803,701 @@ fn view_remote_mcp(app: &App, cx: &Cx, size: Size) -> El<App> {
             )
         } else {
             (
-                err.clone(),
+                format!("The saved servers could not be read: {err}"),
                 vec![
+                    ui::button(cx, "tools-mcp-retry", "Retry", Kind::Quiet)
+                        .on_press(|app: &mut App, _| refresh_all(app))
+                        .build(cx),
                     ui::button(cx, "tools-mcp-discard", "Discard saved list…", Kind::Quiet)
                         .on_press(|app: &mut App, _| discard_unreadable_mcp_servers(app))
                         .build(cx),
                 ],
             )
         };
-        servers_col = servers_col.child(
-            col().w_full().pad_xy(tk.inset, tk.block).child(
-                Banner::callout("tools-mcp-load-err", Tone::Danger, words)
-                    .title("Saved Remote MCP servers could not be read")
-                    .child(row().gap(space::SM).align(Align::Center).children(actions))
-                    .build(cx),
-            ),
-        );
-    } else if app.tools.mcp_servers.is_empty() {
-        servers_col = servers_col.child(ui::empty_state(
-            cx,
-            "tools-mcp-empty",
-            "No remote MCP servers",
-            Some("Add a Streamable-HTTP or SSE MCP server endpoint above. Requests are scope-validated with dial-time SSRF protection."),
-            None,
-        ));
-    } else {
-        for srv in &app.tools.mcp_servers {
-            let selected = app.tools.mcp_selected_id.as_deref() == Some(srv.id.as_str());
-            let probe = app.tools.mcp_probes.get(&srv.id);
-            let status_tag = match probe {
-                Some(p) => ui::tag(
-                    cx,
-                    format!("{} · {} tools", p.protocol, p.tools.len()),
-                    Tone::Success,
-                ),
-                None => ui::tag(cx, "Not probed", Tone::Neutral),
-            };
-            let id_sel = srv.id.clone();
-            let srv_probe = srv.clone();
-            let id_del = srv.id.clone();
-
-            let mut row_el = row()
-                .key(format!("tools-mcp-row-{}", srv.id))
-                .w_full()
-                .h(tk.row_h + space::SM)
-                .pad_xy(tk.inset, 0.0)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .hover_fill(if selected {
-                    ui::color::selection(t)
-                } else {
-                    ui::color::hover(t)
-                })
-                .on_press(move |app: &mut App| app.tools.mcp_selected_id = Some(id_sel.clone()))
-                .child(
-                    role::body_strong(t, srv.name.clone())
-                        .tooltip(srv.name.clone())
-                        .min_w(0.0)
-                        .w(150.0),
-                )
-                .child(
-                    role::data_muted(t, srv.endpoint_url.clone())
-                        .tooltip(srv.endpoint_url.clone())
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .child(status_tag)
-                .child(
-                    ui::button(
-                        cx,
-                        &format!("tools-mcp-probe-{}", srv.id),
-                        "Probe",
-                        Kind::Quiet,
-                    )
-                    .disabled(app.tools.mcp_probe_busy)
-                    .on_press(move |app, _| probe_mcp_server(app, srv_probe.clone()))
-                    .build(cx),
-                )
-                .child(
-                    ui::icon_button(
-                        cx,
-                        &format!("tools-mcp-del-{}", srv.id),
-                        &format!("Remove {}", srv.name),
-                        Builtin::Trash,
-                    )
-                    .on_press(move |app, _| remove_mcp_server(app, id_del.clone()))
-                    .build(cx),
-                );
-            if selected {
-                row_el = row_el.fill(ui::color::selection(t));
-            }
-            servers_col = servers_col.child(row_el).child(ui::divider(t));
-        }
-    }
-
-    // Selected server tool invocation section
-    let active_probe = app
-        .tools
-        .mcp_selected_id
-        .as_deref()
-        .and_then(|id| app.tools.mcp_probes.get(id));
-
-    let discovered_names: Vec<String> = active_probe
-        .map(|p| p.tools.iter().map(|tool| tool.name.clone()).collect())
-        .unwrap_or_default();
-
-    let tool_picker = (!discovered_names.is_empty()).then(|| {
-        let current_idx = discovered_names
-            .iter()
-            .position(|n| n == app.tools.mcp_call_tool_name.trim());
-        let names_for_cb = discovered_names.clone();
-        ui::select("tools-mcp-tool-pick", "Discovered tools")
-            .options(discovered_names)
-            .selected(current_idx)
-            .open(app.tools.open_menu == Some(OpenMenu::McpTool))
-            .on_open(|app, open| {
-                app.tools.open_menu = open.then_some(OpenMenu::McpTool);
-            })
-            .on_choose(move |app, idx| {
-                if let Some(name) = names_for_cb.get(idx) {
-                    app.tools.mcp_call_tool_name = name.clone();
-                }
-            })
-            .max_w(200.0)
-            .build(cx)
-    });
-
-    let tool_name_field = ui::field(
-        cx,
-        "tools-mcp-tool-name",
-        "Tool name",
-        app.tools.mcp_call_tool_name.as_str(),
-    )
-    .placeholder("Tool name (lookup_cve)")
-    .on_change(|app, _, v| app.tools.mcp_call_tool_name = v)
-    .build(cx);
-    let tool_args_field = ui::field(
-        cx,
-        "tools-mcp-tool-args",
-        "JSON arguments",
-        app.tools.mcp_call_args.as_str(),
-    )
-    .placeholder("{\"id\":\"CVE-2025-0001\"}")
-    .on_change(|app, _, v| app.tools.mcp_call_args = v)
-    .build(cx);
-    let call_tool_btn = ui::button(
-        cx,
-        "tools-mcp-call-btn",
-        if app.tools.mcp_call_busy {
-            "Calling…"
-        } else {
-            "Call Tool"
-        },
-        Kind::Quiet,
-    )
-    .disabled(
-        app.tools.mcp_call_busy
-            || app.tools.mcp_servers.is_empty()
-            || app.tools.mcp_call_tool_name.trim().is_empty(),
-    )
-    .on_press(|app, _| call_selected_mcp_tool(app))
-    .build(cx)
-    .shrink(0.0);
-
-    let invoke_controls = if size == Size::Compact {
         col()
+            .key("tools-mcp-load-err")
             .w_full()
-            .gap(space::SM)
-            .children(tool_picker)
-            .child(tool_name_field.w_full())
             .child(
                 row()
                     .w_full()
+                    .pad_xy(tk.inset, tk.gap)
                     .gap(tk.gap)
                     .align(Align::Center)
-                    .child(tool_args_field.grow(1.0).min_w(0.0))
-                    .child(call_tool_btn),
+                    .child(
+                        role::body(t, words)
+                            .color(t.colors.danger)
+                            .min_w(0.0)
+                            .grow(1.0),
+                    )
+                    .children(actions),
             )
-    } else {
-        row()
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::Center)
-            .children(tool_picker)
-            .child(tool_name_field.w(210.0).shrink(0.0))
-            .child(tool_args_field.grow(1.0).min_w(0.0))
-            .child(call_tool_btn)
-    };
+            .child(ui::divider(t))
+    });
 
-    let mut invoke_col = col()
-        .key("tools-mcp-invoke")
+    let split = master_split(app, cx, "tools-mcp-split", size, width);
+    let list_w = split.layout().first.0;
+    let (tools_w, act_w) = (64.0, 2.0 * tk.control_h + 3.0 * tk.gap);
+    let cols: [super::workflows::Column; 3] = [
+        (
+            "Server",
+            super::workflows::flex_w(list_w, &[tools_w, act_w]),
+            false,
+        ),
+        ("Tools", tools_w, true),
+        ("", act_w, false),
+    ];
+    let mut rows = col()
+        .key("tools-mcp-servers")
         .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM)
-        .child(invoke_controls);
-
-    if let Some(probe) = active_probe {
-        let mut warnings = Vec::new();
-        for tool in &probe.tools {
-            for w in &tool.security_warnings {
-                warnings.push(format!("{}: {w}", tool.name));
-            }
-        }
-        if !warnings.is_empty() {
-            invoke_col = invoke_col.child(
-                Banner::callout("tools-mcp-warnings", Tone::Warning, warnings.join(" · "))
-                    .title("MCP tool screening warnings")
-                    .build(cx),
-            );
-        }
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "tools-mcp-list", ui::Surface::Island);
+    if st.mcp_servers.is_empty() && st.mcp_load_error.is_none() {
+        rows = rows.child(note_line(
+            cx,
+            "tools-mcp-empty",
+            "No servers yet. Add one with the form beside this list.",
+            t.colors.text_muted,
+        ));
     }
-
-    if let Some(ref output) = app.tools.mcp_call_output {
-        invoke_col = invoke_col.child(
-            col().w_full().h(220.0).child(ui::code_editor(
-                cx,
-                "tools-mcp-output",
-                CodeEditor::new("tools-mcp-output-ed", "MCP Tool Output", output.as_str())
-                    .language("json")
-                    .read_only(true),
-            )),
+    for srv in &st.mcp_servers {
+        let chosen = !st.mcp_adding && st.mcp_selected_id.as_deref() == Some(srv.id.as_str());
+        let probe = st.mcp_probes.get(&srv.id);
+        let (id_sel, srv_probe, id_del) = (srv.id.clone(), srv.clone(), srv.id.clone());
+        let cells = [
+            grid::cell(
+                &ink,
+                0,
+                cols[0].1,
+                Some(
+                    super::workflows::cell_words(t, srv.name.as_str(), ink.strong)
+                        .tooltip(format!("{}\n{}", srv.name, srv.endpoint_url)),
+                ),
+            ),
+            grid::cell(
+                &ink,
+                1,
+                tools_w,
+                Some(
+                    grid::data(
+                        &ink,
+                        probe.map_or_else(|| "—".to_string(), |p| p.tools.len().to_string()),
+                        if probe.is_some() { ink.body } else { ink.muted },
+                    )
+                    .text_align(TextAlign::End),
+                ),
+            ),
+            grid::cell(
+                &ink,
+                2,
+                act_w,
+                Some(
+                    row()
+                        .gap(tk.gap)
+                        .child(
+                            ui::icon_button(
+                                cx,
+                                &format!("tools-mcp-probe-{}", srv.id),
+                                &format!("Probe {}", srv.name),
+                                Builtin::Zap,
+                            )
+                            .disabled(st.mcp_probe_busy)
+                            .on_press(move |app, _| probe_mcp_server(app, srv_probe.clone()))
+                            .build(cx)
+                            .tooltip("Probe: list its tools"),
+                        )
+                        .child(
+                            ui::icon_button(
+                                cx,
+                                &format!("tools-mcp-del-{}", srv.id),
+                                &format!("Remove {}", srv.name),
+                                Builtin::Trash,
+                            )
+                            .on_press(move |app, _| remove_mcp_server(app, id_del.clone()))
+                            .build(cx)
+                            .tooltip("Remove"),
+                        ),
+                ),
+            ),
+        ];
+        rows = rows.child(
+            grid::row_of(&ink, chosen, None, 0.0, cells)
+                .key(format!("tools-mcp-row-{}", srv.id))
+                .label(srv.name.clone())
+                .cursor(Cursor::Pointer)
+                .on_press(move |app: &mut App| {
+                    app.tools.mcp_selected_id = Some(id_sel.clone());
+                    app.tools.mcp_adding = false;
+                }),
         );
     }
+    let master = col()
+        .key("tools-mcp-master")
+        .child(super::workflows::table_head(cx, "tools-mcp-head", &cols))
+        .child(rows);
+
+    let selected = st
+        .mcp_selected_id
+        .as_deref()
+        .and_then(|id| st.mcp_servers.iter().find(|s| s.id == id));
+    let detail = match selected {
+        Some(srv) if !st.mcp_adding => view_mcp_server(app, cx, size, srv),
+        _ => view_mcp_add(app, cx, size),
+    };
 
     col()
         .key("tools-mcp-tab")
         .grow(1.0)
         .h(0.0)
         .w_full()
-        .scroll_y()
-        .child(add_bar)
-        .child(ui::divider(t))
-        .child(servers_col)
-        .child(ui::section_header(
-            cx,
-            "tools-mcp-call-head",
-            "Invoke Remote MCP Tool",
-            [],
-        ))
-        .child(invoke_col)
+        .children(error)
+        .child(
+            split
+                .build(cx, master, detail, |s| s.tools.splits.at("tools-mcp-split"))
+                .grow(1.0)
+                .h(0.0),
+        )
 }
 
-// ---- Sub-tab 4: Practice Labs ------------------------------------------------------------
-
-fn view_practice_labs(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn view_mcp_add(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let running_url = app.tools.lab_running_url.clone();
-
-    let header = ui::section_header(
-        cx,
-        "tools-labs-head",
-        "Local Practice Labs (127.0.0.1 Loopback Only)",
-        [if running_url.is_some() {
-            ui::button(
-                cx,
-                "tools-lab-stop",
-                if app.tools.lab_busy {
-                    "Stopping…"
-                } else {
-                    "Stop Lab"
-                },
-                Kind::Danger,
-            )
-            .disabled(app.tools.lab_busy)
-            .on_press(|app, _| stop_lab_action(app))
-            .build(cx)
-        } else {
-            ui::button(
-                cx,
-                "tools-lab-start",
-                if app.tools.lab_busy {
-                    "Starting…"
-                } else {
-                    "Start Practice Lab"
-                },
-                Kind::Primary,
-            )
-            .icon(Builtin::Play)
-            .disabled(app.tools.lab_busy || app.host.is_none())
-            .on_press(|app, _| start_lab_action(app))
-            .build(cx)
-        }],
-    );
-
-    let mut content = col()
-        .key("tools-labs-content")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
-
-    if let Some(ref url) = running_url {
-        let url_copy = url.clone();
-        let url_open = url.clone();
-        let scope_note = app.tools.lab_scope_host.as_deref().unwrap_or("127.0.0.1");
-        let vault_note = if app.tools.lab_vault_seeded {
-            "Vault roles seeded: user_a (alice), user_b (bob)."
-        } else {
-            "Loopback scope enabled."
-        };
-        content = content
-            .child(
-                Banner::callout(
-                    "tools-lab-running-banner",
-                    Tone::Success,
-                    format!("Listening on {url} (scope host: {scope_note}). {vault_note}"),
-                )
-                .title("Practice Lab Active")
-                .build(cx),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(
-                        role::data(t, url.clone())
-                            .tooltip(url.clone())
-                            .min_w(0.0)
-                            .grow(1.0),
-                    )
-                    .child(
-                        ui::button(cx, "tools-lab-copy-url", "Copy URL", Kind::Quiet)
-                            .icon(Builtin::Copy)
-                            .on_press(move |app, act| {
-                                act.copy(url_copy.clone());
-                                app.toast(Tone::Neutral, "Copied Practice Lab URL.");
-                            })
-                            .build(cx),
-                    )
-                    .child(
-                        ui::button(cx, "tools-lab-open-url", "Open URL", Kind::Quiet)
-                            .icon(Builtin::ExternalLink)
-                            .on_press(move |_app, act| {
-                                act.open_url(url_open.clone());
-                            })
-                            .build(cx),
-                    ),
-            );
-    } else {
-        content = content.child(
-            Banner::callout(
-                "tools-lab-idle-banner",
-                Tone::Accent,
-                "Starts an in-process vulnerable HTTP target strictly bound to 127.0.0.1 (zero Docker required), adds its loopback host to Scope, and seeds demo vault roles (user_a, user_b).",
-            )
-            .title("Safe Legal Practice Environment")
-            .build(cx),
-        );
-    }
-
-    for lab in STARTER_LABS {
-        let full_endpoint = running_url
-            .as_ref()
-            .map(|base| format!("{base}{}", lab.starter_endpoint));
-        let endpoint_display = full_endpoint
-            .clone()
-            .unwrap_or_else(|| lab.starter_endpoint.to_string());
-        let curl_cmd = match &full_endpoint {
-            Some(url) if lab.id == "lab-01-idor" => {
-                format!("curl -s -H \"Authorization: Bearer demo-token-alice\" \"{url}\"")
-            }
-            Some(url) => format!("curl -s \"{url}\""),
-            None => format!("curl -s \"http://127.0.0.1:PORT{}\"", lab.starter_endpoint),
-        };
-
-        let copy_ep = endpoint_display.clone();
-        let open_ep = full_endpoint.clone();
-        let actions = row()
-            .gap(space::SM)
-            .align(Align::Center)
-            .child(
-                ui::button(
-                    cx,
-                    &format!("tools-lab-copy-{}", lab.id),
-                    "Copy URL",
-                    Kind::Ghost,
-                )
-                .disabled(full_endpoint.is_none())
-                .on_press(move |app, act| {
-                    act.copy(copy_ep.clone());
-                    app.toast(Tone::Neutral, "Copied lab endpoint URL.");
-                })
-                .build(cx),
-            )
-            .children(open_ep.map(|u| {
-                ui::button(
-                    cx,
-                    &format!("tools-lab-open-{}", lab.id),
-                    "Open",
-                    Kind::Ghost,
-                )
-                .on_press(move |_, act| act.open_url(u.clone()))
+    let st = &app.tools;
+    let rows = [
+        form::row(
+            cx,
+            "tools-mcp-name-row",
+            size,
+            "Name",
+            "",
+            ui::field(cx, "tools-mcp-name", "Server name", st.mcp_name.as_str())
+                .placeholder("Server name")
+                .on_change(|app, _, v| app.tools.mcp_name = v)
                 .build(cx)
+                .w(280.0),
+        ),
+        form::row(
+            cx,
+            "tools-mcp-url-row",
+            size,
+            "Endpoint",
+            "Streamable HTTP or SSE.",
+            ui::field(cx, "tools-mcp-url", "Endpoint URL", st.mcp_url.as_str())
+                .placeholder("https://mcp.example.com/mcp")
+                .on_change(|app, _, v| app.tools.mcp_url = v)
+                .build(cx)
+                .w(280.0),
+        ),
+        form::row(
+            cx,
+            "tools-mcp-auth-row",
+            size,
+            "Authorization",
+            "Optional header value.",
+            ui::field(
+                cx,
+                "tools-mcp-auth",
+                "Authorization header",
+                st.mcp_auth_header.as_str(),
+            )
+            .placeholder("Bearer …")
+            .on_change(|app, _, v| app.tools.mcp_auth_header = v)
+            .build(cx)
+            .w(280.0),
+        ),
+        form::row(
+            cx,
+            "tools-mcp-local-row",
+            size,
+            "Allow local",
+            "Let it reach loopback and private addresses.",
+            Switch::new("tools-mcp-local", "Allow local")
+                .on(st.mcp_allow_local)
+                .hide_label()
+                .on_change(|app: &mut App, _, v| app.tools.mcp_allow_local = v)
+                .build(cx),
+        ),
+        row()
+            .key("tools-mcp-add-actions")
+            .w_full()
+            .pad_xy(0.0, tk.block)
+            .gap(tk.gap)
+            .child(el().grow(1.0))
+            .children((st.mcp_adding && !st.mcp_servers.is_empty()).then(|| {
+                ui::button(cx, "tools-mcp-add-cancel", "Cancel", Kind::Quiet)
+                    .on_press(|app: &mut App, _| app.tools.mcp_adding = false)
+                    .build(cx)
             }))
             .child(
-                ui::button(
-                    cx,
-                    &format!("tools-lab-curl-{}", lab.id),
-                    "Paste curl",
-                    Kind::Quiet,
-                )
-                .disabled(full_endpoint.is_none())
-                .on_press(move |app, act| {
-                    terminal::paste_command(app, act, &curl_cmd);
-                })
-                .build(cx),
-            );
+                ui::button(cx, "tools-mcp-add-btn", "Add server", Kind::Primary)
+                    .disabled(st.mcp_url.trim().is_empty())
+                    .on_press(|app, _| {
+                        add_mcp_server(app);
+                        app.tools.mcp_adding = false;
+                    })
+                    .build(cx),
+            ),
+    ];
+    col()
+        .key("tools-mcp-add")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "tools-mcp-add-scroll", ui::Surface::Island)
+        .pad_xy(tk.inset, tk.inset)
+        .child(form::section(
+            cx,
+            "tools-mcp-add-section",
+            "Add server",
+            Some("Requests stay in scope, with SSRF checks when the connection opens."),
+            rows,
+        ))
+}
 
-        let card_head = if size == Size::Compact {
-            col()
-                .w_full()
-                .gap(space::XS)
-                .child(role::body_strong(t, lab.title).tooltip(lab.title))
-                .child(
-                    row()
-                        .gap(space::SM)
-                        .child(ui::tag(cx, lab.vuln_class, Tone::Warning))
-                        .child(ui::tag(cx, lab.difficulty, Tone::Accent)),
-                )
-        } else {
+fn view_mcp_server(app: &App, cx: &Cx, size: Size, srv: &RemoteMcpServerConfig) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.tools;
+    let probe = st.mcp_probes.get(&srv.id);
+    let srv_probe = srv.clone();
+
+    let facts = [
+        form::stacked(
+            cx,
+            "tools-mcp-endpoint",
+            "Endpoint",
+            "",
+            role::data(t, srv.endpoint_url.as_str()).tooltip(srv.endpoint_url.clone()),
+        ),
+        form::row(
+            cx,
+            "tools-mcp-protocol",
+            size,
+            "Protocol",
+            "",
+            super::workflows::value(
+                t,
+                probe.map_or_else(|| "Not probed".to_string(), |p| p.protocol.clone()),
+            ),
+        ),
+    ];
+
+    let tool_rows: Vec<El<App>> = match probe {
+        None => vec![
             row()
+                .key("tools-mcp-unprobed")
                 .w_full()
+                .pad_xy(0.0, tk.gap)
                 .gap(tk.gap)
                 .align(Align::Center)
                 .child(
-                    role::body_strong(t, lab.title)
-                        .tooltip(lab.title)
-                        .min_w(0.0)
+                    role::body(t, "Probe the server to list its tools.")
+                        .color(t.colors.text_muted)
                         .grow(1.0),
                 )
-                .child(ui::tag(cx, lab.vuln_class, Tone::Warning))
-                .child(ui::tag(cx, lab.difficulty, Tone::Accent))
-        };
-
-        content = content
-            .child(
+                .child(
+                    ui::button(cx, "tools-mcp-probe-now", "Probe", Kind::Quiet)
+                        .disabled(st.mcp_probe_busy)
+                        .on_press(move |app, _| probe_mcp_server(app, srv_probe.clone()))
+                        .build(cx),
+                ),
+        ],
+        Some(p) if p.tools.is_empty() => {
+            vec![role::body(t, "The server lists no tools.").color(t.colors.text_muted)]
+        }
+        Some(p) => p
+            .tools
+            .iter()
+            .enumerate()
+            .map(|(i, tool)| {
+                let name = tool.name.clone();
                 col()
-                    .key(format!("tools-lab-card-{}", lab.id))
+                    .key(format!("tools-mcp-tool-{i}"))
                     .w_full()
-                    .gap(space::XS)
-                    .child(card_head)
-                    .child(role::body(t, lab.goal))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(tk.gap)
-                            .align(Align::Center)
-                            .child(
-                                role::data_muted(t, endpoint_display.clone())
-                                    .tooltip(endpoint_display)
-                                    .min_w(0.0)
-                                    .grow(1.0),
-                            )
-                            .child(actions),
-                    ),
-            )
-            .child(ui::divider(t));
+                    .pad_xy(0.0, tk.gap)
+                    .gap(space::XXS)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |app: &mut App| app.tools.mcp_call_tool_name = name.clone())
+                    .child(role::data(t, tool.name.as_str()).color(t.colors.text_strong))
+                    .children(
+                        tool.security_warnings
+                            .iter()
+                            .map(|w| role::body(t, w.as_str()).color(t.colors.warning).min_w(0.0)),
+                    )
+            })
+            .collect(),
+    };
+
+    let mut call_rows = vec![form::row(
+        cx,
+        "tools-mcp-tool-name-row",
+        size,
+        "Tool",
+        "",
+        ui::field(
+            cx,
+            "tools-mcp-tool-name",
+            "Tool name",
+            st.mcp_call_tool_name.as_str(),
+        )
+        .placeholder("lookup_cve")
+        .on_change(|app, _, v| app.tools.mcp_call_tool_name = v)
+        .build(cx)
+        .w(240.0),
+    )];
+    let names: Vec<String> = probe
+        .map(|p| p.tools.iter().map(|tool| tool.name.clone()).collect())
+        .unwrap_or_default();
+    if !names.is_empty() {
+        let current = names.iter().position(|n| n == st.mcp_call_tool_name.trim());
+        let names_cb = names.clone();
+        call_rows.push(form::row(
+            cx,
+            "tools-mcp-tool-pick-row",
+            size,
+            "Discovered",
+            "",
+            ui::select("tools-mcp-tool-pick", "Discovered tools")
+                .options(names)
+                .selected(current)
+                .open(st.open_menu == Some(OpenMenu::McpTool))
+                .on_open(|app, open| app.tools.open_menu = open.then_some(OpenMenu::McpTool))
+                .on_choose(move |app, idx| {
+                    if let Some(name) = names_cb.get(idx) {
+                        app.tools.mcp_call_tool_name = name.clone();
+                    }
+                    app.tools.open_menu = None;
+                })
+                .max_w(240.0)
+                .build(cx),
+        ));
+    }
+    call_rows.push(form::stacked(
+        cx,
+        "tools-mcp-tool-args-row",
+        "Arguments",
+        "A JSON object.",
+        ui::text_area(
+            "tools-mcp-tool-args",
+            "JSON arguments",
+            st.mcp_call_args.clone(),
+        )
+        .placeholder("{\"id\":\"CVE-2025-0001\"}")
+        .mono()
+        .on_change(|app: &mut App, _, v| app.tools.mcp_call_args = v)
+        .build(cx),
+    ));
+    call_rows.push(
+        row()
+            .key("tools-mcp-call-actions")
+            .w_full()
+            .pad_xy(0.0, tk.block)
+            .child(el().grow(1.0))
+            .child(
+                ui::button(
+                    cx,
+                    "tools-mcp-call-btn",
+                    if st.mcp_call_busy {
+                        "Calling…"
+                    } else {
+                        "Call tool"
+                    },
+                    Kind::Primary,
+                )
+                .disabled(st.mcp_call_busy || st.mcp_call_tool_name.trim().is_empty())
+                .on_press(|app, _| call_selected_mcp_tool(app))
+                .build(cx),
+            ),
+    );
+    if let Some(output) = &st.mcp_call_output {
+        let text = ui::text::sanitize_display(output.clone());
+        let version = ui::text_version(&text);
+        call_rows.push(
+            ui::code_view("tools-mcp-output", text, version)
+                .max_height(260.0)
+                .build(cx),
+        );
     }
 
     col()
-        .key("tools-labs-tab")
+        .key("tools-mcp-invoke")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "tools-mcp-detail-scroll", ui::Surface::Island)
+        .pad_xy(tk.inset, tk.inset)
+        .gap(space::XL)
+        .child(ui::text::title(t, srv.name.as_str()))
+        .child(form::section(cx, "tools-mcp-facts", "Server", None, facts))
+        .child(form::section(
+            cx,
+            "tools-mcp-tools",
+            "Tools",
+            None,
+            tool_rows,
+        ))
+        .child(form::section(
+            cx,
+            "tools-mcp-call",
+            "Call a tool",
+            None,
+            call_rows,
+        ))
+}
+
+// ---- Sub-tab 4: Practice labs ------------------------------------------------------------
+
+fn view_practice_labs(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.tools;
+    let ink = grid::Ink::of(t);
+    let running_url = st.lab_running_url.clone();
+
+    let status = match &running_url {
+        Some(url) => {
+            let (url_copy, url_open) = (url.clone(), url.clone());
+            let scope = st.lab_scope_host.as_deref().unwrap_or("127.0.0.1");
+            let vault = if st.lab_vault_seeded {
+                " Vault roles user_a (alice) and user_b (bob) are seeded."
+            } else {
+                ""
+            };
+            row()
+                .key("tools-lab-status")
+                .w_full()
+                .pad_xy(tk.inset, tk.gap)
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    role::body(t, format!("Running at {url}, scope host {scope}.{vault}"))
+                        .color(t.colors.success)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .tooltip(url.clone()),
+                )
+                .child(
+                    ui::icon_button(cx, "tools-lab-copy-url", "Copy URL", Builtin::Copy)
+                        .on_press(move |app, act| {
+                            act.copy(url_copy.clone());
+                            app.toast(Tone::Neutral, "Copied the practice lab URL.");
+                        })
+                        .build(cx)
+                        .tooltip("Copy URL"),
+                )
+                .child(
+                    ui::icon_button(cx, "tools-lab-open-url", "Open URL", Builtin::ExternalLink)
+                        .on_press(move |_app, act| act.open_url(url_open.clone()))
+                        .build(cx)
+                        .tooltip("Open in browser"),
+                )
+        }
+        None => row()
+            .key("tools-lab-status")
+            .w_full()
+            .pad_xy(tk.inset, tk.gap)
+            .min_h(tk.control_h + 2.0 * tk.gap)
+            .align(Align::Center)
+            .child(
+                role::body(
+                    t,
+                    if st.lab_busy {
+                        "Starting…"
+                    } else {
+                        "Not running. Start binds a vulnerable target to 127.0.0.1, adds it to scope and seeds two vault roles."
+                    },
+                )
+                .color(t.colors.text_muted)
+                .min_w(0.0)
+                .grow(1.0),
+            ),
+    };
+
+    let split = master_split(app, cx, "tools-labs-split", size, width);
+    let list_w = split.layout().first.0;
+    let level_w = 96.0;
+    let cols: [super::workflows::Column; 2] = [
+        ("Lab", super::workflows::flex_w(list_w, &[level_w]), false),
+        ("Level", level_w, false),
+    ];
+    let chosen = st.lab_selected.min(STARTER_LABS.len().saturating_sub(1));
+    let mut rows =
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "tools-labs-list", ui::Surface::Island);
+    for (idx, lab) in STARTER_LABS.iter().enumerate() {
+        let cells = [
+            grid::cell(
+                &ink,
+                0,
+                cols[0].1,
+                Some(super::workflows::cell_words(t, lab.title, ink.strong).tooltip(lab.title)),
+            ),
+            grid::cell(
+                &ink,
+                1,
+                level_w,
+                Some(super::workflows::cell_words(
+                    t,
+                    capitalize(lab.difficulty),
+                    ink.body,
+                )),
+            ),
+        ];
+        rows = rows.child(
+            grid::row_of(&ink, idx == chosen, None, 0.0, cells)
+                .key(format!("tools-lab-row-{}", lab.id))
+                .label(lab.title)
+                .cursor(Cursor::Pointer)
+                .on_press(move |app: &mut App| app.tools.lab_selected = idx),
+        );
+    }
+    let master = col()
+        .key("tools-labs-master")
+        .child(super::workflows::table_head(cx, "tools-labs-head", &cols))
+        .child(rows);
+
+    let detail = match STARTER_LABS.get(chosen) {
+        Some(lab) => {
+            let full = running_url
+                .as_ref()
+                .map(|base| format!("{base}{}", lab.starter_endpoint));
+            let shown = full
+                .clone()
+                .unwrap_or_else(|| lab.starter_endpoint.to_string());
+            let curl = match &full {
+                Some(url) if lab.id == "lab-01-idor" => {
+                    format!("curl -s -H \"Authorization: Bearer demo-token-alice\" \"{url}\"")
+                }
+                Some(url) => format!("curl -s \"{url}\""),
+                None => format!("curl -s \"http://127.0.0.1:PORT{}\"", lab.starter_endpoint),
+            };
+            let (copy_ep, curl_cmd) = (shown.clone(), curl.clone());
+            let actions = row()
+                .key("tools-lab-actions")
+                .w_full()
+                .pad_xy(0.0, tk.block)
+                .gap(tk.gap)
+                .child(el().grow(1.0))
+                .child(
+                    ui::button(
+                        cx,
+                        &format!("tools-lab-copy-{}", lab.id),
+                        "Copy URL",
+                        Kind::Ghost,
+                    )
+                    .disabled(full.is_none())
+                    .on_press(move |app, act| {
+                        act.copy(copy_ep.clone());
+                        app.toast(Tone::Neutral, "Copied the lab endpoint URL.");
+                    })
+                    .build(cx),
+                )
+                .children(full.clone().map(|u| {
+                    ui::button(
+                        cx,
+                        &format!("tools-lab-open-{}", lab.id),
+                        "Open",
+                        Kind::Ghost,
+                    )
+                    .on_press(move |_, act| act.open_url(u.clone()))
+                    .build(cx)
+                }))
+                .child(
+                    ui::button(
+                        cx,
+                        &format!("tools-lab-curl-{}", lab.id),
+                        "Paste curl",
+                        Kind::Quiet,
+                    )
+                    .disabled(full.is_none())
+                    .on_press(move |app, act| terminal::paste_command(app, act, &curl_cmd))
+                    .build(cx),
+                );
+            let version = ui::text_version(&curl);
+            col()
+                .key(format!("tools-lab-card-{}", lab.id))
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(cx, "tools-labs-tab", ui::Surface::Island)
+                .pad_xy(tk.inset, tk.inset)
+                .gap(space::XL)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(space::XS)
+                        .child(ui::text::title(t, lab.title))
+                        .child(role::body(t, lab.goal).color(t.colors.text_muted)),
+                )
+                .child(form::section(
+                    cx,
+                    "tools-lab-facts",
+                    "Lab",
+                    None,
+                    [
+                        form::row(
+                            cx,
+                            "tools-lab-class",
+                            size,
+                            "Class",
+                            "",
+                            super::workflows::value(t, lab.vuln_class),
+                        ),
+                        form::row(
+                            cx,
+                            "tools-lab-level",
+                            size,
+                            "Level",
+                            "",
+                            super::workflows::value(t, capitalize(lab.difficulty)),
+                        ),
+                        form::stacked(
+                            cx,
+                            "tools-lab-endpoint",
+                            "Endpoint",
+                            if full.is_some() {
+                                ""
+                            } else {
+                                "Start the lab to get its port."
+                            },
+                            role::data(t, shown.clone()).tooltip(shown),
+                        ),
+                    ],
+                ))
+                .child(form::section(
+                    cx,
+                    "tools-lab-try",
+                    "Try it",
+                    None,
+                    [
+                        ui::code_view("tools-lab-curl-view", curl, version)
+                            .max_height(120.0)
+                            .build(cx),
+                        actions,
+                    ],
+                ))
+        }
+        None => ui::empty_state(cx, "tools-labs-empty", "No practice labs", None, None),
+    };
+
+    col()
+        .key("tools-labs-content")
         .grow(1.0)
         .h(0.0)
         .w_full()
-        .scroll_y()
-        .child(header)
-        .child(content)
+        .child(status)
+        .child(ui::divider(t))
+        .child(
+            split
+                .build(cx, master, detail, |s| {
+                    s.tools.splits.at("tools-labs-split")
+                })
+                .grow(1.0)
+                .h(0.0),
+        )
 }
 
 /// The plugin whose guide the right pane shows: the selected one while the filters show it.

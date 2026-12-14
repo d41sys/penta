@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use penta_policy::PolicyDecision;
 use penta_pty::{PtyConfig, PtySession, Utf8Stream, validate_command_for_review};
-use weft::kit::{Banner, MenuOption, TerminalLine, TerminalModel, Tone};
+use weft::kit::{Banner, TerminalLine, TerminalModel, Tone};
 use weft::{
     Act, Align, Builtin, Cx, El, Family, KeyEvent, Proxy, Role, ScrollState, col, row, text,
 };
@@ -19,7 +19,7 @@ use crate::App;
 use crate::backend::approval_gate;
 use crate::host::{Host, PtyEntry};
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, space, text as role};
+use crate::ui::{self, FadeScroll, Kind, Tokens, space, text as role};
 
 /// Maximum concurrent live PTY sessions per workspace.
 pub const MAX_PTY_SESSIONS: usize = 16;
@@ -242,7 +242,6 @@ pub struct TerminalTab {
     pub working_dir: String,
     pub foreground_process: Option<String>,
     pub shell_in_foreground: Option<bool>,
-    pub raw_input: String,
     pub pending_paste: Option<String>,
     /// The (columns, rows) the PTY was last told it has.
     pty_grid: (u16, u16),
@@ -269,7 +268,6 @@ impl TerminalTab {
             working_dir,
             foreground_process: None,
             shell_in_foreground: Some(true),
-            raw_input: String::new(),
             pending_paste: None,
             pty_grid: INITIAL_PTY_GRID,
             resize_seq: Arc::new(AtomicU64::new(0)),
@@ -407,7 +405,7 @@ pub fn paste_command(app: &mut App, act: &mut Act, cmd: &str) {
                     &mut tab.model,
                     TerminalLine::toned(
                         Tone::Warning,
-                        format!("[review required] {reason} — inspect command before running."),
+                        format!("[review required] {reason}. Read the command before you run it."),
                     ),
                 );
             }
@@ -511,12 +509,9 @@ fn spawn_new_shell(app: &mut App, initial_paste: Option<String>) -> String {
                             Tone::Success,
                             match effective_proxy {
                                 Some(ref p) => {
-                                    format!("Shell ready (HTTP_PROXY={p}). Type a command below.")
+                                    format!("Shell ready (HTTP_PROXY={p}).")
                                 }
-                                None => {
-                                    "Shell ready (direct network; proxy off). Type a command below."
-                                        .to_string()
-                                }
+                                None => "Shell ready (direct network; proxy off).".to_string(),
                             },
                         ),
                     );
@@ -914,272 +909,265 @@ fn clear_active_tab(app: &mut App) {
     }
 }
 
-fn send_raw_stdin(app: &mut App) {
-    let Some(tab) = app.terminal.active_tab_mut() else {
-        return;
-    };
-    if tab.raw_input.is_empty() {
+/// Ends the session at `idx` and starts a fresh shell in its place, as its sub-tab.
+fn restart_tab(app: &mut App, idx: usize) {
+    if idx >= app.terminal.tabs.len() {
         return;
     }
-    let raw = std::mem::take(&mut tab.raw_input);
-    let sid = tab.id.clone();
-    write_bytes_to_pty(app, &sid, raw.into_bytes());
+    close_tab(app, idx);
+    spawn_new_shell(app, None);
+    let last = app.terminal.tabs.len().saturating_sub(1);
+    if idx < last {
+        let tab = app.terminal.tabs.remove(last);
+        app.terminal.tabs.insert(idx, tab);
+    }
+    app.terminal.active_idx = idx.min(last);
+}
+
+/// The bytes a key sends to a program that reads the terminal raw (an editor, a pager, a
+/// prompt), or `None` for a key the window keeps (Cmd shortcuts, keys with no byte).
+fn raw_key_bytes(ev: &KeyEvent) -> Option<Vec<u8>> {
+    if ev.mods.cmd {
+        return None;
+    }
+    let seq: &[u8] = match ev.key.as_str() {
+        "Enter" => b"\r",
+        "Backspace" => &[0x7f],
+        "Tab" => b"\t",
+        "Escape" => &[0x1b],
+        "Space" => b" ",
+        "Delete" => b"\x1b[3~",
+        "ArrowUp" => b"\x1b[A",
+        "ArrowDown" => b"\x1b[B",
+        "ArrowRight" => b"\x1b[C",
+        "ArrowLeft" => b"\x1b[D",
+        "Home" => b"\x1b[H",
+        "End" => b"\x1b[F",
+        "PageUp" => b"\x1b[5~",
+        "PageDown" => b"\x1b[6~",
+        key => {
+            let mut chars = key.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                return None;
+            };
+            if ev.mods.ctrl {
+                // Ctrl+A..Z and the few punctuation chords map onto the C0 controls.
+                let byte = match c.to_ascii_lowercase() {
+                    l @ 'a'..='z' => l as u8 - b'a' + 1,
+                    '[' => 0x1b,
+                    '\\' => 0x1c,
+                    ']' => 0x1d,
+                    '^' | '6' => 0x1e,
+                    '_' | '-' => 0x1f,
+                    '@' | '2' | ' ' => 0x00,
+                    _ => return None,
+                };
+                return Some(vec![byte]);
+            }
+            let mut buf = [0u8; 4];
+            let bytes = c.encode_utf8(&mut buf).as_bytes().to_vec();
+            return Some(if ev.mods.alt {
+                [&[0x1b], bytes.as_slice()].concat()
+            } else {
+                bytes
+            });
+        }
+    };
+    Some(seq.to_vec())
+}
+
+/// Whether the active shell has handed the terminal to a program, so keys go to it raw.
+fn raw_mode(tab: &TerminalTab) -> bool {
+    tab.running && tab.shell_in_foreground == Some(false)
 }
 
 // ---- View --------------------------------------------------------------------------------
 
+/// The key of the line the operator types into.
+const INPUT_KEY: &str = "terminal-console:input:input";
+
+/// The header's sub-tabs (`panes::subtabs`): one per shell session, when there is more than
+/// one.
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    let tabs = &app.terminal.tabs;
+    if tabs.len() < 2 {
+        return Vec::new();
+    }
+    tabs.iter()
+        .enumerate()
+        .map(|(i, tab)| super::SubTab {
+            key: format!("terminal-session:{i}"),
+            label: if tab.exited {
+                format!("{} (exited)", tab.title)
+            } else {
+                tab.title.clone()
+            },
+            count: None,
+            active: i == app.terminal.active_idx,
+        })
+        .collect()
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    if index < app.terminal.tabs.len() {
+        app.terminal.active_idx = index;
+    }
+}
+
+/// The island header's actions (`panes::header_actions`): New session, Clear and Close.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.terminal;
+    let can_add = st.tabs.len() < MAX_PTY_SESSIONS && app.host.is_some();
+    let has_tab = st.active_tab().is_some();
+    let active_idx = st.active_idx;
+    vec![
+        ui::chrome_button("terminal-new-shell", "New session", Builtin::Plus)
+            .disabled(!can_add)
+            .on_press(|app: &mut App, _| {
+                spawn_new_shell(app, None);
+            })
+            .build(cx)
+            .tooltip("New session"),
+        ui::chrome_button("terminal-clear", "Clear", Builtin::CircleMinus)
+            .disabled(!has_tab)
+            .on_press(|app: &mut App, _| clear_active_tab(app))
+            .build(cx)
+            .tooltip("Clear the transcript"),
+        ui::chrome_button("terminal-close-tab", "Close session", Builtin::Close)
+            .disabled(!has_tab)
+            .on_press(move |app: &mut App, _| close_tab(app, active_idx))
+            .build(cx)
+            .tooltip("Close this session"),
+    ]
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
-    let body_w = crate::shell::pane_body_width(app, cx, Pane::Terminal).unwrap_or(900.0);
-    let size = Size::of(body_w);
-
-    // Top session toolbar
-    let tb = build_toolbar(app, cx, body_w, size);
-
     let Some(tab) = app.terminal.active_tab() else {
+        let action = app.host.is_some().then(|| {
+            ui::button(cx, "terminal-empty-new", "New session", Kind::Primary)
+                .icon(Builtin::Plus)
+                .on_press(|app, _| {
+                    spawn_new_shell(app, None);
+                })
+                .build(cx)
+        });
         return col()
             .key("terminal-root")
             .w_full()
             .h_full()
-            .child(tb)
-            .child(ui::divider(t))
+            .fill(ui::color::well(t))
             .child(ui::empty_state(
                 cx,
                 "terminal-empty",
-                "No active shell",
-                Some("Start a workspace-scoped native PTY shell with proxy routing and command safety checks."),
-                Some(
-                    ui::button(cx, "terminal-empty-new", "New Shell", Kind::Primary)
-                        .icon(Builtin::Plus)
-                        .on_press(|app, _| {
-                            spawn_new_shell(app, None);
-                        })
-                        .build(cx),
-                ),
+                "No shell running",
+                Some(if app.host.is_some() {
+                    "A session opens in the workspace folder with the proxy set."
+                } else {
+                    "Open a workspace to start a shell in its folder."
+                }),
+                action,
             ));
     };
 
-    // Session status bar (foreground process, proxy env status, cwd)
-    let fg_tag = if tab.exited {
-        ui::tag(cx, "Exited", Tone::Danger)
-    } else if let Some(ref proc_name) = tab.foreground_process {
-        ui::tag(cx, format!("fg: {proc_name}"), Tone::Warning)
-    } else if tab.running && tab.shell_in_foreground == Some(false) {
-        ui::tag(cx, "Job running", Tone::Warning)
-    } else if tab.running {
-        ui::tag(cx, "Shell idle", Tone::Success)
-    } else {
-        ui::tag(cx, "Starting…", Tone::Accent)
-    };
-
-    let proxy_tag = match (&tab.proxy_url, &app.proxy_addr) {
-        (Some(p), _) => ui::tag(cx, format!("Proxy {p}"), Tone::Success),
-        (None, Some(addr)) => ui::tag(cx, format!("New shells route via {addr}"), Tone::Accent),
-        (None, None) => ui::tag(cx, "Direct (proxy off)", Tone::Neutral),
-    };
-
-    let cwd_text = tab.working_dir.clone();
-    let status_bar = row()
-        .key("terminal-status-bar")
-        .shrink(0.0)
-        .w_full()
-        .h(tk.control_h)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(fg_tag)
-        .child(proxy_tag)
-        .child(
-            role::caption(t, cwd_text.clone())
-                .tooltip(cwd_text)
-                .min_w(0.0)
-                .grow(1.0),
-        )
-        .children((!tab.buffer.current_line().is_empty()).then(|| {
-            let prompt_preview = tab.buffer.current_line().to_string();
-            role::data_muted(t, prompt_preview.clone())
-                .tooltip(prompt_preview)
-                .min_w(0.0)
-        }));
-
-    // Optional policy banners
-    let mut banners = col()
-        .key("terminal-banners")
-        .shrink(0.0)
-        .w_full()
-        .gap(space::SM);
-
-    if let Some(ref msg) = app.terminal.blocked_banner {
-        banners = banners.child(
-            row()
-                .pad_xy(tk.inset, space::XS)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    Banner::callout("terminal-blocked-banner", Tone::Danger, msg.clone())
-                        .title("Command blocked by policy")
-                        .build(cx)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    ui::button(cx, "terminal-blocked-dismiss", "Dismiss", Kind::Ghost)
-                        .on_press(|app, _| app.terminal.blocked_banner = None)
-                        .build(cx),
-                ),
-        );
-    }
-
-    if let Some(ref pending) = app.terminal.pending_approval {
-        let desc = format!("{} — `{}`", pending.reason, pending.command);
-        let approve_label = if pending.execute {
-            "Approve & Run"
-        } else {
-            "Approve & Paste"
-        };
-        banners = banners.child(
-            row()
-                .pad_xy(tk.inset, space::XS)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    Banner::callout("terminal-approval-banner", Tone::Warning, desc)
-                        .title("Approval required")
-                        .build(cx)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    ui::button(cx, "terminal-approval-cancel", "Cancel", Kind::Ghost)
-                        .on_press(|app, _| app.terminal.pending_approval = None)
-                        .build(cx),
-                )
-                .child(
-                    ui::button(
-                        cx,
-                        "terminal-approval-confirm",
-                        approve_label,
-                        Kind::Primary,
-                    )
-                    .on_press(|app, _| approve_pending_command(app))
-                    .build(cx),
-                ),
-        );
-    }
-
-    let console = build_console(cx, tab);
-
-    // Raw stdin bar for direct keystrokes / interactive prompts
-    let active_sid_ctrlc = tab.id.clone();
-    let active_sid_eof = tab.id.clone();
-    let raw_disabled = !tab.running;
-    let raw_bar = row()
-        .key("terminal-raw-bar")
-        .shrink(0.0)
-        .w_full()
-        .h(tk.control_h + 2.0 * space::SM)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::field(
-                cx,
-                "terminal-raw-input",
-                "Raw stdin",
-                tab.raw_input.as_str(),
-            )
-            .placeholder("Send raw stdin (e.g. y, password, or input without newline)…")
-            .on_change(|app, _, val| {
-                if let Some(tab) = app.terminal.active_tab_mut() {
-                    tab.raw_input = val;
-                }
-            })
-            .on_submit(|app, _| send_raw_stdin(app))
-            .build(cx)
-            .grow(1.0)
-            .min_w(0.0),
-        )
-        .child(
-            ui::button(cx, "terminal-raw-send", "Send Raw", Kind::Quiet)
-                .disabled(raw_disabled || tab.raw_input.is_empty())
-                .on_press(|app, _| send_raw_stdin(app))
-                .build(cx),
-        )
-        .children((size != Size::Compact).then(|| {
-            ui::button(cx, "terminal-raw-ctrlc", "Ctrl+C", Kind::Quiet)
-                .disabled(raw_disabled)
-                .on_press(move |app, _| write_bytes_to_pty(app, &active_sid_ctrlc, vec![0x03]))
-                .build(cx)
-        }))
-        .children((size != Size::Compact).then(|| {
-            ui::button(cx, "terminal-raw-eof", "EOF", Kind::Ghost)
-                .disabled(raw_disabled)
-                .on_press(move |app, _| write_bytes_to_pty(app, &active_sid_eof, vec![0x04]))
-                .build(cx)
-        }));
-
-    col()
+    let mut root = col()
         .key("terminal-root")
         .w_full()
         .h_full()
-        .child(tb)
-        .child(ui::divider(t))
-        .child(status_bar)
-        .child(ui::divider(t))
-        .child(banners)
-        .child(console)
-        .child(ui::divider(t))
-        .child(raw_bar)
+        .fill(ui::color::well(t));
+    if let Some(msg) = &app.terminal.blocked_banner {
+        root = root.child(policy_banner(
+            cx,
+            Banner::callout("terminal-blocked-banner", Tone::Danger, msg.clone())
+                .title("Command blocked by policy")
+                .build(cx),
+            vec![
+                ui::button(cx, "terminal-blocked-dismiss", "Dismiss", Kind::Ghost)
+                    .on_press(|app, _| app.terminal.blocked_banner = None)
+                    .build(cx),
+            ],
+        ));
+    }
+    if let Some(pending) = &app.terminal.pending_approval {
+        let approve_label = if pending.execute {
+            "Run it"
+        } else {
+            "Paste it"
+        };
+        root = root.child(policy_banner(
+            cx,
+            Banner::callout(
+                "terminal-approval-banner",
+                Tone::Warning,
+                format!("{}: {}", pending.reason, pending.command),
+            )
+            .title("This command needs your approval")
+            .build(cx),
+            vec![
+                ui::button(cx, "terminal-approval-cancel", "Cancel", Kind::Ghost)
+                    .on_press(|app, _| app.terminal.pending_approval = None)
+                    .build(cx),
+                ui::button(
+                    cx,
+                    "terminal-approval-confirm",
+                    approve_label,
+                    Kind::Primary,
+                )
+                .on_press(|app, _| approve_pending_command(app))
+                .build(cx),
+            ],
+        ));
+    }
+    root.child(build_console(app, cx, tab))
 }
 
-fn build_console(cx: &Cx, tab: &TerminalTab) -> El<App> {
+/// A policy notice over the console, with its actions at the end.
+fn policy_banner(cx: &Cx, banner: El<App>, actions: Vec<El<App>>) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    row()
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::SM)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(banner.grow(1.0).min_w(0.0))
+        .children(actions)
+}
+
+fn mono_line(t: &weft::Theme, words: String, ink: weft::Color) -> El<App> {
+    let tk = Tokens::of(t);
+    text(words)
+        .family(Family::Mono)
+        .font_size(tk.text.label.size)
+        .line_height(tk.text.label.line)
+        .color(ink)
+}
+
+fn build_console(app: &App, cx: &Cx, tab: &TerminalTab) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let prompt_label = format!("{} $", tab.title);
     let cell_w = ui::data_w(tk.text.label.size, "0000000000") / 10.0;
-    let line_h = tk.text.label.line + space::XS;
+    let line_h = tk.text.label.line;
     let (pad_x, pad_y) = (tk.inset, tk.block);
     let grid_sid = tab.id.clone();
+    let raw = raw_mode(tab);
 
-    let mut transcript = col()
-        .key("terminal-transcript")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .stick_to_end()
-        .on_scroll(move |app: &mut App, s: ScrollState| {
-            let grid = pty_grid(s.viewport.w, s.viewport.h, cell_w, line_h, pad_x, pad_y);
-            resize_pty(app, &grid_sid, grid);
-        })
-        .fill(ui::color::well(t))
-        .pad_xy(pad_x, pad_y)
-        .gap(space::XS);
-
-    for line in tab.model.lines() {
+    let mut lines = col().key("terminal-lines").w_full().selectable();
+    let all = tab.model.lines();
+    for (i, line) in all.iter().enumerate() {
+        // The shell echoes a command it runs after its prompt; only one the policy held
+        // (a toned notice follows it) is shown from the model.
+        if line.is_command
+            && !all
+                .get(i + 1)
+                .is_some_and(|next| !next.is_command && next.tone != Tone::Neutral)
+        {
+            continue;
+        }
         let clean = ui::text::sanitize_display(line.text.as_str());
-        if line.is_command {
-            transcript = transcript.child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Start)
-                    .child(
-                        role::data(t, prompt_label.as_str())
-                            .weight(ui::tokens::SEMIBOLD)
-                            .color(t.colors.accent)
-                            .shrink(0.0),
-                    )
-                    .child(
-                        text(clean)
-                            .family(Family::Mono)
-                            .font_size(tk.text.label.size)
-                            .line_height(tk.text.label.line)
-                            .color(t.colors.text_strong)
-                            .min_w(0.0)
-                            .grow(1.0),
-                    ),
-            );
+        let el = if line.is_command {
+            mono_line(t, format!("$ {clean}"), t.colors.text_strong)
         } else {
             let ink = match line.tone {
                 Tone::Neutral => t.colors.text_body,
@@ -1188,183 +1176,145 @@ fn build_console(cx: &Cx, tab: &TerminalTab) -> El<App> {
                 Tone::Warning => t.colors.warning,
                 Tone::Danger => t.colors.danger,
             };
-            transcript = transcript.child(
-                text(clean)
-                    .family(Family::Mono)
-                    .font_size(tk.text.label.size)
-                    .line_height(tk.text.label.line)
-                    .color(ink),
-            );
-        }
+            mono_line(t, clean, ink)
+        };
+        lines = lines.child(el);
     }
 
-    let cmd_input = ui::field(
-        cx,
-        "terminal-console:input",
-        "Terminal command",
-        tab.model.input(),
-    )
-    .placeholder("Type command and press Enter (policy-checked)…")
-    .on_change(|app: &mut App, _, v| {
-        active_model_mut(app).set_input(ui::text::sanitize_display(v));
-    })
-    .on_submit(|app: &mut App, _| {
-        if let Some(cmd) = active_model_mut(app).submit() {
-            submit_command(app, cmd);
-        }
-    })
-    .build(cx)
-    .on_key_with(|app: &mut App, _, ev: &KeyEvent| match ev.key.as_str() {
-        "ArrowUp" => {
-            active_model_mut(app).history_prev();
-            true
-        }
-        "ArrowDown" => {
-            active_model_mut(app).history_next();
-            true
-        }
-        _ => false,
-    })
-    .grow(1.0)
-    .min_w(0.0);
+    let tail: El<App> = if tab.exited {
+        let idx = app.terminal.active_idx;
+        row()
+            .key("terminal-exited")
+            .w_full()
+            .pad_xy(0.0, space::SM)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(role::body(t, "Process exited"))
+            .child(
+                ui::button(cx, "terminal-restart", "Restart", Kind::Quiet)
+                    .icon(Builtin::RotateCcw)
+                    .on_press(move |app, _| restart_tab(app, idx))
+                    .build(cx),
+            )
+    } else {
+        prompt_line(cx, tab, raw)
+    };
 
-    let prompt_row = row()
-        .key("terminal-prompt-bar")
-        .shrink(0.0)
-        .w_full()
-        .h(tk.control_h + 2.0 * space::SM)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            role::data(t, prompt_label)
-                .weight(ui::tokens::SEMIBOLD)
-                .color(t.colors.accent)
-                .shrink(0.0),
-        )
-        .child(cmd_input);
-
+    let focus_on_press = |_: &mut App, act: &mut Act| act.focus(INPUT_KEY);
     col()
         .key("terminal-console")
         .role(Role::Region)
-        .label(tab.title.clone())
+        .label(format!("{} in {}", tab.title, tab.working_dir))
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(transcript)
-        .child(ui::divider(t))
-        .child(prompt_row)
+        .stick_to_end()
+        .fade_scroll_y(cx, "terminal-transcript", ui::Surface::Well)
+        .on_scroll(move |app: &mut App, s: ScrollState| {
+            let grid = pty_grid(s.viewport.w, s.viewport.h, cell_w, line_h, pad_x, pad_y);
+            resize_pty(app, &grid_sid, grid);
+        })
+        .on_press_with(focus_on_press)
+        .pad_xy(pad_x, pad_y)
+        .child(lines)
+        .child(tail)
 }
 
-fn build_toolbar(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+/// The line the shell is waiting on: what it printed last (its prompt) and what the operator
+/// types after it. A command goes through the policy gate on Enter; while a program runs,
+/// every key goes to it as it is typed.
+fn prompt_line(cx: &Cx, tab: &TerminalTab, raw: bool) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let mut tb = ui::toolbar("terminal-toolbar", width);
-
-    // Session tabs
-    let tab_count = app.terminal.tabs.len();
-    for (idx, tab) in app.terminal.tabs.iter().enumerate() {
-        let active = idx == app.terminal.active_idx;
-        let label = tab.title.clone();
-        let w = ui::text_w(tk.text.label.size, &label) + 24.0;
-        let tab_btn = ui::button(
-            cx,
-            &format!("terminal-tab-{}", tab.id),
-            &label,
-            if active { Kind::Primary } else { Kind::Ghost },
-        )
-        .on_press(move |app, _| {
-            app.terminal.active_idx = idx;
-        })
-        .build(cx);
-
-        let mut item = Item::new(tab_btn, w.max(68.0));
-        if !active {
-            item = item.fold(
-                1,
-                MenuOption::new(label)
-                    .checked(active)
-                    .on_press(move |app: &mut App, _| {
-                        app.terminal.active_idx = idx;
-                    }),
-            );
-        }
-        tb = tb.start(item);
-    }
-
-    // + New Shell
-    let can_add = tab_count < MAX_PTY_SESSIONS && app.host.is_some();
-    let new_label = if size == Size::Compact {
-        "New"
+    let shown = ui::text::sanitize_display(tab.buffer.current_line());
+    let prompt = if shown.is_empty() && !raw {
+        "$".to_string()
     } else {
-        "New Shell"
+        shown
     };
-    let new_btn = ui::button(cx, "terminal-new-shell", new_label, Kind::Quiet)
-        .icon(Builtin::Plus)
-        .disabled(!can_add)
-        .on_press(|app, _| {
-            spawn_new_shell(app, None);
+    let sid_keys = tab.id.clone();
+    let sid_change = tab.id.clone();
+    let field = weft::text_field(INPUT_KEY)
+        .plain()
+        .label("Terminal input")
+        .value(if raw { "" } else { tab.model.input() })
+        .family(Family::Mono)
+        .font_size(tk.text.label.size)
+        .color(t.colors.text_strong)
+        .caret_color(t.colors.accent)
+        .h(tk.control_h)
+        .grow(1.0)
+        .min_w(0.0)
+        .on_change(move |app: &mut App, _, v: &str| {
+            if app.terminal.active_tab().is_some_and(raw_mode) {
+                // What the field caught (a paste, an input method) goes to the program.
+                if !v.is_empty() {
+                    write_bytes_to_pty(app, &sid_change, v.as_bytes().to_vec());
+                }
+            } else {
+                active_model_mut(app).set_input(ui::text::sanitize_display(v));
+            }
         })
-        .build(cx);
-    let new_w = ui::text_w(tk.text.label.size, new_label) + 44.0;
-    tb = tb.start(Item::new(new_btn, new_w));
-
-    // Active tab controls on the right
-    if let Some(tab) = app.terminal.active_tab() {
-        let active_idx = app.terminal.active_idx;
-        let sid_ctrlc = tab.id.clone();
-        let running = tab.running;
-        let has_output = !tab.model.lines().is_empty() || !tab.buffer.current_line().is_empty();
-
-        let ctrlc_btn = ui::button(cx, "terminal-ctrlc", "Ctrl+C", Kind::Quiet)
-            .disabled(!running)
-            .on_press({
-                let sid = sid_ctrlc.clone();
-                move |app, _| write_bytes_to_pty(app, &sid, vec![0x03])
-            })
-            .build(cx);
-        tb = tb.end(
-            Item::new(ctrlc_btn, ui::text_w(tk.text.label.size, "Ctrl+C") + 28.0).fold(
-                3,
-                MenuOption::new("Send Ctrl+C (SIGINT)").on_press(move |app: &mut App, _| {
-                    write_bytes_to_pty(app, &sid_ctrlc, vec![0x03]);
-                }),
-            ),
-        );
-
-        let clear_btn = ui::button(cx, "terminal-clear", "Clear", Kind::Ghost)
-            .on_press(|app, _| clear_active_tab(app))
-            .build(cx);
-        tb = tb.end(
-            Item::new(clear_btn, ui::text_w(tk.text.label.size, "Clear") + 24.0).fold(
-                2,
-                MenuOption::new("Clear transcript")
-                    .on_press(|app: &mut App, _| clear_active_tab(app)),
-            ),
-        );
-
-        let copy_btn = ui::button(cx, "terminal-copy", "Copy Output", Kind::Ghost)
-            .disabled(!has_output)
-            .on_press(copy_active_output)
-            .build(cx);
-        tb = tb.end(
-            Item::new(
-                copy_btn,
-                ui::text_w(tk.text.label.size, "Copy Output") + 24.0,
-            )
-            .fold(
-                1,
-                MenuOption::new("Copy output").on_press(copy_active_output),
-            ),
-        );
-
-        let close_btn = ui::icon_button(cx, "terminal-close-tab", "Close Shell", Builtin::Close)
-            .on_press(move |app, _| close_tab(app, active_idx))
-            .build(cx);
-        tb = tb.end(Item::new(close_btn, tk.control_h));
-    }
-
-    tb.build(app, cx)
+        .on_submit(|app: &mut App, _| {
+            if let Some(cmd) = active_model_mut(app).submit() {
+                submit_command(app, cmd);
+            }
+        })
+        .on_key_with(move |app: &mut App, act: &mut Act, ev: &KeyEvent| {
+            // Cmd+Shift+C copies the whole transcript; Cmd+C copies what is selected.
+            if ev.mods.cmd && ev.mods.shift && ev.key.eq_ignore_ascii_case("c") {
+                copy_active_output(app, act);
+                return true;
+            }
+            let raw_now = app.terminal.active_tab().is_some_and(raw_mode);
+            if raw_now {
+                return match raw_key_bytes(ev) {
+                    Some(bytes) => {
+                        write_bytes_to_pty(app, &sid_keys, bytes);
+                        true
+                    }
+                    None => false,
+                };
+            }
+            match (ev.key.as_str(), ev.mods.ctrl) {
+                ("c", true) => {
+                    active_model_mut(app).set_input(String::new());
+                    write_bytes_to_pty(app, &sid_keys, vec![0x03]);
+                    true
+                }
+                ("d", true) if active_model_mut(app).input().is_empty() => {
+                    write_bytes_to_pty(app, &sid_keys, vec![0x04]);
+                    true
+                }
+                ("l", true) => {
+                    clear_active_tab(app);
+                    true
+                }
+                ("ArrowUp", false) => {
+                    active_model_mut(app).history_prev();
+                    true
+                }
+                ("ArrowDown", false) => {
+                    active_model_mut(app).history_next();
+                    true
+                }
+                _ => false,
+            }
+        });
+    row()
+        .key("terminal-prompt-bar")
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Center)
+        .child(
+            mono_line(t, prompt.clone(), t.colors.accent)
+                .weight(ui::tokens::SEMIBOLD)
+                .max_lines(1)
+                .tooltip(prompt)
+                .min_w(0.0)
+                .shrink(1.0),
+        )
+        .child(field)
 }
 
 /// Copy the active shell's transcript, built only when asked for.
@@ -1388,6 +1338,26 @@ pub(crate) fn find_output(app: &App) -> Option<impl Fn() -> String + '_> {
 mod tests {
     use super::*;
     use penta_core::{ApprovalRuleRecord, EventBus, WorkspaceStore};
+    #[test]
+    fn keys_for_a_raw_program_become_the_bytes_a_terminal_sends() {
+        let key = |k: &str, f: fn(&mut weft::Mods)| {
+            let mut ev = KeyEvent::new(k);
+            f(&mut ev.mods);
+            raw_key_bytes(&ev)
+        };
+        let none = |_: &mut weft::Mods| {};
+        assert_eq!(key("q", none), Some(b"q".to_vec()));
+        assert_eq!(key("Enter", none), Some(b"\r".to_vec()));
+        assert_eq!(key("Backspace", none), Some(vec![0x7f]));
+        assert_eq!(key("ArrowUp", none), Some(b"\x1b[A".to_vec()));
+        assert_eq!(key("c", |m| m.ctrl = true), Some(vec![0x03]));
+        assert_eq!(key("C", |m| m.ctrl = true), Some(vec![0x03]));
+        assert_eq!(key("b", |m| m.alt = true), Some(b"\x1bb".to_vec()));
+        assert_eq!(key("é", none), Some("é".as_bytes().to_vec()));
+        // Cmd chords stay with the window (copy, paste, the palette).
+        assert_eq!(key("v", |m| m.cmd = true), None);
+        assert_eq!(key("F13", none), None);
+    }
 
     #[test]
     fn ansi_line_buffer_strips_csi_osc_and_handles_chunk_boundaries() {

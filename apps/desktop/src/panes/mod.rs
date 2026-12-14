@@ -17,6 +17,8 @@ pub mod history;
 pub mod intercept;
 pub mod intruder;
 pub mod logger;
+pub mod match_replace;
+pub mod message;
 pub mod notes;
 pub mod organizer;
 pub mod poc;
@@ -74,6 +76,7 @@ pub enum Pane {
     BlueCrypto,
     Privacy,
     PolicyGrc,
+    MatchReplace,
 }
 
 /// Tools that share one header: a pane of a group shows the group's title and its members as
@@ -105,7 +108,12 @@ impl Group {
     /// The members in the order their sub-tabs stand.
     pub fn members(self) -> &'static [Pane] {
         match self {
-            Group::Proxy => &[Pane::Intercept, Pane::History, Pane::WebSockets],
+            Group::Proxy => &[
+                Pane::Intercept,
+                Pane::History,
+                Pane::WebSockets,
+                Pane::MatchReplace,
+            ],
         }
     }
 }
@@ -113,7 +121,7 @@ impl Group {
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 32] = [
+    pub const ALL: [Pane; 33] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -146,6 +154,7 @@ impl Pane {
         Pane::BlueCrypto,
         Pane::Privacy,
         Pane::PolicyGrc,
+        Pane::MatchReplace,
     ];
 
     /// Stable id: element keys (`shell-island-<id>`) and palette command ids.
@@ -156,6 +165,7 @@ impl Pane {
             Pane::Repeater => "repeater",
             Pane::SiteMap => "sitemap",
             Pane::WebSockets => "websockets",
+            Pane::MatchReplace => "match-replace",
             Pane::Intruder => "intruder",
             Pane::Decoder => "decoder",
             Pane::Comparer => "comparer",
@@ -193,6 +203,7 @@ impl Pane {
             Pane::Repeater => "Repeater",
             Pane::SiteMap => "Site Map",
             Pane::WebSockets => "WebSockets",
+            Pane::MatchReplace => "Match and replace",
             Pane::Intruder => "Intruder",
             Pane::Decoder => "Decoder & JWT",
             Pane::Comparer => "Comparer",
@@ -231,6 +242,7 @@ impl Pane {
             Pane::Repeater => icons::repeat(),
             Pane::SiteMap => icons::global(),
             Pane::WebSockets => icons::radio(),
+            Pane::MatchReplace => icons::transfer_horizontal(),
             Pane::Intruder => icons::target(),
             Pane::Decoder => Builtin::CodeXml.icon(),
             Pane::Comparer => Builtin::GitFork.icon(),
@@ -375,7 +387,58 @@ pub fn subtabs(app: &App, pane: Pane) -> Vec<SubTab> {
         Pane::Sequencer => sequencer::subtabs(app),
         Pane::Tools => tools::subtabs(app),
         Pane::Workflows => workflows::subtabs(app),
-        _ => Vec::new(),
+        Pane::Collaborator => collaborator::subtabs(app),
+        Pane::Comparer => comparer::subtabs(app),
+        Pane::Logger => logger::subtabs(app),
+        Pane::Organizer => organizer::subtabs(app),
+        Pane::Repeater => repeater::subtabs(app),
+        Pane::Scans => scans::subtabs(app),
+        Pane::Sessions => sessions::subtabs(app),
+        Pane::SiteMap => sitemap::subtabs(app),
+        Pane::Terminal => terminal::subtabs(app),
+        // Members of a group: the group's members are their header's tabs.
+        Pane::History | Pane::Intercept | Pane::WebSockets | Pane::MatchReplace => Vec::new(),
+    }
+}
+
+/// The actions `pane` puts in its island's header, after its sub-tabs and before the grip:
+/// 28 px chrome icon buttons ([`ui::chrome_button`]) with tooltips, its few primary actions.
+/// A pane's toolbar keeps the controls that act on what the toolbar filters.
+pub fn header_actions(app: &App, cx: &Cx, pane: Pane) -> Vec<El<App>> {
+    match pane {
+        Pane::History => history::header_actions(app, cx),
+        Pane::Intercept => intercept::header_actions(app, cx),
+        Pane::Repeater => repeater::header_actions(app, cx),
+        Pane::SiteMap => sitemap::header_actions(app, cx),
+        Pane::WebSockets => websockets::header_actions(app, cx),
+        Pane::MatchReplace => Vec::new(),
+        Pane::Intruder => intruder::header_actions(app, cx),
+        Pane::Decoder => decoder::header_actions(app, cx),
+        Pane::Comparer => comparer::header_actions(app, cx),
+        Pane::Sequencer => sequencer::header_actions(app, cx),
+        Pane::Logger => logger::header_actions(app, cx),
+        Pane::Organizer => organizer::header_actions(app, cx),
+        Pane::Sessions => sessions::header_actions(app, cx),
+        Pane::Authz => authz::header_actions(app, cx),
+        Pane::Collaborator => collaborator::header_actions(app, cx),
+        Pane::Poc => poc::header_actions(app, cx),
+        Pane::Scans => scans::header_actions(app, cx),
+        Pane::Dashboard => dashboard::header_actions(app, cx),
+        Pane::Findings => findings::header_actions(app, cx),
+        Pane::Graph => graph::header_actions(app, cx),
+        Pane::Workflows => workflows::header_actions(app, cx),
+        Pane::Protect => protect::header_actions(app, cx),
+        Pane::Agent => agent::header_actions(app, cx),
+        Pane::Tools => tools::header_actions(app, cx),
+        Pane::Extensions => extensions::header_actions(app, cx),
+        Pane::Notes => notes::header_actions(app, cx),
+        Pane::Terminal => terminal::header_actions(app, cx),
+        Pane::CodeReview => code_review::header_actions(app, cx),
+        Pane::Bench => bench::header_actions(app, cx),
+        Pane::DynamicRe => dynamic_re::header_actions(app, cx),
+        Pane::BlueCrypto => blue_crypto::header_actions(app, cx),
+        Pane::Privacy => privacy::header_actions(app, cx),
+        Pane::PolicyGrc => policy_grc::header_actions(app, cx),
     }
 }
 
@@ -408,7 +471,16 @@ pub fn select_subtab(app: &mut App, act: &mut Act, pane: Pane, index: usize) {
         Pane::Sequencer => sequencer::select_section(app, index),
         Pane::Tools => tools::select_section(app, index),
         Pane::Workflows => workflows::select_section(app, index),
-        _ => {}
+        Pane::Collaborator => collaborator::select_section(app, index),
+        Pane::Comparer => comparer::select_section(app, index),
+        Pane::Logger => logger::select_section(app, index),
+        Pane::Organizer => organizer::select_section(app, index),
+        Pane::Repeater => repeater::select_section(app, index),
+        Pane::Scans => scans::select_section(app, index),
+        Pane::Sessions => sessions::select_section(app, index),
+        Pane::SiteMap => sitemap::select_section(app, index),
+        Pane::Terminal => terminal::select_section(app, index),
+        Pane::History | Pane::Intercept | Pane::WebSockets | Pane::MatchReplace => {}
     }
 }
 
@@ -420,6 +492,7 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::Repeater => repeater::view(app, cx),
         Pane::SiteMap => sitemap::view(app, cx),
         Pane::WebSockets => websockets::view(app, cx),
+        Pane::MatchReplace => match_replace::view(app, cx),
         Pane::Intruder => intruder::view(app, cx),
         Pane::Decoder => decoder::view(app, cx),
         Pane::Comparer => comparer::view(app, cx),
@@ -458,6 +531,7 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::Repeater => repeater::opened(app, act),
         Pane::SiteMap => sitemap::opened(app, act),
         Pane::WebSockets => websockets::opened(app, act),
+        Pane::MatchReplace => match_replace::opened(app, act),
         Pane::Intruder => intruder::opened(app, act),
         Pane::Decoder => decoder::opened(app, act),
         Pane::Comparer => comparer::opened(app, act),

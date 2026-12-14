@@ -2,14 +2,17 @@
 //! scope, copies, Copy Code, HAR, purges, saved filters and the column choice.
 
 use penta_core::store::TrafficAnnotationPatch;
-use weft::kit::Tone;
-use weft::{Act, ContextEvent};
+use weft::kit::{MenuOption, Tone};
+use weft::{Act, ContextEvent, Cx};
 
 use super::filter::{self, FilterPreset, SavedExpression};
-use super::{NoteEdit, Panel, grid, reload, snippet};
+use super::{NoteEdit, grid, reload};
 use crate::App;
-use crate::host::{Detail, record_url};
-use crate::panes::repeater;
+use crate::panes::Pane;
+use crate::panes::message::{self, MenuKind, Message, Part};
+
+/// The tool History's messages come from, as Organizer names it.
+const SOURCE: &str = "Proxy";
 
 /// The detail follows the selection; at most one read is in flight, and when it lands the
 /// newest selection is read next, so a run of arrow keys reads the row it stops on.
@@ -98,56 +101,15 @@ pub fn open_menu(app: &mut App, act: &mut Act, id: i64, ev: ContextEvent) {
     app.history.menu.open_at(ev.at);
 }
 
-/// The chevron beside a side's title: the same menu, under the pointer.
-pub fn open_message_menu(app: &mut App, act: &mut Act, id: i64) {
-    let at = act.pointer().unwrap_or_default();
-    open_menu(
-        app,
-        act,
-        id,
-        ContextEvent {
-            at,
-            keyboard: false,
-        },
-    );
-}
-
 pub fn menu_target(app: &App) -> Option<i64> {
     app.history.menu_row.or_else(|| app.history.selected())
-}
-
-/// Run `then` with exchange `id` read in full: the shown detail when it is that one.
-fn with_detail(
-    app: &mut App,
-    id: i64,
-    then: impl FnOnce(&mut App, &mut Act, &Detail) + Send + 'static,
-    act: &mut Act,
-) {
-    if let Some(d) = app
-        .history
-        .detail
-        .as_ref()
-        .filter(|d| d.detail.record.id == id)
-        .map(|d| d.detail.clone())
-    {
-        then(app, act, &d);
-        return;
-    }
-    let Some(host) = app.host.clone() else { return };
-    app.spawn(
-        host.traffic_detail(id),
-        move |app, act, result| match result {
-            Ok(d) => then(app, act, &d),
-            Err(e) => app.toast(Tone::Danger, e),
-        },
-    );
 }
 
 pub fn send_to_repeater(app: &mut App, act: &mut Act, id: Option<i64>) {
     let Some(id) = id.or_else(|| menu_target(app)) else {
         return;
     };
-    with_detail(app, id, repeater::load_from_history, act);
+    send_to(app, act, Pane::Repeater, id);
 }
 
 fn patch(app: &mut App, ids: Vec<i64>, patch: TrafficAnnotationPatch) {
@@ -181,16 +143,65 @@ fn targets(app: &App) -> Vec<i64> {
     }
 }
 
-pub fn annotate_color(app: &mut App, color: &str) {
-    let ids = targets(app);
-    patch(
-        app,
-        ids,
-        TrafficAnnotationPatch {
-            color: Some(color.to_string()),
-            ..TrafficAnnotationPatch::default()
-        },
+/// Exchange `id` as a message: read in full when the detail shows it, else its row's summary
+/// (the menu reads the rest when an item needs it).
+fn message_of(app: &App, id: i64) -> Option<Message> {
+    let h = &app.history;
+    if let Some(d) = h.detail.as_ref().filter(|d| d.detail.record.id == id) {
+        return Some(Message::from_detail(&d.detail, SOURCE));
+    }
+    h.row(id).map(|r| Message::from_record(&r.record, SOURCE))
+}
+
+/// Send exchange `id` to `to` (the grid's ⌘R, ⌘I, ⌘O, Enter and double-click).
+pub fn send_to(app: &mut App, act: &mut Act, to: Pane, id: i64) {
+    if let Some(msg) = message_of(app, id) {
+        message::send_read(app, act, to, &msg, Part::Request);
+    }
+}
+
+/// The shared message menu on exchange `id` (a row, or the detail's request and response),
+/// with what History adds: notes, tags, the bookmark and Highlight. The purges are in More.
+pub fn menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
+    let Some(msg) = message_of(app, id) else {
+        return Vec::new();
+    };
+    let row = app.history.row(id);
+    let has_note = row.is_some_and(|r| !r.note.is_empty());
+    let has_tags = row.is_some_and(|r| !r.tags.is_empty());
+    let bookmarked = row.is_some_and(|r| r.bookmarked);
+    let current = row.map(|r| r.color.as_str()).unwrap_or_default();
+    let mut annotations = vec![
+        MenuOption::new(if has_tags {
+            "Edit tags…"
+        } else {
+            "Add tags…"
+        })
+        .on_press(|s: &mut App, a| begin_note(s, a, true)),
+    ];
+    if has_note {
+        annotations.push(MenuOption::new("Clear note").on_press(|s: &mut App, _| clear_note(s)));
+    }
+    annotations.push(
+        MenuOption::new(if bookmarked {
+            "Remove bookmark"
+        } else {
+            "Bookmark"
+        })
+        .on_press(move |s: &mut App, _| bookmark(s, !bookmarked)),
     );
+    let kind = MenuKind::default()
+        .note(
+            if has_note {
+                "Edit note…"
+            } else {
+                "Add note…"
+            },
+            |s: &mut App, a| begin_note(s, a, false),
+        )
+        .highlight(targets(app), current)
+        .annotate(annotations);
+    message::menu(app, cx, &msg, kind)
 }
 
 pub fn bookmark(app: &mut App, on: bool) {
@@ -273,88 +284,6 @@ pub fn close_note(app: &mut App, act: &mut Act, save: bool) {
         }
     };
     patch(app, vec![edit.id], p);
-}
-
-/// Add host to scope / Remove host from scope: React's `changeScope` on the allow list.
-pub fn change_scope(app: &mut App, add: bool) {
-    let Some(target) = menu_target(app).and_then(|id| app.history.row(id)) else {
-        return;
-    };
-    let Some(host) = app.host.clone() else { return };
-    let name = target.record.host.clone();
-    app.spawn(host.scope_snapshot(), move |app, _, scope| {
-        let mut allow = scope.allow_hosts().to_vec();
-        let present = allow.iter().any(|h| h.eq_ignore_ascii_case(&name));
-        let notice = if add {
-            format!("{name} is in the allow list")
-        } else {
-            format!("{name} is not in the allow list")
-        };
-        if present == add {
-            app.toast(Tone::Neutral, notice);
-            return;
-        }
-        if add {
-            allow.push(name.clone());
-        } else {
-            allow.retain(|h| !h.eq_ignore_ascii_case(&name));
-        }
-        let Some(host) = app.host.clone() else { return };
-        let save = host.update_scope(
-            allow,
-            scope.deny_hosts().to_vec(),
-            scope.allow_loopback_lab(),
-        );
-        app.spawn(save, move |app, _, result| match result {
-            Ok(()) => app.toast(Tone::Success, notice),
-            Err(e) => app.toast(Tone::Danger, format!("Scope not saved: {e}")),
-        });
-    });
-}
-
-pub fn copy_url(app: &mut App, act: &mut Act) {
-    let Some(row) = menu_target(app).and_then(|id| app.history.row(id)) else {
-        return;
-    };
-    act.copy(record_url(&row.record));
-    app.toast(Tone::Neutral, "URL copied");
-}
-
-pub fn copy_curl(app: &mut App, act: &mut Act) {
-    let Some(id) = menu_target(app) else { return };
-    with_detail(
-        app,
-        id,
-        |app, act, d| {
-            act.copy(snippet::curl(d));
-            app.toast(Tone::Neutral, "cURL copied");
-        },
-        act,
-    );
-}
-
-/// Copy Code: the selected request in the chosen format.
-pub fn copy_code(app: &mut App, act: &mut Act) {
-    let Some(id) = app.history.selected() else {
-        return;
-    };
-    let (lang, label) = snippet::LANGS[app.history.snippet_lang.min(snippet::LANGS.len() - 1)];
-    with_detail(
-        app,
-        id,
-        move |app, act, d| {
-            act.copy(snippet::code(d, lang));
-            if lang == penta_proxy::SnippetLang::Curl {
-                app.toast(Tone::Neutral, "cURL copied");
-            } else {
-                app.toast(
-                    Tone::Neutral,
-                    format!("Copied {label} snippet (auth headers redacted)."),
-                );
-            }
-        },
-        act,
-    );
 }
 
 /// HAR: the chosen rows when more than one is chosen, else the newest 500 (React's export).
@@ -578,9 +507,4 @@ pub fn reset_filter(app: &mut App) {
     app.history.filter = filter::HistoryFilter::default();
     app.history.httpql_draft.clear();
     reload(app);
-}
-
-pub fn toggle_panel(app: &mut App, panel: Panel) {
-    let h = &mut app.history;
-    h.panel = if h.panel == panel { Panel::None } else { panel };
 }

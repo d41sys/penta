@@ -1,16 +1,19 @@
-== logs-telemetry
+== logs
 press dashboard-tabs:1
 tick 200
 settle
-== logs-audits
-press dashboard-logs-sub:1
+== logs-filter-open
+press dashboard-logs-filter
 tick 100
 settle
-== logs-events
-press dashboard-logs-sub:2
+== logs-errors-only
+press dashboard-logs-filter-level-0
+press dashboard-logs-filter-level-1
 tick 100
 settle
 == logs-filter-empty
+key Escape
+tick 100
 focus dashboard-logs-search:input
 type zz-no-such-event-zz
 tick 100
@@ -45,7 +48,13 @@ type idor, authz
 press dashboard-staged-submit
 tick 300
 settle
+== goals-lesson-mode-open
+press dashboard-lesson-mode
+tick 100
+settle
 == goals-gate-error
+key Escape
+tick 100
 focus dashboard-staged-title:input
 type x
 press dashboard-staged-submit

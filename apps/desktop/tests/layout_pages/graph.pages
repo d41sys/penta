@@ -1,8 +1,20 @@
+== filter-open
+press graph-filter
+tick 100
+settle
 == exploration-empty
+key Escape
+tick 100
 press graph-tabs:1
 tick 200
 settle
+== exploration-filter-open
+press graph-filter
+tick 100
+settle
 == hypotheses-empty
+key Escape
+tick 100
 press graph-tabs:2
 tick 200
 settle
@@ -17,6 +29,12 @@ settle
 focus graph-hyp-statement:input
 type Search reflects input
 press graph-hyp-add
+tick 300
+settle
+== hypothesis-closed
+focus graph-hyp-note:input
+type Reflected value is HTML-escaped in every context
+press graph-hyp-toggle
 tick 300
 settle
 == ingest
@@ -42,11 +60,38 @@ press graph-ingest-sample
 press graph-ingest-run
 tick 600
 settle
+press graph-ingest-kind
+tick 100
+press graph-ingest-kind:list:2
+tick 100
+press graph-ingest-sample
+press graph-ingest-run
+tick 600
+settle
 == asset-filled
 press graph-tabs:0
 tick 300
 settle
+== asset-node
+press graph-asset-view-node-0
+tick 100
+settle
+== asset-zoomed
+press graph-asset-view:in
+press graph-asset-view:in
+tick 100
+settle
+== asset-fit
+press graph-asset-view:reset
+tick 100
+settle
+== asset-filter-open
+press graph-filter
+tick 100
+settle
 == asset-dsl
+key Escape
+tick 100
 focus graph-dsl-query:input
 type method=GET
 press graph-dsl-apply
@@ -59,7 +104,11 @@ type status_code >= nope
 press graph-dsl-apply
 tick 200
 settle
+== more-open
+press graph-toolbar-more
+tick 100
+settle
 == asset-dsl-cleared
-press graph-dsl-clear
+press graph-toolbar-more:menu:0
 tick 200
 settle

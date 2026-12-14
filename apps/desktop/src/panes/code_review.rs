@@ -17,19 +17,18 @@ use penta_core::{
     parse_unified_diff, rank_diff_hotspots, scan_text_hotspots,
 };
 use penta_workflow::{
-    AtlasThreatItem, OpengrepVariantRule, RouteJumpIndex, SourceRoute, StrideError,
-    StrideThreatItem, SystemArchitectureInput, ThreatModelReport, ThreatSeverity, VariantError,
-    VariantFindingInput, VariantSinkKind, VariantSweepReport, correlate_routes_with_blackbox,
-    extract_routes_from_repo, generate_opengrep_variant_rule, generate_stride_atlas_threat_model,
-    run_local_variant_sweep,
+    OpengrepVariantRule, RouteJumpIndex, SourceRoute, StrideError, SystemArchitectureInput,
+    ThreatModelReport, ThreatSeverity, VariantError, VariantFindingInput, VariantSinkKind,
+    VariantSweepReport, correlate_routes_with_blackbox, extract_routes_from_repo,
+    generate_opengrep_variant_rule, generate_stride_atlas_threat_model, run_local_variant_sweep,
 };
-use weft::kit::{Banner, CodeEditor, MenuOption, Textarea, Tone};
-use weft::{Act, Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
+use weft::kit::{Banner, CodeEditor, Dialog, MenuOption, Tone};
+use weft::{Act, Builtin, Cx, El, col, el};
 
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, space};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid};
 
 const MAX_REPO_FILES_UI: usize = 500;
 const MAX_TRAFFIC_CORRELATE: usize = 500;
@@ -39,12 +38,19 @@ const MAX_FILE_ROWS: usize = 250;
 const MAX_HOTSPOT_ROWS: usize = 150;
 const MAX_ROUTE_ROWS: usize = 150;
 
-const TAB_LABELS: [&str; 4] = [
-    "Repo & Diff",
-    "Hotspots & Annotations",
-    "Routes & Variants",
-    "Triage & Threat Model",
+const TAB_LABELS: [&str; 6] = [
+    "Review",
+    "Diff",
+    "Hotspots",
+    "Variants",
+    "Triage",
+    "Threat model",
 ];
+
+/// The kit editor that shows the open file, in Review and beside a hotspot.
+const FILE_EDITOR: &str = "code-review-file-editor";
+/// The dialogs' width.
+const DIALOG_W: f32 = 560.0;
 
 const SEVERITY_OPTIONS: [&str; 5] = ["critical", "high", "medium", "low", "info"];
 
@@ -380,51 +386,60 @@ const SAMPLE_ARCH_WEB_JSON: &str = r#"{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CodeReviewTab {
     #[default]
-    RepoDiff,
+    Review,
+    Diff,
     Hotspots,
-    RoutesVariants,
-    TriageThreat,
+    Variants,
+    Triage,
+    ThreatModel,
 }
 
 impl CodeReviewTab {
     fn index(self) -> usize {
         match self {
-            Self::RepoDiff => 0,
-            Self::Hotspots => 1,
-            Self::RoutesVariants => 2,
-            Self::TriageThreat => 3,
+            Self::Review => 0,
+            Self::Diff => 1,
+            Self::Hotspots => 2,
+            Self::Variants => 3,
+            Self::Triage => 4,
+            Self::ThreatModel => 5,
         }
     }
 
     fn from_index(idx: usize) -> Self {
         match idx {
-            1 => Self::Hotspots,
-            2 => Self::RoutesVariants,
-            3 => Self::TriageThreat,
-            _ => Self::RepoDiff,
+            1 => Self::Diff,
+            2 => Self::Hotspots,
+            3 => Self::Variants,
+            4 => Self::Triage,
+            5 => Self::ThreatModel,
+            _ => Self::Review,
         }
     }
 }
 
+/// What the Hotspots section lists on its left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RepoRightView {
+pub enum FindingList {
     #[default]
-    FileViewer,
-    UnifiedDiff,
+    Hotspots,
+    Annotations,
 }
 
+/// What the Triage section shows beside the intake: the queue, or its export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum W14SubTab {
+pub enum TriageView {
     #[default]
-    Triage,
-    ThreatModel,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TriageExportFormat {
-    #[default]
+    Queue,
     Markdown,
     Csv,
+}
+
+/// A row of the threat checklist: MITRE ATLAS items come first, then STRIDE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreatRow {
+    Atlas(usize),
+    Stride(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -554,21 +569,34 @@ pub struct State {
     selected_file: Option<String>,
     selected_file_content: Option<String>,
     selected_file_error: Option<String>,
+    file_loading: bool,
+    /// The line to bring into view once the file being read arrives.
+    pending_line: Option<u32>,
     repo_error: Option<String>,
     repo_busy: bool,
-    repo_right_view: RepoRightView,
-    repo_right_open: bool,
+
+    // Diff
     diff_base_ref: String,
     diff_head_ref: String,
     diff_input: String,
+    diff_paste_open: bool,
+    diff_busy: bool,
     parsed_diff: Option<CodeReviewDiff>,
+    selected_diff_file: Option<usize>,
     diff_hotspots: Vec<HotspotScore>,
     diff_error: Option<String>,
 
-    // Tab 2: Hotspots & Annotations
+    // Hotspots & annotations
+    finding_list: FindingList,
+    finding_list_open: bool,
     hotspot_scores: Vec<HotspotScore>,
     hotspot_scanning: bool,
+    hotspot_error: Option<String>,
     hotspot_category_filter: Option<HotspotCategory>,
+    category_open: bool,
+    selected_hotspot: Option<(String, u32)>,
+    selected_annotation: Option<String>,
+    ann_dialog_open: bool,
     annotations: Vec<CodeReviewAnnotationRecord>,
     ann_file_path: String,
     ann_line_start: String,
@@ -579,11 +607,13 @@ pub struct State {
     ann_body: String,
     ann_error: Option<String>,
 
-    // Tab 3: Routes & Variants (W13)
+    // Variants (W13)
     routes: Vec<SourceRoute>,
     route_index: Option<RouteJumpIndex>,
     routes_busy: bool,
     routes_error: Option<String>,
+    selected_route: Option<usize>,
+    rule_dialog_open: bool,
     variant_finding_id: String,
     variant_title: String,
     variant_file_path: String,
@@ -598,19 +628,21 @@ pub struct State {
     variant_busy: bool,
     variant_error: Option<String>,
 
-    // Tab 4: Triage & Threat Model (W14)
-    w14_subtab: W14SubTab,
-    w14_subtab_open: bool,
+    // Triage & threat model (W14)
     triage_source_idx: usize,
     triage_source_open: bool,
     triage_input: String,
     triage_queue: Vec<TriageQueueEntry>,
     triage_error: Option<String>,
-    triage_export_format: TriageExportFormat,
-    triage_export_open: bool,
+    selected_triage: Option<usize>,
+    triage_view: TriageView,
+    triage_view_open: bool,
     arch_input: String,
     threat_report: Option<ThreatModelReport>,
     threat_error: Option<String>,
+    selected_threat: Option<ThreatRow>,
+    /// Where each split's divider was left.
+    splits: ui::Splits,
     threat_preview_mode: ThreatPreviewMode,
     threat_preview_open: bool,
 }
@@ -631,9 +663,15 @@ impl Default for State {
             .map(rank_diff_hotspots)
             .unwrap_or_default();
 
+        let selected_diff_file = parsed_diff
+            .as_ref()
+            .filter(|d| !d.files.is_empty())
+            .map(|_| 0);
+        let selected_triage = (!triage_queue.is_empty()).then_some(0);
+
         Self {
             loaded: false,
-            tab: CodeReviewTab::RepoDiff,
+            tab: CodeReviewTab::Review,
 
             repo_path: String::new(),
             opened_repo_root: None,
@@ -652,20 +690,31 @@ impl Default for State {
             selected_file: None,
             selected_file_content: None,
             selected_file_error: None,
+            file_loading: false,
+            pending_line: None,
             repo_error: None,
             repo_busy: false,
-            repo_right_view: RepoRightView::FileViewer,
-            repo_right_open: false,
+
             diff_base_ref: "HEAD~1".to_string(),
             diff_head_ref: "HEAD".to_string(),
             diff_input: SAMPLE_UNIFIED_DIFF.to_string(),
+            diff_paste_open: false,
+            diff_busy: false,
             parsed_diff,
+            selected_diff_file,
             diff_hotspots,
             diff_error: None,
 
+            finding_list: FindingList::Hotspots,
+            finding_list_open: false,
             hotspot_scores: Vec::new(),
             hotspot_scanning: false,
+            hotspot_error: None,
             hotspot_category_filter: None,
+            category_open: false,
+            selected_hotspot: None,
+            selected_annotation: None,
+            ann_dialog_open: false,
             annotations: Vec::new(),
             ann_file_path: "src/api/invoices.rs".to_string(),
             ann_line_start: "25".to_string(),
@@ -680,6 +729,8 @@ impl Default for State {
             route_index: None,
             routes_busy: false,
             routes_error: None,
+            selected_route: None,
+            rule_dialog_open: false,
             variant_finding_id: "F-SQLI-001".to_string(),
             variant_title: "Dynamic SQL query interpolation".to_string(),
             variant_file_path: "src/api/invoices.rs".to_string(),
@@ -696,18 +747,19 @@ impl Default for State {
             variant_busy: false,
             variant_error: None,
 
-            w14_subtab: W14SubTab::Triage,
-            w14_subtab_open: false,
             triage_source_idx: 0,
             triage_source_open: false,
             triage_input: SAMPLE_HACKERONE_JSON.to_string(),
             triage_queue,
             triage_error: None,
-            triage_export_format: TriageExportFormat::Markdown,
-            triage_export_open: false,
+            selected_triage,
+            triage_view: TriageView::Queue,
+            triage_view_open: false,
             arch_input: SAMPLE_ARCH_AI_JSON.to_string(),
             threat_report,
             threat_error: None,
+            selected_threat: None,
+            splits: ui::Splits::default(),
             threat_preview_mode: ThreatPreviewMode::Checklist,
             threat_preview_open: false,
         }
@@ -835,13 +887,14 @@ fn open_repo_action(app: &mut App) {
 fn select_repo_file(app: &mut App, rel_path: String) {
     app.code_review.selected_file = Some(rel_path.clone());
     app.code_review.ann_file_path = rel_path.clone();
-    app.code_review.repo_right_view = RepoRightView::FileViewer;
     let Some(root) = app.code_review.opened_repo_root.clone() else {
         app.code_review.selected_file_content = None;
+        app.code_review.pending_line = None;
         app.code_review.selected_file_error =
             Some("Open a repository first to read file content.".to_string());
         return;
     };
+    app.code_review.file_loading = true;
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -853,17 +906,44 @@ fn select_repo_file(app: &mut App, rel_path: String) {
             .await
             .map_err(|e| e.to_string())?
         },
-        |app, _, res| match res {
-            Ok(content) => {
-                app.code_review.selected_file_content = Some(content);
-                app.code_review.selected_file_error = None;
-            }
-            Err(err) => {
-                app.code_review.selected_file_content = None;
-                app.code_review.selected_file_error = Some(err);
+        |app, act, res| {
+            app.code_review.file_loading = false;
+            match res {
+                Ok(content) => {
+                    app.code_review.selected_file_content = Some(content);
+                    app.code_review.selected_file_error = None;
+                    if let Some(line) = app.code_review.pending_line.take() {
+                        act.scroll_center(line_key(line));
+                    }
+                }
+                Err(err) => {
+                    app.code_review.selected_file_content = None;
+                    app.code_review.selected_file_error = Some(err);
+                    app.code_review.pending_line = None;
+                }
             }
         },
     );
+}
+
+/// The key of 1-based `line` in the file editor (the kit numbers its lines from 0).
+fn line_key(line: u32) -> String {
+    format!("{FILE_EDITOR}:line:{}", line.saturating_sub(1))
+}
+
+/// Open `path` in the viewer with `line` in view: at once when the file is already shown,
+/// else once it has been read.
+fn open_at_line(app: &mut App, act: &mut Act, path: String, line: u32) {
+    let st = &app.code_review;
+    let shown = st.selected_file.as_deref() == Some(path.as_str())
+        && st.selected_file_content.is_some()
+        && !st.file_loading;
+    if shown {
+        act.scroll_center(line_key(line));
+    } else {
+        app.code_review.pending_line = Some(line);
+        select_repo_file(app, path);
+    }
 }
 
 fn cycle_file_coverage_status(app: &mut App, file_path: String, next_status: CodeReviewStatus) {
@@ -920,9 +1000,11 @@ fn parse_diff_action(app: &mut App) {
             let hotspots = rank_diff_hotspots(&diff);
             let file_count = diff.files.len();
             let hotspot_count: usize = hotspots.iter().map(|s| s.hotspots.len()).sum();
+            app.code_review.selected_diff_file = (file_count > 0).then_some(0);
             app.code_review.parsed_diff = Some(diff);
             app.code_review.diff_hotspots = hotspots;
             app.code_review.diff_error = None;
+            app.code_review.diff_paste_open = false;
             app.toast(
                 Tone::Success,
                 format!("Parsed diff: {file_count} file(s), {hotspot_count} security hotspot(s)."),
@@ -946,6 +1028,7 @@ fn run_git_diff_action(app: &mut App) {
     let base = app.code_review.diff_base_ref.trim().to_string();
     let head = app.code_review.diff_head_ref.trim().to_string();
     app.code_review.diff_error = None;
+    app.code_review.diff_busy = true;
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -957,22 +1040,27 @@ fn run_git_diff_action(app: &mut App) {
             .await
             .map_err(|e| e.to_string())?
         },
-        |app, _, res| match res {
-            Ok((diff, hotspots)) => {
-                let file_count = diff.files.len();
-                let hotspot_count: usize = hotspots.iter().map(|s| s.hotspots.len()).sum();
-                app.code_review.parsed_diff = Some(diff);
-                app.code_review.diff_hotspots = hotspots;
-                app.code_review.diff_error = None;
-                app.code_review.repo_right_view = RepoRightView::UnifiedDiff;
-                app.toast(
-                    Tone::Success,
-                    format!("Git diff loaded: {file_count} file(s), {hotspot_count} hotspot(s)."),
-                );
-            }
-            Err(err) => {
-                app.code_review.diff_error = Some(err.clone());
-                app.toast(Tone::Warning, format!("Git diff failed: {err}"));
+        |app, _, res| {
+            app.code_review.diff_busy = false;
+            match res {
+                Ok((diff, hotspots)) => {
+                    let file_count = diff.files.len();
+                    let hotspot_count: usize = hotspots.iter().map(|s| s.hotspots.len()).sum();
+                    app.code_review.selected_diff_file = (file_count > 0).then_some(0);
+                    app.code_review.parsed_diff = Some(diff);
+                    app.code_review.diff_hotspots = hotspots;
+                    app.code_review.diff_error = None;
+                    app.toast(
+                        Tone::Success,
+                        format!(
+                            "Git diff loaded: {file_count} file(s), {hotspot_count} hotspot(s)."
+                        ),
+                    );
+                }
+                Err(err) => {
+                    app.code_review.diff_error = Some(err.clone());
+                    app.toast(Tone::Warning, format!("Git diff failed: {err}"));
+                }
             }
         },
     );
@@ -984,13 +1072,14 @@ fn scan_repo_hotspots_action(app: &mut App) {
         (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
     });
     let Some(root) = root else {
-        app.code_review.repo_error =
+        app.code_review.hotspot_error =
             Some("Open or enter a repository path before scanning.".to_string());
         return;
     };
     let store = app.host.as_ref().map(|h| h.store.clone());
     let ts = now_ms();
     app.code_review.hotspot_scanning = true;
+    app.code_review.hotspot_error = None;
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -1031,6 +1120,7 @@ fn scan_repo_hotspots_action(app: &mut App) {
                     );
                 }
                 Err(err) => {
+                    app.code_review.hotspot_error = Some(err.clone());
                     app.toast(Tone::Danger, format!("Hotspot scan failed: {err}"));
                 }
             }
@@ -1107,6 +1197,7 @@ fn create_annotation_action(app: &mut App) {
                 app.code_review.coverage_summary = summary;
                 app.code_review.ann_body.clear();
                 app.code_review.ann_error = None;
+                app.code_review.ann_dialog_open = false;
                 app.toast(Tone::Success, "Saved line-anchored annotation.");
             }
             Err(err) => {
@@ -1193,6 +1284,8 @@ fn extract_and_correlate_routes_action(app: &mut App) {
                         .count();
                     app.code_review.opened_repo_root = Some(root);
                     app.code_review.routes = routes;
+                    app.code_review.selected_route =
+                        (!index.correlations.is_empty()).then_some(0);
                     app.code_review.route_index = Some(index);
                     app.code_review.routes_error = None;
                     app.toast(
@@ -1242,6 +1335,7 @@ fn generate_opengrep_rule_action(app: &mut App) {
             );
             set_generated_rule(&mut app.code_review, rule);
             app.code_review.variant_error = None;
+            app.code_review.rule_dialog_open = false;
         }
         Err(err) => {
             app.code_review.variant_error = Some(err.to_string());
@@ -1330,6 +1424,7 @@ fn run_triage_queue_action(app: &mut App) {
         Ok(queue) => {
             let count = queue.len();
             let kev_count = queue.iter().filter(|e| e.finding.in_kev).count();
+            app.code_review.selected_triage = (count > 0).then_some(0);
             app.code_review.triage_queue = queue;
             app.code_review.triage_error = None;
             app.toast(
@@ -1357,6 +1452,7 @@ fn run_threat_model_action(app: &mut App) {
                 Ok(report) => {
                     let s_count = report.stride_checklist.len();
                     let a_count = report.atlas_checklist.len();
+                    app.code_review.selected_threat = None;
                     app.code_review.threat_report = Some(report);
                     app.code_review.threat_error = None;
                     app.toast(
@@ -1426,21 +1522,6 @@ fn parse_line_range(start: &str, end: &str) -> Result<(u32, u32), &'static str> 
         return Err(MSG);
     }
     Ok((line_start, line_end))
-}
-
-/// One entry of a result list: its words on the inset; the caller puts a hairline under it.
-fn result_row(t: &weft::Theme, key: String) -> El<App> {
-    col()
-        .key(key)
-        .w_full()
-        .pad_xy(Tokens::of(t).inset, space::SM)
-        .gap(space::XS)
-}
-
-/// A block of controls or headings inside a scrolling region, on the inset.
-fn inset_block(t: &weft::Theme) -> El<App> {
-    let tk = Tokens::of(t);
-    col().w_full().pad_xy(tk.inset, tk.block).gap(space::SM)
 }
 
 fn status_label(status: CodeReviewStatus) -> &'static str {
@@ -1527,6 +1608,16 @@ fn priority_tier_tone(tier: PriorityTier) -> Tone {
         PriorityTier::P1High => Tone::Warning,
         PriorityTier::P2Medium => Tone::Neutral,
         PriorityTier::P3Low => Tone::Neutral,
+    }
+}
+
+/// An SLA status in words, sentence case and short enough for its tag.
+fn sla_words(status: SlaStatus) -> String {
+    match status {
+        SlaStatus::OnTrack => "On track".to_string(),
+        SlaStatus::DueSoon { days_remaining } => format!("Due in {days_remaining}d"),
+        SlaStatus::Breached { overdue_days } => format!("{overdue_days}d overdue"),
+        SlaStatus::Stale { days_since_update } => format!("Stale {days_since_update}d"),
     }
 }
 
@@ -1628,1868 +1719,1864 @@ pub fn select_section(app: &mut App, index: usize) {
     app.code_review.tab = CodeReviewTab::from_index(index);
 }
 
+/// One header action: `label` as its name and tooltip, or `busy` (disabled) while it runs.
+fn run_action(
+    cx: &Cx,
+    key: &str,
+    label: &str,
+    busy: Option<&str>,
+    glyph: Builtin,
+    run: fn(&mut App),
+) -> El<App> {
+    let words = busy.unwrap_or(label);
+    ui::chrome_button(key, words, glyph)
+        .disabled(busy.is_some())
+        .on_press(move |s: &mut App, _| run(s))
+        .build(cx)
+        .tooltip(words)
+}
+
+/// The island header's actions (`panes::header_actions`): each section's run, disabled with
+/// its progress as its name while it runs.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.code_review;
+    match st.tab {
+        CodeReviewTab::Review => vec![run_action(
+            cx,
+            "code-review-ledger-refresh",
+            "Refresh coverage",
+            None,
+            Builtin::Refresh,
+            refresh_ledger,
+        )],
+        CodeReviewTab::Diff => vec![run_action(
+            cx,
+            "code-review-git-diff",
+            "Run git diff",
+            st.diff_busy.then_some("Running git diff…"),
+            Builtin::GitFork,
+            run_git_diff_action,
+        )],
+        CodeReviewTab::Hotspots => vec![run_action(
+            cx,
+            "code-review-scan-hotspots",
+            "Scan repository for hotspots",
+            st.hotspot_scanning.then_some("Scanning…"),
+            Builtin::Search,
+            scan_repo_hotspots_action,
+        )],
+        CodeReviewTab::Variants => vec![
+            run_action(
+                cx,
+                "code-review-extract-routes",
+                "Extract routes and correlate traffic",
+                st.routes_busy.then_some("Extracting routes…"),
+                Builtin::Refresh,
+                extract_and_correlate_routes_action,
+            ),
+            run_action(
+                cx,
+                "code-review-variant-generate",
+                "Generate Opengrep rule",
+                None,
+                Builtin::CodeXml,
+                generate_opengrep_rule_action,
+            ),
+            run_action(
+                cx,
+                "code-review-sweep-variants",
+                "Sweep for variants",
+                st.variant_busy.then_some("Sweeping…"),
+                Builtin::Play,
+                run_variant_sweep_action,
+            ),
+        ],
+        CodeReviewTab::Triage => vec![run_action(
+            cx,
+            "code-review-build-triage",
+            "Build triage queue",
+            None,
+            Builtin::Play,
+            run_triage_queue_action,
+        )],
+        CodeReviewTab::ThreatModel => vec![run_action(
+            cx,
+            "code-review-generate-threat-model",
+            "Generate threat model",
+            None,
+            Builtin::Shield,
+            run_threat_model_action,
+        )],
+    }
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::CodeReview);
     let size = app.pane_size(cx, Pane::CodeReview);
-    let mut tb = ui::toolbar("code-review-toolbar", pane_w);
-
-    match app.code_review.tab {
-        CodeReviewTab::RepoDiff => {
-            let sum = &app.code_review.coverage_summary;
-            let cov_tag = ui::tag(
-                cx,
-                format!("{} tracked · {} clean", sum.total_files, sum.clean),
-                if sum.flagged > 0 {
-                    Tone::Warning
-                } else {
-                    Tone::Neutral
-                },
-            );
-            let open_btn = ui::button(
-                cx,
-                "code-review-open-repo",
-                if app.code_review.repo_busy {
-                    "Opening…"
-                } else {
-                    "Open Repo"
-                },
-                Kind::Primary,
-            )
-            .icon(Builtin::Folder)
-            .disabled(app.code_review.repo_busy)
-            .on_press(|s: &mut App, _| open_repo_action(s))
-            .build(cx);
-            tb = tb
-                .end(Item::new(cov_tag, 148.0).fold(
-                    1,
-                    MenuOption::new("Refresh coverage ledger").on_press(|s: &mut App, _| {
-                        refresh_ledger(s);
-                    }),
-                ))
-                .end(Item::new(open_btn, 124.0));
-        }
-        CodeReviewTab::Hotspots => {
-            let scan_btn = ui::button(
-                cx,
-                "code-review-scan-hotspots",
-                if app.code_review.hotspot_scanning {
-                    "Scanning…"
-                } else {
-                    "Scan Repo Hotspots"
-                },
-                Kind::Primary,
-            )
-            .icon(Builtin::Search)
-            .disabled(app.code_review.hotspot_scanning)
-            .on_press(|s: &mut App, _| scan_repo_hotspots_action(s))
-            .build(cx);
-            let refresh_btn = ui::button(cx, "code-review-ledger-refresh", "Refresh", Kind::Quiet)
-                .icon(Builtin::Refresh)
-                .on_press(|s: &mut App, _| refresh_ledger(s))
-                .build(cx);
-            tb = tb
-                .end(Item::new(refresh_btn, 96.0).fold(
-                    1,
-                    MenuOption::new("Refresh ledger").on_press(|s: &mut App, _| refresh_ledger(s)),
-                ))
-                .end(Item::new(scan_btn, 172.0));
-        }
-        CodeReviewTab::RoutesVariants => {
-            let extract_btn = ui::button(
-                cx,
-                "code-review-extract-routes",
-                if app.code_review.routes_busy {
-                    "Extracting…"
-                } else {
-                    "Extract & Correlate"
-                },
-                Kind::Quiet,
-            )
-            .icon(Builtin::Refresh)
-            .disabled(app.code_review.routes_busy)
-            .on_press(|s: &mut App, _| extract_and_correlate_routes_action(s))
-            .build(cx);
-            let sweep_btn = ui::button(
-                cx,
-                "code-review-sweep-variants",
-                if app.code_review.variant_busy {
-                    "Sweeping…"
-                } else {
-                    "Sweep Variants"
-                },
-                Kind::Primary,
-            )
-            .icon(Builtin::Play)
-            .disabled(app.code_review.variant_busy)
-            .on_press(|s: &mut App, _| run_variant_sweep_action(s))
-            .build(cx);
-            tb = tb
-                .end(
-                    Item::new(extract_btn, 168.0).fold(
-                        1,
-                        MenuOption::new("Extract & Correlate Routes")
-                            .on_press(|s: &mut App, _| extract_and_correlate_routes_action(s)),
-                    ),
-                )
-                .end(Item::new(sweep_btn, 146.0));
-        }
-        CodeReviewTab::TriageThreat => {
-            let primary = match app.code_review.w14_subtab {
-                W14SubTab::Triage => {
-                    let btn = ui::button(
-                        cx,
-                        "code-review-build-triage",
-                        "Build Triage Queue",
-                        Kind::Primary,
-                    )
-                    .icon(Builtin::Play)
-                    .on_press(|s: &mut App, _| run_triage_queue_action(s))
-                    .build(cx);
-                    Item::new(btn, 164.0)
-                }
-                W14SubTab::ThreatModel => {
-                    let btn = ui::button(
-                        cx,
-                        "code-review-generate-threat-model",
-                        "Generate Model",
-                        Kind::Primary,
-                    )
-                    .icon(Builtin::Shield)
-                    .on_press(|s: &mut App, _| run_threat_model_action(s))
-                    .build(cx);
-                    Item::new(btn, 148.0)
-                }
-            };
-            tb = tb.end(primary);
-        }
-    }
-
-    let body = match app.code_review.tab {
-        CodeReviewTab::RepoDiff => view_repo_diff(app, cx, size),
-        CodeReviewTab::Hotspots => view_hotspots_annotations(app, cx, size),
-        CodeReviewTab::RoutesVariants => view_routes_variants(app, cx, size),
-        CodeReviewTab::TriageThreat => view_triage_threat(app, cx, size),
+    let (bar, body) = match app.code_review.tab {
+        CodeReviewTab::Review => (
+            Some(review_toolbar(app, cx, pane_w, size)),
+            view_review(app, cx),
+        ),
+        CodeReviewTab::Diff => (Some(diff_toolbar(app, cx, pane_w)), view_diff(app, cx)),
+        CodeReviewTab::Hotspots => (
+            Some(hotspots_toolbar(app, cx, pane_w)),
+            view_hotspots(app, cx, size),
+        ),
+        CodeReviewTab::Variants => (None, view_variants(app, cx)),
+        CodeReviewTab::Triage => (
+            Some(triage_toolbar(app, cx, pane_w)),
+            view_triage(app, cx, size),
+        ),
+        CodeReviewTab::ThreatModel => (
+            Some(threat_toolbar(app, cx, pane_w)),
+            view_threat(app, cx, size),
+        ),
     };
-
-    col()
-        .key("code-review-root")
-        .w_full()
-        .h_full()
-        .child(tb.build(app, cx))
-        .child(ui::divider(t))
-        .child(body)
+    let mut root = col().key("code-review-root").w_full().h_full();
+    if let Some(bar) = bar {
+        root = root.child(bar).child(ui::divider(t));
+    }
+    root.child(body)
+        .children(annotation_dialog(app, cx))
+        .children(rule_dialog(app, cx))
+        .children(diff_paste_dialog(app, cx))
 }
 
-// ---- Tab 1: Repo & Diff -------------------------------------------------------------------
+// ---- Review: files and the viewer ---------------------------------------------------------
 
-fn view_repo_diff(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+fn review_toolbar(app: &App, cx: &Cx, pane_w: f32, size: Size) -> El<App> {
+    let tk = Tokens::of(cx.theme());
     let st = &app.code_review;
+    let filter_w = if size == Size::Compact { 140.0 } else { 200.0 };
+    let open_w = 112.0;
+    let path_w = (pane_w - 2.0 * tk.inset - 2.0 * tk.gap - filter_w - open_w).max(160.0);
+    let path = ui::field(
+        cx,
+        "code-review-repo-path",
+        "Repository folder",
+        st.repo_path.clone(),
+    )
+    .placeholder("Repository folder")
+    .leading_icon(Builtin::Folder)
+    .on_change(|s: &mut App, _, v| s.code_review.repo_path = v)
+    .build(cx)
+    .w(path_w);
+    let filter = ui::field(
+        cx,
+        "code-review-file-filter",
+        "Filter files",
+        st.file_filter.clone(),
+    )
+    .placeholder("Filter files")
+    .leading_icon(Builtin::Search)
+    .on_change(|s: &mut App, _, v| s.code_review.file_filter = v)
+    .build(cx)
+    .w(filter_w);
+    let open = ui::button(
+        cx,
+        "code-review-open-repo",
+        if st.repo_busy {
+            "Opening…"
+        } else {
+            "Open repo"
+        },
+        Kind::Primary,
+    )
+    .icon(Builtin::Folder)
+    .disabled(st.repo_busy)
+    .on_press(|s: &mut App, _| open_repo_action(s))
+    .build(cx);
+    ui::toolbar("code-review-toolbar", pane_w)
+        .start(Item::new(path, path_w))
+        .start(Item::new(filter, filter_w))
+        .end(Item::new(open, open_w))
+        .build(app, cx)
+}
 
-    let path_bar = row()
-        .key("code-review-repo-bar")
-        .w_full()
-        .pad_xy(tk.inset, space::SM)
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(
-            ui::labeled_field(
-                cx,
-                "Repo",
-                ui::field(
-                    cx,
-                    "code-review-repo-path",
-                    "Confined repository root path",
-                    st.repo_path.clone(),
-                )
-                .on_change(|s: &mut App, _, v| {
-                    s.code_review.repo_path = v;
-                })
-                .build(cx)
-                .w(0.0)
-                .min_w(0.0)
-                .grow(1.0),
-            )
-            .w(0.0)
-            .min_w(0.0)
-            .grow(1.0),
-        )
-        .child(
-            ui::field(
-                cx,
-                "code-review-file-filter",
-                "Filter files",
-                st.file_filter.clone(),
-            )
-            .leading_icon(Builtin::Search)
-            .on_change(|s: &mut App, _, v| {
-                s.code_review.file_filter = v;
-            })
-            .build(cx)
-            .w(if size == Size::Compact { 140.0 } else { 200.0 }),
-        );
+fn view_review(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.code_review;
+    let sum = &st.coverage_summary;
+    let files = ui::region(
+        cx,
+        "code-review-files-pane",
+        "Files",
+        vec![ui::text::caption(
+            cx.theme(),
+            format!(
+                "{} tracked, {} clean, {} flagged",
+                sum.total_files, sum.clean, sum.flagged
+            ),
+        )],
+        files_body(app, cx),
+    );
+    let title = st.selected_file.as_deref().unwrap_or("File");
+    let viewer = ui::region(
+        cx,
+        "code-review-viewer-pane",
+        title,
+        Vec::new(),
+        file_viewer(app, cx),
+    );
+    split(
+        app,
+        cx,
+        "code-review-review-body",
+        (grid::cols_w(&FILE_COLS) + 32.0, 0.0),
+        (files, viewer),
+    )
+}
 
-    let summary = &st.coverage_summary;
-    let coverage_strip = wrap_row()
-        .key("code-review-coverage-strip")
-        .pad_xy(tk.inset, space::XS)
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(ui::tag(
-            cx,
-            format!("Files: {}", st.repo_files.len()),
-            Tone::Neutral,
-        ))
-        .child(ui::tag(
-            cx,
-            format!("Unreviewed: {}", summary.unreviewed),
-            Tone::Neutral,
-        ))
-        .child(ui::tag(
-            cx,
-            format!("In review: {}", summary.in_review),
-            Tone::Neutral,
-        ))
-        .child(ui::tag(
-            cx,
-            format!("Clean: {}", summary.clean),
-            Tone::Success,
-        ))
-        .child(ui::tag(
-            cx,
-            format!("Flagged: {}", summary.flagged),
-            if summary.flagged > 0 {
-                Tone::Danger
-            } else {
-                Tone::Neutral
-            },
-        ))
-        .child(ui::tag(
-            cx,
-            format!("Annotations: {}", summary.total_annotations),
-            Tone::Neutral,
-        ));
+/// A list beside its detail in this pane (one over the other when compact or when they do
+/// not fit), the list keeping `min_left` and the detail `min_right`; the divider is kept in
+/// the pane's state.
+fn split(
+    app: &App,
+    cx: &Cx,
+    key: &'static str,
+    (min_left, min_right): (f32, f32),
+    (left, right): (El<App>, El<App>),
+) -> El<App> {
+    let span = (
+        app.pane_width(cx, Pane::CodeReview),
+        app.below_toolbar(cx, Pane::CodeReview),
+    );
+    ui::split(
+        key,
+        "Resize the two sides",
+        &app.code_review.splits.get(key),
+        span,
+    )
+    .list_detail(min_left, min_right)
+    .stack(app.pane_size(cx, Pane::CodeReview) == Size::Compact)
+    .build(cx, left, right, move |s| s.code_review.splits.at(key))
+    .grow(1.0)
+    .h(0.0)
+}
 
-    // Build status map from persisted SQLite coverage records
+/// A table over the chosen row's strip, the divider between them; the strip scrolls.
+fn over(app: &App, cx: &Cx, key: &'static str, table: El<App>, strip: El<App>) -> El<App> {
+    let span = (
+        app.pane_width(cx, Pane::CodeReview),
+        app.below_toolbar(cx, Pane::CodeReview),
+    );
+    ui::split(
+        key,
+        "Resize the two sides",
+        &app.code_review.splits.get(key),
+        span,
+    )
+    .over(0.62)
+    .build(
+        cx,
+        table,
+        col()
+            .fade_scroll_y(cx, &format!("{key}-scroll"), ui::Surface::Island)
+            .child(strip),
+        move |s| s.code_review.splits.at(key),
+    )
+    .grow(1.0)
+    .h(0.0)
+}
+
+const FILE_COLS: [grid::Col<'static>; 4] = [
+    grid::Col::fill("Path", 120.0),
+    grid::Col::num("Score", 56.0),
+    grid::Col::text("Status", 96.0),
+    grid::Col::text("", 48.0),
+];
+
+fn files_body(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let st = &app.code_review;
+    if st.repo_busy {
+        return ui::loading_state(cx, "code-review-files-loading", "Opening repository…");
+    }
+    if let Some(err) = &st.repo_error {
+        return ui::error_state(cx, "code-review-repo-error", err, |s: &mut App, _| {
+            open_repo_action(s)
+        });
+    }
     let status_map: HashMap<&str, &CodeReviewFileRecord> = st
         .file_records
         .iter()
         .map(|rec| (rec.file_path.as_str(), rec))
         .collect();
-
     let filter_lower = st.file_filter.trim().to_ascii_lowercase();
-    let display_paths: Vec<String> = if !st.repo_files.is_empty() {
-        st.repo_files
-            .iter()
-            .filter(|p| filter_lower.is_empty() || p.to_ascii_lowercase().contains(&filter_lower))
-            .cloned()
-            .collect()
-    } else {
+    let matches =
+        |p: &&String| filter_lower.is_empty() || p.to_ascii_lowercase().contains(&filter_lower);
+    let display_paths: Vec<&String> = if st.repo_files.is_empty() {
         st.file_records
             .iter()
-            .map(|r| r.file_path.clone())
-            .filter(|p| filter_lower.is_empty() || p.to_ascii_lowercase().contains(&filter_lower))
+            .map(|r| &r.file_path)
+            .filter(matches)
             .collect()
-    };
-
-    let mut file_list = col()
-        .key("code-review-files-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-
-    if let Some(err) = &st.repo_error {
-        file_list =
-            file_list.child(col().pad_xy(tk.inset, space::SM).child(
-                Banner::callout("code-review-repo-error", Tone::Danger, err.clone()).build(cx),
-            ));
-    }
-
-    if display_paths.is_empty() {
-        file_list = file_list.child(ui::empty_state(
-            cx,
-            "code-review-files-empty",
-            "No repository files loaded",
-            Some("Enter a repository path above and click Open Repo to inspect files with cap-std confinement."),
-            None,
-        ));
     } else {
-        for (idx, rel_path) in display_paths.iter().take(MAX_FILE_ROWS).enumerate() {
-            let is_selected = st.selected_file.as_deref() == Some(rel_path.as_str());
+        st.repo_files.iter().filter(matches).collect()
+    };
+    if display_paths.is_empty() {
+        let (title, message) = if filter_lower.is_empty() {
+            ("No files yet", "Open a repository to list its files here.")
+        } else {
+            ("No matching files", "Clear or change the filter.")
+        };
+        return ui::empty_state(cx, "code-review-files-empty", title, Some(message), None);
+    }
+    let rows = display_paths
+        .iter()
+        .take(MAX_FILE_ROWS)
+        .enumerate()
+        .map(|(idx, rel_path)| {
             let record = status_map.get(rel_path.as_str()).copied();
             let status = record.map_or(CodeReviewStatus::Unreviewed, |r| r.status);
             let next_st = next_review_status(status);
-            let path_for_select = rel_path.clone();
-            let path_for_toggle = rel_path.clone();
-
-            let mut item_row = row()
+            let (path_for_select, path_for_toggle) = ((*rel_path).clone(), (*rel_path).clone());
+            let score = record
+                .filter(|r| r.hotspot_score > 0)
+                .map(|r| grid::figure(&ink, r.hotspot_score.to_string()));
+            let cycle = ui::icon_button(
+                cx,
+                &format!("code-review-file-status-{idx}"),
+                &format!("Set status to {}", status_label(next_st)),
+                Builtin::Check,
+            )
+            .on_press(move |s: &mut App, _| {
+                cycle_file_coverage_status(s, path_for_toggle.clone(), next_st);
+            })
+            .build(cx);
+            grid::Table::new(&ink, &FILE_COLS)
+                .row(
+                    st.selected_file.as_deref() == Some(rel_path.as_str()),
+                    vec![
+                        Some(grid::mono(&ink, (*rel_path).clone(), ink.body)),
+                        score,
+                        Some(ui::tag(
+                            cx,
+                            status_label(status).to_string(),
+                            status_tone(status),
+                        )),
+                        Some(cycle),
+                    ],
+                )
                 .key(format!("code-review-file-row-{idx}"))
-                .role(Role::Option)
-                .label(rel_path.clone())
-                .selected(is_selected)
-                .focusable()
-                .focus_ring(t.colors.focus_ring)
-                .w_full()
-                .pad_xy(tk.inset, space::XS)
-                .gap(space::SM)
-                .align(Align::Center)
-                .fill(if is_selected {
-                    ui::color::selection(t)
-                } else {
-                    weft::Color::TRANSPARENT
-                })
-                .hover_fill(if is_selected {
-                    ui::color::selection(t)
-                } else {
-                    ui::color::hover(t)
-                })
-                .on_press(move |s: &mut App| {
-                    select_repo_file(s, path_for_select.clone());
-                })
-                .child(
-                    ui::text::data(t, rel_path.as_str())
-                        .min_w(0.0)
-                        .shrink(1.0)
-                        .tooltip(rel_path.clone()),
-                )
-                .child(row().grow(1.0));
-
-            if let Some(rec) = record
-                && rec.hotspot_score > 0
-            {
-                item_row = item_row.child(ui::tag(
-                    cx,
-                    format!("{}", rec.hotspot_score),
-                    hotspot_score_tone(rec.hotspot_score),
-                ));
-            }
-
-            item_row = item_row
-                .child(ui::tag(cx, status_label(status), status_tone(status)))
-                .child(
-                    ui::icon_button(
-                        cx,
-                        &format!("code-review-file-status-{idx}"),
-                        &format!("Set status to {}", status_label(next_st)),
-                        Builtin::Check,
-                    )
-                    .on_press(move |s: &mut App, _| {
-                        cycle_file_coverage_status(s, path_for_toggle.clone(), next_st);
-                    })
-                    .build(cx),
-                );
-
-            file_list = file_list.child(item_row).child(ui::divider(t));
-        }
-    }
-
-    let left_pane = col()
-        .key("code-review-files-pane")
-        .child(ui::section_header(
-            cx,
-            "code-review-files-head",
-            "Confined Repository Files",
-            [ui::text::caption(
-                t,
-                shown_caption(display_paths.len(), MAX_FILE_ROWS),
-            )],
-        ))
-        .child(file_list);
-
-    let right_view_toggle = ui::segmented(
-        "code-review-repo-right-mode",
-        "Inspector view",
-        ["File Viewer", "Unified Diff"],
-    )
-    .selected(Some(match st.repo_right_view {
-        RepoRightView::FileViewer => 0,
-        RepoRightView::UnifiedDiff => 1,
-    }))
-    .on_select(|s, _, idx| {
-        s.code_review.repo_right_view = if idx == 1 {
-            RepoRightView::UnifiedDiff
-        } else {
-            RepoRightView::FileViewer
-        };
-        s.code_review.repo_right_open = false;
-    })
-    .fold(size, st.repo_right_open, |s, open| {
-        s.code_review.repo_right_open = open;
-    })
-    .build(cx);
-
-    let right_pane = match st.repo_right_view {
-        RepoRightView::FileViewer => {
-            let title = st.selected_file.as_deref().unwrap_or("File Content Viewer");
-            let header =
-                ui::section_header(cx, "code-review-viewer-head", title, [right_view_toggle]);
-            let body = if let Some(err) = &st.selected_file_error {
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .pad_xy(tk.inset, tk.block)
-                    .child(
-                        Banner::callout("code-review-file-err", Tone::Danger, err.clone())
-                            .build(cx),
-                    )
-            } else if let Some(content) = &st.selected_file_content {
-                let lang = st
-                    .selected_file
-                    .as_deref()
-                    .map_or("text", infer_editor_language);
-                let editor = CodeEditor::new(
-                    "code-review-file-editor",
-                    "Selected source file content",
-                    ui::text::sanitize_display(content.clone()),
-                )
-                .language(lang)
-                .read_only(true)
-                .min_height(260.0);
-                ui::code_editor(cx, "code-review-file-code", editor)
-            } else {
-                ui::empty_state(
-                    cx,
-                    "code-review-viewer-empty",
-                    "Select a file to inspect",
-                    Some(
-                        "Open a repository and pick any non-symlink UTF-8 file to view its source safely, or switch to Unified Diff.",
-                    ),
-                    Some(
-                        ui::button(
-                            cx,
-                            "code-review-open-diff-tab",
-                            "Inspect Unified Diff",
-                            Kind::Quiet,
-                        )
-                        .icon(Builtin::GitFork)
-                        .on_press(|s: &mut App, _| {
-                            s.code_review.repo_right_view = RepoRightView::UnifiedDiff;
-                        })
-                        .build(cx),
-                    ),
-                )
-            };
-            col()
-                .key("code-review-viewer-pane")
-                .child(header)
-                .child(body)
-        }
-        RepoRightView::UnifiedDiff => view_unified_diff_panel(app, cx, size, right_view_toggle),
-    };
-
-    let split = if size == Size::Compact {
-        col()
-            .key("code-review-repo-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.w_full().h(220.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_pane.w_full().grow(1.0).h(0.0))
-    } else {
-        let left_w = if size == Size::Wide { 380.0 } else { 300.0 };
-        row()
-            .key("code-review-repo-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.w(left_w).shrink(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_pane.grow(1.0).w(0.0).h_full())
-    };
-
-    col()
-        .key("code-review-repo-diff-body")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(path_bar)
-        .child(coverage_strip)
-        .child(ui::divider(t))
-        .child(split)
-}
-
-fn view_unified_diff_panel(app: &App, cx: &Cx, _size: Size, right_view_toggle: El<App>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let st = &app.code_review;
-
-    let header = ui::section_header(
-        cx,
-        "code-review-diff-head",
-        "Unified Diff Parser & Ranker",
-        [right_view_toggle],
-    );
-
-    let controls_row = wrap_row()
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(ui::labeled_field(
-            cx,
-            "Base",
-            ui::field(
-                cx,
-                "code-review-diff-base",
-                "Base git ref",
-                st.diff_base_ref.clone(),
-            )
-            .on_change(|s: &mut App, _, v| s.code_review.diff_base_ref = v)
-            .build(cx)
-            .w(104.0),
-        ))
-        .child(ui::labeled_field(
-            cx,
-            "Head",
-            ui::field(
-                cx,
-                "code-review-diff-head-ref",
-                "Head git ref",
-                st.diff_head_ref.clone(),
-            )
-            .on_change(|s: &mut App, _, v| s.code_review.diff_head_ref = v)
-            .build(cx)
-            .w(104.0),
-        ))
-        .child(
-            ui::button(cx, "code-review-git-diff", "Run Git Diff", Kind::Quiet)
-                .icon(Builtin::GitFork)
-                .on_press(|s: &mut App, _| run_git_diff_action(s))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "code-review-diff-sample", "Load Sample", Kind::Quiet)
-                .on_press(|s: &mut App, _| {
-                    s.code_review.diff_input = SAMPLE_UNIFIED_DIFF.to_string();
-                    parse_diff_action(s);
-                })
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "code-review-diff-parse", "Parse Diff", Kind::Quiet)
-                .icon(Builtin::Play)
-                .on_press(|s: &mut App, _| parse_diff_action(s))
-                .build(cx),
-        );
-
-    let mut form = inset_block(t).gap(tk.block).child(controls_row).child(
-        Textarea::new(
-            "code-review-diff-input",
-            "Paste unified diff text",
-            st.diff_input.clone(),
-        )
-        .min_height(120.0)
-        .on_change(|s: &mut App, _, v| {
-            s.code_review.diff_input = v;
+                .on_press(move |s: &mut App| select_repo_file(s, path_for_select.clone()))
         })
-        .build(cx),
-    );
-
-    if let Some(err) = &st.diff_error {
-        form = form
-            .child(Banner::callout("code-review-diff-error", Tone::Danger, err.clone()).build(cx));
-    }
-
-    let mut scroll = col()
-        .key("code-review-diff-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .child(form);
-
-    if let Some(diff) = &st.parsed_diff {
-        let mut results = col()
-            .key("code-review-diff-results")
-            .w_full()
-            .child(ui::divider(t))
-            .child(
-                wrap_row()
-                    .w_full()
-                    .pad_xy(tk.inset, space::SM)
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(ui::text::body_strong(t, "Parsed Diff Summary"))
-                    .child(ui::tag(
-                        cx,
-                        format!("{} file(s)", diff.files.len()),
-                        Tone::Neutral,
-                    ))
-                    .child(ui::tag(
-                        cx,
-                        format!("+{}", diff.total_additions),
-                        Tone::Success,
-                    ))
-                    .child(ui::tag(
-                        cx,
-                        format!("-{}", diff.total_deletions),
-                        Tone::Danger,
-                    )),
-            )
-            .child(ui::divider(t));
-
-        for (f_idx, file) in diff.files.iter().enumerate() {
-            let (chg_label, chg_tone) = file_change_label(file.change_kind);
-            let score_opt = st.diff_hotspots.iter().find(|h| h.file_path == file.path);
-            let mut card = result_row(t, format!("code-review-diff-file-{f_idx}")).child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(
-                        ui::text::data(t, file.path.as_str())
-                            .min_w(0.0)
-                            .shrink(1.0)
-                            .tooltip(file.path.clone()),
-                    )
-                    .child(ui::tag(cx, chg_label, chg_tone))
-                    .child(ui::tag(
-                        cx,
-                        format!("+{} / -{}", file.additions, file.deletions),
-                        Tone::Neutral,
-                    ))
-                    .children(score_opt.filter(|s| s.score > 0).map(|s| {
-                        ui::tag(
-                            cx,
-                            format!("Hotspot {}", s.score),
-                            hotspot_score_tone(s.score),
-                        )
-                    })),
-            );
-
-            for hunk in file.hunks.iter().take(4) {
-                card = card.child(
-                    ui::text::data_muted(t, hunk.header.as_str())
-                        .min_w(0.0)
-                        .tooltip(hunk.header.clone()),
-                );
-                for line in hunk.lines.iter().take(12) {
-                    let prefix = match line.kind {
-                        DiffLineKind::Added => "+",
-                        DiffLineKind::Removed => "-",
-                        DiffLineKind::Context => " ",
-                    };
-                    let ln = line
-                        .new_line
-                        .or(line.old_line)
-                        .map(|n| format!("{n:>4}"))
-                        .unwrap_or_else(|| "    ".to_string());
-                    let display = format!("{ln} {prefix} {}", truncate_chars(&line.content, 120));
-                    card = card.child(
-                        ui::text::data(t, display.as_str())
-                            .min_w(0.0)
-                            .tooltip(line.content.clone()),
-                    );
-                }
-            }
-
-            results = results.child(card).child(ui::divider(t));
-        }
-
-        scroll = scroll.child(results);
-    }
-
-    col()
-        .key("code-review-diff-pane")
-        .child(header)
-        .child(scroll)
+        .collect();
+    grid::Table::new(&ink, &FILE_COLS).list(
+        cx,
+        "code-review-files",
+        "code-review-files-scroll",
+        rows,
+        Some(shown_caption(display_paths.len(), MAX_FILE_ROWS)),
+    )
 }
 
-// ---- Tab 2: Hotspots & Annotations --------------------------------------------------------
-
-fn view_hotspots_annotations(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The open file in the kit editor (colours, line numbers, Copy), filling its region and
+/// scrolling inside it.
+fn file_viewer(app: &App, cx: &Cx) -> El<App> {
     let st = &app.code_review;
-
-    // Category filter bar
-    let mut filter_bar = wrap_row()
-        .key("code-review-hotspot-filters")
-        .pad_xy(tk.inset, space::SM)
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(
-            ui::chip_toggle(
-                cx,
-                "code-review-hs-filter-all",
-                "All Categories",
-                st.hotspot_category_filter.is_none(),
-            )
-            .on_change(|s: &mut App, _, _| {
-                s.code_review.hotspot_category_filter = None;
-            })
-            .build(cx),
-        );
-
-    for cat in ALL_HOTSPOT_CATEGORIES {
-        let active = st.hotspot_category_filter == Some(cat);
-        filter_bar = filter_bar.child(
-            ui::chip_toggle(
-                cx,
-                &format!("code-review-hs-filter-{}", cat.as_str()),
-                category_label(cat),
-                active,
-            )
-            .on_change(move |s: &mut App, _, _| {
-                s.code_review.hotspot_category_filter = Some(cat);
-            })
-            .build(cx),
-        );
+    if st.file_loading {
+        return ui::loading_state(cx, "code-review-file-loading", "Reading file…");
     }
-
-    // Use repo scan hotspots if available, else diff hotspots as immediate preview
-    let active_scores: &[HotspotScore] = if !st.hotspot_scores.is_empty() {
-        &st.hotspot_scores
-    } else {
-        &st.diff_hotspots
-    };
-    let source_label = if !st.hotspot_scores.is_empty() {
-        "Repository scan"
-    } else {
-        "Parsed diff preview"
-    };
-
-    let mut hs_items = Vec::new();
-    for file_score in active_scores {
-        for hs in &file_score.hotspots {
-            if st.hotspot_category_filter.is_none_or(|f| hs.category == f) {
-                hs_items.push(hs);
+    if let Some(err) = &st.selected_file_error {
+        let path = st.selected_file.clone();
+        return ui::error_state(cx, "code-review-file-err", err, move |s: &mut App, _| {
+            if let Some(p) = &path {
+                select_repo_file(s, p.clone());
             }
+        });
+    }
+    let Some(content) = &st.selected_file_content else {
+        return ui::empty_state(
+            cx,
+            "code-review-viewer-empty",
+            "No file open",
+            Some("Pick a file in the list to read it here."),
+            None,
+        );
+    };
+    let lang = st
+        .selected_file
+        .as_deref()
+        .map_or("text", infer_editor_language);
+    let editor = CodeEditor::new(FILE_EDITOR, "Selected source file content", content.clone())
+        .language(lang)
+        .read_only(true);
+    ui::code_editor(cx, "code-review-file-code", editor)
+}
+
+// ---- Diff ---------------------------------------------------------------------------------
+
+fn diff_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+    let st = &app.code_review;
+    let base = ui::field(
+        cx,
+        "code-review-diff-base",
+        "Base ref",
+        st.diff_base_ref.clone(),
+    )
+    .placeholder("Base ref")
+    .on_change(|s: &mut App, _, v| s.code_review.diff_base_ref = v)
+    .build(cx)
+    .w(120.0);
+    let head = ui::field(
+        cx,
+        "code-review-diff-head-ref",
+        "Head ref",
+        st.diff_head_ref.clone(),
+    )
+    .placeholder("Head ref")
+    .on_change(|s: &mut App, _, v| s.code_review.diff_head_ref = v)
+    .build(cx)
+    .w(120.0);
+    ui::toolbar("code-review-toolbar", pane_w)
+        .start(Item::new(base, 120.0))
+        .start(Item::new(head, 120.0))
+        .more(
+            MenuOption::new("Paste a diff…")
+                .icon(Builtin::Clipboard)
+                .on_press(|s: &mut App, _| s.code_review.diff_paste_open = true),
+        )
+        .more(
+            MenuOption::new("Load sample diff").on_press(|s: &mut App, _| {
+                s.code_review.diff_input = SAMPLE_UNIFIED_DIFF.to_string();
+                parse_diff_action(s);
+            }),
+        )
+        .build(app, cx)
+}
+
+const DIFF_COLS: [grid::Col<'static>; 5] = [
+    grid::Col::fill("Path", 120.0),
+    grid::Col::text("Change", 96.0),
+    grid::Col::num("Added", 56.0),
+    grid::Col::num("Removed", 76.0),
+    grid::Col::num("Hotspot", 64.0),
+];
+
+fn view_diff(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let t = cx.theme();
+    let st = &app.code_review;
+    let caption = st
+        .parsed_diff
+        .as_ref()
+        .map(|d| {
+            format!(
+                "{} files, {} added, {} removed",
+                d.files.len(),
+                d.total_additions,
+                d.total_deletions
+            )
+        })
+        .unwrap_or_default();
+    let files_body = if st.diff_busy {
+        ui::loading_state(cx, "code-review-diff-loading", "Running git diff…")
+    } else if let Some(err) = &st.diff_error {
+        ui::error_state(cx, "code-review-diff-error", err, |s: &mut App, _| {
+            if s.code_review.opened_repo_root.is_some() {
+                run_git_diff_action(s);
+            } else {
+                parse_diff_action(s);
+            }
+        })
+    } else if let Some(diff) = st.parsed_diff.as_ref().filter(|d| !d.files.is_empty()) {
+        let rows = diff
+            .files
+            .iter()
+            .enumerate()
+            .map(|(idx, file)| {
+                let (chg_label, chg_tone) = file_change_label(file.change_kind);
+                let score = st
+                    .diff_hotspots
+                    .iter()
+                    .find(|h| h.file_path == file.path)
+                    .filter(|h| h.score > 0)
+                    .map(|h| grid::figure(&ink, h.score.to_string()));
+                grid::Table::new(&ink, &DIFF_COLS)
+                    .row(
+                        st.selected_diff_file == Some(idx),
+                        vec![
+                            Some(grid::mono(&ink, file.path.clone(), ink.body)),
+                            Some(ui::tag(cx, chg_label.to_string(), chg_tone)),
+                            Some(grid::figure(&ink, file.additions.to_string())),
+                            Some(grid::figure(&ink, file.deletions.to_string())),
+                            score,
+                        ],
+                    )
+                    .key(format!("code-review-diff-file-{idx}"))
+                    .on_press(move |s: &mut App| s.code_review.selected_diff_file = Some(idx))
+            })
+            .collect();
+        grid::Table::new(&ink, &DIFF_COLS).list(
+            cx,
+            "code-review-diff-results",
+            "code-review-diff-scroll",
+            rows,
+            None,
+        )
+    } else {
+        ui::empty_state(
+            cx,
+            "code-review-diff-empty",
+            "No diff yet",
+            Some("Run git diff from the header, or paste a diff from More."),
+            None,
+        )
+    };
+    let files = ui::region(
+        cx,
+        "code-review-diff-pane",
+        "Changed files",
+        vec![ui::text::caption(t, caption)],
+        files_body,
+    );
+
+    let chosen = st
+        .parsed_diff
+        .as_ref()
+        .zip(st.selected_diff_file)
+        .and_then(|(d, i)| d.files.get(i));
+    let (title, hunks_body) = match chosen {
+        Some(file) => {
+            let text = diff_file_text(file);
+            let version = ui::text_version(&text);
+            (
+                file.path.as_str(),
+                ui::code_view("code-review-diff-hunks", text, version).build(cx),
+            )
+        }
+        None => (
+            "Hunks",
+            ui::empty_state(
+                cx,
+                "code-review-diff-hunks-empty",
+                "No file chosen",
+                Some("Pick a changed file to read its hunks."),
+                None,
+            ),
+        ),
+    };
+    let hunks = ui::region(
+        cx,
+        "code-review-diff-hunks-pane",
+        title,
+        Vec::new(),
+        hunks_body,
+    );
+    split(
+        app,
+        cx,
+        "code-review-diff-body",
+        (grid::cols_w(&DIFF_COLS), 0.0),
+        (files, hunks),
+    )
+}
+
+/// A changed file's hunks as text: each hunk's header, then its lines with their number and
+/// `+`, `-` or a space.
+fn diff_file_text(file: &penta_core::FileDiff) -> String {
+    let mut out = String::new();
+    for hunk in &file.hunks {
+        out.push_str(&hunk.header);
+        out.push('\n');
+        for line in &hunk.lines {
+            let prefix = match line.kind {
+                DiffLineKind::Added => '+',
+                DiffLineKind::Removed => '-',
+                DiffLineKind::Context => ' ',
+            };
+            let ln = line
+                .new_line
+                .or(line.old_line)
+                .map(|n| format!("{n:>5}"))
+                .unwrap_or_else(|| " ".repeat(5));
+            out.push_str(&format!("{ln} {prefix} {}\n", line.content));
         }
     }
+    out.truncate(out.trim_end().len());
+    out
+}
 
-    let mut hs_list = col()
-        .key("code-review-hotspots-scroll")
+fn diff_paste_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.code_review;
+    if !st.diff_paste_open {
+        return Vec::new();
+    }
+    let tk = Tokens::of(cx.theme());
+    let body = col()
+        .key("code-review-diff-paste-body")
         .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
+        .gap(tk.block)
+        .child(
+            ui::text_area(
+                "code-review-diff-input",
+                "Unified diff",
+                st.diff_input.clone(),
+            )
+            .placeholder("Paste a unified diff…")
+            .mono()
+            .height(280.0)
+            .on_change(|s: &mut App, _, v| s.code_review.diff_input = v)
+            .build(cx),
+        )
+        .children(st.diff_error.as_ref().map(|err| {
+            Banner::callout("code-review-diff-paste-error", Tone::Danger, err.clone()).build(cx)
+        }))
+        .child(ui::dialog_footer(
+            cx,
+            vec![
+                ui::button(cx, "code-review-diff-cancel", "Cancel", Kind::Ghost)
+                    .on_press(|s: &mut App, _| s.code_review.diff_paste_open = false)
+                    .build(cx),
+                ui::button(cx, "code-review-diff-parse", "Parse diff", Kind::Primary)
+                    .on_press(|s: &mut App, _| parse_diff_action(s))
+                    .build(cx),
+            ],
+        ));
+    Dialog::new("code-review-diff-paste", "Paste a diff")
+        .size(DIALOG_W)
+        .close_label("Close")
+        .child(body)
+        .initial_focus("code-review-diff-input:area")
+        .on_dismiss(|s: &mut App, _| s.code_review.diff_paste_open = false)
+        .build(cx)
+        .into()
+}
 
-    if hs_items.is_empty() {
-        hs_list = hs_list.child(ui::empty_state(
+// ---- Hotspots and annotations -------------------------------------------------------------
+
+/// The hotspots the list shows: the repository scan's, else the parsed diff's, in the chosen
+/// category.
+fn shown_hotspots(st: &State) -> (Vec<&penta_core::SecurityHotspot>, &'static str) {
+    let (scores, source) = if st.hotspot_scores.is_empty() {
+        (&st.diff_hotspots, "from the parsed diff")
+    } else {
+        (&st.hotspot_scores, "from the repository scan")
+    };
+    let items = scores
+        .iter()
+        .flat_map(|s| &s.hotspots)
+        .filter(|hs| st.hotspot_category_filter.is_none_or(|f| hs.category == f))
+        .collect();
+    (items, source)
+}
+
+fn hotspots_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+    let st = &app.code_review;
+    let selected = st
+        .hotspot_category_filter
+        .and_then(|f| ALL_HOTSPOT_CATEGORIES.iter().position(|c| *c == f))
+        .map_or(0, |i| i + 1);
+    let category = ui::select("code-review-hs-category", "Category")
+        .option("All categories")
+        .options(ALL_HOTSPOT_CATEGORIES.map(category_label))
+        .selected(Some(selected))
+        .open(st.category_open)
+        .on_open(|s, open| s.code_review.category_open = open)
+        .on_choose(|s, idx| {
+            s.code_review.hotspot_category_filter = idx
+                .checked_sub(1)
+                .and_then(|i| ALL_HOTSPOT_CATEGORIES.get(i).copied());
+        })
+        .build(cx);
+    let (items, source) = shown_hotspots(st);
+    let caption = match st.finding_list {
+        FindingList::Hotspots => {
+            format!("{} {source}", shown_caption(items.len(), MAX_HOTSPOT_ROWS))
+        }
+        FindingList::Annotations => format!("{} saved", st.annotations.len()),
+    };
+    let caption_w = ui::text_w(Tokens::of(cx.theme()).text.caption.size, &caption);
+    ui::toolbar("code-review-toolbar", pane_w)
+        .start(Item::new(category, 200.0))
+        .end(Item::new(ui::text::caption(cx.theme(), caption), caption_w))
+        .build(app, cx)
+}
+
+const HOTSPOT_COLS: [grid::Col<'static>; 4] = [
+    grid::Col::text("Severity", 88.0),
+    grid::Col::text("Category", 96.0),
+    grid::Col::fill("Location", 120.0),
+    grid::Col::num("Score", 56.0),
+];
+
+const ANNOTATION_COLS: [grid::Col<'static>; 3] = [
+    grid::Col::text("Severity", 88.0),
+    grid::Col::text("Category", 112.0),
+    grid::Col::fill("Location", 120.0),
+];
+
+fn view_hotspots(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let st = &app.code_review;
+    let list_tabs = ui::segmented("code-review-hs-view", "List", ["Hotspots", "Annotations"])
+        .selected(Some(match st.finding_list {
+            FindingList::Hotspots => 0,
+            FindingList::Annotations => 1,
+        }))
+        .on_select(|s, _, idx| {
+            s.code_review.finding_list = if idx == 1 {
+                FindingList::Annotations
+            } else {
+                FindingList::Hotspots
+            };
+            s.code_review.finding_list_open = false;
+        })
+        .fold(size, st.finding_list_open, |s, open| {
+            s.code_review.finding_list_open = open;
+        })
+        .build(cx);
+    let list_body = match st.finding_list {
+        FindingList::Hotspots => hotspot_list(app, cx),
+        FindingList::Annotations => annotation_list(app, cx),
+    };
+    let list = ui::region(
+        cx,
+        "code-review-hotspots-left",
+        "Findings",
+        vec![list_tabs],
+        list_body,
+    );
+    let detail = ui::region(
+        cx,
+        "code-review-ann-pane",
+        st.selected_file.as_deref().unwrap_or("File"),
+        Vec::new(),
+        finding_detail(app, cx),
+    );
+    split(
+        app,
+        cx,
+        "code-review-hotspots-body",
+        (grid::cols_w(&HOTSPOT_COLS), 0.0),
+        (list, detail),
+    )
+}
+
+fn hotspot_list(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let st = &app.code_review;
+    if st.hotspot_scanning {
+        return ui::loading_state(
+            cx,
+            "code-review-hotspots-loading",
+            "Scanning the repository…",
+        );
+    }
+    if let Some(err) = &st.hotspot_error {
+        return ui::error_state(cx, "code-review-hotspots-error", err, |s: &mut App, _| {
+            scan_repo_hotspots_action(s)
+        });
+    }
+    let (items, _) = shown_hotspots(st);
+    if items.is_empty() {
+        return ui::empty_state(
             cx,
             "code-review-hotspots-empty",
-            "No security hotspots matching filter",
-            Some("Click Scan Repo Hotspots in the toolbar to scan all confined repository files deterministically."),
+            "No hotspots",
+            Some("Scan the repository from the header to rank its security hotspots."),
             None,
-        ));
-    } else {
-        for (idx, hs) in hs_items.iter().take(MAX_HOTSPOT_ROWS).enumerate() {
+        );
+    }
+    let rows = items
+        .iter()
+        .take(MAX_HOTSPOT_ROWS)
+        .enumerate()
+        .map(|(idx, hs)| {
             let sev = hotspot_score_severity(hs.score);
-            let loc = format!("{}:{}", hs.file_path, hs.line);
-            let fp_ann = hs.file_path.clone();
-            let line_ann = hs.line;
-            let cat_ann = hs.category.as_str().to_string();
-            let body_ann = format!("{} — {}", hs.rationale, truncate_chars(&hs.snippet, 120));
-            let sev_idx_ann = severity_to_index(sev);
-
-            let card = result_row(t, format!("code-review-hotspot-{idx}"))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(space::SM)
-                        .align(Align::Center)
-                        .child(ui::tag(
+            let (path, line) = (hs.file_path.clone(), hs.line);
+            let chosen = st
+                .selected_hotspot
+                .as_ref()
+                .is_some_and(|(p, l)| *p == hs.file_path && *l == hs.line);
+            grid::Table::new(&ink, &HOTSPOT_COLS)
+                .row(
+                    chosen,
+                    vec![
+                        Some(ui::tag(
                             cx,
-                            format!("{} ({})", sentence_case(sev), hs.score),
+                            sentence_case(sev),
                             hotspot_score_tone(hs.score),
+                        )),
+                        Some(grid::words(
+                            &ink,
+                            category_label(hs.category).to_string(),
+                            ink.body,
+                        )),
+                        Some(grid::mono(
+                            &ink,
+                            format!("{}:{}", hs.file_path, hs.line),
+                            ink.body,
+                        )),
+                        Some(grid::figure(&ink, hs.score.to_string())),
+                    ],
+                )
+                .key(format!("code-review-hotspot-{idx}"))
+                .on_press_with(move |s: &mut App, act| {
+                    s.code_review.selected_hotspot = Some((path.clone(), line));
+                    open_at_line(s, act, path.clone(), line);
+                })
+        })
+        .collect();
+    grid::Table::new(&ink, &HOTSPOT_COLS).list(
+        cx,
+        "code-review-hotspots",
+        "code-review-hotspots-scroll",
+        rows,
+        None,
+    )
+}
+
+fn annotation_list(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let st = &app.code_review;
+    if st.annotations.is_empty() {
+        return ui::empty_state(
+            cx,
+            "code-review-ann-empty",
+            "No annotations yet",
+            Some("Pick a hotspot and choose Annotate to save a note on its lines."),
+            None,
+        );
+    }
+    let rows = st
+        .annotations
+        .iter()
+        .enumerate()
+        .map(|(idx, ann)| {
+            let (id, path, line) = (ann.id.clone(), ann.file_path.clone(), ann.line_start);
+            grid::Table::new(&ink, &ANNOTATION_COLS)
+                .row(
+                    st.selected_annotation.as_deref() == Some(ann.id.as_str()),
+                    vec![
+                        Some(ui::tag(
+                            cx,
+                            sentence_case(&ann.severity),
+                            severity_tone(&ann.severity),
+                        )),
+                        Some(grid::words(&ink, ann.category.clone(), ink.body)),
+                        Some(grid::mono(
+                            &ink,
+                            format!("{}:{}-{}", ann.file_path, ann.line_start, ann.line_end),
+                            ink.body,
+                        )),
+                    ],
+                )
+                .key(format!("code-review-ann-item-{idx}"))
+                .on_press_with(move |s: &mut App, act| {
+                    s.code_review.selected_annotation = Some(id.clone());
+                    open_at_line(s, act, path.clone(), line);
+                })
+        })
+        .collect();
+    grid::Table::new(&ink, &ANNOTATION_COLS).list(
+        cx,
+        "code-review-ann",
+        "code-review-ann-list",
+        rows,
+        None,
+    )
+}
+
+/// The chosen finding's words in a strip over the file it points into.
+fn finding_detail(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let st = &app.code_review;
+    let strip = match st.finding_list {
+        FindingList::Hotspots => {
+            let (items, _) = shown_hotspots(st);
+            st.selected_hotspot
+                .as_ref()
+                .and_then(|(p, l)| {
+                    items
+                        .into_iter()
+                        .find(|h| h.file_path == *p && h.line == *l)
+                })
+                .map(|hs| {
+                    let sev = hotspot_score_severity(hs.score);
+                    let (fp, line, cat) = (
+                        hs.file_path.clone(),
+                        hs.line,
+                        hs.category.as_str().to_string(),
+                    );
+                    let note = format!("{}: {}", hs.rationale, truncate_chars(&hs.snippet, 120));
+                    let annotate =
+                        ui::button(cx, "code-review-hs-annotate", "Annotate", Kind::Quiet)
+                            .icon(Builtin::Plus)
+                            .on_press(move |s: &mut App, _| {
+                                let c = &mut s.code_review;
+                                c.ann_file_path = fp.clone();
+                                c.ann_line_start = line.to_string();
+                                c.ann_line_end = line.to_string();
+                                c.ann_severity_idx = severity_to_index(sev);
+                                c.ann_category = cat.clone();
+                                c.ann_body = note.clone();
+                                c.ann_error = None;
+                                c.ann_dialog_open = true;
+                            })
+                            .build(cx);
+                    ui::strip(cx, "code-review-finding-strip")
+                        .child(ui::strip_head(
+                            cx,
+                            vec![
+                                ui::tag(cx, sentence_case(sev), hotspot_score_tone(hs.score)),
+                                ui::text::data(t, format!("{}:{}", hs.file_path, hs.line))
+                                    .min_w(0.0)
+                                    .shrink(1.0)
+                                    .tooltip(format!("{}:{}", hs.file_path, hs.line)),
+                            ],
+                            vec![annotate],
                         ))
-                        .child(ui::tag(cx, category_label(hs.category), Tone::Neutral))
+                        .child(ui::text::body(t, hs.rationale.as_str()))
                         .child(
-                            ui::text::data(t, loc.as_str())
+                            ui::text::data_muted(t, hs.snippet.as_str())
+                                .min_w(0.0)
+                                .tooltip(hs.snippet.clone()),
+                        )
+                })
+        }
+        FindingList::Annotations => st
+            .selected_annotation
+            .as_deref()
+            .and_then(|id| st.annotations.iter().find(|a| a.id == id))
+            .map(|ann| {
+                let del_id = ann.id.clone();
+                let ann_clone = ann.clone();
+                let to_variant = ui::button(
+                    cx,
+                    "code-review-ann-to-variant",
+                    "Variant rule",
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Shield)
+                .on_press(move |s: &mut App, _| {
+                    let vf = VariantFindingInput::from_code_review_annotation(
+                        &ann_clone,
+                        ann_clone.body.clone(),
+                    );
+                    let c = &mut s.code_review;
+                    c.variant_finding_id = vf.finding_id;
+                    c.variant_title = vf.title;
+                    c.variant_file_path = vf.file_path;
+                    c.variant_line = vf.line.to_string();
+                    c.variant_severity_idx = severity_to_index(&vf.severity);
+                    c.variant_snippet = vf.sink_snippet;
+                    c.tab = CodeReviewTab::Variants;
+                    generate_opengrep_rule_action(s);
+                })
+                .build(cx);
+                let delete = ui::icon_button(
+                    cx,
+                    "code-review-ann-delete",
+                    "Delete annotation",
+                    Builtin::Trash,
+                )
+                .on_press(move |s: &mut App, _| {
+                    s.code_review.selected_annotation = None;
+                    delete_annotation_action(s, del_id.clone());
+                })
+                .build(cx);
+                let loc = format!("{}:{}-{}", ann.file_path, ann.line_start, ann.line_end);
+                ui::strip(cx, "code-review-finding-strip")
+                    .child(ui::strip_head(
+                        cx,
+                        vec![
+                            ui::tag(
+                                cx,
+                                sentence_case(&ann.severity),
+                                severity_tone(&ann.severity),
+                            ),
+                            ui::text::data(t, loc.clone())
                                 .min_w(0.0)
                                 .shrink(1.0)
                                 .tooltip(loc),
-                        )
-                        .child(row().grow(1.0))
-                        .child(
-                            ui::button(
-                                cx,
-                                &format!("code-review-hs-annotate-{idx}"),
-                                "Annotate",
-                                Kind::Ghost,
-                            )
-                            .icon(Builtin::Plus)
-                            .on_press(move |s: &mut App, _| {
-                                s.code_review.ann_file_path = fp_ann.clone();
-                                s.code_review.ann_line_start = line_ann.to_string();
-                                s.code_review.ann_line_end = line_ann.to_string();
-                                s.code_review.ann_severity_idx = sev_idx_ann;
-                                s.code_review.ann_category = cat_ann.clone();
-                                s.code_review.ann_body = body_ann.clone();
-                            })
-                            .build(cx),
-                        ),
-                )
-                .child(ui::text::body(t, hs.rationale.as_str()).align_self(Align::Start))
-                .child(
-                    ui::text::data_muted(t, hs.snippet.as_str())
-                        .min_w(0.0)
-                        .align_self(Align::Start)
-                        .tooltip(hs.snippet.clone()),
-                );
-            hs_list = hs_list.child(card).child(ui::divider(t));
-        }
-    }
-
-    let left_pane = col()
-        .key("code-review-hotspots-left")
-        .child(ui::section_header(
+                        ],
+                        vec![to_variant, delete],
+                    ))
+                    .child(ui::text::body(t, ann.body.as_str()))
+            }),
+    };
+    let Some(strip) = strip else {
+        return ui::empty_state(
             cx,
-            "code-review-hotspots-head",
-            "Security Hotspots",
-            [ui::tag(
-                cx,
-                format!(
-                    "{} · {}",
-                    shown_caption(hs_items.len(), MAX_HOTSPOT_ROWS),
-                    source_label
-                ),
-                Tone::Neutral,
-            )],
-        ))
-        .child(hs_list);
-
-    // Right pane: Annotation create form + persisted annotations list
-    let form = col()
-        .key("code-review-ann-form")
+            "code-review-finding-none",
+            "No finding chosen",
+            Some("Pick a finding in the list: its file opens here with the line in view."),
+            None,
+        );
+    };
+    col()
         .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM)
-        .child(
-            ui::labeled_field(
+        .grow(1.0)
+        .h(0.0)
+        .child(strip)
+        .child(ui::divider(t))
+        .child(file_viewer(app, cx))
+}
+
+fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.code_review;
+    if !st.ann_dialog_open {
+        return Vec::new();
+    }
+    let tk = Tokens::of(cx.theme());
+    let size = Size::Regular;
+    let lines = ui::controls(
+        cx,
+        [
+            ui::field(
                 cx,
+                "code-review-ann-start",
+                "Start line",
+                st.ann_line_start.clone(),
+            )
+            .on_change(|s: &mut App, _, v| s.code_review.ann_line_start = v)
+            .build(cx)
+            .w(80.0),
+            ui::field(
+                cx,
+                "code-review-ann-end",
+                "End line",
+                st.ann_line_end.clone(),
+            )
+            .on_change(|s: &mut App, _, v| s.code_review.ann_line_end = v)
+            .build(cx)
+            .w(80.0),
+        ],
+    );
+    let rows = ui::form::rows(
+        cx,
+        "code-review-ann-form",
+        [
+            ui::form::row(
+                cx,
+                "code-review-ann-file-row",
+                size,
                 "File",
+                "The path inside the repository.",
                 ui::field(
                     cx,
                     "code-review-ann-file",
-                    "Repository-relative file path",
+                    "File path",
                     st.ann_file_path.clone(),
                 )
                 .on_change(|s: &mut App, _, v| s.code_review.ann_file_path = v)
                 .build(cx)
-                .w(0.0)
-                .min_w(0.0)
-                .grow(1.0),
-            )
-            .w_full(),
-        )
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(ui::labeled_field(
+                .w(240.0),
+            ),
+            ui::form::row(
+                cx,
+                "code-review-ann-lines-row",
+                size,
+                "Lines",
+                "The first and last line; leave the last empty for one line.",
+                lines,
+            ),
+            ui::form::row(
+                cx,
+                "code-review-ann-severity-row",
+                size,
+                "Severity",
+                "",
+                ui::select("code-review-ann-severity", "Severity")
+                    .options(SEVERITY_OPTIONS.map(sentence_case))
+                    .selected(Some(st.ann_severity_idx))
+                    .open(st.ann_severity_open)
+                    .on_open(|s, open| s.code_review.ann_severity_open = open)
+                    .on_choose(|s, idx| s.code_review.ann_severity_idx = idx)
+                    .build(cx),
+            ),
+            ui::form::row(
+                cx,
+                "code-review-ann-category-row",
+                size,
+                "Category",
+                "",
+                ui::field(
                     cx,
-                    "L1",
-                    ui::field(
-                        cx,
-                        "code-review-ann-start",
-                        "Start line",
-                        st.ann_line_start.clone(),
-                    )
-                    .on_change(|s: &mut App, _, v| s.code_review.ann_line_start = v)
-                    .build(cx)
-                    .w(72.0),
-                ))
-                .child(ui::labeled_field(
-                    cx,
-                    "L2",
-                    ui::field(
-                        cx,
-                        "code-review-ann-end",
-                        "End line",
-                        st.ann_line_end.clone(),
-                    )
-                    .on_change(|s: &mut App, _, v| s.code_review.ann_line_end = v)
-                    .build(cx)
-                    .w(72.0),
-                ))
-                .child(
-                    ui::select("code-review-ann-severity", "Severity")
-                        .options(SEVERITY_OPTIONS)
-                        .selected(Some(st.ann_severity_idx))
-                        .open(st.ann_severity_open)
-                        .on_open(|s, open| s.code_review.ann_severity_open = open)
-                        .on_choose(|s, idx| s.code_review.ann_severity_idx = idx)
-                        .build(cx),
+                    "code-review-ann-category",
+                    "Category",
+                    st.ann_category.clone(),
                 )
-                .child(ui::labeled_field(
-                    cx,
-                    "Cat",
-                    ui::field(
-                        cx,
-                        "code-review-ann-category",
-                        "Category",
-                        st.ann_category.clone(),
-                    )
-                    .on_change(|s: &mut App, _, v| s.code_review.ann_category = v)
-                    .build(cx)
-                    .w(112.0),
-                )),
-        )
-        .child(
-            Textarea::new(
-                "code-review-ann-body",
-                "Line-anchored security review note…",
-                st.ann_body.clone(),
-            )
-            .min_height(72.0)
-            .on_change(|s: &mut App, _, v| s.code_review.ann_body = v)
-            .build(cx),
-        )
+                .on_change(|s: &mut App, _, v| s.code_review.ann_category = v)
+                .build(cx)
+                .w(240.0),
+            ),
+            ui::form::stacked(
+                cx,
+                "code-review-ann-body-row",
+                "Note",
+                "",
+                ui::text_area("code-review-ann-body", "Note", st.ann_body.clone())
+                    .placeholder("What a reviewer should know about these lines…")
+                    .min_height(96.0)
+                    .on_change(|s: &mut App, _, v| s.code_review.ann_body = v)
+                    .build(cx),
+            ),
+        ],
+    );
+    let body = col()
+        .key("code-review-ann-dialog-body")
+        .w_full()
+        .gap(tk.block)
+        .child(rows)
         .children(st.ann_error.as_ref().map(|err| {
             Banner::callout("code-review-ann-error", Tone::Danger, err.clone()).build(cx)
         }))
-        .child(
-            row()
-                .w_full()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(el().grow(1.0))
-                .child(
-                    ui::button(cx, "code-review-ann-save", "Save Annotation", Kind::Quiet)
-                        .icon(Builtin::Plus)
-                        .on_press(|s: &mut App, _| create_annotation_action(s))
-                        .build(cx),
-                ),
-        );
-
-    let mut ann_list = col()
-        .key("code-review-ann-list")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-
-    if st.annotations.is_empty() {
-        ann_list = ann_list.child(ui::empty_state(
+        .child(ui::dialog_footer(
             cx,
-            "code-review-ann-empty",
-            "No annotations saved yet",
-            Some("Create a line-anchored review note above or click Annotate on any hotspot."),
-            None,
+            vec![
+                ui::button(cx, "code-review-ann-cancel", "Cancel", Kind::Ghost)
+                    .on_press(|s: &mut App, _| s.code_review.ann_dialog_open = false)
+                    .build(cx),
+                ui::button(cx, "code-review-ann-save", "Save annotation", Kind::Primary)
+                    .on_press(|s: &mut App, _| create_annotation_action(s))
+                    .build(cx),
+            ],
         ));
-    } else {
-        for (idx, ann) in st.annotations.iter().enumerate() {
-            let loc = format!("{}:{}-{}", ann.file_path, ann.line_start, ann.line_end);
-            let del_id = ann.id.clone();
-            let ann_clone = ann.clone();
-
-            let card = result_row(t, format!("code-review-ann-item-{idx}"))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(space::SM)
-                        .align(Align::Center)
-                        .child(ui::tag(
-                            cx,
-                            sentence_case(&ann.severity),
-                            severity_tone(&ann.severity),
-                        ))
-                        .child(ui::tag(cx, ann.category.clone(), Tone::Neutral))
-                        .child(
-                            ui::text::data(t, loc.as_str())
-                                .min_w(0.0)
-                                .grow(1.0)
-                                .tooltip(loc),
-                        )
-                        .child(
-                            ui::button(
-                                cx,
-                                &format!("code-review-ann-to-variant-{idx}"),
-                                "Variant Rule",
-                                Kind::Ghost,
-                            )
-                            .icon(Builtin::Shield)
-                            .on_press(move |s: &mut App, _| {
-                                let vf = VariantFindingInput::from_code_review_annotation(
-                                    &ann_clone,
-                                    ann_clone.body.clone(),
-                                );
-                                s.code_review.variant_finding_id = vf.finding_id;
-                                s.code_review.variant_title = vf.title;
-                                s.code_review.variant_file_path = vf.file_path;
-                                s.code_review.variant_line = vf.line.to_string();
-                                s.code_review.variant_severity_idx =
-                                    severity_to_index(&vf.severity);
-                                s.code_review.variant_snippet = vf.sink_snippet;
-                                s.code_review.tab = CodeReviewTab::RoutesVariants;
-                                generate_opengrep_rule_action(s);
-                            })
-                            .build(cx),
-                        )
-                        .child(
-                            ui::icon_button(
-                                cx,
-                                &format!("code-review-ann-delete-{idx}"),
-                                "Delete annotation",
-                                Builtin::Trash,
-                            )
-                            .on_press(move |s: &mut App, _| {
-                                delete_annotation_action(s, del_id.clone());
-                            })
-                            .build(cx),
-                        ),
-                )
-                .child(ui::text::body(t, ann.body.as_str()));
-            ann_list = ann_list.child(card).child(ui::divider(t));
-        }
-    }
-
-    let right_pane = col()
-        .key("code-review-ann-pane")
-        .child(ui::section_header(
-            cx,
-            "code-review-ann-head",
-            "Line-Anchored Annotations",
-            [ui::text::caption(
-                t,
-                format!("{} saved", st.annotations.len()),
-            )],
-        ))
-        .child(form.shrink(0.0))
-        .child(ui::divider(t))
-        .child(ann_list);
-
-    let split = if size == Size::Compact {
-        col()
-            .key("code-review-hotspots-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.w_full().h(260.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_pane.w_full().grow(1.0).h(0.0))
-    } else {
-        row()
-            .key("code-review-hotspots-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.grow(1.0).w(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_pane.grow(1.0).w(0.0).h_full())
-    };
-
-    col()
-        .key("code-review-hotspots-body")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(filter_bar)
-        .child(ui::divider(t))
-        .child(split)
+    Dialog::new("code-review-ann-dialog", "Annotate")
+        .size(DIALOG_W)
+        .close_label("Close")
+        .child(body)
+        .initial_focus("code-review-ann-body:area")
+        .on_dismiss(|s: &mut App, _| s.code_review.ann_dialog_open = false)
+        .build(cx)
+        .into()
 }
 
-// ---- Tab 3: Routes & Variants (W13) -------------------------------------------------------
+// ---- Variants (W13): routes, the rule and its sweep ---------------------------------------
 
-fn view_routes_variants(app: &App, cx: &Cx, size: Size) -> El<App> {
+const ROUTE_COLS: [grid::Col<'static>; 5] = [
+    grid::Col::text("Method", 72.0),
+    grid::Col::fill("Path", 120.0),
+    grid::Col::text("Framework", 88.0),
+    grid::Col::num("Traffic", 64.0),
+    grid::Col::num("Assets", 56.0),
+];
+
+const SWEEP_COLS: [grid::Col<'static>; 3] = [
+    grid::Col::text("Kind", 88.0),
+    grid::Col::fill("Location", 160.0),
+    grid::Col::text("Pattern", 160.0),
+];
+
+fn view_variants(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let st = &app.code_review;
+    let routes_caption = if st.routes.len() > MAX_ROUTE_ROWS {
+        format!("{MAX_ROUTE_ROWS} of {} routes", st.routes.len())
+    } else {
+        format!("{} routes", st.routes.len())
+    };
+    let routes = ui::region(
+        cx,
+        "code-review-routes-pane",
+        "Routes",
+        vec![ui::text::caption(t, routes_caption)],
+        routes_body(app, cx),
+    );
 
-    // Left pane: Extracted Routes & Black-Box Traffic Correlation
-    let mut routes_scroll = col()
-        .key("code-review-routes-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-
-    if let Some(err) = &st.routes_error {
-        routes_scroll = routes_scroll.child(inset_block(t).child(
-            Banner::callout("code-review-routes-error", Tone::Danger, err.clone()).build(cx),
+    let edit = ui::button(cx, "code-review-variant-edit", "Edit finding", Kind::Quiet)
+        .icon(Builtin::Pencil)
+        .on_press(|s: &mut App, _| s.code_review.rule_dialog_open = true)
+        .build(cx);
+    let mut trailing = Vec::new();
+    if let Some(rule) = &st.generated_rule {
+        trailing.push(ui::text::caption(
+            t,
+            format!("{}, {}", rule.sink_kind.as_str(), rule.languages.join(", ")),
         ));
     }
-
-    if let Some(index) = &st.route_index {
-        if index.correlations.is_empty() {
-            routes_scroll = routes_scroll.child(ui::empty_state(
+    trailing.push(edit);
+    if let Some(rule) = &st.generated_rule {
+        let yaml = rule.yaml.clone();
+        trailing.push(
+            ui::icon_button(
                 cx,
-                "code-review-routes-none",
-                "No HTTP routes extracted",
-                Some("Supported frameworks: Express, Fastify, Next.js, Axum, Actix, Rocket, FastAPI, Flask, Django, Go net/http/Gin/Chi, Spring."),
-                None,
-            ));
-        } else {
-            for (idx, corr) in index.correlations.iter().take(MAX_ROUTE_ROWS).enumerate() {
-                let r = &corr.route;
-                let loc = format!("{}:{}", r.file_path, r.line);
-                let mut card = result_row(t, format!("code-review-route-{idx}"))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(space::SM)
-                            .align(Align::Center)
-                            .child(ui::text::method(t, r.method.as_str()))
-                            .child(
-                                ui::text::data(t, r.normalized_path.as_str())
-                                    .min_w(0.0)
-                                    .grow(1.0)
-                                    .tooltip(r.normalized_path.clone()),
-                            )
-                            .child(ui::tag(cx, r.framework.as_str(), Tone::Neutral))
-                            .child(ui::tag(
-                                cx,
-                                format!("{} traffic", corr.matched_traffic.len()),
-                                if corr.matched_traffic.is_empty() {
-                                    Tone::Neutral
-                                } else {
-                                    Tone::Success
-                                },
-                            ))
-                            .child(ui::tag(
-                                cx,
-                                format!("{} assets", corr.matched_assets.len()),
-                                if corr.matched_assets.is_empty() {
-                                    Tone::Neutral
-                                } else {
-                                    Tone::Success
-                                },
-                            )),
-                    )
-                    .child(
-                        ui::text::data_muted(t, loc.as_str())
-                            .min_w(0.0)
-                            .tooltip(loc),
-                    );
-
-                for tm in corr.matched_traffic.iter().take(3) {
-                    let hit_line = format!(
-                        "#{} {} {}{} ({} · {}% conf)",
-                        tm.traffic_id,
-                        tm.method,
-                        tm.host,
-                        tm.raw_path,
-                        tm.status_code,
-                        tm.confidence
-                    );
-                    card = card.child(
-                        ui::text::caption(t, hit_line.as_str())
-                            .min_w(0.0)
-                            .tooltip(hit_line),
-                    );
-                }
-
-                routes_scroll = routes_scroll.child(card).child(ui::divider(t));
-            }
-        }
+                "code-review-variant-copy-yaml",
+                "Copy YAML",
+                Builtin::Copy,
+            )
+            .on_press(move |s: &mut App, act: &mut Act| {
+                act.copy(yaml.clone());
+                s.toast(Tone::Success, "Copied Opengrep YAML rule.");
+            })
+            .build(cx)
+            .tooltip("Copy YAML"),
+        );
+    }
+    let rule_body = if let Some(err) = &st.variant_error {
+        ui::error_state(cx, "code-review-variant-error", err, |s: &mut App, _| {
+            generate_opengrep_rule_action(s)
+        })
+    } else if let Some(rule) = &st.generated_rule {
+        let editor = CodeEditor::new(
+            "code-review-variant-yaml-view",
+            "Generated Opengrep YAML rule",
+            rule.yaml.clone(),
+        )
+        .language("yaml")
+        .read_only(true);
+        ui::code_editor(cx, "code-review-variant-yaml", editor)
     } else {
-        routes_scroll = routes_scroll.child(ui::empty_state(
+        ui::empty_state(
+            cx,
+            "code-review-variant-empty",
+            "No rule yet",
+            Some(
+                "Describe the confirmed finding, then generate its Opengrep rule from the header.",
+            ),
+            None,
+        )
+    };
+    let rule_title = st
+        .generated_rule
+        .as_ref()
+        .map_or("Rule", |r| r.rule_id.as_str());
+    let mut rule = col()
+        .key("code-review-variant-pane")
+        .min_w(0.0)
+        .child(ui::section_header(
+            cx,
+            "code-review-variant-head",
+            rule_title,
+            trailing,
+        ))
+        .child(rule_body);
+    if st.variant_busy || st.sweep_report.is_some() {
+        rule = rule.child(ui::divider(t)).child(sweep_region(app, cx));
+    }
+    split(
+        app,
+        cx,
+        "code-review-variants-body",
+        (grid::cols_w(&ROUTE_COLS), 0.0),
+        (routes, rule),
+    )
+}
+
+fn routes_body(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let t = cx.theme();
+    let st = &app.code_review;
+    if st.routes_busy {
+        return ui::loading_state(cx, "code-review-routes-loading", "Extracting routes…");
+    }
+    if let Some(err) = &st.routes_error {
+        return ui::error_state(cx, "code-review-routes-error", err, |s: &mut App, _| {
+            extract_and_correlate_routes_action(s)
+        });
+    }
+    let Some(index) = &st.route_index else {
+        return ui::empty_state(
             cx,
             "code-review-routes-empty",
-            "Extract white-box routes",
-            Some("Click Extract & Correlate to discover source routes and jump to matching workspace HTTP traffic and AssetGraph endpoints."),
+            "No routes yet",
+            Some("Extract the repository's routes to match them with captured traffic and assets."),
             Some(
                 ui::button(
                     cx,
                     "code-review-routes-extract-inline",
-                    "Extract & Correlate",
+                    "Extract routes",
                     Kind::Quiet,
                 )
                 .icon(Builtin::Refresh)
                 .on_press(|s: &mut App, _| extract_and_correlate_routes_action(s))
                 .build(cx),
             ),
-        ));
-    }
-
-    let left_pane = col()
-        .key("code-review-routes-pane")
-        .child(ui::section_header(
+        );
+    };
+    if index.correlations.is_empty() {
+        return ui::empty_state(
             cx,
-            "code-review-routes-head",
-            "White-Box Routes & Traffic Jump (W13)",
-            [ui::text::caption(
-                t,
-                if st.routes.len() > MAX_ROUTE_ROWS {
-                    format!("{MAX_ROUTE_ROWS} of {} routes", st.routes.len())
-                } else {
-                    format!("{} routes", st.routes.len())
-                },
-            )],
-        ))
-        .child(routes_scroll);
-
-    // Right pane: 1-Click Opengrep YAML Rule Generator & Local Confined Variant Sweep
-    let mut variant_form = inset_block(t)
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(ui::labeled_field(
-                    cx,
-                    "ID",
-                    ui::field(
-                        cx,
-                        "code-review-variant-id",
-                        "Finding ID",
-                        st.variant_finding_id.clone(),
-                    )
-                    .on_change(|s: &mut App, _, v| s.code_review.variant_finding_id = v)
-                    .build(cx)
-                    .w(120.0),
-                ))
-                .child(
-                    ui::select("code-review-variant-sink", "Sink family")
-                        .options(SINK_KIND_OPTIONS)
-                        .selected(Some(st.variant_sink_idx))
-                        .open(st.variant_sink_open)
-                        .on_open(|s, open| s.code_review.variant_sink_open = open)
-                        .on_choose(|s, idx| s.code_review.variant_sink_idx = idx)
-                        .build(cx),
+            "code-review-routes-none",
+            "No routes found",
+            Some(
+                "Supported: Express, Fastify, Next.js, Axum, Actix, Rocket, FastAPI, Flask, Django, Go net/http, Gin, Chi and Spring.",
+            ),
+            None,
+        );
+    }
+    let rows = index
+        .correlations
+        .iter()
+        .take(MAX_ROUTE_ROWS)
+        .enumerate()
+        .map(|(idx, corr)| {
+            let r = &corr.route;
+            grid::Table::new(&ink, &ROUTE_COLS)
+                .row(
+                    st.selected_route == Some(idx),
+                    vec![
+                        Some(ui::text::method(t, &r.method.to_string())),
+                        Some(grid::mono(&ink, r.normalized_path.clone(), ink.body)),
+                        Some(grid::words(
+                            &ink,
+                            r.framework.as_str().to_string(),
+                            ink.body,
+                        )),
+                        Some(grid::figure(&ink, corr.matched_traffic.len().to_string())),
+                        Some(grid::figure(&ink, corr.matched_assets.len().to_string())),
+                    ],
                 )
-                .child(
-                    ui::select("code-review-variant-sev", "Severity")
-                        .options(SEVERITY_OPTIONS)
-                        .selected(Some(st.variant_severity_idx))
-                        .open(st.variant_severity_open)
-                        .on_open(|s, open| s.code_review.variant_severity_open = open)
-                        .on_choose(|s, idx| s.code_review.variant_severity_idx = idx)
-                        .build(cx),
-                ),
-        )
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(ui::labeled_field(
+                .key(format!("code-review-route-{idx}"))
+                .on_press(move |s: &mut App| s.code_review.selected_route = Some(idx))
+        })
+        .collect();
+    let table = grid::Table::new(&ink, &ROUTE_COLS).list(
+        cx,
+        "code-review-routes",
+        "code-review-routes-scroll",
+        rows,
+        None,
+    );
+    let Some(corr) = st.selected_route.and_then(|i| index.correlations.get(i)) else {
+        return table;
+    };
+    let loc = format!("{}:{}", corr.route.file_path, corr.route.line);
+    let mut strip = ui::strip(cx, "code-review-route-detail")
+        .child(ui::text::data(t, loc.clone()).min_w(0.0).tooltip(loc));
+    if corr.matched_traffic.is_empty() {
+        strip = strip.child(
+            ui::text::body(t, "No captured traffic matches this route.").color(t.colors.text_muted),
+        );
+    }
+    for tm in corr.matched_traffic.iter().take(3) {
+        let hit = format!(
+            "Request {}: {} {}{}, status {}, {}% confidence",
+            tm.traffic_id, tm.method, tm.host, tm.raw_path, tm.status_code, tm.confidence
+        );
+        strip = strip.child(ui::text::caption(t, hit.clone()).min_w(0.0).tooltip(hit));
+    }
+    over(app, cx, "code-review-route-split", table, strip)
+}
+
+fn sweep_region(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let t = cx.theme();
+    let st = &app.code_review;
+    let (caption, body) = match &st.sweep_report {
+        _ if st.variant_busy => (
+            String::new(),
+            ui::loading_state(cx, "code-review-sweep-loading", "Sweeping the repository…"),
+        ),
+        Some(report) => {
+            let caption = format!(
+                "{} variants, {} origin, {} files scanned",
+                report.variant_matches, report.origin_matches, report.files_scanned
+            );
+            let body = if report.matches.is_empty() {
+                ui::empty_state(
                     cx,
-                    "Title",
-                    ui::field(
-                        cx,
-                        "code-review-variant-title",
-                        "Finding title",
-                        st.variant_title.clone(),
-                    )
-                    .on_change(|s: &mut App, _, v| s.code_review.variant_title = v)
-                    .build(cx)
-                    .w(200.0),
-                ))
-                .child(ui::labeled_field(
+                    "code-review-sweep-clean",
+                    "No variants",
+                    Some("No sink in the scanned files matches the rule."),
+                    None,
+                )
+            } else {
+                let rows = report
+                    .matches
+                    .iter()
+                    .take(100)
+                    .enumerate()
+                    .map(|(idx, m)| {
+                        let (kind, tone) = if m.is_origin {
+                            ("Origin", Tone::Neutral)
+                        } else {
+                            ("Variant", Tone::Danger)
+                        };
+                        grid::Table::new(&ink, &SWEEP_COLS)
+                            .row(
+                                false,
+                                vec![
+                                    Some(ui::tag(cx, kind.to_string(), tone)),
+                                    Some(grid::mono(
+                                        &ink,
+                                        format!("{}:{}", m.file_path, m.line),
+                                        ink.body,
+                                    )),
+                                    Some(grid::mono(&ink, m.matched_pattern.clone(), ink.body)),
+                                ],
+                            )
+                            .key(format!("code-review-sweep-match-{idx}"))
+                            .tooltip(m.snippet.clone())
+                    })
+                    .collect();
+                grid::Table::new(&ink, &SWEEP_COLS).list(
                     cx,
-                    "File",
-                    ui::field(
-                        cx,
-                        "code-review-variant-file",
-                        "Origin file path",
-                        st.variant_file_path.clone(),
-                    )
-                    .on_change(|s: &mut App, _, v| s.code_review.variant_file_path = v)
-                    .build(cx)
-                    .w(156.0),
-                ))
-                .child(ui::labeled_field(
-                    cx,
-                    "Line",
-                    ui::field(
-                        cx,
-                        "code-review-variant-line",
-                        "Origin line",
-                        st.variant_line.clone(),
-                    )
-                    .on_change(|s: &mut App, _, v| s.code_review.variant_line = v)
-                    .build(cx)
-                    .w(72.0),
-                )),
-        )
-        .child(
-            ui::labeled_field(
+                    "code-review-sweep",
+                    "code-review-sweep-scroll",
+                    rows,
+                    None,
+                )
+            };
+            (caption, body)
+        }
+        None => (String::new(), el()),
+    };
+    ui::region(
+        cx,
+        "code-review-sweep-results",
+        "Sweep results",
+        vec![ui::text::caption(t, caption)],
+        body,
+    )
+    .w_full()
+    .grow(1.0)
+    .h(0.0)
+}
+
+fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.code_review;
+    if !st.rule_dialog_open {
+        return Vec::new();
+    }
+    let tk = Tokens::of(cx.theme());
+    let size = Size::Regular;
+    let text_row =
+        |key: &str, label: &str, help: &str, value: &str, w: f32, set: fn(&mut State, String)| {
+            ui::form::row(
                 cx,
-                "Sink",
-                ui::field(
-                    cx,
+                &format!("{key}-row"),
+                size,
+                label,
+                help,
+                ui::field(cx, key, label, value.to_string())
+                    .on_change(move |s: &mut App, _, v| set(&mut s.code_review, v))
+                    .build(cx)
+                    .w(w),
+            )
+        };
+    let rows = ui::form::rows(
+        cx,
+        "code-review-variant-form",
+        [
+            text_row(
+                "code-review-variant-id",
+                "Finding ID",
+                "",
+                &st.variant_finding_id,
+                160.0,
+                |s, v| s.variant_finding_id = v,
+            ),
+            text_row(
+                "code-review-variant-title",
+                "Title",
+                "",
+                &st.variant_title,
+                240.0,
+                |s, v| s.variant_title = v,
+            ),
+            text_row(
+                "code-review-variant-file",
+                "File",
+                "Where the finding was confirmed.",
+                &st.variant_file_path,
+                240.0,
+                |s, v| s.variant_file_path = v,
+            ),
+            text_row(
+                "code-review-variant-line",
+                "Line",
+                "",
+                &st.variant_line,
+                80.0,
+                |s, v| s.variant_line = v,
+            ),
+            ui::form::row(
+                cx,
+                "code-review-variant-sev-row",
+                size,
+                "Severity",
+                "",
+                ui::select("code-review-variant-sev", "Severity")
+                    .options(SEVERITY_OPTIONS.map(sentence_case))
+                    .selected(Some(st.variant_severity_idx))
+                    .open(st.variant_severity_open)
+                    .on_open(|s, open| s.code_review.variant_severity_open = open)
+                    .on_choose(|s, idx| s.code_review.variant_severity_idx = idx)
+                    .build(cx),
+            ),
+            ui::form::row(
+                cx,
+                "code-review-variant-sink-row",
+                size,
+                "Sink family",
+                "The kind of sink the rule looks for.",
+                ui::select("code-review-variant-sink", "Sink family")
+                    .options(SINK_KIND_OPTIONS)
+                    .selected(Some(st.variant_sink_idx))
+                    .open(st.variant_sink_open)
+                    .on_open(|s, open| s.code_review.variant_sink_open = open)
+                    .on_choose(|s, idx| s.code_review.variant_sink_idx = idx)
+                    .build(cx),
+            ),
+            ui::form::stacked(
+                cx,
+                "code-review-variant-snippet-row",
+                "Sink snippet",
+                "The vulnerable call as it appears in the code.",
+                ui::text_area(
                     "code-review-variant-snippet",
-                    "Sink code snippet",
+                    "Sink snippet",
                     st.variant_snippet.clone(),
                 )
+                .mono()
+                .min_height(64.0)
                 .on_change(|s: &mut App, _, v| s.code_review.variant_snippet = v)
-                .build(cx)
-                .w(0.0)
-                .min_w(0.0)
-                .grow(1.0),
-            )
-            .w_full(),
-        )
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(
-                    ui::button(
-                        cx,
-                        "code-review-variant-generate",
-                        "Generate Opengrep YAML",
-                        Kind::Quiet,
-                    )
-                    .icon(Builtin::CodeXml)
-                    .on_press(|s: &mut App, _| generate_opengrep_rule_action(s))
-                    .build(cx),
-                )
-                .children(st.generated_rule.as_ref().map(|rule| {
-                    let yaml_copy = rule.yaml.clone();
-                    ui::button(
-                        cx,
-                        "code-review-variant-copy-yaml",
-                        "Copy YAML",
-                        Kind::Quiet,
-                    )
-                    .icon(Builtin::Copy)
-                    .on_press(move |s: &mut App, act: &mut Act| {
-                        act.copy(yaml_copy.clone());
-                        s.toast(Tone::Success, "Copied Opengrep YAML rule.");
-                    })
-                    .build(cx)
-                })),
-        );
-
-    if let Some(err) = &st.variant_error {
-        variant_form = variant_form.child(
-            Banner::callout("code-review-variant-error", Tone::Danger, err.clone()).build(cx),
-        );
-    }
-
-    let mut variant_scroll = col()
-        .key("code-review-variant-scroll")
+                .build(cx),
+            ),
+        ],
+    );
+    let body = col()
+        .key("code-review-variant-dialog-body")
         .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .child(variant_form);
-
-    if let Some(rule) = &st.generated_rule {
-        let editor = CodeEditor::new(
-            "code-review-variant-yaml-view",
-            "Generated Opengrep YAML Rule",
-            rule.yaml.clone(),
-        )
-        .language("yaml")
-        .read_only(true)
-        .min_height(160.0);
-        variant_scroll = variant_scroll
-            .child(ui::divider(t))
-            .child(
-                row()
-                    .w_full()
-                    .pad_xy(tk.inset, space::SM)
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(
-                        ui::text::data(t, rule.rule_id.as_str())
-                            .min_w(0.0)
-                            .shrink(1.0)
-                            .tooltip(rule.rule_id.clone()),
-                    )
-                    .child(ui::tag(cx, rule.sink_kind.as_str(), Tone::Neutral))
-                    .child(ui::tag(cx, rule.languages.join(", "), Tone::Neutral)),
+        .gap(tk.block)
+        .child(rows)
+        .children(st.variant_error.as_ref().map(|err| {
+            Banner::callout(
+                "code-review-variant-dialog-error",
+                Tone::Danger,
+                err.clone(),
             )
-            .child(ui::divider(t))
-            .child(col().w_full().h(200.0).shrink(0.0).child(ui::code_editor(
-                cx,
-                "code-review-variant-yaml",
-                editor,
-            )));
-    }
-
-    if let Some(report) = &st.sweep_report {
-        let mut sweep_col = col()
-            .key("code-review-sweep-results")
-            .w_full()
-            .child(ui::divider(t))
-            .child(
-                wrap_row()
-                    .w_full()
-                    .pad_xy(tk.inset, space::SM)
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(ui::text::body_strong(t, "Confined Variant Sweep Results"))
-                    .child(ui::tag(
-                        cx,
-                        format!("{} variants", report.variant_matches),
-                        if report.variant_matches > 0 {
-                            Tone::Danger
-                        } else {
-                            Tone::Success
-                        },
-                    ))
-                    .child(ui::tag(
-                        cx,
-                        format!("{} origin", report.origin_matches),
-                        Tone::Neutral,
-                    ))
-                    .child(ui::tag(
-                        cx,
-                        format!("{} scanned", report.files_scanned),
-                        Tone::Neutral,
-                    )),
-            )
-            .child(ui::divider(t));
-
-        if report.matches.is_empty() {
-            sweep_col = sweep_col.child(
-                result_row(t, "code-review-sweep-clean".to_string()).child(
-                    ui::text::body(
-                        t,
-                        "No matching variant sinks found in the scanned repository files.",
-                    )
-                    .color(t.colors.text_muted),
-                ),
-            );
-        } else {
-            for (idx, m) in report.matches.iter().take(100).enumerate() {
-                let loc = format!("{}:{}", m.file_path, m.line);
-                sweep_col = sweep_col
-                    .child(
-                        result_row(t, format!("code-review-sweep-match-{idx}"))
-                            .child(
-                                row()
-                                    .w_full()
-                                    .gap(space::SM)
-                                    .align(Align::Center)
-                                    .child(ui::tag(
-                                        cx,
-                                        if m.is_origin { "Origin" } else { "Variant" },
-                                        if m.is_origin {
-                                            Tone::Neutral
-                                        } else {
-                                            Tone::Danger
-                                        },
-                                    ))
-                                    .child(
-                                        ui::text::data(t, loc.as_str())
-                                            .min_w(0.0)
-                                            .grow(1.0)
-                                            .tooltip(loc),
-                                    )
-                                    .child(ui::tag(cx, m.matched_pattern.clone(), Tone::Neutral)),
-                            )
-                            .child(
-                                ui::text::data_muted(t, m.snippet.as_str())
-                                    .min_w(0.0)
-                                    .align_self(Align::Start)
-                                    .tooltip(m.snippet.clone()),
-                            ),
-                    )
-                    .child(ui::divider(t));
-            }
-        }
-        variant_scroll = variant_scroll.child(sweep_col);
-    }
-
-    let right_pane = col()
-        .key("code-review-variant-pane")
-        .child(ui::section_header(
+            .build(cx)
+        }))
+        .child(ui::dialog_footer(
             cx,
-            "code-review-variant-head",
-            "Opengrep YAML & Variant Sweep",
-            [ui::text::caption(t, "Zero-regex confined sweep")],
-        ))
-        .child(variant_scroll);
-
-    let split = if size == Size::Compact {
-        col()
-            .key("code-review-w13-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.w_full().h(240.0).shrink(0.0))
-            .child(ui::divider(t))
-            .child(right_pane.w_full().grow(1.0).h(0.0))
-    } else {
-        row()
-            .key("code-review-w13-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(left_pane.grow(1.0).w(0.0).h_full())
-            .child(ui::vdivider(t))
-            .child(right_pane.grow(1.0).w(0.0).h_full())
-    };
-
-    col()
-        .key("code-review-routes-variants-body")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(split)
+            vec![
+                ui::button(cx, "code-review-variant-cancel", "Cancel", Kind::Ghost)
+                    .on_press(|s: &mut App, _| s.code_review.rule_dialog_open = false)
+                    .build(cx),
+                ui::button(
+                    cx,
+                    "code-review-variant-dialog-generate",
+                    "Generate rule",
+                    Kind::Primary,
+                )
+                .on_press(|s: &mut App, _| generate_opengrep_rule_action(s))
+                .build(cx),
+            ],
+        ));
+    Dialog::new("code-review-variant-dialog", "Confirmed finding")
+        .size(DIALOG_W)
+        .close_label("Close")
+        .child(body)
+        .initial_focus("code-review-variant-title:input")
+        .on_dismiss(|s: &mut App, _| s.code_review.rule_dialog_open = false)
+        .build(cx)
+        .into()
 }
 
-// ---- Tab 4: Triage & Threat Model (W14) ---------------------------------------------------
+// ---- Triage (W14) -------------------------------------------------------------------------
 
-fn view_triage_threat(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let st = &app.code_review;
-
-    let subtab = ui::segmented(
-        "code-review-w14-subtab",
-        "W14 Mode",
-        ["Vuln & Bounty Triage (KEV/EPSS)", "STRIDE & MITRE ATLAS"],
-    )
-    .selected(Some(match st.w14_subtab {
-        W14SubTab::Triage => 0,
-        W14SubTab::ThreatModel => 1,
-    }))
-    .on_select(|s, _, idx| {
-        s.code_review.w14_subtab = if idx == 1 {
-            W14SubTab::ThreatModel
-        } else {
-            W14SubTab::Triage
-        };
-        s.code_review.w14_subtab_open = false;
-    })
-    .fold(size, st.w14_subtab_open, |s, open| {
-        s.code_review.w14_subtab_open = open;
-    })
-    .build(cx);
-
-    let subheader = row()
-        .key("code-review-w14-bar")
-        .w_full()
-        .pad_xy(tk.inset, space::SM)
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(subtab)
-        .child(el().grow(1.0))
-        .child(ui::tag(cx, "W14 · Zero-token deterministic", Tone::Neutral));
-
-    let inner = match st.w14_subtab {
-        W14SubTab::Triage => view_w14_triage(app, cx, size),
-        W14SubTab::ThreatModel => view_w14_threat_model(app, cx, size),
-    };
-
-    col()
-        .key("code-review-triage-threat-body")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(subheader)
-        .child(ui::divider(t))
-        .child(inner)
+fn load_triage_sample(app: &mut App, sample: &str) {
+    app.code_review.triage_source_idx = 0;
+    app.code_review.triage_input = sample.to_string();
+    run_triage_queue_action(app);
 }
 
-fn view_w14_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+fn triage_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
     let st = &app.code_review;
-
-    let input_col = col()
-        .key("code-review-triage-input-pane")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM)
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(
-                    ui::select("code-review-triage-source", "Intake format")
-                        .options(TRIAGE_SOURCE_OPTIONS)
-                        .selected(Some(st.triage_source_idx))
-                        .open(st.triage_source_open)
-                        .on_open(|s, open| s.code_review.triage_source_open = open)
-                        .on_choose(|s, idx| s.code_review.triage_source_idx = idx)
-                        .build(cx),
-                )
-                .child(
-                    ui::button(cx, "code-review-triage-sample-h1", "Sample H1", Kind::Quiet)
-                        .on_press(|s: &mut App, _| {
-                            s.code_review.triage_source_idx = 0;
-                            s.code_review.triage_input = SAMPLE_HACKERONE_JSON.to_string();
-                            run_triage_queue_action(s);
-                        })
-                        .build(cx),
-                )
-                .child(
-                    ui::button(
-                        cx,
-                        "code-review-triage-sample-bc",
-                        "Sample Bugcrowd",
-                        Kind::Quiet,
-                    )
-                    .on_press(|s: &mut App, _| {
-                        s.code_review.triage_source_idx = 0;
-                        s.code_review.triage_input = SAMPLE_BUGCROWD_JSON.to_string();
-                        run_triage_queue_action(s);
-                    })
-                    .build(cx),
-                )
-                .child(
-                    ui::button(
-                        cx,
-                        "code-review-triage-sample-sarif",
-                        "Sample SARIF",
-                        Kind::Quiet,
-                    )
-                    .on_press(|s: &mut App, _| {
-                        s.code_review.triage_source_idx = 0;
-                        s.code_review.triage_input = SAMPLE_SARIF_JSON.to_string();
-                        run_triage_queue_action(s);
-                    })
-                    .build(cx),
-                ),
+    let source = ui::select("code-review-triage-source", "Intake format")
+        .options(TRIAGE_SOURCE_OPTIONS)
+        .selected(Some(st.triage_source_idx))
+        .open(st.triage_source_open)
+        .on_open(|s, open| s.code_review.triage_source_open = open)
+        .on_choose(|s, idx| s.code_review.triage_source_idx = idx)
+        .build(cx);
+    let markdown = export_triage_queue_markdown(&st.triage_queue);
+    let csv = export_triage_queue_csv(&st.triage_queue);
+    ui::toolbar("code-review-toolbar", pane_w)
+        .start(Item::new(source, 160.0))
+        .more(
+            MenuOption::new("Load HackerOne sample")
+                .on_press(|s: &mut App, _| load_triage_sample(s, SAMPLE_HACKERONE_JSON)),
         )
-        .child(
-            Textarea::new(
-                "code-review-triage-json",
-                "Paste HackerOne, Bugcrowd, or SARIF 2.1.0 JSON…",
-                st.triage_input.clone(),
-            )
-            .min_height(180.0)
-            .on_change(|s: &mut App, _, v| {
-                s.code_review.triage_input = v;
-            })
-            .build(cx),
+        .more(
+            MenuOption::new("Load Bugcrowd sample")
+                .on_press(|s: &mut App, _| load_triage_sample(s, SAMPLE_BUGCROWD_JSON)),
         )
-        .children(st.triage_error.as_ref().map(|err| {
-            Banner::callout("code-review-triage-error", Tone::Danger, err.clone()).build(cx)
-        }));
+        .more(
+            MenuOption::new("Load SARIF sample")
+                .on_press(|s: &mut App, _| load_triage_sample(s, SAMPLE_SARIF_JSON)),
+        )
+        .more(MenuOption::separator())
+        .more(
+            MenuOption::new("Copy queue as Markdown")
+                .icon(Builtin::Copy)
+                .on_press(move |s: &mut App, act: &mut Act| {
+                    act.copy(markdown.clone());
+                    s.toast(Tone::Success, "Copied the triage queue as Markdown.");
+                }),
+        )
+        .more(
+            MenuOption::new("Copy queue as CSV")
+                .icon(Builtin::Copy)
+                .on_press(move |s: &mut App, act: &mut Act| {
+                    act.copy(csv.clone());
+                    s.toast(Tone::Success, "Copied the triage queue as CSV.");
+                }),
+        )
+        .build(app, cx)
+}
 
-    let export_text = match st.triage_export_format {
-        TriageExportFormat::Markdown => export_triage_queue_markdown(&st.triage_queue),
-        TriageExportFormat::Csv => export_triage_queue_csv(&st.triage_queue),
-    };
-    let export_copy = export_text.clone();
-    let export_lang = match st.triage_export_format {
-        TriageExportFormat::Markdown => "markdown",
-        TriageExportFormat::Csv => "text",
-    };
+const TRIAGE_COLS: [grid::Col<'static>; 5] = [
+    grid::Col::text("Priority", 88.0),
+    grid::Col::text("Severity", 88.0),
+    grid::Col::text("SLA", 120.0),
+    grid::Col::num("EPSS", 64.0),
+    grid::Col::fill("Title", 140.0),
+];
 
-    let export_toggle = ui::segmented(
-        "code-review-triage-export-fmt",
-        "Export format",
-        ["Markdown", "CSV (CWE-1236 Safe)"],
+fn view_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let st = &app.code_review;
+    let intake = ui::region(
+        cx,
+        "code-review-triage-input-pane",
+        "Intake",
+        Vec::new(),
+        ui::text_area(
+            "code-review-triage-json",
+            "Intake JSON",
+            st.triage_input.clone(),
+        )
+        .placeholder("Paste HackerOne, Bugcrowd or SARIF 2.1.0 JSON…")
+        .mono()
+        .fill()
+        .on_change(|s: &mut App, _, v| s.code_review.triage_input = v)
+        .build(cx),
+    );
+    let view_tabs = ui::segmented(
+        "code-review-triage-view",
+        "Queue view",
+        ["Queue", "Markdown", "CSV"],
     )
-    .selected(Some(match st.triage_export_format {
-        TriageExportFormat::Markdown => 0,
-        TriageExportFormat::Csv => 1,
+    .selected(Some(match st.triage_view {
+        TriageView::Queue => 0,
+        TriageView::Markdown => 1,
+        TriageView::Csv => 2,
     }))
     .on_select(|s, _, idx| {
-        s.code_review.triage_export_format = if idx == 1 {
-            TriageExportFormat::Csv
-        } else {
-            TriageExportFormat::Markdown
+        s.code_review.triage_view = match idx {
+            1 => TriageView::Markdown,
+            2 => TriageView::Csv,
+            _ => TriageView::Queue,
         };
-        s.code_review.triage_export_open = false;
+        s.code_review.triage_view_open = false;
     })
-    .fold(size, st.triage_export_open, |s, open| {
-        s.code_review.triage_export_open = open;
+    .fold(size, st.triage_view_open, |s, open| {
+        s.code_review.triage_view_open = open;
     })
     .build(cx);
+    let queue = ui::region(
+        cx,
+        "code-review-triage-pane",
+        "Queue",
+        vec![view_tabs],
+        triage_body(app, cx),
+    );
+    split(
+        app,
+        cx,
+        "code-review-triage-body",
+        (240.0, grid::cols_w(&TRIAGE_COLS)),
+        (intake, queue),
+    )
+}
 
-    let mut queue_scroll = col()
-        .key("code-review-triage-list")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-
+fn triage_body(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let t = cx.theme();
+    let st = &app.code_review;
+    if let Some(err) = &st.triage_error {
+        return ui::error_state(cx, "code-review-triage-error", err, |s: &mut App, _| {
+            run_triage_queue_action(s)
+        });
+    }
     if st.triage_queue.is_empty() {
-        queue_scroll = queue_scroll.child(ui::empty_state(
+        return ui::empty_state(
             cx,
             "code-review-triage-empty",
-            "No triage items queued",
-            Some("Load a sample or paste HackerOne/Bugcrowd/SARIF JSON and click Build Triage Queue."),
+            "No reports queued",
+            Some("Paste reports as JSON, then build the queue from the header."),
             None,
-        ));
-    } else {
-        for (idx, entry) in st.triage_queue.iter().enumerate() {
-            let f = &entry.finding;
-            let epss_text = f
-                .epss_score
-                .map(|v| format!("EPSS {:.0}%", v * 100.0))
-                .unwrap_or_else(|| "EPSS n/a".to_string());
-            let mut badges = wrap_row()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(ui::tag(
-                    cx,
-                    format!(
-                        "{} ({})",
-                        entry.priority.tier.as_str(),
-                        entry.priority.score
-                    ),
-                    priority_tier_tone(entry.priority.tier),
-                ))
-                .child(ui::tag(
-                    cx,
-                    sentence_case(f.severity.as_str()),
-                    triage_severity_tone(f.severity),
-                ))
-                .child(ui::tag(
-                    cx,
-                    entry.sla.status.label(),
-                    sla_status_tone(entry.sla.status),
-                ))
-                .child(ui::tag(cx, epss_text, Tone::Neutral))
-                .child(ui::tag(cx, f.source.as_str(), Tone::Neutral));
-
-            if f.in_kev {
-                badges = badges.child(ui::tag(cx, "CISA KEV", Tone::Danger));
-            }
-            for cwe in f.cwe_ids.iter().take(2) {
-                badges = badges.child(ui::tag(cx, cwe.clone(), Tone::Neutral));
-            }
-            for cve in f.cve_ids.iter().take(2) {
-                badges = badges.child(ui::tag(cx, cve.clone(), Tone::Warning));
-            }
-
-            let mut card = result_row(t, format!("code-review-triage-card-{idx}"))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(space::SM)
-                        .align(Align::Center)
-                        .child(ui::text::data_muted(t, f.id.as_str()).tooltip(f.id.clone()))
-                        .child(
-                            ui::text::body_strong(t, f.title.as_str())
-                                .min_w(0.0)
-                                .grow(1.0)
-                                .tooltip(f.title.clone()),
-                        ),
-                )
-                .child(badges)
-                .child(ui::text::body(t, truncate_chars(&f.description, 220)));
-
-            if !f.sanitization_warnings.is_empty() {
-                let warn_line = f.sanitization_warnings.join(" · ");
-                card = card.child(
-                    ui::text::caption(t, format!("Sanitized: {warn_line}"))
-                        .min_w(0.0)
-                        .tooltip(warn_line),
-                );
-            }
-
-            queue_scroll = queue_scroll.child(card).child(ui::divider(t));
+        );
+    }
+    match st.triage_view {
+        TriageView::Markdown => {
+            let text = export_triage_queue_markdown(&st.triage_queue);
+            let version = ui::text_version(&text);
+            return ui::code_view("code-review-triage-export", text, version).build(cx);
         }
-
-        // Export preview section
-        let export_editor = CodeEditor::new(
-            "code-review-triage-export-editor",
-            "Sanitized triage queue export preview",
-            export_text,
-        )
-        .language(export_lang)
-        .read_only(true)
-        .min_height(150.0);
-
-        queue_scroll = queue_scroll
-            .child(
-                wrap_row()
-                    .w_full()
-                    .pad_xy(tk.inset, space::SM)
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(ui::text::body_strong(t, "Safe Export Preview"))
-                    .child(export_toggle)
-                    .child(
-                        ui::button(
+        TriageView::Csv => {
+            let text = export_triage_queue_csv(&st.triage_queue);
+            let version = ui::text_version(&text);
+            return ui::code_view("code-review-triage-export", text, version).build(cx);
+        }
+        TriageView::Queue => {}
+    }
+    let rows = st
+        .triage_queue
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let f = &entry.finding;
+            grid::Table::new(&ink, &TRIAGE_COLS)
+                .row(
+                    st.selected_triage == Some(idx),
+                    vec![
+                        Some(ui::tag(
                             cx,
-                            "code-review-triage-copy-export",
-                            "Copy Export",
-                            Kind::Quiet,
-                        )
-                        .icon(Builtin::Copy)
-                        .on_press(move |s: &mut App, act: &mut Act| {
-                            act.copy(export_copy.clone());
-                            s.toast(Tone::Success, "Copied sanitized triage export.");
-                        })
-                        .build(cx),
-                    ),
-            )
-            .child(ui::divider(t))
-            .child(col().w_full().h(190.0).shrink(0.0).child(ui::code_editor(
-                cx,
-                "code-review-triage-export-code",
-                export_editor,
-            )));
+                            entry.priority.tier.as_str().to_string(),
+                            priority_tier_tone(entry.priority.tier),
+                        )),
+                        Some(ui::tag(
+                            cx,
+                            sentence_case(f.severity.as_str()),
+                            triage_severity_tone(f.severity),
+                        )),
+                        Some(ui::tag(
+                            cx,
+                            sla_words(entry.sla.status),
+                            sla_status_tone(entry.sla.status),
+                        )),
+                        f.epss_score
+                            .map(|v| grid::figure(&ink, format!("{:.0}%", v * 100.0))),
+                        Some(grid::words(&ink, f.title.clone(), ink.body)),
+                    ],
+                )
+                .key(format!("code-review-triage-card-{idx}"))
+                .on_press(move |s: &mut App| s.code_review.selected_triage = Some(idx))
+        })
+        .collect();
+    let table = grid::Table::new(&ink, &TRIAGE_COLS).list(
+        cx,
+        "code-review-triage",
+        "code-review-triage-list",
+        rows,
+        None,
+    );
+    let Some(entry) = st.selected_triage.and_then(|i| st.triage_queue.get(i)) else {
+        return table;
+    };
+    let f = &entry.finding;
+    let mut refs: Vec<String> = Vec::new();
+    if f.in_kev {
+        refs.push("CISA KEV".to_string());
     }
-
-    if size == Size::Wide {
-        row()
-            .key("code-review-triage-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(input_col.w(420.0).shrink(0.0).h_full().scroll_y())
-            .child(ui::vdivider(t))
-            .child(queue_scroll.grow(1.0).w(0.0).h_full())
-    } else {
-        col()
-            .key("code-review-triage-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(input_col.h(200.0).shrink(0.0).scroll_y())
-            .child(ui::divider(t))
-            .child(queue_scroll)
+    refs.extend(f.cwe_ids.iter().cloned());
+    refs.extend(f.cve_ids.iter().cloned());
+    let mut strip = ui::strip(cx, "code-review-triage-detail")
+        .child(ui::strip_head(
+            cx,
+            vec![
+                ui::text::data_muted(t, f.id.as_str()).tooltip(f.id.clone()),
+                ui::text::body_strong(t, f.title.as_str())
+                    .min_w(0.0)
+                    .shrink(1.0)
+                    .tooltip(f.title.clone()),
+            ],
+            Vec::new(),
+        ))
+        .child(ui::text::body(t, truncate_chars(&f.description, 400)));
+    if !refs.is_empty() {
+        let words = refs.join(", ");
+        strip = strip.child(
+            ui::text::caption(t, words.clone())
+                .min_w(0.0)
+                .tooltip(words),
+        );
     }
+    strip = strip.child(ui::text::caption(
+        t,
+        format!("Source: {}", f.source.as_str()),
+    ));
+    if !f.sanitization_warnings.is_empty() {
+        let warn = format!("Sanitized: {}", f.sanitization_warnings.join("; "));
+        strip = strip.child(ui::text::caption(t, warn.clone()).min_w(0.0).tooltip(warn));
+    }
+    over(app, cx, "code-review-triage-split", table, strip)
 }
 
-fn view_w14_threat_model(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+// ---- Threat model (W14) -------------------------------------------------------------------
+
+fn load_arch_sample(app: &mut App, sample: &str) {
+    app.code_review.arch_input = sample.to_string();
+    run_threat_model_action(app);
+}
+
+fn threat_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
     let st = &app.code_review;
-
-    let input_col = col()
-        .key("code-review-arch-input-pane")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM)
-        .child(
-            wrap_row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(
-                    ui::button(
-                        cx,
-                        "code-review-arch-sample-ai",
-                        "Load AI+Web Sample",
-                        Kind::Quiet,
-                    )
-                    .on_press(|s: &mut App, _| {
-                        s.code_review.arch_input = SAMPLE_ARCH_AI_JSON.to_string();
-                        run_threat_model_action(s);
-                    })
-                    .build(cx),
-                )
-                .child(
-                    ui::button(
-                        cx,
-                        "code-review-arch-sample-web",
-                        "Load Web API Sample",
-                        Kind::Quiet,
-                    )
-                    .on_press(|s: &mut App, _| {
-                        s.code_review.arch_input = SAMPLE_ARCH_WEB_JSON.to_string();
-                        run_threat_model_action(s);
-                    })
-                    .build(cx),
-                ),
+    let mut bar = ui::toolbar("code-review-toolbar", pane_w)
+        .more(
+            MenuOption::new("Load AI and web sample")
+                .on_press(|s: &mut App, _| load_arch_sample(s, SAMPLE_ARCH_AI_JSON)),
         )
-        .child(
-            Textarea::new(
-                "code-review-arch-json",
-                "SystemArchitectureInput JSON (components, trust zones, flows)…",
-                st.arch_input.clone(),
+        .more(
+            MenuOption::new("Load web API sample")
+                .on_press(|s: &mut App, _| load_arch_sample(s, SAMPLE_ARCH_WEB_JSON)),
+        );
+    if let Some(report) = &st.threat_report {
+        let (mermaid, md) = (report.mermaid_dfd.clone(), report.summary_markdown.clone());
+        let summary = format!(
+            "{} STRIDE and {} ATLAS threats",
+            report.stride_checklist.len(),
+            report.atlas_checklist.len()
+        );
+        let w = ui::text_w(Tokens::of(cx.theme()).text.caption.size, &summary);
+        bar = bar
+            .start(Item::new(ui::text::caption(cx.theme(), summary), w))
+            .more(MenuOption::separator())
+            .more(
+                MenuOption::new("Copy Mermaid diagram")
+                    .icon(Builtin::Copy)
+                    .on_press(move |s: &mut App, act: &mut Act| {
+                        act.copy(mermaid.clone());
+                        s.toast(Tone::Success, "Copied the Mermaid data-flow diagram.");
+                    }),
             )
-            .min_height(200.0)
-            .on_change(|s: &mut App, _, v| {
-                s.code_review.arch_input = v;
-            })
-            .build(cx),
-        )
-        .children(st.threat_error.as_ref().map(|err| {
-            Banner::callout("code-review-threat-error", Tone::Danger, err.clone()).build(cx)
-        }));
+            .more(
+                MenuOption::new("Copy Markdown report")
+                    .icon(Builtin::Copy)
+                    .on_press(move |s: &mut App, act: &mut Act| {
+                        act.copy(md.clone());
+                        s.toast(Tone::Success, "Copied the STRIDE and ATLAS report.");
+                    }),
+            );
+    }
+    bar.build(app, cx)
+}
 
-    let preview_toggle = ui::segmented(
+const THREAT_COLS: [grid::Col<'static>; 4] = [
+    grid::Col::text("Threat", 120.0),
+    grid::Col::text("Severity", 88.0),
+    grid::Col::text("Target", 120.0),
+    grid::Col::fill("Title", 140.0),
+];
+
+fn view_threat(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let st = &app.code_review;
+    let arch = ui::region(
+        cx,
+        "code-review-arch-input-pane",
+        "Architecture",
+        Vec::new(),
+        ui::text_area(
+            "code-review-arch-json",
+            "Architecture JSON",
+            st.arch_input.clone(),
+        )
+        .placeholder("Paste the components, trust zones and flows as JSON…")
+        .mono()
+        .fill()
+        .on_change(|s: &mut App, _, v| s.code_review.arch_input = v)
+        .build(cx),
+    );
+    let view_tabs = ui::segmented(
         "code-review-threat-preview-mode",
         "Threat model view",
-        ["Checklists", "Mermaid DFD", "Markdown"],
+        ["Checklist", "Mermaid", "Markdown"],
     )
     .selected(Some(match st.threat_preview_mode {
         ThreatPreviewMode::Checklist => 0,
@@ -3508,243 +3595,166 @@ fn view_w14_threat_model(app: &App, cx: &Cx, size: Size) -> El<App> {
         s.code_review.threat_preview_open = open;
     })
     .build(cx);
+    let title = st
+        .threat_report
+        .as_ref()
+        .map_or("Threats", |r| r.system_name.as_str());
+    let threats = ui::region(
+        cx,
+        "code-review-threat-pane",
+        title,
+        vec![view_tabs],
+        threat_body(app, cx),
+    );
+    split(
+        app,
+        cx,
+        "code-review-threat-body",
+        (240.0, grid::cols_w(&THREAT_COLS)),
+        (arch, threats),
+    )
+}
 
-    let mut report_scroll = col()
-        .key("code-review-threat-results")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-
-    if let Some(report) = &st.threat_report {
-        let mermaid_copy = report.mermaid_dfd.clone();
-        let md_copy = report.summary_markdown.clone();
-
-        report_scroll = report_scroll.child(
-            wrap_row()
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(
-                    ui::text::body_strong(t, report.system_name.as_str())
-                        .tooltip(report.system_name.clone()),
-                )
-                .child(ui::tag(
-                    cx,
-                    format!("{} STRIDE", report.stride_checklist.len()),
-                    Tone::Neutral,
-                ))
-                .child(ui::tag(
-                    cx,
-                    format!("{} ATLAS", report.atlas_checklist.len()),
-                    if report.has_ai_components {
-                        Tone::Warning
-                    } else {
-                        Tone::Neutral
-                    },
-                ))
-                .child(preview_toggle)
-                .child(
-                    ui::button(cx, "code-review-copy-mermaid", "Copy Mermaid", Kind::Quiet)
-                        .icon(Builtin::Copy)
-                        .on_press(move |s: &mut App, act: &mut Act| {
-                            act.copy(mermaid_copy.clone());
-                            s.toast(Tone::Success, "Copied sanitized Mermaid DFD.");
-                        })
-                        .build(cx),
-                )
-                .child(
-                    ui::button(
-                        cx,
-                        "code-review-copy-threat-md",
-                        "Copy Markdown",
-                        Kind::Quiet,
-                    )
-                    .icon(Builtin::Copy)
-                    .on_press(move |s: &mut App, act: &mut Act| {
-                        act.copy(md_copy.clone());
-                        s.toast(Tone::Success, "Copied STRIDE/ATLAS Markdown report.");
-                    })
-                    .build(cx),
-                ),
-        );
-
-        report_scroll = report_scroll.child(ui::divider(t));
-        match st.threat_preview_mode {
-            ThreatPreviewMode::Checklist => {
-                let heading = |words: String| {
-                    row()
-                        .w_full()
-                        .pad_xy(tk.inset, space::SM)
-                        .child(ui::text::body_strong(t, words))
-                };
-                if !report.atlas_checklist.is_empty() {
-                    report_scroll = report_scroll
-                        .child(heading(format!(
-                            "MITRE ATLAS AI/LLM Threats ({})",
-                            report.atlas_checklist.len()
-                        )))
-                        .child(ui::divider(t));
-                    for (idx, item) in report.atlas_checklist.iter().enumerate() {
-                        report_scroll = report_scroll
-                            .child(view_atlas_card(cx, idx, item))
-                            .child(ui::divider(t));
-                    }
-                }
-                report_scroll = report_scroll
-                    .child(heading(format!(
-                        "STRIDE Threats ({})",
-                        report.stride_checklist.len()
-                    )))
-                    .child(ui::divider(t));
-                for (idx, item) in report.stride_checklist.iter().enumerate() {
-                    report_scroll = report_scroll
-                        .child(view_stride_card(cx, idx, item))
-                        .child(ui::divider(t));
-                }
-            }
-            ThreatPreviewMode::Mermaid => {
-                let editor = CodeEditor::new(
-                    "code-review-mermaid-editor",
-                    "Sanitized Mermaid Flowchart DFD",
-                    report.mermaid_dfd.clone(),
-                )
-                .language("text")
-                .read_only(true)
-                .min_height(260.0);
-                report_scroll = report_scroll.child(
-                    col().w_full().h(320.0).shrink(0.0).child(ui::code_editor(
-                        cx,
-                        "code-review-mermaid-code",
-                        editor,
-                    )),
-                );
-            }
-            ThreatPreviewMode::Markdown => {
-                let editor = CodeEditor::new(
-                    "code-review-threat-md-editor",
-                    "STRIDE & MITRE ATLAS Summary Markdown",
-                    report.summary_markdown.clone(),
-                )
-                .language("markdown")
-                .read_only(true)
-                .min_height(260.0);
-                report_scroll = report_scroll.child(
-                    col().w_full().h(320.0).shrink(0.0).child(ui::code_editor(
-                        cx,
-                        "code-review-threat-md-code",
-                        editor,
-                    )),
-                );
-            }
-        }
-    } else {
-        report_scroll = report_scroll.child(ui::empty_state(
+fn threat_body(app: &App, cx: &Cx) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let t = cx.theme();
+    let st = &app.code_review;
+    if let Some(err) = &st.threat_error {
+        return ui::error_state(cx, "code-review-threat-error", err, |s: &mut App, _| {
+            run_threat_model_action(s)
+        });
+    }
+    let Some(report) = &st.threat_report else {
+        return ui::empty_state(
             cx,
             "code-review-threat-empty",
-            "No threat model generated yet",
-            Some("Load a sample architecture or paste SystemArchitectureInput JSON and click Generate Model."),
+            "No threat model yet",
+            Some("Paste the architecture as JSON, then generate the model from the header."),
             None,
-        ));
+        );
+    };
+    match st.threat_preview_mode {
+        ThreatPreviewMode::Mermaid => {
+            let version = ui::text_version(&report.mermaid_dfd);
+            return ui::code_view(
+                "code-review-mermaid-code",
+                report.mermaid_dfd.clone(),
+                version,
+            )
+            .build(cx);
+        }
+        ThreatPreviewMode::Markdown => {
+            let version = ui::text_version(&report.summary_markdown);
+            return ui::code_view(
+                "code-review-threat-md-code",
+                report.summary_markdown.clone(),
+                version,
+            )
+            .build(cx);
+        }
+        ThreatPreviewMode::Checklist => {}
     }
-
-    if size == Size::Wide {
-        row()
-            .key("code-review-threat-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(input_col.w(420.0).shrink(0.0).h_full().scroll_y())
-            .child(ui::vdivider(t))
-            .child(report_scroll.grow(1.0).w(0.0).h_full())
-    } else {
-        col()
-            .key("code-review-threat-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(input_col.h(200.0).shrink(0.0).scroll_y())
-            .child(ui::divider(t))
-            .child(report_scroll)
+    let atlas = report
+        .atlas_checklist
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let pick = ThreatRow::Atlas(idx);
+            grid::Table::new(&ink, &THREAT_COLS)
+                .row(
+                    st.selected_threat == Some(pick),
+                    vec![
+                        Some(grid::mono(&ink, item.technique_id.clone(), ink.body)),
+                        Some(ui::tag(
+                            cx,
+                            sentence_case(item.severity.as_str()),
+                            threat_severity_tone(item.severity),
+                        )),
+                        Some(grid::mono(&ink, item.component_id.clone(), ink.body)),
+                        Some(grid::words(&ink, item.title.clone(), ink.body)),
+                    ],
+                )
+                .key(format!("code-review-atlas-{idx}"))
+                .on_press(move |s: &mut App| s.code_review.selected_threat = Some(pick))
+        });
+    let stride = report
+        .stride_checklist
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let pick = ThreatRow::Stride(idx);
+            grid::Table::new(&ink, &THREAT_COLS)
+                .row(
+                    st.selected_threat == Some(pick),
+                    vec![
+                        Some(grid::words(
+                            &ink,
+                            item.category.display_name().to_string(),
+                            ink.body,
+                        )),
+                        Some(ui::tag(
+                            cx,
+                            sentence_case(item.severity.as_str()),
+                            threat_severity_tone(item.severity),
+                        )),
+                        Some(grid::mono(&ink, item.target_id.clone(), ink.body)),
+                        Some(grid::words(&ink, item.title.clone(), ink.body)),
+                    ],
+                )
+                .key(format!("code-review-stride-{idx}"))
+                .on_press(move |s: &mut App| s.code_review.selected_threat = Some(pick))
+        });
+    let table = grid::Table::new(&ink, &THREAT_COLS).list(
+        cx,
+        "code-review-threats",
+        "code-review-threat-results",
+        atlas.chain(stride).collect(),
+        None,
+    );
+    let detail = match st.selected_threat {
+        Some(ThreatRow::Atlas(i)) => report.atlas_checklist.get(i).map(|item| {
+            (
+                format!("{}: {}", item.technique_name, item.title),
+                item.rationale.as_str(),
+                item.mitigation.as_str(),
+                false,
+            )
+        }),
+        Some(ThreatRow::Stride(i)) => report.stride_checklist.get(i).map(|item| {
+            (
+                item.title.clone(),
+                item.rationale.as_str(),
+                item.mitigation.as_str(),
+                item.crosses_trust_boundary,
+            )
+        }),
+        None => None,
+    };
+    let Some((title, rationale, mitigation, boundary)) = detail else {
+        return table;
+    };
+    let mut strip = ui::strip(cx, "code-review-threat-detail")
+        .child(
+            ui::text::body_strong(t, title.clone())
+                .min_w(0.0)
+                .tooltip(title),
+        )
+        .child(ui::text::body(t, rationale));
+    if boundary {
+        strip = strip.child(ui::text::caption(t, "Crosses a trust boundary."));
     }
+    let mitigation = format!("Mitigation: {mitigation}");
+    strip = strip.child(
+        ui::text::caption(t, mitigation.clone())
+            .min_w(0.0)
+            .tooltip(mitigation),
+    );
+    over(app, cx, "code-review-threat-split", table, strip)
 }
 
-fn view_stride_card(cx: &Cx, idx: usize, item: &StrideThreatItem) -> El<App> {
-    let t = cx.theme();
-    result_row(t, format!("code-review-stride-{idx}"))
-        .child(
-            wrap_row()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(ui::tag(
-                    cx,
-                    format!(
-                        "[{}] {}",
-                        item.category.code(),
-                        item.category.display_name()
-                    ),
-                    Tone::Neutral,
-                ))
-                .child(ui::tag(
-                    cx,
-                    sentence_case(item.severity.as_str()),
-                    threat_severity_tone(item.severity),
-                ))
-                .child(ui::tag(cx, item.target_id.clone(), Tone::Neutral))
-                .children(
-                    item.crosses_trust_boundary
-                        .then(|| ui::tag(cx, "Trust boundary", Tone::Warning)),
-                ),
-        )
-        .child(
-            ui::text::body_strong(t, item.title.as_str())
-                .min_w(0.0)
-                .align_self(Align::Start)
-                .tooltip(item.title.clone()),
-        )
-        .child(ui::text::body(t, item.rationale.as_str()).align_self(Align::Start))
-        .child(
-            ui::text::caption(t, format!("Mitigation: {}", item.mitigation))
-                .min_w(0.0)
-                .tooltip(item.mitigation.clone()),
-        )
-}
-
-fn view_atlas_card(cx: &Cx, idx: usize, item: &AtlasThreatItem) -> El<App> {
-    let t = cx.theme();
-    result_row(t, format!("code-review-atlas-{idx}"))
-        .child(
-            wrap_row()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(ui::tag(cx, item.technique_id.clone(), Tone::Warning))
-                .child(ui::tag(
-                    cx,
-                    sentence_case(item.severity.as_str()),
-                    threat_severity_tone(item.severity),
-                ))
-                .child(ui::tag(cx, item.component_id.clone(), Tone::Neutral)),
-        )
-        .child({
-            let atlas_title = format!("{} — {}", item.technique_name, item.title);
-            ui::text::body_strong(t, atlas_title.as_str())
-                .min_w(0.0)
-                .align_self(Align::Start)
-                .tooltip(atlas_title)
-        })
-        .child(ui::text::body(t, item.rationale.as_str()).align_self(Align::Start))
-        .child(
-            ui::text::caption(t, format!("Mitigation: {}", item.mitigation))
-                .min_w(0.0)
-                .tooltip(item.mitigation.clone()),
-        )
-}
-
-/// The file viewer is on screen: Repo & Diff, with the viewer chosen over the unified diff.
+/// The file viewer is on screen: Review, with a file open.
 pub(crate) fn find_viewer(app: &App) -> bool {
-    let st = &app.code_review;
-    st.tab == CodeReviewTab::RepoDiff && st.repo_right_view == RepoRightView::FileViewer
+    app.code_review.tab == CodeReviewTab::Review
 }
 
 /// The open file's source as the viewer shows it, built when called; `None` while the viewer

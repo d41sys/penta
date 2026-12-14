@@ -1,6 +1,5 @@
-//! HTTP History, laid out as React's `HistoryPane`: search and chips, the HTTPQL bar with saved
-//! filters, the filter and column panels, the action row, the host purge row and the count,
-//! the grid, and the selected exchange's request and response side by side under it.
+//! HTTP History: one toolbar row (search, the count, Filter, Table settings, More), the grid,
+//! and the selected exchange's request and response side by side under it.
 //!
 //! Rows load a page of [`PAGE`] at a time as the grid scrolls near its end. A started exchange
 //! tails new rows by id, and a captured or failed one re-reads its row in place.
@@ -10,7 +9,6 @@ pub mod detail;
 mod filter;
 mod grid;
 mod host;
-mod snippet;
 mod toolbar;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -22,9 +20,9 @@ use penta_core::store::{
 };
 use penta_core::{EventKind, WorkspaceEvent};
 use weft::kit::{ContextMenuModel, Tone};
-use weft::{Act, Cx, El, col, row};
+use weft::{Act, Cx, El, col};
 
-pub use actions::{apply_expression, open_message_menu};
+pub use actions::apply_expression;
 use detail::Mode;
 pub use filter::expression_error;
 use filter::{FilterPreset, HistoryFilter, SavedExpression};
@@ -33,7 +31,7 @@ pub use host::HistoryDetail;
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui;
+use crate::ui::{self, FadeScroll};
 
 /// Rows fetched per page, and the first page.
 pub const PAGE: usize = 200;
@@ -50,13 +48,14 @@ pub(crate) fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// The panel under the chips: none, the advanced filter, or the column chooser.
+/// The toolbar's open panel: none, Filter, Table settings, or Purge host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Panel {
     #[default]
     None,
     Filter,
     Columns,
+    Purge,
 }
 
 /// A note or tag list being typed in the row's Note cell.
@@ -71,7 +70,6 @@ pub struct NoteEdit {
 pub enum Open {
     Expressions,
     Presets,
-    Lang,
     RequestMode,
     ResponseMode,
 }
@@ -113,12 +111,19 @@ pub struct State {
     presets: Vec<FilterPreset>,
     preset_name: String,
     open: Option<Open>,
-    snippet_lang: usize,
+    /// The request's and the response's message menus.
+    pub request_menu: ContextMenuModel,
+    pub response_menu: ContextMenuModel,
+    /// The grid's share of the body's height, and the request's of the detail's width.
+    split_ratio: ui::SplitState,
+    side_ratio: ui::SplitState,
     purge_host: String,
     confirm_purge_all: bool,
-    /// The "Filters and actions" panel of a compact pane is open.
-    tools_open: bool,
+    /// What lies beyond the grid's edges (sideways, up and down), for its fades.
+    grid_edges: ui::Edges,
     settings_loaded: bool,
+    /// Why the last query failed (not an HTTPQL rejection, which shows under its field).
+    error: Option<String>,
     next_rev: u64,
     loaded: bool,
     paging: bool,
@@ -159,11 +164,15 @@ impl Default for State {
             presets: Vec::new(),
             preset_name: String::new(),
             open: None,
-            snippet_lang: 0,
+            request_menu: ContextMenuModel::new(),
+            response_menu: ContextMenuModel::new(),
+            split_ratio: ui::SplitState::new(0.44),
+            side_ratio: ui::SplitState::new(0.5),
             purge_host: String::new(),
             confirm_purge_all: false,
-            tools_open: false,
+            grid_edges: Default::default(),
             settings_loaded: false,
+            error: None,
             next_rev: 0,
             loaded: false,
             paging: false,
@@ -300,6 +309,8 @@ fn query_failed(app: &mut App, e: &str) {
     // The store says "invalid input: filter: <why>".
     match e.split_once(FILTER_ERROR_PREFIX) {
         Some((_, msg)) => app.history.httpql_error = Some(msg.to_string()),
+        // Without rows the grid's place says what failed, beside Retry.
+        None if app.history.rows.is_empty() => app.history.error = Some(e.to_string()),
         None => app.toast(Tone::Danger, format!("Traffic query failed: {e}")),
     }
 }
@@ -328,7 +339,10 @@ pub fn reload(app: &mut App) {
         }
         app.history.paging = false;
         match result {
-            Ok(res) => app.history.reloaded(res),
+            Ok(res) => {
+                app.history.error = None;
+                app.history.reloaded(res);
+            }
             Err(e) => {
                 app.history.loaded = true;
                 query_failed(app, &e);
@@ -421,6 +435,16 @@ pub fn on_lag(app: &mut App) {
         .filter(|r| r.data.record.state == penta_core::TrafficState::Pending)
         .map(|r| r.data.record.id);
     h.want_settle.extend(pending);
+    pump(app);
+}
+
+/// The annotations of exchanges `ids` changed (the message menu's Highlight): re-read the
+/// loaded ones.
+pub fn annotated(app: &mut App, ids: &[i64]) {
+    let h = &mut app.history;
+    let loaded: HashSet<i64> = h.rows.iter().map(|r| r.data.record.id).collect();
+    h.want_settle
+        .extend(ids.iter().copied().filter(|id| loaded.contains(id)));
     pump(app);
 }
 
@@ -635,75 +659,82 @@ fn upsert_rows(h: &mut State, ids: &[i64], fetched: Vec<TrafficQueryRow>) {
     });
 }
 
+/// The island header's action: send the selected exchange to Repeater.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let selected = app.history.selected();
+    vec![
+        ui::chrome_button(
+            "history-to-repeater",
+            "Send to Repeater",
+            weft::Builtin::Send,
+        )
+        .disabled(selected.is_none())
+        .on_press(move |s: &mut App, act| actions::send_to_repeater(s, act, selected))
+        .build(cx)
+        .tooltip("Send to Repeater"),
+    ]
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = ui::Tokens::of(t);
     let h = &app.history;
     let width = app.pane_width(cx, Pane::History);
     let compact = app.pane_size(cx, Pane::History) == ui::Size::Compact;
-    let nothing_captured =
-        h.loaded && h.total == 0 && h.rows.is_empty() && h.filter.describe().is_empty();
-    // The grid keeps its header and four rows, the request and response a header and a few
-    // lines; what is left is shared 44 to 56 (React's `wb-split-v`), neither resizable.
-    let grid_min = 5.0 * tk.row_h;
+    // The grid over the exchange, shared 44 to 56 (React's `wb-split-v`) until the divider is
+    // dragged; in a compact pane the request over the response in a scroll, each as high as
+    // the least the detail gets.
     let detail_min = 4.0 * tk.row_h + tk.block;
-    let body = if nothing_captured {
-        grid::region(app, cx).grow(1.0).h(0.0)
+    // Without rows the grid's place (loading, error, empty) takes the whole body.
+    let body = if h.rows.is_empty() {
+        grid::region(app, cx).w_full().grow(1.0).h(0.0)
     } else {
-        let side_size = ui::Size::of(if compact { width } else { width / 2.0 });
-        let request = detail::side(app, cx, true, side_size);
-        let response = detail::side(app, cx, false, side_size);
-        // Side by side, or in a compact pane the request over the response in a scroll, each
-        // as high as the least the detail gets.
+        let split = ui::split(
+            "history-split",
+            "Resize traffic and detail",
+            &h.split_ratio,
+            (width, app.below_toolbar(cx, Pane::History)),
+        )
+        .axis(ui::Axis::Vertical)
+        .bounds(0.2, 0.8);
+        let sides = ui::split(
+            "history-sides",
+            "Resize request and response",
+            &h.side_ratio,
+            split.layout().second,
+        )
+        .bounds(0.25, 0.75);
+        let l = sides.layout();
+        let size_of = |w: f32| ui::Size::of(if compact { width } else { w });
+        let request = detail::side(app, cx, true, size_of(l.first.0));
+        let response = detail::side(app, cx, false, size_of(l.second.0));
         let exchange = if compact {
             col()
-                .scroll_y()
+                .fade_scroll_y(cx, "history-exchange", ui::Surface::Island)
                 .child(request.h(detail_min).shrink(0.0))
                 .child(ui::divider(t))
                 .child(response.h(detail_min).shrink(0.0))
         } else {
-            row()
-                .child(request.w(0.0).grow(1.0))
-                .child(ui::vdivider(t))
-                .child(response.w(0.0).grow(1.0))
+            sides.build(cx, request, response, |s| &mut s.history.side_ratio)
         };
-        col()
+        split
+            .build(
+                cx,
+                grid::region(app, cx),
+                exchange.key("history-exchange"),
+                |s| &mut s.history.split_ratio,
+            )
+            .w_full()
             .grow(1.0)
             .h(0.0)
-            .min_h(grid_min + 1.0 + detail_min)
-            .w_full()
-            .child(
-                grid::region(app, cx)
-                    .w_full()
-                    .grow(44.0)
-                    .h(0.0)
-                    .min_h(grid_min),
-            )
-            .child(ui::divider(t))
-            .child(
-                exchange
-                    .key("history-exchange")
-                    .w_full()
-                    .grow(56.0)
-                    .h(0.0)
-                    .min_h(detail_min),
-            )
     };
     let mut pane = col()
         .key("history-pane")
         .w_full()
         .h_full()
-        .child(toolbar::view(app, cx));
-    if let Some(panel) = toolbar::tools_panel(app, cx) {
-        // It gives up height first: it scrolls rather than squeeze the grid or the detail
-        // under their least (the row above, three hairlines).
-        let pane_h = crate::shell::pane_body_size(app, cx, Pane::History).map_or(0.0, |(_, h)| h);
-        let room = pane_h - tk.control_h - 2.0 * ui::space::SM - grid_min - detail_min - 3.0;
-        pane = pane
-            .child(ui::divider(t))
-            .child(panel.max_h(room.max(0.0)).shrink(0.0).scroll_y());
-    }
-    pane = pane.child(ui::divider(t)).child(body);
+        .child(toolbar::view(app, cx))
+        .child(ui::divider(t))
+        .child(body);
     for overlay in toolbar::overlays(app, cx) {
         pane = pane.child(overlay);
     }

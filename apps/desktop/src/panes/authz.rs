@@ -19,16 +19,16 @@ use penta_proxy::authz::{
 use penta_proxy::intruder::{AttackContext, AttackControl};
 use penta_proxy::{ReplayRequest, decode_body_for_text};
 use serde::{Deserialize, Serialize};
-use weft::kit::{Banner, Checkbox, CodeEditor, MenuOption, ProgressBar, Tone};
-use weft::{
-    Act, Align, Builtin, Cx, El, Family, Proxy, Role, TextAlign, col, row, text_area, wrap_row,
-};
+use weft::kit::{Banner, ContextMenu, ContextMenuModel, MenuOption, ProgressBar, Switch, Tone};
+use weft::{Act, Align, Builtin, ContextEvent, Cx, El, Proxy, col, row};
 
 use crate::App;
 use crate::host::{Detail, Host, record_url};
-use crate::panes::{Pane, repeater};
+use crate::panes::Pane;
+use crate::panes::message::{self, MenuKind, Message};
+use crate::panes::scans::table::{self, W};
 use crate::theme;
-use crate::ui::{self, Item, Kind, Size, Tokens, grid, space, text as role};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role};
 
 const SETTINGS_KV: &str = "authz_settings";
 const RESULTS_KV: &str = "authz_results";
@@ -171,20 +171,21 @@ pub enum MatrixVerdict {
 }
 
 impl MatrixVerdict {
+    /// The words the Result column says: the state reads without its colour.
     fn label(self) -> &'static str {
         match self {
-            MatrixVerdict::Bypass => "Bypass",
+            MatrixVerdict::Bypass => "Bypassed",
             MatrixVerdict::Enforced => "Enforced",
-            MatrixVerdict::Inconclusive => "Inconclusive",
+            MatrixVerdict::Inconclusive => "Unknown",
             MatrixVerdict::Error => "Error",
         }
     }
 
-    fn tone(self) -> Tone {
+    fn color(self, t: &weft::Theme) -> weft::Color {
         match self {
-            MatrixVerdict::Bypass | MatrixVerdict::Error => Tone::Danger,
-            MatrixVerdict::Enforced => Tone::Success,
-            MatrixVerdict::Inconclusive => Tone::Warning,
+            MatrixVerdict::Bypass | MatrixVerdict::Error => t.colors.danger,
+            MatrixVerdict::Enforced => t.colors.success,
+            MatrixVerdict::Inconclusive => t.colors.warning,
         }
     }
 
@@ -1067,6 +1068,16 @@ pub struct State {
     inspector_side: InspectorSide,
     baseline_detail: Option<(i64, Detail)>,
     replay_detail: Option<(i64, Detail)>,
+    /// The Results Filter popover is open.
+    filter_open: bool,
+    /// The identity the editor shows.
+    selected_identity: Option<usize>,
+    /// The message menu over result rows and the comparison, and what it is for.
+    menu: ContextMenuModel,
+    menu_msg: Option<Message>,
+    /// The results table's share over the comparison, and the original's beside the replay.
+    split_matrix: ui::SplitState,
+    split_compare: ui::SplitState,
 }
 
 impl Default for State {
@@ -1098,6 +1109,12 @@ impl Default for State {
             inspector_side: InspectorSide::Response,
             baseline_detail: None,
             replay_detail: None,
+            filter_open: false,
+            selected_identity: None,
+            menu: ContextMenuModel::new(),
+            menu_msg: None,
+            split_matrix: ui::SplitState::default(),
+            split_compare: ui::SplitState::default(),
         }
     }
 }
@@ -1379,29 +1396,13 @@ fn select_row(app: &mut App, row: &MatrixRow) {
         app.authz.replay_detail = None;
     }
 }
-
-fn open_in_repeater(app: &mut App, _act: &mut Act, traffic_id: i64) {
-    let Some(host) = app.host.clone() else { return };
-    app.spawn(host.traffic_detail(traffic_id), |app, act, res| match res {
-        Ok(detail) => repeater::load_from_history(app, act, &detail),
-        Err(e) => app.toast(Tone::Danger, format!("Could not open in Repeater: {e}")),
-    });
-}
-
 // ---- View rendering -----------------------------------------------------------------------
-
-fn btn_w(cx: &Cx, label: &str, with_icon: bool) -> f32 {
-    let tk = Tokens::of(cx.theme());
-    ui::text_w(tk.text.label.size, label)
-        + space::XL
-        + if with_icon { tk.icon + space::XS } else { 0.0 }
-}
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<super::SubTab> {
     super::sections(
         "authz-tab",
-        ["Results Matrix", "Identities & Settings"],
+        ["Results", "Identities"],
         usize::from(app.authz.tab == SubTab::Settings),
     )
 }
@@ -1414,146 +1415,210 @@ pub fn select_section(app: &mut App, index: usize) {
         SubTab::Settings
     };
     app.authz.open_menu = None;
+    app.authz.filter_open = false;
 }
 
-fn top_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The island header's actions: Run (Stop while a run is going).
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     let s = &app.authz;
-    let running = s.active_control.is_some();
-    let configured = s.configured();
-    let has_results = !s.results.is_empty() || !s.session_errors.is_empty();
-    let mut tb = ui::toolbar("authz-toolbar", width);
-
-    if s.tab == SubTab::Matrix {
-        let run_btn = ui::button(cx, "authz-run-batch", "Run Batch Check", Kind::Primary)
-            .icon(Builtin::Play)
-            .disabled(!configured || running)
-            .on_press(|app: &mut App, _| start_batch_check(app))
-            .build(cx);
-        tb = tb.start(Item::new(run_btn, btn_w(cx, "Run Batch Check", true)));
-
-        if running {
-            let stop_btn = ui::button(cx, "authz-stop-batch", "Stop", Kind::Danger)
+    if s.active_control.is_some() {
+        return vec![
+            ui::chrome_button("authz-stop-batch", "Stop the run", Builtin::Stop)
                 .on_press(|app: &mut App, _| stop_batch_check(app))
-                .build(cx);
-            tb = tb.start(Item::new(stop_btn, btn_w(cx, "Stop", false)));
-        }
+                .build(cx)
+                .tooltip("Stop the run"),
+        ];
     }
-
-    let live_on = s.saved.live;
-    let live_chip = ui::chip_toggle(cx, "authz-live-toggle", "Live Auto-Check", live_on)
-        .on_change(|app: &mut App, _, on| toggle_live(app, on))
-        .build(cx);
-
-    let clear_btn = ui::button(cx, "authz-clear", "Clear Results", Kind::Ghost)
-        .disabled(!has_results)
-        .on_press(|app: &mut App, _| clear_results(app))
-        .build(cx);
-
-    tb = tb
-        .end(
-            Item::new(live_chip, btn_w(cx, "Live Auto-Check", false)).fold(
-                1,
-                MenuOption::new("Live Auto-Check")
-                    .checked(live_on)
-                    .on_press(move |app: &mut App, _| toggle_live(app, !live_on)),
-            ),
-        )
-        .end(
-            Item::new(clear_btn, btn_w(cx, "Clear Results", false)).fold(
-                0,
-                MenuOption::new("Clear Results")
-                    .disabled(!has_results)
-                    .on_press(|app: &mut App, _| clear_results(app)),
-            ),
-        );
-
-    tb.build(app, cx)
+    let tip = if s.configured() {
+        "Replay the newest in-scope requests as each identity"
+    } else {
+        "Add an identity first"
+    };
+    vec![
+        ui::chrome_button("authz-run-batch", "Run", Builtin::Play)
+            .disabled(!s.configured())
+            .on_press(|app: &mut App, _| start_batch_check(app))
+            .build(cx)
+            .tooltip(tip),
+    ]
 }
 
-fn matrix_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
+pub fn view(app: &App, cx: &Cx) -> El<App> {
+    let width = app.pane_width(cx, Pane::Authz);
+    let size = Size::of(width);
+    let body = match app.authz.tab {
+        SubTab::Matrix => matrix_tab(app, cx, size, width),
+        SubTab::Settings => settings_tab(app, cx, size),
+    };
+    col().key("authz-pane").w_full().h_full().child(body)
+}
+
+/// `el` opens the message menu for `msg` on a right press.
+fn with_menu(el: El<App>, msg: Message) -> El<App> {
+    el.on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
+        app.authz.menu_msg = Some(msg.clone());
+        app.authz.menu.open_at(ev.at);
+    })
+}
+
+/// The recorded exchange `id` as the tools take it (read when a menu item needs it).
+fn recorded(id: i64, method: &str, url: &str) -> Message {
+    Message {
+        method: method.to_string(),
+        url: url.to_string(),
+        host: url_host(url).to_string(),
+        record: Some(id),
+        source: "Authorization".to_string(),
+        ..Message::default()
+    }
+}
+
+fn matrix_toolbar(app: &App, cx: &Cx, width: f32, counts: VerdictCounts, shown: usize) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.authz;
+    let has_results = !s.results.is_empty() || !s.session_errors.is_empty();
+    let count = if shown == counts.all {
+        format!("{shown} {}", if shown == 1 { "check" } else { "checks" })
+    } else {
+        format!("{shown} of {}", counts.all)
+    };
+    let count_w = ui::text_w(tk.text.label.size, &count) + space::XS;
+    let search_w =
+        (width - 2.0 * tk.inset - count_w - 2.0 * tk.control_h - 3.0 * tk.gap).clamp(160.0, 320.0);
+    let search = ui::field(cx, "authz-search", "Search results", &s.filter_text)
+        .placeholder("Search method, URL or identity…")
+        .on_change(|app: &mut App, _, v: String| app.authz.filter_text = v)
+        .build(cx)
+        .w(search_w);
+
+    let panel = s.filter_open.then(|| {
+        let chip = |key: &str, label: String, target: VerdictFilter| {
+            ui::chip_toggle(cx, key, label.as_str(), s.verdict_filter == target)
+                .on_change(move |app: &mut App, _, _| app.authz.verdict_filter = target)
+                .build(cx)
+        };
+        let sort_idx = match s.sort {
+            AuthzSort::Newest => 0,
+            AuthzSort::Verdict => 1,
+            AuthzSort::Host => 2,
+        };
+        ui::popover_panel("authz-filter-panel", "authz-filter", "Filter")
+            .width(340.0)
+            .child(ui::form::field(
+                cx,
+                "authz-filters",
+                "Result",
+                weft::wrap_row()
+                    .w_full()
+                    .gap(tk.gap)
+                    .child(chip(
+                        "authz-filter-all",
+                        format!("All {}", counts.all),
+                        VerdictFilter::All,
+                    ))
+                    .child(chip(
+                        "authz-filter-bypass",
+                        format!("Bypassed {}", counts.bypass),
+                        VerdictFilter::Bypass,
+                    ))
+                    .child(chip(
+                        "authz-filter-enforced",
+                        format!("Enforced {}", counts.enforced),
+                        VerdictFilter::Enforced,
+                    ))
+                    .child(chip(
+                        "authz-filter-inconclusive",
+                        format!("Unknown {}", counts.inconclusive),
+                        VerdictFilter::Inconclusive,
+                    ))
+                    .child(chip(
+                        "authz-filter-error",
+                        format!("Error {}", counts.error),
+                        VerdictFilter::Error,
+                    )),
+            ))
+            .child(ui::form::field(
+                cx,
+                "authz-sort-field",
+                "Sort by",
+                ui::select("authz-sort", "Sort by")
+                    .options(["Newest", "Most serious", "Host"])
+                    .selected(Some(sort_idx))
+                    .open(s.open_menu == Some(OpenMenu::Sort))
+                    .on_open(|app, open| {
+                        app.authz.open_menu = open.then_some(OpenMenu::Sort);
+                    })
+                    .on_choose(|app, idx| {
+                        app.authz.sort = match idx {
+                            1 => AuthzSort::Verdict,
+                            2 => AuthzSort::Host,
+                            _ => AuthzSort::Newest,
+                        };
+                    })
+                    .build(cx),
+            ))
+            .on_reset(
+                s.verdict_filter != VerdictFilter::All || s.sort != AuthzSort::Newest,
+                |app: &mut App, _| {
+                    app.authz.verdict_filter = VerdictFilter::All;
+                    app.authz.sort = AuthzSort::Newest;
+                },
+            )
+            .on_close(|app: &mut App, _| {
+                app.authz.filter_open = false;
+                app.authz.open_menu = None;
+            })
+            .build(cx)
+    });
+
+    let live = s.saved.live;
+    ui::toolbar("authz-toolbar", width)
+        .start(Item::new(search, search_w))
+        .end(Item::new(
+            role::label(t, count).color(t.colors.text_muted),
+            count_w,
+        ))
+        .filter(
+            cx,
+            "authz-filter",
+            usize::from(s.verdict_filter != VerdictFilter::All),
+            |app: &mut App, open| app.authz.filter_open = open,
+            panel,
+        )
+        .more(
+            MenuOption::new("Check new requests live")
+                .checked(live)
+                .on_press(move |app: &mut App, _| toggle_live(app, !live)),
+        )
+        .more(
+            MenuOption::new("Clear results")
+                .icon(Builtin::Trash)
+                .disabled(!has_results)
+                .on_press(|app: &mut App, _| clear_results(app)),
+        )
+        .build(app, cx)
+}
+
+fn matrix_tab(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.authz;
     let all_rows = build_matrix_rows(&s.results, &s.session_errors);
     let counts = count_verdicts(&all_rows);
     let visible = filter_and_sort_rows(&all_rows, s.verdict_filter, &s.filter_text, s.sort);
-
     let selected_row = s
         .selected_row_key
         .as_deref()
         .and_then(|key| visible.iter().find(|r| r.row_key == key));
 
-    let chip = |key: &str, label: String, target: VerdictFilter| {
-        ui::chip_toggle(cx, key, label.as_str(), s.verdict_filter == target)
-            .on_change(move |app: &mut App, _, _| app.authz.verdict_filter = target)
-            .build(cx)
-    };
-
-    let sort_idx = match s.sort {
-        AuthzSort::Newest => 0,
-        AuthzSort::Verdict => 1,
-        AuthzSort::Host => 2,
-    };
-    let sort_select = ui::select("authz-sort", "Sort")
-        .options(["Newest", "Most serious", "Host"])
-        .selected(Some(sort_idx))
-        .open(s.open_menu == Some(OpenMenu::Sort))
-        .on_open(|app, open| {
-            app.authz.open_menu = open.then_some(OpenMenu::Sort);
-        })
-        .on_choose(|app, idx| {
-            app.authz.sort = match idx {
-                1 => AuthzSort::Verdict,
-                2 => AuthzSort::Host,
-                _ => AuthzSort::Newest,
-            };
-        })
-        .build(cx);
-
-    let filters_bar = wrap_row()
-        .key("authz-filters")
+    let mut out = col()
+        .key("authz-matrix-root")
         .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(chip(
-            "authz-filter-all",
-            format!("All ({})", counts.all),
-            VerdictFilter::All,
-        ))
-        .child(chip(
-            "authz-filter-bypass",
-            format!("Bypass ({})", counts.bypass),
-            VerdictFilter::Bypass,
-        ))
-        .child(chip(
-            "authz-filter-enforced",
-            format!("Enforced ({})", counts.enforced),
-            VerdictFilter::Enforced,
-        ))
-        .child(chip(
-            "authz-filter-inconclusive",
-            format!("Inconclusive ({})", counts.inconclusive),
-            VerdictFilter::Inconclusive,
-        ))
-        .child(chip(
-            "authz-filter-error",
-            format!("Error ({})", counts.error),
-            VerdictFilter::Error,
-        ))
-        .child(
-            ui::field(cx, "authz-search", "Filter matrix", &s.filter_text)
-                .placeholder("Filter by method, URL or identity…")
-                .on_change(|app: &mut App, _, v: String| app.authz.filter_text = v)
-                .build(cx)
-                .w(240.0)
-                .min_w(240.0)
-                .grow(1.0),
-        )
-        .child(sort_select);
-
-    let mut top = col().w_full().shrink(0.0).child(filters_bar);
+        .grow(1.0)
+        .h(0.0)
+        .child(matrix_toolbar(app, cx, width, counts, visible.len()))
+        .child(ui::divider(t));
 
     if let Some(run) = &s.latest_run {
         let frac = if run.total == 0 {
@@ -1561,232 +1626,169 @@ fn matrix_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         } else {
             run.done as f64 / run.total as f64
         };
-        let (label, tone) = match run.state {
-            AuthzRunState::Running => (
-                format!(
-                    "Run #{} · Checking {}/{} ({} replayed)",
-                    run.id, run.done, run.total, run.tested
-                ),
-                Tone::Neutral,
-            ),
-            AuthzRunState::Finished => (
-                format!(
-                    "Run #{} finished · {} of {} replayed",
-                    run.id, run.tested, run.total
-                ),
-                if run.tested < run.total {
-                    Tone::Warning
-                } else {
-                    Tone::Success
-                },
-            ),
-            AuthzRunState::Stopped => (
-                format!(
-                    "Run #{} stopped · {} of {} replayed",
-                    run.id, run.tested, run.total
-                ),
-                Tone::Warning,
-            ),
+        let (state, tone) = match run.state {
+            AuthzRunState::Running => ("Checking", Tone::Neutral),
+            AuthzRunState::Finished if run.tested < run.total => ("Finished", Tone::Warning),
+            AuthzRunState::Finished => ("Finished", Tone::Success),
+            AuthzRunState::Stopped => ("Stopped", Tone::Warning),
         };
-        top = top.child(ui::divider(t)).child(
-            row()
-                .key("authz-run-progress-bar")
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(tk.inset, space::XS)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    ProgressBar::new("authz-progress", "Batch check progress")
-                        .value(Some(frac))
-                        .value_text(label.clone())
-                        .tone(tone)
-                        .build(cx)
-                        .w(0.0)
-                        .grow(1.0),
-                )
-                .child(ui::tag(cx, label, tone)),
+        let words = format!(
+            "Run {} {}: {} of {} replayed",
+            run.id,
+            state.to_ascii_lowercase(),
+            run.tested,
+            run.total
         );
+        out = out
+            .child(
+                row()
+                    .key("authz-run-progress-bar")
+                    .w_full()
+                    .shrink(0.0)
+                    .h(tk.control_h)
+                    .pad_xy(tk.inset, 0.0)
+                    .gap(tk.block)
+                    .align(Align::Center)
+                    .child(
+                        ProgressBar::new("authz-progress", "Run progress")
+                            .value(Some(frac))
+                            .value_text(format!("{}%", (frac * 100.0).round() as u32))
+                            .tone(tone)
+                            .build(cx)
+                            .w(0.0)
+                            .grow(1.0),
+                    )
+                    .child(role::label(t, words).color(t.colors.text_muted).shrink(0.0)),
+            )
+            .child(ui::divider(t));
     }
 
+    if !s.loaded && s.results.is_empty() {
+        return out.child(ui::empty_state(
+            cx,
+            "authz-matrix-loading",
+            "Loading results…",
+            None,
+            None,
+        ));
+    }
     if visible.is_empty() {
-        let (title, msg, action) = if all_rows.is_empty() {
-            let act = (!s.configured()).then(|| {
-                ui::button(
-                    cx,
-                    "authz-go-settings",
-                    "Configure Identities & Settings",
-                    Kind::Quiet,
-                )
-                .on_press(|app: &mut App, _| app.authz.tab = SubTab::Settings)
-                .build(cx)
-            });
-            (
-                "No authorization checks yet",
-                "Configure at least one custom identity, Vault role, or unauthenticated check, then click Run Batch Check or toggle Live Auto-Check.",
-                act,
+        let empty = if all_rows.is_empty() {
+            let act = if s.configured() {
+                ui::button(cx, "authz-empty-run", "Run", Kind::Primary)
+                    .icon(Builtin::Play)
+                    .on_press(|app: &mut App, _| start_batch_check(app))
+                    .build(cx)
+            } else {
+                ui::button(cx, "authz-go-settings", "Add an identity", Kind::Primary)
+                    .icon(Builtin::Plus)
+                    .on_press(|app: &mut App, _| app.authz.tab = SubTab::Settings)
+                    .build(cx)
+            };
+            ui::empty_state(
+                cx,
+                "authz-matrix-empty",
+                "No checks yet",
+                Some(
+                    "Each check replays a recorded request as another identity and says whether access was enforced or bypassed.",
+                ),
+                Some(act),
             )
         } else {
-            (
-                "No results match the filter",
-                "Try choosing All verdicts or clearing the search query.",
+            ui::empty_state(
+                cx,
+                "authz-matrix-empty",
+                "No matching results",
+                Some("Clear the search or set the result filter to All."),
                 None,
             )
         };
-        return col()
-            .key("authz-matrix-root")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(top)
-            .child(ui::divider(t))
-            .child(ui::empty_state(
-                cx,
-                "authz-matrix-empty",
-                title,
-                Some(msg),
-                action,
-            ));
+        return out.child(empty);
     }
 
     let ink = grid::Ink::of(t);
-    let compact = size == Size::Compact;
-
-    let mut head = row()
-        .key("authz-matrix-head")
-        .role(Role::Row)
-        .w_full()
-        .shrink(0.0)
-        .h(tk.row_h)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(role::label(t, "Method").w(60.0).shrink(0.0))
-        .child(role::label(t, "URL").w(0.0).grow(2.2).min_w(0.0));
-    if !compact {
-        head = head.child(role::label(t, "Baseline").w(104.0).shrink(0.0));
+    let wide = size != Size::Compact;
+    let mut cols: Vec<table::Col> = vec![
+        ("Method", table::fit(&ink, "DELETE"), false),
+        ("URL", W::Grow(2.2), false),
+    ];
+    if wide {
+        cols.push(("Baseline", table::fit(&ink, "200 99.9 KB"), false));
     }
-    head = head
-        .child(
-            role::label(t, "Identity / Role")
-                .w(0.0)
-                .grow(1.0)
-                .min_w(80.0),
-        )
-        .child(role::label(t, "Replay").w(104.0).shrink(0.0));
-    if !compact {
-        head = head.child(
-            role::label(t, "Similarity")
-                .w(72.0)
-                .shrink(0.0)
-                .text_align(TextAlign::End),
-        );
+    cols.push(("Identity", W::Grow(1.0), false));
+    cols.push(("Replay", table::fit(&ink, "200 99.9 KB"), false));
+    if wide {
+        cols.push(("Similarity", table::fit(&ink, "Similarity"), true));
     }
-    head = head.child(role::label(t, "Verdict").w(96.0).shrink(0.0));
+    cols.push(("Result", table::fit(&ink, "Enforced"), false));
 
-    let mut table_rows = col()
-        .key("authz-matrix-rows")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-
+    let mut rows =
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "authz-matrix-rows", ui::Surface::Island);
     for (idx, item) in visible.iter().enumerate() {
-        let is_selected = selected_row.is_some_and(|sel| sel.row_key == item.row_key);
-        let baseline_str = format!(
-            "{} · {}",
-            item.original_status,
-            format_bytes(item.original_length)
-        );
-        let replay_str = if item.replay_status == 0 {
-            "ERR".to_string()
+        let selected = selected_row.is_some_and(|sel| sel.row_key == item.row_key);
+        let replay = if item.replay_status == 0 {
+            "No reply".to_string()
         } else {
             format!(
-                "{} · {}",
+                "{} {}",
                 item.replay_status,
                 format_bytes(item.replay_length)
             )
         };
-        let sim_str = if item.replay_status == 0 {
-            "—".to_string()
-        } else {
-            format!("{}%", (item.similarity * 100.0).round() as u32)
-        };
-        let row_clone = item.clone();
-
-        let mut r = row()
-            .key(format!("authz-matrix-row-{idx}"))
-            .role(Role::Row)
-            .selected(is_selected)
-            .w_full()
-            .h(tk.row_h)
-            .pad_xy(tk.inset, 0.0)
-            .gap(tk.gap)
-            .align(Align::Center)
-            .hover_fill(if is_selected {
-                ink.selection
-            } else {
-                ink.hover
-            })
-            .on_press(move |app: &mut App| select_row(app, &row_clone))
-            .child(role::method(t, &item.method).w(60.0).shrink(0.0))
-            .child(
-                role::data(t, item.url.clone())
-                    .w(0.0)
-                    .grow(2.2)
-                    .min_w(0.0)
-                    .tooltip(item.url.clone()),
-            );
-
-        if is_selected {
-            r = r.fill(ink.selection);
-        }
-
-        if !compact {
-            r = r.child(
-                role::data(t, baseline_str.clone())
-                    .color(theme::status_color(t, Some(item.original_status)))
-                    .w(104.0)
-                    .shrink(0.0)
-                    .tooltip(baseline_str),
-            );
-        }
-
         let replay_color = if item.replay_status == 0 {
             t.colors.danger
         } else {
             theme::status_color(t, Some(item.replay_status))
         };
-
-        r = r
-            .child(
-                role::data(t, item.identity.clone())
-                    .w(0.0)
-                    .grow(1.0)
-                    .min_w(80.0)
-                    .tooltip(item.identity.clone()),
-            )
-            .child(
-                role::data(t, replay_str.clone())
-                    .color(replay_color)
-                    .w(104.0)
-                    .shrink(0.0)
-                    .tooltip(replay_str),
-            );
-
-        if !compact {
-            r = r.child(role::figure(t, sim_str).w(72.0).shrink(0.0));
+        let mut cells = vec![
+            table::data(&ink, item.method.clone(), ink.body),
+            table::data(&ink, item.url.clone(), ink.body),
+        ];
+        if wide {
+            cells.push(table::data(
+                &ink,
+                format!(
+                    "{} {}",
+                    item.original_status,
+                    format_bytes(item.original_length)
+                ),
+                theme::status_color(t, Some(item.original_status)),
+            ));
         }
-
-        r = r.child(
-            row()
-                .w(96.0)
-                .shrink(0.0)
-                .align(Align::Center)
-                .child(ui::tag(cx, item.verdict.label(), item.verdict.tone())),
-        );
-
-        table_rows = table_rows.child(r).child(ui::divider(t));
+        cells.push(table::words(&ink, item.identity.clone(), ink.body));
+        cells.push(table::data(&ink, replay, replay_color));
+        if wide {
+            cells.push(table::figure(
+                &ink,
+                if item.replay_status == 0 {
+                    String::new()
+                } else {
+                    format!("{}%", (item.similarity * 100.0).round() as u32)
+                },
+            ));
+        }
+        cells.push(table::words(
+            &ink,
+            item.verdict.label(),
+            item.verdict.color(t),
+        ));
+        let row_clone = item.clone();
+        let mut row = table::row_of(
+            &ink,
+            format!("authz-matrix-row-{idx}"),
+            selected,
+            &cols,
+            cells,
+        )
+        .on_press(move |app: &mut App| select_row(app, &row_clone));
+        if let Some(id) = item.original_traffic_id {
+            row = with_menu(row, recorded(id, &item.method, &item.url));
+        }
+        rows = rows.child(row);
     }
 
     let table_region = col()
@@ -1794,200 +1796,143 @@ fn matrix_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(head)
-        .child(ui::divider(t))
-        .child(table_rows);
+        .child(table::head(cx, &ink, "authz-matrix-head", &cols))
+        .child(rows);
 
-    let mut out = col()
-        .key("authz-matrix-root")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(top)
-        .child(ui::divider(t))
-        .child(table_region);
-
-    if let Some(sel) = selected_row {
-        out = out
-            .child(ui::divider(t))
-            .child(comparison_inspector(app, cx, sel, size));
-    }
-    out
+    let body = match selected_row {
+        Some(sel) => {
+            let split = ui::split(
+                "authz-split",
+                "Resize the results and the comparison",
+                &s.split_matrix,
+                (width, app.below_toolbar(cx, Pane::Authz)),
+            )
+            .axis(ui::Axis::Vertical);
+            let inspector = comparison_inspector(app, cx, sel, size, split.layout().second);
+            col().w_full().grow(1.0).h(0.0).child(split.build(
+                cx,
+                table_region,
+                col().child(inspector),
+                |app| &mut app.authz.split_matrix,
+            ))
+        }
+        None => col().w_full().grow(1.0).h(0.0).child(table_region),
+    };
+    let items = s
+        .menu_msg
+        .as_ref()
+        .map(|m| message::menu(app, cx, m, MenuKind::default()))
+        .unwrap_or_default();
+    out.child(
+        ContextMenu::new("authz-message-menu", body)
+            .items(items)
+            .bind(&s.menu, |app: &mut App| &mut app.authz.menu)
+            .build(cx),
+    )
 }
 
-fn comparison_inspector(app: &App, cx: &Cx, row_item: &MatrixRow, size: Size) -> El<App> {
-    let t = cx.theme();
+fn comparison_inspector(
+    app: &App,
+    cx: &Cx,
+    item: &MatrixRow,
+    size: Size,
+    span: (f32, f32),
+) -> El<App> {
     let s = &app.authz;
     let side_idx = match s.inspector_side {
         InspectorSide::Response => 0,
         InspectorSide::Request => 1,
     };
+    let side_seg = ui::segmented("authz-inspector-side", "Show", ["Response", "Request"])
+        .selected(Some(side_idx))
+        .fold(
+            size,
+            s.open_menu == Some(OpenMenu::InspectorSide),
+            |app, open| {
+                app.authz.open_menu = open.then_some(OpenMenu::InspectorSide);
+            },
+        )
+        .on_select(|app: &mut App, _, idx| {
+            app.authz.inspector_side = if idx == 0 {
+                InspectorSide::Response
+            } else {
+                InspectorSide::Request
+            };
+            app.authz.open_menu = None;
+        })
+        .build(cx);
 
-    let side_seg = ui::segmented(
-        "authz-inspector-side",
-        "Inspector view",
-        ["Response", "Request"],
-    )
-    .selected(Some(side_idx))
-    .fold(
-        size,
-        s.open_menu == Some(OpenMenu::InspectorSide),
-        |app, open| {
-            app.authz.open_menu = open.then_some(OpenMenu::InspectorSide);
-        },
-    )
-    .on_select(|app: &mut App, _, idx| {
-        app.authz.inspector_side = if idx == 0 {
-            InspectorSide::Response
-        } else {
-            InspectorSide::Request
-        };
-        app.authz.open_menu = None;
-    })
-    .build(cx);
-
-    let mut trailing = vec![
-        ui::tag(
-            cx,
-            format!(
-                "{} · {}%",
-                row_item.verdict.label(),
-                (row_item.similarity * 100.0).round() as u32
-            ),
-            row_item.verdict.tone(),
-        ),
-        side_seg,
-    ];
-
-    if let Some(orig_id) = row_item.original_traffic_id {
-        trailing.push(
-            ui::button(cx, "authz-open-repeater", "Open in Repeater", Kind::Quiet)
-                .on_press(move |app: &mut App, act| open_in_repeater(app, act, orig_id))
-                .build(cx),
-        );
-    }
-    if let Some(rep_id) = row_item.replay_traffic_id
-        && size != Size::Compact
-    {
-        trailing.push(
-            ui::button(
-                cx,
-                "authz-open-replay-repeater",
-                "Replay in Repeater",
-                Kind::Ghost,
-            )
-            .on_press(move |app: &mut App, act| open_in_repeater(app, act, rep_id))
-            .build(cx),
-        );
-    }
-
-    let baseline_text = match (row_item.original_traffic_id, &s.baseline_detail) {
-        (Some(id), Some((loaded_id, d))) if *loaded_id == id => match s.inspector_side {
-            InspectorSide::Response => {
-                if d.response_text.is_empty() {
-                    "(no response recorded)".to_string()
-                } else {
-                    d.response_text.clone()
-                }
-            }
-            InspectorSide::Request => d.request_text.clone(),
-        },
-        (Some(_), _) => "Loading baseline exchange…".to_string(),
-        (None, _) => "Baseline exchange not recorded in history.".to_string(),
+    let side_text = |d: &Detail| match s.inspector_side {
+        InspectorSide::Response if d.response_text.is_empty() => {
+            "No response was recorded.".to_string()
+        }
+        InspectorSide::Response => d.response_text.clone(),
+        InspectorSide::Request => d.request_text.clone(),
+    };
+    let baseline = match (item.original_traffic_id, &s.baseline_detail) {
+        (Some(id), Some((loaded, d))) if *loaded == id => side_text(d),
+        (Some(_), _) => "Loading…".to_string(),
+        (None, _) => "The original exchange is not in History.".to_string(),
+    };
+    let replay = match (&item.error_detail, item.replay_traffic_id, &s.replay_detail) {
+        (Some(err), None, _) => err.clone(),
+        (_, Some(id), Some((loaded, d))) if *loaded == id => side_text(d),
+        (_, Some(_), _) => "Loading…".to_string(),
+        (_, None, _) => "No replayed exchange was recorded.".to_string(),
     };
 
-    let replay_text = if let Some(err) = &row_item.error_detail
-        && row_item.replay_traffic_id.is_none()
-    {
-        err.clone()
-    } else {
-        match (row_item.replay_traffic_id, &s.replay_detail) {
-            (Some(id), Some((loaded_id, d))) if *loaded_id == id => match s.inspector_side {
-                InspectorSide::Response => {
-                    if d.response_text.is_empty() {
-                        "(no response recorded)".to_string()
-                    } else {
-                        d.response_text.clone()
-                    }
-                }
-                InspectorSide::Request => d.request_text.clone(),
-            },
-            (Some(_), _) => "Loading replayed exchange…".to_string(),
-            (None, _) => "No replayed exchange recorded.".to_string(),
+    let half = |key: &str, title: String, text: String, msg: Option<Message>| {
+        let text = role::sanitize_display(text);
+        let version = ui::text_version(&text);
+        let panel = col()
+            .w_full()
+            .h_full()
+            .child(ui::section_header(cx, &format!("{key}-head"), &title, []))
+            .child(ui::code_view(format!("{key}-{}", item.row_key), text, version).build(cx));
+        match msg {
+            Some(m) => with_menu(panel, m),
+            None => panel,
         }
     };
-
-    let baseline_title = match row_item.original_traffic_id {
-        Some(id) => format!("Baseline (#{id})"),
-        None => "Baseline".to_string(),
-    };
-    let replay_title = match row_item.replay_traffic_id {
-        Some(id) => format!("As {} (#{id})", row_item.identity),
-        None => format!("As {}", row_item.identity),
-    };
-
-    let baseline_panel = col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(ui::section_header(
-            cx,
-            "authz-baseline-head",
-            &baseline_title,
-            [],
-        ))
-        .child(ui::code_editor(
-            cx,
-            &format!("authz-baseline-ed-{}", row_item.row_key),
-            CodeEditor::new(
-                format!("authz-baseline-code-{}", row_item.row_key),
-                "Baseline HTTP message",
-                role::sanitize_display(baseline_text),
-            )
-            .language("http")
-            .read_only(true),
-        ));
-
-    let replay_panel = col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(ui::section_header(
-            cx,
-            "authz-replay-head",
-            &replay_title,
-            [],
-        ))
-        .child(ui::code_editor(
-            cx,
-            &format!("authz-replay-ed-{}", row_item.row_key),
-            CodeEditor::new(
-                format!("authz-replay-code-{}", row_item.row_key),
-                "Replayed HTTP message",
-                role::sanitize_display(replay_text),
-            )
-            .language("http")
-            .read_only(true),
-        ));
-
-    let split = if size == Size::Compact {
-        col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(baseline_panel)
-            .child(ui::divider(t))
-            .child(replay_panel)
+    let baseline_panel = half(
+        "authz-baseline",
+        "Original".to_string(),
+        baseline,
+        item.original_traffic_id
+            .map(|id| recorded(id, &item.method, &item.url)),
+    );
+    let replay_panel = half(
+        "authz-replay",
+        if item.replay_traffic_id.is_none() && item.error_detail.is_some() {
+            "Replay".to_string()
+        } else {
+            format!("As {}", item.identity)
+        },
+        replay,
+        item.replay_traffic_id
+            .map(|id| recorded(id, &item.method, &item.url)),
+    );
+    let split = col().w_full().grow(1.0).h(0.0).child(
+        ui::split(
+            "authz-compare-split",
+            "Resize the original and the replay",
+            &s.split_compare,
+            span,
+        )
+        .stack(size == Size::Compact)
+        .build(cx, baseline_panel, replay_panel, |app| {
+            &mut app.authz.split_compare
+        }),
+    );
+    let title = if item.replay_status == 0 {
+        item.verdict.label().to_string()
     } else {
-        row()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(col().w(0.0).grow(1.0).h_full().child(baseline_panel))
-            .child(ui::vdivider(t))
-            .child(col().w(0.0).grow(1.0).h_full().child(replay_panel))
+        format!(
+            "{}, {}% similar",
+            item.verdict.label(),
+            (item.similarity * 100.0).round() as u32
+        )
     };
-
     col()
         .key("authz-inspector")
         .w_full()
@@ -1996,176 +1941,155 @@ fn comparison_inspector(app: &App, cx: &Cx, row_item: &MatrixRow, size: Size) ->
         .child(ui::section_header(
             cx,
             "authz-inspector-head",
-            "Baseline vs Replayed",
-            trailing,
+            &title,
+            [side_seg],
         ))
         .child(split)
 }
 
-fn settings_tab(app: &App, cx: &Cx) -> El<App> {
+fn settings_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.authz;
-    let dirty = s.is_dirty();
-
-    // 1. Vault Roles section + inline role-secret store helper
-    let mut vault_checks = wrap_row()
-        .key("authz-vault-roles")
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::Center);
-
-    for role_name in VAULT_ROLES {
-        let checked = s.form.vault_roles.iter().any(|r| r == role_name);
-        let stored = s.stored_roles.iter().any(|r| r == role_name);
-        let rn = role_name.to_string();
-        vault_checks = vault_checks.child(
-            row()
-                .h(tk.control_h)
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(
-                    Checkbox::new(format!("authz-vault-role-{role_name}"), role_name)
-                        .state(checked)
-                        .on_change(move |app: &mut App, _, c| {
-                            if c.is_on() {
-                                if !app.authz.form.vault_roles.contains(&rn) {
-                                    app.authz.form.vault_roles.push(rn.clone());
-                                }
-                            } else {
-                                app.authz.form.vault_roles.retain(|r| r != &rn);
-                            }
-                        })
-                        .build(cx),
-                )
-                .child(ui::tag(
-                    cx,
-                    if stored { "Stored" } else { "No secret" },
-                    if stored { Tone::Success } else { Tone::Neutral },
-                )),
+    if !s.loaded {
+        return ui::empty_state(
+            cx,
+            "authz-settings-loading",
+            "Loading settings…",
+            None,
+            None,
         );
     }
 
-    let vault_role_select = ui::select("authz-vault-store-role", "Vault role")
-        .options(VAULT_ROLES)
-        .selected(Some(s.vault_role_idx))
-        .open(s.open_menu == Some(OpenMenu::VaultRole))
-        .on_open(|app, open| {
-            app.authz.open_menu = open.then_some(OpenMenu::VaultRole);
-        })
-        .on_choose(|app, idx| {
-            app.authz.vault_role_idx = idx;
-        })
-        .build(cx);
+    let page = ui::form::sections(
+        "authz-settings-sections",
+        [
+            identities_section(app, cx, size),
+            vault_section(app, cx, size),
+            detection_section(app, cx, size),
+        ],
+    );
 
-    let vault_store_row = wrap_row()
-        .key("authz-vault-store-row")
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(vault_role_select)
-        .child(ui::labeled_field(
-            cx,
-            "Header",
-            ui::field(
-                cx,
-                "authz-vault-header",
-                "Vault header name",
-                &s.vault_header_name,
-            )
-            .placeholder("Authorization")
-            .on_change(|app: &mut App, _, v: String| {
-                app.authz.vault_header_name = v;
-            })
-            .build(cx)
-            .w(140.0),
-        ))
-        .child(
-            ui::labeled_field(
-                cx,
-                "Secret",
-                ui::field(
-                    cx,
-                    "authz-vault-secret",
-                    "Vault secret value",
-                    &s.vault_secret_value,
-                )
-                .placeholder("Bearer <token> or sid=<cookie>")
-                .on_change(|app: &mut App, _, v: String| {
-                    app.authz.vault_secret_value = v;
-                })
-                .build(cx)
-                .w(0.0)
-                .min_w(220.0)
-                .grow(1.0),
-            )
-            .w(300.0)
-            .min_w(272.0)
-            .grow(1.0),
-        )
-        .child(
-            ui::button(cx, "authz-vault-store-btn", "Store in Vault", Kind::Quiet)
-                .disabled(s.vault_busy)
-                .on_press(|app: &mut App, _| store_vault_secret(app))
-                .build(cx),
-        );
-
-    let vault_section = col()
-        .key("authz-vault-section")
+    let mut footer = row()
+        .key("authz-save-footer")
         .w_full()
         .shrink(0.0)
-        .child(ui::section_header(
-            cx,
-            "authz-vault-head",
-            "Vault Roles",
-            [ui::tag(
-                cx,
-                format!("{} sealed", s.stored_roles.len()),
-                Tone::Neutral,
-            )],
-        ))
+        .h(tk.control_h + 2.0 * space::SM)
+        .pad_xy(tk.inset, 0.0)
+        .gap(tk.gap)
+        .align(Align::Center)
         .child(
-            col()
-                .w_full()
-                .pad_xy(tk.inset, tk.block)
-                .gap(tk.block)
-                .child(
-                    role::body(
-                        t,
-                        "Secrets sealed in the AES-256-GCM Credential Vault stay in memory and are injected at replay time.",
-                    )
-                    .color(t.colors.text_muted),
-                )
-                .child(vault_checks)
-                .child(vault_store_row),
+            ui::button(cx, "authz-save-settings", "Save", Kind::Primary)
+                .disabled(s.saving)
+                .on_press(|app: &mut App, _| save_settings(app))
+                .build(cx),
         );
-
-    // 2. Custom Identities editor
-    let mut id_list = col()
-        .key("authz-identities-list")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block);
-
-    if s.form.identities.is_empty() {
-        id_list = id_list.child(
-            role::body(
-                t,
-                "No custom identities yet. Add an identity to replay requests with another user's headers or cookies.",
-            )
-            .color(t.colors.text_muted),
-        );
+    if s.is_dirty() {
+        footer = footer.child(role::label(t, "Unsaved changes").color(t.colors.text_muted));
     }
 
-    for (idx, draft) in s.form.identities.iter().enumerate() {
-        let header_row = wrap_row()
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::Center)
-            .child(
-                ui::labeled_field(
+    let mut scroll = col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "authz-settings-scroll", ui::Surface::Island)
+        .pad_xy(tk.inset, space::LG)
+        .gap(space::LG);
+    if !s.form_errors.is_empty() {
+        scroll = scroll.child(
+            // One wrapping line per problem, so a long identity name cannot hide the rest.
+            Banner::callout("authz-form-errors", Tone::Danger, "")
+                .title("Fix these before saving")
+                .children(s.form_errors.iter().map(|e| role::body(t, e.as_str())))
+                .build(cx),
+        );
+    }
+    col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .child(scroll.child(col().w_full().max_w(PAGE_MAX_W).child(page)))
+        .child(ui::divider(t))
+        .child(footer)
+}
+
+/// The settings page's widest line.
+const PAGE_MAX_W: f32 = 880.0;
+
+/// The width of a field that takes a sentence.
+const WIDE_W: f32 = 280.0;
+
+fn identities_section(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.authz;
+    // The table sits inside the page's inset: its words line up with the form's labels.
+    let ink = grid::Ink {
+        inset: 0.0,
+        ..grid::Ink::of(t)
+    };
+    let selected = s.selected_identity.filter(|&i| i < s.form.identities.len());
+
+    let mut body = col().w_full();
+    if s.form.identities.is_empty() {
+        body = body.child(
+            row().w_full().pad_xy(0.0, tk.block).child(
+                role::body(
+                    t,
+                    "An identity is another user's session: its cookie and headers replace the recorded ones on replay.",
+                )
+                .color(t.colors.text_muted),
+            ),
+        );
+    } else {
+        let cols: [table::Col; 3] = [
+            ("Name", W::Grow(1.0), false),
+            ("Cookie", W::Grow(1.6), false),
+            ("Headers", table::fit(&ink, "Headers"), true),
+        ];
+        body = body.child(table::head(cx, &ink, "authz-identities-head", &cols));
+        for (idx, draft) in s.form.identities.iter().enumerate() {
+            let name = if draft.name.trim().is_empty() {
+                format!("Identity {}", idx + 1)
+            } else {
+                draft.name.clone()
+            };
+            let headers = parse_lines(&draft.headers_text).len();
+            body = body.child(
+                table::row_of(
+                    &ink,
+                    format!("authz-id-row-{idx}"),
+                    selected == Some(idx),
+                    &cols,
+                    vec![
+                        table::words(&ink, name, ink.body),
+                        table::data(&ink, draft.cookies_text.clone(), ink.muted),
+                        table::figure(&ink, headers.to_string()),
+                    ],
+                )
+                .on_press(move |app: &mut App| app.authz.selected_identity = Some(idx)),
+            );
+        }
+    }
+
+    if let Some(idx) = selected
+        && let Some(draft) = s.form.identities.get(idx)
+    {
+        let edit = move |app: &mut App, f: &dyn Fn(&mut IdentityDraft)| {
+            if let Some(id) = app.authz.form.identities.get_mut(idx) {
+                f(id);
+            }
+        };
+        body = body.child(ui::form::rows(
+            cx,
+            "authz-id-editor",
+            [
+                ui::form::row(
                     cx,
+                    &format!("authz-id-{idx}-name-field"),
+                    size,
                     "Name",
+                    "How the results name this identity.",
                     ui::field(
                         cx,
                         &format!("authz-id-{idx}-name"),
@@ -2174,173 +2098,248 @@ fn settings_tab(app: &App, cx: &Cx) -> El<App> {
                     )
                     .placeholder("Low-privilege user")
                     .on_change(move |app: &mut App, _, v: String| {
-                        if let Some(id) = app.authz.form.identities.get_mut(idx) {
-                            id.name = v;
-                        }
+                        edit(app, &|id| id.name = v.clone());
                     })
                     .build(cx)
-                    .w(0.0)
-                    .min_w(160.0)
-                    .grow(1.0),
-                )
-                .w(220.0)
-                .min_w(208.0)
-                .grow(1.0),
-            )
-            .child(
-                ui::labeled_field(
+                    .w(WIDE_W),
+                ),
+                ui::form::row(
                     cx,
+                    &format!("authz-id-{idx}-cookie-field"),
+                    size,
                     "Cookie",
+                    "Replaces the recorded Cookie header.",
                     ui::field(
                         cx,
                         &format!("authz-id-{idx}-cookie"),
-                        "Cookies",
+                        "Cookie",
                         &draft.cookies_text,
                     )
                     .placeholder("sid=user_b_session; role=viewer")
                     .on_change(move |app: &mut App, _, v: String| {
-                        if let Some(id) = app.authz.form.identities.get_mut(idx) {
-                            id.cookies_text = v;
-                        }
+                        edit(app, &|id| id.cookies_text = v.clone());
                     })
                     .build(cx)
-                    .w(0.0)
-                    .min_w(220.0)
-                    .grow(1.0),
-                )
-                .w(300.0)
-                .min_w(272.0)
-                .grow(1.4),
-            )
-            .child(
-                ui::button(cx, &format!("authz-id-{idx}-remove"), "Remove", Kind::Ghost)
-                    .on_press(move |app: &mut App, _| {
-                        if idx < app.authz.form.identities.len() {
-                            app.authz.form.identities.remove(idx);
-                        }
+                    .w(WIDE_W),
+                ),
+                ui::form::stacked(
+                    cx,
+                    &format!("authz-id-{idx}-headers-field"),
+                    "Headers",
+                    "Added or replaced on replay, one Name: value per line.",
+                    ui::text_area(
+                        format!("authz-id-{idx}-headers"),
+                        format!("Headers for identity {}", idx + 1),
+                        &draft.headers_text,
+                    )
+                    .placeholder("Authorization: Bearer eyJ…\nX-Tenant-Id: 42")
+                    .mono()
+                    .on_change(move |app: &mut App, _, v: String| {
+                        edit(app, &|id| id.headers_text = v.clone());
                     })
                     .build(cx),
-            );
-
-        let headers_area = col()
-            .w_full()
-            .gap(space::XS)
-            .child(role::label(
-                t,
-                "Additional headers (Name: Value, one per line)",
-            ))
-            .child(
-                text_area(format!("authz-id-{idx}-headers"))
-                    .label(format!("Headers for identity {}", idx + 1))
-                    .value(&draft.headers_text)
-                    .placeholder("Authorization: Bearer eyJ...\nX-Tenant-Id: 42")
-                    .family(Family::Mono)
-                    .font_size(ui::text::data_size(t))
-                    .color(t.colors.text_body)
-                    .spellcheck(false)
-                    .on_change(move |app: &mut App, _, v: &str| {
-                        if let Some(id) = app.authz.form.identities.get_mut(idx) {
-                            id.headers_text = v.to_string();
-                        }
-                    })
-                    .w_full()
-                    .h(72.0)
-                    .pad_xy(space::MD, space::SM)
-                    .fill(ui::color::well(t))
-                    .radius(tk.radius.control),
-            );
-
-        id_list = id_list
-            .child(
-                col()
-                    .key(format!("authz-id-card-{idx}"))
-                    .w_full()
-                    .gap(space::SM)
-                    .child(header_row)
-                    .child(headers_area),
-            )
-            .child(ui::divider(t));
+                ),
+            ],
+        ));
     }
 
-    id_list = id_list.child(
-        row().w_full().align(Align::Center).child(
-            ui::button(cx, "authz-add-identity", "Add Identity", Kind::Quiet)
-                .icon(Builtin::Plus)
-                .on_press(|app: &mut App, _| {
-                    app.authz.form.identities.push(IdentityDraft::default());
+    let mut actions = row().w_full().pad_xy(0.0, tk.block).gap(tk.gap).child(
+        ui::button(cx, "authz-add-identity", "Add identity", Kind::Quiet)
+            .icon(Builtin::Plus)
+            .on_press(|app: &mut App, _| {
+                app.authz.form.identities.push(IdentityDraft::default());
+                app.authz.selected_identity = Some(app.authz.form.identities.len() - 1);
+            })
+            .build(cx),
+    );
+    if let Some(idx) = selected {
+        actions = actions.child(
+            ui::button(cx, &format!("authz-id-{idx}-remove"), "Remove", Kind::Ghost)
+                .icon(Builtin::Trash)
+                .on_press(move |app: &mut App, _| {
+                    if idx < app.authz.form.identities.len() {
+                        app.authz.form.identities.remove(idx);
+                    }
+                    app.authz.selected_identity = None;
                 })
                 .build(cx),
-        ),
-    );
+        );
+    }
+    body = body.child(actions);
 
-    let identities_section = col()
+    col()
         .key("authz-identities-section")
         .w_full()
-        .shrink(0.0)
-        .child(ui::section_header(
-            cx,
-            "authz-identities-head",
-            "Custom Identities",
-            [ui::tag(
-                cx,
-                format!("{} configured", s.form.identities.len()),
-                Tone::Neutral,
-            )],
-        ))
-        .child(id_list);
+        .gap(tk.gap)
+        .child(
+            col()
+                .w_full()
+                .gap(space::XXS)
+                .child(role::title(t, "Identities"))
+                .child(
+                    role::body(t, "Pick one to edit it. Changes apply when you save.")
+                        .color(t.colors.text_muted),
+                ),
+        )
+        .child(body)
+}
 
-    // 3. Options & thresholds section
-    let toggles = wrap_row()
-        .key("authz-option-toggles")
-        .w_full()
-        .gap(tk.inset)
-        .align(Align::Center)
-        .child(
-            row().h(tk.control_h).align(Align::Center).child(
-                Checkbox::new(
-                    "authz-opt-unauth",
-                    "Include unauthenticated check (strip session headers)",
-                )
-                .state(s.form.test_unauthenticated)
-                .on_change(|app: &mut App, _, c| app.authz.form.test_unauthenticated = c.is_on())
+fn vault_section(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let s = &app.authz;
+    let mut roles =
+        ui::option_list("authz-vault-roles", "Replay as").two_columns(size == Size::Wide);
+    for role_name in VAULT_ROLES {
+        let stored = s.stored_roles.iter().any(|r| r == role_name);
+        roles = roles.option(
+            format!("authz-vault-role-{role_name}"),
+            role_name,
+            if stored {
+                "A secret is stored."
+            } else {
+                "No secret stored yet."
+            },
+            s.form.vault_roles.iter().any(|r| r == role_name),
+        );
+    }
+    let roles = roles
+        .on_toggle(|app: &mut App, _, i, on| {
+            let Some(&name) = VAULT_ROLES.get(i) else {
+                return;
+            };
+            let list = &mut app.authz.form.vault_roles;
+            list.retain(|r| r != name);
+            if on {
+                list.push(name.to_string());
+            }
+        })
+        .build(cx);
+
+    let store = ui::controls(
+        cx,
+        [
+            ui::select("authz-vault-store-role", "Vault role")
+                .options(VAULT_ROLES)
+                .selected(Some(s.vault_role_idx))
+                .open(s.open_menu == Some(OpenMenu::VaultRole))
+                .on_open(|app, open| {
+                    app.authz.open_menu = open.then_some(OpenMenu::VaultRole);
+                })
+                .on_choose(|app, idx| app.authz.vault_role_idx = idx)
                 .build(cx),
-            ),
-        )
-        .child(
-            row().h(tk.control_h).align(Align::Center).child(
-                Checkbox::new(
-                    "authz-opt-unsafe",
-                    "Replay POST, PUT, PATCH and DELETE requests",
-                )
-                .state(s.form.include_unsafe_methods)
-                .on_change(|app: &mut App, _, c| app.authz.form.include_unsafe_methods = c.is_on())
+            ui::field(
+                cx,
+                "authz-vault-header",
+                "Header name",
+                &s.vault_header_name,
+            )
+            .placeholder("Authorization")
+            .on_change(|app: &mut App, _, v: String| app.authz.vault_header_name = v)
+            .build(cx)
+            .w(140.0),
+            ui::field(cx, "authz-vault-secret", "Secret", &s.vault_secret_value)
+                .placeholder("Bearer <token> or sid=<cookie>")
+                .on_change(|app: &mut App, _, v: String| app.authz.vault_secret_value = v)
+                .build(cx)
+                .w(200.0),
+            ui::button(cx, "authz-vault-store-btn", "Store", Kind::Quiet)
+                .disabled(s.vault_busy)
+                .on_press(|app: &mut App, _| store_vault_secret(app))
                 .build(cx),
+        ],
+    );
+
+    ui::form::section(
+        cx,
+        "authz-vault-section",
+        "Vault roles",
+        Some("Secrets sealed in the credential vault stay in memory and are added at replay."),
+        [
+            ui::form::stacked(cx, "authz-vault-roles-row", "Roles", "", roles),
+            ui::form::stacked(
+                cx,
+                "authz-vault-store-row",
+                "Store a secret",
+                "The header and value one role sends.",
+                store,
             ),
-        )
-        .child(
-            row().h(tk.control_h).align(Align::Center).child(
-                Checkbox::new(
-                    "authz-opt-live",
-                    "Live auto-check newly proxied in-scope requests",
+        ],
+    )
+}
+
+fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let s = &app.authz;
+    let switch = |key: &str, label: &str, on: bool, set: fn(&mut AuthzForm, bool)| {
+        Switch::new(key, label)
+            .on(on)
+            .hide_label()
+            .on_change(move |app: &mut App, _, v| set(&mut app.authz.form, v))
+            .build(cx)
+    };
+    let mut rows = vec![
+        ui::form::row(
+            cx,
+            "authz-opt-unauth-row",
+            size,
+            "Unauthenticated check",
+            "Also replay with the session headers removed.",
+            switch(
+                "authz-opt-unauth",
+                "Unauthenticated check",
+                s.form.test_unauthenticated,
+                |f, v| f.test_unauthenticated = v,
+            ),
+        ),
+        ui::form::row(
+            cx,
+            "authz-opt-live-row",
+            size,
+            "Check new requests live",
+            "Replay each new in-scope request as it is proxied.",
+            switch(
+                "authz-opt-live",
+                "Check new requests live",
+                s.form.live,
+                |f, v| f.live = v,
+            ),
+        ),
+        ui::form::row(
+            cx,
+            "authz-opt-unsafe-row",
+            size,
+            "State-changing methods",
+            "Replay POST, PUT, PATCH and DELETE too.",
+            switch(
+                "authz-opt-unsafe",
+                "State-changing methods",
+                s.form.include_unsafe_methods,
+                |f, v| f.include_unsafe_methods = v,
+            ),
+        ),
+    ];
+    if s.form.include_unsafe_methods {
+        rows.push(
+            col().w_full().pad_xy(0.0, tk.block).child(
+                Banner::callout(
+                    "authz-unsafe-warning",
+                    Tone::Warning,
+                    "As other users these requests can create, change or delete data on the target.",
                 )
-                .state(s.form.live)
-                .on_change(|app: &mut App, _, c| app.authz.form.live = c.is_on())
                 .build(cx),
             ),
         );
-
-    let params_row = wrap_row()
-        .key("authz-option-params")
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(ui::labeled_field(
+    }
+    rows.extend([
+        ui::form::row(
             cx,
+            "authz-similarity-field",
+            size,
             "Similarity",
+            "From 0 to 1: a replay at least this like the original counts as bypassed.",
             ui::field(
                 cx,
                 "authz-similarity",
-                "Similarity threshold (0.0..=1.0)",
+                "Similarity",
                 &s.form.similarity_text,
             )
             .placeholder("0.90")
@@ -2348,185 +2347,62 @@ fn settings_tab(app: &App, cx: &Cx) -> El<App> {
                 app.authz.form.similarity_text = v.trim().to_string();
             })
             .build(cx)
-            .w(88.0),
-        ))
-        .child(
-            ui::labeled_field(
-                cx,
-                "Hosts",
-                ui::field(cx, "authz-host-filter", "Host filter", &s.form.host_filter)
-                    .placeholder("All in scope (comma or space separated)")
-                    .on_change(|app: &mut App, _, v: String| app.authz.form.host_filter = v)
-                    .build(cx)
-                    .w(0.0)
-                    .min_w(270.0)
-                    .grow(1.0),
-            )
-            .w(330.0)
-            .min_w(320.0)
-            .grow(1.0),
-        )
-        .child(ui::labeled_field(
+            .w(96.0),
+        ),
+        ui::form::row(
             cx,
-            "Newest",
-            ui::field(cx, "authz-batch-limit", "Batch limit", &s.limit_text)
+            "authz-host-filter-field",
+            size,
+            "Hosts",
+            "Empty checks every in-scope host. Separate with commas or spaces.",
+            ui::field(cx, "authz-host-filter", "Hosts", &s.form.host_filter)
+                .placeholder("api.example.test")
+                .on_change(|app: &mut App, _, v: String| app.authz.form.host_filter = v)
+                .build(cx)
+                .w(WIDE_W),
+        ),
+        ui::form::row(
+            cx,
+            "authz-batch-limit-field",
+            size,
+            "Requests per run",
+            "How many of the newest recorded requests a run replays.",
+            ui::field(cx, "authz-batch-limit", "Requests per run", &s.limit_text)
                 .placeholder("50")
                 .on_change(|app: &mut App, _, v: String| {
-                    app.authz.limit_text = v.trim().to_string()
+                    app.authz.limit_text = v.trim().to_string();
                 })
                 .build(cx)
-                .w(80.0),
-        ));
-
-    let session_placeholder = DEFAULT_SESSION_HEADERS.join("\n");
-    let session_headers_area = col()
-        .w_full()
-        .gap(space::XS)
-        .child(
-            role::label(
-                t,
-                "Session headers to strip / replace (one per line; empty defaults to Cookie, Authorization)",
-            )
-            .tooltip(
-                "Session headers to strip / replace (one per line; empty defaults to Cookie, Authorization)",
-            ),
-        )
-        .child(
-            text_area("authz-session-headers")
-                .label("Session headers to replace")
-                .value(&s.form.session_headers_text)
-                .placeholder(&session_placeholder)
-                .family(Family::Mono)
-                .font_size(ui::text::data_size(t))
-                .color(t.colors.text_body)
-                .spellcheck(false)
-                .on_change(|app: &mut App, _, v: &str| app.authz.form.session_headers_text = v.to_string())
-                .w_full()
-                .h(64.0)
-                .pad_xy(space::MD, space::SM)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control),
-        );
-
-    let markers_area = col()
-        .w_full()
-        .gap(space::XS)
-        .child(
-            role::label(
-                t,
-                "Enforced refusal markers (one per line; matched case-insensitively in body or Location)",
-            )
-            .tooltip(
-                "Enforced refusal markers (one per line; matched case-insensitively in body or Location)",
-            ),
-        )
-        .child(
-            text_area("authz-markers")
-                .label("Enforced refusal markers")
-                .value(&s.form.markers_text)
-                .placeholder("Access denied\nUnauthorized\n/login")
-                .family(Family::Mono)
-                .font_size(ui::text::data_size(t))
-                .color(t.colors.text_body)
-                .spellcheck(false)
-                .on_change(|app: &mut App, _, v: &str| app.authz.form.markers_text = v.to_string())
-                .w_full()
-                .h(72.0)
-                .pad_xy(space::MD, space::SM)
-                .fill(ui::color::well(t))
-                .radius(tk.radius.control),
-        );
-
-    let mut options_body = col()
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(toggles);
-
-    if s.form.include_unsafe_methods {
-        options_body = options_body.child(
-            Banner::callout(
-                "authz-unsafe-warning",
-                Tone::Warning,
-                "Replaying POST, PUT, PATCH, and DELETE requests can create, modify, or delete state on the target as other identities.",
-            )
-            .title("State-changing methods enabled")
-            .build(cx),
-        );
-    }
-
-    options_body = options_body
-        .child(params_row)
-        .child(session_headers_area)
-        .child(markers_area);
-
-    if !s.form_errors.is_empty() {
-        options_body = options_body.child(
-            // One wrapping line per problem, so a long identity name cannot hide the rest.
-            Banner::callout("authz-form-errors", Tone::Danger, "")
-                .title("Settings validation failed")
-                .children(s.form_errors.iter().map(|e| role::body(t, e.as_str())))
-                .build(cx),
-        );
-    }
-
-    let save_row = row()
-        .key("authz-save-footer")
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::button(cx, "authz-save-settings", "Save Settings", Kind::Primary)
-                .disabled(s.saving)
-                .on_press(|app: &mut App, _| save_settings(app))
-                .build(cx),
-        )
-        .children(dirty.then(|| ui::tag(cx, "Unsaved changes", Tone::Warning)));
-
-    options_body = options_body.child(save_row);
-
-    let options_section = col()
-        .key("authz-options-section")
-        .w_full()
-        .shrink(0.0)
-        .child(ui::section_header(
+                .w(96.0),
+        ),
+        ui::form::stacked(
             cx,
-            "authz-options-head",
-            "Detection & Scope Settings",
-            [],
-        ))
-        .child(options_body);
-
-    col()
-        .key("authz-settings-scroll")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .child(vault_section)
-        .child(ui::divider(t))
-        .child(identities_section)
-        .child(ui::divider(t))
-        .child(options_section)
-}
-
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let width = app.pane_width(cx, Pane::Authz);
-    let size = Size::of(width);
-
-    let body = match app.authz.tab {
-        SubTab::Matrix => matrix_tab(app, cx, size),
-        SubTab::Settings => settings_tab(app, cx),
-    };
-
-    col()
-        .key("authz-pane")
-        .w_full()
-        .h_full()
-        .child(top_toolbar(app, cx, width))
-        .child(ui::divider(t))
-        .child(body)
+            "authz-session-headers-field",
+            "Session headers",
+            "Removed or replaced on replay, one per line. Empty means Cookie and Authorization.",
+            ui::text_area(
+                "authz-session-headers",
+                "Session headers",
+                &s.form.session_headers_text,
+            )
+            .placeholder(DEFAULT_SESSION_HEADERS.join("\n"))
+            .mono()
+            .on_change(|app: &mut App, _, v: String| app.authz.form.session_headers_text = v)
+            .build(cx),
+        ),
+        ui::form::stacked(
+            cx,
+            "authz-markers-field",
+            "Refusal markers",
+            "Words in the body or Location that mean access was refused, one per line.",
+            ui::text_area("authz-markers", "Refusal markers", &s.form.markers_text)
+                .placeholder("Access denied\nUnauthorized\n/login")
+                .mono()
+                .on_change(|app: &mut App, _, v: String| app.authz.form.markers_text = v)
+                .build(cx),
+        ),
+    ]);
+    ui::form::section(cx, "authz-options-section", "Detection", None, rows)
 }
 
 #[cfg(test)]

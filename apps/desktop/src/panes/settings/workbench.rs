@@ -5,12 +5,12 @@ use weft::kit::Tone;
 use weft::{Align, Cx, El, col, row};
 
 use crate::App;
-use crate::ui::{self, Kind, Tokens, space, text};
+use crate::ui::{self, Kind, Tokens, form, space, text};
 
 use super::prefs::{
     TERMINAL_PREFS_KV, TerminalPrefs, load_terminal_prefs, save_kv_json, validate_shell_setting,
 };
-use super::{footer, list, stacked, status_text};
+use super::{footer, status_text};
 
 #[derive(Debug, Default)]
 pub(super) struct WorkbenchState {
@@ -141,14 +141,14 @@ pub(super) fn terminal_section(app: &App, cx: &Cx) -> El<App> {
         Some(Err(err)) => shell = shell.child(note(Tone::Danger, "Not found", err.clone())),
         None => {}
     }
-    let rows = vec![stacked(
-        "settings-row-terminal-shell",
+    let rows = vec![form::stacked(
         cx,
+        "settings-row-terminal-shell",
         "Shell",
         "The command a new terminal runs. Leave it empty for your login shell.",
         shell,
     )];
-    list("settings-terminal", cx, rows)
+    form::rows(cx, "settings-terminal", rows)
 }
 
 pub(super) fn terminal_actions(app: &App, cx: &Cx) -> Option<El<App>> {
@@ -227,7 +227,7 @@ pub(super) fn keyboard_section(app: &App, cx: &Cx) -> El<App> {
             .key("settings-keyboard-none"),
         )
     } else {
-        body.child(list("settings-keyboard-table", cx, rows))
+        body.child(form::rows(cx, "settings-keyboard-table", rows))
     };
     body
 }

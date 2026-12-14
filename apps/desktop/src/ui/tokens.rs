@@ -218,6 +218,24 @@ pub mod color {
         t.colors.text_strong.with_alpha(0.1)
     }
 
+    /// A focused field's line: neutral, 1 px; the caret shows the place, not the accent.
+    pub fn field_focus(t: &Theme) -> Color {
+        t.colors.text_strong.with_alpha(match t.scheme {
+            Scheme::Dark => 0.28,
+            Scheme::Light => 0.32,
+        })
+    }
+
+    /// A find match in a shown text (Tern: amber at 34 %).
+    pub fn find_mark(t: &Theme) -> Color {
+        hue(t, Hue::Yellow).with_alpha(0.34)
+    }
+
+    /// The current find match (Tern: the accent at 34 %).
+    pub fn find_current(t: &Theme) -> Color {
+        t.colors.accent.with_alpha(0.34)
+    }
+
     /// The dim under a popup: the theme's high shadow at twice its strength, at most half.
     pub fn scrim(t: &Theme) -> Color {
         let s = t.shadows.high.color;

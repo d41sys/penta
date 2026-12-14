@@ -1,9 +1,8 @@
-//! Logger pane: live unified multi-tool traffic log showing exchanges across every Penta tool
-//! (Proxy, Repeater, Intruder, Scanner, Crawler, Sequencer, Discovery, Import, Agent, Authz),
-//! with tool filter chips, search, HTTPQL filtering, live tail pause/resume, virtualized grid,
-//! and a responsive Request/Response inspector (Pretty, Raw, Headers, Hex).
-//!
-//! Live multi-tool traffic stream with HTTPQL filtering and split inspector.
+//! Logger: the live log of every tool's exchanges (Proxy, Repeater, Intruder, Scanner,
+//! Crawler, Sequencer, Discovery, Import, Agent, Authz). One toolbar row (search, Live, the
+//! count, Filter with tools, status, methods, scope and HTTPQL, Table settings, More with
+//! Export HAR), the grid, and the selected exchange's request and response under it, each row
+//! and body opening the shared message menu.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -14,18 +13,19 @@ use penta_core::store::{
     TrafficSort, TrafficSortColumn,
 };
 use penta_core::{EventKind, TrafficState, TrafficTool, WorkspaceEvent};
-use weft::kit::{MenuOption, Tone};
+use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
-    Act, Align, Builtin, Cursor, Cx, El, KeyEvent, Role, ScrollState, SortOrder, TextAlign, Theme,
-    col, el, icon, list, row,
+    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, KeyEvent, Role, ScrollState, SortOrder,
+    TextAlign, Theme, col, el, icon, list, row,
 };
 
 use crate::App;
+use crate::panes::Pane;
 use crate::panes::history::detail::{self, Mode};
 use crate::panes::history::{HistoryDetail, expression_error};
-use crate::panes::{Pane, repeater};
+use crate::panes::message::{self, MenuKind, Message, Part};
 use crate::theme;
-use crate::ui::{self, Item, Kind, Size, Tokens, grid, space};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
 
 /// Rows fetched per page.
 const PAGE: usize = 200;
@@ -36,6 +36,16 @@ const WINDOW_CAP: usize = 5_000;
 /// Trigger next page when within this many px of the bottom.
 const NEAR_END: f32 = 600.0;
 const FILTER_ERROR_PREFIX: &str = "filter: ";
+/// The keys of the toolbar's panel buttons, which scripts press.
+const FILTER_KEY: &str = "logger-filter";
+const COLUMNS_KEY: &str = "logger-columns";
+/// The Filter panel's width.
+const FILTER_W: f32 = 440.0;
+const SEARCH_PLACEHOLDER: &str = "Search URL, headers and bodies";
+/// The search field's least width.
+const SEARCH_MIN_W: f32 = 120.0;
+/// The tool Logger's messages come from, as Organizer names it.
+const SOURCE: &str = "Logger";
 
 pub const ALL_TOOLS: [TrafficTool; 10] = [
     TrafficTool::Proxy,
@@ -144,10 +154,26 @@ enum OpenMenu {
     ResMode,
 }
 
+/// The toolbar's open panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Panel {
+    #[default]
+    None,
+    Filter,
+    Columns,
+}
+
+/// The methods the Filter panel offers.
+const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"];
+
 pub struct State {
     rows: Vec<TrafficQueryRow>,
     total: u64,
     tools: Vec<TrafficTool>,
+    /// Status classes by hundreds digit (2 = 2xx), the methods kept, and in scope only.
+    status_classes: Vec<u8>,
+    methods: Vec<String>,
+    in_scope_only: bool,
     search: String,
     httpql_draft: String,
     httpql_applied: String,
@@ -164,12 +190,27 @@ pub struct State {
     request_mode: Mode,
     response_mode: Mode,
     open_menu: Option<OpenMenu>,
+    panel: Panel,
+    /// The columns shown, in [`LOG_COLS`] order.
+    shown: [bool; LOG_COLS.len()],
+    /// The row menu, the row it was opened on, and the request's and response's menus.
+    menu: ContextMenuModel,
+    menu_row: Option<i64>,
+    request_menu: ContextMenuModel,
+    response_menu: ContextMenuModel,
+    /// The grid's share of the body's height, and the request's of the detail's width.
+    split_ratio: ui::SplitState,
+    side_ratio: ui::SplitState,
+    /// Why the last query failed (not an HTTPQL rejection, which shows under its field).
+    error: Option<String>,
     loaded: bool,
     paging: bool,
     generation: u64,
     live_busy: bool,
     want_tail: bool,
     want_settle: BTreeSet<i64>,
+    /// What lies beyond the grid's edges, for its fades.
+    grid_edges: ui::Edges,
 }
 
 impl Default for State {
@@ -178,6 +219,9 @@ impl Default for State {
             rows: Vec::new(),
             total: 0,
             tools: Vec::new(),
+            status_classes: Vec::new(),
+            methods: Vec::new(),
+            in_scope_only: false,
             search: String::new(),
             httpql_draft: String::new(),
             httpql_applied: String::new(),
@@ -193,25 +237,46 @@ impl Default for State {
             request_mode: Mode::Pretty,
             response_mode: Mode::Pretty,
             open_menu: None,
+            panel: Panel::None,
+            shown: [true; LOG_COLS.len()],
+            menu: ContextMenuModel::new(),
+            menu_row: None,
+            request_menu: ContextMenuModel::new(),
+            response_menu: ContextMenuModel::new(),
+            split_ratio: ui::SplitState::new(0.46),
+            side_ratio: ui::SplitState::new(0.5),
+            error: None,
             loaded: false,
             paging: false,
             generation: 0,
             live_busy: false,
             want_tail: false,
             want_settle: BTreeSet::new(),
+            grid_edges: ui::Edges::default(),
         }
     }
 }
 
 impl State {
     fn query(&self) -> TrafficQueryFilter {
-        build_query_filter(&self.tools, &self.search, &self.httpql_applied)
+        TrafficQueryFilter {
+            status_classes: self.status_classes.clone(),
+            methods: self.methods.clone(),
+            ..build_query_filter(&self.tools, &self.search, &self.httpql_applied)
+        }
+    }
+
+    /// How many of the Filter panel's filters are in force.
+    fn filters_on(&self) -> usize {
+        self.tools.len()
+            + self.status_classes.len()
+            + self.methods.len()
+            + usize::from(self.in_scope_only)
+            + usize::from(!self.httpql_applied.trim().is_empty())
     }
 
     fn has_active_filters(&self) -> bool {
-        !self.tools.is_empty()
-            || !self.search.trim().is_empty()
-            || !self.httpql_applied.trim().is_empty()
+        self.filters_on() > 0 || !self.search.trim().is_empty()
     }
 
     fn newest_loaded_id(&self) -> i64 {
@@ -288,6 +353,8 @@ pub fn on_lag(app: &mut App) {
 fn query_failed(app: &mut App, err: &str) {
     match err.split_once(FILTER_ERROR_PREFIX) {
         Some((_, msg)) => app.logger.httpql_error = Some(msg.to_string()),
+        // Without rows the grid's place says what failed, beside Retry.
+        None if app.logger.rows.is_empty() => app.logger.error = Some(err.to_string()),
         None => app.toast(Tone::Danger, format!("Logger query failed: {err}")),
     }
 }
@@ -303,7 +370,7 @@ pub fn reload(app: &mut App) {
     let generation = l.generation;
     let fut = host.query_traffic(
         l.query(),
-        false,
+        l.in_scope_only,
         l.sort,
         TrafficPage {
             offset: 0,
@@ -317,7 +384,10 @@ pub fn reload(app: &mut App) {
         app.logger.paging = false;
         app.logger.loaded = true;
         match result {
-            Ok(res) => reloaded(app, res),
+            Ok(res) => {
+                app.logger.error = None;
+                reloaded(app, res);
+            }
             Err(e) => query_failed(app, &e),
         }
     });
@@ -359,7 +429,7 @@ fn load_more(app: &mut App) {
     let generation = l.generation;
     let fut = host.query_traffic(
         l.query(),
-        false,
+        l.in_scope_only,
         l.sort,
         TrafficPage {
             offset: l.rows.len() as u64,
@@ -393,17 +463,51 @@ fn load_more(app: &mut App) {
     });
 }
 
-fn pump(app: &mut App) {
+/// The annotations of exchanges `ids` changed (the message menu's Highlight): re-read the
+/// loaded ones.
+pub fn annotated(app: &mut App, ids: &[i64]) {
     let l = &mut app.logger;
-    if l.live_busy || !l.loaded || !l.live {
-        return;
+    let loaded: HashSet<i64> = l.rows.iter().map(|r| r.record.id).collect();
+    l.want_settle
+        .extend(ids.iter().copied().filter(|id| loaded.contains(id)));
+    pump(app);
+}
+
+/// The live loop's next query.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Idle,
+    /// Re-read rows already shown (an annotation changed), paused or not.
+    Settle,
+    /// Fetch rows newer than the window: only while live.
+    Tail,
+}
+
+fn next_step(l: &State) -> Step {
+    if l.live_busy || !l.loaded {
+        Step::Idle
+    } else if !l.want_settle.is_empty() {
+        Step::Settle
+    } else if l.want_tail && l.live {
+        Step::Tail
+    } else {
+        Step::Idle
     }
-    if !l.want_settle.is_empty() {
-        let ids: Vec<i64> = std::mem::take(&mut l.want_settle).into_iter().collect();
-        settle(app, ids);
-    } else if l.want_tail {
-        l.want_tail = false;
-        tail(app);
+}
+
+fn pump(app: &mut App) {
+    match next_step(&app.logger) {
+        Step::Idle => {}
+        Step::Settle => {
+            let ids: Vec<i64> = std::mem::take(&mut app.logger.want_settle)
+                .into_iter()
+                .collect();
+            settle(app, ids);
+        }
+        Step::Tail => {
+            app.logger.want_tail = false;
+            tail(app);
+        }
     }
 }
 
@@ -417,7 +521,7 @@ fn tail(app: &mut App) {
         let want = l.rows.len().clamp(PAGE, WINDOW_CAP);
         let fut = host.query_traffic(
             l.query(),
-            false,
+            l.in_scope_only,
             l.sort,
             TrafficPage {
                 offset: 0,
@@ -442,7 +546,7 @@ fn tail(app: &mut App) {
     };
     let fut = host.query_traffic(
         filter,
-        false,
+        l.in_scope_only,
         TrafficSort {
             column: TrafficSortColumn::Id,
             descending: false,
@@ -507,7 +611,7 @@ fn settle(app: &mut App, ids: Vec<i64>) {
     };
     let fut = host.query_traffic(
         filter,
-        false,
+        l.in_scope_only,
         l.sort,
         TrafficPage {
             offset: 0,
@@ -593,27 +697,6 @@ fn select_row(app: &mut App, id: i64) {
     load_detail(app, id);
 }
 
-fn open_in_repeater(app: &mut App, act: &mut Act, id: i64) {
-    if let Some(d) = app
-        .logger
-        .detail
-        .as_ref()
-        .filter(|d| d.detail.record.id == id)
-        .map(|d| d.detail.clone())
-    {
-        repeater::load_from_history(app, act, &d);
-        return;
-    }
-    let Some(host) = app.host.clone() else { return };
-    app.spawn(
-        host.traffic_detail(id),
-        move |app, act, result| match result {
-            Ok(d) => repeater::load_from_history(app, act, &d),
-            Err(e) => app.toast(Tone::Danger, format!("Failed to load #{id}: {e}")),
-        },
-    );
-}
-
 /// Enter or Apply: an expression that does not parse stays in the field with the reason under
 /// it, and the one in force (with the rows and the live tail it drives) stays.
 fn apply_httpql(app: &mut App) {
@@ -628,11 +711,61 @@ fn apply_httpql(app: &mut App) {
 fn clear_filters(app: &mut App) {
     let l = &mut app.logger;
     l.tools.clear();
+    l.status_classes.clear();
+    l.methods.clear();
+    l.in_scope_only = false;
     l.search.clear();
     l.httpql_draft.clear();
     l.httpql_applied.clear();
     l.httpql_error = None;
     reload(app);
+}
+
+/// Exchange `id` as a message: read in full when the detail shows it, else its row's summary
+/// (the menu reads the rest when an item needs it).
+fn message_of(app: &App, id: i64) -> Option<Message> {
+    let l = &app.logger;
+    if let Some(d) = l.detail.as_ref().filter(|d| d.detail.record.id == id) {
+        return Some(Message::from_detail(&d.detail, SOURCE));
+    }
+    l.rows
+        .iter()
+        .find(|r| r.record.id == id)
+        .map(|r| Message::from_record(&r.record, SOURCE))
+}
+
+/// Send exchange `id` to `to` (the grid's ⌘R, ⌘I, ⌘O).
+fn send_to(app: &mut App, act: &mut Act, to: Pane, id: i64) {
+    if let Some(msg) = message_of(app, id) {
+        message::send_read(app, act, to, &msg, Part::Request);
+    }
+}
+
+/// The shared message menu on exchange `id`, with Highlight.
+fn menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
+    let Some(msg) = message_of(app, id) else {
+        return Vec::new();
+    };
+    let current = app
+        .logger
+        .rows
+        .iter()
+        .find(|r| r.record.id == id)
+        .map(|r| r.color.as_str())
+        .unwrap_or_default();
+    message::menu(
+        app,
+        cx,
+        &msg,
+        MenuKind::default().highlight(vec![id], current),
+    )
+}
+
+/// A secondary press on row `id`: it becomes the selection and its menu opens.
+fn open_menu(app: &mut App, id: i64, at: weft::Point) {
+    select_row(app, id);
+    app.logger.menu_row = Some(id);
+    app.logger.menu.open_at(at);
 }
 
 fn toggle_live(app: &mut App) {
@@ -656,165 +789,116 @@ fn control_w(t: &Theme, words: &str, has_icon: bool) -> f32 {
 
 // ---- Toolbars ----------------------------------------------------------------------------
 
-fn toolbars(app: &App, cx: &Cx, width: f32) -> El<App> {
+fn set_panel(app: &mut App, panel: Panel, on: bool) {
+    app.logger.panel = if on { panel } else { Panel::None };
+}
+
+/// A chip of a panel; it wraps with its neighbours.
+fn panel_chip(
+    cx: &Cx,
+    key: impl Into<String>,
+    label: &str,
+    on: bool,
+    f: impl Fn(&mut App) + 'static,
+) -> El<App> {
+    ui::chip_toggle(cx, &key.into(), label, on)
+        .on_change(move |app: &mut App, _, _| f(app))
+        .build(cx)
+}
+
+/// Chips that wrap at the gap.
+fn chip_group(cx: &Cx) -> El<App> {
+    weft::wrap_row()
+        .w_full()
+        .gap(Tokens::of(cx.theme()).gap)
+        .align(Align::Center)
+}
+
+/// A labelled block of a panel: its name over its chips or fields.
+fn block(cx: &Cx, name: &str, body: El<App>) -> El<App> {
+    col()
+        .w_full()
+        .gap(space::XS)
+        .child(ui::text::label(cx.theme(), name))
+        .child(body)
+}
+
+/// Change a filter of the panel and query again.
+fn set_filter(app: &mut App, change: impl FnOnce(&mut State)) {
+    change(&mut app.logger);
+    reload(app);
+}
+
+fn toggle_in<T: PartialEq>(list: &mut Vec<T>, v: T) {
+    match list.iter().position(|x| *x == v) {
+        Some(at) => {
+            list.remove(at);
+        }
+        None => list.push(v),
+    }
+}
+
+/// The Filter panel: tools, status classes, methods, scope, and HTTPQL.
+fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let l = &app.logger;
-    let compact = Size::of(width) == Size::Compact;
-
-    // Row 1: Search + Tool filter chips + Live pause/resume + Clear + Refresh
-    let search_ph = if compact { "Search" } else { "Search traffic" };
-    let search_w = if compact {
-        (width - 2.0 * tk.inset - control_w(t, "Live", false) - 2.0 * tk.control_h - 3.0 * tk.gap)
-            .clamp(96.0, 200.0)
-    } else {
-        control_w(t, "Search traffic", true).clamp(160.0, 220.0)
-    };
-    let search_el = ui::field(
-        cx,
-        "logger-search",
-        "Search logged traffic",
-        l.search.clone(),
-    )
-    .placeholder(search_ph)
-    .leading_icon(Builtin::Search)
-    .clearable(true)
-    .on_change(|app: &mut App, _, v| {
-        app.logger.search = v;
-        reload(app);
-    })
-    .build(cx)
-    .w(search_w);
-
-    let all_on = l.tools.is_empty();
-    let mut bar1 = ui::toolbar("logger-toolbar", width)
-        .start(Item::new(search_el, search_w))
-        .start(
-            Item::new(
-                ui::chip_toggle(cx, "logger-tool-all", "All", all_on)
-                    .on_change(|app: &mut App, _, _| {
-                        app.logger.tools.clear();
-                        reload(app);
-                    })
-                    .build(cx),
-                control_w(t, "All", false),
-            )
-            .fold(
-                6,
-                MenuOption::new("All tools")
-                    .checked(all_on)
-                    .on_press(|app: &mut App, _| {
-                        app.logger.tools.clear();
-                        reload(app);
-                    }),
-            ),
-        );
-
-    for (idx, tool) in ALL_TOOLS.iter().copied().enumerate() {
+    let mut tools = ui::option_list("logger-f-tools", "Tool").two_columns(true);
+    for tool in ALL_TOOLS {
         let label = tool_label(tool);
-        let on = l.tools.contains(&tool);
-        let priority = match idx {
-            0..=3 => 5 - idx as u8, // Proxy, Repeater, Intruder, Scanner stay longest
-            _ => 1,
-        };
-        bar1 = bar1.start(
-            Item::new(
-                ui::chip_toggle(
-                    cx,
-                    &format!("logger-tool-{}", label.to_ascii_lowercase()),
-                    label,
-                    on,
-                )
-                .on_change(move |app: &mut App, _, _| {
-                    toggle_tool(&mut app.logger.tools, tool);
-                    reload(app);
-                })
-                .build(cx),
-                control_w(t, label, false),
-            )
-            .fold(
-                priority,
-                MenuOption::new(label)
-                    .checked(on)
-                    .on_press(move |app: &mut App, _| {
-                        toggle_tool(&mut app.logger.tools, tool);
-                        reload(app);
-                    }),
-            ),
+        tools = tools.option(
+            format!("logger-tool-{}", label.to_ascii_lowercase()),
+            label,
+            "",
+            l.tools.contains(&tool),
         );
     }
-
-    let live_label = if l.live {
-        "Live".to_string()
-    } else if l.paused_events > 0 {
-        format!("Paused (+{})", l.paused_events)
-    } else {
-        "Paused".to_string()
-    };
-    let live_btn = Item::new(
-        ui::chip_toggle(cx, "logger-live", &live_label, l.live)
-            .on_change(|app: &mut App, _, _| toggle_live(app))
-            .build(cx),
-        control_w(t, &live_label, false),
-    )
-    .fold(
-        7,
-        MenuOption::new(if l.live {
-            "Pause live tail"
-        } else {
-            "Resume live tail"
+    let tools = tools
+        .on_toggle(|app: &mut App, _, i, _| {
+            if let Some(&tool) = ALL_TOOLS.get(i) {
+                set_filter(app, |l| toggle_tool(&mut l.tools, tool));
+            }
         })
-        .checked(l.live)
-        .on_press(|app: &mut App, _| toggle_live(app)),
-    );
-
-    let has_filters = l.has_active_filters();
-    let clear_btn = Item::new(
-        ui::button(cx, "logger-clear", "Clear filters", Kind::Quiet)
-            .disabled(!has_filters)
-            .on_press(|app: &mut App, _| clear_filters(app))
-            .build(cx),
-        control_w(t, "Clear filters", false),
-    )
-    .fold(
-        2,
-        MenuOption::new("Clear filters")
-            .disabled(!has_filters)
-            .on_press(|app: &mut App, _| clear_filters(app)),
-    );
-
-    let refresh_btn = Item::new(
-        ui::icon_button(cx, "logger-refresh", "Refresh logger", Builtin::Refresh)
-            .on_press(|app: &mut App, _| reload(app))
-            .build(cx),
-        tk.control_h,
-    );
-
-    let row1 = bar1
-        .end(live_btn)
-        .end(clear_btn)
-        .end(refresh_btn)
-        .build(app, cx);
-
-    // Row 2: HTTPQL expression input + Apply + count
-    let count_str = format!("{} / {}", l.rows.len(), l.total);
-    let count_w = ui::data_w(tk.text.caption.size, &count_str) + space::SM;
-    let apply_w = control_w(t, "Apply", false);
-    let room = width - 2.0 * tk.inset;
-    let httpql_w = (room - apply_w - count_w - 2.0 * tk.gap).max(120.0);
-    let httpql_ph =
-        if control_w(t, "HTTPQL: tool == \"repeater\" and status >= 400", false) <= httpql_w {
-            "HTTPQL: tool == \"repeater\" and status >= 400"
-        } else {
-            "HTTPQL filter"
-        };
+        .on_all(|app: &mut App, _, all| {
+            set_filter(app, |l| {
+                l.tools = if all { ALL_TOOLS.to_vec() } else { Vec::new() };
+            });
+        })
+        .build(cx);
+    let mut status = chip_group(cx);
+    for c in 1u8..=5 {
+        status = status.child(panel_chip(
+            cx,
+            format!("logger-f-{c}xx"),
+            &format!("{c}xx"),
+            l.status_classes.contains(&c),
+            move |app| set_filter(app, |l| toggle_in(&mut l.status_classes, c)),
+        ));
+    }
+    let mut methods = chip_group(cx);
+    for m in METHODS {
+        methods = methods.child(panel_chip(
+            cx,
+            format!("logger-f-method-{}", m.to_ascii_lowercase()),
+            m,
+            l.methods.iter().any(|x| x == m),
+            move |app| set_filter(app, |l| toggle_in(&mut l.methods, m.to_string())),
+        ));
+    }
+    let scope = chip_group(cx).child(panel_chip(
+        cx,
+        "logger-f-scope",
+        "In scope only",
+        l.in_scope_only,
+        |app| set_filter(app, |l| l.in_scope_only = !l.in_scope_only),
+    ));
     let httpql_field = ui::field(
         cx,
         "logger-httpql",
         "HTTPQL expression",
         l.httpql_draft.clone(),
     )
-    .placeholder(httpql_ph)
+    .placeholder("tool == \"repeater\" and status >= 400")
     .invalid(l.httpql_error.is_some())
     .clearable(true)
     .on_change(|app: &mut App, _, v| {
@@ -830,45 +914,184 @@ fn toolbars(app: &App, cx: &Cx, width: f32) -> El<App> {
         }
     })
     .on_submit(|app: &mut App, _| apply_httpql(app))
-    .build(cx)
-    .w(httpql_w);
-
-    let apply_btn = ui::button(cx, "logger-httpql-apply", "Apply", Kind::Quiet)
-        .on_press(|app: &mut App, _| apply_httpql(app))
-        .build(cx);
-
-    let count_el = ui::text::data_muted(t, count_str.clone())
-        .key("logger-count")
-        .tooltip(count_str);
-
-    let row2 = ui::toolbar("logger-httpql-row", width)
-        .start(Item::new(httpql_field, httpql_w))
-        .start(Item::new(apply_btn, apply_w))
-        .end(Item::new(count_el, count_w))
-        .build(app, cx);
-
-    let mut out = col().w_full().shrink(0.0).child(row1).child(row2);
+    .build(cx);
+    let mut httpql = col().w_full().gap(tk.gap).child(
+        row()
+            .w_full()
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(httpql_field.w(0.0).grow(1.0))
+            .child(
+                ui::button(cx, "logger-httpql-apply", "Apply", Kind::Quiet)
+                    .on_press(|app: &mut App, _| apply_httpql(app))
+                    .build(cx),
+            ),
+    );
     if let Some(err) = &l.httpql_error {
-        out = out.child(
-            row()
-                .w_full()
-                .pad_edges(weft::Edges {
-                    top: 0.0,
-                    right: tk.inset,
-                    bottom: tk.gap,
-                    left: tk.inset,
-                })
-                .child(
-                    ui::text::caption(t, err.clone())
-                        .key("logger-httpql-error")
-                        .color(t.colors.danger)
-                        .tooltip(err.clone())
-                        .w(0.0)
-                        .grow(1.0),
-                ),
+        httpql = httpql.child(
+            ui::text::caption(t, err.clone())
+                .key("logger-httpql-error")
+                .color(t.colors.danger)
+                .tooltip(err.clone())
+                .w_full(),
         );
     }
-    out
+    let active = l.filters_on() > 0 || !l.httpql_draft.is_empty();
+    ui::popover_panel("logger-filter-panel", FILTER_KEY, "Filter")
+        .width(FILTER_W)
+        .child(tools)
+        .child(block(cx, "Status", status))
+        .child(block(cx, "Method", methods))
+        .child(block(cx, "Scope", scope))
+        .child(block(cx, "HTTPQL", httpql))
+        .on_reset(active, |app: &mut App, _| clear_filters(app))
+        .on_close(|app: &mut App, _| set_panel(app, Panel::None, false))
+        .build(cx)
+}
+
+/// The Table settings panel: the grid's columns.
+fn columns_panel(app: &App, cx: &Cx) -> El<App> {
+    let cols: Vec<ui::Column<'_>> = LOG_COLS
+        .iter()
+        .zip(app.logger.shown)
+        .map(|(c, shown)| ui::Column {
+            id: c.id,
+            title: c.title,
+            shown,
+        })
+        .collect();
+    let changed = app.logger.shown.iter().any(|on| !on);
+    ui::popover_panel("logger-columns-panel", COLUMNS_KEY, "Table settings")
+        .width(space::XXL * 7.0)
+        .child(ui::table_settings(
+            cx,
+            "logger-col",
+            &cols,
+            |app: &mut App, _, i| {
+                let shown = &mut app.logger.shown;
+                // The grid keeps one column at least.
+                if shown[i] && shown.iter().filter(|on| **on).count() == 1 {
+                    return;
+                }
+                shown[i] = !shown[i];
+            },
+        ))
+        .on_reset(changed, |app: &mut App, _| {
+            app.logger.shown = [true; LOG_COLS.len()];
+        })
+        .on_close(|app: &mut App, _| set_panel(app, Panel::None, false))
+        .build(cx)
+}
+
+/// Export HAR: the loaded rows, which are what the filter shows.
+fn export_har(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    let ids: Vec<i64> = app.logger.rows.iter().map(|r| r.record.id).collect();
+    app.spawn(
+        host.export_har(Some(ids)),
+        |app, act, result| match result {
+            Ok(har) => {
+                let bytes = har.len();
+                act.copy(har);
+                app.toast(
+                    Tone::Neutral,
+                    format!("Copied HAR 1.2 ({bytes} bytes) to clipboard."),
+                );
+            }
+            Err(e) => app.toast(Tone::Danger, format!("HAR export failed: {e}")),
+        },
+    );
+}
+
+/// The one row: search, Live, the count, Filter, Table settings, More.
+fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let l = &app.logger;
+    let live_label = if l.live {
+        "Live".to_string()
+    } else if l.paused_events > 0 {
+        format!("Paused, {} new", l.paused_events)
+    } else {
+        "Paused".to_string()
+    };
+    let live_w = control_w(t, &live_label, false);
+    let count_str = if l.total == 1 {
+        "1 request".to_string()
+    } else {
+        format!("{} requests", l.total)
+    };
+    let count_w = ui::data_w(tk.text.label.size, &count_str);
+    let room = width - 2.0 * tk.inset;
+    let ends_w = count_w + live_w + 3.0 * (tk.control_h + tk.gap) + 2.0 * tk.gap;
+    let wanted = control_w(t, SEARCH_PLACEHOLDER, true);
+    let search_w = (room - ends_w).clamp(SEARCH_MIN_W, wanted.max(SEARCH_MIN_W));
+    let search = ui::field(
+        cx,
+        "logger-search",
+        "Search logged traffic",
+        l.search.clone(),
+    )
+    .placeholder(if search_w >= wanted {
+        SEARCH_PLACEHOLDER
+    } else {
+        "Search"
+    })
+    .leading_icon(Builtin::Search)
+    .clearable(true)
+    .on_change(|app: &mut App, _, v| {
+        app.logger.search = v;
+        reload(app);
+    })
+    .build(cx)
+    .w(search_w);
+    let live = Item::new(
+        ui::chip_toggle(cx, "logger-live", &live_label, l.live)
+            .on_change(|app: &mut App, _, _| toggle_live(app))
+            .build(cx),
+        live_w,
+    )
+    .fold(
+        1,
+        MenuOption::new("Live tail")
+            .checked(l.live)
+            .on_press(|app: &mut App, _| toggle_live(app)),
+    );
+    let count = ui::text::figure(t, count_str)
+        .key("logger-count")
+        .color(t.colors.text_muted);
+    let filter = (l.panel == Panel::Filter).then(|| filter_panel(app, cx));
+    let columns = (l.panel == Panel::Columns).then(|| columns_panel(app, cx));
+    let has_filters = l.has_active_filters();
+    ui::toolbar("logger-toolbar", width)
+        .start(Item::new(search, search_w))
+        .start(live)
+        .end(Item::new(count, count_w))
+        .filter(
+            cx,
+            FILTER_KEY,
+            l.filters_on(),
+            |app, on| set_panel(app, Panel::Filter, on),
+            filter,
+        )
+        .table_settings(
+            cx,
+            COLUMNS_KEY,
+            |app, on| set_panel(app, Panel::Columns, on),
+            columns,
+        )
+        .more(
+            MenuOption::new("Export HAR")
+                .icon(Builtin::Download)
+                .disabled(l.rows.is_empty())
+                .on_press(|app: &mut App, _| export_har(app)),
+        )
+        .more(
+            MenuOption::new("Clear filters")
+                .disabled(!has_filters)
+                .on_press(|app: &mut App, _| clear_filters(app)),
+        )
+        .build(app, cx)
 }
 
 // ---- Grid --------------------------------------------------------------------------------
@@ -949,8 +1172,8 @@ const LOG_COLS: [LogCol; 8] = [
     },
 ];
 
-fn fit_cols(room: f32) -> Vec<(usize, f32)> {
-    let mut cols: Vec<usize> = (0..LOG_COLS.len()).collect();
+fn fit_cols(room: f32, shown: &[bool; LOG_COLS.len()]) -> Vec<(usize, f32)> {
+    let mut cols: Vec<usize> = (0..LOG_COLS.len()).filter(|&i| shown[i]).collect();
     let path_min = 140.0;
     let least = |cols: &[usize]| -> f32 {
         cols.iter()
@@ -958,6 +1181,10 @@ fn fit_cols(room: f32) -> Vec<(usize, f32)> {
             .sum()
     };
     while cols.len() > 2 && least(&cols) > room {
+        // A column chosen in Table settings stays; only the default set gives way.
+        if shown.iter().any(|on| !on) {
+            break;
+        }
         if let Some(at) = (0..cols.len()).min_by_key(|&at| LOG_COLS[cols[at]].keep) {
             cols.remove(at);
         } else {
@@ -997,6 +1224,14 @@ fn on_grid_key(app: &mut App, act: &mut Act, ev: &KeyEvent) -> bool {
         act.view_unchanged();
         return false;
     }
+    if let Some(to) = message::send_key(ev) {
+        let Some(id) = l.selected_id else {
+            act.view_unchanged();
+            return false;
+        };
+        send_to(app, act, to, id);
+        return true;
+    }
     let at = l
         .selected_id
         .and_then(|id| l.rows.iter().position(|r| r.record.id == id));
@@ -1007,7 +1242,7 @@ fn on_grid_key(app: &mut App, act: &mut Act, ev: &KeyEvent) -> bool {
         "End" => Some(n - 1),
         "Enter" => {
             if let Some(id) = l.selected_id {
-                open_in_repeater(app, act, id);
+                send_to(app, act, Pane::Repeater, id);
                 return true;
             }
             return false;
@@ -1029,21 +1264,43 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     let l = &app.logger;
 
     if l.rows.is_empty() {
-        let (title, msg) = if l.has_active_filters() {
-            (
+        if !l.loaded {
+            return ui::empty_state(cx, "logger-loading", "Loading the log", None, None);
+        }
+        if let Some(err) = &l.error {
+            let retry = ui::button(cx, "logger-retry", "Retry", Kind::Quiet)
+                .on_press(|app: &mut App, _| reload(app))
+                .build(cx);
+            return ui::empty_state(
+                cx,
+                "logger-error",
+                "The log could not be read",
+                Some(err),
+                Some(retry),
+            );
+        }
+        if l.has_active_filters() {
+            let clear = ui::button(cx, "logger-empty-clear", "Clear filters", Kind::Quiet)
+                .on_press(|app: &mut App, _| clear_filters(app))
+                .build(cx);
+            return ui::empty_state(
+                cx,
+                "logger-empty",
                 "No requests match the filter",
-                "Adjust or clear the tool chips, search term, or HTTPQL expression.",
-            )
-        } else {
-            (
-                "No requests logged yet",
-                "Requests from Proxy, Repeater, Intruder, Scanner, Agent, and other tools appear here live.",
-            )
-        };
-        return ui::empty_state(cx, "logger-empty", title, Some(msg), None);
+                None,
+                Some(clear),
+            );
+        }
+        return ui::empty_state(
+            cx,
+            "logger-empty",
+            "No requests logged yet",
+            Some("Requests from every tool appear here as they are sent."),
+            None,
+        );
     }
 
-    let cols: Rc<[(usize, f32)]> = Rc::from(fit_cols(width.max(320.0)));
+    let cols: Rc<[(usize, f32)]> = Rc::from(fit_cols(width.max(320.0), &l.shown));
     let min_w: f32 = cols.iter().map(|(_, w)| *w).sum();
     let ink = grid::Ink::of(t);
     let selected_id = l.selected_id;
@@ -1175,11 +1432,18 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                 };
                 grid::cell(&ink, d, w, inner)
             });
-            grid::row_of(&ink, chosen, None, min_w, cells)
+            let tint =
+                theme::highlight_color(t, &r.color).map(|c| theme::highlight_tint(c, chosen));
+            grid::row_of(&ink, chosen, tint, min_w, cells)
                 .key(format!("logger-row-{id}"))
                 .cursor(Cursor::Pointer)
                 .on_press(move |app: &mut App| select_row(app, id))
-                .on_double_click_with(move |app: &mut App, act| open_in_repeater(app, act, id))
+                .on_double_click_with(move |app: &mut App, act| {
+                    send_to(app, act, Pane::Repeater, id)
+                })
+                .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
+                    open_menu(app, id, ev.at)
+                })
         },
     )
     .role(Role::Grid)
@@ -1187,28 +1451,38 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     .focus_ring(t.colors.focus_ring)
     .on_key_with(on_grid_key);
 
-    col()
+    // The items are built only while the menu is open, on the row it was opened on.
+    let items = match l.menu_row.filter(|_| l.menu.is_open()) {
+        Some(id) => menu(app, cx, id),
+        None => Vec::new(),
+    };
+    let region = col()
         .key("logger-grid-region")
         .w_full()
         .h_full()
         .child(head.shrink(0.0))
         .child(
             col()
-                .key("logger-grid-scroll")
                 .w_full()
                 .grow(1.0)
                 .h(0.0)
-                .scroll_y()
+                .fade_scroll_y(cx, "logger-grid-scroll", ui::Surface::Island)
                 .on_scroll_with(|app: &mut App, act: &mut Act, sc: ScrollState| {
                     let near_end = sc.content.h - (sc.offset.y + sc.viewport.h) < NEAR_END;
+                    let edges = ui::Edges::of(&sc);
+                    let faded = std::mem::replace(&mut app.logger.grid_edges, edges) != edges;
                     if near_end {
                         load_more(app);
-                    } else {
+                    } else if !faded {
                         act.view_unchanged();
                     }
                 })
                 .child(body_list.w_full()),
-        )
+        );
+    ContextMenu::new("logger-menu", region)
+        .items(items)
+        .bind(&l.menu, |app: &mut App| &mut app.logger.menu)
+        .build(cx)
 }
 
 // ---- Detail view -------------------------------------------------------------------------
@@ -1240,62 +1514,24 @@ fn detail_side(app: &App, cx: &Cx, is_request: bool, side_size: Size) -> El<App>
         .align(Align::Center)
         .child(ui::text::body_strong(t, title).shrink(0.0));
 
-    if let Some(r) = l.selected_row() {
-        if is_request {
-            head = head
-                .child(ui::text::data_muted(t, format!("#{}", r.record.id)).shrink(0.0))
-                .child(ui::tag(cx, tool_label(r.record.tool), Tone::Neutral).shrink(0.0));
-        } else if r.record.status_code > 0 {
+    // One compact row: the title, the response's status, and the view.
+    if !is_request && let Some(r) = l.selected_row() {
+        let (words, muted) = status_text(r);
+        let status = if muted || r.record.status_code == 0 {
+            ui::text::data_muted(t, words)
+        } else {
             let tone = match r.record.status_code {
                 500.. => Tone::Danger,
                 400..=499 => Tone::Warning,
                 300..=399 => Tone::Accent,
                 _ => Tone::Success,
             };
-            head =
-                head.child(ui::tag(cx, format!("HTTP {}", r.record.status_code), tone).shrink(0.0));
-        }
+            ui::tag(cx, format!("HTTP {}", r.record.status_code), tone)
+        };
+        head = head.child(status.key("logger-response-status").shrink(0.0));
     }
 
     head = head.child(el().grow(1.0));
-
-    if is_request && let Some(sel_id) = l.selected_id {
-        head = head.child(
-            ui::icon_button(
-                cx,
-                "logger-send-repeater",
-                "Open in Repeater",
-                Builtin::Send,
-            )
-            .on_press(move |app: &mut App, act| open_in_repeater(app, act, sel_id))
-            .build(cx)
-            .shrink(0.0),
-        );
-    }
-
-    if let Some(d) = l.detail.as_ref().filter(|_| l.selected_id.is_some()) {
-        let copy_text = if is_request {
-            d.detail.request_text.clone()
-        } else {
-            d.detail.response_text.clone()
-        };
-        if !copy_text.is_empty() {
-            head = head.child(
-                ui::icon_button(
-                    cx,
-                    &format!("logger-{id_tag}-copy"),
-                    &format!("Copy {id_tag}"),
-                    Builtin::Copy,
-                )
-                .on_press(move |app: &mut App, act| {
-                    act.copy(copy_text.clone());
-                    app.toast(Tone::Neutral, format!("Copied {id_tag}"));
-                })
-                .build(cx)
-                .shrink(0.0),
-            );
-        }
-    }
 
     head = head.child(
         ui::segmented(
@@ -1343,13 +1579,34 @@ fn detail_side(app: &App, cx: &Cx, is_request: bool, side_size: Size) -> El<App>
                 memo: format!("logger-{id_tag}-m"),
             };
             let version = detail::version(l.detail_rev, mode, t);
-            detail::message(t, keys, view, is_request, mode, version)
+            let marks = crate::shell::find::marks(app, Pane::Logger, usize::from(!is_request));
+            detail::message(cx, keys, view, is_request, mode, version, marks)
         }
         _ => detail::empty(
             t,
             &format!("logger-{id_tag}-empty"),
             &format!("Select an exchange to inspect its {id_tag}."),
         ),
+    };
+
+    let (model, get): (_, fn(&mut App) -> &mut ContextMenuModel) = if is_request {
+        (&l.request_menu, |app| &mut app.logger.request_menu)
+    } else {
+        (&l.response_menu, |app| &mut app.logger.response_menu)
+    };
+    let body_el = match shown.map(|d| d.detail.record.id) {
+        Some(id) => {
+            let items = if model.is_open() {
+                menu(app, cx, id)
+            } else {
+                Vec::new()
+            };
+            ContextMenu::new(format!("logger-{id_tag}-menu"), body_el)
+                .items(items)
+                .bind(model, get)
+                .build(cx)
+        }
+        None => body_el,
     };
 
     col()
@@ -1363,60 +1620,83 @@ fn detail_side(app: &App, cx: &Cx, is_request: bool, side_size: Size) -> El<App>
 
 // ---- Root view ---------------------------------------------------------------------------
 
+/// The island header's action: read the log again.
+pub fn header_actions(_: &App, cx: &Cx) -> Vec<El<App>> {
+    vec![
+        ui::chrome_button("logger-refresh", "Refresh logger", Builtin::Refresh)
+            .on_press(|app: &mut App, _| reload(app))
+            .build(cx)
+            .tooltip("Refresh logger"),
+    ]
+}
+
+/// The header's sub-tabs (`panes::subtabs`): this pane has none yet.
+pub fn subtabs(_app: &crate::App) -> Vec<super::SubTab> {
+    Vec::new()
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(_app: &mut crate::App, _index: usize) {}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Logger);
     let compact = app.pane_size(cx, Pane::Logger) == Size::Compact;
 
-    let grid_min = 4.0 * tk.row_h;
     let detail_min = 4.0 * tk.row_h + tk.block;
+    let l = &app.logger;
 
-    let body = if app.logger.rows.is_empty() {
+    // The grid over the exchange, shared 46 to 54 until the divider is dragged; in a compact
+    // pane the request over the response in a scroll.
+    let body = if l.rows.is_empty() {
         grid_region(app, cx, width).w_full().grow(1.0).h(0.0)
     } else {
-        let side_size = Size::of(if compact { width } else { width / 2.0 });
-        let req = detail_side(app, cx, true, side_size);
-        let res = detail_side(app, cx, false, side_size);
+        let split = ui::split(
+            "logger-split",
+            "Resize log and detail",
+            &l.split_ratio,
+            (width, app.below_toolbar(cx, Pane::Logger)),
+        )
+        .axis(ui::Axis::Vertical)
+        .bounds(0.2, 0.8);
+        let sides = ui::split(
+            "logger-sides",
+            "Resize request and response",
+            &l.side_ratio,
+            split.layout().second,
+        )
+        .bounds(0.25, 0.75);
+        let at = sides.layout();
+        let size_of = |w: f32| Size::of(if compact { width } else { w });
+        let req = detail_side(app, cx, true, size_of(at.first.0));
+        let res = detail_side(app, cx, false, size_of(at.second.0));
         let exchange = if compact {
             col()
-                .scroll_y()
+                .fade_scroll_y(cx, "logger-exchange-scroll", ui::Surface::Island)
                 .child(req.h(detail_min).shrink(0.0))
                 .child(ui::divider(t))
                 .child(res.h(detail_min).shrink(0.0))
         } else {
-            row()
-                .child(req.w(0.0).grow(1.0).h_full())
-                .child(ui::vdivider(t))
-                .child(res.w(0.0).grow(1.0).h_full())
+            sides.build(cx, req, res, |app| &mut app.logger.side_ratio)
         };
-        col()
+        split
+            .build(
+                cx,
+                grid_region(app, cx, width),
+                exchange.key("logger-exchange"),
+                |app| &mut app.logger.split_ratio,
+            )
+            .w_full()
             .grow(1.0)
             .h(0.0)
-            .w_full()
-            .child(
-                grid_region(app, cx, width)
-                    .w_full()
-                    .grow(46.0)
-                    .h(0.0)
-                    .min_h(grid_min),
-            )
-            .child(ui::divider(t))
-            .child(
-                exchange
-                    .key("logger-exchange")
-                    .w_full()
-                    .grow(54.0)
-                    .h(0.0)
-                    .min_h(detail_min),
-            )
     };
 
     col()
         .key("logger-pane")
         .w_full()
         .h_full()
-        .child(toolbars(app, cx, width))
+        .child(toolbar(app, cx, width))
         .child(ui::divider(t))
         .child(body)
 }
@@ -1490,6 +1770,38 @@ mod tests {
         assert_eq!(filter.tools, vec![TrafficTool::Scanner]);
         assert_eq!(filter.search.as_ref().unwrap().term, "admin");
         assert_eq!(filter.expression.as_deref(), Some("status >= 400"));
+    }
+
+    #[test]
+    fn a_highlight_settles_while_the_tail_is_paused() {
+        let mut l = State {
+            loaded: true,
+            live: false,
+            ..State::default()
+        };
+        l.want_tail = true;
+        assert_eq!(next_step(&l), Step::Idle);
+        l.want_settle.insert(7);
+        assert_eq!(next_step(&l), Step::Settle);
+        l.want_settle.clear();
+        l.live = true;
+        assert_eq!(next_step(&l), Step::Tail);
+    }
+
+    #[test]
+    fn the_filter_panel_reaches_the_query_and_the_count() {
+        let mut l = State::default();
+        assert_eq!(l.filters_on(), 0);
+        toggle_in(&mut l.status_classes, 5);
+        toggle_in(&mut l.methods, "POST".to_string());
+        l.in_scope_only = true;
+        let q = l.query();
+        assert_eq!(q.status_classes, vec![5]);
+        assert_eq!(q.methods, vec!["POST".to_string()]);
+        assert_eq!(l.filters_on(), 3);
+        toggle_in(&mut l.status_classes, 5);
+        assert!(l.query().status_classes.is_empty());
+        assert_eq!(l.filters_on(), 2);
     }
 
     #[test]

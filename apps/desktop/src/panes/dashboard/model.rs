@@ -35,35 +35,163 @@ impl DashboardTab {
     pub const fn label(self) -> &'static str {
         match self {
             DashboardTab::Overview => "Overview",
-            DashboardTab::Logs => "Logs & Telemetry",
-            DashboardTab::Goals => "Goals & RSI Lessons",
+            DashboardTab::Logs => "Logs",
+            DashboardTab::Goals => "Goals and lessons",
         }
     }
 }
 
-/// Sub-views inside the Logs & Telemetry tab.
+/// The streams the log table merges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LogsSubView {
+pub enum LogStream {
     #[default]
     Telemetry,
     Audits,
     Events,
 }
 
-impl LogsSubView {
-    pub const ALL: [LogsSubView; 3] = [
-        LogsSubView::Telemetry,
-        LogsSubView::Audits,
-        LogsSubView::Events,
-    ];
+impl LogStream {
+    pub const ALL: [LogStream; 3] = [LogStream::Telemetry, LogStream::Audits, LogStream::Events];
 
     pub const fn label(self) -> &'static str {
         match self {
-            LogsSubView::Telemetry => "LLM Telemetry",
-            LogsSubView::Audits => "Command Audits",
-            LogsSubView::Events => "Event Bus",
+            LogStream::Telemetry => "LLM turns",
+            LogStream::Audits => "Command audits",
+            LogStream::Events => "Events",
         }
     }
+
+    const fn index(self) -> usize {
+        match self {
+            LogStream::Telemetry => 0,
+            LogStream::Audits => 1,
+            LogStream::Events => 2,
+        }
+    }
+}
+
+/// How much a log line asks for attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+impl LogLevel {
+    pub const ALL: [LogLevel; 3] = [LogLevel::Info, LogLevel::Warning, LogLevel::Error];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            LogLevel::Info => "Info",
+            LogLevel::Warning => "Warning",
+            LogLevel::Error => "Error",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            LogLevel::Info => 0,
+            LogLevel::Warning => 1,
+            LogLevel::Error => 2,
+        }
+    }
+}
+
+/// A command audit's level by its risk score: 75 and up is an error, 40 and up a warning.
+pub const fn audit_level(risk_score: u8) -> LogLevel {
+    if risk_score >= 75 {
+        LogLevel::Error
+    } else if risk_score >= 40 {
+        LogLevel::Warning
+    } else {
+        LogLevel::Info
+    }
+}
+
+/// An event's level: failures and blocked or leaked secrets are errors, pauses for a person
+/// and baseline changes warnings.
+pub const fn event_level(kind: EventKind) -> LogLevel {
+    match kind {
+        EventKind::TrafficExchangeFailed
+        | EventKind::SecretLeakDetected
+        | EventKind::SecretBindingBlocked
+        | EventKind::HoneytokenTriggered => LogLevel::Error,
+        EventKind::ApprovalRequested
+        | EventKind::WorkflowPausedForApproval
+        | EventKind::BaselineDeltaDetected
+        | EventKind::TrafficInterceptPaused => LogLevel::Warning,
+        _ => LogLevel::Info,
+    }
+}
+
+/// One line of the merged log table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogEntry {
+    /// Unique across streams: `turn-12`, `audit-3`, `event-40`.
+    pub id: String,
+    pub stream: LogStream,
+    pub level: LogLevel,
+    pub at_ms: i64,
+    /// Who or what wrote it: the model, the actor.
+    pub source: String,
+    pub summary: String,
+}
+
+/// The lines of the three streams that hold `query` and whose stream and level are shown,
+/// newest first.
+pub fn log_entries(
+    turns: &[LlmTurnRecord],
+    audits: &[CommandAuditRecord],
+    events: &[WorkspaceEvent],
+    query: &str,
+    streams: &[bool; 3],
+    levels: &[bool; 3],
+) -> Vec<LogEntry> {
+    let mut out = Vec::new();
+    if streams[LogStream::Telemetry.index()] {
+        out.extend(
+            filter_telemetry(turns, query)
+                .into_iter()
+                .map(|t| LogEntry {
+                    id: format!("turn-{}", t.id),
+                    stream: LogStream::Telemetry,
+                    level: LogLevel::Info,
+                    at_ms: t.timestamp_ms,
+                    source: format!("{}/{}", t.provider, t.model),
+                    summary: format!(
+                        "Turn {} of {}: {} in, {} out",
+                        t.turn_index + 1,
+                        t.session_id,
+                        format_tokens(t.prompt_tokens),
+                        format_tokens(t.completion_tokens)
+                    ),
+                }),
+        );
+    }
+    if streams[LogStream::Audits.index()] {
+        out.extend(filter_audits(audits, query).into_iter().map(|a| LogEntry {
+            id: format!("audit-{}", a.id),
+            stream: LogStream::Audits,
+            level: audit_level(a.risk_score),
+            at_ms: a.timestamp_ms,
+            source: a.actor.clone(),
+            summary: a.command.clone(),
+        }));
+    }
+    if streams[LogStream::Events.index()] {
+        out.extend(filter_events(events, query).into_iter().map(|e| LogEntry {
+            id: format!("event-{}", e.id),
+            stream: LogStream::Events,
+            level: event_level(e.kind),
+            at_ms: i64::try_from(e.timestamp_ms).unwrap_or(i64::MAX),
+            source: actor_label(e.actor).to_string(),
+            summary: e.summary.clone(),
+        }));
+    }
+    out.retain(|e| levels[e.level.index()]);
+    out.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
+    out
 }
 
 /// RSI lesson injection modes (`off`, `shadow`, `inject`).
@@ -557,4 +685,25 @@ pub fn save_staged_lessons_kv(
     store
         .set_kv(STAGED_LESSONS_KV_KEY, &json, now_ms)
         .map_err(|e| format!("write staged lessons KV: {e}"))
+}
+
+/// `ms` since the epoch as a UTC date and time to the minute: `2026-12-14 09:05`.
+pub fn utc_stamp(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60
+    )
 }

@@ -17,9 +17,10 @@ use penta_core::WorkspaceStore;
 use penta_policy::PolicyDecision;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
-use weft::kit::{Banner, Textarea, Tone};
-use weft::{Align, Builtin, Cx, El, Proxy, col, el, row, wrap_row};
+use weft::kit::Tone;
+use weft::{Align, Builtin, Cx, El, Justify, Proxy, col, el, row, wrap_row};
 
+use super::chat;
 use super::settings::{
     AcpAgentConfig, DetectedAgent, agent_env, load_settings, remember_agent_model,
     resolve_agent_command, save_settings,
@@ -27,7 +28,7 @@ use super::settings::{
 use crate::App;
 use crate::backend::approval_gate::{audit, gate_agent_command, gate_tool_call, tool_call_subject};
 use crate::host::Host;
-use crate::ui::{self, Kind, Size, Tokens, color, space, text};
+use crate::ui::{self, FadeScroll, Kind, Tokens, space, text};
 
 const MAX_ACP_ITEMS: usize = 400;
 const MAX_ACP_TEXT: usize = 64 * 1024;
@@ -247,6 +248,9 @@ pub struct AcpState {
     pub probe_result: Option<String>,
     pub generation: u64,
     pub next_item_id: u64,
+    pub md: chat::MdCache,
+    /// A message to send as soon as the session being started is ready (Retry with no session).
+    pub queued: Option<String>,
 }
 
 impl Default for AcpState {
@@ -267,6 +271,8 @@ impl Default for AcpState {
             probe_result: None,
             generation: 0,
             next_item_id: 1,
+            md: chat::MdCache::default(),
+            queued: None,
         }
     }
 }
@@ -892,9 +898,13 @@ pub fn start_session(app: &mut App) {
                 app.agent.acp.session = Some(view);
                 app.agent.acp.status = BridgeStatus::Ready;
                 app.toast(Tone::Success, format!("ACP session started ({label})."));
+                if let Some(words) = app.agent.acp.queued.take() {
+                    send_text(app, words);
+                }
             }
             Err(err) => {
                 app.agent.acp.status = BridgeStatus::Idle;
+                app.agent.acp.queued = None;
                 app.toast(Tone::Danger, err);
             }
         },
@@ -986,23 +996,31 @@ pub fn probe_agent(app: &mut App) {
 }
 
 pub fn send_prompt(app: &mut App) {
-    let prompt = app.agent.acp.prompt_text.trim().to_string();
+    let prompt = app.agent.acp.prompt_text.clone();
+    if send_text(app, prompt) {
+        app.agent.acp.prompt_text.clear();
+    }
+}
+
+/// Sends `prompt` in the running session, whatever the composer holds. False when nothing
+/// was sent.
+fn send_text(app: &mut App, prompt: String) -> bool {
+    let prompt = prompt.trim().to_string();
     if prompt.is_empty()
         || matches!(
             app.agent.acp.status,
             BridgeStatus::Starting | BridgeStatus::Running
         )
     {
-        return;
+        return false;
     }
     if app.agent.acp.session.is_none() {
         app.toast(
             Tone::Warning,
             "Start an ACP session before sending a prompt.",
         );
-        return;
+        return false;
     }
-    app.agent.acp.prompt_text.clear();
     let id = app.agent.acp.next_id();
     app.agent.acp.items.push(AcpItem::User {
         id,
@@ -1042,6 +1060,7 @@ pub fn send_prompt(app: &mut App) {
             }
         },
     );
+    true
 }
 
 pub fn cancel_turn(app: &mut App) {
@@ -1148,28 +1167,132 @@ pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>)
 
 // ---- View ---------------------------------------------------------------------------------
 
-pub fn view(app: &App, cx: &Cx, _size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// Example prompts the empty chat offers.
+const EXAMPLE_PROMPTS: [&str; 3] = [
+    "List the in-scope hosts and the endpoints History has seen for each.",
+    "Search History for requests that carry an object id and check them for IDOR between the two roles.",
+    "Review the open findings and propose a proof-of-concept request for each.",
+];
+
+fn fill_prompt(app: &mut App, words: String) {
+    app.agent.acp.prompt_text = words;
+}
+
+/// After an error: send the last message again, starting the session first when it is gone
+/// (the message goes once it is ready). The composer is left as it is.
+fn retry(app: &mut App) {
+    let Some(words) = last_user_text(&app.agent.acp.items) else {
+        if app.agent.acp.session.is_none() {
+            start_session(app);
+        }
+        return;
+    };
+    if app.agent.acp.session.is_none() {
+        app.agent.acp.queued = Some(words);
+        start_session(app);
+    } else {
+        send_text(app, words);
+    }
+}
+
+/// The newest message the operator sent: what Retry sends again.
+fn last_user_text(items: &[AcpItem]) -> Option<String> {
+    items.iter().rev().find_map(|i| match i {
+        AcpItem::User { text, .. } => Some(text.clone()),
+        _ => None,
+    })
+}
+
+/// A new conversation: the transcript is cleared and, when a session runs, it is replaced by
+/// a fresh one (starting a session retires the old agent process), so nothing said before
+/// is remembered.
+fn new_chat(app: &mut App) {
+    let acp = &mut app.agent.acp;
+    acp.items.clear();
+    acp.permissions.clear();
+    acp.queued = None;
+    if acp.session.is_none() {
+        return;
+    }
+    if acp.selected_agent_id.is_empty() {
+        stop_session(app);
+    } else {
+        acp.session = None;
+        start_session(app);
+    }
+}
+
+/// The header actions: start or stop the session, clear the transcript, probe the agent.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let acp = &app.agent.acp;
+    let busy = matches!(acp.status, BridgeStatus::Starting | BridgeStatus::Running);
+    let session = if acp.session.is_some() {
+        ui::chrome_button("agent-acp-stop", "Stop session", Builtin::Stop)
+            .on_press(|app: &mut App, _| stop_session(app))
+            .build(cx)
+            .tooltip("Stop session")
+    } else {
+        ui::chrome_button("agent-acp-start", "Start session", Builtin::Play)
+            .disabled(acp.selected_agent_id.is_empty() || busy)
+            .on_press(|app: &mut App, _| start_session(app))
+            .build(cx)
+            .tooltip("Start session")
+    };
+    vec![
+        session,
+        ui::chrome_button("agent-acp-clear", "New chat", Builtin::SquarePen)
+            .disabled(acp.items.is_empty() || busy)
+            .on_press(|app: &mut App, _| new_chat(app))
+            .build(cx)
+            .tooltip("New chat: a fresh session that remembers nothing from this one"),
+        ui::chrome_button("agent-acp-probe", "Probe agent", Builtin::Zap)
+            .disabled(acp.selected_agent_id.is_empty() || acp.probing || busy)
+            .on_press(|app: &mut App, _| probe_agent(app))
+            .build(cx)
+            .tooltip("Check the agent starts and answers"),
+    ]
+}
+
+fn tool_status(status: &str) -> (&'static str, Tone) {
+    match status {
+        "completed" => ("Done", Tone::Success),
+        "failed" => ("Failed", Tone::Danger),
+        "in_progress" => ("Running", Tone::Accent),
+        _ => ("Pending", Tone::Neutral),
+    }
+}
+
+pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let acp = &app.agent.acp;
     let busy = matches!(acp.status, BridgeStatus::Starting | BridgeStatus::Running);
     let connected = acp.session.is_some();
 
+    let body = if acp.agents.is_empty() {
+        detected_agents(cx, width, acp)
+    } else if acp.items.is_empty() && !busy && acp.permissions.is_empty() {
+        chat::empty_chat(
+            cx,
+            "agent-acp-empty",
+            width,
+            if connected {
+                "What should the agent look at?"
+            } else {
+                "Start a session, then ask the agent to test something."
+            },
+            &EXAMPLE_PROMPTS,
+            fill_prompt,
+        )
+    } else {
+        chat::transcript(cx, "agent-acp-transcript", width, turns(app, cx, width))
+    };
+
     let agent_names: Vec<String> = acp.agents.iter().map(|a| a.name.clone()).collect();
     let agent_ids: Vec<String> = acp.agents.iter().map(|a| a.id.clone()).collect();
     let selected_idx = agent_ids.iter().position(|id| id == &acp.selected_agent_id);
-
-    let mut controls = wrap_row()
-        .key("agent-acp-controls")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
-        .gap(tk.gap)
-        .align(Align::Center);
-
+    let mut controls = Vec::new();
     if !agent_names.is_empty() {
-        controls = controls.child(
-            ui::select("agent-acp-agent-select", "ACP agent")
+        controls.push(
+            ui::select("agent-acp-agent-select", "Agent")
                 .options(agent_names)
                 .selected(selected_idx)
                 .open(acp.agent_select_open)
@@ -1185,35 +1308,6 @@ pub fn view(app: &App, cx: &Cx, _size: Size) -> El<App> {
                 .build(cx),
         );
     }
-
-    controls = controls
-        .child(ui::tag(cx, acp.status.label(), acp.status.tone()))
-        .child(if connected {
-            ui::button(cx, "agent-acp-stop", "Stop Session", Kind::Danger)
-                .on_press(|app: &mut App, _| stop_session(app))
-                .build(cx)
-        } else {
-            ui::button(cx, "agent-acp-start", "Start Session", Kind::Quiet)
-                .disabled(acp.selected_agent_id.is_empty() || busy)
-                .on_press(|app: &mut App, _| start_session(app))
-                .build(cx)
-        })
-        .child(
-            ui::button(cx, "agent-acp-probe", "Probe", Kind::Ghost)
-                .disabled(acp.selected_agent_id.is_empty() || acp.probing || busy)
-                .on_press(|app: &mut App, _| probe_agent(app))
-                .build(cx),
-        );
-
-    if let Some(sess) = &acp.session {
-        let sess_info = format!("{} · {}", sess.agent_id, sess.session_id);
-        controls = controls.child(
-            text::caption(t, sess_info.clone())
-                .tooltip(sess_info)
-                .min_w(0.0),
-        );
-    }
-
     if let Some(sess) = &acp.session
         && !sess.models.is_empty()
     {
@@ -1223,7 +1317,7 @@ pub fn view(app: &App, cx: &Cx, _size: Size) -> El<App> {
             .current_model
             .as_deref()
             .and_then(|cur| model_ids.iter().position(|id| id == cur));
-        controls = controls.child(
+        controls.push(
             ui::select("agent-acp-model-select", "Model")
                 .options(model_labels)
                 .selected(model_idx)
@@ -1237,203 +1331,266 @@ pub fn view(app: &App, cx: &Cx, _size: Size) -> El<App> {
                 .build(cx),
         );
     }
+    let state = match (&acp.probe_result, acp.status) {
+        (Some(probe), BridgeStatus::Idle) => probe.clone(),
+        _ => acp.status.label().to_string(),
+    };
+    controls.push(
+        text::caption(cx.theme(), state.clone())
+            .max_lines(1)
+            .tooltip(state)
+            .min_w(0.0)
+            .shrink(1.0),
+    );
 
-    if !acp.items.is_empty() {
-        controls = controls.child(
-            ui::button(cx, "agent-acp-clear", "Clear transcript", Kind::Ghost)
-                .disabled(busy)
-                .on_press(|app: &mut App, _| app.agent.acp.items.clear())
-                .build(cx),
-        );
-    }
+    let action = if acp.status == BridgeStatus::Running {
+        chat::stop_button(cx, "agent-acp-cancel", cancel_turn)
+    } else if !connected && !acp.agents.is_empty() {
+        ui::button(
+            cx,
+            "agent-acp-composer-start",
+            "Start session",
+            Kind::Primary,
+        )
+        .icon(Builtin::Play)
+        .disabled(acp.selected_agent_id.is_empty() || busy)
+        .on_press(|app: &mut App, _| start_session(app))
+        .build(cx)
+    } else {
+        chat::send_button(
+            cx,
+            "agent-acp-send",
+            connected && !busy && !acp.prompt_text.trim().is_empty(),
+            send_prompt,
+        )
+    };
 
-    let mut root = col()
+    let composer = chat::composer(
+        cx,
+        width,
+        chat::Composer {
+            key: "agent-acp-prompt",
+            label: "Message the ACP agent",
+            value: acp.prompt_text.clone(),
+            placeholder: "Ask the agent to run scoped checks. Every tool call is gated by scope and approval rules.",
+            on_change: |app, v| app.agent.acp.prompt_text = v,
+            on_send: send_prompt,
+            controls,
+            action,
+            chips: None,
+        },
+    );
+
+    let out = col()
         .key("agent-acp-root")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(controls)
-        .child(ui::divider(t));
-
-    if let Some(probe) = &acp.probe_result {
-        let tone = if probe.starts_with("Probe failed:") {
-            Tone::Danger
-        } else {
-            Tone::Success
-        };
-        root = root.child(
-            el().w_full()
-                .shrink(0.0)
-                .pad_xy(tk.inset, space::SM)
-                .child(Banner::new("agent-acp-probe-banner", tone, probe.as_str()).build(cx)),
-        );
-    }
-
-    // Pending ACP Permission Gate cards
-    if let Some(perm) = acp.permissions.first() {
-        root = root
-            .child(permission_gate_view(cx, perm))
-            .child(ui::divider(t));
-    }
-
-    // Main body: transcript or empty / detected agents helper
-    let body = if acp.agents.is_empty() {
-        let mut detected_col = col()
-            .key("agent-acp-detected")
-            .w_full()
-            .pad_xy(tk.inset, tk.block)
-            .gap(space::SM)
-            .child(text::title(t, "No ACP agent configured"))
-            .child(
-                text::body(
-                    t,
-                    "Add a detected local ACP agent below (omp, Claude Code, Codex, Copilot, Gemini) or configure one in Settings.",
-                )
-                .color(t.colors.text_muted),
-            );
-        for d in &acp.detected {
-            let preset = d.preset;
-            let status = match (&d.command, &d.path) {
-                (Some(cmd), Some(path)) => format!("{cmd} ({path})"),
-                (Some(cmd), None) => cmd.clone(),
-                (None, _) => d.install_hint.to_string(),
-            };
-            detected_col = detected_col.child(
-                row()
-                    .key(format!("agent-acp-detected-{preset}"))
-                    .w_full()
-                    .pad_xy(space::MD, space::SM)
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .radius(tk.radius.control)
-                    .fill(color::well(t))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(space::XXS)
-                            .child(text::body_strong(t, d.name))
-                            .child(text::caption(t, status.clone()).tooltip(status).min_w(0.0)),
-                    )
-                    .child(
-                        ui::button(
-                            cx,
-                            &format!("agent-acp-add-{preset}"),
-                            if d.command.is_some() {
-                                "Add"
-                            } else {
-                                "Install info"
-                            },
-                            Kind::Quiet,
-                        )
-                        .on_press(move |app: &mut App, _| add_detected_agent(app, preset))
-                        .build(cx),
-                    ),
-            );
-        }
-        col()
-            .key("agent-acp-detected-scroll")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .scroll_y()
-            .child(detected_col)
-    } else if acp.items.is_empty() && !busy {
-        ui::empty_state(
-            cx,
-            "agent-acp-empty",
-            "ACP Bridge",
-            Some(
-                "Start a session with your local ACP agent (omp, Claude Code, Codex, Copilot, Gemini). Every tool call is gated by workspace scope and approval rules.",
-            ),
-            (!connected).then(|| {
-                ui::button(cx, "agent-acp-empty-start", "Start Session", Kind::Quiet)
-                    .on_press(|app: &mut App, _| start_session(app))
-                    .build(cx)
-            }),
-        )
-    } else {
-        let mut feed = col()
-            .key("agent-acp-feed")
-            .w_full()
-            .pad_xy(tk.inset, tk.block)
-            .gap(space::SM);
-        for item in &acp.items {
-            feed = feed.child(acp_item_view(cx, item));
-        }
-        if busy {
-            feed = feed.child(
-                Banner::new(
-                    "agent-acp-busy",
-                    Tone::Accent,
-                    if acp.status == BridgeStatus::Starting {
-                        "Starting ACP agent session…"
-                    } else if !acp.permissions.is_empty() {
-                        "Waiting for permission approval…"
-                    } else {
-                        "Agent is working…"
-                    },
-                )
-                .build(cx),
-            );
-        }
-        col()
-            .key("agent-acp-transcript-scroll")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .scroll_y()
-            .child(feed)
-    };
-
-    let composer = col()
-        .key("agent-acp-composer")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM)
-        .child(
-            Textarea::new(
-                "agent-acp-prompt",
-                "ACP agent prompt",
-                acp.prompt_text.clone(),
-            )
-            .placeholder(if connected {
-                "Ask the ACP agent to run scoped checks…"
-            } else {
-                "Start a session above, then send a prompt…"
-            })
-            .min_height(tk.control_h * 2.5)
-            .on_change(|app: &mut App, _, v| app.agent.acp.prompt_text = v)
-            .build(cx),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(text::caption(t, "Scope & approval-rule gated"))
-                .child(el().grow(1.0))
-                .children((acp.status == BridgeStatus::Running).then(|| {
-                    ui::button(cx, "agent-acp-cancel", "Cancel", Kind::Danger)
-                        .on_press(|app: &mut App, _| cancel_turn(app))
-                        .build(cx)
-                }))
-                .child(
-                    ui::button(cx, "agent-acp-send", "Send", Kind::Primary)
-                        .disabled(!connected || busy || acp.prompt_text.trim().is_empty())
-                        .on_press(|app: &mut App, _| send_prompt(app))
-                        .build(cx),
-                ),
-        );
-
-    root.child(body).child(ui::divider(t)).child(composer)
+        .child(body)
+        .child(composer);
+    acp.md.sweep();
+    out
 }
 
-fn permission_gate_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
+/// No agent is set up: the agents found on this machine, each with Add.
+fn detected_agents(cx: &Cx, width: f32, acp: &AcpState) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
+    let mut rows = col().key("agent-acp-detected").w_full().gap(space::SM);
+    for d in &acp.detected {
+        let preset = d.preset;
+        let status = match (&d.command, &d.path) {
+            (Some(cmd), Some(path)) => format!("{cmd} ({path})"),
+            (Some(cmd), None) => cmd.clone(),
+            (None, _) => d.install_hint.to_string(),
+        };
+        rows = rows.child(
+            row()
+                .key(format!("agent-acp-detected-{preset}"))
+                .w_full()
+                .min_h(tk.row_h)
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(space::XXS)
+                        .child(text::body_strong(t, d.name))
+                        .child(
+                            text::caption(t, status.clone())
+                                .max_lines(1)
+                                .tooltip(status)
+                                .min_w(0.0),
+                        ),
+                )
+                .child(
+                    ui::button(
+                        cx,
+                        &format!("agent-acp-add-{preset}"),
+                        if d.command.is_some() {
+                            "Add"
+                        } else {
+                            "How to install"
+                        },
+                        Kind::Quiet,
+                    )
+                    .on_press(move |app: &mut App, _| add_detected_agent(app, preset))
+                    .build(cx),
+                ),
+        );
+    }
+    col()
+        .key("agent-acp-setup")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "agent-acp-setup-scroll", ui::Surface::Island)
+        .pad_xy(chat::side_pad(cx, width), tk.block)
+        .justify(Justify::Center)
+        .gap(tk.block)
+        .child(text::title(t, "Add an ACP agent to talk to"))
+        .child(
+            text::body(
+                t,
+                "These agents were looked for on this machine. Add one here or in Settings.",
+            )
+            .color(t.colors.text_muted),
+        )
+        .child(rows)
+}
 
+fn turns(app: &App, cx: &Cx, width: f32) -> Vec<El<App>> {
+    let acp = &app.agent.acp;
+    let busy = matches!(acp.status, BridgeStatus::Starting | BridgeStatus::Running);
+    let last = acp.items.len().saturating_sub(1);
+    let mut out = Vec::new();
+    for (idx, item) in acp.items.iter().enumerate() {
+        match item {
+            AcpItem::User { id, text: words } => out.push(chat::user_turn(
+                cx,
+                &format!("agent-acp-item-{id}"),
+                width,
+                words,
+                Vec::new(),
+            )),
+            AcpItem::Agent { id, text: words } => {
+                out.push(chat::assistant_turn(
+                    cx,
+                    &acp.md,
+                    &format!("agent-acp-item-{id}"),
+                    words,
+                ));
+                let reply_ends = !matches!(acp.items.get(idx + 1), Some(AcpItem::Agent { .. }));
+                if reply_ends && (!busy || idx < last) {
+                    out.push(chat::copy_reply(cx, &format!("agent-acp-copy-{id}"), words));
+                }
+            }
+            AcpItem::Thought { id, text: words } => out.push(chat::tool_row(
+                app,
+                cx,
+                chat::ToolRow {
+                    key: format!("agent-acp-item-{id}"),
+                    name: "Thinking",
+                    target: words.lines().next().unwrap_or_default().to_string(),
+                    status: "",
+                    tone: Tone::Neutral,
+                    details: vec![("Thought", words.clone())],
+                },
+            )),
+            AcpItem::Tool {
+                id,
+                title,
+                tool_kind,
+                status,
+            } => {
+                let (words, tone) = tool_status(status);
+                out.push(chat::tool_row(
+                    app,
+                    cx,
+                    chat::ToolRow {
+                        key: format!("agent-acp-item-{id}"),
+                        name: tool_kind,
+                        target: title.clone(),
+                        status: words,
+                        tone,
+                        details: Vec::new(),
+                    },
+                ));
+            }
+            AcpItem::Plan { id, entries } => out.push(plan_view(cx, id, entries)),
+            AcpItem::Notice {
+                id,
+                text: msg,
+                is_error,
+            } => {
+                let key = format!("agent-acp-item-{id}");
+                if *is_error {
+                    let retry = (idx == last && !busy)
+                        .then(|| chat::retry_button(cx, "agent-acp-retry", retry));
+                    out.push(chat::error_turn(cx, &key, msg, retry));
+                } else {
+                    out.push(chat::notice(cx, &key, msg));
+                }
+            }
+        }
+    }
+    for perm in &acp.permissions {
+        out.push(permission_view(cx, perm));
+    }
+    if busy && acp.permissions.is_empty() {
+        let words = if acp.status == BridgeStatus::Starting {
+            "Starting the agent…"
+        } else {
+            "Working…"
+        };
+        out.push(chat::status_line(cx, "agent-acp-busy", words));
+    }
+    out
+}
+
+/// The agent's plan: each step, ticked when done.
+fn plan_view(cx: &Cx, id: &str, entries: &[AcpPlanEntry]) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mut list = col()
+        .key(format!("agent-acp-item-{id}"))
+        .w_full()
+        .gap(space::XS)
+        .child(text::caption(t, "Plan"));
+    for entry in entries {
+        let done = entry.status == "completed";
+        list = list.child(
+            row()
+                .w_full()
+                .gap(space::SM)
+                .align(Align::Start)
+                .child(
+                    weft::icon(if done {
+                        Builtin::CircleCheck
+                    } else {
+                        Builtin::Circle
+                    })
+                    .size(tk.icon)
+                    .color(if done {
+                        t.colors.success
+                    } else {
+                        t.colors.text_muted
+                    })
+                    .el()
+                    .shrink(0.0),
+                )
+                .child(text::body(t, entry.content.clone()).grow(1.0).min_w(0.0)),
+        );
+    }
+    list
+}
+
+/// A tool call the agent asks to run, inline in the transcript: what it is, why it was held,
+/// and the agent's own options, with Deny.
+fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
     let mut actions = wrap_row().w_full().gap(tk.gap).align(Align::Center);
     for (idx, opt) in perm.options.iter().enumerate() {
         let key = perm.key.clone();
@@ -1453,159 +1610,55 @@ fn permission_gate_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
     }
     let cancel_key = perm.key.clone();
     actions = actions.child(
-        ui::button(cx, "agent-acp-perm-cancel", "Deny / Cancel", Kind::Ghost)
+        ui::button(cx, "agent-acp-perm-cancel", "Deny", Kind::Ghost)
             .on_press(move |app: &mut App, _| respond_permission(app, cancel_key.clone(), None))
             .build(cx),
     );
-
-    let mut card = col()
+    let mut block = col()
         .key("agent-acp-permission-gate")
         .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.block)
         .gap(space::SM)
-        .fill(color::well(t))
         .child(
             row()
                 .w_full()
-                .gap(tk.gap)
+                .h(tk.control_h)
+                .gap(space::SM)
                 .align(Align::Center)
-                .child(ui::tag(cx, "Permission Gate", Tone::Warning))
-                .child(ui::tag(cx, perm.tool_kind.clone(), Tone::Neutral))
                 .child(
-                    text::body_strong(t, perm.title.clone())
+                    weft::icon(Builtin::Shield)
+                        .size(tk.icon)
+                        .color(t.colors.warning)
+                        .el()
+                        .shrink(0.0),
+                )
+                .child(text::data(t, perm.tool_kind.clone()).shrink(0.0))
+                .child(
+                    text::caption(t, perm.title.clone())
+                        .max_lines(1)
                         .tooltip(perm.title.clone())
                         .min_w(0.0)
-                        .grow(1.0),
+                        .shrink(1.0),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text::caption(t, "Needs approval")
+                        .color(t.colors.warning)
+                        .shrink(0.0),
                 ),
         )
         .child(text::body(t, perm.reason.clone()));
-
     if let Some(cmd) = &perm.command {
-        card = card.child(text::data(t, cmd.clone()).tooltip(cmd.clone()).min_w(0.0));
+        block = block.child(
+            ui::code_view(
+                format!("agent-acp-perm-cmd-{}", perm.key),
+                cmd.clone(),
+                ui::text_version(cmd),
+            )
+            .max_height(160.0)
+            .build(cx),
+        );
     }
-
-    card.child(actions)
-}
-
-fn acp_item_view(cx: &Cx, item: &AcpItem) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-
-    match item {
-        AcpItem::User { id, text: body } => col()
-            .key(format!("agent-acp-item-{id}"))
-            .w_full()
-            .shrink(0.0)
-            .gap(space::XS)
-            .child(text::body_strong(t, "Operator"))
-            .child(text::body(t, body.clone()))
-            .child(ui::divider(t)),
-        AcpItem::Agent { id, text: body } => {
-            let copy_body = body.clone();
-            col()
-                .key(format!("agent-acp-item-{id}"))
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(space::MD, space::SM)
-                .gap(space::XS)
-                .radius(tk.radius.control)
-                .fill(color::well(t))
-                .child(
-                    row()
-                        .w_full()
-                        .align(Align::Center)
-                        .child(text::body_strong(t, "ACP Agent"))
-                        .child(el().grow(1.0))
-                        .child(
-                            ui::icon_button(
-                                cx,
-                                &format!("agent-acp-copy-{id}"),
-                                "Copy response",
-                                Builtin::Copy,
-                            )
-                            .on_press(move |app: &mut App, act| {
-                                act.copy(copy_body.clone());
-                                app.toast(Tone::Success, "Copied response.");
-                            })
-                            .build(cx),
-                        ),
-                )
-                .child(text::body(t, body.clone()))
-        }
-        AcpItem::Thought { id, text: body } => col()
-            .key(format!("agent-acp-item-{id}"))
-            .w_full()
-            .shrink(0.0)
-            .pad_xy(space::MD, space::XS)
-            .child(text::caption(t, "Thought"))
-            .child(text::body(t, body.clone()).color(t.colors.text_muted)),
-        AcpItem::Tool {
-            id,
-            title,
-            tool_kind,
-            status,
-        } => {
-            let tone = match status.as_str() {
-                "completed" => Tone::Success,
-                "failed" => Tone::Danger,
-                "in_progress" => Tone::Accent,
-                _ => Tone::Neutral,
-            };
-            row()
-                .key(format!("agent-acp-item-{id}"))
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(space::MD, space::SM)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .radius(tk.radius.control)
-                .fill(color::well(t))
-                .child(ui::tag(cx, tool_kind.clone(), Tone::Neutral))
-                .child(
-                    text::body(t, title.clone())
-                        .max_lines(1)
-                        .tooltip(title.clone())
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .child(ui::tag(cx, status.clone(), tone))
-        }
-        AcpItem::Plan { id, entries } => {
-            let mut list = col()
-                .key(format!("agent-acp-item-{id}"))
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(space::MD, space::SM)
-                .gap(space::XS)
-                .radius(tk.radius.control)
-                .fill(color::well(t))
-                .child(text::caption(t, "Plan"));
-            for entry in entries {
-                let prefix = if entry.status == "completed" {
-                    "[done]"
-                } else {
-                    "[ ]"
-                };
-                list = list.child(text::body(t, format!("{prefix} {}", entry.content)));
-            }
-            list
-        }
-        AcpItem::Notice {
-            id,
-            text: msg,
-            is_error,
-        } => Banner::new(
-            format!("agent-acp-item-{id}"),
-            if *is_error {
-                Tone::Danger
-            } else {
-                Tone::Neutral
-            },
-            msg.as_str(),
-        )
-        .build(cx),
-    }
+    block.child(actions)
 }
 
 #[cfg(test)]
@@ -1615,6 +1668,31 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn retry_sends_the_newest_user_message_not_the_composer() {
+        let items = vec![
+            AcpItem::User {
+                id: "1".into(),
+                text: "first".into(),
+            },
+            AcpItem::Agent {
+                id: "2".into(),
+                text: "reply".into(),
+            },
+            AcpItem::User {
+                id: "3".into(),
+                text: "second".into(),
+            },
+            AcpItem::Notice {
+                id: "4".into(),
+                text: "connection lost".into(),
+                is_error: true,
+            },
+        ];
+        assert_eq!(last_user_text(&items).as_deref(), Some("second"));
+        assert_eq!(last_user_text(&items[1..2]), None);
+    }
 
     fn save_rule(store: &WorkspaceStore, id: &str, kind: &str, pattern: &str, action: &str) {
         store

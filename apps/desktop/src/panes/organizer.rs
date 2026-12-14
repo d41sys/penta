@@ -12,22 +12,28 @@ use penta_core::store::{
     OrganizerItem, OrganizerStatus,
 };
 use penta_core::{BlobStore, TrafficTool, WorkspaceStore};
-use weft::kit::{MenuOption, Textarea, Tone};
+use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
-    Act, Align, Builtin, Cursor, Cx, El, Role, SortOrder, TextAlign, Theme, col, el, icon, list,
-    row,
+    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, SortOrder, TextAlign, Theme, col, el,
+    icon, list, row,
 };
 
 use crate::App;
 use crate::host::Host;
 use crate::http_text::parse_request;
+use crate::panes::message::{self, MenuKind, Message};
 use crate::panes::{Pane, repeater};
 use crate::theme;
-use crate::ui::{self, Item, Kind, Size, Tokens, grid, space};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
 
 /// Most items one listing returns (`organizer_cmds.rs`).
 const ORGANIZER_LIST_LIMIT: usize = 5_000;
 const SIDEBAR_W: f32 = 224.0;
+const COLLECTION_PANEL_W: f32 = 320.0;
+const MANUAL_PANEL_W: f32 = 520.0;
+const TOOLBAR: &str = "organizer-toolbar";
+const NEW_BTN: &str = "organizer-new-collection-btn";
+const EDIT_BTN: &str = "organizer-edit-collection-btn";
 
 pub const ALL_STATUSES: [(OrganizerStatus, &str); 5] = [
     (OrganizerStatus::New, "New"),
@@ -566,6 +572,23 @@ enum OpenSelect {
     MoveCollection,
 }
 
+/// The popover panel open, at most one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Panel {
+    Filter,
+    Columns,
+    NewCollection,
+    EditCollection,
+    Manual,
+}
+
+/// What the message menu was opened on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuTarget {
+    Item(i64),
+    Detail,
+}
+
 pub struct State {
     collections: Vec<OrganizerCollection>,
     collection_id: i64,
@@ -580,7 +603,13 @@ pub struct State {
     renaming: Option<String>,
     confirming: Option<ConfirmAction>,
     open_select: Option<OpenSelect>,
-    show_manual_stash: bool,
+    panel: Option<Panel>,
+    /// Table columns turned off in Table settings, by id.
+    hidden_cols: Vec<&'static str>,
+    /// The share of the height the table takes over the detail.
+    split_ratio: ui::SplitState,
+    menu: ContextMenuModel,
+    menu_target: Option<MenuTarget>,
     manual_method: String,
     manual_url: String,
     manual_request: String,
@@ -607,7 +636,11 @@ impl Default for State {
             renaming: None,
             confirming: None,
             open_select: None,
-            show_manual_stash: false,
+            panel: None,
+            hidden_cols: Vec::new(),
+            split_ratio: ui::SplitState::new(0.45),
+            menu: ContextMenuModel::new(),
+            menu_target: None,
             manual_method: "GET".to_string(),
             manual_url: "https://example.com/".to_string(),
             manual_request: "GET / HTTP/1.1\nHost: example.com\n\n".to_string(),
@@ -886,7 +919,7 @@ fn submit_manual_stash(app: &mut App) {
     };
     app.spawn(host.organizer_stash(input), |app, _, result| match result {
         Ok(item) => {
-            app.organizer.show_manual_stash = false;
+            app.organizer.panel = None;
             app.organizer.selected_id = Some(item.id);
             app.toast(Tone::Success, format!("Stashed manual item #{}.", item.id));
             reload_all(app);
@@ -969,64 +1002,177 @@ fn send_to_repeater(app: &mut App, act: &mut Act) {
     repeater::load_request(app, act, &detail.item.url, detail.request_raw, body);
 }
 
-// ---- Sizing helpers ----------------------------------------------------------------------
-
-fn words_w(t: &Theme, words: &str) -> f32 {
-    ui::text_w(Tokens::of(t).text.body.size, words)
+/// What stashing `msg` into the shown collection stores.
+fn stash_input(collection_id: i64, msg: &Message) -> StashInput {
+    let tool = if msg.source.is_empty() {
+        "manual".to_string()
+    } else {
+        msg.source.to_ascii_lowercase()
+    };
+    StashInput {
+        collection_id,
+        tool,
+        method: msg.method.clone(),
+        url: msg.url.clone(),
+        request_raw: msg.request.clone(),
+        response_raw: msg.response.clone(),
+        source_traffic_id: msg.record,
+    }
 }
+
+/// Load `msg` into this tool and show it (`panes::message::send`): it is stashed into the
+/// shown collection and chosen.
+pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
+    app.open_pane(act, Pane::Organizer);
+    let Some(host) = app.host.clone() else { return };
+    let input = stash_input(app.organizer.collection_id, msg);
+    app.spawn(host.organizer_stash(input), |app, _, result| match result {
+        Ok(item) => {
+            app.toast(
+                Tone::Success,
+                format!("Stashed {} {} in Organizer.", item.method, item.url),
+            );
+            app.organizer.selected_id = Some(item.id);
+            reload_all(app);
+        }
+        Err(e) => app.toast(Tone::Danger, format!("Stash failed: {e}")),
+    });
+}
+
+fn set_panel(app: &mut App, panel: Panel, open: bool) {
+    let o = &mut app.organizer;
+    o.panel = open.then_some(panel);
+    o.open_select = None;
+    o.confirming = None;
+    if open && panel == Panel::EditCollection {
+        o.renaming = o.current_collection().map(|c| c.name.clone());
+    }
+}
+
+fn toggle_status(app: &mut App, st: OrganizerStatus) {
+    let o = &mut app.organizer;
+    if let Some(pos) = o.statuses.iter().position(|s| *s == st) {
+        o.statuses.remove(pos);
+    } else {
+        o.statuses.push(st);
+    }
+    reload_items(app);
+}
+
+/// The message of item `id`: read in full when it is the one shown, else what its row knows
+/// (the menu reads a recorded exchange's request when it needs it).
+fn item_message(o: &State, id: i64) -> Option<Message> {
+    if let Some(d) = o.detail.as_ref().filter(|d| d.item.id == id) {
+        return Some(Message::from_organizer(d));
+    }
+    let item = o.items.iter().find(|i| i.id == id)?;
+    let (host, _) = split_item_url(&item.url);
+    Some(Message {
+        method: item.method.clone(),
+        url: item.url.clone(),
+        host,
+        record: item.source_traffic_id,
+        source: "Organizer".to_string(),
+        ..Message::default()
+    })
+}
+
+fn message_menu(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
+    let o = &app.organizer;
+    if !o.menu.is_open() {
+        return Vec::new();
+    }
+    let id = match o.menu_target {
+        Some(MenuTarget::Item(id)) => id,
+        Some(MenuTarget::Detail) => match &o.detail {
+            Some(d) => d.item.id,
+            None => return Vec::new(),
+        },
+        None => return Vec::new(),
+    };
+    let Some(msg) = item_message(o, id) else {
+        return Vec::new();
+    };
+    let has_notes = o
+        .items
+        .iter()
+        .find(|i| i.id == id)
+        .is_some_and(|i| !i.notes.is_empty());
+    let kind = MenuKind::default()
+        .note(
+            if has_notes {
+                "Edit note…"
+            } else {
+                "Add note…"
+            },
+            move |s: &mut App, act| {
+                if s.organizer.selected_id != Some(id) {
+                    select_item(s, id);
+                }
+                act.focus("organizer-notes-input:input");
+            },
+        )
+        .delete("Delete item", move |s: &mut App, _| delete_item(s, id));
+    message::menu(app, cx, &msg, kind)
+}
+
+fn open_menu(app: &mut App, target: MenuTarget, at: weft::Point) {
+    if let MenuTarget::Item(id) = target
+        && app.organizer.selected_id != Some(id)
+    {
+        select_item(app, id);
+    }
+    app.organizer.menu_target = Some(target);
+    app.organizer.menu.open_at(at);
+}
+
+// ---- Sizing helpers ----------------------------------------------------------------------
 
 fn control_w(t: &Theme, words: &str, has_icon: bool) -> f32 {
     let tk = Tokens::of(t);
-    words_w(t, words) + 2.0 * tk.block + if has_icon { tk.icon + tk.gap } else { 0.0 }
+    ui::text_w(tk.text.body.size, words)
+        + 2.0 * tk.block
+        + if has_icon { tk.icon + tk.gap } else { 0.0 }
 }
 
-// ---- Left sidebar ------------------------------------------------------------------------
+// ---- Collections -------------------------------------------------------------------------
 
 fn sidebar_view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let o = &app.organizer;
-    let current = o.current_collection();
-    let is_default = o.collection_id == ORGANIZER_DEFAULT_COLLECTION_ID;
-    let can_add = !o.new_collection_name.trim().is_empty();
 
-    let add_w = control_w(t, "Add", false);
-    let input_w = (SIDEBAR_W - 2.0 * tk.inset - add_w - tk.gap).max(80.0);
+    let new_open = o.panel == Some(Panel::NewCollection);
+    let edit_open = o.panel == Some(Panel::EditCollection);
+    let new_btn = ui::icon_button(cx, NEW_BTN, "New collection", Builtin::Plus)
+        .selected(new_open)
+        .on_press(move |s: &mut App, _| set_panel(s, Panel::NewCollection, !new_open))
+        .build(cx)
+        .tooltip("New collection")
+        .children(new_open.then(|| new_collection_panel(app, cx, NEW_BTN)));
+    let edit_btn = ui::icon_button(cx, EDIT_BTN, "Edit collection", Builtin::Sliders)
+        .selected(edit_open)
+        .disabled(o.current_collection().is_none())
+        .on_press(move |s: &mut App, _| set_panel(s, Panel::EditCollection, !edit_open))
+        .build(cx)
+        .tooltip("Edit collection")
+        .children(edit_open.then(|| edit_collection_panel(app, cx, EDIT_BTN)));
 
-    let create_row = row()
-        .w_full()
-        .shrink(0.0)
-        .h(tk.control_h + 2.0 * space::SM)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::field(
-                cx,
-                "organizer-new-collection",
-                "New collection name",
-                o.new_collection_name.clone(),
-            )
-            .placeholder("New collection")
-            .on_change(|app: &mut App, _, v| app.organizer.new_collection_name = v)
-            .on_submit(|app: &mut App, _| create_collection(app))
-            .build(cx)
-            .w(input_w),
-        )
-        .child(
-            ui::button(cx, "organizer-add-collection", "Add", Kind::Quiet)
-                .disabled(!can_add)
-                .on_press(|app: &mut App, _| create_collection(app))
-                .build(cx)
-                .shrink(0.0),
+    let mut list_col = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
+        cx,
+        "organizer-collections",
+        ui::Surface::Island,
+    );
+    if !o.loaded && app.host.is_some() {
+        list_col = list_col.child(
+            row()
+                .w_full()
+                .h(tk.row_h)
+                .pad_xy(tk.inset, 0.0)
+                .align(Align::Center)
+                .child(ui::text::label(t, "Loading collections…").color(t.colors.text_muted)),
         );
-
-    let mut list_col = col()
-        .key("organizer-collections")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
+    }
     for c in &o.collections {
         let active = c.id == o.collection_id;
         let id = c.id;
@@ -1059,100 +1205,15 @@ fn sidebar_view(app: &App, cx: &Cx) -> El<App> {
                     .min_w(0.0)
                     .grow(1.0),
             )
-            .child(ui::tag(cx, c.item_count.to_string(), Tone::Neutral).shrink(0.0));
+            .child(
+                ui::text::figure(t, c.item_count.to_string())
+                    .color(t.colors.text_muted)
+                    .shrink(0.0),
+            );
         if active {
             item = item.fill(ui::color::selection(t));
         }
         list_col = list_col.child(item);
-    }
-
-    let mut actions_col = col()
-        .key("organizer-col-actions")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.gap);
-    if let Some(cur) = current {
-        if let Some(draft) = &o.renaming {
-            let save_w = control_w(t, "Save", false);
-            let rename_w = (SIDEBAR_W - 2.0 * tk.inset - save_w - tk.gap).max(72.0);
-            actions_col = actions_col.child(
-                row()
-                    .w_full()
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(
-                        ui::field(
-                            cx,
-                            "organizer-rename-input",
-                            "Collection name",
-                            draft.clone(),
-                        )
-                        .placeholder("Name")
-                        .on_change(|app: &mut App, _, v| app.organizer.renaming = Some(v))
-                        .on_submit(|app: &mut App, _| save_rename(app))
-                        .build(cx)
-                        .w(rename_w),
-                    )
-                    .child(
-                        ui::button(cx, "organizer-rename-save", "Save", Kind::Primary)
-                            .disabled(draft.trim().is_empty())
-                            .on_press(|app: &mut App, _| save_rename(app))
-                            .build(cx)
-                            .shrink(0.0),
-                    ),
-            );
-        } else {
-            let cur_name = cur.name.clone();
-            actions_col = actions_col.child(
-                ui::button(cx, "organizer-rename-btn", "Rename", Kind::Quiet)
-                    .on_press(move |app: &mut App, _| {
-                        app.organizer.renaming = Some(cur_name.clone());
-                        app.organizer.confirming = None;
-                    })
-                    .build(cx)
-                    .w_full(),
-            );
-        }
-
-        let clear_label = if o.confirming == Some(ConfirmAction::Clear) {
-            format!("Delete all {} items?", cur.item_count)
-        } else {
-            "Clear collection".to_string()
-        };
-        actions_col = actions_col.child(
-            ui::button(cx, "organizer-clear-col", &clear_label, Kind::Danger)
-                .disabled(cur.item_count == 0)
-                .on_press(|app: &mut App, _| {
-                    if app.organizer.confirming == Some(ConfirmAction::Clear) {
-                        clear_collection(app);
-                    } else {
-                        app.organizer.confirming = Some(ConfirmAction::Clear);
-                    }
-                })
-                .build(cx)
-                .w_full(),
-        );
-
-        if !is_default {
-            let del_label = if o.confirming == Some(ConfirmAction::Delete) {
-                "Confirm delete"
-            } else {
-                "Delete collection"
-            };
-            actions_col = actions_col.child(
-                ui::button(cx, "organizer-delete-col", del_label, Kind::Danger)
-                    .on_press(|app: &mut App, _| {
-                        if app.organizer.confirming == Some(ConfirmAction::Delete) {
-                            delete_collection(app);
-                        } else {
-                            app.organizer.confirming = Some(ConfirmAction::Delete);
-                        }
-                    })
-                    .build(cx)
-                    .w_full(),
-            );
-        }
     }
 
     col()
@@ -1160,79 +1221,145 @@ fn sidebar_view(app: &App, cx: &Cx) -> El<App> {
         .w(SIDEBAR_W)
         .shrink(0.0)
         .h_full()
-        .child(create_row)
-        .child(ui::divider(t))
+        .child(ui::section_header(
+            cx,
+            "organizer-collections-head",
+            "Collections",
+            [new_btn, edit_btn],
+        ))
         .child(list_col)
-        .child(ui::divider(t))
-        .child(actions_col)
 }
 
-fn compact_collection_bar(app: &App, cx: &Cx, width: f32) -> El<App> {
+fn new_collection_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
+    let o = &app.organizer;
+    let can_add = !o.new_collection_name.trim().is_empty();
+    ui::popover_panel("organizer-new-panel", anchor, "New collection")
+        .width(COLLECTION_PANEL_W)
+        .child(form::field(
+            cx,
+            "organizer-new-collection-field",
+            "Name",
+            ui::field(
+                cx,
+                "organizer-new-collection",
+                "New collection name",
+                o.new_collection_name.clone(),
+            )
+            .placeholder("IDOR triage")
+            .on_change(|app: &mut App, _, v| app.organizer.new_collection_name = v)
+            .on_submit(|app: &mut App, _| create_collection(app))
+            .build(cx)
+            .w_full(),
+        ))
+        .child(
+            row().w_full().child(el().grow(1.0)).child(
+                ui::button(cx, "organizer-add-collection", "Create", Kind::Primary)
+                    .disabled(!can_add)
+                    .on_press(|app: &mut App, _| create_collection(app))
+                    .build(cx),
+            ),
+        )
+        .on_close(|s: &mut App, _| s.organizer.panel = None)
+        .build(cx)
+}
+
+fn edit_collection_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
     let t = cx.theme();
     let o = &app.organizer;
-    let selected_idx = o.collections.iter().position(|c| c.id == o.collection_id);
-    let options: Vec<String> = o
-        .collections
-        .iter()
-        .map(|c| format!("{} ({})", c.name, c.item_count))
-        .collect();
-    let col_ids: Vec<i64> = o.collections.iter().map(|c| c.id).collect();
-    let sel = ui::select("organizer-compact-col", "Collection")
-        .options(options)
-        .selected(selected_idx)
-        .open(o.open_select == Some(OpenSelect::CompactCollection))
-        .on_open(|app: &mut App, open| {
-            app.organizer.open_select = open.then_some(OpenSelect::CompactCollection);
-        })
-        .on_choose(move |app: &mut App, idx| {
-            if let Some(&id) = col_ids.get(idx) {
-                select_collection(app, id);
-            }
-        })
-        .max_w(180.0)
-        .build(cx);
+    let mut panel = ui::popover_panel("organizer-edit-panel", anchor, "Collection")
+        .width(COLLECTION_PANEL_W)
+        .on_close(|s: &mut App, _| {
+            s.organizer.panel = None;
+            s.organizer.renaming = None;
+            s.organizer.confirming = None;
+        });
+    let Some(cur) = o.current_collection() else {
+        return panel.build(cx);
+    };
+    let draft = o.renaming.clone().unwrap_or_else(|| cur.name.clone());
+    panel = panel
+        .child(form::field(
+            cx,
+            "organizer-rename-field",
+            "Name",
+            ui::field(
+                cx,
+                "organizer-rename-input",
+                "Collection name",
+                draft.clone(),
+            )
+            .placeholder("Name")
+            .on_change(|app: &mut App, _, v| app.organizer.renaming = Some(v))
+            .on_submit(|app: &mut App, _| save_rename(app))
+            .build(cx)
+            .w_full(),
+        ))
+        .child(
+            row().w_full().child(el().grow(1.0)).child(
+                ui::button(cx, "organizer-rename-save", "Rename", Kind::Quiet)
+                    .disabled(draft.trim().is_empty() || draft == cur.name)
+                    .on_press(|app: &mut App, _| save_rename(app))
+                    .build(cx),
+            ),
+        )
+        .child(ui::divider(t));
 
-    let new_field = ui::field(
-        cx,
-        "organizer-new-collection",
-        "New collection",
-        o.new_collection_name.clone(),
-    )
-    .placeholder("New collection")
-    .on_change(|app: &mut App, _, v| app.organizer.new_collection_name = v)
-    .on_submit(|app: &mut App, _| create_collection(app))
-    .build(cx)
-    .w(128.0);
-
-    let add_btn = ui::button(cx, "organizer-add-collection", "Add", Kind::Quiet)
-        .disabled(o.new_collection_name.trim().is_empty())
-        .on_press(|app: &mut App, _| create_collection(app))
-        .build(cx);
-
-    ui::toolbar("organizer-compact-bar", width)
-        .start(Item::new(sel, 160.0))
-        .end(Item::new(new_field, 128.0))
-        .end(Item::new(add_btn, control_w(t, "Add", false)))
-        .build(app, cx)
+    let confirm_clear = o.confirming == Some(ConfirmAction::Clear);
+    let clear_label = if confirm_clear {
+        format!("Delete all {} items?", cur.item_count)
+    } else {
+        "Clear collection".to_string()
+    };
+    let mut danger = vec![
+        ui::button(cx, "organizer-clear-col", &clear_label, Kind::Danger)
+            .disabled(cur.item_count == 0)
+            .on_press(|app: &mut App, _| {
+                if app.organizer.confirming == Some(ConfirmAction::Clear) {
+                    clear_collection(app);
+                } else {
+                    app.organizer.confirming = Some(ConfirmAction::Clear);
+                }
+            })
+            .build(cx),
+    ];
+    if o.collection_id != ORGANIZER_DEFAULT_COLLECTION_ID {
+        let del_label = if o.confirming == Some(ConfirmAction::Delete) {
+            "Confirm delete"
+        } else {
+            "Delete collection"
+        };
+        danger.push(
+            ui::button(cx, "organizer-delete-col", del_label, Kind::Danger)
+                .on_press(|app: &mut App, _| {
+                    if app.organizer.confirming == Some(ConfirmAction::Delete) {
+                        delete_collection(app);
+                    } else {
+                        app.organizer.confirming = Some(ConfirmAction::Delete);
+                    }
+                })
+                .build(cx),
+        );
+    }
+    panel
+        .child(
+            ui::text::label(t, "Deleting a collection moves its items to Default.")
+                .color(t.colors.text_muted),
+        )
+        .child(ui::controls(cx, danger))
+        .build(cx)
 }
 
-// ---- Main toolbar & manual stash panel ---------------------------------------------------
+// ---- Toolbar & panels --------------------------------------------------------------------
 
 fn main_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let o = &app.organizer;
     let compact = Size::of(width) == Size::Compact;
 
-    let search_ph = if compact {
-        "Search items"
-    } else {
-        "Search method, URL or notes"
-    };
     let search_w = if compact {
-        (width - 2.0 * tk.inset - 2.0 * tk.control_h - 2.0 * tk.gap).clamp(110.0, 220.0)
+        (width * 0.4).clamp(120.0, 200.0)
     } else {
-        control_w(t, "Search method, URL or notes", true).clamp(170.0, 240.0)
+        control_w(t, "Search method, URL or notes", true).clamp(170.0, 260.0)
     };
     let search = ui::field(
         cx,
@@ -1240,7 +1367,11 @@ fn main_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         "Search Organizer items",
         o.search.clone(),
     )
-    .placeholder(search_ph)
+    .placeholder(if compact {
+        "Search items"
+    } else {
+        "Search method, URL or notes"
+    })
     .leading_icon(Builtin::Search)
     .clearable(true)
     .on_change(|app: &mut App, _, v| {
@@ -1250,139 +1381,171 @@ fn main_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     .build(cx)
     .w(search_w);
 
-    let all_on = o.statuses.is_empty();
-    let mut bar = ui::toolbar("organizer-toolbar", width)
-        .start(Item::new(search, search_w))
-        .start(
-            Item::new(
-                ui::chip_toggle(cx, "organizer-st-all", "All", all_on)
-                    .on_change(|app: &mut App, _, _| {
-                        app.organizer.statuses.clear();
-                        reload_items(app);
-                    })
-                    .build(cx),
-                control_w(t, "All", false),
-            )
-            .fold(
-                5,
-                MenuOption::new("All statuses")
-                    .checked(all_on)
-                    .on_press(|app: &mut App, _| {
-                        app.organizer.statuses.clear();
-                        reload_items(app);
-                    }),
-            ),
-        );
+    let mut bar = ui::toolbar(TOOLBAR, width);
+    if compact {
+        let selected_idx = o.collections.iter().position(|c| c.id == o.collection_id);
+        let col_ids: Vec<i64> = o.collections.iter().map(|c| c.id).collect();
+        let sel = ui::select("organizer-compact-col", "Collection")
+            .options(o.collections.iter().map(|c| c.name.clone()))
+            .selected(selected_idx)
+            .open(o.open_select == Some(OpenSelect::CompactCollection))
+            .on_open(|app: &mut App, open| {
+                app.organizer.open_select = open.then_some(OpenSelect::CompactCollection);
+            })
+            .on_choose(move |app: &mut App, idx| {
+                if let Some(&id) = col_ids.get(idx) {
+                    select_collection(app, id);
+                }
+            })
+            .max_w(140.0)
+            .build(cx);
+        bar = bar.start(Item::new(sel, 140.0));
+    }
+    bar = bar.start(Item::new(search, search_w));
 
-    for (idx, (st, label)) in ALL_STATUSES.iter().copied().enumerate() {
-        let on = o.statuses.contains(&st);
-        let priority = match idx {
-            0..=1 => 4,
-            2..=3 => 2,
-            _ => 1,
-        };
-        bar = bar.start(
-            Item::new(
-                ui::chip_toggle(
-                    cx,
-                    &format!(
-                        "organizer-st-{}",
-                        label.to_ascii_lowercase().replace(' ', "-")
-                    ),
-                    label,
-                    on,
-                )
-                .on_change(move |app: &mut App, _, _| {
-                    if let Some(pos) = app.organizer.statuses.iter().position(|s| *s == st) {
-                        app.organizer.statuses.remove(pos);
-                    } else {
-                        app.organizer.statuses.push(st);
+    let filter = (o.panel == Some(Panel::Filter)).then(|| {
+        let mut opts = ui::option_list("organizer-status", "Item status");
+        for (st, label) in ALL_STATUSES {
+            opts = opts.option(
+                format!(
+                    "organizer-status-{}",
+                    label.to_ascii_lowercase().replace(' ', "-")
+                ),
+                label,
+                "",
+                o.statuses.contains(&st),
+            );
+        }
+        ui::popover_panel("organizer-filter-panel", "organizer-filter", "Filter")
+            .child(
+                opts.on_toggle(|s: &mut App, _, i, _| {
+                    if let Some(&(st, _)) = ALL_STATUSES.get(i) {
+                        toggle_status(s, st);
                     }
-                    reload_items(app);
+                })
+                .on_all(|s: &mut App, _, all| {
+                    s.organizer.statuses = if all {
+                        ALL_STATUSES.iter().map(|(st, _)| *st).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    reload_items(s);
                 })
                 .build(cx),
-                control_w(t, label, false),
             )
-            .fold(
-                priority,
-                MenuOption::new(label)
-                    .checked(on)
-                    .on_press(move |app: &mut App, _| {
-                        if let Some(pos) = app.organizer.statuses.iter().position(|s| *s == st) {
-                            app.organizer.statuses.remove(pos);
-                        } else {
-                            app.organizer.statuses.push(st);
-                        }
-                        reload_items(app);
-                    }),
-            ),
-        );
-    }
-
-    let stash_latest = Item::new(
-        ui::button(cx, "organizer-stash-latest", "Stash latest", Kind::Quiet)
-            .on_press(|app: &mut App, _| stash_latest_traffic(app))
-            .build(cx),
-        control_w(t, "Stash latest", false),
-    )
-    .fold(
-        6,
-        MenuOption::new("Stash latest traffic").on_press(|app: &mut App, _| {
-            stash_latest_traffic(app);
-        }),
-    );
-
-    let manual_on = o.show_manual_stash;
-    let manual_btn = Item::new(
-        ui::chip_toggle(cx, "organizer-manual-toggle", "Manual stash", manual_on)
-            .on_change(|app: &mut App, _, on| app.organizer.show_manual_stash = on)
-            .build(cx),
-        control_w(t, "Manual stash", false),
-    )
-    .fold(
-        3,
-        MenuOption::new("Manual stash")
-            .checked(manual_on)
-            .on_press(|app: &mut App, _| {
-                app.organizer.show_manual_stash = !app.organizer.show_manual_stash;
-            }),
-    );
-
-    let refresh = Item::new(
-        ui::icon_button(
-            cx,
-            "organizer-refresh",
-            "Reload Organizer",
-            Builtin::Refresh,
+            .on_reset(!o.statuses.is_empty(), |s: &mut App, _| {
+                s.organizer.statuses.clear();
+                reload_items(s);
+            })
+            .on_close(|s: &mut App, _| s.organizer.panel = None)
+            .build(cx)
+    });
+    let columns = (o.panel == Some(Panel::Columns)).then(|| {
+        let cols: Vec<ui::Column<'_>> = ORG_COLS
+            .iter()
+            .map(|c| ui::Column {
+                id: c.id,
+                title: c.title,
+                shown: !o.hidden_cols.contains(&c.id),
+            })
+            .collect();
+        ui::popover_panel(
+            "organizer-columns-panel",
+            "organizer-columns",
+            "Table settings",
         )
-        .on_press(|app: &mut App, _| reload_all(app))
-        .build(cx),
-        tk.control_h,
-    );
+        .child(ui::table_settings(
+            cx,
+            "organizer-col",
+            &cols,
+            |s: &mut App, _, i| {
+                if let Some(c) = ORG_COLS.get(i) {
+                    let hidden = &mut s.organizer.hidden_cols;
+                    if let Some(at) = hidden.iter().position(|h| *h == c.id) {
+                        hidden.remove(at);
+                    } else {
+                        hidden.push(c.id);
+                    }
+                }
+            },
+        ))
+        .on_reset(!o.hidden_cols.is_empty(), |s: &mut App, _| {
+            s.organizer.hidden_cols.clear();
+        })
+        .on_close(|s: &mut App, _| s.organizer.panel = None)
+        .build(cx)
+    });
 
-    bar.end(stash_latest)
-        .end(manual_btn)
-        .end(refresh)
-        .build(app, cx)
+    let selected = o.detail.as_ref().map(|d| d.item.id);
+    bar = bar
+        .filter(
+            cx,
+            "organizer-filter",
+            o.statuses.len(),
+            |s, on| set_panel(s, Panel::Filter, on),
+            filter,
+        )
+        .table_settings(
+            cx,
+            "organizer-columns",
+            |s, on| set_panel(s, Panel::Columns, on),
+            columns,
+        )
+        .more(
+            MenuOption::new("Manual stash…")
+                .icon(Builtin::Plus)
+                .on_press(|s: &mut App, _| set_panel(s, Panel::Manual, true)),
+        )
+        .more(
+            MenuOption::new("Delete item")
+                .icon(Builtin::Trash)
+                .disabled(selected.is_none())
+                .on_press(move |s: &mut App, _| {
+                    if let Some(id) = selected {
+                        delete_item(s, id);
+                    }
+                }),
+        );
+    if compact {
+        bar = bar
+            .more(
+                MenuOption::new("New collection…")
+                    .on_press(|s: &mut App, _| set_panel(s, Panel::NewCollection, true)),
+            )
+            .more(
+                MenuOption::new("Edit collection…")
+                    .on_press(|s: &mut App, _| set_panel(s, Panel::EditCollection, true)),
+            );
+    }
+    let mut out = bar.build(app, cx);
+    // Panels opened from More hang under its button.
+    let more = format!("{TOOLBAR}-more");
+    match o.panel {
+        Some(Panel::Manual) => out = out.child(manual_stash_panel(app, cx, &more)),
+        Some(Panel::NewCollection) if compact => {
+            out = out.child(new_collection_panel(app, cx, &more));
+        }
+        Some(Panel::EditCollection) if compact => {
+            out = out.child(edit_collection_panel(app, cx, &more));
+        }
+        _ => {}
+    }
+    out
 }
 
-fn manual_stash_panel(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+fn manual_stash_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
+    let tk = Tokens::of(cx.theme());
     let o = &app.organizer;
-
-    col()
-        .key("organizer-manual-panel")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.gap)
-        .gap(tk.gap)
+    ui::popover_panel("organizer-manual-panel", anchor, "Manual stash")
+        .width(MANUAL_PANEL_W)
         .child(
             row()
                 .w_full()
                 .gap(tk.gap)
-                .align(Align::Center)
-                .child(
+                .child(form::field(
+                    cx,
+                    "organizer-manual-method-field",
+                    "Method",
                     ui::field(
                         cx,
                         "organizer-manual-method",
@@ -1393,53 +1556,61 @@ fn manual_stash_panel(app: &App, cx: &Cx) -> El<App> {
                     .on_change(|app: &mut App, _, v| app.organizer.manual_method = v)
                     .build(cx)
                     .w(88.0),
-                )
+                ))
                 .child(
-                    ui::field(cx, "organizer-manual-url", "URL", o.manual_url.clone())
-                        .placeholder("https://example.com/api")
-                        .on_change(|app: &mut App, _, v| app.organizer.manual_url = v)
-                        .build(cx)
-                        .w(0.0)
-                        .grow(1.0),
-                )
-                .child(
-                    ui::button(cx, "organizer-manual-save", "Stash", Kind::Primary)
-                        .on_press(|app: &mut App, _| submit_manual_stash(app))
-                        .build(cx)
-                        .shrink(0.0),
+                    form::field(
+                        cx,
+                        "organizer-manual-url-field",
+                        "URL",
+                        ui::field(cx, "organizer-manual-url", "URL", o.manual_url.clone())
+                            .placeholder("https://example.com/api")
+                            .on_change(|app: &mut App, _, v| app.organizer.manual_url = v)
+                            .build(cx)
+                            .w_full(),
+                    )
+                    .w(0.0)
+                    .grow(1.0),
                 ),
         )
+        .child(form::field(
+            cx,
+            "organizer-manual-req-field",
+            "Request",
+            ui::text_area(
+                "organizer-manual-req",
+                "Raw HTTP request",
+                o.manual_request.clone(),
+            )
+            .placeholder("GET / HTTP/1.1\nHost: example.com\n\n")
+            .mono()
+            .height(112.0)
+            .on_change(|app: &mut App, _, v| app.organizer.manual_request = v)
+            .build(cx),
+        ))
+        .child(form::field(
+            cx,
+            "organizer-manual-res-field",
+            "Response (optional)",
+            ui::text_area(
+                "organizer-manual-res",
+                "Raw HTTP response (optional)",
+                o.manual_response.clone(),
+            )
+            .placeholder("HTTP/1.1 200 OK\n\n")
+            .mono()
+            .height(112.0)
+            .on_change(|app: &mut App, _, v| app.organizer.manual_response = v)
+            .build(cx),
+        ))
         .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .child(
-                    Textarea::new(
-                        "organizer-manual-req",
-                        "Raw HTTP request",
-                        o.manual_request.clone(),
-                    )
-                    .placeholder("GET / HTTP/1.1\nHost: example.com\n\n")
-                    .min_height(tk.control_h * 2.5)
-                    .on_change(|app: &mut App, _, v| app.organizer.manual_request = v)
-                    .build(cx)
-                    .w(0.0)
-                    .grow(1.0),
-                )
-                .child(
-                    Textarea::new(
-                        "organizer-manual-res",
-                        "Raw HTTP response (optional)",
-                        o.manual_response.clone(),
-                    )
-                    .placeholder("HTTP/1.1 200 OK\n\n")
-                    .min_height(tk.control_h * 2.5)
-                    .on_change(|app: &mut App, _, v| app.organizer.manual_response = v)
-                    .build(cx)
-                    .w(0.0)
-                    .grow(1.0),
-                ),
+            row().w_full().child(el().grow(1.0)).child(
+                ui::button(cx, "organizer-manual-save", "Stash", Kind::Primary)
+                    .on_press(|app: &mut App, _| submit_manual_stash(app))
+                    .build(cx),
+            ),
         )
+        .on_close(|s: &mut App, _| s.organizer.panel = None)
+        .build(cx)
 }
 
 // ---- Items table -------------------------------------------------------------------------
@@ -1513,7 +1684,7 @@ const ORG_COLS: [OrgCol; 9] = [
     OrgCol {
         id: "status",
         title: "Item status",
-        width: 96.0,
+        width: 104.0,
         sort: SortColumn::Status,
         numeric: false,
         keep: 5,
@@ -1528,8 +1699,11 @@ const ORG_COLS: [OrgCol; 9] = [
     },
 ];
 
-fn fit_cols(room: f32) -> Vec<(usize, f32)> {
-    let mut cols: Vec<usize> = (0..ORG_COLS.len()).collect();
+/// The shown columns that fit `room`, least kept dropped first, Path taking what is left.
+fn fit_cols(room: f32, hidden: &[&str]) -> Vec<(usize, f32)> {
+    let mut cols: Vec<usize> = (0..ORG_COLS.len())
+        .filter(|&i| !hidden.contains(&ORG_COLS[i].id))
+        .collect();
     let path_min = 120.0;
     let least = |cols: &[usize]| -> f32 {
         cols.iter()
@@ -1551,7 +1725,7 @@ fn fit_cols(room: f32) -> Vec<(usize, f32)> {
         .or(cols.len().checked_sub(1))
     {
         let (_, w) = &mut widths[at];
-        *w = (*w + room - total).max(path_min);
+        *w = (*w + room - total).max(if cols[at] == 4 { path_min } else { *w });
     }
     widths
 }
@@ -1561,23 +1735,26 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
     let o = &app.organizer;
     let sorted: Rc<[OrganizerItem]> = Rc::from(sort_items(&o.items, o.sort));
 
+    if !o.loaded && app.host.is_some() {
+        return ui::empty_state(cx, "organizer-items-loading", "Loading items…", None, None);
+    }
     if sorted.is_empty() {
         let filtering = !o.search.trim().is_empty() || !o.statuses.is_empty();
         let (title, msg) = if filtering {
             (
                 "No matching items",
-                "Adjust or clear the status filter or search query.",
+                "Clear the search, or the status filter.",
             )
         } else {
             (
                 "No items in this collection",
-                "Use \"Stash latest\" or \"Manual stash\" to save request/response evidence here.",
+                "Send a message here from any message's menu, or use Stash latest in the header.",
             )
         };
         return ui::empty_state(cx, "organizer-items-empty", title, Some(msg), None);
     }
 
-    let cols: Rc<[(usize, f32)]> = Rc::from(fit_cols(width.max(260.0)));
+    let cols: Rc<[(usize, f32)]> = Rc::from(fit_cols(width.max(260.0), &o.hidden_cols));
     let min_w: f32 = cols.iter().map(|(_, w)| *w).sum();
     let ink = grid::Ink::of(t);
     let selected_id = o.selected_id;
@@ -1651,14 +1828,11 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
                 let inner = match ORG_COLS[ci].id {
                     "time" => Some(grid::data(&ink, format_time(item.created_ms), ink.muted)),
                     "tool" => Some(grid::data(&ink, item.tool.clone(), ink.body)),
-                    "method" => Some(
-                        grid::data(
-                            &ink,
-                            item.method.clone(),
-                            theme::method_color(t, &item.method),
-                        )
-                        .weight(ink.semibold),
-                    ),
+                    "method" => Some(grid::data(
+                        &ink,
+                        item.method.clone(),
+                        theme::method_color(t, &item.method),
+                    )),
                     "host" => Some(grid::data(&ink, host.clone(), ink.body).tooltip(host.clone())),
                     "path" => Some(grid::data(&ink, path.clone(), ink.body).tooltip(path.clone())),
                     "status_code" => {
@@ -1666,11 +1840,7 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
                             .status_code
                             .map_or_else(|| "—".to_string(), |c| c.to_string());
                         let col = theme::status_color(t, item.status_code);
-                        Some(
-                            grid::data(&ink, s, col)
-                                .weight(ink.semibold)
-                                .text_align(TextAlign::End),
-                        )
+                        Some(grid::data(&ink, s, col).text_align(TextAlign::End))
                     }
                     "length" => Some(
                         grid::data(&ink, format_len(item.response_len), ink.muted)
@@ -1692,6 +1862,9 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .key(format!("organizer-item-{id}"))
                 .cursor(Cursor::Pointer)
                 .on_press(move |app: &mut App| select_item(app, id))
+                .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
+                    open_menu(app, MenuTarget::Item(id), ev.at);
+                })
         },
     );
 
@@ -1702,11 +1875,10 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(head.shrink(0.0))
         .child(
             col()
-                .key("organizer-table-scroll")
                 .w_full()
                 .grow(1.0)
                 .h(0.0)
-                .scroll_y()
+                .fade_scroll_y(cx, "organizer-table-scroll", ui::Surface::Island)
                 .child(rows_list.w_full()),
         )
 }
@@ -1724,7 +1896,7 @@ fn raw_message_well(
     let tk = Tokens::of(t);
     let copy_btn = text_opt.filter(|s| !s.is_empty()).map(|s| {
         let content = s.to_string();
-        let label = format!("Copy {title}");
+        let label = format!("Copy {}", title.to_ascii_lowercase());
         let copied_msg = format!("{title} copied.");
         ui::icon_button(cx, &format!("{key}-copy"), &label, Builtin::Copy)
             .on_press(move |app: &mut App, act| {
@@ -1732,49 +1904,15 @@ fn raw_message_well(
                 app.toast(Tone::Neutral, copied_msg.clone());
             })
             .build(cx)
+            .tooltip(label)
     });
 
     let head = ui::section_header(cx, &format!("{key}-head"), title, copy_btn);
 
     let body = match text_opt.filter(|s| !s.is_empty()) {
         Some(raw) => {
-            let lines: Rc<[String]> = Rc::from(raw.lines().map(str::to_string).collect::<Vec<_>>());
-            let count = lines.len();
-            // The list is as wide as the longest line, so a long line scrolls sideways
-            // instead of running past its row.
-            let content_w = lines
-                .iter()
-                .max_by_key(|l| l.chars().count())
-                .map_or(0.0, |l| ui::data_w(tk.text.label.size, l) + 2.0 * tk.inset);
-            let list_key = format!("{key}-lines");
-            let row_prefix = key.to_string();
-            col()
-                .key(format!("{key}-scroll"))
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .scroll_y()
-                .scroll_x()
-                .fill(ui::color::well(t))
-                .pad_xy(0.0, tk.gap)
-                .child(
-                    list(
-                        list_key,
-                        count,
-                        move |i| format!("{row_prefix}-l{i}"),
-                        move |_app: &App, cx: &Cx, i| {
-                            let t = cx.theme();
-                            let tk = Tokens::of(t);
-                            row()
-                                .h(tk.text.label.line + 2.0 * space::XXS)
-                                .align(Align::Center)
-                                .pad_xy(tk.inset, 0.0)
-                                .child(ui::text::data(t, lines[i].clone()))
-                        },
-                    )
-                    .w_full()
-                    .min_w(content_w),
-                )
+            let version = ui::text_version(raw);
+            ui::code_view(format!("{key}-view"), raw.to_string(), version).build(cx)
         }
         None => col()
             .key(format!("{key}-empty"))
@@ -1791,7 +1929,15 @@ fn raw_message_well(
             ),
     };
 
-    col().key(key).w_full().h_full().child(head).child(body)
+    col()
+        .key(key)
+        .w_full()
+        .h_full()
+        .child(head)
+        .child(body)
+        .on_context_menu_with(|app: &mut App, _, ev: ContextEvent| {
+            open_menu(app, MenuTarget::Detail, ev.at);
+        })
 }
 
 fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
@@ -1799,28 +1945,26 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     let tk = Tokens::of(t);
     let o = &app.organizer;
 
-    let Some(detail) = &o.detail else {
-        return ui::empty_state(
-            cx,
-            "organizer-detail-empty",
-            "Select an item",
-            Some(
-                "Inspect the stashed request and response, edit status or notes, move collections, or send to Repeater.",
-            ),
-            None,
-        );
+    let Some(detail) = o
+        .detail
+        .as_ref()
+        .filter(|d| Some(d.item.id) == o.selected_id)
+    else {
+        let (key, title, msg) = if o.selected_id.is_some() {
+            ("organizer-detail-loading", "Loading item…", None)
+        } else {
+            (
+                "organizer-detail-empty",
+                "Select an item",
+                Some("Its request and response, notes and status show here."),
+            )
+        };
+        return ui::empty_state(cx, key, title, msg, None);
     };
 
     let item = &detail.item;
     let id = item.id;
     let compact = Size::of(width) == Size::Compact;
-
-    let heading_str = format!("{} {}", item.method, item.url);
-    let heading_w = (width * 0.30).clamp(100.0, 260.0);
-    let heading_el = ui::text::data(t, heading_str.clone())
-        .tooltip(heading_str)
-        .w(heading_w)
-        .min_w(0.0);
 
     let status_idx = ALL_STATUSES.iter().position(|(s, _)| *s == item.status);
     let status_sel = ui::select("organizer-detail-status", "Item status")
@@ -1843,7 +1987,7 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .iter()
         .position(|c| c.id == item.collection_id);
     let col_ids: Vec<i64> = o.collections.iter().map(|c| c.id).collect();
-    let move_sel = ui::select("organizer-detail-move", "Move to collection")
+    let move_sel = ui::select("organizer-detail-move", "Collection")
         .options(o.collections.iter().map(|c| c.name.clone()))
         .selected(col_idx)
         .open(o.open_select == Some(OpenSelect::MoveCollection))
@@ -1855,54 +1999,15 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                 move_item(app, id, target);
             }
         })
-        .max_w(150.0)
+        .max_w(160.0)
         .build(cx);
 
-    let rep_btn = Item::new(
-        ui::button(
-            cx,
-            "organizer-send-repeater",
-            "Send to Repeater",
-            Kind::Primary,
-        )
-        .on_press(|app: &mut App, act| send_to_repeater(app, act))
-        .build(cx),
-        control_w(t, "Send to Repeater", false),
-    )
-    .fold(
-        3,
-        MenuOption::new("Send to Repeater").on_press(|app: &mut App, act| {
-            send_to_repeater(app, act);
-        }),
-    );
-
-    let del_btn = Item::new(
-        ui::icon_button(cx, "organizer-delete-item", "Delete item", Builtin::Trash)
-            .on_press(move |app: &mut App, _| delete_item(app, id))
-            .build(cx),
-        tk.control_h,
-    )
-    .fold(
-        2,
-        MenuOption::new("Delete item").on_press(move |app: &mut App, _| delete_item(app, id)),
-    );
-
-    let bar = ui::toolbar("organizer-detail-bar", width)
-        .start(Item::new(heading_el, heading_w))
-        .end(Item::new(status_sel, 130.0))
-        .end(Item::new(move_sel, 136.0))
-        .end(rep_btn)
-        .end(del_btn)
-        .build(app, cx);
-
     let notes_dirty = o.notes_draft != item.notes;
-    let save_notes_w = control_w(t, "Save notes", false);
-    let notes_w = (width - 2.0 * tk.inset - save_notes_w - tk.gap).max(120.0);
     let notes_row = row()
         .key("organizer-notes-row")
         .w_full()
         .shrink(0.0)
-        .h(tk.control_h + 2.0 * space::XS)
+        .h(tk.control_h + 2.0 * space::SM)
         .pad_xy(tk.inset, 0.0)
         .gap(tk.gap)
         .align(Align::Center)
@@ -1913,11 +2018,13 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                 "Item notes",
                 o.notes_draft.clone(),
             )
-            .placeholder("Notes (press Enter or Save)")
+            .placeholder("Notes")
             .on_change(|app: &mut App, _, v| app.organizer.notes_draft = v)
             .on_submit(move |app: &mut App, _| save_item_notes(app, id))
             .build(cx)
-            .w(notes_w),
+            .w(0.0)
+            .grow(1.0)
+            .min_w(120.0),
         )
         .child(
             ui::button(cx, "organizer-notes-save", "Save notes", Kind::Quiet)
@@ -1925,7 +2032,9 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .on_press(move |app: &mut App, _| save_item_notes(app, id))
                 .build(cx)
                 .shrink(0.0),
-        );
+        )
+        .child(status_sel.shrink(0.0))
+        .child(move_sel.shrink(0.0));
 
     let req_well = raw_message_well(
         cx,
@@ -1947,10 +2056,9 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
             .grow(1.0)
             .h(0.0)
             .w_full()
-            .scroll_y()
-            .child(req_well.h(180.0).shrink(0.0))
+            .child(req_well.h(0.0).grow(1.0))
             .child(ui::divider(t))
-            .child(res_well.h(180.0).shrink(0.0))
+            .child(res_well.h(0.0).grow(1.0))
     } else {
         row()
             .grow(1.0)
@@ -1965,7 +2073,6 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .key("organizer-detail")
         .w_full()
         .h_full()
-        .child(bar)
         .child(notes_row)
         .child(ui::divider(t))
         .child(messages)
@@ -1973,57 +2080,88 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 // ---- Root view ---------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`): Organizer is one view.
+pub fn subtabs(_app: &App) -> Vec<super::SubTab> {
+    Vec::new()
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(_app: &mut App, _index: usize) {}
+
+/// The island header's actions (`panes::header_actions`): send the shown item to Repeater,
+/// stash the newest exchange, read the collections again.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let has_detail = app.organizer.detail.is_some();
+    vec![
+        ui::chrome_button("organizer-send-repeater", "Send to Repeater", Builtin::Send)
+            .disabled(!has_detail)
+            .on_press(|s: &mut App, act| send_to_repeater(s, act))
+            .build(cx)
+            .tooltip("Send to Repeater"),
+        ui::chrome_button(
+            "organizer-stash-latest",
+            "Stash latest exchange",
+            Builtin::Download,
+        )
+        .on_press(|s: &mut App, _| stash_latest_traffic(s))
+        .build(cx)
+        .tooltip("Stash latest exchange"),
+        ui::chrome_button("organizer-refresh", "Reload Organizer", Builtin::Refresh)
+            .on_press(|s: &mut App, _| reload_all(s))
+            .build(cx)
+            .tooltip("Reload Organizer"),
+    ]
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Organizer);
-    let compact = app.pane_size(cx, Pane::Organizer) == Size::Compact;
+    let compact = Size::of(width) == Size::Compact;
     let main_w = if compact {
         width
     } else {
         (width - SIDEBAR_W - 1.0).max(260.0)
     };
 
-    let mut main_col = col()
+    let split = ui::split(
+        "organizer-split",
+        "Resize items and detail",
+        &app.organizer.split_ratio,
+        (main_w, app.below_toolbar(cx, Pane::Organizer)),
+    )
+    .axis(ui::Axis::Vertical)
+    .bounds(0.2, 0.8)
+    .build(
+        cx,
+        items_table(app, cx, main_w),
+        detail_region(app, cx, main_w),
+        |s| &mut s.organizer.split_ratio,
+    )
+    .w_full()
+    .grow(1.0)
+    .h(0.0);
+    let split = ContextMenu::new("organizer-menu", split)
+        .items(message_menu(app, cx))
+        .bind(&app.organizer.menu, |s: &mut App| &mut s.organizer.menu)
+        .build(cx)
+        .w_full()
+        .grow(1.0)
+        .h(0.0);
+
+    let main_col = col()
         .key("organizer-main")
         .w(0.0)
         .grow(1.0)
         .h_full()
-        .child(main_toolbar(app, cx, main_w));
-
-    if app.organizer.show_manual_stash {
-        main_col = main_col
-            .child(ui::divider(t))
-            .child(manual_stash_panel(app, cx));
-    }
-
-    let table_min = 4.0 * tk.row_h;
-    let detail_min = 5.0 * tk.row_h;
-    main_col = main_col
+        .child(main_toolbar(app, cx, main_w))
         .child(ui::divider(t))
-        .child(
-            items_table(app, cx, main_w)
-                .w_full()
-                .grow(42.0)
-                .h(0.0)
-                .min_h(table_min),
-        )
-        .child(ui::divider(t))
-        .child(
-            detail_region(app, cx, main_w)
-                .w_full()
-                .grow(58.0)
-                .h(0.0)
-                .min_h(detail_min),
-        );
+        .child(split);
 
     if compact {
         col()
             .key("organizer-pane")
             .w_full()
             .h_full()
-            .child(compact_collection_bar(app, cx, width))
-            .child(ui::divider(t))
             .child(main_col.w_full())
     } else {
         row()
@@ -2105,6 +2243,44 @@ mod tests {
         assert_eq!(o.notes_draft, "");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_received_message_is_stashed_into_the_shown_collection_and_revealed() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut app = App::new(ws.path(), true);
+        let mut act = Act::default();
+        app.organizer.collection_id = 7;
+        let msg = Message {
+            method: "POST".to_string(),
+            url: "https://shop.test/api/cart".to_string(),
+            host: "shop.test".to_string(),
+            request: "POST /api/cart HTTP/1.1\nHost: shop.test\n\n{}".to_string(),
+            response: Some("HTTP/1.1 201 Created\n\n".to_string()),
+            record: Some(42),
+            source: "Repeater".to_string(),
+            ..Message::default()
+        };
+        receive(&mut app, &mut act, &msg);
+        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Organizer);
+
+        let input = stash_input(app.organizer.collection_id, &msg);
+        assert_eq!(input.collection_id, 7);
+        assert_eq!(input.tool, "repeater");
+        assert_eq!(input.source_traffic_id, Some(42));
+
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let blobs = BlobStore::open(ws.path().join("blobs")).unwrap();
+        let item = stash_into_store(
+            &store,
+            &blobs,
+            stash_input(ORGANIZER_DEFAULT_COLLECTION_ID, &msg),
+        )
+        .unwrap();
+        assert_eq!(item.method, "POST");
+        assert_eq!(item.url, msg.url);
+        assert_eq!(item.status_code, Some(201));
+        assert_eq!(item.source_traffic_id, Some(42));
     }
 
     #[test]

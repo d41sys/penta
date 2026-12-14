@@ -2,11 +2,12 @@
 //! bulk triage & delete, inline triage & PoE evidence binding, live HTTP finding retest,
 //! passive alert promotion, coverage ledger upsert, and redacted report export & saving.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use penta_core::{
-    CoverageEntryRecord, FindingEvidenceRecord, FindingRecord, FindingRetestRecord,
-    FindingTriageRecord, HeaderList, PassiveAlertRecord, TrafficScheme,
+    CoverageEntryRecord, FindingEvidenceRecord, FindingRecord, FindingRetestRecord, HeaderList,
+    PassiveAlertRecord, TrafficRecord, TrafficScheme,
 };
 use penta_protect::SecretScanner;
 use penta_proxy::{ReplayRequest, replay_request};
@@ -25,6 +26,17 @@ pub struct FindingsSnapshot {
     pub issues: Vec<IssueRow>,
     pub passive_alerts: Vec<PassiveAlertRecord>,
     pub coverage: Vec<CoverageEntryRecord>,
+    /// The recorded exchanges the issues point at (their own and their evidence), by id.
+    pub exchanges: HashMap<i64, TrafficRecord>,
+}
+
+/// How a hand-written finding's save went.
+#[derive(Debug)]
+pub enum SaveOutcome {
+    /// The finding and its triage row are stored.
+    Saved(FindingRecord),
+    /// The finding is stored; its triage state, PoE level and note are not (the error says why).
+    TriageNotSaved(FindingRecord, String),
 }
 
 impl Host {
@@ -42,10 +54,26 @@ impl Host {
                 let coverage = store
                     .list_coverage_entries()
                     .map_err(|e| format!("list coverage entries: {e}"))?;
+                let mut exchanges = HashMap::new();
+                let ids = issues.iter().flat_map(|i| {
+                    i.finding
+                        .traffic_id
+                        .into_iter()
+                        .chain(i.evidence.iter().map(|e| e.traffic_id))
+                });
+                for id in ids {
+                    if exchanges.contains_key(&id) {
+                        continue;
+                    }
+                    if let Some(r) = store.get_traffic_by_id(id).map_err(|e| e.to_string())? {
+                        exchanges.insert(id, r);
+                    }
+                }
                 Ok(FindingsSnapshot {
                     issues,
                     passive_alerts,
                     coverage,
+                    exchanges,
                 })
             })
             .await
@@ -89,23 +117,31 @@ impl Host {
         }
     }
 
-    /// Save inline triage state, PoE level, and verification note for one finding.
-    pub fn findings_upsert_triage(
+    /// Save a finding written or edited by hand, with its triage state, PoE level and note. The
+    /// store has no transaction spanning both rows, so a triage write that fails after the
+    /// finding is stored comes back as [`SaveOutcome::TriageNotSaved`], not as an error.
+    pub fn findings_save(
         &self,
-        finding_id: String,
+        finding: FindingRecord,
         poe_level: String,
         triage_status: String,
         verification_note: String,
-    ) -> impl Future<Output = Result<FindingTriageRecord, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<SaveOutcome, String>> + Send + 'static {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                upsert_finding_triage_preserving_fingerprint(
-                    &store,
-                    finding_id,
-                    poe_level,
-                    triage_status,
-                    verification_note,
+                store.upsert_finding(&finding).map_err(|e| e.to_string())?;
+                Ok(
+                    match upsert_finding_triage_preserving_fingerprint(
+                        &store,
+                        finding.id.clone(),
+                        poe_level,
+                        triage_status,
+                        verification_note,
+                    ) {
+                        Ok(_) => SaveOutcome::Saved(finding),
+                        Err(e) => SaveOutcome::TriageNotSaved(finding, e),
+                    },
                 )
             })
             .await

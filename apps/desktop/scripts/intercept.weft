@@ -1,19 +1,25 @@
-# Intercept's header and sub-tabs over the seeded workspace; tests/scripts.rs gives the proxy a
-# free loopback port. Held traffic arrives on the wall clock, which a script cannot wait for: the
-# queue, Forward, Drop, the quick rules, Rewrite, WebSockets and Luau hooks are driven over a live
-# proxy by `panes::intercept::live`.
+# Intercept's action bar, its Rules dialog and its Handled view over the seeded workspace;
+# tests/scripts.rs gives the proxy a free loopback port. Held traffic arrives on the wall clock,
+# which a script cannot wait for: the queue, Forward, Drop, the quick rules, Match and replace,
+# the server-sent events and Luau hooks are driven over a live proxy by `panes::intercept::live`.
 size 1280 800
 a11y on
 key 2 cmd
 tick 100
 settle
 
-# Proxy off: the queue says so, and the switches explain why they cannot turn on yet.
-expect intercept-empty label = Proxy is off
+# The Proxy group's four tools are the header's sub-tabs.
+expect shell-island-proxy-tabs:0 label = Intercept
+expect shell-island-proxy-tabs:1 label = HTTP History
+expect shell-island-proxy-tabs:2 label = WebSockets
+expect shell-island-proxy-tabs:3 label = Match and replace
+
+# Proxy off: the queue says so and offers to start it.
+expect intercept-empty label = The proxy is not running
+expect intercept-start-proxy w > 10
 expect intercept-enabled checked = false
 expect intercept-enabled-label text = Intercept off
-expect-missing intercept-tab-queue-count
-expect-missing intercept-forward
+expect intercept-forward disabled = true
 expect-missing shell-held
 snapshot intercept-off-light
 dark on
@@ -28,25 +34,21 @@ tick 100
 settle
 expect intercept-enabled checked = false
 
-# Start it from the header: the switches show the proxy's settings.
-press shell-proxy
-tick 100
-settle
-press shell-proxy:menu:0
-tick 100
+# Start it from the empty state: the queue now asks for Intercept.
+press intercept-start-proxy
+tick 300
 settle
 expect intercept-empty label = Intercept is off
+expect intercept-empty-enable checked = false
+
+# The Rules dialog holds what the proxy holds; each switch reaches it and is read back.
+press intercept-rules-open
+tick 100
+settle
+expect intercept-rules-dialog w > 100
 expect intercept-requests checked = true
 expect intercept-responses checked = false
 expect intercept-in-scope checked = true
-
-# Each switch reaches the proxy and is read back from it.
-press intercept-enabled
-tick 100
-settle
-expect intercept-enabled checked = true
-expect intercept-enabled-label text = Intercept on
-expect intercept-empty label = Waiting for matching messages
 press intercept-responses
 tick 100
 settle
@@ -60,19 +62,9 @@ tick 100
 settle
 expect intercept-in-scope checked = false
 
-# Nothing is held: the shortcuts do nothing.
-key f cmd shift
-key x cmd shift
-tick 100
-settle
-expect intercept-empty label = Waiting for matching messages
-
 # Rules: the default static-files rule; switching it off and adding one is saved.
-press intercept-tab-rules
-tick 100
-settle
-expect intercept-tab-rules-count text = 1
 expect intercept-rule-1-on checked = true
+expect-missing intercept-rule-2
 press intercept-rule-1-on
 tick 100
 settle
@@ -82,7 +74,6 @@ type api.example
 press intercept-rule-submit
 tick 100
 settle
-expect intercept-tab-rules-count text = 2
 expect intercept-rule-2-match text = host ~ api.example
 # A rule the proxy refuses (a bad regex) is not added, and the form keeps it to fix.
 focus intercept-rule-path:input
@@ -90,7 +81,7 @@ type (
 press intercept-rule-submit
 tick 100
 settle
-expect intercept-tab-rules-count text = 2
+expect-missing intercept-rule-3
 expect intercept-rule-path:input value = (
 press intercept-rule-2-up
 tick 100
@@ -99,14 +90,33 @@ expect intercept-rule-1-match text = host ~ api.example
 press intercept-rule-1-delete
 tick 100
 settle
-expect intercept-tab-rules-count text = 1
+expect-missing intercept-rule-2
+key Escape
+tick 100
+settle
+expect-missing intercept-rules-dialog
 
-# History: nothing decided yet.
-press intercept-tab-history
+# The switch in the empty state turns Intercept on.
+press intercept-empty-enable
+tick 100
+settle
+expect intercept-enabled checked = true
+expect intercept-enabled-label text = Intercept on
+expect intercept-empty label = Waiting for matching messages
+
+# Nothing is held: the shortcuts do nothing.
+key f cmd shift
+key x cmd shift
+tick 100
+settle
+expect intercept-empty label = Waiting for matching messages
+
+# Handled: nothing decided yet.
+press intercept-mode:1
 tick 100
 settle
 expect intercept-history-empty label = No decisions yet
-press intercept-tab-queue
+press intercept-mode:0
 tick 100
 settle
 
@@ -117,8 +127,14 @@ settle
 key 2 cmd
 tick 100
 settle
+press intercept-rules-open
+tick 100
+settle
 expect intercept-responses checked = true
 expect intercept-requests checked = false
+key Escape
+tick 100
+settle
 
 # Stopping the proxy turns the pane back to its start.
 press shell-proxy
@@ -127,4 +143,4 @@ settle
 press shell-proxy:menu:0
 tick 100
 settle
-expect intercept-empty label = Proxy is off
+expect intercept-empty label = The proxy is not running

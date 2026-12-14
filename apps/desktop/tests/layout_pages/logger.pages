@@ -20,28 +20,68 @@ settle
 press logger-grid:h:status
 tick 100
 settle
-== tool-chip
+== row-menu
 press logger-grid:h:id
 tick 100
-press logger-tool-repeater
+secondary-press-at 600 200
 tick 100
 settle
-== paused
-press logger-tool-repeater
+== row-menu-highlight
+hover logger-menu:menu:7
+tick 600
+settle
+== body-menu
+key Escape
 tick 100
-press logger-live
+key Escape
+tick 100
+secondary-press-at 300 760
+tick 100
+settle
+== body-menu-send-to
+hover logger-request-menu:menu:5
+tick 600
+settle
+== filter-panel
+key Escape
+tick 100
+press logger-filter
+tick 100
+settle
+== tool-filter
+press logger-tool-repeater
 tick 100
 settle
 == httpql-error
-press logger-live
+press logger-tool-repeater
 tick 100
 focus logger-httpql:input
 type stauts >= 500
 key Enter
 tick 100
 settle
-== no-match
+== columns
 press logger-httpql:clear
+tick 100
+press logger-filter
+tick 100
+press logger-columns
+tick 100
+settle
+== more-menu
+press logger-columns
+tick 100
+press logger-toolbar-more
+tick 100
+settle
+== paused
+key Escape
+tick 100
+press logger-live
+tick 100
+settle
+== no-match
+press logger-live
 tick 100
 focus logger-search:input
 type zzzz-no-such-thing

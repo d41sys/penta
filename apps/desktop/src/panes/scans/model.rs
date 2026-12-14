@@ -15,8 +15,6 @@ use penta_proxy::param_miner::{DiscoveredParam, ParamLocation, ParamMinerConfig}
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
 
-pub const SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "info"];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanKind {
@@ -298,6 +296,9 @@ pub enum ScanControlAction {
 pub struct ScanTaskSummary {
     pub id: u64,
     pub name: String,
+    /// What the scan points at, in a few words: the first seed's host and how many more.
+    #[serde(default)]
+    pub target: String,
     pub kind: ScanKind,
     pub state: ScanState,
     pub created_at_ms: i64,
@@ -397,26 +398,11 @@ pub fn state_tone(state: ScanState) -> Tone {
     }
 }
 
-pub fn severity_tone(severity: &str) -> Tone {
-    match severity.to_ascii_lowercase().as_str() {
-        "critical" | "high" => Tone::Danger,
-        "medium" => Tone::Warning,
-        _ => Tone::Neutral,
-    }
-}
-
 pub fn severity_name_from_api(severity: ApiAuditSeverity) -> String {
     serde_json::to_value(severity)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "info".to_string())
-}
-
-pub fn severity_short_prefix(severity: &str) -> char {
-    severity
-        .chars()
-        .next()
-        .map_or('?', |c| c.to_ascii_uppercase())
 }
 
 pub fn check_label(id: CheckId) -> &'static str {
@@ -435,6 +421,91 @@ pub fn check_label(id: CheckId) -> &'static str {
         CheckId::CachePoisoning => "Web cache poisoning",
         CheckId::Custom => "Custom check",
     }
+}
+
+/// What a check looks for, in one line under its name.
+pub fn check_description(id: CheckId) -> &'static str {
+    match id {
+        CheckId::SqlError => "Quotes and syntax breaks that surface database error messages.",
+        CheckId::SqlBoolean => "True and false conditions that change the response.",
+        CheckId::SqlTime => "Sleep payloads that delay the response.",
+        CheckId::XssReflected => "Markup that comes back unescaped in the page.",
+        CheckId::PathTraversal => "Dot-dot paths that read files outside the web root.",
+        CheckId::CommandInjection => "Shell separators that run a command on the server.",
+        CheckId::TemplateInjection => "Template expressions the server evaluates.",
+        CheckId::OpenRedirect => "URLs that send the browser to another site.",
+        CheckId::HeaderInjection => "Line breaks that add response headers.",
+        CheckId::XxeFile => "XML entities that read local files.",
+        CheckId::OutOfBand => "Payloads that call the Collaborator catchers.",
+        CheckId::CachePoisoning => "Unkeyed headers that change a cached response.",
+        CheckId::Custom => "A check from the workspace's YAML templates.",
+    }
+}
+
+/// The groups the check list shows, each with its checks in order.
+pub const CHECK_GROUPS: [(&str, &[CheckId]); 4] = [
+    (
+        "Injection",
+        &[
+            CheckId::SqlError,
+            CheckId::SqlBoolean,
+            CheckId::SqlTime,
+            CheckId::CommandInjection,
+            CheckId::TemplateInjection,
+            CheckId::XxeFile,
+        ],
+    ),
+    (
+        "Client side",
+        &[
+            CheckId::XssReflected,
+            CheckId::OpenRedirect,
+            CheckId::HeaderInjection,
+        ],
+    ),
+    (
+        "Files and caching",
+        &[CheckId::PathTraversal, CheckId::CachePoisoning],
+    ),
+    ("Out of band", &[CheckId::OutOfBand]),
+];
+
+/// The checks the Light preset runs: quick ones that neither wait on time delays nor call out.
+pub const LIGHT_CHECKS: [CheckId; 6] = [
+    CheckId::SqlError,
+    CheckId::SqlBoolean,
+    CheckId::XssReflected,
+    CheckId::PathTraversal,
+    CheckId::OpenRedirect,
+    CheckId::HeaderInjection,
+];
+
+/// A scan's target in a few words: the first seed's host, then how many more, or what else
+/// it reads (History exchanges, an API definition).
+pub fn target_label(spec: &ScanTaskSpec) -> String {
+    let host = |url: &str| {
+        let rest = url.split_once("://").map_or(url, |(_, r)| r);
+        rest.split(['/', '?', '#'])
+            .next()
+            .unwrap_or(rest)
+            .to_string()
+    };
+    if let Some(first) = spec.seeds.first() {
+        return match spec.seeds.len() {
+            1 => host(first),
+            n => format!("{} and {} more", host(first), n - 1),
+        };
+    }
+    if !spec.traffic_ids.is_empty() {
+        return format!("{} History exchanges", spec.traffic_ids.len());
+    }
+    if !spec.api.base_url.is_empty() {
+        return host(&spec.api.base_url);
+    }
+    if spec.kind == ScanKind::Api {
+        return "API definition".to_string();
+    }
+    String::new()
 }
 
 pub const STRATEGIES: [(AuditStrategy, &str); 3] = [
@@ -510,6 +581,7 @@ pub fn filter_tasks(
                 return true;
             }
             task.name.to_ascii_lowercase().contains(&needle)
+                || task.target.to_ascii_lowercase().contains(&needle)
                 || task.kind.label().to_ascii_lowercase().contains(&needle)
                 || task.state.label().to_ascii_lowercase().contains(&needle)
         })

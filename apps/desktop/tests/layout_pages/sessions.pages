@@ -3,18 +3,9 @@ press sessions-empty-add
 tick 100
 settle
 == actions
-focus sessions-edit-scope:input
-key Tab
-key Tab
-key Tab
-key Tab
-key Tab
-key Tab
-key Enter
-key Tab
-key Enter
-key Tab
-key Enter
+press sessions-add-action-set-header
+press sessions-add-action-set-cookie
+press sessions-add-action-login-macro
 tick 100
 settle
 == macro
@@ -57,18 +48,34 @@ key a cmd
 key Backspace
 press sessions-add
 press sessions-add
-press sessions-rule-1-dup
+press sessions-toolbar-more
+tick 100
+press sessions-toolbar-more:menu:2
 press sessions-rule-0-on
 focus sessions-edit-name:input
 key a cmd
 type A rule name long enough that it will not fit in the list column at any width at all
 tick 100
 settle
+== more-open
+press sessions-toolbar-more
+tick 100
+settle
 == saved
+key Escape
+tick 100
 press sessions-save
 tick 300
 settle
+== search-empty
+focus sessions-search:input
+type zz-no-such-rule-zz
+tick 100
+settle
 == no-tools-no-actions
+key a cmd
+key Backspace
+press sessions-rule-row-0
 press sessions-tool-Scanner
 press sessions-tool-Intruder
 press sessions-act-0-remove

@@ -1,29 +1,32 @@
-//! Dashboard (Analytics & Logs) pane: workspace analytics, severity breakdown, LLM token/cost
-//! telemetry, risk-scored command audits, live EventBus stream, task goals, and RSI engagement
-//! lessons.
-//!
-//! Workspace overview, telemetry/audit events, goals, and staged RSI lesson promotion gate.
+//! Dashboard pane: the workspace overview (a stat row, findings by severity, LLM usage by model),
+//! one log table merging LLM turn telemetry, risk-scored command audits and the live event
+//! stream (with the chosen line's detail), and task goals, the staged lesson promotion gate and
+//! RSI engagement lessons.
 
 mod host;
 mod model;
+
+pub(crate) use model::utc_stamp;
 
 use penta_agent::lesson_gate::{LessonStage, StagedLesson};
 use penta_core::{
     CommandAuditRecord, EventKind, LlmTurnRecord, RsiLessonRecord, TaskGoalRecord, WorkspaceEvent,
 };
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Align, Builtin, Color, Cx, El, col, el, row, wrap_row};
+use weft::kit::Tone;
+use weft::{Act, Align, Builtin, Color, Cursor, Cx, El, Family, Role, TextAlign, col, el, row};
 
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, color, space, text as role, text_w};
+use crate::ui::{
+    self, FadeScroll, Item, Kind, Size, Tokens, color, form, grid, space, text as role, text_w,
+};
 
 use model::{
-    DashboardTab, LessonMode, LogsSubView, WorkspaceAnalytics, estimate_turn_cost_usd,
-    filter_audits, filter_events, filter_telemetry, format_tokens, format_usd,
-    is_lesson_receipt_verified, promote_lesson_with_operator_signoff, reject_lesson_with_reason,
-    short_blake3, stage_lesson_candidate, staged_lesson_counts,
+    DashboardTab, LessonMode, LogEntry, LogLevel, LogStream, WorkspaceAnalytics,
+    estimate_turn_cost_usd, format_tokens, format_usd, is_lesson_receipt_verified, log_entries,
+    promote_lesson_with_operator_signoff, reject_lesson_with_reason, short_blake3,
+    stage_lesson_candidate, staged_lesson_counts,
 };
 #[cfg(test)]
 use model::{compute_workspace_analytics, load_staged_lessons_kv, save_staged_lessons_kv};
@@ -32,15 +35,27 @@ const MAX_LIVE_EVENTS: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenMenu {
-    LogsSub,
     LessonMode,
 }
 
-#[derive(Default)]
+/// The toolbar panel that is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Panel {
+    LogFilter,
+}
+
 pub struct State {
     tab: DashboardTab,
-    logs_sub: LogsSubView,
     open_menu: Option<OpenMenu>,
+    panel: Option<Panel>,
+    /// Which of [`LogStream::ALL`] the log table shows.
+    log_streams: [bool; 3],
+    /// Which of [`LogLevel::ALL`] the log table shows.
+    log_levels: [bool; 3],
+    /// The log line whose detail shows.
+    selected_log: Option<String>,
+    /// The log table's share of the height over the chosen entry.
+    log_split: ui::SplitState,
     analytics: WorkspaceAnalytics,
     telemetry: Vec<LlmTurnRecord>,
     audits: Vec<CommandAuditRecord>,
@@ -68,7 +83,51 @@ pub struct State {
     next_seq: u64,
     loaded: bool,
     loading: bool,
+    load_error: Option<String>,
     pending_reload: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            tab: DashboardTab::default(),
+            open_menu: None,
+            panel: None,
+            log_streams: [true; 3],
+            log_levels: [true; 3],
+            selected_log: None,
+            log_split: ui::SplitState::new(0.6),
+            analytics: WorkspaceAnalytics::default(),
+            telemetry: Vec::new(),
+            audits: Vec::new(),
+            events: Vec::new(),
+            goals: Vec::new(),
+            lessons: Vec::new(),
+            staged_lessons: Vec::new(),
+            logs_search: String::new(),
+            goal_title: String::new(),
+            goal_constraint: String::new(),
+            goal_proof_note: String::new(),
+            editing_goal_id: None,
+            lesson_title: String::new(),
+            lesson_body: String::new(),
+            lesson_category: String::new(),
+            lesson_mode: LessonMode::default(),
+            editing_lesson_id: None,
+            staged_title: String::new(),
+            staged_body: String::new(),
+            staged_tags: String::new(),
+            staged_evidence: String::new(),
+            staged_reviewer: String::new(),
+            staged_reject_reason: String::new(),
+            staged_gate_error: None,
+            next_seq: 0,
+            loaded: false,
+            loading: false,
+            load_error: None,
+            pending_reload: false,
+        }
+    }
 }
 
 impl State {
@@ -135,6 +194,7 @@ pub fn refresh(app: &mut App) {
         match result {
             Ok(snap) => {
                 let d = &mut app.dashboard;
+                d.load_error = None;
                 d.analytics = snap.analytics;
                 d.telemetry = snap.telemetry;
                 d.audits = snap.audits;
@@ -146,7 +206,7 @@ pub fn refresh(app: &mut App) {
                 d.lessons = snap.lessons;
                 d.staged_lessons = snap.staged_lessons;
             }
-            Err(e) => app.toast(Tone::Danger, format!("Dashboard refresh failed: {e}")),
+            Err(e) => app.dashboard.load_error = Some(e),
         }
         if app.dashboard.pending_reload {
             refresh(app);
@@ -518,23 +578,6 @@ fn reject_staged_action(app: &mut App, lesson_id: String) {
 
 // ---- View --------------------------------------------------------------------------------
 
-fn button_w(t: &weft::Theme, label: &str) -> f32 {
-    let tk = Tokens::of(t);
-    text_w(tk.text.label.size, label) + 2.0 * space::MD + space::XS
-}
-
-fn segmented_w(t: &weft::Theme, labels: &[&str], size: Size) -> f32 {
-    if size == Size::Compact {
-        return 148.0;
-    }
-    let tk = Tokens::of(t);
-    labels
-        .iter()
-        .map(|l| text_w(tk.text.label.size, l) + 2.0 * space::MD + space::XXS)
-        .sum::<f32>()
-        + space::SM
-}
-
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<super::SubTab> {
     super::sections(
@@ -550,67 +593,100 @@ pub fn subtabs(app: &App) -> Vec<super::SubTab> {
 /// The header's sub-tab at `index` was chosen.
 pub fn select_section(app: &mut App, index: usize) {
     app.dashboard.open_menu = None;
+    app.dashboard.panel = None;
     if let Some(&tab) = DashboardTab::ALL.get(index) {
         app.dashboard.tab = tab;
     }
 }
 
+/// The island header's actions (`panes::header_actions`): Refresh.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    vec![
+        ui::chrome_button("dashboard-refresh", "Refresh", Builtin::Refresh)
+            .disabled(app.dashboard.loading)
+            .on_press(|app: &mut App, _| refresh(app))
+            .build(cx)
+            .tooltip("Refresh"),
+    ]
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Dashboard);
     let size = Size::of(width);
-    let d = &app.dashboard;
-
-    let refresh_btn = ui::button(cx, "dashboard-refresh", "Refresh", Kind::Quiet)
-        .icon(Builtin::Refresh)
-        .disabled(d.loading)
-        .on_press(|app: &mut App, _| refresh(app))
-        .build(cx);
-
-    let toolbar = ui::toolbar("dashboard-toolbar", width)
-        .end(
-            Item::new(refresh_btn, button_w(t, "Refresh") + tk.icon + space::XS).fold(
-                1,
-                MenuOption::new("Refresh").on_press(|app: &mut App, _| refresh(app)),
-            ),
-        )
-        .build(app, cx);
-
-    let body = match d.tab {
-        DashboardTab::Overview => overview_view(app, cx, size),
+    let body = match app.dashboard.tab {
+        DashboardTab::Overview => overview_view(app, cx, size, width),
         DashboardTab::Logs => logs_view(app, cx, size, width),
         DashboardTab::Goals => goals_view(app, cx, size),
     };
-
-    col()
-        .key("dashboard-pane")
-        .w_full()
-        .h_full()
-        .child(toolbar)
-        .child(ui::divider(t))
-        .child(body)
+    col().key("dashboard-pane").w_full().h_full().child(body)
 }
 
-/// One stat of the Overview: its label, its figure in tabular numerals and a hint, on the
-/// island's surface (no box: hairlines part the stats).
-fn metric_tile(
+/// Loading or error: what stands in a tab's place until the numbers are read.
+fn placeholder(app: &App, cx: &Cx, what: &str) -> Option<El<App>> {
+    let d = &app.dashboard;
+    if let Some(err) = &d.load_error {
+        return Some(ui::empty_state(
+            cx,
+            "dashboard-load-error",
+            "The dashboard did not load",
+            Some(err.as_str()),
+            Some(
+                ui::button(cx, "dashboard-retry", "Try again", Kind::Quiet)
+                    .icon(Builtin::Refresh)
+                    .on_press(|app: &mut App, _| refresh(app))
+                    .build(cx),
+            ),
+        ));
+    }
+    if !d.loaded {
+        return Some(ui::empty_state(
+            cx,
+            &format!("dashboard-{what}-loading"),
+            "Loading…",
+            None,
+            None,
+        ));
+    }
+    None
+}
+
+/// A titled region on the inset: the title, a count or note after it, then the body.
+fn region(
     cx: &Cx,
     key: &str,
-    label: &str,
-    value: String,
-    hint: String,
-    accent: Option<Color>,
+    title: &str,
+    note: Option<String>,
+    body: impl IntoIterator<Item = El<App>>,
 ) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let mut val_el = role::heading(t, value.clone())
+    col()
+        .key(key)
+        .w_full()
+        .child(
+            row()
+                .w_full()
+                .pad_xy(tk.inset, tk.block)
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(role::body_strong(t, title).role(Role::Heading))
+                .children(note.map(|n| role::label(t, n).tabular_nums())),
+        )
+        .children(body)
+}
+
+/// One stat of the row: its label (12) over its figure (17, mono).
+fn stat(cx: &Cx, key: &str, label: &str, value: String, ink: Option<Color>) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mut figure = role::heading(t, value.clone())
+        .family(Family::Mono)
         .tabular_nums()
         .max_lines(1)
         .tooltip(value)
         .min_w(0.0);
-    if let Some(c) = accent {
-        val_el = val_el.color(c);
+    if let Some(c) = ink {
+        figure = figure.color(c);
     }
     col()
         .key(key)
@@ -620,540 +696,509 @@ fn metric_tile(
         .pad_xy(tk.inset, tk.block)
         .gap(space::XS)
         .child(role::label(t, label).tooltip(label).min_w(0.0))
-        .child(val_el)
-        .child(role::caption(t, hint.clone()).tooltip(hint).min_w(0.0))
+        .child(figure)
 }
 
-/// The stats in rows of `per_row`, a hairline between neighbours and between rows.
-fn metric_grid(t: &weft::Theme, per_row: usize, tiles: Vec<El<App>>) -> El<App> {
-    let mut grid = col().key("dashboard-kpi-grid").w_full();
-    let mut tiles = tiles.into_iter().peekable();
-    let mut first_row = true;
-    while tiles.peek().is_some() {
-        if !first_row {
-            grid = grid.child(ui::divider(t));
-        }
-        first_row = false;
-        let mut line = row().w_full().align(Align::Stretch);
-        for i in 0..per_row {
-            if i > 0 {
-                line = line.child(ui::vdivider(t));
-            }
-            line = line.child(match tiles.next() {
-                Some(tile) => tile,
-                None => el().w(0.0).grow(1.0),
-            });
-        }
-        grid = grid.child(line);
+/// A grid head: `(label, width, numeric)`.
+fn grid_head<'a>(
+    t: &weft::Theme,
+    cells: impl IntoIterator<Item = (&'a str, f32, bool)>,
+) -> El<App> {
+    let ink = grid::Ink::of(t);
+    let mut head = row()
+        .role(Role::Row)
+        .w_full()
+        .h(ink.row_h)
+        .shrink(0.0)
+        .align(Align::Center);
+    for (d, (label, w, numeric)) in cells.into_iter().enumerate() {
+        head = head.child(grid::header_cell(&ink, d, w, label, numeric));
     }
-    grid
+    head.child(
+        el().absolute()
+            .left(0.0)
+            .right(0.0)
+            .bottom(0.0)
+            .h(1.0)
+            .fill(ink.line),
+    )
 }
 
-fn severity_bar_row(cx: &Cx, label: &str, count: usize, total: usize, bar_color: Color) -> El<App> {
-    let t = cx.theme();
-    let pct = if total > 0 {
-        (count as f32 / total as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let pct_label = format!("{count} ({:.0}%)", pct * 100.0);
+fn severity_bar(t: &weft::Theme, share: f32, ink: Color) -> El<App> {
     let mut track = row()
-        .grow(1.0)
+        .w_full()
         .h(space::SM)
         .radius(space::XS)
         .fill(color::hairline(t))
         .clip();
-    if pct > 0.0 {
-        track = track.child(
-            el().w(0.0)
-                .grow(pct)
-                .h_full()
-                .radius(space::XS)
-                .fill(bar_color),
-        );
+    if share > 0.0 {
+        track = track.child(el().w(0.0).grow(share).h_full().radius(space::XS).fill(ink));
     }
-    let rem = (1.0 - pct).max(0.0);
-    if rem > 0.0 {
-        track = track.child(el().w(0.0).grow(rem).h_full());
+    if share < 1.0 {
+        track = track.child(el().w(0.0).grow(1.0 - share).h_full());
     }
-    row()
-        .w_full()
-        .gap(space::MD)
-        .align(Align::Center)
-        .child(role::label(t, label).w(72.0).shrink(0.0))
-        .child(track)
-        .child(
-            role::figure(t, pct_label.clone())
-                .tooltip(pct_label)
-                .w(88.0)
-                .shrink(0.0),
-        )
+    track
 }
 
-fn overview_view(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn overview_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
+    if let Some(stand_in) = placeholder(app, cx, "overview") {
+        return stand_in;
+    }
     let t = cx.theme();
-    let tk = Tokens::of(t);
-    let a = &app.dashboard.analytics;
+    let d = &app.dashboard;
+    let a = &d.analytics;
     let sev = a.findings_by_severity;
-    let total_tokens = a.llm_total_tokens();
-
-    let proven_goals = app
-        .dashboard
+    let proven = d
         .goals
         .iter()
         .filter(|g| g.status.eq_ignore_ascii_case("proven"))
         .count();
-    let total_goals = app.dashboard.goals.len();
 
-    let tiles = vec![
-        metric_tile(
+    let stats = [
+        stat(
             cx,
             "dashboard-kpi-traffic",
-            "HTTP Exchanges",
+            "Exchanges",
             a.traffic_count.to_string(),
-            "Captured in workspace".to_string(),
             None,
         ),
-        metric_tile(
+        stat(
             cx,
             "dashboard-kpi-findings",
-            "Verified / Findings",
-            format!("{} / {}", a.findings_verified, a.findings_total),
-            format!("{} critical · {} high", sev.critical, sev.high),
+            "Findings",
+            a.findings_total.to_string(),
             (sev.critical > 0).then_some(t.colors.danger),
         ),
-        metric_tile(
+        stat(
+            cx,
+            "dashboard-kpi-verified",
+            "Verified",
+            a.findings_verified.to_string(),
+            None,
+        ),
+        stat(
             cx,
             "dashboard-kpi-passive",
-            "Passive Alerts",
+            "Passive alerts",
             a.passive_alerts_count.to_string(),
-            "Live response checks".to_string(),
-            (a.passive_alerts_count > 0).then_some(t.colors.warning),
+            None,
         ),
-        metric_tile(
+        stat(
             cx,
             "dashboard-kpi-coverage",
-            "Coverage Surfaces",
+            "Coverage",
             a.coverage_count.to_string(),
-            "Ledger entries recorded".to_string(),
             None,
         ),
-        metric_tile(
+        stat(
             cx,
             "dashboard-kpi-hypotheses",
-            "Open Hypotheses",
-            format!("{} / {}", a.hypotheses_open, a.hypotheses_total),
-            "Active investigation paths".to_string(),
+            "Open hypotheses",
+            format!("{}/{}", a.hypotheses_open, a.hypotheses_total),
             None,
         ),
-        metric_tile(
+        stat(
             cx,
             "dashboard-kpi-llm",
-            "LLM Tokens & Cost",
-            format!(
-                "{} ({})",
-                format_tokens(total_tokens),
-                format_usd(a.llm_estimated_cost_usd)
-            ),
-            format!(
-                "{} turns · {} in / {} out",
-                a.llm_turns_total,
-                format_tokens(a.llm_prompt_tokens),
-                format_tokens(a.llm_completion_tokens)
-            ),
+            "LLM cost",
+            format_usd(a.llm_estimated_cost_usd),
             None,
         ),
-        metric_tile(
-            cx,
-            "dashboard-kpi-audits",
-            "Command Audits",
-            a.command_audits_count.to_string(),
-            "Shell AST risk checks".to_string(),
-            None,
-        ),
-        metric_tile(
+        stat(
             cx,
             "dashboard-kpi-goals",
-            "Task Goals",
-            format!("{proven_goals} / {total_goals}"),
-            "Proven engagement objectives".to_string(),
-            (proven_goals > 0 && proven_goals == total_goals).then_some(t.colors.success),
+            "Goals proven",
+            format!("{proven}/{}", d.goals.len()),
+            None,
         ),
     ];
-    let per_row = if size == Size::Compact { 2 } else { 4 };
-    let metrics = metric_grid(t, per_row, tiles);
-
-    let severity_block = col()
-        .key("dashboard-severity-block")
-        .w_full()
-        .grow(1.0)
-        .child(ui::section_header(
-            cx,
-            "dashboard-severity-head",
-            "Findings by Severity",
-            [role::caption(t, format!("{} total", sev.total()))],
-        ))
-        .child(
-            col()
-                .w_full()
-                .pad_xy(tk.inset, space::MD)
-                .gap(space::SM)
-                .child(severity_bar_row(
-                    cx,
-                    "Critical",
-                    sev.critical,
-                    sev.total(),
-                    t.colors.danger,
-                ))
-                .child(severity_bar_row(
-                    cx,
-                    "High",
-                    sev.high,
-                    sev.total(),
-                    t.colors.warning,
-                ))
-                .child(severity_bar_row(
-                    cx,
-                    "Medium",
-                    sev.medium,
-                    sev.total(),
-                    t.colors.accent,
-                ))
-                .child(severity_bar_row(
-                    cx,
-                    "Low",
-                    sev.low,
-                    sev.total(),
-                    t.colors.success,
-                ))
-                .child(severity_bar_row(
-                    cx,
-                    "Info",
-                    sev.info,
-                    sev.total(),
-                    t.colors.text_muted,
-                )),
-        );
-
-    let llm_block = {
-        let mut content = col().w_full().pad_xy(tk.inset, space::MD).gap(space::SM);
-        if a.provider_usage.is_empty() {
-            content = content.child(role::body(
-                t,
-                "No LLM turns recorded yet. Run an autonomous assessment to track provider, model, token counts, and estimated cost here.",
-            ).color(t.colors.text_muted));
-        } else {
-            for (idx, row_data) in a.provider_usage.iter().enumerate() {
-                let model_label = format!("{} / {}", row_data.provider, row_data.model);
-                let token_str = format!(
-                    "{} turns · {} in / {} out · {}",
-                    row_data.turns,
-                    format_tokens(row_data.prompt_tokens),
-                    format_tokens(row_data.completion_tokens),
-                    format_usd(row_data.estimated_cost_usd),
-                );
-                content = content.child(
-                    row()
-                        .key(format!("dashboard-provider-{idx}"))
-                        .w_full()
-                        .gap(space::SM)
-                        .align(Align::Center)
-                        .child(
-                            role::data(t, model_label.clone())
-                                .tooltip(model_label)
-                                .min_w(0.0)
-                                .grow(1.0),
-                        )
-                        .child(
-                            role::figure(t, token_str.clone())
-                                .tooltip(token_str)
-                                .shrink(0.0),
-                        ),
-                );
-                if idx + 1 < a.provider_usage.len() {
-                    content = content.child(ui::divider(t));
-                }
-            }
+    let per_row = if size == Size::Compact { 4 } else { 8 };
+    let mut stat_rows = col().key("dashboard-kpi-row").w_full();
+    let mut stats = stats.into_iter().peekable();
+    while stats.peek().is_some() {
+        let mut line = row().w_full();
+        for _ in 0..per_row {
+            line = line.child(stats.next().unwrap_or_else(|| el().w(0.0).grow(1.0)));
         }
-        col()
-            .key("dashboard-llm-block")
-            .w_full()
-            .grow(1.0)
-            .child(ui::section_header(
-                cx,
-                "dashboard-llm-head",
-                "LLM Usage & Estimated Cost",
-                [role::caption(
-                    t,
-                    format!(
-                        "{} · {}",
-                        format_tokens(total_tokens),
-                        format_usd(a.llm_estimated_cost_usd)
-                    ),
-                )],
-            ))
-            .child(content)
-    };
+        stat_rows = stat_rows.child(line);
+    }
 
-    let breakdown_row = if size == Size::Compact {
-        col()
-            .w_full()
-            .child(severity_block)
-            .child(ui::divider(t))
-            .child(llm_block)
+    // Findings by severity: a count, a share and a bar per level.
+    let ink = grid::Ink::of(t);
+    let (lvl_w, count_w, share_w) = (120.0, 88.0, 88.0);
+    let bar_w = (width - lvl_w - count_w - share_w).max(120.0);
+    let total = sev.total();
+    let levels = [
+        ("Critical", sev.critical, t.colors.danger),
+        ("High", sev.high, t.colors.warning),
+        ("Medium", sev.medium, t.colors.accent),
+        ("Low", sev.low, t.colors.success),
+        ("Info", sev.info, t.colors.text_muted),
+    ];
+    let mut sev_rows = vec![grid_head(
+        t,
+        [
+            ("Severity", lvl_w, false),
+            ("Count", count_w, true),
+            ("Share", share_w, true),
+            ("", bar_w, false),
+        ],
+    )];
+    for (label, count, bar) in levels {
+        let share = if total > 0 {
+            count as f32 / total as f32
+        } else {
+            0.0
+        };
+        let cells = [
+            role::label(t, label).color(t.colors.text_body),
+            grid::data(&ink, count.to_string(), ink.body).text_align(TextAlign::End),
+            grid::data(&ink, format!("{:.0}%", share * 100.0), ink.muted)
+                .text_align(TextAlign::End),
+            severity_bar(t, share, bar),
+        ];
+        let widths = [lvl_w, count_w, share_w, bar_w];
+        sev_rows.push(
+            grid::row_of(
+                &ink,
+                false,
+                None,
+                0.0,
+                cells
+                    .into_iter()
+                    .zip(widths)
+                    .enumerate()
+                    .map(|(d, (inner, w))| grid::cell(&ink, d, w, Some(inner))),
+            )
+            .key(format!("dashboard-sev-{}", label.to_ascii_lowercase())),
+        );
+    }
+    let severity = region(
+        cx,
+        "dashboard-severity-block",
+        "Findings by severity",
+        Some(ui::count_label(total, "finding", "findings")),
+        sev_rows,
+    );
+
+    // LLM usage by model.
+    let num_w = 104.0;
+    let model_w = (width - 4.0 * num_w).max(200.0);
+    let mut llm_rows = Vec::new();
+    if a.provider_usage.is_empty() {
+        llm_rows.push(
+            row().w_full().pad_xy(Tokens::of(t).inset, 0.0).child(role::body(
+                t,
+                "No LLM turns yet. An agent assessment records its provider, model, tokens and cost here.",
+            ).color(t.colors.text_muted)),
+        );
     } else {
-        row()
+        llm_rows.push(grid_head(
+            t,
+            [
+                ("Model", model_w, false),
+                ("Turns", num_w, true),
+                ("Input tokens", num_w, true),
+                ("Output tokens", num_w, true),
+                ("Cost", num_w, true),
+            ],
+        ));
+        for (idx, u) in a.provider_usage.iter().enumerate() {
+            let name = format!("{}/{}", u.provider, u.model);
+            let cells = [
+                grid::data(&ink, name.clone(), ink.body).tooltip(name),
+                grid::data(&ink, u.turns.to_string(), ink.body).text_align(TextAlign::End),
+                grid::data(&ink, format_tokens(u.prompt_tokens), ink.body)
+                    .text_align(TextAlign::End),
+                grid::data(&ink, format_tokens(u.completion_tokens), ink.body)
+                    .text_align(TextAlign::End),
+                grid::data(&ink, format_usd(u.estimated_cost_usd), ink.body)
+                    .text_align(TextAlign::End),
+            ];
+            let widths = [model_w, num_w, num_w, num_w, num_w];
+            llm_rows.push(
+                grid::row_of(
+                    &ink,
+                    false,
+                    None,
+                    0.0,
+                    cells
+                        .into_iter()
+                        .zip(widths)
+                        .enumerate()
+                        .map(|(d, (inner, w))| grid::cell(&ink, d, w, Some(inner))),
+                )
+                .key(format!("dashboard-provider-{idx}")),
+            );
+        }
+    }
+    let llm = region(
+        cx,
+        "dashboard-llm-block",
+        "LLM usage by model",
+        Some(format!(
+            "{} tokens over {}",
+            format_tokens(a.llm_total_tokens()),
+            ui::count_label(a.llm_turns_total, "turn", "turns")
+        )),
+        llm_rows,
+    );
+
+    let audits = region(
+        cx,
+        "dashboard-audit-block",
+        "Command audits",
+        Some(ui::count_label(a.command_audits_count, "audit", "audits")),
+        [row()
             .w_full()
-            .align(Align::Start)
-            .child(severity_block)
-            .child(ui::vdivider(t))
-            .child(llm_block)
-    };
+            .pad_xy(Tokens::of(t).inset, 0.0)
+            .child(
+                role::body(
+                    t,
+                    "Every shell command an agent runs is parsed and risk-scored first. The Logs tab lists them.",
+                )
+                .color(t.colors.text_muted),
+            ),
+         el().w_full().h(Tokens::of(t).block)],
+    );
 
     col()
-        .key("dashboard-overview-scroll")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .child(metrics)
+        .fade_scroll_y(cx, "dashboard-overview-scroll", ui::Surface::Island)
+        .child(stat_rows)
         .child(ui::divider(t))
-        .child(breakdown_row)
+        .child(severity)
+        .child(ui::divider(t))
+        .child(llm)
+        .child(ui::divider(t))
+        .child(audits)
 }
+
+fn level_tone(level: LogLevel) -> Tone {
+    match level {
+        LogLevel::Info => Tone::Neutral,
+        LogLevel::Warning => Tone::Warning,
+        LogLevel::Error => Tone::Danger,
+    }
+}
+
+fn log_filter_panel(app: &App, cx: &Cx) -> El<App> {
+    let d = &app.dashboard;
+    let mut streams = ui::option_list("dashboard-logs-filter-stream", "Stream");
+    let counts = [d.telemetry.len(), d.audits.len(), d.events.len()];
+    for (i, s) in LogStream::ALL.iter().enumerate() {
+        streams = streams.option(
+            format!("dashboard-logs-filter-stream-{i}"),
+            s.label(),
+            ui::count_label(counts[i], "line", "lines"),
+            d.log_streams[i],
+        );
+    }
+    let streams = streams
+        .on_toggle(|app: &mut App, _, i, on| {
+            if let Some(slot) = app.dashboard.log_streams.get_mut(i) {
+                *slot = on;
+            }
+        })
+        .on_all(|app: &mut App, _, on| app.dashboard.log_streams = [on; 3])
+        .build(cx);
+    let mut levels = ui::option_list("dashboard-logs-filter-level", "Level");
+    for (i, l) in LogLevel::ALL.iter().enumerate() {
+        levels = levels.option(
+            format!("dashboard-logs-filter-level-{i}"),
+            l.label(),
+            "",
+            d.log_levels[i],
+        );
+    }
+    let levels = levels
+        .on_toggle(|app: &mut App, _, i, on| {
+            if let Some(slot) = app.dashboard.log_levels.get_mut(i) {
+                *slot = on;
+            }
+        })
+        .on_all(|app: &mut App, _, on| app.dashboard.log_levels = [on; 3])
+        .build(cx);
+    let active = d.log_streams.contains(&false) || d.log_levels.contains(&false);
+    ui::popover_panel(
+        "dashboard-logs-filter-panel",
+        "dashboard-logs-filter",
+        "Filter",
+    )
+    .child(streams)
+    .child(levels)
+    .on_reset(active, |app: &mut App, _| {
+        app.dashboard.log_streams = [true; 3];
+        app.dashboard.log_levels = [true; 3];
+    })
+    .on_close(|app: &mut App, _| app.dashboard.panel = None)
+    .build(cx)
+}
+
+const LOG_TIME_W: f32 = 144.0;
+const LOG_LEVEL_W: f32 = 96.0;
+const LOG_STREAM_W: f32 = 136.0;
+const LOG_SOURCE_W: f32 = 184.0;
 
 fn logs_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let d = &app.dashboard;
+    let entries = log_entries(
+        &d.telemetry,
+        &d.audits,
+        &d.events,
+        &d.logs_search,
+        &d.log_streams,
+        &d.log_levels,
+    );
 
-    let sub_labels = LogsSubView::ALL.map(LogsSubView::label);
-    let sub_idx = LogsSubView::ALL
-        .iter()
-        .position(|&s| s == d.logs_sub)
-        .unwrap_or(0);
-    let sub_seg = ui::segmented("dashboard-logs-sub", "Log stream", sub_labels)
-        .selected(Some(sub_idx))
-        .on_select(|app: &mut App, _, i| {
-            app.dashboard.open_menu = None;
-            if let Some(&sub) = LogsSubView::ALL.get(i) {
-                app.dashboard.logs_sub = sub;
-            }
-        })
-        .fold(
-            size,
-            d.open_menu == Some(OpenMenu::LogsSub),
-            |app: &mut App, open| {
-                app.dashboard.open_menu = open.then_some(OpenMenu::LogsSub);
-            },
-        )
-        .build(cx);
-
-    let search_w = match size {
-        Size::Compact => 160.0,
-        Size::Regular => 220.0,
-        Size::Wide => 280.0,
-    };
-    let search_input = ui::field(
+    let search_w = (width * 0.36).clamp(200.0, 360.0);
+    let search = ui::field(
         cx,
         "dashboard-logs-search",
-        "Filter logs",
+        "Search logs",
         d.logs_search.clone(),
     )
-    .placeholder("Filter logs…")
+    .placeholder("Search model, command, actor, summary…")
     .on_change(|app: &mut App, _, v| app.dashboard.logs_search = v)
     .build(cx)
     .w(search_w);
-
-    let sub_bar = ui::toolbar("dashboard-logs-toolbar", width)
-        .start(Item::new(sub_seg, segmented_w(t, &sub_labels, size)))
-        .end(Item::new(search_input, search_w))
+    let total = d.telemetry.len() + d.audits.len() + d.events.len();
+    let counts = if entries.len() == total {
+        ui::count_label(total, "line", "lines")
+    } else {
+        format!("{} of {total}", entries.len())
+    };
+    let count_w = text_w(tk.text.label.size, &counts) + space::XS;
+    let active =
+        usize::from(d.log_streams.contains(&false)) + usize::from(d.log_levels.contains(&false));
+    let panel = (d.panel == Some(Panel::LogFilter)).then(|| log_filter_panel(app, cx));
+    let toolbar = ui::toolbar("dashboard-logs-toolbar", width)
+        .start(Item::new(search, search_w))
+        .end(Item::new(
+            role::label(t, counts)
+                .key("dashboard-logs-count")
+                .tabular_nums(),
+            count_w,
+        ))
+        .filter(
+            cx,
+            "dashboard-logs-filter",
+            active,
+            |app: &mut App, on| app.dashboard.panel = on.then_some(Panel::LogFilter),
+            panel,
+        )
         .build(app, cx);
 
-    let content = match d.logs_sub {
-        LogsSubView::Telemetry => {
-            let rows = filter_telemetry(&d.telemetry, &d.logs_search);
-            if rows.is_empty() {
-                ui::empty_state(
-                    cx,
-                    "dashboard-telemetry-empty",
-                    "No LLM turns recorded",
-                    Some(if d.telemetry.is_empty() {
-                        "Run an autonomous assessment or agent turn to record provider, model, and token counts."
-                    } else {
-                        "No LLM turns match the current search filter."
-                    }),
-                    None,
-                )
-            } else {
-                let mut list_col = col()
-                    .key("dashboard-telemetry-list")
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .scroll_y();
-                for turn in rows {
-                    let cost = estimate_turn_cost_usd(turn);
-                    let meta = format!(
-                        "{} · #{} · {} / {}",
-                        turn.session_id,
-                        turn.turn_index + 1,
-                        turn.provider,
-                        turn.model
-                    );
-                    let tokens = format!(
-                        "{} in / {} out ({})",
-                        turn.prompt_tokens,
-                        turn.completion_tokens,
-                        format_usd(cost)
-                    );
-                    list_col = list_col
-                        .child(
-                            row()
-                                .key(format!("dashboard-turn-{}", turn.id))
-                                .w_full()
-                                .shrink(0.0)
-                                .pad_xy(tk.inset, space::SM)
-                                .gap(space::MD)
-                                .align(Align::Center)
-                                .child(ui::tag(
-                                    cx,
-                                    format!("#{}", turn.turn_index + 1),
-                                    Tone::Neutral,
-                                ))
-                                .child(
-                                    role::data(t, meta.clone())
-                                        .tooltip(meta)
-                                        .min_w(0.0)
-                                        .grow(1.0),
-                                )
-                                .child(role::figure(t, tokens.clone()).tooltip(tokens).shrink(0.0)),
-                        )
-                        .child(ui::divider(t));
-                }
-                list_col
-            }
+    let content = if let Some(stand_in) = placeholder(app, cx, "logs") {
+        stand_in
+    } else if total == 0 {
+        ui::empty_state(
+            cx,
+            "dashboard-logs-empty",
+            "Nothing logged yet",
+            Some(
+                "LLM turns, risk-scored shell commands and workspace events from the proxy, scanner, terminal and agents show here.",
+            ),
+            None,
+        )
+    } else if entries.is_empty() {
+        ui::empty_state(
+            cx,
+            "dashboard-logs-filtered",
+            "No lines match",
+            Some("Clear the search or turn streams and levels back on in Filter."),
+            None,
+        )
+    } else {
+        let ink = grid::Ink::of(t);
+        let show_source = size != Size::Compact;
+        let summary_w = (width
+            - LOG_TIME_W
+            - LOG_LEVEL_W
+            - LOG_STREAM_W
+            - if show_source { LOG_SOURCE_W } else { 0.0 })
+        .max(200.0);
+        let mut heads = vec![
+            ("Time", LOG_TIME_W, false),
+            ("Level", LOG_LEVEL_W, false),
+            ("Stream", LOG_STREAM_W, false),
+        ];
+        if show_source {
+            heads.push(("Source", LOG_SOURCE_W, false));
         }
-        LogsSubView::Audits => {
-            let rows = filter_audits(&d.audits, &d.logs_search);
-            if rows.is_empty() {
-                ui::empty_state(
-                    cx,
-                    "dashboard-audits-empty",
-                    "No command audits recorded",
-                    Some(if d.audits.is_empty() {
-                        "Commands evaluated by the Shell AST policy and 0–100 risk scorer appear here."
-                    } else {
-                        "No command audits match the current search filter."
-                    }),
-                    None,
-                )
-            } else {
-                let mut list_col = col()
-                    .key("dashboard-audits-list")
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .scroll_y();
-                for audit in rows {
-                    let tone = if audit.risk_score >= 75 {
-                        Tone::Danger
-                    } else if audit.risk_score >= 40 {
-                        Tone::Warning
-                    } else {
-                        Tone::Success
-                    };
-                    let reasons = audit.risk_reasons.join("; ");
-                    list_col = list_col
-                        .child(
-                            col()
-                                .key(format!("dashboard-audit-{}", audit.id))
-                                .w_full()
-                                .shrink(0.0)
-                                .pad_xy(tk.inset, space::SM)
-                                .gap(space::XS)
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .gap(space::SM)
-                                        .align(Align::Center)
-                                        .child(ui::tag(
-                                            cx,
-                                            format!("{}/100", audit.risk_score),
-                                            tone,
-                                        ))
-                                        .child(ui::tag(cx, audit.decision.clone(), Tone::Neutral))
-                                        .child(
-                                            role::data(t, audit.command.clone())
-                                                .tooltip(audit.command.clone())
-                                                .min_w(0.0)
-                                                .grow(1.0),
-                                        ),
-                                )
-                                .children((!reasons.is_empty()).then(|| {
-                                    role::caption(t, reasons.clone())
-                                        .tooltip(reasons)
-                                        .min_w(0.0)
-                                })),
-                        )
-                        .child(ui::divider(t));
-                }
-                list_col
+        heads.push(("Summary", summary_w, false));
+        let head = grid_head(t, heads.clone());
+        let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
+            cx,
+            "dashboard-logs-list",
+            ui::Surface::Island,
+        );
+        for e in entries.iter().take(500) {
+            let mut cells = vec![
+                grid::data(&ink, utc_stamp(e.at_ms), ink.muted),
+                ui::tag(cx, e.level.label(), level_tone(e.level)),
+                role::label(t, e.stream.label()).color(t.colors.text_body),
+            ];
+            if show_source {
+                cells.push(grid::data(&ink, e.source.clone(), ink.body).tooltip(e.source.clone()));
             }
+            cells.push(
+                role::label(t, e.summary.clone())
+                    .color(t.colors.text_body)
+                    .tooltip(e.summary.clone())
+                    .w(0.0)
+                    .grow(1.0),
+            );
+            let id = e.id.clone();
+            let chosen = d.selected_log.as_deref() == Some(e.id.as_str());
+            rows = rows.child(
+                grid::row_of(
+                    &ink,
+                    chosen,
+                    None,
+                    0.0,
+                    cells
+                        .into_iter()
+                        .zip(&heads)
+                        .enumerate()
+                        .map(|(i, (inner, (_, w, _)))| grid::cell(&ink, i, *w, Some(inner))),
+                )
+                .key(format!("dashboard-{}", e.id))
+                .cursor(Cursor::Pointer)
+                .on_press(move |app: &mut App| app.dashboard.selected_log = Some(id.clone())),
+            );
         }
-        LogsSubView::Events => {
-            let rows = filter_events(&d.events, &d.logs_search);
-            if rows.is_empty() {
-                ui::empty_state(
-                    cx,
-                    "dashboard-events-empty",
-                    "No workspace events yet",
-                    Some(if d.events.is_empty() {
-                        "Live workspace events from proxy, scanner, terminal, and agent stream here."
-                    } else {
-                        "No events match the current search filter."
-                    }),
-                    None,
+        let table = col()
+            .key("dashboard-logs-table")
+            .role(Role::Grid)
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .child(head)
+            .child(rows);
+        match d
+            .selected_log
+            .as_deref()
+            .and_then(|id| entries.iter().find(|e| e.id == id))
+        {
+            Some(entry) => col().w_full().grow(1.0).h(0.0).child(
+                ui::split(
+                    "dashboard-logs-split",
+                    "Resize the log table and the entry",
+                    &d.log_split,
+                    (width, app.below_toolbar(cx, Pane::Dashboard)),
                 )
-            } else {
-                let mut list_col = col()
-                    .key("dashboard-events-list")
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .scroll_y();
-                for ev in rows.into_iter().take(200) {
-                    let kind_str = model::event_kind_label(ev.kind);
-                    let actor_str = model::actor_label(ev.actor);
-                    list_col = list_col
-                        .child(
-                            row()
-                                .key(format!("dashboard-event-{}", ev.id))
-                                .w_full()
-                                .shrink(0.0)
-                                .pad_xy(tk.inset, space::SM)
-                                .gap(space::SM)
-                                .align(Align::Center)
-                                .child({
-                                    let id = format!("#{}", ev.id);
-                                    role::data_muted(t, id.clone())
-                                        .tooltip(id)
-                                        .w(48.0)
-                                        .shrink(0.0)
-                                })
-                                .child(ui::tag(cx, actor_str, Tone::Neutral))
-                                .child(ui::tag(cx, kind_str, Tone::Accent))
-                                .child(
-                                    role::body(t, ev.summary.clone())
-                                        .max_lines(1)
-                                        .tooltip(ev.summary.clone())
-                                        .min_w(0.0)
-                                        .grow(1.0),
-                                ),
-                        )
-                        .child(ui::divider(t));
-                }
-                list_col
-            }
+                .axis(ui::Axis::Vertical)
+                .bounds(0.2, 0.85)
+                .build(cx, table, log_detail(app, cx, entry), |s| {
+                    &mut s.dashboard.log_split
+                }),
+            ),
+            None => table,
         }
     };
 
@@ -1162,208 +1207,540 @@ fn logs_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(sub_bar)
+        .child(toolbar)
         .child(ui::divider(t))
         .child(content)
 }
 
-fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
+/// A labelled value of a detail: the label, then the value in mono.
+fn fact(t: &weft::Theme, label: &str, value: String) -> El<App> {
+    row()
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Center)
+        .child(role::label(t, label).w(112.0).shrink(0.0))
+        .child(role::data(t, value.clone()).tooltip(value).min_w(0.0))
+}
+
+/// The chosen log line in full: its facts, then what the record holds.
+fn log_detail(app: &App, cx: &Cx, entry: &LogEntry) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let d = &app.dashboard;
-
-    // ---- Task Goals section --------------------------------------------------------------
-    let goal_title_field = ui::field(
-        cx,
-        "dashboard-goal-title",
-        "Goal title",
-        d.goal_title.clone(),
-    )
-    .placeholder("Goal (e.g., Verify multi-tenant invoice isolation)")
-    .on_change(|app: &mut App, _, v| app.dashboard.goal_title = v)
-    .build(cx);
-    let goal_constraint_field = ui::field(
-        cx,
-        "dashboard-goal-constraint",
-        "Operational constraint",
-        d.goal_constraint.clone(),
-    )
-    .placeholder("Constraint (e.g., Read-only probes on billing endpoints)")
-    .on_change(|app: &mut App, _, v| app.dashboard.goal_constraint = v)
-    .build(cx);
-    let goal_proof_field = ui::field(
-        cx,
-        "dashboard-goal-proof",
-        "Proof note",
-        d.goal_proof_note.clone(),
-    )
-    .placeholder("Optional proof note…")
-    .on_change(|app: &mut App, _, v| app.dashboard.goal_proof_note = v)
-    .build(cx);
-
-    let save_goal_label = if d.editing_goal_id.is_some() {
-        "Update Goal"
-    } else {
-        "Add Goal"
-    };
-    let save_goal_btn = ui::button(cx, "dashboard-goal-save", save_goal_label, Kind::Primary)
-        .on_press(|app: &mut App, _| save_goal(app))
-        .build(cx);
-    let cancel_goal_edit = d.editing_goal_id.is_some().then(|| {
-        ui::button(cx, "dashboard-goal-cancel", "Cancel", Kind::Ghost)
-            .on_press(|app: &mut App, _| {
-                app.dashboard.editing_goal_id = None;
-                app.dashboard.goal_title.clear();
-                app.dashboard.goal_constraint.clear();
-                app.dashboard.goal_proof_note.clear();
-            })
-            .build(cx)
-    });
-
-    let goal_form = if size != Size::Wide {
-        col()
-            .w_full()
-            .pad_xy(tk.inset, space::MD)
-            .gap(space::SM)
-            .child(goal_title_field.w_full())
-            .child(goal_constraint_field.w_full())
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(goal_proof_field.min_w(0.0).grow(1.0))
-                    .child(save_goal_btn)
-                    .children(cancel_goal_edit),
-            )
-    } else {
-        col()
-            .w_full()
-            .pad_xy(tk.inset, space::MD)
-            .gap(space::SM)
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(goal_title_field.min_w(0.0).grow(1.0))
-                    .child(goal_constraint_field.min_w(0.0).grow(1.0))
-                    .child(goal_proof_field.w(200.0).shrink(0.0))
-                    .child(save_goal_btn)
-                    .children(cancel_goal_edit),
-            )
-    };
-
-    let mut goals_section = col()
-        .key("dashboard-goals-section")
-        .w_full()
-        .child(ui::section_header(
-            cx,
-            "dashboard-goals-head",
-            &format!("Task Goals & Operational Constraints ({})", d.goals.len()),
-            [],
-        ))
-        .child(goal_form);
-
-    if d.goals.is_empty() {
-        goals_section = goals_section.child(
-            col()
-                .w_full()
-                .pad_xy(tk.inset, space::MD)
-                .child(
-                    role::body(
-                        t,
-                        "No task goals yet. Define assessment goals and safety constraints to track proof coverage.",
-                    )
-                    .color(t.colors.text_muted),
-                ),
-        );
-    } else {
-        for g in &d.goals {
-            let gid = g.id.clone();
-            let gid_edit = g.id.clone();
-            let proven = g.status.eq_ignore_ascii_case("proven");
-            let g_clone = g.clone();
-            goals_section = goals_section.child(ui::divider(t)).child(
-                row()
-                    .key(format!("dashboard-goal-row-{}", g.id))
-                    .w_full()
-                    .pad_xy(tk.inset, space::SM)
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(ui::tag(
-                        cx,
-                        g.status.clone(),
-                        if proven { Tone::Success } else { Tone::Accent },
-                    ))
-                    .child(
-                        col()
-                            .min_w(0.0)
-                            .grow(1.0)
-                            .gap(space::XXS)
-                            .child(
-                                role::body_strong(t, g.title.clone())
-                                    .tooltip(g.title.clone())
-                                    .min_w(0.0),
-                            )
-                            .child({
-                                let meta = if g.proof_note.trim().is_empty() {
-                                    g.constraint_rule.clone()
-                                } else {
-                                    format!("{} · {}", g.constraint_rule, g.proof_note)
-                                };
-                                role::caption(t, meta.clone()).tooltip(meta).min_w(0.0)
-                            }),
-                    )
-                    .child(
-                        ui::button(
-                            cx,
-                            &format!("dashboard-goal-edit-{}", g.id),
-                            "Edit",
-                            Kind::Ghost,
-                        )
-                        .on_press(move |app: &mut App, _| {
-                            app.dashboard.editing_goal_id = Some(gid_edit.clone());
-                            app.dashboard.goal_title = g_clone.title.clone();
-                            app.dashboard.goal_constraint = g_clone.constraint_rule.clone();
-                            app.dashboard.goal_proof_note = g_clone.proof_note.clone();
-                        })
-                        .build(cx),
-                    )
-                    .child(
-                        ui::button(
-                            cx,
-                            &format!("dashboard-goal-toggle-{}", g.id),
-                            if proven { "Reopen" } else { "Mark Proven" },
-                            Kind::Quiet,
-                        )
-                        .on_press(move |app: &mut App, _| toggle_goal_proven(app, gid.clone()))
-                        .build(cx),
-                    ),
-            );
+    let mut facts = vec![
+        fact(t, "Time", utc_stamp(entry.at_ms)),
+        fact(t, "Stream", entry.stream.label().to_string()),
+        fact(t, "Level", entry.level.label().to_string()),
+        fact(t, "Source", entry.source.clone()),
+    ];
+    let mut body: Option<String> = None;
+    let raw_id = entry.id.split_once('-').map_or("", |(_, id)| id);
+    match entry.stream {
+        LogStream::Telemetry => {
+            if let Some(turn) = d.telemetry.iter().find(|x| x.id.to_string() == raw_id) {
+                facts.push(fact(t, "Session", turn.session_id.clone()));
+                facts.push(fact(
+                    t,
+                    "Tokens",
+                    format!("{} in, {} out", turn.prompt_tokens, turn.completion_tokens),
+                ));
+                facts.push(fact(t, "Cost", format_usd(estimate_turn_cost_usd(turn))));
+                body = Some(format!(
+                    "Request\n{}\n\nResponse\n{}",
+                    turn.request_json, turn.response_json
+                ));
+            }
+        }
+        LogStream::Audits => {
+            if let Some(a) = d.audits.iter().find(|x| x.id.to_string() == raw_id) {
+                facts.push(fact(t, "Risk", format!("{}/100", a.risk_score)));
+                facts.push(fact(t, "Decision", a.decision.clone()));
+                let mut text = a.command.clone();
+                if !a.risk_reasons.is_empty() {
+                    text.push_str("\n\n");
+                    text.push_str(&a.risk_reasons.join("\n"));
+                }
+                body = Some(text);
+            }
+        }
+        LogStream::Events => {
+            if let Some(ev) = d.events.iter().find(|x| x.id.to_string() == raw_id) {
+                facts.push(fact(
+                    t,
+                    "Kind",
+                    model::event_kind_label(ev.kind).to_string(),
+                ));
+                body = serde_json::to_string_pretty(&ev.payload).ok();
+            }
         }
     }
+    let mut out = col()
+        .key("dashboard-log-detail")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "dashboard-log-detail-scroll", ui::Surface::Island)
+        .child(
+            col()
+                .w_full()
+                .pad_xy(tk.inset, tk.block)
+                .gap(space::SM)
+                .child(
+                    role::title(t, entry.summary.clone())
+                        .role(Role::Heading)
+                        .tooltip(entry.summary.clone())
+                        .min_w(0.0),
+                )
+                .children(facts),
+        );
+    if let Some(text) = body {
+        out = out.child(ui::divider(t)).child(
+            col().w_full().pad_xy(tk.inset, tk.block).child(
+                ui::code_view("dashboard-log-body", text.clone(), ui::text_version(&text))
+                    .max_height(320.0)
+                    .build(cx),
+            ),
+        );
+    }
+    out
+}
 
-    // ---- RSI Lessons section -------------------------------------------------------------
-    let lesson_title_field = ui::field(
-        cx,
-        "dashboard-lesson-title",
-        "RSI lesson title",
-        d.lesson_title.clone(),
-    )
-    .placeholder("Lesson title")
-    .on_change(|app: &mut App, _, v| app.dashboard.lesson_title = v)
-    .build(cx);
-    let lesson_body_field = ui::field(
-        cx,
-        "dashboard-lesson-body",
-        "RSI lesson guidance",
-        d.lesson_body.clone(),
-    )
-    .placeholder("Reusable lesson injected into autonomous prompts")
-    .on_change(|app: &mut App, _, v| app.dashboard.lesson_body = v)
-    .build(cx);
+/// An item row of a Goals section: a status tag, its words, then its actions.
+fn item_row(key: String, lead: Vec<El<App>>, words: El<App>, actions: Vec<El<App>>) -> El<App> {
+    row()
+        .key(key)
+        .w_full()
+        .pad_xy(0.0, space::MD)
+        .gap(space::SM)
+        .align(Align::Center)
+        .children(lead)
+        .child(words.min_w(0.0).grow(1.0))
+        .children(actions)
+}
 
+/// Words of an item row: its name, then lines of detail.
+fn item_words(t: &weft::Theme, title: &str, lines: Vec<String>) -> El<App> {
+    let mut c = col().gap(space::XXS).child(
+        role::body_strong(t, title)
+            .tooltip(title.to_string())
+            .min_w(0.0),
+    );
+    for l in lines.into_iter().filter(|l| !l.trim().is_empty()) {
+        c = c.child(role::label(t, l.clone()).tooltip(l).min_w(0.0));
+    }
+    c
+}
+
+/// A form's line of fields: side by side when there is room, else one under the other.
+fn field_line(size: Size, fields: Vec<(El<App>, f32)>) -> El<App> {
+    if size == Size::Compact {
+        let mut c = col().w_full().gap(space::MD);
+        for (f, _) in fields {
+            c = c.child(f.w_full());
+        }
+        c
+    } else {
+        let mut r = row().w_full().gap(space::LG).align(Align::End);
+        for (f, grow) in fields {
+            r = r.child(el().w(0.0).grow(grow).child(f.w_full()));
+        }
+        r
+    }
+}
+
+fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
+    if let Some(stand_in) = placeholder(app, cx, "goals") {
+        return stand_in;
+    }
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let d = &app.dashboard;
+    let labelled = |key: &str, label: &str, control: El<App>| {
+        form::field(cx, &format!("{key}-field"), label, control).w_full()
+    };
+
+    // ---- Task goals ----------------------------------------------------------------------
+    let goal_editor = col()
+        .key("dashboard-goal-editor")
+        .w_full()
+        .pad_xy(0.0, tk.block)
+        .gap(space::MD)
+        .child(field_line(
+            size,
+            vec![
+                (
+                    labelled(
+                        "dashboard-goal-title",
+                        "Goal",
+                        ui::field(cx, "dashboard-goal-title", "Goal", d.goal_title.clone())
+                            .placeholder("Verify multi-tenant invoice isolation")
+                            .on_change(|app: &mut App, _, v| app.dashboard.goal_title = v)
+                            .build(cx)
+                            .w_full(),
+                    ),
+                    1.0,
+                ),
+                (
+                    labelled(
+                        "dashboard-goal-constraint",
+                        "Constraint",
+                        ui::field(
+                            cx,
+                            "dashboard-goal-constraint",
+                            "Constraint",
+                            d.goal_constraint.clone(),
+                        )
+                        .placeholder("Read-only probes on billing endpoints")
+                        .on_change(|app: &mut App, _, v| app.dashboard.goal_constraint = v)
+                        .build(cx)
+                        .w_full(),
+                    ),
+                    1.0,
+                ),
+            ],
+        ))
+        .child(
+            row().w_full().gap(space::SM).align(Align::End).child(
+                labelled(
+                    "dashboard-goal-proof",
+                    "Proof note",
+                    ui::field(
+                        cx,
+                        "dashboard-goal-proof",
+                        "Proof note",
+                        d.goal_proof_note.clone(),
+                    )
+                    .placeholder("Optional: what proves it")
+                    .on_change(|app: &mut App, _, v| app.dashboard.goal_proof_note = v)
+                    .build(cx)
+                    .w_full(),
+                )
+                .w(0.0)
+                .grow(1.0),
+            ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(el().grow(1.0))
+                .children(d.editing_goal_id.is_some().then(|| {
+                    ui::button(cx, "dashboard-goal-cancel", "Cancel", Kind::Ghost)
+                        .on_press(|app: &mut App, _| {
+                            app.dashboard.editing_goal_id = None;
+                            app.dashboard.goal_title.clear();
+                            app.dashboard.goal_constraint.clear();
+                            app.dashboard.goal_proof_note.clear();
+                        })
+                        .build(cx)
+                }))
+                .child(
+                    ui::button(
+                        cx,
+                        "dashboard-goal-save",
+                        if d.editing_goal_id.is_some() {
+                            "Update goal"
+                        } else {
+                            "Add goal"
+                        },
+                        Kind::Primary,
+                    )
+                    .on_press(|app: &mut App, _| save_goal(app))
+                    .build(cx),
+                ),
+        );
+    let mut goal_rows = vec![goal_editor];
+    if d.goals.is_empty() {
+        goal_rows.push(
+            row().w_full().pad_xy(0.0, tk.block).child(
+                role::body(t, "No goals yet. Each goal is proven or open; the agent works inside its constraint.")
+                    .color(t.colors.text_muted),
+            ),
+        );
+    }
+    for g in &d.goals {
+        let proven = g.status.eq_ignore_ascii_case("proven");
+        let (gid, g_edit) = (g.id.clone(), g.clone());
+        goal_rows.push(item_row(
+            format!("dashboard-goal-row-{}", g.id),
+            vec![ui::tag(
+                cx,
+                if proven { "Proven" } else { "Open" },
+                if proven { Tone::Success } else { Tone::Accent },
+            )],
+            item_words(
+                t,
+                &g.title,
+                vec![
+                    g.constraint_rule.clone(),
+                    if g.proof_note.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("Proof: {}", g.proof_note)
+                    },
+                ],
+            ),
+            vec![
+                ui::button(
+                    cx,
+                    &format!("dashboard-goal-edit-{}", g.id),
+                    "Edit",
+                    Kind::Ghost,
+                )
+                .on_press(move |app: &mut App, _| {
+                    app.dashboard.editing_goal_id = Some(g_edit.id.clone());
+                    app.dashboard.goal_title = g_edit.title.clone();
+                    app.dashboard.goal_constraint = g_edit.constraint_rule.clone();
+                    app.dashboard.goal_proof_note = g_edit.proof_note.clone();
+                })
+                .build(cx),
+                ui::button(
+                    cx,
+                    &format!("dashboard-goal-toggle-{}", g.id),
+                    if proven { "Reopen" } else { "Mark proven" },
+                    Kind::Quiet,
+                )
+                .on_press(move |app: &mut App, _| toggle_goal_proven(app, gid.clone()))
+                .build(cx),
+            ],
+        ));
+    }
+    let goals = form::section(
+        cx,
+        "dashboard-goals-section",
+        "Task goals",
+        Some("What the assessment must prove, and the rule it works within."),
+        goal_rows,
+    );
+
+    // ---- Staged lesson promotion gate ----------------------------------------------------
+    let (pending, verified, rejected) = staged_lesson_counts(&d.staged_lessons);
+    let staged_editor = col()
+        .key("dashboard-staged-editor")
+        .w_full()
+        .pad_xy(0.0, tk.block)
+        .gap(space::MD)
+        .child(field_line(
+            size,
+            vec![
+                (
+                    labelled(
+                        "dashboard-staged-title",
+                        "Candidate title",
+                        ui::field(
+                            cx,
+                            "dashboard-staged-title",
+                            "Candidate title",
+                            d.staged_title.clone(),
+                        )
+                        .placeholder("Check tenant IDs on every object route")
+                        .on_change(|app: &mut App, _, v| app.dashboard.staged_title = v)
+                        .build(cx)
+                        .w_full(),
+                    ),
+                    1.0,
+                ),
+                (
+                    labelled(
+                        "dashboard-staged-tags",
+                        "Tags",
+                        ui::field(cx, "dashboard-staged-tags", "Tags", d.staged_tags.clone())
+                            .placeholder("idor, authz")
+                            .on_change(|app: &mut App, _, v| app.dashboard.staged_tags = v)
+                            .build(cx)
+                            .w_full(),
+                    ),
+                    0.5,
+                ),
+            ],
+        ))
+        .child(
+            row().w_full().gap(space::SM).align(Align::End).child(
+                labelled(
+                    "dashboard-staged-body",
+                    "Guidance",
+                    ui::field(
+                        cx,
+                        "dashboard-staged-body",
+                        "Guidance",
+                        d.staged_body.clone(),
+                    )
+                    .placeholder("The reusable lesson; secrets and personal data are refused")
+                    .on_change(|app: &mut App, _, v| app.dashboard.staged_body = v)
+                    .build(cx)
+                    .w_full(),
+                )
+                .w(0.0)
+                .grow(1.0),
+            ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(el().grow(1.0))
+                .child(
+                    ui::button(cx, "dashboard-staged-submit", "Stage", Kind::Quiet)
+                        .on_press(|app: &mut App, _| stage_candidate_action(app))
+                        .build(cx),
+                ),
+        )
+        .child(field_line(
+            size,
+            vec![
+                (
+                    labelled(
+                        "dashboard-staged-evidence",
+                        "Evidence digest (BLAKE3)",
+                        ui::field(
+                            cx,
+                            "dashboard-staged-evidence",
+                            "Evidence digest (BLAKE3)",
+                            d.staged_evidence.clone(),
+                        )
+                        .placeholder("64 hex characters")
+                        .on_change(|app: &mut App, _, v| app.dashboard.staged_evidence = v)
+                        .build(cx)
+                        .w_full(),
+                    ),
+                    1.0,
+                ),
+                (
+                    labelled(
+                        "dashboard-staged-reviewer",
+                        "Reviewer",
+                        ui::field(
+                            cx,
+                            "dashboard-staged-reviewer",
+                            "Reviewer",
+                            d.staged_reviewer.clone(),
+                        )
+                        .placeholder("operator")
+                        .on_change(|app: &mut App, _, v| app.dashboard.staged_reviewer = v)
+                        .build(cx)
+                        .w_full(),
+                    ),
+                    0.5,
+                ),
+                (
+                    labelled(
+                        "dashboard-staged-reject-reason",
+                        "Rejection reason",
+                        ui::field(
+                            cx,
+                            "dashboard-staged-reject-reason",
+                            "Rejection reason",
+                            d.staged_reject_reason.clone(),
+                        )
+                        .placeholder("Only when rejecting")
+                        .on_change(|app: &mut App, _, v| app.dashboard.staged_reject_reason = v)
+                        .build(cx)
+                        .w_full(),
+                    ),
+                    1.0,
+                ),
+            ],
+        ));
+    let mut staged_rows = vec![staged_editor];
+    if let Some(err) = &d.staged_gate_error {
+        staged_rows.push(
+            row()
+                .key("dashboard-staged-error")
+                .w_full()
+                .pad_xy(0.0, space::MD)
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(
+                    role::label(t, format!("Refused: {err}"))
+                        .color(t.colors.danger)
+                        .tooltip(err.clone())
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .child(
+                    ui::button(cx, "dashboard-staged-error-dismiss", "Dismiss", Kind::Ghost)
+                        .on_press(|app: &mut App, _| app.dashboard.staged_gate_error = None)
+                        .build(cx),
+                ),
+        );
+    }
+    if d.staged_lessons.is_empty() {
+        staged_rows.push(
+            row().w_full().pad_xy(0.0, tk.block).child(
+                role::body(
+                    t,
+                    "No candidates yet. Stage one, then promote it with an evidence digest or reject it with a reason.",
+                )
+                .color(t.colors.text_muted),
+            ),
+        );
+    }
+    for lesson in &d.staged_lessons {
+        let verified_ok = is_lesson_receipt_verified(lesson);
+        let (stage_label, stage_tone) = match lesson.stage {
+            LessonStage::Pending => ("Pending", Tone::Warning),
+            LessonStage::Verified if verified_ok => ("Verified", Tone::Success),
+            LessonStage::Verified => ("Receipt invalid", Tone::Danger),
+            LessonStage::Rejected => ("Rejected", Tone::Danger),
+        };
+        let mut lines = vec![lesson.body.clone()];
+        if !lesson.tags.is_empty() {
+            lines.push(format!("Tags: {}", lesson.tags.join(", ")));
+        }
+        if let Some(receipt) = &lesson.receipt {
+            lines.push(format!(
+                "Receipt {}, evidence {}, verified by {}",
+                short_blake3(&receipt.receipt_blake3),
+                short_blake3(&receipt.evidence_blake3),
+                receipt.verifier.canonical_label()
+            ));
+        }
+        if let Some(reason) = &lesson.rejection_reason {
+            lines.push(format!("Rejected: {reason}"));
+        }
+        let mut actions = Vec::new();
+        if lesson.stage == LessonStage::Pending {
+            let (promote, reject) = (lesson.id.clone(), lesson.id.clone());
+            actions.push(
+                ui::button(
+                    cx,
+                    &format!("dashboard-staged-promote-{}", lesson.id),
+                    "Promote",
+                    Kind::Quiet,
+                )
+                .on_press(move |app: &mut App, _| promote_staged_action(app, promote.clone()))
+                .build(cx),
+            );
+            actions.push(
+                ui::button(
+                    cx,
+                    &format!("dashboard-staged-reject-{}", lesson.id),
+                    "Reject",
+                    Kind::Ghost,
+                )
+                .on_press(move |app: &mut App, _| reject_staged_action(app, reject.clone()))
+                .build(cx),
+            );
+        }
+        staged_rows.push(item_row(
+            format!("dashboard-staged-row-{}", lesson.id),
+            vec![ui::tag(cx, stage_label, stage_tone)],
+            item_words(t, &lesson.title, lines),
+            actions,
+        ));
+    }
+    let staged_note = format!("{pending} pending, {verified} verified, {rejected} rejected.");
+    let staged = form::section(
+        cx,
+        "dashboard-staged-section",
+        "Lesson promotion gate",
+        Some(staged_note.as_str()),
+        staged_rows,
+    );
+
+    // ---- RSI lessons ---------------------------------------------------------------------
     let mode_idx = LessonMode::ALL
         .iter()
         .position(|&m| m == d.lesson_mode)
@@ -1381,453 +1758,175 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
             }
         })
         .build(cx);
-
-    let save_lesson_label = if d.editing_lesson_id.is_some() {
-        "Update Lesson"
-    } else {
-        "Save Lesson"
-    };
-    let save_lesson_btn = ui::button(cx, "dashboard-lesson-save", save_lesson_label, Kind::Quiet)
-        .on_press(|app: &mut App, _| save_lesson(app))
-        .build(cx);
-    let cancel_lesson_edit = d.editing_lesson_id.is_some().then(|| {
-        ui::button(cx, "dashboard-lesson-cancel", "Cancel", Kind::Ghost)
-            .on_press(|app: &mut App, _| {
-                app.dashboard.editing_lesson_id = None;
-                app.dashboard.lesson_title.clear();
-                app.dashboard.lesson_body.clear();
-                app.dashboard.lesson_category.clear();
-            })
-            .build(cx)
-    });
-
-    let lesson_form = if size != Size::Wide {
-        col()
-            .w_full()
-            .pad_xy(tk.inset, space::MD)
-            .gap(space::SM)
-            .child(lesson_title_field.w_full())
-            .child(lesson_body_field.w_full())
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(mode_select)
-                    .child(save_lesson_btn)
-                    .children(cancel_lesson_edit),
-            )
-    } else {
-        row()
-            .w_full()
-            .pad_xy(tk.inset, space::MD)
-            .gap(space::SM)
-            .align(Align::Center)
-            .child(lesson_title_field.w(200.0).shrink(0.0))
-            .child(lesson_body_field.min_w(0.0).grow(1.0))
-            .child(mode_select)
-            .child(save_lesson_btn)
-            .children(cancel_lesson_edit)
-    };
-
-    let mut lessons_section = col()
-        .key("dashboard-lessons-section")
+    let lesson_editor = col()
+        .key("dashboard-lesson-editor")
         .w_full()
-        .child(ui::section_header(
-            cx,
-            "dashboard-lessons-head",
-            &format!("RSI Engagement Lessons ({})", d.lessons.len()),
-            [],
-        ))
-        .child(lesson_form);
-
-    if d.lessons.is_empty() {
-        lessons_section = lessons_section.child(
-            col()
-                .w_full()
-                .pad_xy(tk.inset, space::MD)
-                .child(
-                    role::body(
-                        t,
-                        "No RSI lessons yet. Capture reusable engagement lessons with off, shadow, or inject prompt modes.",
-                    )
-                    .color(t.colors.text_muted),
-                ),
-        );
-    } else {
-        for l in &d.lessons {
-            let lid_mode = l.id.clone();
-            let lid_withdraw = l.id.clone();
-            let l_clone = l.clone();
-            let mode = LessonMode::from_str_lossy(&l.mode);
-            let mode_tone = match mode {
-                LessonMode::Inject => Tone::Accent,
-                LessonMode::Shadow => Tone::Warning,
-                LessonMode::Off => Tone::Neutral,
-            };
-            lessons_section = lessons_section.child(ui::divider(t)).child(
-                row()
-                    .key(format!("dashboard-lesson-row-{}", l.id))
-                    .w_full()
-                    .pad_xy(tk.inset, space::SM)
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(ui::tag(cx, mode.as_str(), mode_tone))
-                    .children(l.withdrawn.then(|| ui::tag(cx, "withdrawn", Tone::Danger)))
-                    .child(
-                        col()
-                            .min_w(0.0)
-                            .grow(1.0)
-                            .gap(space::XXS)
-                            .child(
-                                role::body_strong(t, l.title.clone())
-                                    .tooltip(l.title.clone())
-                                    .min_w(0.0),
-                            )
-                            .child(
-                                role::caption(t, l.lesson.clone())
-                                    .tooltip(l.lesson.clone())
-                                    .min_w(0.0),
-                            ),
-                    )
-                    .child(
-                        ui::button(
+        .pad_xy(0.0, tk.block)
+        .gap(space::MD)
+        .child(field_line(
+            size,
+            vec![
+                (
+                    labelled(
+                        "dashboard-lesson-title",
+                        "Lesson",
+                        ui::field(
                             cx,
-                            &format!("dashboard-lesson-edit-{}", l.id),
-                            "Edit",
-                            Kind::Ghost,
+                            "dashboard-lesson-title",
+                            "Lesson",
+                            d.lesson_title.clone(),
                         )
-                        .on_press(move |app: &mut App, _| {
-                            app.dashboard.editing_lesson_id = Some(l_clone.id.clone());
-                            app.dashboard.lesson_title = l_clone.title.clone();
-                            app.dashboard.lesson_body = l_clone.lesson.clone();
-                            app.dashboard.lesson_category = l_clone.category.clone();
-                            app.dashboard.lesson_mode = LessonMode::from_str_lossy(&l_clone.mode);
-                        })
-                        .build(cx),
-                    )
-                    .child(
-                        ui::button(
-                            cx,
-                            &format!("dashboard-lesson-mode-{}", l.id),
-                            format!("Mode: {}", mode.label()).as_str(),
-                            Kind::Quiet,
-                        )
-                        .on_press(move |app: &mut App, _| cycle_lesson_mode(app, lid_mode.clone()))
-                        .build(cx),
-                    )
-                    .child(
-                        ui::button(
-                            cx,
-                            &format!("dashboard-lesson-withdraw-{}", l.id),
-                            if l.withdrawn { "Restore" } else { "Withdraw" },
-                            Kind::Ghost,
-                        )
-                        .on_press(move |app: &mut App, _| {
-                            toggle_lesson_withdrawn(app, lid_withdraw.clone())
-                        })
-                        .build(cx),
+                        .placeholder("Lesson title")
+                        .on_change(|app: &mut App, _, v| app.dashboard.lesson_title = v)
+                        .build(cx)
+                        .w_full(),
                     ),
-            );
-        }
-    }
-
-    // ---- Staged Lesson Promotion Gate section --------------------------------------------
-    let (staged_pending, staged_verified, staged_rejected) =
-        staged_lesson_counts(&d.staged_lessons);
-
-    let staged_title_field = ui::field(
-        cx,
-        "dashboard-staged-title",
-        "Candidate lesson title",
-        d.staged_title.clone(),
-    )
-    .placeholder("Candidate lesson title")
-    .on_change(|app: &mut App, _, v| app.dashboard.staged_title = v)
-    .build(cx);
-
-    let staged_body_field = ui::field(
-        cx,
-        "dashboard-staged-body",
-        "Candidate lesson body",
-        d.staged_body.clone(),
-    )
-    .placeholder("Lesson guidance (secrets & PII blocked)")
-    .on_change(|app: &mut App, _, v| app.dashboard.staged_body = v)
-    .build(cx);
-
-    let staged_tags_field = ui::field(
-        cx,
-        "dashboard-staged-tags",
-        "Candidate lesson tags",
-        d.staged_tags.clone(),
-    )
-    .placeholder("Tags (idor, authz)")
-    .on_change(|app: &mut App, _, v| app.dashboard.staged_tags = v)
-    .build(cx);
-
-    let stage_btn = ui::button(
-        cx,
-        "dashboard-staged-submit",
-        "Stage Candidate",
-        Kind::Quiet,
-    )
-    .on_press(|app: &mut App, _| stage_candidate_action(app))
-    .build(cx);
-
-    let staged_evidence_field = ui::field(
-        cx,
-        "dashboard-staged-evidence",
-        "Evidence BLAKE3 digest",
-        d.staged_evidence.clone(),
-    )
-    .placeholder("64-char hex BLAKE3 evidence digest")
-    .on_change(|app: &mut App, _, v| app.dashboard.staged_evidence = v)
-    .build(cx);
-
-    let staged_reviewer_field = ui::field(
-        cx,
-        "dashboard-staged-reviewer",
-        "Operator sign-off reviewer",
-        d.staged_reviewer.clone(),
-    )
-    .placeholder("Reviewer (operator)")
-    .on_change(|app: &mut App, _, v| app.dashboard.staged_reviewer = v)
-    .build(cx);
-
-    let staged_reject_field = ui::field(
-        cx,
-        "dashboard-staged-reject-reason",
-        "Rejection reason",
-        d.staged_reject_reason.clone(),
-    )
-    .placeholder("Rejection reason (if rejecting)")
-    .on_change(|app: &mut App, _, v| app.dashboard.staged_reject_reason = v)
-    .build(cx);
-
-    let staged_forms = if size != Size::Wide {
-        col()
-            .w_full()
-            .pad_xy(tk.inset, space::MD)
-            .gap(space::SM)
-            .child(staged_title_field.w_full())
-            .child(staged_body_field.w_full())
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(staged_tags_field.min_w(0.0).grow(1.0))
-                    .child(stage_btn),
-            )
-            .child(staged_evidence_field.w_full())
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(staged_reviewer_field.min_w(0.0).grow(1.0))
-                    .child(staged_reject_field.min_w(0.0).grow(1.0)),
-            )
-    } else {
-        col()
-            .w_full()
-            .pad_xy(tk.inset, space::MD)
-            .gap(space::SM)
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(staged_title_field.w(220.0).shrink(0.0))
-                    .child(staged_body_field.min_w(0.0).grow(1.0))
-                    .child(staged_tags_field.w(180.0).shrink(0.0))
-                    .child(stage_btn),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(staged_evidence_field.min_w(0.0).grow(1.0))
-                    .child(staged_reviewer_field.w(180.0).shrink(0.0))
-                    .child(staged_reject_field.min_w(0.0).grow(1.0)),
-            )
-    };
-
-    let mut staged_section = col()
-        .key("dashboard-staged-section")
-        .w_full()
-        .child(ui::section_header(
-            cx,
-            "dashboard-staged-head",
-            &format!("Staged Lesson Promotion Gate ({})", d.staged_lessons.len()),
-            [role::caption(
-                t,
-                format!(
-                    "{staged_pending} pending · {staged_verified} verified · {staged_rejected} rejected"
+                    1.0,
                 ),
-            )],
+                (
+                    labelled(
+                        "dashboard-lesson-body",
+                        "Guidance",
+                        ui::field(
+                            cx,
+                            "dashboard-lesson-body",
+                            "Guidance",
+                            d.lesson_body.clone(),
+                        )
+                        .placeholder("Injected into autonomous prompts")
+                        .on_change(|app: &mut App, _, v| app.dashboard.lesson_body = v)
+                        .build(cx)
+                        .w_full(),
+                    ),
+                    2.0,
+                ),
+            ],
         ))
-        .child(staged_forms);
-
-    if let Some(err) = &d.staged_gate_error {
-        staged_section = staged_section.child(
+        .child(
             row()
-                .key("dashboard-staged-error")
                 .w_full()
-                .pad_xy(tk.inset, space::SM)
+                .gap(space::SM)
+                .align(Align::End)
+                .child(labelled("dashboard-lesson-mode", "Mode", mode_select)),
+        )
+        .child(
+            row()
+                .w_full()
                 .gap(space::SM)
                 .align(Align::Center)
-                .fill(color::well(t))
-                .child(ui::tag(cx, "Fail-Closed", Tone::Danger))
-                .child(
-                    role::caption(t, err.clone())
-                        .color(t.colors.danger)
-                        .tooltip(err.clone())
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .child(
-                    ui::button(cx, "dashboard-staged-error-dismiss", "Dismiss", Kind::Ghost)
+                .child(el().grow(1.0))
+                .children(d.editing_lesson_id.is_some().then(|| {
+                    ui::button(cx, "dashboard-lesson-cancel", "Cancel", Kind::Ghost)
                         .on_press(|app: &mut App, _| {
-                            app.dashboard.staged_gate_error = None;
+                            app.dashboard.editing_lesson_id = None;
+                            app.dashboard.lesson_title.clear();
+                            app.dashboard.lesson_body.clear();
+                            app.dashboard.lesson_category.clear();
                         })
-                        .build(cx),
-                ),
-        );
-    }
-
-    if d.staged_lessons.is_empty() {
-        staged_section = staged_section.child(
-            col()
-                .w_full()
-                .pad_xy(tk.inset, space::MD)
+                        .build(cx)
+                }))
                 .child(
-                    role::body(
-                        t,
-                        "No staged candidate lessons yet. Stage a secret-free candidate, then promote with a 64-char hex BLAKE3 evidence digest (OperatorSignOff) or reject with rationale.",
+                    ui::button(
+                        cx,
+                        "dashboard-lesson-save",
+                        if d.editing_lesson_id.is_some() {
+                            "Update lesson"
+                        } else {
+                            "Save lesson"
+                        },
+                        Kind::Quiet,
                     )
-                    .color(t.colors.text_muted),
+                    .on_press(|app: &mut App, _| save_lesson(app))
+                    .build(cx),
                 ),
         );
-    } else {
-        for lesson in &d.staged_lessons {
-            let verified_ok = is_lesson_receipt_verified(lesson);
-            let (stage_label, stage_tone) = match lesson.stage {
-                LessonStage::Pending => ("Pending", Tone::Warning),
-                LessonStage::Verified if verified_ok => ("Verified", Tone::Success),
-                LessonStage::Verified => ("Receipt Invalid", Tone::Danger),
-                LessonStage::Rejected => ("Rejected", Tone::Danger),
-            };
-            let lid_promote = lesson.id.clone();
-            let lid_reject = lesson.id.clone();
-
-            let mut detail_col = col()
-                .min_w(0.0)
-                .grow(1.0)
-                .gap(space::XXS)
-                .child(
-                    role::body_strong(t, lesson.title.clone())
-                        .tooltip(lesson.title.clone())
-                        .min_w(0.0),
+    let mut lesson_rows = vec![lesson_editor];
+    if d.lessons.is_empty() {
+        lesson_rows.push(
+            row().w_full().pad_xy(0.0, tk.block).child(
+                role::body(
+                    t,
+                    "No lessons yet. A lesson is off, shadowed (logged only) or injected into prompts.",
                 )
-                .child(
-                    role::caption(t, lesson.body.clone())
-                        .tooltip(lesson.body.clone())
-                        .min_w(0.0),
-                );
-
-            if !lesson.tags.is_empty() {
-                let mut tag_strip = wrap_row().gap(space::XS).align(Align::Center);
-                for tag in &lesson.tags {
-                    tag_strip = tag_strip.child(ui::tag(cx, tag.clone(), Tone::Neutral));
-                }
-                detail_col = detail_col.child(tag_strip);
-            }
-
-            if let Some(receipt) = &lesson.receipt {
-                let receipt_summary = format!(
-                    "BLAKE3 receipt {} · evidence {} · {}",
-                    short_blake3(&receipt.receipt_blake3),
-                    short_blake3(&receipt.evidence_blake3),
-                    receipt.verifier.canonical_label()
-                );
-                let receipt_full = format!(
-                    "receipt={} evidence={} verifier={}",
-                    receipt.receipt_blake3,
-                    receipt.evidence_blake3,
-                    receipt.verifier.canonical_label()
-                );
-                detail_col = detail_col.child(
-                    role::data(t, receipt_summary)
-                        .tooltip(receipt_full)
-                        .min_w(0.0),
-                );
-            }
-
-            if let Some(reason) = &lesson.rejection_reason {
-                let reason_text = format!("Rejected: {reason}");
-                detail_col = detail_col.child(
-                    role::caption(t, reason_text.clone())
-                        .color(t.colors.danger)
-                        .tooltip(reason_text)
-                        .min_w(0.0),
-                );
-            }
-
-            let mut row_el = row()
-                .key(format!("dashboard-staged-row-{}", lesson.id))
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(ui::tag(cx, stage_label, stage_tone))
-                .child(detail_col);
-
-            if lesson.stage == LessonStage::Pending {
-                row_el = row_el
-                    .child(
-                        ui::button(
-                            cx,
-                            &format!("dashboard-staged-promote-{}", lesson.id),
-                            "Promote",
-                            Kind::Quiet,
-                        )
-                        .on_press(move |app: &mut App, _| {
-                            promote_staged_action(app, lid_promote.clone())
-                        })
-                        .build(cx),
-                    )
-                    .child(
-                        ui::button(
-                            cx,
-                            &format!("dashboard-staged-reject-{}", lesson.id),
-                            "Reject",
-                            Kind::Ghost,
-                        )
-                        .on_press(move |app: &mut App, _| {
-                            reject_staged_action(app, lid_reject.clone())
-                        })
-                        .build(cx),
-                    );
-            }
-
-            staged_section = staged_section.child(ui::divider(t)).child(row_el);
-        }
+                .color(t.colors.text_muted),
+            ),
+        );
     }
+    for l in &d.lessons {
+        let mode = LessonMode::from_str_lossy(&l.mode);
+        let mode_tone = match mode {
+            LessonMode::Inject => Tone::Accent,
+            LessonMode::Shadow => Tone::Warning,
+            LessonMode::Off => Tone::Neutral,
+        };
+        let (lid_mode, lid_withdraw, l_edit) = (l.id.clone(), l.id.clone(), l.clone());
+        let mut lead = vec![ui::tag(cx, mode.label(), mode_tone)];
+        if l.withdrawn {
+            lead.push(ui::tag(cx, "Withdrawn", Tone::Danger));
+        }
+        lesson_rows.push(item_row(
+            format!("dashboard-lesson-row-{}", l.id),
+            lead,
+            item_words(t, &l.title, vec![l.lesson.clone()]),
+            vec![
+                ui::button(
+                    cx,
+                    &format!("dashboard-lesson-edit-{}", l.id),
+                    "Edit",
+                    Kind::Ghost,
+                )
+                .on_press(move |app: &mut App, _| {
+                    app.dashboard.editing_lesson_id = Some(l_edit.id.clone());
+                    app.dashboard.lesson_title = l_edit.title.clone();
+                    app.dashboard.lesson_body = l_edit.lesson.clone();
+                    app.dashboard.lesson_category = l_edit.category.clone();
+                    app.dashboard.lesson_mode = LessonMode::from_str_lossy(&l_edit.mode);
+                })
+                .build(cx),
+                ui::button(
+                    cx,
+                    &format!("dashboard-lesson-mode-{}", l.id),
+                    &format!("Set {}", mode.next().label().to_ascii_lowercase()),
+                    Kind::Quiet,
+                )
+                .on_press(move |app: &mut App, _| cycle_lesson_mode(app, lid_mode.clone()))
+                .build(cx)
+                .tooltip(format!("Switch to {}", mode.next().label())),
+                ui::button(
+                    cx,
+                    &format!("dashboard-lesson-withdraw-{}", l.id),
+                    if l.withdrawn { "Restore" } else { "Withdraw" },
+                    Kind::Ghost,
+                )
+                .on_press(move |app: &mut App, _| {
+                    toggle_lesson_withdrawn(app, lid_withdraw.clone())
+                })
+                .build(cx),
+            ],
+        ));
+    }
+    let lessons = form::section(
+        cx,
+        "dashboard-lessons-section",
+        "Engagement lessons",
+        Some("Reusable lessons the agents learn from past engagements."),
+        lesson_rows,
+    );
 
     col()
-        .key("dashboard-goals-scroll")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
-        .child(goals_section)
-        .child(ui::divider(t))
-        .child(staged_section)
-        .child(ui::divider(t))
-        .child(lessons_section)
+        .fade_scroll_y(cx, "dashboard-goals-scroll", ui::Surface::Island)
+        .child(
+            col()
+                .w_full()
+                .pad_xy(tk.inset, space::XL)
+                .child(form::sections(
+                    "dashboard-goals-form",
+                    [goals, staged, lessons],
+                )),
+        )
 }
 
 #[cfg(test)]
@@ -1840,6 +1939,7 @@ mod tests {
         TrafficRecord, WorkspaceStore,
     };
 
+    use super::model::{filter_audits, filter_events, filter_telemetry};
     use super::*;
 
     #[test]
@@ -2262,5 +2362,68 @@ mod tests {
         );
         assert!(reject_err.is_err());
         assert!(reject_err.unwrap_err().contains("sensitive data"));
+    }
+
+    #[test]
+    fn log_entries_merge_streams_newest_first_and_filter_by_stream_level_and_text() {
+        let turn = LlmTurnRecord {
+            id: 1,
+            session_id: "s1".into(),
+            turn_index: 0,
+            timestamp_ms: 1_000,
+            provider: "openai".into(),
+            model: "gpt".into(),
+            request_json: "{}".into(),
+            response_json: "{}".into(),
+            prompt_tokens: 10,
+            completion_tokens: 5,
+        };
+        let audit = |id: i64, at: i64, risk: u8, command: &str| CommandAuditRecord {
+            id,
+            timestamp_ms: at,
+            command: command.into(),
+            risk_score: risk,
+            risk_reasons: Vec::new(),
+            decision: "allow".into(),
+            actor: "agent".into(),
+        };
+        let audits = [
+            audit(7, 3_000, 90, "rm -rf /tmp/x"),
+            audit(8, 2_000, 10, "ls"),
+        ];
+        let all = [true; 3];
+
+        let lines = log_entries(std::slice::from_ref(&turn), &audits, &[], "", &all, &all);
+        let ids: Vec<&str> = lines.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["audit-7", "audit-8", "turn-1"]);
+        assert_eq!(lines[0].level, LogLevel::Error);
+        assert_eq!(lines[1].level, LogLevel::Info);
+
+        // Errors only.
+        let errors = log_entries(
+            std::slice::from_ref(&turn),
+            &audits,
+            &[],
+            "",
+            &all,
+            &[false, false, true],
+        );
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].id, "audit-7");
+
+        // LLM turns only, then a search that only the turn's model holds.
+        let turns_only = log_entries(
+            std::slice::from_ref(&turn),
+            &audits,
+            &[],
+            "",
+            &[true, false, false],
+            &all,
+        );
+        assert_eq!(turns_only.len(), 1);
+        assert_eq!(turns_only[0].stream, LogStream::Telemetry);
+        let found = log_entries(&[turn], &audits, &[], "gpt", &all, &all);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "turn-1");
     }
 }

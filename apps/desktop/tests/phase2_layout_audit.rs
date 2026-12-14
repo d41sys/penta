@@ -38,8 +38,8 @@ const CODE_REVIEW: PaneSpec = PaneSpec {
     root_key: "code-review-root",
     tabs_key: "code-review-tabs",
     palette_query: "Code Review",
-    tab_count: 4,
-    extra_views: &[("threat-model", "press code-review-w14-subtab:1\n")],
+    tab_count: 6,
+    extra_views: &[],
 };
 
 const BENCH: PaneSpec = PaneSpec {
@@ -58,7 +58,7 @@ const DYNAMIC_RE: PaneSpec = PaneSpec {
     root_key: "dynamic-re-root",
     tabs_key: "dynamic-re-tabs",
     palette_query: "Dynamic RE & Protocols",
-    tab_count: 3,
+    tab_count: 7,
     extra_views: &[],
 };
 

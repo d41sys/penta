@@ -12,7 +12,7 @@ key Enter
 tick 300
 settle
 
-focus repeater-raw
+focus repeater-raw:area
 select-all
 type GET /?a=1&b=1&c=11 HTTP/1.1
 settle
@@ -25,18 +25,18 @@ expect find-query:input focused = true
 type =1
 settle
 expect find-count text = 1 of 3
-expect repeater-raw selection = 7,9
+expect repeater-raw:area selection = 7,9
 
 # Enter goes to the next match, Shift+Enter back, and round at the end.
 key Enter
 settle
 expect find-count text = 2 of 3
-expect repeater-raw selection = 11,13
+expect repeater-raw:area selection = 11,13
 key Enter shift
 key Enter shift
 settle
 expect find-count text = 3 of 3
-expect repeater-raw selection = 15,17
+expect repeater-raw:area selection = 15,17
 
 # Whole word leaves out the `=1` of `=11`.
 press find-query:word
@@ -65,14 +65,14 @@ type $1=2
 press find-replace-all
 settle
 expect find-count text = 2 replaced
-expect repeater-raw value = GET /?a=2&b=2&c=11 HTTP/1.1
+expect repeater-raw:area value = GET /?a=2&b=2&c=11 HTTP/1.1
 
 # Escape closes the bar and gives the focus back to the request.
 focus find-query:input
 key Escape
 settle
 expect-missing find-bar
-expect repeater-raw focused = true
+expect repeater-raw:area focused = true
 
 # A pane with nothing to search says so.
 key k cmd

@@ -16,22 +16,23 @@ use penta_agent::{
 };
 use penta_policy::{NoiseProfile, PolicyDecision};
 use serde_json::Value;
+use std::rc::Rc;
 use tokio::sync::oneshot;
-use weft::kit::{Banner, Textarea, Tone};
-use weft::{Align, Builtin, Cx, El, Proxy, Role, col, el, row, wrap_row};
 
-use super::settings;
+use weft::kit::Tone;
+use weft::{Align, Builtin, Cx, El, Proxy, col, wrap_row};
+
+use super::{chat, settings};
 use crate::App;
 use crate::backend::approval_gate::gate_tool_call;
 use crate::host::{Host, now_ms};
-use crate::ui::{self, Kind, Size, Tokens, color, space, text};
+use crate::ui::{self, Kind, Size, Tokens, space, text};
 
 const MAX_TASKS: usize = 50;
 const MAX_TOOL_RESULT_DISPLAY: usize = 16 * 1024;
 const MAX_STREAM_CHARS: usize = 64 * 1024;
 const GOAL_MAX_TURNS: usize = 40;
 const GOAL_MAX_TOKENS: u64 = 600_000;
-const SIDEBAR_W: f32 = 240.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ApprovalMode {
@@ -423,17 +424,23 @@ impl TaskRegistry {
 pub struct AutonomousState {
     pub registry: Arc<TaskRegistry>,
     pub tasks: Vec<TaskSnapshot>,
+    /// The open chat; `None` for a new chat, which the next message creates.
     pub selected_id: Option<u64>,
-    pub new_title: String,
+    /// The approval mode a new chat starts in.
     pub new_mode: ApprovalMode,
-    pub new_mode_open: bool,
     pub task_mode_open: bool,
-    pub task_picker_open: bool,
+    /// The chat list is shown beside the conversation.
+    pub chats_open: bool,
+    /// The share of the pane the chat list takes, when it is beside the conversation.
+    pub chats_split: ui::SplitState,
+    /// The playbook skills are shown over the composer to pick from.
+    pub skills_open: bool,
     pub prompt_text: String,
     pub skills: Vec<PlaybookSkill>,
     pub selected_skills: BTreeSet<String>,
     pub redirect_inputs: HashMap<String, String>,
     pub skills_loaded: bool,
+    pub md: chat::MdCache,
 }
 
 impl Default for AutonomousState {
@@ -442,16 +449,17 @@ impl Default for AutonomousState {
             registry: Arc::new(TaskRegistry::default()),
             tasks: Vec::new(),
             selected_id: None,
-            new_title: String::new(),
             new_mode: ApprovalMode::AskTargets,
-            new_mode_open: false,
             task_mode_open: false,
-            task_picker_open: false,
+            chats_open: true,
+            chats_split: ui::SplitState::new(0.24),
+            skills_open: false,
             prompt_text: String::new(),
             skills: Vec::new(),
             selected_skills: BTreeSet::new(),
             redirect_inputs: HashMap::new(),
             skills_loaded: false,
+            md: chat::MdCache::default(),
         }
     }
 }
@@ -510,17 +518,27 @@ fn client_proxy_addr(addr: SocketAddr) -> String {
     SocketAddr::new(ip, addr.port()).to_string()
 }
 
-pub fn create_task(app: &mut App) {
-    let title = app.agent.autonomous.new_title.clone();
-    let mode = app.agent.autonomous.new_mode;
-    match app.agent.autonomous.registry.create(&title, mode) {
-        Ok(id) => {
-            app.agent.autonomous.new_title.clear();
-            app.agent.autonomous.selected_id = Some(id);
-            sync(app);
-        }
-        Err(err) => app.toast(Tone::Danger, err),
+/// Puts a chat with `entries` in the registry and opens it, as a run would have left it.
+#[cfg(test)]
+pub(super) fn seed_chat(
+    app: &mut App,
+    title: &str,
+    entries: Vec<AgentEntry>,
+    running: bool,
+    stream_text: &str,
+) -> u64 {
+    let registry = Arc::clone(&app.agent.autonomous.registry);
+    let id = registry
+        .create(title, ApprovalMode::AskTargets)
+        .unwrap_or_default();
+    if let Some(task) = registry.lock().get_mut(&id) {
+        task.entries = entries;
+        task.running = running;
+        task.stream_text = stream_text.to_string();
     }
+    app.agent.autonomous.selected_id = Some(id);
+    sync(app);
+    id
 }
 
 pub fn delete_task(app: &mut App, task_id: u64) {
@@ -574,13 +592,29 @@ fn parse_prompt_and_goal(raw: &str) -> (String, Option<String>) {
 
 pub fn send_prompt(app: &mut App) {
     let raw = app.agent.autonomous.prompt_text.clone();
+    let skills: Vec<String> = app
+        .agent
+        .autonomous
+        .selected_skills
+        .iter()
+        .cloned()
+        .collect();
+    if send_turn(app, raw, skills) {
+        app.agent.autonomous.prompt_text.clear();
+        sync(app);
+    }
+}
+
+/// Starts a turn of `raw` with the playbook `selected_skills` in the selected chat (a new
+/// chat when none is), whatever the composer holds. False when nothing was sent.
+fn send_turn(app: &mut App, raw: String, selected_skills: Vec<String>) -> bool {
     let (objective, goal) = parse_prompt_and_goal(&raw);
     if objective.is_empty() {
-        return;
+        return false;
     }
     let Some(host) = app.host.clone() else {
         app.toast(Tone::Danger, "Workspace is not open.");
-        return;
+        return false;
     };
 
     // Auto-create a task if none is selected yet.
@@ -600,32 +634,25 @@ pub fn send_prompt(app: &mut App) {
                 }
                 Err(err) => {
                     app.toast(Tone::Danger, err);
-                    return;
+                    return false;
                 }
             }
         }
     };
 
-    let selected_skills: Vec<String> = app
-        .agent
-        .autonomous
-        .selected_skills
-        .iter()
-        .cloned()
-        .collect();
     let registry = Arc::clone(&app.agent.autonomous.registry);
     let (history, cancel) = {
         let mut guard = registry.lock();
         let Some(task) = guard.get_mut(&task_id) else {
             app.toast(Tone::Danger, "Selected task no longer exists.");
-            return;
+            return false;
         };
         if task.running {
             app.toast(
                 Tone::Warning,
                 "Wait for the current turn to finish or cancel it first.",
             );
-            return;
+            return false;
         }
         task.running = true;
         task.stream_text.clear();
@@ -639,7 +666,6 @@ pub fn send_prompt(app: &mut App) {
         (task.history.clone(), Arc::clone(&task.cancel))
     };
 
-    app.agent.autonomous.prompt_text.clear();
     sync(app);
 
     let ui = app.ui.clone();
@@ -655,6 +681,7 @@ pub fn send_prompt(app: &mut App) {
             history,
             cancel,
         }));
+    true
 }
 
 struct AutonomousRunRequest {
@@ -943,584 +970,347 @@ async fn run_autonomous_task(req: AutonomousRunRequest) {
 
 // ---- View ---------------------------------------------------------------------------------
 
-pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// Example prompts the empty chat offers; each uses tools the agent has.
+const EXAMPLE_PROMPTS: [&str; 3] = [
+    "List the in-scope hosts and the endpoints History has seen for each.",
+    "Search History for requests that carry an object id and check them for IDOR between the two roles.",
+    "/goal Verify the open findings with a proof-of-concept request each.",
+];
+
+fn fill_prompt(app: &mut App, words: String) {
+    app.agent.autonomous.prompt_text = words;
+}
+
+/// Starts a new chat: the next message creates it.
+fn new_chat(app: &mut App) {
+    app.agent.autonomous.selected_id = None;
+    app.agent.autonomous.prompt_text.clear();
+}
+
+/// Sends the last message of `task_id` again, after a turn that failed.
+fn retry_last(app: &mut App, task_id: u64) {
+    let last = app
+        .agent
+        .autonomous
+        .tasks
+        .iter()
+        .find(|t| t.id == task_id)
+        .and_then(|t| last_user_turn(&t.entries));
+    if let Some((words, skills)) = last {
+        app.agent.autonomous.selected_id = Some(task_id);
+        send_turn(app, words, skills);
+    }
+}
+
+/// The newest message the operator sent in `entries`, with the playbooks it went with: what
+/// Retry sends again.
+fn last_user_turn(entries: &[AgentEntry]) -> Option<(String, Vec<String>)> {
+    entries.iter().rev().find_map(|e| match e {
+        AgentEntry::User { text, skills, .. } => Some((text.clone(), skills.clone())),
+        _ => None,
+    })
+}
+
+/// The header actions: New chat, the chat list, and reloading the agent settings.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     let a = &app.agent.autonomous;
-
-    let mode_idx = ApprovalMode::ALL.iter().position(|&m| m == a.new_mode);
-    // One row; only a compact pane puts the title on a line of its own.
-    let title_field = ui::field(
-        cx,
-        "agent-auto-new-title",
-        "New task title",
-        a.new_title.clone(),
-    )
-    .placeholder("Task title (e.g. Check invoice access across roles)")
-    .on_change(|app: &mut App, _, v| app.agent.autonomous.new_title = v)
-    .on_submit(|app: &mut App, _| create_task(app))
-    .build(cx)
-    .grow(1.0)
-    .min_w(0.0);
-    let create_controls = row()
-        .shrink(0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::select("agent-auto-new-mode", "Approval mode")
-                .options(ApprovalMode::ALL.map(ApprovalMode::label))
-                .selected(mode_idx)
-                .open(a.new_mode_open)
-                .on_open(|app, open| app.agent.autonomous.new_mode_open = open)
-                .on_choose(|app, i| {
-                    if let Some(&mode) = ApprovalMode::ALL.get(i) {
-                        app.agent.autonomous.new_mode = mode;
-                    }
-                })
-                .build(cx),
+    vec![
+        ui::chrome_button("agent-auto-new-btn", "New chat", Builtin::SquarePen)
+            .disabled(a.selected_id.is_none())
+            .on_press(|app: &mut App, _| new_chat(app))
+            .build(cx)
+            .tooltip("New chat"),
+        ui::chrome_button("agent-auto-chats", "Chats", Builtin::Sidebar)
+            .disabled(a.tasks.is_empty())
+            .on_press(|app: &mut App, _| {
+                app.agent.autonomous.chats_open = !app.agent.autonomous.chats_open;
+            })
+            .build(cx)
+            .tooltip(if a.chats_open {
+                "Hide chats"
+            } else {
+                "Show chats"
+            }),
+        ui::chrome_button(
+            "agent-reload-settings",
+            "Reload agent settings",
+            Builtin::Refresh,
         )
-        .child(
-            ui::button(cx, "agent-auto-new-btn", "New task", Kind::Quiet)
-                .icon(Builtin::Plus)
-                .on_press(|app: &mut App, _| create_task(app))
-                .build(cx),
-        );
-    let create_bar = if size == Size::Compact {
-        col()
-            .key("agent-auto-create-bar")
-            .w_full()
-            .shrink(0.0)
-            .pad_xy(tk.inset, space::SM)
-            .gap(tk.gap)
-            .child(title_field.w_full())
-            .child(create_controls)
-    } else {
-        row()
-            .key("agent-auto-create-bar")
-            .w_full()
-            .shrink(0.0)
-            .pad_xy(tk.inset, space::SM)
-            .gap(tk.gap)
-            .align(Align::Center)
-            .child(title_field)
-            .child(create_controls)
-    };
+        .on_press(|app: &mut App, _| super::reload_all(app))
+        .build(cx)
+        .tooltip("Reload agent settings"),
+    ]
+}
 
+/// A state in the words a chat list shows.
+fn state_words(state: AgentTaskState) -> &'static str {
+    match state {
+        AgentTaskState::Idle => "Idle",
+        AgentTaskState::Running => "Working",
+        AgentTaskState::WaitingApproval => "Needs your approval",
+    }
+}
+
+pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let a = &app.agent.autonomous;
     let selected = a
         .selected_id
         .and_then(|id| a.tasks.iter().find(|t| t.id == id));
+    let list_shown = a.chats_open && !a.tasks.is_empty();
+    let size = Size::of(width);
 
-    let body = if size == Size::Compact {
-        compact_body(app, cx, selected)
-    } else {
-        row()
-            .key("agent-auto-split")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(task_sidebar(app, cx))
-            .child(ui::vdivider(t))
-            .child(task_detail(app, cx, selected))
-    };
-
-    col()
-        .key("agent-auto-root")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(create_bar)
-        .child(ui::divider(t))
-        .child(body)
-}
-
-fn compact_body(app: &App, cx: &Cx, selected: Option<&TaskSnapshot>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let a = &app.agent.autonomous;
-
-    let mut content = col().key("agent-auto-compact").w_full().grow(1.0).h(0.0);
-    if !a.tasks.is_empty() {
-        let labels: Vec<String> = a
-            .tasks
-            .iter()
-            .map(|task| format!("#{} {} ({})", task.id, task.title, task.state.label()))
-            .collect();
-        let ids: Vec<u64> = a.tasks.iter().map(|t| t.id).collect();
-        let sel_idx = a
-            .selected_id
-            .and_then(|id| ids.iter().position(|&x| x == id));
-        let sel_id = a.selected_id;
-        content = content
-            .child(
-                row()
-                    .key("agent-auto-compact-picker")
-                    .w_full()
-                    .shrink(0.0)
-                    .pad_xy(tk.inset, space::SM)
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(
-                        ui::select("agent-auto-task-select", "Select task")
-                            .options(labels)
-                            .selected(sel_idx)
-                            .open(a.task_picker_open)
-                            .on_open(|app, open| app.agent.autonomous.task_picker_open = open)
-                            .on_choose(move |app, i| {
-                                if let Some(&id) = ids.get(i) {
-                                    app.agent.autonomous.selected_id = Some(id);
-                                }
-                            })
-                            .build(cx),
-                    )
-                    .child(el().grow(1.0))
-                    .children(sel_id.map(|id| {
-                        ui::icon_button(
-                            cx,
-                            "agent-auto-compact-delete",
-                            "Delete task",
-                            Builtin::Trash,
-                        )
-                        .on_press(move |app: &mut App, _| delete_task(app, id))
-                        .build(cx)
-                    })),
-            )
-            .child(ui::divider(t));
-    }
-    content.child(task_detail(app, cx, selected))
-}
-
-fn task_sidebar(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let a = &app.agent.autonomous;
-
-    let count = format!("{}", a.tasks.len());
-    let header = ui::section_header(
-        cx,
-        "agent-auto-tasks-head",
-        "Tasks",
-        [text::caption(t, count.clone()).tooltip(count).min_w(0.0)],
-    );
-
-    let list_body = if a.tasks.is_empty() {
-        ui::empty_state(
-            cx,
-            "agent-auto-tasks-empty",
-            "No tasks yet",
-            Some("Create a task above or send a prompt to start."),
-            None,
-        )
-    } else {
-        let mut rows = col()
-            .key("agent-auto-tasks-list")
-            .w_full()
-            .pad_xy(space::SM, space::SM)
-            .gap(space::XS);
-        for task in &a.tasks {
-            let active = a.selected_id == Some(task.id);
-            let task_id = task.id;
-            let mut item = row()
-                .key(format!("agent-auto-task-row-{task_id}"))
-                .role(Role::ListItem)
-                .selected(active)
-                .focusable()
-                .focus_ring(t.colors.focus_ring)
-                .w_full()
-                .pad_xy(space::SM, space::SM)
-                .gap(space::SM)
-                .radius(tk.radius.control)
-                .align(Align::Center)
-                .hover_fill(color::hover(t))
-                .on_press(move |app: &mut App| app.agent.autonomous.selected_id = Some(task_id))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(space::XXS)
-                        .child(
-                            text::body_strong(t, task.title.clone())
-                                .tooltip(task.title.clone())
-                                .min_w(0.0),
-                        )
-                        .child(
-                            row()
-                                .gap(space::XS)
-                                .align(Align::Center)
-                                .child(text::caption(t, format!("#{task_id}")))
-                                .child(ui::tag(cx, task.state.label(), task.state.tone())),
-                        ),
-                )
-                .child(
-                    ui::icon_button(
-                        cx,
-                        &format!("agent-auto-del-{task_id}"),
-                        "Delete task",
-                        Builtin::Trash,
-                    )
-                    .on_press(move |app: &mut App, _| delete_task(app, task_id))
-                    .build(cx),
-                );
-            if active {
-                item = item.fill(color::selection(t));
-            }
-            rows = rows.child(item);
-        }
+    let out = if list_shown && size == Size::Compact {
         col()
-            .key("agent-auto-tasks-scroll")
+            .key("agent-auto-root")
             .w_full()
             .grow(1.0)
             .h(0.0)
-            .scroll_y()
-            .child(rows)
-    };
-
-    col()
-        .key("agent-auto-sidebar")
-        .w(SIDEBAR_W)
-        .shrink(0.0)
-        .h_full()
-        .child(header)
-        .child(list_body)
-}
-
-fn task_detail(app: &App, cx: &Cx, selected: Option<&TaskSnapshot>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let a = &app.agent.autonomous;
-
-    let mut panel = col().key("agent-auto-detail").grow(1.0).min_w(0.0).h_full();
-
-    if let Some(task) = selected {
-        let task_id = task.id;
-        let running = task.state != AgentTaskState::Idle;
-        let mode_idx = ApprovalMode::ALL
-            .iter()
-            .position(|&m| m == task.approval_mode);
-        let header = ui::section_header(
+            .child(task_list(app, cx, true))
+    } else if list_shown {
+        let height = crate::shell::pane_body_size(app, cx, crate::panes::Pane::Agent)
+            .map_or(0.0, |(_, h)| h);
+        let split = ui::split(
+            "agent-auto-split",
+            "Resize chat list",
+            &a.chats_split,
+            (width, height),
+        )
+        .bounds(0.15, 0.5);
+        let chat_w = split.layout().second.0;
+        let split = split.build(
             cx,
-            "agent-auto-task-head",
-            &task.title,
-            [
-                ui::tag(cx, task.state.label(), task.state.tone()),
-                ui::select("agent-auto-task-mode", "Task approval mode")
-                    .options(ApprovalMode::ALL.map(ApprovalMode::label))
-                    .selected(mode_idx)
-                    .open(a.task_mode_open)
-                    .on_open(|app, open| app.agent.autonomous.task_mode_open = open)
-                    .on_choose(move |app, i| {
-                        if let Some(&mode) = ApprovalMode::ALL.get(i) {
-                            set_task_mode(app, task_id, mode);
-                        }
-                    })
-                    .build(cx),
-                ui::button(cx, "agent-auto-cancel", "Cancel", Kind::Danger)
-                    .disabled(!running)
-                    .on_press(move |app: &mut App, _| cancel_task(app, task_id))
-                    .build(cx),
-            ],
+            col()
+                .key("agent-auto-sidebar")
+                .child(task_list(app, cx, false)),
+            conversation(app, cx, chat_w, selected),
+            |s| &mut s.agent.autonomous.chats_split,
         );
-        panel = panel.child(header);
-
-        if !task.always_allowed.is_empty() {
-            let mut bar = wrap_row()
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(tk.inset, space::XS)
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(text::caption(t, "Always allowed:"));
-            for tool_name in &task.always_allowed {
-                bar = bar.child(ui::tag(cx, tool_name.clone(), Tone::Neutral));
-            }
-            panel = panel.child(bar).child(ui::divider(t));
-        }
-
-        let transcript = if task.entries.is_empty() && task.stream_text.is_empty() {
-            shrinkable(ui::empty_state(
-                cx,
-                "agent-auto-transcript-empty",
-                "No messages yet",
-                Some(
-                    "Describe what to test below, attach playbook skills, or start with /goal to run until the objective is reached.",
-                ),
-                None,
-            ))
-        } else {
-            let mut feed = col()
-                .key("agent-auto-feed")
-                .w_full()
-                .pad_xy(tk.inset, tk.block)
-                .gap(tk.block);
-
-            for (idx, entry) in task.entries.iter().enumerate() {
-                feed = feed.child(entry_view(app, cx, task_id, idx, entry));
-            }
-
-            if !task.stream_text.is_empty() {
-                feed = feed.child(
-                    col()
-                        .key("agent-auto-stream")
-                        .w_full()
-                        .shrink(0.0)
-                        .pad_xy(space::MD, space::SM)
-                        .gap(space::XS)
-                        .radius(tk.radius.control)
-                        .fill(color::well(t))
-                        .child(ui::tag(cx, "Streaming…", Tone::Accent))
-                        .child(text::body(t, task.stream_text.clone())),
-                );
-            }
-
-            col()
-                .key("agent-auto-transcript-scroll")
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .scroll_y()
-                .child(feed)
-        };
-        panel = panel.child(transcript);
-    } else {
-        panel = panel.child(shrinkable(ui::empty_state(
-            cx,
-            "agent-auto-no-selection",
-            "Autonomous Agent",
-            Some(
-                "Create or select a task, attach OWASP/PTES playbook skills, and send an objective. Tool calls are checked against scope and approval rules.",
-            ),
-            None,
-        )));
-    }
-
-    panel
-        .child(ui::divider(t))
-        .child(composer_view(app, cx, selected))
-}
-
-/// An empty state that gives up its height to the composer below it in a short window,
-/// scrolling instead of pushing the composer out of the island.
-fn shrinkable(empty: El<App>) -> El<App> {
-    col().w_full().grow(1.0).h(0.0).scroll_y().child(empty)
-}
-
-fn entry_view(app: &App, cx: &Cx, task_id: u64, idx: usize, entry: &AgentEntry) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-
-    match entry {
-        AgentEntry::User {
-            at_ms,
-            text: body,
-            skills,
-            goal,
-        } => {
-            let mut meta = wrap_row()
-                .w_full()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(text::body_strong(t, "Operator"));
-            if let Some(g) = goal {
-                meta = meta.child(ui::tag(cx, format!("Goal: {g}"), Tone::Accent));
-            }
-            for skill in skills {
-                meta = meta.child(ui::tag(cx, format!("/{skill}"), Tone::Neutral));
-            }
-            col()
-                .key(format!("agent-auto-user-{idx}-{at_ms}"))
-                .w_full()
-                .shrink(0.0)
-                .gap(space::XS)
-                .child(meta)
-                .child(text::body(t, body.clone()))
-                .child(ui::divider(t))
-        }
-        AgentEntry::Assistant { at_ms, text: body } => col()
-            .key(format!("agent-auto-assistant-{idx}-{at_ms}"))
+        col()
+            .key("agent-auto-root")
             .w_full()
-            .shrink(0.0)
-            .pad_xy(space::MD, space::SM)
-            .gap(space::XS)
-            .radius(tk.radius.control)
-            .fill(color::well(t))
-            .child(text::body_strong(t, "Agent"))
-            .child(text::body(t, body.clone())),
-        AgentEntry::Tool {
-            at_ms,
-            call_id,
-            name,
-            arguments,
-            status,
-            result,
-        } => {
-            let args_pretty =
-                serde_json::to_string_pretty(arguments).unwrap_or_else(|_| arguments.to_string());
-            let mut card = col()
-                .key(format!("agent-auto-tool-{idx}-{at_ms}"))
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(space::MD, space::SM)
-                .gap(space::SM)
-                .radius(tk.radius.control)
-                .fill(color::well(t))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .child(
-                            text::data(t, name.clone())
-                                .tooltip(name.clone())
-                                .min_w(0.0)
-                                .shrink(1.0),
-                        )
-                        .child(ui::tag(cx, status.label(), status.tone())),
+            .grow(1.0)
+            .h(0.0)
+            .child(split)
+    } else {
+        col()
+            .key("agent-auto-root")
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .child(conversation(app, cx, width, selected))
+    };
+    a.md.sweep();
+    out
+}
+
+fn task_list(app: &App, cx: &Cx, compact: bool) -> El<App> {
+    let a = &app.agent.autonomous;
+    let rows = a
+        .tasks
+        .iter()
+        .map(|task| {
+            let task_id = task.id;
+            chat::chat_row(
+                cx,
+                format!("agent-auto-task-row-{task_id}"),
+                &task.title,
+                state_words(task.state).to_string(),
+                a.selected_id == Some(task_id),
+                Rc::new(move |app: &mut App| {
+                    app.agent.autonomous.selected_id = Some(task_id);
+                    if compact {
+                        app.agent.autonomous.chats_open = false;
+                    }
+                }),
+                ui::icon_button(
+                    cx,
+                    &format!("agent-auto-del-{task_id}"),
+                    "Delete chat",
+                    Builtin::Trash,
                 )
-                .child(text::caption(t, "Arguments"))
-                .child(text::body(t, args_pretty).family(weft::Family::Mono));
-
-            if let Some(res) = result {
-                card = card
-                    .child(text::caption(t, "Result"))
-                    .child(text::body(t, res.clone()).family(weft::Family::Mono));
-            }
-
-            if *status == ToolStatus::PendingApproval {
-                let id_approve = call_id.clone();
-                let id_always = call_id.clone();
-                let id_reject = call_id.clone();
-                let id_input = call_id.clone();
-                let redirect_val = app
-                    .agent
-                    .autonomous
-                    .redirect_inputs
-                    .get(call_id)
-                    .cloned()
-                    .unwrap_or_default();
-
-                card = card
-                    .child(
-                        Banner::new(
-                            format!("agent-auto-gate-banner-{idx}"),
-                            Tone::Warning,
-                            format!("Approval required before running `{name}`."),
-                        )
-                        .build(cx),
-                    )
-                    .child(
-                        wrap_row()
-                            .w_full()
-                            .gap(tk.gap)
-                            .align(Align::Center)
-                            .child(
-                                ui::button(
-                                    cx,
-                                    &format!("agent-auto-approve-{idx}"),
-                                    "Approve",
-                                    Kind::Primary,
-                                )
-                                .on_press(move |app: &mut App, _| {
-                                    resolve_tool_call(
-                                        app,
-                                        task_id,
-                                        id_approve.clone(),
-                                        ToolCallDecision::Approve,
-                                    );
-                                })
-                                .build(cx),
-                            )
-                            .child(
-                                ui::button(
-                                    cx,
-                                    &format!("agent-auto-always-{idx}"),
-                                    "Approve Always",
-                                    Kind::Quiet,
-                                )
-                                .on_press(move |app: &mut App, _| {
-                                    resolve_tool_call(
-                                        app,
-                                        task_id,
-                                        id_always.clone(),
-                                        ToolCallDecision::ApproveAlways,
-                                    );
-                                })
-                                .build(cx),
-                            )
-                            .child(
-                                ui::field(
-                                    cx,
-                                    &format!("agent-auto-redirect-{idx}"),
-                                    "Redirect message",
-                                    redirect_val,
-                                )
-                                .placeholder("Optional guidance on reject…")
-                                .on_change(move |app: &mut App, _, v| {
-                                    app.agent
-                                        .autonomous
-                                        .redirect_inputs
-                                        .insert(id_input.clone(), v);
-                                })
-                                .build(cx)
-                                .grow(1.0)
-                                .min_w(160.0),
-                            )
-                            .child(
-                                ui::button(
-                                    cx,
-                                    &format!("agent-auto-reject-{idx}"),
-                                    "Reject",
-                                    Kind::Danger,
-                                )
-                                .on_press(move |app: &mut App, _| {
-                                    resolve_tool_call(
-                                        app,
-                                        task_id,
-                                        id_reject.clone(),
-                                        ToolCallDecision::Reject,
-                                    );
-                                })
-                                .build(cx),
-                            ),
-                    );
-            }
-            card
-        }
-        AgentEntry::Finished {
-            at_ms,
-            reason,
-            detail,
-        } => {
-            let msg = if detail.is_empty() {
-                reason.label().to_string()
-            } else {
-                format!("{}: {detail}", reason.label())
-            };
-            Banner::new(
-                format!("agent-auto-finished-{idx}-{at_ms}"),
-                reason.tone(),
-                msg,
+                .on_press(move |app: &mut App, _| delete_task(app, task_id))
+                .build(cx)
+                .tooltip("Delete chat"),
             )
-            .build(cx)
+        })
+        .collect();
+    chat::chat_list(cx, "agent-auto-tasks", rows)
+}
+
+/// The tool's target, for its folded row: the argument that names what it touches.
+fn tool_target(arguments: &Value) -> String {
+    const NAMED: [&str; 8] = [
+        "url", "target", "host", "path", "query", "endpoint", "id", "name",
+    ];
+    if let Some(obj) = arguments.as_object() {
+        for key in NAMED {
+            if let Some(v) = obj.get(key) {
+                return match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+            }
         }
+    }
+    let flat = arguments.to_string();
+    if flat == "{}" || flat == "null" {
+        String::new()
+    } else {
+        flat.chars().take(120).collect()
     }
 }
 
-fn composer_view(app: &App, cx: &Cx, selected: Option<&TaskSnapshot>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+fn tool_status_words(status: ToolStatus) -> &'static str {
+    match status {
+        ToolStatus::PendingApproval => "Needs approval",
+        ToolStatus::Running => "Running",
+        ToolStatus::Done => "Done",
+        ToolStatus::Rejected => "Denied",
+        ToolStatus::Cancelled => "Cancelled",
+    }
+}
+
+fn conversation(app: &App, cx: &Cx, width: f32, selected: Option<&TaskSnapshot>) -> El<App> {
     let a = &app.agent.autonomous;
     let running = selected.is_some_and(|task| task.state != AgentTaskState::Idle);
 
-    let mut skills_bar = wrap_row()
+    let body = match selected {
+        Some(task) if !task.entries.is_empty() || !task.stream_text.is_empty() => chat::transcript(
+            cx,
+            "agent-auto-transcript",
+            width,
+            turns(app, cx, width, task),
+        ),
+        _ => chat::empty_chat(
+            cx,
+            "agent-auto-empty",
+            width,
+            "What should the agent test?",
+            &EXAMPLE_PROMPTS,
+            fill_prompt,
+        ),
+    };
+
+    let mode = selected.map_or(a.new_mode, |task| task.approval_mode);
+    let mode_idx = ApprovalMode::ALL.iter().position(|&m| m == mode);
+    let task_id = selected.map(|task| task.id);
+    let mut controls = vec![
+        ui::select("agent-auto-task-mode", "Approval mode")
+            .options(ApprovalMode::ALL.map(ApprovalMode::label))
+            .selected(mode_idx)
+            .open(a.task_mode_open)
+            .on_open(|app, open| app.agent.autonomous.task_mode_open = open)
+            .on_choose(move |app, i| {
+                if let Some(&mode) = ApprovalMode::ALL.get(i) {
+                    match task_id {
+                        Some(id) => set_task_mode(app, id, mode),
+                        None => app.agent.autonomous.new_mode = mode,
+                    }
+                }
+            })
+            .build(cx),
+    ];
+    if !a.skills.is_empty() {
+        let picked = a.selected_skills.len();
+        let label = if picked == 0 {
+            "Playbooks".to_string()
+        } else {
+            format!("Playbooks ({picked})")
+        };
+        controls.push(
+            ui::button(cx, "agent-auto-skills-toggle", &label, Kind::Ghost)
+                .icon(if a.skills_open {
+                    Builtin::ChevronDown
+                } else {
+                    Builtin::ChevronRight
+                })
+                .on_press(|app: &mut App, _| {
+                    app.agent.autonomous.skills_open = !app.agent.autonomous.skills_open;
+                })
+                .build(cx),
+        );
+    }
+    let llm = app.agent.llm_label.clone().unwrap_or_else(|| {
+        if app.agent.settings_loaded {
+            "No model set in Settings".to_string()
+        } else {
+            "Loading model…".to_string()
+        }
+    });
+    controls.push(
+        text::caption(cx.theme(), llm.clone())
+            .tooltip(llm)
+            .min_w(0.0)
+            .shrink(1.0),
+    );
+    if let Some(task) = selected
+        && !task.always_allowed.is_empty()
+    {
+        let words = format!("Always allowed: {}", task.always_allowed.join(", "));
+        controls.push(
+            text::caption(cx.theme(), words.clone())
+                .max_lines(1)
+                .tooltip(words)
+                .min_w(0.0)
+                .shrink(1.0),
+        );
+    }
+
+    let action = match selected.filter(|_| running) {
+        Some(task) => {
+            let id = task.id;
+            chat::stop_button(cx, "agent-auto-composer-cancel", move |app| {
+                cancel_task(app, id)
+            })
+        }
+        None => chat::send_button(
+            cx,
+            "agent-auto-send",
+            !a.prompt_text.trim().is_empty(),
+            send_prompt,
+        ),
+    };
+
+    let composer = chat::composer(
+        cx,
+        width,
+        chat::Composer {
+            key: "agent-auto-prompt",
+            label: "Message the agent",
+            value: a.prompt_text.clone(),
+            placeholder: "Ask the agent to test something. Start with /goal to keep going until it is done.",
+            on_change: |app, v| app.agent.autonomous.prompt_text = v,
+            on_send: send_prompt,
+            controls,
+            action,
+            chips: skill_chips(app, cx),
+        },
+    );
+
+    col()
+        .key("agent-auto-detail")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .child(body)
+        .child(composer)
+}
+
+/// The playbook skills a message can carry, as chips over the composer.
+fn skill_chips(app: &App, cx: &Cx) -> Option<El<App>> {
+    let a = &app.agent.autonomous;
+    if a.skills.is_empty() || !a.skills_open {
+        return None;
+    }
+    let mut chips = wrap_row()
         .key("agent-auto-skills")
         .w_full()
-        .shrink(0.0)
         .gap(space::XS)
-        .align(Align::Center)
-        .child(text::caption(t, "Playbook skills:"));
+        .align(Align::Center);
     for skill in &a.skills {
         let on = a.selected_skills.contains(&skill.id);
         let id = skill.id.clone();
-        skills_bar = skills_bar.child(
+        chips = chips.child(
             ui::chip_toggle(
                 cx,
                 &format!("agent-auto-skill-{}", skill.id),
@@ -1537,59 +1327,191 @@ fn composer_view(app: &App, cx: &Cx, selected: Option<&TaskSnapshot>) -> El<App>
             .build(cx),
         );
     }
+    Some(chips)
+}
 
-    let llm_label = app
-        .agent
-        .llm_label
-        .as_deref()
-        .unwrap_or("ollama / llama3.1");
-
-    let mut box_col = col()
-        .key("agent-auto-composer")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::SM);
-    if !a.skills.is_empty() {
-        box_col = box_col.child(skills_bar);
+fn turns(app: &App, cx: &Cx, width: f32, task: &TaskSnapshot) -> Vec<El<App>> {
+    let a = &app.agent.autonomous;
+    let task_id = task.id;
+    let idle = task.state == AgentTaskState::Idle;
+    let last = task.entries.len().saturating_sub(1);
+    let mut out = Vec::new();
+    for (idx, entry) in task.entries.iter().enumerate() {
+        match entry {
+            AgentEntry::User {
+                at_ms,
+                text: words,
+                skills,
+                goal,
+            } => {
+                let mut meta: Vec<String> = Vec::new();
+                if goal.is_some() {
+                    meta.push("Goal".to_string());
+                }
+                meta.extend(skills.iter().map(|s| format!("/{s}")));
+                out.push(chat::user_turn(
+                    cx,
+                    &format!("agent-auto-user-{idx}-{at_ms}"),
+                    width,
+                    words,
+                    meta,
+                ));
+            }
+            AgentEntry::Assistant { at_ms, text: words } => {
+                let key = format!("agent-auto-assistant-{idx}-{at_ms}");
+                out.push(chat::assistant_turn(cx, &a.md, &key, words));
+                let reply_ends = !matches!(
+                    task.entries.get(idx + 1),
+                    Some(AgentEntry::Assistant { .. } | AgentEntry::Tool { .. })
+                );
+                if reply_ends && (idle || idx < last) {
+                    out.push(chat::copy_reply(
+                        cx,
+                        &format!("agent-auto-copy-{idx}-{at_ms}"),
+                        words,
+                    ));
+                }
+            }
+            AgentEntry::Tool {
+                at_ms,
+                call_id,
+                name,
+                arguments,
+                status,
+                result,
+            } => {
+                let key = format!("agent-auto-tool-{idx}-{at_ms}");
+                let args = serde_json::to_string_pretty(arguments)
+                    .unwrap_or_else(|_| arguments.to_string());
+                let mut details = vec![("Input", args)];
+                if let Some(res) = result {
+                    details.push(("Output", res.clone()));
+                }
+                out.push(chat::tool_row(
+                    app,
+                    cx,
+                    chat::ToolRow {
+                        key,
+                        name,
+                        target: tool_target(arguments),
+                        status: tool_status_words(*status),
+                        tone: status.tone(),
+                        details,
+                    },
+                ));
+                if *status == ToolStatus::PendingApproval {
+                    out.push(approval_row(app, cx, task_id, idx, call_id));
+                }
+            }
+            AgentEntry::Finished {
+                at_ms,
+                reason,
+                detail,
+            } => {
+                let key = format!("agent-auto-finished-{idx}-{at_ms}");
+                let words = if detail.is_empty() {
+                    reason.label().to_string()
+                } else {
+                    format!("{}: {detail}", reason.label())
+                };
+                match reason {
+                    FinishReason::Error => {
+                        let retry = (idle && idx == last).then(|| {
+                            chat::retry_button(cx, "agent-auto-retry", move |app| {
+                                retry_last(app, task_id)
+                            })
+                        });
+                        out.push(chat::error_turn(cx, &key, &words, retry));
+                    }
+                    FinishReason::Answered => {}
+                    _ => out.push(chat::notice(cx, &key, &words)),
+                }
+            }
+        }
     }
+    if !task.stream_text.is_empty() {
+        out.push(chat::assistant_turn(
+            cx,
+            &a.md,
+            &format!("agent-auto-stream-{task_id}"),
+            &task.stream_text,
+        ));
+    } else if task.state == AgentTaskState::Running {
+        out.push(chat::status_line(cx, "agent-auto-working", "Working…"));
+    }
+    out
+}
 
-    box_col
+/// Allow, Allow always or Deny for a tool call that waits, with a note for the agent when it
+/// is denied.
+fn approval_row(app: &App, cx: &Cx, task_id: u64, idx: usize, call_id: &str) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let decide = |decision: ToolCallDecision| {
+        let id = call_id.to_string();
+        move |app: &mut App, _: &mut weft::Act| {
+            resolve_tool_call(app, task_id, id.clone(), decision);
+        }
+    };
+    let id_input = call_id.to_string();
+    let redirect = app
+        .agent
+        .autonomous
+        .redirect_inputs
+        .get(call_id)
+        .cloned()
+        .unwrap_or_default();
+    wrap_row()
+        .key(format!("agent-auto-gate-{idx}"))
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::Center)
         .child(
-            Textarea::new(
-                "agent-auto-prompt",
-                "Autonomous agent prompt",
-                a.prompt_text.clone(),
+            ui::button(
+                cx,
+                &format!("agent-auto-approve-{idx}"),
+                "Allow",
+                Kind::Primary,
             )
-            .placeholder("Describe what to test… Prefix with /goal to keep working until achieved.")
-            .min_height(tk.control_h * 2.5)
-            .on_change(|app: &mut App, _, v| app.agent.autonomous.prompt_text = v)
+            .on_press(decide(ToolCallDecision::Approve))
             .build(cx),
         )
         .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    text::data_muted(t, llm_label.to_string())
-                        .tooltip(llm_label.to_string())
-                        .min_w(0.0)
-                        .shrink(1.0),
-                )
-                .child(el().grow(1.0))
-                .children(selected.filter(|_| running).map(|task| {
-                    let id = task.id;
-                    ui::button(cx, "agent-auto-composer-cancel", "Cancel", Kind::Danger)
-                        .on_press(move |app: &mut App, _| cancel_task(app, id))
-                        .build(cx)
-                }))
-                .child(
-                    ui::button(cx, "agent-auto-send", "Send", Kind::Primary)
-                        .disabled(running || a.prompt_text.trim().is_empty())
-                        .on_press(|app: &mut App, _| send_prompt(app))
-                        .build(cx),
-                ),
+            ui::button(
+                cx,
+                &format!("agent-auto-always-{idx}"),
+                "Always allow",
+                Kind::Quiet,
+            )
+            .on_press(decide(ToolCallDecision::ApproveAlways))
+            .build(cx),
+        )
+        .child(
+            ui::button(
+                cx,
+                &format!("agent-auto-reject-{idx}"),
+                "Deny",
+                Kind::Danger,
+            )
+            .on_press(decide(ToolCallDecision::Reject))
+            .build(cx),
+        )
+        .child(
+            ui::field(
+                cx,
+                &format!("agent-auto-redirect-{idx}"),
+                "Note for the agent when denied",
+                redirect,
+            )
+            .placeholder("Tell the agent what to do instead")
+            .on_change(move |app: &mut App, _, v| {
+                app.agent
+                    .autonomous
+                    .redirect_inputs
+                    .insert(id_input.clone(), v);
+            })
+            .build(cx)
+            .grow(1.0)
+            .min_w(200.0),
         )
 }
 
@@ -1600,6 +1522,37 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn retry_resends_the_failed_turn_with_its_own_playbooks() {
+        let entries = vec![
+            AgentEntry::User {
+                at_ms: 1,
+                text: "old".into(),
+                skills: vec!["a".into()],
+                goal: None,
+            },
+            AgentEntry::User {
+                at_ms: 2,
+                text: "/goal check IDOR".into(),
+                skills: vec!["owasp-api".into()],
+                goal: Some("check IDOR".into()),
+            },
+            AgentEntry::Finished {
+                at_ms: 3,
+                reason: FinishReason::Error,
+                detail: "refused".into(),
+            },
+        ];
+        assert_eq!(
+            last_user_turn(&entries),
+            Some((
+                "/goal check IDOR".to_string(),
+                vec!["owasp-api".to_string()]
+            ))
+        );
+        assert_eq!(last_user_turn(&entries[2..]), None);
+    }
 
     #[test]
     fn approval_mode_and_saved_rules_gate_tool_calls() {
