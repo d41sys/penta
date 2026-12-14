@@ -294,16 +294,28 @@ fn panes() -> Vec<(String, String)> {
 /// A pane's pages beyond the one it opens on: `tests/layout_pages/<id>.pages`, blocks of
 /// `== name` over the script steps that reach the page from the one before. In the steps,
 /// `{echo}` is the port of a server that answers every request, and `{free1}` and `{free2}` are
-/// ports nothing listens on: a page never names a port of its own.
+/// ports nothing listens on: a page never names a port of its own. `{fixtures}` is the
+/// absolute path of `tests/fixtures`: a page never names a path of the machine it was written on.
 fn pane_pages(id: &str) -> Vec<(String, String)> {
     let mut pages = vec![(String::new(), String::new())];
     let file = Path::new("tests/layout_pages").join(format!("{id}.pages"));
     let steps = std::fs::read_to_string(file).unwrap_or_default();
+    assert!(
+        !steps.contains("/Users/") && !steps.contains("/home/"),
+        "{id}.pages names a path of one machine; use {{fixtures}} or the workspace"
+    );
     let steps = if steps.contains('{') {
         steps
             .replace("{echo}", &ECHO.to_string())
             .replace("{free1}", &net::free_port().to_string())
             .replace("{free2}", &net::free_port().to_string())
+            .replace(
+                "{fixtures}",
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures")
+                    .display()
+                    .to_string(),
+            )
     } else {
         steps
     };
