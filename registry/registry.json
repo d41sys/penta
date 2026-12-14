@@ -575,6 +575,51 @@
       "manifest_sha256": "69fd9c5c6abc8e694cd9d85a19786d0b65a64bbefd31abdb2fa364ea819acdff",
       "bundle_sha256": "d86f5eb11bc2fd14e39bcd537d36f79a96fc052511e6fe2ebe5fd9feb27ad2b1",
       "ephemeral_supported": true
+    },
+    {
+      "id": "security-audit",
+      "name": "Security audit skill",
+      "version": "0.0.0+b76cf16b6b6b",
+      "summary": "Cloudflare's coding-agent security review skill, with audit planning and a diff gate that writes SARIF findings.",
+      "suite": "appsec-supply-chain",
+      "tier": 3,
+      "risk": "passive",
+      "capabilities": ["agent-skill", "code-review", "sast-triage"],
+      "suggest_tech": ["javascript", "typescript", "python", "go"],
+      "manifest_path": "examples/plugins/security-audit/plugin.yaml",
+      "manifest_sha256": "a58a8ef5f40b35e2b988661bb91bc6ebb58cdbcd7c629aa4bbbeee338608b699",
+      "bundle_sha256": "f3a29936ef63b281a2b761eaacf25e828bee45c33489bfa2acab8cc732d68b2e",
+      "ephemeral_supported": false
+    },
+    {
+      "id": "shannon",
+      "name": "Shannon",
+      "version": "3.7.0",
+      "summary": "Keygraph's autonomous AI pentester for web apps; runs its own Docker workers and writes a report of proven exploits.",
+      "suite": "app-web",
+      "tier": 3,
+      "risk": "active",
+      "capabilities": ["ai-pentest", "web-exploitation", "report"],
+      "suggest_tech": ["web", "nodejs"],
+      "manifest_path": "examples/plugins/shannon/plugin.yaml",
+      "manifest_sha256": "6e77bb0b7dd4654b2fff7c3101280c82e08439fca93982ffc48508d595d61ffa",
+      "bundle_sha256": "6f2592ff31ea93d64079f56a261e7285ed246d3cd2e16170d2d0926c845387a2",
+      "ephemeral_supported": false
+    },
+    {
+      "id": "blackbird",
+      "name": "Blackbird",
+      "version": "0.0.0+471ef970b4cd",
+      "summary": "OSINT search for accounts by username across hundreds of sites; results land in the asset graph as identities.",
+      "suite": "app-web",
+      "tier": 3,
+      "risk": "passive",
+      "capabilities": ["osint", "account-discovery"],
+      "suggest_tech": [],
+      "manifest_path": "examples/plugins/blackbird/plugin.yaml",
+      "manifest_sha256": "610809fb1d1b7a42b69836794fee2c5a9a6da1ffa0d770f8b42caf8a1f3e4a1c",
+      "bundle_sha256": "df25885e0179273eccb9a3a10281a2e6ffda1927a8258218e84bb5d65087ba66",
+      "ephemeral_supported": false
     }
   ]
 }

@@ -1,0 +1,29 @@
+== definitions
+press issues-mode:1
+tick 100
+settle
+== definition-chosen
+press issues-def-sql_injection_error
+tick 100
+settle
+== sort
+press issues-sort
+tick 100
+settle
+== sort-by-id
+press issues-sort-by:3
+tick 100
+settle
+== search-none
+key Escape
+tick 100
+focus issues-search:input
+type no such issue anywhere
+tick 100
+settle
+== found-empty
+key Escape
+tick 100
+press issues-mode:0
+tick 100
+settle

@@ -2,7 +2,7 @@
 //! `penta_proxy::oast_dns`), unique payload identifier generation, live interaction attribution,
 //! and headers/body detail inspection.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -16,7 +16,7 @@ use penta_proxy::{
     start_oast_catcher,
 };
 use serde::{Deserialize, Serialize};
-use weft::kit::{Banner, Checkbox, ContextMenu, ContextMenuModel, MenuOption, Tone};
+use weft::kit::{Banner, Checkbox, ContextMenu, ContextMenuModel, MenuOption, Switch, Tone};
 use weft::{Act, Align, Builtin, ContextEvent, Cx, El, col, row};
 
 use crate::App;
@@ -27,6 +27,10 @@ use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as
 
 const SETTINGS_KV: &str = "collaborator_settings";
 const IDENTIFIERS_KV: &str = "collaborator_identifiers";
+/// The operator's comment per interaction, by callback id.
+const COMMENTS_KV: &str = "collaborator_comments";
+/// Longest comment kept, in characters.
+const MAX_COMMENT_CHARS: usize = 500;
 const MAX_IDENTIFIERS: usize = 500;
 const MAX_GENERATE_PER_CALL: usize = 100;
 const MAX_INTERACTIONS: usize = 1_000;
@@ -141,6 +145,27 @@ pub struct CollaboratorSnapshot {
     pub status: CollaboratorStatus,
     pub identifiers: Vec<CollaboratorIdentifierRow>,
     pub interactions: Vec<CollaboratorInteraction>,
+    /// The comments of the interactions that have one, by callback id.
+    pub comments: BTreeMap<i64, String>,
+}
+
+/// `comments` with `id`'s comment set to `text` (trimmed, one line, cut long), or removed when
+/// it is empty.
+fn with_comment(mut comments: BTreeMap<i64, String>, id: i64, text: &str) -> BTreeMap<i64, String> {
+    let line: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_COMMENT_CHARS)
+        .collect();
+    if line.is_empty() {
+        comments.remove(&id);
+    } else {
+        comments.insert(id, line);
+    }
+    comments
 }
 
 // ---- Pure helpers & persistence -----------------------------------------------------------
@@ -292,31 +317,24 @@ fn dns_query_type(interaction: &CollaboratorInteraction) -> String {
         })
 }
 
-/// Which interactions the type filter keeps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum KindFilter {
-    #[default]
-    All,
-    Http,
-    Dns,
+/// Which kinds of interaction the Filter shows: HTTP, DNS, each on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Kinds {
+    http: bool,
+    dns: bool,
 }
 
-impl KindFilter {
-    const ALL: [KindFilter; 3] = [KindFilter::All, KindFilter::Http, KindFilter::Dns];
-
-    fn label(self) -> &'static str {
-        match self {
-            KindFilter::All => "All",
-            KindFilter::Http => "HTTP",
-            KindFilter::Dns => "DNS",
-        }
-    }
+impl Kinds {
+    const ALL: Kinds = Kinds {
+        http: true,
+        dns: true,
+    };
 
     fn keeps(self, item: &CollaboratorInteraction) -> bool {
-        match self {
-            KindFilter::All => true,
-            KindFilter::Http => !is_dns_interaction(item),
-            KindFilter::Dns => is_dns_interaction(item),
+        if is_dns_interaction(item) {
+            self.dns
+        } else {
+            self.http
         }
     }
 }
@@ -324,7 +342,7 @@ impl KindFilter {
 fn filter_interactions<'a>(
     interactions: &'a [CollaboratorInteraction],
     query: &str,
-    kind: KindFilter,
+    kind: Kinds,
 ) -> Vec<&'a CollaboratorInteraction> {
     let needle = query.trim().to_ascii_lowercase();
     interactions
@@ -416,10 +434,13 @@ fn build_snapshot(
             }
         })
         .collect();
+    let mut comments: BTreeMap<i64, String> = load_json(store, COMMENTS_KV);
+    comments.retain(|id, _| *id > status.settings.cleared_through_id);
     Ok(CollaboratorSnapshot {
         status,
         identifiers,
         interactions,
+        comments,
     })
 }
 
@@ -486,6 +507,24 @@ impl Host {
             let http_guard = http.lock().await;
             let dns_guard = dns.lock().await;
             build_snapshot(&store, http_guard.as_ref(), dns_guard.as_ref(), limit)
+        }
+    }
+
+    /// Save the comment of interaction `id` ("" removes it); the comments after the change.
+    pub(crate) fn collaborator_set_comment(
+        &self,
+        id: i64,
+        text: String,
+    ) -> impl Future<Output = Result<BTreeMap<i64, String>, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let comments = with_comment(load_json(&store, COMMENTS_KV), id, &text);
+                save_json(&store, COMMENTS_KV, &comments)?;
+                Ok(comments)
+            })
+            .await
+            .map_err(|e| e.to_string())?
         }
     }
 
@@ -752,7 +791,11 @@ pub struct State {
     tab: Tab,
     /// The toolbar popover that is open.
     panel: Panel,
-    kind_filter: KindFilter,
+    kind_filter: Kinds,
+    /// Poll when the catchers report an interaction; off, only Poll now reads them.
+    auto_poll: bool,
+    /// The Comment field of the shown interaction while it is edited: its id and text.
+    comment_draft: Option<(i64, String)>,
     /// The payload the toolbar's Copy and the row menu act on.
     selected_payload: Option<String>,
     menu: ContextMenuModel,
@@ -804,7 +847,9 @@ impl Default for State {
             selected_interaction_id: None,
             tab: Tab::Interactions,
             panel: Panel::None,
-            kind_filter: KindFilter::All,
+            kind_filter: Kinds::ALL,
+            auto_poll: true,
+            comment_draft: None,
             selected_payload: None,
             menu: ContextMenuModel::new(),
             split_list: ui::SplitState::default(),
@@ -859,7 +904,7 @@ fn is_oast_event(ev: &WorkspaceEvent) -> bool {
 }
 
 pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
-    if !is_oast_event(ev) {
+    if !app.collaborator.auto_poll || !is_oast_event(ev) {
         return;
     }
     poll(app, false, false);
@@ -1307,25 +1352,20 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
             "Filter",
         )
         .width(280.0)
-        .child(ui::form::field(
-            cx,
-            "collaborator-type-field",
-            "Type",
-            ui::segmented(
-                "collaborator-type",
-                "Interaction type",
-                KindFilter::ALL.map(KindFilter::label),
-            )
-            .selected(KindFilter::ALL.iter().position(|k| *k == s.kind_filter))
-            .on_select(|app: &mut App, _, i| {
-                if let Some(&k) = KindFilter::ALL.get(i) {
-                    app.collaborator.kind_filter = k;
-                }
-            })
-            .build(cx),
-        ))
-        .on_reset(s.kind_filter != KindFilter::All, |app: &mut App, _| {
-            app.collaborator.kind_filter = KindFilter::All;
+        .child(
+            Checkbox::new("collaborator-type-http", "HTTP")
+                .state(s.kind_filter.http)
+                .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.http = c.is_on())
+                .build(cx),
+        )
+        .child(
+            Checkbox::new("collaborator-type-dns", "DNS")
+                .state(s.kind_filter.dns)
+                .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.dns = c.is_on())
+                .build(cx),
+        )
+        .on_reset(s.kind_filter != Kinds::ALL, |app: &mut App, _| {
+            app.collaborator.kind_filter = Kinds::ALL;
         })
         .on_close(|app: &mut App, _| app.collaborator.panel = Panel::None)
         .build(cx)
@@ -1380,7 +1420,7 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         .filter(
             cx,
             "collaborator-type-filter",
-            usize::from(s.kind_filter != KindFilter::All),
+            usize::from(!s.kind_filter.http) + usize::from(!s.kind_filter.dns),
             |app: &mut App, open| {
                 app.collaborator.panel = if open { Panel::Filter } else { Panel::None };
             },
@@ -1760,6 +1800,34 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
             .w(80.0),
         );
 
+    let auto = row()
+        .key("collaborator-auto-poll-row")
+        .w(inner_w)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .gap(space::XXS)
+                .child(role::body_strong(t, "Poll automatically"))
+                .child(
+                    role::label(t, "Off: only Poll now reads new ones.").color(t.colors.text_muted),
+                ),
+        )
+        .child(
+            Switch::new("collaborator-auto-poll", "Poll automatically")
+                .on(s.auto_poll)
+                .hide_label()
+                .on_change(|app: &mut App, _, on| {
+                    app.collaborator.auto_poll = on;
+                    if on {
+                        poll(app, false, false);
+                    }
+                })
+                .build(cx),
+        );
+
     ui::popover_panel(
         "collaborator-settings-panel",
         "collaborator-settings",
@@ -1773,6 +1841,8 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
     .child(dns)
     .child(ui::divider(t))
     .child(count)
+    .child(ui::divider(t))
+    .child(auto)
     .on_close(|app: &mut App, _| app.collaborator.panel = Panel::None)
     .build(cx)
 }
@@ -1843,7 +1913,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 cx,
                 "collaborator-interactions-empty",
                 "No matching interactions",
-                Some("Clear the search or set the type filter to All."),
+                Some("Clear the search or turn HTTP and DNS back on in Filter."),
                 None,
             );
         }
@@ -1897,6 +1967,8 @@ fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     if wide {
         cols.push(("From", table::fit(&ink, "255.255.255.255:65535"), false));
     }
+    cols.push(("Comment", W::Grow(1.0), false));
+    let comments = s.snapshot.as_ref().map(|sn| &sn.comments);
     let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
         cx,
         "collaborator-hit-rows",
@@ -1931,6 +2003,11 @@ fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         if wide {
             cells.push(table::data(&ink, hit.record.remote_addr.clone(), ink.muted));
         }
+        let comment = comments
+            .and_then(|c| c.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        cells.push(table::words(&ink, comment, ink.body));
         rows = rows.child(
             table::row_of(
                 &ink,
@@ -2002,6 +2079,113 @@ fn fact(cx: &Cx, key: &str, name: &str, value: &str) -> El<App> {
 /// The width of a fact's name.
 const FACT_W: f32 = 112.0;
 
+/// The shown interaction's comment: edited in place, saved on Return or when Save is pressed.
+fn comment_field(app: &App, cx: &Cx, id: i64) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.collaborator;
+    let saved = s
+        .snapshot
+        .as_ref()
+        .and_then(|sn| sn.comments.get(&id))
+        .cloned()
+        .unwrap_or_default();
+    let draft = match &s.comment_draft {
+        Some((d, text)) if *d == id => text.clone(),
+        _ => saved.clone(),
+    };
+    let dirty = draft != saved;
+    row()
+        .key("collaborator-d-comment")
+        .w_full()
+        .gap(tk.gap)
+        .pad_xy(0.0, space::XXS)
+        .align(Align::Center)
+        .child(
+            role::label(t, "Comment")
+                .color(t.colors.text_muted)
+                .w(FACT_W)
+                .shrink(0.0),
+        )
+        .child(
+            ui::field(cx, "collaborator-comment", "Comment", draft)
+                .placeholder("Add a note")
+                .on_change(move |app: &mut App, _, v| {
+                    app.collaborator.comment_draft = Some((id, v));
+                })
+                .on_submit(move |app: &mut App, _| save_comment(app, id))
+                .build(cx)
+                .w(0.0)
+                .grow(1.0),
+        )
+        .child(
+            ui::button(cx, "collaborator-comment-save", "Save", Kind::Quiet)
+                .disabled(!dirty)
+                .on_press(move |app: &mut App, _| save_comment(app, id))
+                .build(cx)
+                .shrink(0.0),
+        )
+}
+
+fn save_comment(app: &mut App, id: i64) {
+    let Some(host) = app.host.clone() else { return };
+    let Some((_, text)) = app
+        .collaborator
+        .comment_draft
+        .clone()
+        .filter(|(d, _)| *d == id)
+    else {
+        return;
+    };
+    app.spawn(
+        host.collaborator_set_comment(id, text),
+        move |app, _, res| match res {
+            Ok(comments) => {
+                if app
+                    .collaborator
+                    .comment_draft
+                    .as_ref()
+                    .is_some_and(|(d, _)| *d == id)
+                {
+                    app.collaborator.comment_draft = None;
+                }
+                if let Some(sn) = app.collaborator.snapshot.as_mut() {
+                    sn.comments = comments;
+                }
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Comment not saved: {e}")),
+        },
+    );
+}
+
+/// A fresh Collaborator payload URL for another tool to put in a request (Insert Collaborator
+/// payload), made off the UI thread and registered like the toolbar's Generate (under the
+/// same listener lock, so the two never lose each other's identifiers); `then` takes it.
+/// Why none was made goes to a toast.
+pub fn payload(app: &mut App, then: impl FnOnce(&mut App, &mut Act, String) + Send + 'static) {
+    let Some(host) = app.host.clone() else { return };
+    let store = host.store.clone();
+    let http = Arc::clone(&host.active_oast);
+    app.spawn(
+        async move {
+            let guard = http.lock().await;
+            let Some(catcher) = guard.as_ref() else {
+                return Err("Start the Collaborator HTTP listener to make a payload.".to_string());
+            };
+            generate_identifiers(&store, Some(catcher), 1)
+                .map_err(|e| format!("No payload made: {e}"))?
+                .into_iter()
+                .next()
+                .map(|p| p.url)
+                .ok_or_else(|| "No payload made.".to_string())
+        },
+        move |app, act, made| match made {
+            Ok(url) => then(app, act, url),
+            Err(e) => app.toast(Tone::Warning, e),
+        },
+    );
+}
+
 fn interaction_detail(
     app: &App,
     cx: &Cx,
@@ -2032,6 +2216,7 @@ fn interaction_detail(
     if let Some(id) = &hit.matched_identifier {
         facts = facts.child(fact(cx, "collaborator-d-id", "Payload", id));
     }
+    facts = facts.child(comment_field(app, cx, hit.record.id));
     if dns {
         facts = facts
             .child(fact(
@@ -2574,18 +2759,34 @@ mod tests {
         ];
         let ids =
             |v: Vec<&CollaboratorInteraction>| v.iter().map(|h| h.record.id).collect::<Vec<_>>();
+        let http = Kinds {
+            http: true,
+            dns: false,
+        };
+        let dns = Kinds {
+            http: false,
+            dns: true,
+        };
+        assert_eq!(ids(filter_interactions(&hits, "", Kinds::ALL)), [1, 2, 3]);
+        assert_eq!(ids(filter_interactions(&hits, "", http)), [1, 3]);
+        assert_eq!(ids(filter_interactions(&hits, "", dns)), [2]);
+        assert_eq!(ids(filter_interactions(&hits, "abc", http)), [1]);
+        let none = Kinds {
+            http: false,
+            dns: false,
+        };
+        assert!(filter_interactions(&hits, "", none).is_empty());
+    }
+
+    #[test]
+    fn a_comment_is_one_trimmed_line_and_an_empty_one_removes_it() {
+        let c = with_comment(BTreeMap::new(), 7, "  leaked\n\tvia  \u{7}img ");
+        assert_eq!(c.get(&7).map(String::as_str), Some("leaked via img"));
+        let long = "x".repeat(MAX_COMMENT_CHARS + 20);
         assert_eq!(
-            ids(filter_interactions(&hits, "", KindFilter::All)),
-            [1, 2, 3]
+            with_comment(c.clone(), 8, &long)[&8].chars().count(),
+            MAX_COMMENT_CHARS
         );
-        assert_eq!(
-            ids(filter_interactions(&hits, "", KindFilter::Http)),
-            [1, 3]
-        );
-        assert_eq!(ids(filter_interactions(&hits, "", KindFilter::Dns)), [2]);
-        assert_eq!(
-            ids(filter_interactions(&hits, "abc", KindFilter::Http)),
-            [1]
-        );
+        assert!(with_comment(c, 7, "   ").is_empty());
     }
 }

@@ -47,6 +47,14 @@ pub struct Filter {
     /// Ping, pong and close.
     pub control: bool,
     pub continuation: bool,
+    /// Only connections whose URL is in the workspace scope.
+    pub in_scope_only: bool,
+    /// Only frames with a note, and only highlighted frames.
+    pub with_notes: bool,
+    pub highlighted: bool,
+    /// The search is a regular expression, and case-sensitive.
+    pub regex: bool,
+    pub case_sensitive: bool,
 }
 
 impl Default for Filter {
@@ -58,14 +66,46 @@ impl Default for Filter {
             binary: true,
             control: true,
             continuation: true,
+            in_scope_only: false,
+            with_notes: false,
+            highlighted: false,
+            regex: false,
+            case_sensitive: false,
         }
+    }
+}
+
+/// A payload search: whether a payload matches.
+pub type Matcher = Box<dyn Fn(&str) -> bool>;
+
+/// The search as a test over a payload: words (case-folded unless case-sensitive) or a
+/// regular expression. `Err` holds why the expression does not compile.
+pub fn search_matcher(query: &str, regex: bool, case_sensitive: bool) -> Result<Matcher, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Box::new(|_| true));
+    }
+    if regex {
+        let re = regex::RegexBuilder::new(q)
+            .case_insensitive(!case_sensitive)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| e.to_string())?;
+        return Ok(Box::new(move |s| re.is_match(s)));
+    }
+    if case_sensitive {
+        let q = q.to_string();
+        Ok(Box::new(move |s| s.contains(&q)))
+    } else {
+        let q = q.to_lowercase();
+        Ok(Box::new(move |s| s.to_lowercase().contains(&q)))
     }
 }
 
 impl Filter {
     /// How many filters are in force, for the Filter button's count.
     fn active(self) -> usize {
-        [
+        let hidden = [
             self.to_server,
             self.to_client,
             self.text,
@@ -75,7 +115,18 @@ impl Filter {
         ]
         .iter()
         .filter(|on| !**on)
-        .count()
+        .count();
+        let narrowing = [
+            self.in_scope_only,
+            self.with_notes,
+            self.highlighted,
+            self.regex,
+            self.case_sensitive,
+        ]
+        .iter()
+        .filter(|on| **on)
+        .count();
+        hidden + narrowing
     }
 
     /// Whether a frame of `direction` and `opcode` (as the store words them) passes.
@@ -98,16 +149,54 @@ impl Filter {
 /// The frame table's optional columns (Table settings).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Columns {
+    pub direction: bool,
     pub length: bool,
     pub time: bool,
+    pub edited: bool,
+    pub notes: bool,
+    pub tls: bool,
+    pub connection: bool,
 }
 
 impl Default for Columns {
     fn default() -> Self {
         Columns {
+            direction: true,
             length: true,
             time: true,
+            edited: false,
+            notes: false,
+            tls: false,
+            connection: false,
         }
+    }
+}
+
+impl Columns {
+    /// The optional columns in Table settings order: id, title, shown.
+    fn list(self) -> [(&'static str, &'static str, bool); 7] {
+        [
+            ("direction", "Direction", self.direction),
+            ("length", "Length", self.length),
+            ("time", "Time", self.time),
+            ("edited", "Edited", self.edited),
+            ("notes", "Notes", self.notes),
+            ("tls", "TLS", self.tls),
+            ("connection", "Connection id", self.connection),
+        ]
+    }
+
+    fn toggle(&mut self, i: usize) {
+        let flag = match i {
+            0 => &mut self.direction,
+            1 => &mut self.length,
+            2 => &mut self.time,
+            3 => &mut self.edited,
+            4 => &mut self.notes,
+            5 => &mut self.tls,
+            _ => &mut self.connection,
+        };
+        *flag = !*flag;
     }
 }
 
@@ -190,6 +279,60 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         "Filter frames",
     )
     .child(
+        ui::option_list("websockets-filter-show", "Show")
+            .option(
+                "websockets-filter-scope",
+                "In scope only",
+                "Connections whose URL is in scope",
+                f.in_scope_only,
+            )
+            .option(
+                "websockets-filter-notes",
+                "With notes",
+                "Frames you wrote a note on",
+                f.with_notes,
+            )
+            .option(
+                "websockets-filter-highlighted",
+                "Highlighted",
+                "Frames with a highlight colour",
+                f.highlighted,
+            )
+            .on_toggle(|s: &mut App, _, i, on| {
+                let f = &mut s.websockets.filter;
+                match i {
+                    0 => f.in_scope_only = on,
+                    1 => f.with_notes = on,
+                    _ => f.highlighted = on,
+                }
+            })
+            .build(cx),
+    )
+    .child(
+        ui::option_list("websockets-filter-search", "Search")
+            .option(
+                "websockets-filter-regex",
+                "Regex",
+                "The search is a regular expression",
+                f.regex,
+            )
+            .option(
+                "websockets-filter-case",
+                "Case-sensitive",
+                "Upper and lower case differ",
+                f.case_sensitive,
+            )
+            .on_toggle(|s: &mut App, _, i, on| {
+                let f = &mut s.websockets.filter;
+                if i == 0 {
+                    f.regex = on;
+                } else {
+                    f.case_sensitive = on;
+                }
+            })
+            .build(cx),
+    )
+    .child(
         ui::option_list("websockets-filter-dir", "Direction")
             .option(
                 "websockets-filter-c2s",
@@ -262,26 +405,9 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
     .child(ui::table_settings(
         cx,
         "websockets-columns-list",
-        &[
-            Column {
-                id: "length",
-                title: "Length",
-                shown: c.length,
-            },
-            Column {
-                id: "time",
-                title: "Time",
-                shown: c.time,
-            },
-        ],
-        |s: &mut App, _, i| {
-            let c = &mut s.websockets.columns;
-            if i == 0 {
-                c.length = !c.length;
-            } else {
-                c.time = !c.time;
-            }
-        },
+        &c.list()
+            .map(|(id, title, shown)| Column { id, title, shown }),
+        |s: &mut App, _, i| s.websockets.columns.toggle(i),
     ))
     .on_reset(c != Columns::default(), |s: &mut App, _| {
         s.websockets.columns = Columns::default();
@@ -389,6 +515,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 .h(0.0)
                 .child(body),
         )
+        .children(history::overlays(app, cx))
 }
 
 // ---- Shared formatting helpers -----------------------------------------------------------
@@ -594,6 +721,7 @@ mod tests {
                 pattern: "guest".to_string(),
                 replacement: "admin".to_string(),
                 comment: "role swap".to_string(),
+                in_scope_only: false,
             },
             WsRewriteRule {
                 id: "r2".to_string(),
@@ -603,6 +731,7 @@ mod tests {
                 pattern: r"token=([a-z0-9]+)".to_string(),
                 replacement: "token=redacted".to_string(),
                 comment: String::new(),
+                in_scope_only: true,
             },
         ];
         save_ws_rewrite_rules(&store, &valid).unwrap();
@@ -616,6 +745,7 @@ mod tests {
             pattern: String::new(),
             replacement: "x".to_string(),
             comment: String::new(),
+            in_scope_only: false,
         }];
         assert!(save_ws_rewrite_rules(&store, &empty_pat).is_err());
 
@@ -627,8 +757,28 @@ mod tests {
             pattern: "[unclosed".to_string(),
             replacement: String::new(),
             comment: String::new(),
+            in_scope_only: false,
         }];
         assert!(save_ws_rewrite_rules(&store, &bad_regex).is_err());
+    }
+
+    #[test]
+    fn frame_search_honours_regex_and_case() {
+        let words = search_matcher("Token", false, false).unwrap();
+        assert!(words("a token=1") && !words("nothing"));
+        let cased = search_matcher("Token", false, true).unwrap();
+        assert!(!cased("a token=1") && cased("Token"));
+        let re = search_matcher(r"id=\d+", true, false).unwrap();
+        assert!(re("ID=42") && !re("id=x"));
+        assert!(search_matcher("(", true, false).is_err());
+        assert!(search_matcher("  ", true, false).unwrap()("anything"));
+        let f = Filter {
+            regex: true,
+            with_notes: true,
+            to_client: false,
+            ..Filter::default()
+        };
+        assert_eq!(f.active(), 3);
     }
 
     #[test]

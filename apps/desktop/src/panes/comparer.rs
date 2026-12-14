@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use penta_proxy::{
-    ByteDiffResult, DiffLine, DiffOp, DiffResult, WordDiffResult, compute_byte_diff,
-    compute_text_diff, compute_word_diff,
+    ByteDiffResult, DiffLine, DiffMasks, DiffOp, DiffResult, WordDiffResult, compute_byte_diff,
+    compute_text_diff_masked, compute_word_diff_masked,
 };
 use weft::kit::{Banner, MenuOption, Tone};
 use weft::{
@@ -54,7 +54,12 @@ pub enum DiffMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Open {
     Mode,
+    /// The masks popover.
+    Masks,
 }
+
+const MASKS_KEY: &str = "comparer-masks";
+const MASKS_W: f32 = 360.0;
 
 #[derive(Debug, Clone)]
 pub struct RecentTraffic {
@@ -132,6 +137,16 @@ pub struct State {
     rows: Rc<[SideBySideRow]>,
     /// The item list's share of the body, beside the diff (over it when the pane is narrow).
     split: ui::SplitState,
+    /// Regular expressions, one per line, whose matches the text diffs ignore.
+    masks_text: String,
+    masks: DiffMasks,
+    masks_error: Option<String>,
+    /// The first row of each run of differences, in the shown layout, and the one last moved to.
+    hunks: Rc<[usize]>,
+    hunk: Option<usize>,
+    /// A workspace file's path to add, and whether it is being read.
+    file_path: String,
+    loading_file: bool,
 }
 
 impl Default for State {
@@ -156,6 +171,13 @@ impl Default for State {
             lines: Rc::from([]),
             rows: Rc::from([]),
             split: ui::SplitState::default(),
+            masks_text: String::new(),
+            masks: DiffMasks::default(),
+            masks_error: None,
+            hunks: Rc::from([]),
+            hunk: None,
+            file_path: String::new(),
+            loading_file: false,
         };
         s.add("Example", DEFAULT_LEFT.to_string());
         s.add("Example", DEFAULT_RIGHT.to_string());
@@ -230,25 +252,94 @@ impl State {
     }
 
     fn recompute(&mut self) {
+        self.hunk = None;
         let pair = self.item(self.a).zip(self.item(self.b));
         let Some((a, b)) = pair else {
             self.computed = None;
             self.lines = Rc::from([]);
             self.rows = Rc::from([]);
+            self.hunks = Rc::from([]);
             return;
         };
         let (lines, rows): (Rc<[DiffLine]>, Rc<[SideBySideRow]>) = if self.mode == DiffMode::Bytes {
             (Rc::from([]), Rc::from([]))
         } else {
-            let diff = compute_text_diff(&a.text, &b.text, self.ignore_whitespace);
+            let diff =
+                compute_text_diff_masked(&a.text, &b.text, self.ignore_whitespace, &self.masks);
             let rows = Rc::from(build_side_by_side_rows(&diff.lines));
             (Rc::from(diff.lines), rows)
         };
-        let computed = compute_diff(self.mode, &a.text, &b.text, self.ignore_whitespace);
+        let computed = compute_diff(
+            self.mode,
+            &a.text,
+            &b.text,
+            self.ignore_whitespace,
+            &self.masks,
+        );
         self.lines = lines;
         self.rows = rows;
         self.computed = Some(computed);
+        self.find_hunks();
     }
+
+    /// Where each run of differences starts in the shown layout (the rows drawn only).
+    fn find_hunks(&mut self) {
+        let changed: Vec<bool> = match self.layout {
+            LineLayout::Unified => self.lines.iter().map(|l| l.op != DiffOp::Equal).collect(),
+            LineLayout::SideBySide => self
+                .rows
+                .iter()
+                .map(|r| r.left_kind != SideCellKind::Equal || r.right_kind != SideCellKind::Equal)
+                .collect(),
+        };
+        self.hunks = hunk_starts(&changed, MAX_RENDERED_DIFF_LINES).into();
+        self.hunk = None;
+    }
+
+    /// Read the masks field; a bad pattern keeps the masks in force and says why.
+    fn set_masks(&mut self, text: String) {
+        let lines: Vec<&str> = text.lines().collect();
+        match DiffMasks::compile(&lines) {
+            Ok(masks) => {
+                self.masks = masks;
+                self.masks_error = None;
+                self.recompute();
+            }
+            Err(e) => self.masks_error = Some(e),
+        }
+        self.masks_text = text;
+    }
+
+    fn masks_count(&self) -> usize {
+        self.masks_text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count()
+    }
+}
+
+/// The index of the first `true` of each run in `changed`, below `limit`.
+pub fn hunk_starts(changed: &[bool], limit: usize) -> Vec<usize> {
+    changed
+        .iter()
+        .take(limit)
+        .enumerate()
+        .filter(|&(i, &c)| c && (i == 0 || !changed[i - 1]))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The difference after (`forward`) or before the one at `at`, wrapping round.
+pub fn step_hunk(count: usize, at: Option<usize>, forward: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    Some(match (at, forward) {
+        (None, true) => 0,
+        (None, false) => count - 1,
+        (Some(i), true) => (i + 1) % count,
+        (Some(i), false) => (i + count - 1) % count,
+    })
 }
 
 pub fn opened(app: &mut App, _act: &mut Act) {
@@ -257,15 +348,27 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 
 // ---- Pure computation helpers -------------------------------------------------------------
 
+/// The diff of `left` and `right` in `mode`; `masks` apply to Words and Lines.
 pub fn compute_diff(
     mode: DiffMode,
     left: &str,
     right: &str,
     ignore_whitespace: bool,
+    masks: &DiffMasks,
 ) -> ComputedDiff {
     match mode {
-        DiffMode::Words => ComputedDiff::Words(compute_word_diff(left, right, ignore_whitespace)),
-        DiffMode::Lines => ComputedDiff::Lines(compute_text_diff(left, right, ignore_whitespace)),
+        DiffMode::Words => ComputedDiff::Words(compute_word_diff_masked(
+            left,
+            right,
+            ignore_whitespace,
+            masks,
+        )),
+        DiffMode::Lines => ComputedDiff::Lines(compute_text_diff_masked(
+            left,
+            right,
+            ignore_whitespace,
+            masks,
+        )),
         DiffMode::Bytes => {
             ComputedDiff::Bytes(compute_byte_diff(left.as_bytes(), right.as_bytes()))
         }
@@ -552,6 +655,52 @@ fn set_mode(app: &mut App, mode: DiffMode) {
 fn set_layout(app: &mut App, layout: LineLayout) {
     app.comparer.layout = layout;
     app.comparer.open = None;
+    app.comparer.find_hunks();
+}
+
+/// Scroll to the next (or previous) run of differences.
+fn go_hunk(app: &mut App, act: &mut Act, forward: bool) {
+    let c = &mut app.comparer;
+    let Some(i) = step_hunk(c.hunks.len(), c.hunk, forward) else {
+        return;
+    };
+    c.hunk = Some(i);
+    let row = c.hunks[i];
+    act.scroll_into_view(match c.layout {
+        LineLayout::Unified => format!("comparer-u-line-{row}"),
+        LineLayout::SideBySide => format!("comparer-row-{row}"),
+    });
+}
+
+/// Add the text of a workspace file (read through `WorkspaceRoot`) as an item.
+fn add_file(app: &mut App) {
+    let rel = app.comparer.file_path.trim().to_string();
+    if rel.is_empty() || app.comparer.loading_file {
+        return;
+    }
+    let Some(dir) = app.host.as_ref().map(|h| h.workspace_dir.clone()) else {
+        return;
+    };
+    app.comparer.loading_file = true;
+    let path = rel.clone();
+    let read = async move {
+        tokio::task::spawn_blocking(move || {
+            crate::panes::notes::read_confined_workspace_file(&dir, &path)
+        })
+        .await
+    };
+    app.spawn(read, move |app, _, result| {
+        app.comparer.loading_file = false;
+        match result.map_err(|e| e.to_string()).and_then(|r| r) {
+            Ok(Some(text)) => {
+                app.comparer.add(&format!("File {rel}"), text);
+                app.comparer.file_path.clear();
+                app.comparer.adding = false;
+            }
+            Ok(None) => app.toast(Tone::Danger, format!("No file '{rel}' in this workspace.")),
+            Err(e) => app.toast(Tone::Danger, format!("Could not read '{rel}': {e}")),
+        }
+    });
 }
 
 fn toggle_ignore_whitespace(app: &mut App) {
@@ -716,6 +865,57 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
     let mut bar = ui::toolbar("comparer-toolbar", width);
     // Bytes has its own hex layout; the choice is for the text modes.
     if c.mode != DiffMode::Bytes {
+        let none = c.hunks.is_empty();
+        let nav = |key: &str, label: &str, icon: Builtin, forward: bool| {
+            ui::icon_button(cx, key, label, icon)
+                .disabled(none)
+                .on_press(move |s: &mut App, act| go_hunk(s, act, forward))
+                .build(cx)
+                .tooltip(label)
+        };
+        bar = bar
+            .start(
+                Item::new(
+                    nav(
+                        "comparer-prev-diff",
+                        "Previous difference",
+                        Builtin::ArrowUp,
+                        false,
+                    ),
+                    tk.control_h,
+                )
+                .fold(
+                    1,
+                    MenuOption::new("Previous difference")
+                        .disabled(none)
+                        .on_press(|s: &mut App, act| go_hunk(s, act, false)),
+                ),
+            )
+            .start(
+                Item::new(
+                    nav(
+                        "comparer-next-diff",
+                        "Next difference",
+                        Builtin::ArrowDown,
+                        true,
+                    ),
+                    tk.control_h,
+                )
+                .fold(
+                    1,
+                    MenuOption::new("Next difference")
+                        .disabled(none)
+                        .on_press(|s: &mut App, act| go_hunk(s, act, true)),
+                ),
+            );
+        let masks_open = c.open == Some(Open::Masks);
+        bar = bar.filter(
+            cx,
+            MASKS_KEY,
+            c.masks_count(),
+            |s, on| s.comparer.open = on.then_some(Open::Masks),
+            masks_open.then(|| masks_panel(app, cx)),
+        );
         bar = bar.end(
             Item::new(layout_seg, segments_w(&tk, &LAYOUTS)).fold(
                 2,
@@ -765,7 +965,40 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
         .build(app, cx)
 }
 
-/// The Add panel: paste a text, or pick a recent exchange.
+/// The masks: one regular expression per line; what they match is the same on both sides.
+fn masks_panel(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let c = &app.comparer;
+    let mut panel = ui::popover_panel("comparer-masks-panel", MASKS_KEY, "Masks")
+        .width(MASKS_W)
+        .child(form::stacked(
+            cx,
+            "comparer-masks-field",
+            "Ignore matches of",
+            "One regular expression per line, such as a date header or a CSRF token. Applies to Words and Lines.",
+            ui::text_area("comparer-masks-input", "Masks", &c.masks_text)
+                .placeholder("^Date: .*$\ncsrf_token=\\w+")
+                .mono()
+                .height(120.0)
+                .on_change(|s: &mut App, _, v: String| s.comparer.set_masks(v))
+                .build(cx),
+        ));
+    if let Some(e) = &c.masks_error {
+        panel = panel.child(
+            ui::text::label(t, e.clone())
+                .key("comparer-masks-error")
+                .color(t.colors.danger),
+        );
+    }
+    panel
+        .on_reset(!c.masks_text.is_empty(), |s: &mut App, _| {
+            s.comparer.set_masks(String::new());
+        })
+        .on_close(|s: &mut App, _| s.comparer.open = None)
+        .build(cx)
+}
+
+/// The Add panel: paste a text, pick a recent exchange, or read a workspace file.
 fn add_panel(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -847,12 +1080,40 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
         list
     };
     let recent = form::field(cx, "comparer-add-recent-field", "Recent exchange", recent);
+    let file = form::field(
+        cx,
+        "comparer-add-file-field",
+        "Workspace file",
+        ui::controls(
+            cx,
+            [
+                ui::field(
+                    cx,
+                    "comparer-add-file",
+                    "Workspace file path",
+                    c.file_path.clone(),
+                )
+                .placeholder("responses/admin.txt")
+                .disabled(app.host.is_none())
+                .on_change(|s: &mut App, _, v| s.comparer.file_path = v)
+                .on_submit(|s: &mut App, _| add_file(s))
+                .build(cx)
+                .w(240.0),
+                ui::button(cx, "comparer-add-file-load", "Load", Kind::Quiet)
+                    .loading(c.loading_file)
+                    .disabled(c.file_path.trim().is_empty() || app.host.is_none())
+                    .on_press(|s: &mut App, _| add_file(s))
+                    .build(cx),
+            ],
+        ),
+    );
 
     ui::popover_panel("comparer-add-panel", "comparer-add", "Add item")
         .width(ADD_PANEL_W)
         .child(paste)
         .child(add_text)
         .child(recent)
+        .child(file)
         .on_close(|s: &mut App, _| {
             s.comparer.adding = false;
             s.comparer.open = None;
@@ -1094,9 +1355,13 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         }
         _ => match c.layout {
             LineLayout::Unified => unified_rows(&c.lines, c.mode == DiffMode::Words, cx),
-            LineLayout::SideBySide => {
-                line_rows(&c.rows, c.mode == DiffMode::Words, c.ignore_whitespace, cx)
-            }
+            LineLayout::SideBySide => line_rows(
+                &c.rows,
+                c.mode == DiffMode::Words,
+                c.ignore_whitespace,
+                &c.masks,
+                cx,
+            ),
         },
     };
     out.child(body)
@@ -1220,10 +1485,16 @@ fn mono_words(cx: &Cx, words: String) -> El<App> {
 }
 
 /// The two lines' words, the ones that differ marked (Words mode on a changed pair).
-fn word_spans(cx: &Cx, left: &str, right: &str, ignore_ws: bool) -> (Vec<Span>, Vec<Span>) {
+fn word_spans(
+    cx: &Cx,
+    left: &str,
+    right: &str,
+    ignore_ws: bool,
+    masks: &DiffMasks,
+) -> (Vec<Span>, Vec<Span>) {
     let t = cx.theme();
     let size = ui::text::data_size(t);
-    let diff = compute_word_diff(left, right, ignore_ws);
+    let diff = compute_word_diff_masked(left, right, ignore_ws, masks);
     let side = |skip: DiffOp, mark: DiffOp, tint: weft::Color| -> Vec<Span> {
         diff.spans
             .iter()
@@ -1257,7 +1528,13 @@ fn word_spans(cx: &Cx, left: &str, right: &str, ignore_ws: bool) -> (Vec<Span>, 
 
 /// Text modes: one row per line pair, A left and B right, in one scroll so both sides move
 /// together.
-fn line_rows(rows: &[SideBySideRow], words: bool, ignore_ws: bool, cx: &Cx) -> El<App> {
+fn line_rows(
+    rows: &[SideBySideRow],
+    words: bool,
+    ignore_ws: bool,
+    masks: &DiffMasks,
+    cx: &Cx,
+) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let alpha = if words { 0.08 } else { 0.14 };
@@ -1277,7 +1554,7 @@ fn line_rows(rows: &[SideBySideRow], words: bool, ignore_ws: bool, cx: &Cx) -> E
     for (idx, r) in rows.iter().take(shown).enumerate() {
         let paired = r.left_kind == SideCellKind::Removed && r.right_kind == SideCellKind::Added;
         let (left_words, right_words) = if words && paired {
-            let (l, rr) = word_spans(cx, &r.left_text, &r.right_text, ignore_ws);
+            let (l, rr) = word_spans(cx, &r.left_text, &r.right_text, ignore_ws, masks);
             (
                 rich(l).wrap(true).break_words(true).selectable(),
                 rich(rr).wrap(true).break_words(true).selectable(),
@@ -1514,12 +1791,51 @@ pub(crate) fn find_side(app: &App, left: bool) -> &str {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use penta_proxy::compute_text_diff;
+
+    fn no_masks() -> DiffMasks {
+        DiffMasks::default()
+    }
+
+    #[test]
+    fn masks_make_matching_lines_equal_and_a_bad_mask_keeps_the_last_good_ones() {
+        let mut c = State::default();
+        c.clear();
+        c.add("A", "Date: Mon\nid=1".into());
+        c.add("B", "Date: Tue\nid=2".into());
+        assert_eq!(c.hunks.len(), 1, "the two changed lines are one run");
+        c.set_masks("^Date: .*$".into());
+        assert!(c.masks_error.is_none());
+        let ComputedDiff::Lines(d) = c.computed.clone().unwrap() else {
+            panic!("expected a line diff");
+        };
+        assert_eq!((d.equal_lines, d.removed_lines, d.added_lines), (1, 1, 1));
+        c.set_masks("^Date: .*$\n(".into());
+        assert!(c.masks_error.is_some());
+        assert_eq!(c.masks_count(), 2);
+        let ComputedDiff::Lines(d) = c.computed.clone().unwrap() else {
+            panic!("expected a line diff");
+        };
+        assert_eq!(d.equal_lines, 1, "the last good masks stay in force");
+    }
+
+    #[test]
+    fn differences_are_found_per_run_and_stepped_through_round_the_ends() {
+        let changed = [false, true, true, false, true, false, true];
+        assert_eq!(hunk_starts(&changed, 100), [1, 4, 6]);
+        assert_eq!(hunk_starts(&changed, 5), [1, 4]);
+        assert_eq!(step_hunk(3, None, true), Some(0));
+        assert_eq!(step_hunk(3, None, false), Some(2));
+        assert_eq!(step_hunk(3, Some(2), true), Some(0));
+        assert_eq!(step_hunk(3, Some(0), false), Some(2));
+        assert_eq!(step_hunk(0, None, true), None);
+    }
 
     #[test]
     fn line_diff_summary_tracks_added_removed_changed_and_whitespace() {
         let left = "line 1\nrole: user_a\nonly left";
         let right = "line 1\nrole: user_b\nonly right\nextra line";
-        let diff = compute_diff(DiffMode::Lines, left, right, false);
+        let diff = compute_diff(DiffMode::Lines, left, right, false, &no_masks());
         let summary = summarize_diff(&diff);
         assert_eq!(summary.unchanged, 1);
         assert_eq!(summary.removed, 2);
@@ -1527,7 +1843,7 @@ mod tests {
         assert_eq!(summary.changed, 2);
         assert_eq!(summary.unit, "lines");
 
-        let ws_diff = compute_diff(DiffMode::Lines, "a   b\nc", "a b\nc", true);
+        let ws_diff = compute_diff(DiffMode::Lines, "a   b\nc", "a b\nc", true, &no_masks());
         let ws_sum = summarize_diff(&ws_diff);
         assert_eq!(ws_sum.added, 0);
         assert_eq!(ws_sum.removed, 0);
@@ -1541,6 +1857,7 @@ mod tests {
             "owner alice role user",
             "owner alice role admin extra",
             false,
+            &no_masks(),
         );
         let summary = summarize_diff(&diff);
         assert!(summary.added >= 2);
@@ -1551,7 +1868,7 @@ mod tests {
 
     #[test]
     fn byte_diff_summary_and_masks_identify_changed_offsets() {
-        let diff = compute_diff(DiffMode::Bytes, "ABCD", "ABXYD", false);
+        let diff = compute_diff(DiffMode::Bytes, "ABCD", "ABXYD", false, &no_masks());
         let summary = summarize_diff(&diff);
         assert_eq!(summary.left_bytes, 4);
         assert_eq!(summary.right_bytes, 5);

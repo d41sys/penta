@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use penta_proxy::{
     RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, validate_rewrite_rule,
 };
-use weft::kit::{Checkbox, Dialog, Switch, SwitchSize, Tone};
+use weft::kit::{AlertDialog, Checkbox, Dialog, Switch, SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
 
 use crate::App;
@@ -92,6 +92,8 @@ pub struct Draft {
     method: String,
     path_regex: String,
     status_code: String,
+    /// Only exchanges whose URL is in the workspace scope.
+    in_scope_only: bool,
     kind: Kind,
     /// Header name or pattern.
     target: String,
@@ -111,12 +113,215 @@ impl Default for Draft {
             method: String::new(),
             path_regex: String::new(),
             status_code: String::new(),
+            in_scope_only: false,
             kind: Kind::SetHeader,
             target: String::new(),
             value: String::new(),
             literal: false,
         }
     }
+}
+
+/// A bundled rule: Open Suite's stock match and replace rules, in Penta's actions.
+struct Preset {
+    slug: &'static str,
+    name: &'static str,
+    phase: RewritePhase,
+    /// `(header, Some(value))` sets the header, `(header, None)` removes it.
+    headers: &'static [(&'static str, Option<&'static str>)],
+}
+
+const PRESETS: [Preset; 10] = [
+    Preset {
+        slug: "emulate-ie",
+        name: "Emulate IE",
+        phase: RewritePhase::Request,
+        headers: &[(
+            "User-Agent",
+            Some("Mozilla/4.0 (compatible; MSIE 9.0; Windows NT 6.1; Win64; x64; Trident/5.0)"),
+        )],
+    },
+    Preset {
+        slug: "emulate-ios",
+        name: "Emulate iOS",
+        phase: RewritePhase::Request,
+        headers: &[(
+            "User-Agent",
+            Some(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 14_0_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0 Mobile/15E148 Safari/604.1",
+            ),
+        )],
+    },
+    Preset {
+        slug: "emulate-android",
+        name: "Emulate Android",
+        phase: RewritePhase::Request,
+        headers: &[(
+            "User-Agent",
+            Some(
+                "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+            ),
+        )],
+    },
+    Preset {
+        slug: "non-cached",
+        name: "Require non-cached response",
+        phase: RewritePhase::Request,
+        headers: &[("If-Modified-Since", None), ("If-None-Match", None)],
+    },
+    Preset {
+        slug: "hide-referer",
+        name: "Hide Referer header",
+        phase: RewritePhase::Request,
+        headers: &[("Referer", None)],
+    },
+    Preset {
+        slug: "non-compressed",
+        name: "Require non-compressed responses",
+        phase: RewritePhase::Request,
+        headers: &[("Accept-Encoding", None)],
+    },
+    Preset {
+        slug: "ignore-cookies",
+        name: "Ignore cookies",
+        phase: RewritePhase::Response,
+        headers: &[("Set-Cookie", None)],
+    },
+    Preset {
+        slug: "cors-origin",
+        name: "Add spoofed CORS origin",
+        phase: RewritePhase::Request,
+        headers: &[("Origin", Some("foo.example.org"))],
+    },
+    Preset {
+        slug: "remove-hsts",
+        name: "Remove HSTS headers",
+        phase: RewritePhase::Response,
+        headers: &[("Strict-Transport-Security", None)],
+    },
+    Preset {
+        slug: "disable-xss-protection",
+        name: "Disable browser XSS protection",
+        phase: RewritePhase::Response,
+        headers: &[("X-XSS-Protection", Some("0"))],
+    },
+];
+
+impl Preset {
+    fn rule(&self, enabled: bool, priority: i32) -> RewriteRule {
+        RewriteRule {
+            id: format!("preset-{}", self.slug),
+            name: self.name.to_string(),
+            enabled,
+            priority,
+            phase: self.phase,
+            matcher: RewriteMatcher::default(),
+            actions: self
+                .headers
+                .iter()
+                .map(|&(name, value)| match value {
+                    Some(value) => RewriteAction::SetHeader {
+                        name: name.to_string(),
+                        value: value.to_string(),
+                    },
+                    None => RewriteAction::RemoveHeader {
+                        name: name.to_string(),
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The bundled rules as Restore defaults installs them: all off until wanted, in order.
+pub fn default_rules() -> Vec<RewriteRule> {
+    PRESETS
+        .iter()
+        .zip(1..)
+        .map(|(p, i)| p.rule(false, i * 10))
+        .collect()
+}
+
+/// The names of the bundled rules, for "Add preset".
+pub fn preset_names() -> impl Iterator<Item = &'static str> {
+    PRESETS.iter().map(|p| p.name)
+}
+
+/// Add bundled rule `at`, on, after the others (replacing an earlier copy of it).
+pub fn add_preset(app: &mut App, at: usize) {
+    let Some(preset) = PRESETS.get(at) else {
+        return;
+    };
+    let rules = &app.match_replace.http.rules;
+    let id = format!("preset-{}", preset.slug);
+    let priority = rules
+        .iter()
+        .filter(|r| r.id != id)
+        .map(|r| r.priority)
+        .max()
+        .unwrap_or(0)
+        .max(0)
+        + 10;
+    let rule = preset.rule(true, priority);
+    let name = rule.name.clone();
+    app.match_replace.http.editor = Some(draft_from_rule(&rule));
+    upsert(app, vec![rule]);
+    app.toast(Tone::Neutral, format!("Added \"{name}\"."));
+}
+
+/// Ask before Restore defaults replaces every HTTP rule.
+pub fn ask_restore(app: &mut App) {
+    app.match_replace.http.confirm_restore = true;
+}
+
+/// Restore defaults: every HTTP rule deleted, the bundled ones installed off.
+fn restore_defaults(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    let s = &mut app.match_replace.http;
+    s.confirm_restore = false;
+    s.editor = None;
+    s.editor_error = None;
+    let old: Vec<String> = s.rules.iter().map(|r| r.id.clone()).collect();
+    let defaults = default_rules();
+    s.rules.clone_from(&defaults);
+    app.spawn(
+        async move {
+            for id in old {
+                host.delete_rewrite_rule(id).await?;
+            }
+            host.upsert_rewrite_rules(defaults).await
+        },
+        |app, _, result| {
+            match result {
+                Ok(()) => app.toast(Tone::Neutral, "Restored the default rules."),
+                Err(e) => app.toast(Tone::Danger, format!("Could not restore defaults: {e}")),
+            }
+            load(app);
+        },
+    );
+}
+
+/// The Restore defaults confirmation, when asked.
+pub fn restore_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    if !app.match_replace.http.confirm_restore {
+        return Vec::new();
+    }
+    AlertDialog::new(
+        "match-replace-restore-confirm",
+        "Restore default rules?",
+        format!(
+            "This deletes all {} HTTP rules and adds the {} bundled ones, switched off. It cannot be undone.",
+            app.match_replace.http.rules.len(),
+            PRESETS.len()
+        ),
+    )
+    .labels("Cancel", "Restore defaults")
+    .destructive(true)
+    .on_cancel(|s: &mut App, _| s.match_replace.http.confirm_restore = false)
+    .on_confirm(|s: &mut App, _| restore_defaults(s))
+    .build(cx)
+    .into_iter()
+    .collect()
 }
 
 struct VarRow {
@@ -147,6 +352,8 @@ pub struct State {
     vars_open: bool,
     /// Rules added this session, so two added in one millisecond differ.
     next_id: u64,
+    /// Restore defaults waits on confirmation.
+    confirm_restore: bool,
 }
 
 /// Read the rules and, unless they are being edited, the variables.
@@ -252,6 +459,7 @@ pub fn draft_from_rule(rule: &RewriteRule) -> Draft {
         method: m.method.clone().unwrap_or_default(),
         path_regex: m.path_regex.clone().unwrap_or_default(),
         status_code: m.status_code.map(|s| s.to_string()).unwrap_or_default(),
+        in_scope_only: m.in_scope_only,
         ..Draft::default()
     };
     let pattern = |kind, pattern: &str, replacement: &str, literal| Draft {
@@ -405,6 +613,7 @@ pub fn rule_from_draft(
             method: optional(&d.method).map(|m| m.to_ascii_uppercase()),
             path_regex: optional(&d.path_regex),
             status_code: parse_status(&d.status_code, "Status matcher")?,
+            in_scope_only: d.in_scope_only,
         },
         actions: std::iter::once(action_from_draft(d)?)
             .chain(
@@ -470,6 +679,9 @@ pub fn describe_matcher(m: &RewriteMatcher) -> String {
     }
     if let Some(s) = m.status_code {
         parts.push(format!("status {s}"));
+    }
+    if m.in_scope_only {
+        parts.push("in scope".to_string());
     }
     if parts.is_empty() {
         "any".to_string()
@@ -998,6 +1210,10 @@ fn draft_select<T: Copy + PartialEq + 'static>(
     .w(FIELD_W)
 }
 
+/// What "Only in-scope items" means, on the HTTP and WebSocket rule forms.
+pub(super) const IN_SCOPE_HINT: &str =
+    "Only URLs the target scope includes. While nothing is in scope, the rule applies to nothing.";
+
 fn check(
     cx: &Cx,
     key: &str,
@@ -1145,6 +1361,15 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
             "any status",
             |d, v| d.status_code = v,
         ),
+        check(
+            cx,
+            "intercept-rewrite-in-scope",
+            "Items",
+            "Only in-scope items",
+            d.in_scope_only,
+            |d, on| d.in_scope_only = on,
+        )
+        .tooltip(IN_SCOPE_HINT),
     ]);
     let placeholders: Vec<String> = s
         .var_names
@@ -1320,6 +1545,55 @@ mod tests {
                 .unwrap_err()
                 .contains("100 to 999")
         );
+    }
+
+    #[test]
+    fn bundled_rules_compile_start_off_and_strip_what_they_name() {
+        let rules = default_rules();
+        assert_eq!(rules.len(), PRESETS.len());
+        for r in &rules {
+            assert!(!r.enabled, "{}", r.name);
+            validate_rewrite_rule(r).unwrap();
+        }
+        let mut ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), rules.len());
+        let non_cached = rules
+            .iter()
+            .find(|r| r.name == "Require non-cached response")
+            .unwrap();
+        assert_eq!(
+            non_cached.actions,
+            vec![
+                RewriteAction::RemoveHeader {
+                    name: "If-Modified-Since".to_string()
+                },
+                RewriteAction::RemoveHeader {
+                    name: "If-None-Match".to_string()
+                },
+            ]
+        );
+        assert!(
+            preset_names().any(|n| n == "Emulate Android")
+                && preset_names().any(|n| n == "Hide Referer header")
+                && preset_names().any(|n| n == "Require non-compressed responses")
+        );
+    }
+
+    #[test]
+    fn only_in_scope_items_saves_and_reads_back() {
+        let draft = Draft {
+            name: "Scoped".to_string(),
+            target: "X-Test".to_string(),
+            value: "1".to_string(),
+            in_scope_only: true,
+            ..Draft::default()
+        };
+        let rule = rule_from_draft(&draft, &[], "r1".to_string()).unwrap();
+        assert!(rule.matcher.in_scope_only);
+        assert_eq!(describe_matcher(&rule.matcher), "in scope");
+        assert!(draft_from_rule(&rule).in_scope_only);
     }
 
     #[test]

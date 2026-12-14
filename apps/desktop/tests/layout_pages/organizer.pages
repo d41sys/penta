@@ -38,6 +38,26 @@ settle
 press organizer-detail-status:list:1
 tick 300
 settle
+== edit-menu
+press organizer-req-edit-menu
+tick 100
+settle
+== inspector
+key Escape
+tick 100
+press organizer-inspector
+tick 100
+settle
+== render
+press organizer-inspector
+tick 100
+press organizer-res-mode:1
+tick 100
+settle
+== raw-again
+press organizer-res-mode:0
+tick 100
+settle
 == new-collection
 press organizer-new-collection-btn
 tick 100

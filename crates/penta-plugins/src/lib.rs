@@ -41,10 +41,16 @@ pub use installer::{
     install_plugin_from_manifest, verify_and_load_signed_registry,
 };
 pub use luau::{LuauError, run_luau_http_hook, run_sandboxed_parser, validate_luau_http_hook};
-pub use manifest::{ManifestError, PluginAction, PluginManifest, PluginRuntime};
+pub use manifest::{
+    ActionOutputFile, ActionParam, EnvSource, EnvVar, GitSource, HostCwd, HostRuntime,
+    IngestTarget, LicenseClass, ManifestError, OutputFormat, ParamKind, PluginAction,
+    PluginManifest, PluginRuntime, RequiredTool, Requirement, SkillRuntime, asset_kind_for,
+    classify_license,
+};
 pub use mcp::{
-    JsonRpcRequest, JsonRpcResponse, McpError, McpStdioClient, handle_mcp_server_request,
-    handle_mcp_server_request_with_blobs,
+    JsonRpcRequest, JsonRpcResponse, McpError, McpStdioClient, ReEdit, ReProjectError, ReSession,
+    handle_mcp_server_request, handle_mcp_server_request_with_blobs,
+    handle_mcp_server_request_with_re, load_re_project, save_re_edit,
 };
 pub use mcp_http::{
     McpHttpError, RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig,
@@ -62,8 +68,14 @@ pub use registry::{
     validate_sha256_digest_strict, verify_sha256,
 };
 pub use runner::{
-    EphemeralPluginDir, RunnerError, Tier0ProbeResult, build_remote_ssh_argv,
-    build_tier2_container_argv, render_and_gate_action_args, run_tier0_http_probe,
+    CONTAINER_OWNER_LABEL, CollectedOutput, CollectedOutputs, DockerClient, EphemeralPluginDir,
+    HostPlan, ParamValue, RequirementCheck, RunDirs, RunLimits, RunnerError, Tier0ProbeResult,
+    build_remote_ssh_argv, build_tier2_run_argv, check_proxy_enforceable, collect_outputs,
+    confine_dir, container_mounts_workspace, container_name_for, container_owner, docker_kill_argv,
+    finding_candidates_to_sarif, parse_asset_records, plan_host_action, probe_requirements,
+    quote_command, read_output_file, remove_leftover_containers, render_action_argv,
+    render_and_gate_action_args, resolve_plugin_env, run_host_plan, run_tier0_http_probe,
+    run_tier2_job, sandbox_read_rules, workspace_readable,
 };
 
 #[cfg(test)]
@@ -146,7 +158,7 @@ mod tests {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let examples_dir = repo_root.join("examples/plugins");
         let reg = PluginRegistry::load(repo_root.join("registry/registry.json"))?;
-        assert_eq!(reg.plugins.len(), 33);
+        assert_eq!(reg.plugins.len(), 36);
         assert_eq!(reg.suites.len(), 6);
         let valid_suites: std::collections::BTreeSet<&str> =
             reg.suites.iter().map(|s| s.id.as_str()).collect();
@@ -158,19 +170,22 @@ mod tests {
                 let (manifest, guide) = PluginManifest::load_from_dir(entry.path())?;
                 assert!(!guide.trim().is_empty());
                 if manifest.runtime.tier == 2 {
-                    let argv = build_tier2_container_argv(
+                    let argv = build_tier2_run_argv(
                         &manifest,
                         &["--version".to_string()],
                         &repo_root,
-                        Some("http://127.0.0.1:8788"),
+                        &repo_root.join("examples"),
+                        &container_name_for(&manifest.id, "check"),
                     )?;
                     assert!(argv.contains(&"--cap-drop=ALL".to_string()));
                     assert!(argv.contains(&"--read-only".to_string()));
+                    assert!(argv.contains(&"--network=none".to_string()));
+                    assert!(!argv.iter().any(|a| a.contains("PROXY")));
                 }
                 loaded_manifests.insert(manifest.id.clone(), (manifest, guide));
             }
         }
-        assert_eq!(loaded_manifests.len(), 33);
+        assert_eq!(loaded_manifests.len(), 36);
 
         // Cross-validate every registry entry against its example manifest and GUIDE.md
         for reg_entry in &reg.plugins {
@@ -373,7 +388,7 @@ guide: GUIDE.md
         let sig = kp.sign_hex(&raw_reg);
 
         let verified = verify_and_load_signed_registry(&raw_reg, &kp.public_key_hex(), &sig)?;
-        assert_eq!(verified.plugins.len(), 33);
+        assert_eq!(verified.plugins.len(), 36);
         assert!(matches!(
             verify_and_load_signed_registry(b"{}", &kp.public_key_hex(), &sig),
             Err(InstallError::Signature(_))

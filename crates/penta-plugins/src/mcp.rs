@@ -23,6 +23,9 @@ use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+mod re_tools;
+pub use re_tools::{ReEdit, ReProjectError, ReSession, load_re_project, save_re_edit};
+
 /// Hard cap on a single JSON-RPC line read from an MCP subprocess (2 MiB, CWE-770).
 pub const MAX_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_RPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -884,93 +887,112 @@ pub fn handle_mcp_server_request_with_blobs(
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
 ) -> JsonRpcResponse {
+    handle_mcp_server_request_with_re(req, store, blobs, None)
+}
+
+/// Handle one JSON-RPC 2.0 MCP server request with the static reverse-engineering tools
+/// (`re_*`) enabled when `re` holds a workspace session; `tools/list` shows them only then.
+#[must_use]
+pub fn handle_mcp_server_request_with_re(
+    req: &JsonRpcRequest,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    re: Option<&mut ReSession>,
+) -> JsonRpcResponse {
+    let with_re = re.is_some();
     let result: Result<Value, (i64, String)> = match req.method.as_str() {
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
             "serverInfo": { "name": "penta-mcp", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": { "tools": {} }
         })),
-        "tools/list" => Ok(json!({
-            "tools": [
-                {
-                    "name": "list_assets",
-                    "description": "List discovered assets and relationships in the active Penta workspace.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                },
-                {
-                    "name": "query_traffic",
-                    "description": "Query recent HTTP exchanges recorded by Penta's MITM proxy.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "limit": {
-                                "type": "integer",
-                                "default": DEFAULT_QUERY_TRAFFIC_LIMIT,
-                                "minimum": 1,
-                                "maximum": MAX_QUERY_TRAFFIC_LIMIT
+        "tools/list" => Ok(append_re_tools(
+            json!({
+                "tools": [
+                    {
+                        "name": "list_assets",
+                        "description": "List discovered assets and relationships in the active Penta workspace.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "query_traffic",
+                        "description": "Query recent HTTP exchanges recorded by Penta's MITM proxy.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "limit": {
+                                    "type": "integer",
+                                    "default": DEFAULT_QUERY_TRAFFIC_LIMIT,
+                                    "minimum": 1,
+                                    "maximum": MAX_QUERY_TRAFFIC_LIMIT
+                                }
                             }
                         }
-                    }
-                },
-                {
-                    "name": "list_findings",
-                    "description": "List candidate and PoC-verified findings in the active workspace.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                },
-                {
-                    "name": "query_binary_re",
-                    "description": "Inspect a workspace binary blob by BLAKE3 hash with paged sections, strings, or bounded raw byte slices and cryptographic ByteGroundProofs.",
-                    "inputSchema": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["blob_hash", "kind"],
-                        "properties": {
-                            "blob_hash": {
-                                "type": "string",
-                                "pattern": "^[0-9a-f]{64}$",
-                                "description": "Exact 64-character lowercase hexadecimal BLAKE3 digest of a workspace blob."
-                            },
-                            "kind": {
-                                "type": "string",
-                                "enum": ["sections", "strings", "slice"],
-                                "description": "Static RE query kind: 'sections', 'strings', or 'slice'."
-                            },
-                            "offset": {
-                                "type": "integer",
-                                "default": DEFAULT_RE_OFFSET,
-                                "minimum": 0,
-                                "description": "Item offset for 'sections'/'strings' or byte offset for 'slice'."
-                            },
-                            "limit": {
-                                "type": "integer",
-                                "default": DEFAULT_RE_LIMIT,
-                                "minimum": 0,
-                                "maximum": MAX_RE_SLICE_BYTES,
-                                "description": "Page size (clamped to MAX_RE_PAGE_LIMIT) for 'sections'/'strings' or byte length (clamped to MAX_RE_SLICE_BYTES) for 'slice'."
-                            },
-                            "min_len": {
-                                "type": "integer",
-                                "default": DEFAULT_RE_MIN_LEN,
-                                "minimum": 1,
-                                "description": "Minimum printable ASCII string length for kind='strings'."
+                    },
+                    {
+                        "name": "list_findings",
+                        "description": "List candidate and PoC-verified findings in the active workspace.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "query_binary_re",
+                        "description": "Inspect a workspace binary blob by BLAKE3 hash with paged sections, strings, or bounded raw byte slices and cryptographic ByteGroundProofs.",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["blob_hash", "kind"],
+                            "properties": {
+                                "blob_hash": {
+                                    "type": "string",
+                                    "pattern": "^[0-9a-f]{64}$",
+                                    "description": "Exact 64-character lowercase hexadecimal BLAKE3 digest of a workspace blob."
+                                },
+                                "kind": {
+                                    "type": "string",
+                                    "enum": ["sections", "strings", "slice"],
+                                    "description": "Static RE query kind: 'sections', 'strings', or 'slice'."
+                                },
+                                "offset": {
+                                    "type": "integer",
+                                    "default": DEFAULT_RE_OFFSET,
+                                    "minimum": 0,
+                                    "description": "Item offset for 'sections'/'strings' or byte offset for 'slice'."
+                                },
+                                "limit": {
+                                    "type": "integer",
+                                    "default": DEFAULT_RE_LIMIT,
+                                    "minimum": 0,
+                                    "maximum": MAX_RE_SLICE_BYTES,
+                                    "description": "Page size (clamped to MAX_RE_PAGE_LIMIT) for 'sections'/'strings' or byte length (clamped to MAX_RE_SLICE_BYTES) for 'slice'."
+                                },
+                                "min_len": {
+                                    "type": "integer",
+                                    "default": DEFAULT_RE_MIN_LEN,
+                                    "minimum": 1,
+                                    "description": "Minimum printable ASCII string length for kind='strings'."
+                                }
                             }
                         }
+                    },
+                    {
+                        "name": "get_workspace_summary",
+                        "description": "Return aggregate workspace counts (assets, traffic, findings, open findings, high/critical open findings, and blob store availability) without raw records or secrets.",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {}
+                        }
                     }
-                },
-                {
-                    "name": "get_workspace_summary",
-                    "description": "Return aggregate workspace counts (assets, traffic, findings, open findings, high/critical open findings, and blob store availability) without raw records or secrets.",
-                    "inputSchema": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "properties": {}
-                    }
-                }
-            ]
-        })),
+                ]
+            }),
+            with_re,
+        )),
         "tools/call" => {
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
-            match name {
+            if let Some(res) = re_tools::call(re, name, req.params.get("arguments")) {
+                res
+            } else {
+                match name {
                 "list_assets" => store
                     .load_asset_graph()
                     .map(|g| {
@@ -1019,6 +1041,7 @@ pub fn handle_mcp_server_request_with_blobs(
                     format!("unknown MCP tool '{other}'"),
                 )),
             }
+            }
         }
         other => Err((
             JSONRPC_METHOD_NOT_FOUND,
@@ -1040,6 +1063,13 @@ pub fn handle_mcp_server_request_with_blobs(
             error: Some(json!({ "code": code, "message": msg })),
         },
     }
+}
+
+fn append_re_tools(mut list: Value, with_re: bool) -> Value {
+    if with_re && let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.extend(re_tools::tool_descriptors());
+    }
+    list
 }
 
 fn is_valid_blob_hash(hash: &str) -> bool {
@@ -2208,7 +2238,7 @@ done
         let store = WorkspaceStore::open_in_memory()?;
         let blob_dir = unique_blob_tmp_dir("fail-closed");
         let blobs = BlobStore::open(&blob_dir)?;
-        let valid_hash = blobs.put(b"sample-binary-bytes")?;
+        let valid_hash = blobs.put(b"sample-binary-bytes", &penta_core::blobs::pin())?;
 
         let make_req = |id: u64, arguments: Value| JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -2324,7 +2354,7 @@ done
         let blob_dir = unique_blob_tmp_dir("elf-valid");
         let blobs = BlobStore::open(&blob_dir)?;
         let elf = build_mcp_test_elf64_fixture();
-        let blob_hash = blobs.put(&elf)?;
+        let blob_hash = blobs.put(&elf, &penta_core::blobs::pin())?;
 
         // 1. Sections query
         let sec_req = JsonRpcRequest {
@@ -2463,7 +2493,7 @@ done
         let blob_dir = unique_blob_tmp_dir("bounds");
         let writer_blobs = BlobStore::open(&blob_dir)?.with_max_bytes(4096);
         let elf = build_mcp_test_elf64_fixture();
-        let blob_hash = writer_blobs.put(&elf)?;
+        let blob_hash = writer_blobs.put(&elf, &penta_core::blobs::pin())?;
 
         // Limit above MAX_RE_PAGE_LIMIT clamps cleanly to MAX_RE_PAGE_LIMIT.
         let huge_limit_req = JsonRpcRequest {

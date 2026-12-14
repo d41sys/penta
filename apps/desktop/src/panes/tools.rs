@@ -149,6 +149,10 @@ pub struct LoadedPlugin {
     pub installed_on_path: bool,
     pub guide_markdown: String,
     pub example_commands: Vec<String>,
+    /// The manifest's SPDX licence; empty when the manifest did not load.
+    pub license: String,
+    /// The bundle folder (`plugin.yaml`, `GUIDE.md`) the Store installs from.
+    pub bundle_dir: Option<PathBuf>,
 }
 
 impl LoadedPlugin {
@@ -339,13 +343,20 @@ pub fn load_registry_plugins(
     let mut plugins = Vec::with_capacity(reg.plugins.len());
     for entry in reg.plugins {
         let manifest_path = root.join(&entry.manifest_path);
-        let guide_markdown = manifest_path
-            .parent()
-            .and_then(|dir| {
-                PluginManifest::load_from_dir(dir)
-                    .ok()
-                    .map(|(_, g)| g)
-                    .or_else(|| std::fs::read_to_string(dir.join("GUIDE.md")).ok())
+        let bundle_dir = manifest_path.parent().map(Path::to_path_buf);
+        let loaded = bundle_dir
+            .as_deref()
+            .and_then(|dir| PluginManifest::load_from_dir(dir).ok());
+        let license = loaded
+            .as_ref()
+            .map(|(m, _)| m.license.clone())
+            .unwrap_or_default();
+        let guide_markdown = loaded
+            .map(|(_, g)| g)
+            .or_else(|| {
+                bundle_dir
+                    .as_deref()
+                    .and_then(|dir| std::fs::read_to_string(dir.join("GUIDE.md")).ok())
             })
             .unwrap_or_else(|| format!("# {}\n\n{}", entry.name, entry.summary));
         let example_commands = extract_guide_commands(&guide_markdown);
@@ -363,6 +374,8 @@ pub fn load_registry_plugins(
             installed_on_path,
             guide_markdown,
             example_commands,
+            license,
+            bundle_dir,
         });
     }
     (reg.suites, plugins)
@@ -2198,6 +2211,43 @@ fn view_plugin_guide(app: &App, cx: &Cx, size: Size, sel: &LoadedPlugin) -> El<A
             value(traits.join(", ")),
         ));
     }
+    if !sel.license.is_empty() {
+        let class = penta_plugins::classify_license(&sel.license);
+        facts.push(form::row(
+            cx,
+            "tools-guide-license",
+            size,
+            "Licence",
+            super::extensions::license_warning(class).unwrap_or(""),
+            ui::controls(
+                cx,
+                [ui::tag(
+                    cx,
+                    format!("{} · {}", sel.license, class.label()),
+                    super::extensions::license_tone(class),
+                )],
+            ),
+        ));
+    }
+    if sel.tier == 3 {
+        let id = sel.id.clone();
+        facts.push(form::row(
+            cx,
+            "tools-guide-run",
+            size,
+            "Run",
+            "Installs into the workspace and runs from Extensions, after you approve its command.",
+            ui::button(
+                cx,
+                "tools-guide-open-ext",
+                "Open in Extensions",
+                Kind::Quiet,
+            )
+            .icon(Builtin::Play)
+            .on_press(move |app: &mut App, act| super::extensions::show_plugin(app, act, &id))
+            .build(cx),
+        ));
+    }
     if !sel.capabilities.is_empty() {
         facts.push(form::row(
             cx,
@@ -3558,6 +3608,8 @@ mod tests {
             installed_on_path: false,
             guide_markdown: format!("# {id}"),
             example_commands: Vec::new(),
+            license: "MIT".to_string(),
+            bundle_dir: None,
         }
     }
 

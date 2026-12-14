@@ -516,6 +516,8 @@ pub fn launch_args(
             .map(str::to_string),
         );
     }
+    // Everything after `--` is a page to open, never a switch, whatever the URL starts with.
+    args.push("--".to_string());
     args.push(start_url.to_string());
     args
 }
@@ -537,6 +539,20 @@ mod tests {
         assert!(isolated.contains(&"--disable-sync".to_string()));
         assert!(isolated.contains(&"--proxy-server=http://127.0.0.1:8788".to_string()));
         assert_eq!(isolated.last().map(String::as_str), Some("about:blank"));
+
+        let hostile = launch_args(
+            "127.0.0.1:8788",
+            "spki",
+            Path::new("/ws/browser-profile"),
+            None,
+            "--remote-debugging-port=9222",
+        );
+        let end = hostile.iter().position(|a| a == "--");
+        assert_eq!(
+            end,
+            Some(hostile.len() - 2),
+            "the URL follows the terminator"
+        );
 
         let personal = launch_args(
             "127.0.0.1:8788",

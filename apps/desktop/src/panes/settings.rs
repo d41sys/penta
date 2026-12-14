@@ -11,8 +11,8 @@ mod prefs;
 mod workbench;
 mod workspace_page;
 
-use penta_core::{EventKind, WorkspaceEvent, WorkspaceStore};
-use penta_policy::{ScopeProtocol, ScopeRuleKind, ScopeRuleSpec};
+use penta_core::WorkspaceStore;
+use penta_policy::ScopeRuleKind;
 use penta_pty::PtyConfig;
 use weft::kit::{Choice, RadioGroup, Switch, Tone};
 use weft::motion::{Motion, Transition};
@@ -22,6 +22,7 @@ use weft::{
 };
 
 use crate::App;
+use crate::panes::{Pane, scope};
 use crate::shell::appearance::{Appearance, CORNERS, DENSITIES, Layout, TabsPlace, ThemePref};
 use crate::shell::browser::{BrowserPrefs, BrowserView, ProfileMode};
 use crate::shell::host::ProxyPage;
@@ -241,14 +242,6 @@ fn hits(query: &str) -> Vec<Hit> {
     out
 }
 
-/// The scope as edited: the host fields are text, as React's are.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Scope {
-    allow: Vec<String>,
-    deny: Vec<String>,
-    allow_loopback_lab: bool,
-}
-
 #[derive(Debug, Default)]
 pub struct State {
     /// The popup is open.
@@ -258,15 +251,7 @@ pub struct State {
     query: String,
     /// The section select of a folded nav.
     nav_open: bool,
-    /// The scope as last loaded or saved; `None` until the first load.
-    saved: Option<Scope>,
-    allow_text: String,
-    deny_text: String,
-    loopback: bool,
-    passive_only_lock: bool,
-    rules: Vec<ScopeRuleSpec>,
-    saving: bool,
-    /// The listener and CA, also the record-out-of-scope switch of Target scope.
+    /// The listener and CA.
     proxy: Option<ProxyPage>,
     /// Why the proxy settings could not be read.
     proxy_error: Option<String>,
@@ -281,37 +266,7 @@ pub struct State {
     workspace_page: workspace_page::WorkspacePageState,
 }
 
-/// The hosts of a typed field: split at commas and spaces, trimmed and lower-cased, as the
-/// scope compares them.
-fn hosts_in(entry: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for h in entry
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| !h.is_empty())
-    {
-        if !out.contains(&h) {
-            out.push(h);
-        }
-    }
-    out
-}
-
 impl State {
-    fn draft(&self) -> Scope {
-        Scope {
-            allow: hosts_in(&self.allow_text),
-            deny: hosts_in(&self.deny_text),
-            allow_loopback_lab: self.loopback,
-        }
-    }
-
-    fn dirty(&self) -> bool {
-        self.saved
-            .as_ref()
-            .is_some_and(|saved| *saved != self.draft())
-    }
-
     /// The listener fields differ from what is saved.
     fn listener_dirty(&self) -> bool {
         self.proxy.as_ref().is_some_and(|p| {
@@ -397,12 +352,7 @@ fn load_proxy_section(app: &mut App) {
 }
 
 fn load_scope_section(app: &mut App) {
-    if app.scope.saved.is_none() {
-        revert(app);
-    }
-    if app.scope.proxy.is_none() {
-        load_proxy(app);
-    }
+    scope::ensure_loaded(app);
 }
 
 fn load_agents_section(app: &mut App) {
@@ -422,61 +372,6 @@ fn load_workspace_services(app: &mut App) {
     if !app.scope.workspace_page.loaded {
         workspace_page::load_workspace_page(app);
     }
-}
-
-/// A scope change made elsewhere (History's row menu) shows here unless the draft has edits.
-pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
-    if ev.kind == EventKind::AssetUpdated && app.scope.saved.is_some() && !app.scope.dirty() {
-        revert(app);
-    }
-}
-
-/// The bus dropped events: the scope is read again unless the draft has edits.
-pub fn on_lag(app: &mut App) {
-    if app.scope.saved.is_some() && !app.scope.dirty() {
-        revert(app);
-    }
-}
-
-/// Read the scope again, dropping unsaved edits.
-fn revert(app: &mut App) {
-    let Some(host) = app.host.clone() else { return };
-    app.spawn(host.scope_snapshot(), |app, _, scope| {
-        let saved = Scope {
-            allow: scope.allow_hosts().to_vec(),
-            deny: scope.deny_hosts().to_vec(),
-            allow_loopback_lab: scope.allow_loopback_lab(),
-        };
-        let s = &mut app.scope;
-        s.passive_only_lock = scope.passive_only_lock();
-        s.rules = scope.rules().iter().map(|r| r.spec().clone()).collect();
-        s.allow_text = saved.allow.join(", ");
-        s.deny_text = saved.deny.join(", ");
-        s.loopback = saved.allow_loopback_lab;
-        s.saved = Some(saved);
-    });
-}
-
-fn save_scope(app: &mut App) {
-    let Some(host) = app.host.clone() else { return };
-    if app.scope.saving {
-        return;
-    }
-    app.scope.saving = true;
-    let d = app.scope.draft();
-    app.spawn(
-        host.update_scope(d.allow, d.deny, d.allow_loopback_lab),
-        |app, _, result| {
-            app.scope.saving = false;
-            match result {
-                Ok(()) => {
-                    app.toast(Tone::Success, "Scope saved.");
-                    revert(app);
-                }
-                Err(e) => app.toast(Tone::Danger, format!("Scope not saved: {e}")),
-            }
-        },
-    );
 }
 
 fn load_proxy(app: &mut App) {
@@ -539,21 +434,6 @@ fn save_listener(app: &mut App) {
                 app.toast(Tone::Success, msg);
             }
             Err(e) => app.toast(Tone::Danger, format!("Listener not saved: {e}")),
-        },
-    );
-}
-
-fn set_record_out_of_scope(app: &mut App, record: bool) {
-    let Some(host) = app.host.clone() else { return };
-    app.spawn(
-        host.set_record_out_of_scope(record),
-        move |app, _, result| match result {
-            Ok(()) => {
-                if let Some(p) = &mut app.scope.proxy {
-                    p.settings.record_out_of_scope = record;
-                }
-            }
-            Err(e) => app.toast(Tone::Danger, format!("Capture setting not saved: {e}")),
         },
     );
 }
@@ -1157,31 +1037,17 @@ fn appearance_actions(app: &App, cx: &Cx) -> Option<El<App>> {
 
 // ---- Target -------------------------------------------------------------------------------
 
-fn rule_pattern(spec: &ScopeRuleSpec) -> String {
-    let scheme = match spec.protocol {
-        ScopeProtocol::Any => "",
-        ScopeProtocol::Http => "http://",
-        ScopeProtocol::Https => "https://",
-    };
-    let host = if spec.host_regex {
-        format!("/{}/", spec.host)
-    } else {
-        spec.host.clone()
-    };
-    let port = spec.port.map_or_else(String::new, |p| format!(":{p}"));
-    format!("{scheme}{host}{port}{}", spec.path)
-}
-
+/// The saved advanced rules, read-only: Target › Scope edits them.
 fn rules(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let mut list = col().w_full().gap(space::SM);
-    for (i, spec) in app.scope.rules.iter().enumerate() {
+    for (i, spec) in app.target_scope.saved_rules().iter().enumerate() {
         let (kind, tone) = match spec.kind {
             ScopeRuleKind::Include => ("Include", Tone::Success),
             ScopeRuleKind::Exclude => ("Exclude", Tone::Danger),
         };
-        let pattern = rule_pattern(spec);
+        let pattern = scope::rule_pattern(spec);
         list = list.child(
             row()
                 .key(format!("settings-scope-rule-{i}"))
@@ -1213,46 +1079,22 @@ fn rules(app: &App, cx: &Cx) -> El<App> {
     list
 }
 
-fn hosts_field(app: &App, cx: &Cx, deny: bool) -> El<App> {
-    let (key, label, value, placeholder) = if deny {
-        (
-            "settings-scope-deny",
-            "Denied hosts",
-            &app.scope.deny_text,
-            "prod.example.com, billing.target.local",
-        )
-    } else {
-        (
-            "settings-scope-allow",
-            "Allowed hosts",
-            &app.scope.allow_text,
-            "127.0.0.1:3000, *.target.local",
-        )
-    };
-    ui::field(cx, key, label, value.clone())
-        .placeholder(placeholder)
-        .on_change(move |s: &mut App, _, v| {
-            if deny {
-                s.scope.deny_text = v;
-            } else {
-                s.scope.allow_text = v;
-            }
-        })
-        .on_submit(|s: &mut App, _| save_scope(s))
-        .build(cx)
-        .w_full()
+/// Close Settings and open Target › Scope, where the rules are edited.
+fn open_scope_pane(app: &mut App, act: &mut Act) {
+    close(app);
+    app.open_pane(act, Pane::Scope);
 }
 
 fn target_section(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let s = &app.scope;
+    let s = &app.target_scope;
     let mut rows = Vec::new();
-    if s.passive_only_lock {
+    if s.passive_only_lock() {
         rows.push(form::row(
             cx,
             "settings-scope-lock",
             size,
             "Passive-only lock",
-            "penta.yaml locks this workspace to passive actions. Saving here keeps the lock.",
+            scope::LOCK_HELP,
             ui::tag(cx, "Locked", Tone::Warning),
         ));
     }
@@ -1260,54 +1102,66 @@ fn target_section(app: &App, cx: &Cx, size: Size) -> El<App> {
         cx,
         "settings-row-allow",
         "Allowed hosts",
-        "Comma-separated hosts, ports, or wildcards authorized for active testing.",
-        hosts_field(app, cx, false),
+        scope::ALLOW_HELP,
+        scope::hosts_field(app, cx, "settings-scope-allow", false),
     ));
     rows.push(form::stacked(
         cx,
         "settings-row-deny",
         "Denied hosts",
-        "Never contacted, even from your browser. Overrides allowlist rules.",
-        hosts_field(app, cx, true),
+        scope::DENY_HELP,
+        scope::hosts_field(app, cx, "settings-scope-deny", true),
     ));
     rows.push(form::row(
         cx,
         "settings-row-loopback",
         size,
         "Allow loopback target",
-        "Permit automated tools to reach 127.0.0.1 for local targets and the Practice Lab.",
-        Switch::new("settings-scope-loopback", "Allow loopback target")
-            .hide_label()
-            .on(s.loopback)
-            .on_change(|s: &mut App, _, on| s.scope.loopback = on)
-            .build(cx),
+        scope::LOOPBACK_HELP,
+        scope::loopback_switch(app, cx, "settings-scope-loopback"),
     ));
-    let record = s.proxy.as_ref().map(|p| p.settings.record_out_of_scope);
-    rows.push(form::row(cx, "settings-row-record",
+    rows.push(form::row(
+        cx,
+        "settings-row-record",
         size,
         "Record out-of-scope traffic",
-        "Off: once scope is set, the proxy passes out-of-scope traffic through without recording it. On: History records everything; scope still decides what automated tools may touch.",
-        Switch::new("settings-record-out-of-scope", "Record out-of-scope traffic")
-            .hide_label()
-            .on(record == Some(true))
-            .disabled(record.is_none())
-            .on_change(|s: &mut App, _, on| set_record_out_of_scope(s, on))
-            .build(cx),
+        scope::RECORD_HELP,
+        scope::record_switch(app, cx, "settings-record-out-of-scope"),
     ));
-    if !s.rules.is_empty() {
-        rows.push(form::stacked(cx, "settings-row-rules",
-            "Advanced rules",
-            "Include and exclude rules by protocol, host, port and path. A save keeps them; edit them in the Penta app.",
-            rules(app, cx),
-        ));
-    }
+    let rules_control = if s.saved_rules().is_empty() {
+        ui::button(
+            cx,
+            "settings-scope-rules-open",
+            "Add rules in Scope",
+            Kind::Quiet,
+        )
+        .on_press(open_scope_pane)
+        .build(cx)
+    } else {
+        col().w_full().gap(space::SM).child(rules(app, cx)).child(
+            ui::button(
+                cx,
+                "settings-scope-rules-open",
+                "Edit rules in Scope",
+                Kind::Quiet,
+            )
+            .on_press(open_scope_pane)
+            .build(cx),
+        )
+    };
+    rows.push(form::stacked(
+        cx,
+        "settings-row-rules",
+        "Advanced rules",
+        "Include and exclude rules by protocol, host, port and path. A save here keeps them; edit them in Target › Scope.",
+        rules_control,
+    ));
     form::rows(cx, "settings-target", rows)
 }
 
 fn scope_actions(app: &App, cx: &Cx) -> Option<El<App>> {
     let t = cx.theme();
-    let s = &app.scope;
-    let draft = s.draft();
+    let s = &app.target_scope;
     let dirty = s.dirty();
     Some(footer(
         cx,
@@ -1321,19 +1175,15 @@ fn scope_actions(app: &App, cx: &Cx) -> Option<El<App>> {
                     .color(t.colors.text_muted)
                     .el(),
             )
-            .child(status_text(
-                cx,
-                "settings-scope-count",
-                format!("{} allowed, {} denied", draft.allow.len(), draft.deny.len()),
-            )),
+            .child(status_text(cx, "settings-scope-count", s.count_words())),
         vec![
             ui::button(cx, "settings-scope-revert", "Revert", Kind::Ghost)
                 .disabled(!dirty)
-                .on_press(|s: &mut App, _| revert(s))
+                .on_press(|s: &mut App, _| scope::revert(s))
                 .build(cx),
             ui::button(cx, "settings-scope-save", "Save scope", Kind::Primary)
-                .loading(s.saving)
-                .on_press(|s: &mut App, _| save_scope(s))
+                .loading(s.saving())
+                .on_press(|s: &mut App, _| scope::save(s))
                 .build(cx),
         ],
     ))
@@ -1844,7 +1694,7 @@ mod tests {
     use super::prefs::{
         TERMINAL_PREFS_KV, TerminalPrefs, load_noise_profile, save_kv_json, save_noise_profile,
     };
-    use super::{Hit, Section, hits, hosts_in, open_section, shown, terminal_launch};
+    use super::{Hit, Section, hits, open_section, shown, terminal_launch};
     use crate::App;
     use crate::backend::approval_gate;
     use crate::backend::workspace_catalog::create_workspace_dir;
@@ -2198,15 +2048,6 @@ mod tests {
     }
 
     #[test]
-    fn typed_hosts_split_at_commas_and_spaces_and_lose_repeats() {
-        assert_eq!(
-            hosts_in(" API.example, new.example\n*.shop.example api.example ,"),
-            vec!["api.example", "new.example", "*.shop.example"]
-        );
-        assert!(hosts_in(" , ").is_empty());
-    }
-
-    #[test]
     fn the_noise_profile_round_trips() {
         let store = WorkspaceStore::open_in_memory().unwrap();
         assert_eq!(load_noise_profile(&store), NoiseProfile::Balanced);
@@ -2244,13 +2085,21 @@ mod tests {
         let store = WorkspaceStore::open(dir.path().join("workspace.db")).expect("db");
         let blobs = BlobStore::open(dir.path().join("blobs")).expect("blobs");
         let orphan = blobs
-            .put(b"unreferenced payload bytes")
+            .put(b"unreferenced payload bytes", &penta_core::blobs::pin())
             .expect("put orphan");
         assert!(blobs.get(&orphan).is_ok());
         let report = store.verify_workspace_integrity(&blobs).expect("verify");
         assert!(report.missing_or_corrupt.is_empty());
+        // Written before the grace window, so the clean-up may take it.
+        let written = std::time::SystemTime::now() - 2 * penta_core::blobs::BLOB_REMOVAL_GRACE;
+        std::fs::File::open(dir.path().join("blobs").join(&orphan[..2]).join(&orphan))
+            .and_then(|f| f.set_modified(written))
+            .expect("backdate orphan");
+        let gate = penta_core::blobs::removal_gate();
         let referenced = store.referenced_blob_hashes().expect("refs");
-        let gc = blobs.gc_unreferenced(&referenced).expect("gc");
+        let gc = blobs
+            .gc_unreferenced(&referenced, gate.release())
+            .expect("gc");
         assert_eq!(gc.files_removed, 1);
         assert!(gc.bytes_freed >= 26);
         store.compact_storage().expect("compact");

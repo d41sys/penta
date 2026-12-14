@@ -800,6 +800,13 @@ fn open_workspace_file(app: &mut App, rel_path: String) {
     );
 }
 
+/// Show `rel_path` (relative to the workspace) in Notes' Files tab.
+pub(crate) fn open_file(app: &mut App, act: &mut Act, rel_path: &str) {
+    app.open_pane(act, super::Pane::Notes);
+    select_section(app, NotesTab::WorkspaceFiles.index());
+    open_workspace_file(app, rel_path.to_string());
+}
+
 fn create_workspace_file(app: &mut App) {
     let name = app.notes.new_file_name.trim().to_string();
     if let Err(err) = validate_workspace_user_rel_path(&name) {

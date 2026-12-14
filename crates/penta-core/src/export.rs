@@ -1,4 +1,5 @@
-//! Multi-format Finding exporters (`CSV`, `JSON`, `Markdown`, `SARIF 2.1.0`, `HTML`)
+//! Multi-format Finding exporters (`CSV`, `JSON`, `Markdown`, `SARIF 2.1.0`, `HTML`, `PDF`, and
+//! the attestation report)
 //! with FIRST CVSS v4.0 vector parsing/scoring, PoE levels, triage status,
 //! fingerprints, Living Remediation guidance, retest history, bound traffic evidence,
 //! and the universal Export Redaction Gate.
@@ -12,6 +13,12 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
+
+mod attestation;
+mod pdf;
+
+pub use attestation::{AttestationInput, export_attestation_markdown};
+pub use pdf::{PdfBlock, export_findings_pdf, render_pdf};
 
 use crate::fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
 use crate::store::{

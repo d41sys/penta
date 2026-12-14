@@ -106,6 +106,12 @@ settle
 press collaborator-poll
 tick 300
 settle
+== comment
+focus collaborator-comment:input
+type out-of-band from the probe
+press collaborator-comment-save
+tick 300
+settle
 == filter-none
 focus collaborator-filter:input
 type nothing-matches
@@ -118,7 +124,7 @@ key Backspace
 press collaborator-type-filter
 tick 100
 settle
-press collaborator-type:2
+press collaborator-type-http
 tick 100
 settle
 == stopped

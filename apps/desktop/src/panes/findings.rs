@@ -1,9 +1,15 @@
-//! Findings pane: verified & candidate issues with PoE evidence, triage, one-click HTTP retest,
-//! live Passive Security Scanner alerts with promotion, the Coverage ledger, and secret-redacted
-//! multi-format report export (`HTML`, `Markdown`, `JSON`, `CSV`, `SARIF`).
+//! Findings pane: verified & candidate issues with PoE evidence, triage, lanes (candidate,
+//! exploited, refuted), one-click HTTP retest with its verdict history, remediation SLA due
+//! dates and MTTR, the exploitation queue, live Passive Security Scanner alerts with promotion,
+//! the Coverage ledger, and secret-redacted multi-format report export (`HTML`, `PDF`,
+//! `Markdown`, `JSON`, `CSV`, `SARIF`, attestation).
 //!
 //! Issues is master-detail: one toolbar row, the issue table, then the chosen issue's detail in
 //! sections (Description, Evidence, Reproduction, Remediation, Notes), edited through a form.
+//! The exploitation queue lists open candidates by OWASP Top 10 class, most severe first.
+//!
+//! Other panes open findings through [`record_issue`], [`show_finding`] and
+//! [`show_passive_alert`].
 
 mod host;
 mod model;
@@ -12,8 +18,8 @@ use std::collections::{HashMap, HashSet};
 
 use penta_agent::CANONICAL_COVERAGE_OUTCOMES;
 use penta_core::{
-    CoverageEntryRecord, EventKind, FindingRecord, PassiveAlertRecord, TrafficRecord,
-    WorkspaceEvent, lookup_living_remediation,
+    CoverageEntryRecord, EventKind, FindingLane, FindingRecord, PassiveAlertRecord, SlaPolicy,
+    TrafficRecord, WorkspaceEvent, lookup_living_remediation,
 };
 use weft::kit::{Checkbox, CodeEditor, ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
@@ -30,15 +36,17 @@ use crate::ui::{
 };
 use host::SaveOutcome;
 
+pub(crate) use model::{
+    DAY_MS, IssueRow, Mttr, WeekCount, load_issue_rows, mttr_by_severity, weekly_trend,
+};
 use model::{
-    ExportFormat, FindingsTab, IssueRow, POE_LEVELS, RedactedExport, SEVERITIES, TRIAGE_STATES,
-    extract_request_from_poc, filter_issues, filter_passive_alerts, severity_bucket, triage_bucket,
-    triage_label, validate_coverage_entry,
+    ExportFormat, FindingsTab, POE_LEVELS, RedactedExport, SEVERITIES, TRIAGE_STATES,
+    exploitation_queue, extract_request_from_poc, filter_issues, filter_passive_alerts,
+    lane_bucket, severity_bucket, sla_days, triage_bucket, triage_label, validate_coverage_entry,
+    with_sla_days,
 };
 #[cfg(test)]
-use model::{
-    load_issue_rows, promote_passive_alert_in_store, render_redacted_export, validated_report_path,
-};
+use model::{promote_passive_alert_in_store, render_redacted_export, validated_report_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenMenu {
@@ -55,6 +63,14 @@ enum OpenMenu {
 enum Panel {
     Filter,
     Columns,
+    Sla,
+}
+
+/// What another pane asked to be shown, kept until the findings have loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Reveal {
+    Finding(String),
+    PassiveAlert(i64),
 }
 
 /// A finding being written (`id` `None`) or edited, as the form holds it.
@@ -73,6 +89,8 @@ struct Draft {
     /// Index into [`POE_LEVELS`].
     poe: usize,
     note: String,
+    /// The recorded exchange the finding is raised on: its request/response evidence.
+    traffic_id: Option<i64>,
 }
 
 impl Draft {
@@ -81,6 +99,29 @@ impl Draft {
             severity: 2,
             poe: 1,
             ..Draft::default()
+        }
+    }
+
+    /// A new finding on the request `msg`: its URL and host, and its exchange as evidence.
+    fn from_message(msg: &Message) -> Draft {
+        let target = if msg.method.is_empty() {
+            msg.url.clone()
+        } else {
+            format!("{} {}", msg.method, msg.url)
+        };
+        let evidence = msg.record.map_or_else(
+            || format!("Request from {}.", msg.source),
+            |id| format!("Request and response: exchange #{id} ({}).", msg.source),
+        );
+        Draft {
+            host: if msg.host.is_empty() {
+                String::new()
+            } else {
+                format!("origin:{}", msg.host)
+            },
+            summary: format!("{target}\n\n{evidence}"),
+            traffic_id: msg.record,
+            ..Draft::new_finding()
         }
     }
 
@@ -100,6 +141,7 @@ impl Draft {
                 .position(|&p| p == issue.poe_level)
                 .unwrap_or(1),
             note: issue.verification_note.clone(),
+            traffic_id: f.traffic_id,
         }
     }
 
@@ -113,7 +155,7 @@ impl Draft {
             vuln_class: self.cwe.trim().to_string(),
             status: base.map_or_else(|| "candidate".to_string(), |b| b.status.clone()),
             asset_id: opt(&self.host),
-            traffic_id: base.and_then(|b| b.traffic_id),
+            traffic_id: base.map_or(self.traffic_id, |b| b.traffic_id),
             summary: self.summary.trim().to_string(),
             poc_script: opt(&self.poc),
             created_at_ms: base.map_or(now, |b| b.created_at_ms),
@@ -129,7 +171,7 @@ struct Col {
     numeric: bool,
 }
 
-const COLS: [Col; 6] = [
+const COLS: [Col; 8] = [
     Col {
         id: "severity",
         title: "Severity",
@@ -155,10 +197,22 @@ const COLS: [Col; 6] = [
         numeric: false,
     },
     Col {
+        id: "lane",
+        title: "Lane",
+        w: 104.0,
+        numeric: false,
+    },
+    Col {
         id: "status",
         title: "Status",
         w: 112.0,
         numeric: false,
+    },
+    Col {
+        id: "due",
+        title: "Due",
+        w: 104.0,
+        numeric: true,
     },
     Col {
         id: "updated",
@@ -167,19 +221,20 @@ const COLS: [Col; 6] = [
         numeric: true,
     },
 ];
+const NCOLS: usize = COLS.len();
 const TITLE_COL: usize = 1;
-const DEFAULT_COLS: [bool; 6] = [true, true, true, false, true, true];
+const DEFAULT_COLS: [bool; NCOLS] = [true, true, true, false, true, true, true, false];
 /// The columns that give way, in order, when the title would get less than its least width.
-const YIELDING_COLS: [usize; 3] = [3, 2, 5];
+const YIELDING_COLS: [usize; 5] = [3, 7, 2, 6, 5];
 const TITLE_MIN_W: f32 = 200.0;
 /// The checkbox column: the inset, the box, a cell's padding.
 const CHECK_W: f32 = 44.0;
 
 /// The columns drawn in `width`: `(column, width)`, the title taking what the others leave.
-fn fit_columns(shown: &[bool; 6], width: f32) -> Vec<(usize, f32)> {
+fn fit_columns(shown: &[bool; NCOLS], width: f32) -> Vec<(usize, f32)> {
     let mut on = *shown;
     on[TITLE_COL] = true;
-    let fixed = |on: &[bool; 6]| -> f32 {
+    let fixed = |on: &[bool; NCOLS]| -> f32 {
         CHECK_W
             + COLS
                 .iter()
@@ -212,7 +267,14 @@ pub struct State {
     exchanges: HashMap<i64, TrafficRecord>,
     severities: [bool; 5],
     states: [bool; 5],
-    columns: [bool; 6],
+    lanes: [bool; 3],
+    columns: [bool; NCOLS],
+    /// The workspace's remediation SLA, as stored.
+    sla: SlaPolicy,
+    /// The SLA panel's day fields, in [`SEVERITIES`] order, while it is open.
+    sla_fields: [String; 5],
+    /// What another pane asked to show before the findings had loaded.
+    reveal: Option<Reveal>,
     issues_search: String,
     passive_search: String,
     selected_id: Option<String>,
@@ -268,7 +330,11 @@ impl Default for State {
             exchanges: HashMap::new(),
             severities: [true; 5],
             states: [true; 5],
+            lanes: [true; 3],
             columns: DEFAULT_COLS,
+            sla: SlaPolicy::default(),
+            sla_fields: Default::default(),
+            reveal: None,
             issues_search: String::new(),
             passive_search: String::new(),
             selected_id: None,
@@ -347,7 +413,9 @@ impl State {
 
     /// How many filter groups hide something.
     fn active_filters(&self) -> usize {
-        usize::from(self.severities.contains(&false)) + usize::from(self.states.contains(&false))
+        usize::from(self.severities.contains(&false))
+            + usize::from(self.states.contains(&false))
+            + usize::from(self.lanes.contains(&false))
     }
 
     fn next_id(&mut self, prefix: &str) -> String {
@@ -405,6 +473,7 @@ pub fn reload(app: &mut App) {
                 f.passive_alerts = snap.passive_alerts;
                 f.coverage = snap.coverage;
                 f.exchanges = snap.exchanges;
+                f.sla = snap.sla;
                 let valid_ids: HashSet<&str> =
                     f.issues.iter().map(|i| i.finding.id.as_str()).collect();
                 f.checked.retain(|id| valid_ids.contains(id.as_str()));
@@ -423,10 +492,95 @@ pub fn reload(app: &mut App) {
             }
             Err(e) => app.findings.load_error = Some(e),
         }
+        if app.findings.load_error.is_none()
+            && let Some(reveal) = app.findings.reveal.take()
+        {
+            apply_reveal(app, reveal);
+        }
         if app.findings.pending_reload {
             reload(app);
         }
     });
+}
+
+// ---- Entry points for other panes --------------------------------------------------------
+
+/// Open Findings with the new-finding form filled from the request `msg`: its URL, host and
+/// exchange as evidence, in the candidate lane.
+pub fn record_issue(app: &mut App, act: &mut Act, msg: &Message) {
+    if app.tool_host().is_none() {
+        return;
+    }
+    app.findings.tab = FindingsTab::Issues;
+    app.findings.panel = None;
+    app.findings.open_menu = None;
+    app.findings.draft = Some(Draft::from_message(msg));
+    app.open_pane(act, Pane::Findings);
+}
+
+/// Open Findings on the issue `id` and select it.
+pub fn show_finding(app: &mut App, act: &mut Act, id: &str) {
+    reveal(app, act, Reveal::Finding(id.to_string()));
+}
+
+/// Open Findings on the passive alert `alert_id` and select it.
+pub fn show_passive_alert(app: &mut App, act: &mut Act, alert_id: i64) {
+    reveal(app, act, Reveal::PassiveAlert(alert_id));
+}
+
+fn reveal(app: &mut App, act: &mut Act, what: Reveal) {
+    if app.tool_host().is_none() {
+        return;
+    }
+    app.findings.panel = None;
+    app.findings.open_menu = None;
+    app.findings.tab = match what {
+        Reveal::Finding(_) => FindingsTab::Issues,
+        Reveal::PassiveAlert(_) => FindingsTab::PassiveAlerts,
+    };
+    if app.findings.loaded && !app.findings.loading {
+        apply_reveal(app, what);
+    } else {
+        // The load's result shows the row.
+        app.findings.reveal = Some(what);
+        if !app.findings.loading {
+            reload(app);
+        }
+    }
+    app.open_pane(act, Pane::Findings);
+}
+
+/// Select what `what` names in the loaded findings, or say it is not there.
+fn apply_reveal(app: &mut App, what: Reveal) {
+    let f = &mut app.findings;
+    match what {
+        Reveal::Finding(id) => {
+            if f.issues.iter().any(|i| i.finding.id == id) {
+                // Shown even when the filter or the search would hide it.
+                f.severities = [true; 5];
+                f.states = [true; 5];
+                f.lanes = [true; 3];
+                f.issues_search.clear();
+                select_issue(app, id);
+            } else {
+                app.toast(
+                    Tone::Warning,
+                    format!("Finding {id} is not in this workspace."),
+                );
+            }
+        }
+        Reveal::PassiveAlert(aid) => {
+            if f.passive_alerts.iter().any(|a| a.id == aid) {
+                f.passive_search.clear();
+                f.selected_alert = Some(aid);
+            } else {
+                app.toast(
+                    Tone::Warning,
+                    format!("Passive alert #{aid} is not among the latest 500 alerts."),
+                );
+            }
+        }
+    }
 }
 
 // ---- Actions -----------------------------------------------------------------------------
@@ -562,6 +716,94 @@ fn bulk_triage(app: &mut App, state: &'static str) {
     set_triage(app, ids, state);
 }
 
+fn set_lane(app: &mut App, ids: Vec<String>, lane: FindingLane) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    if ids.is_empty() {
+        return;
+    }
+    app.spawn(
+        host.findings_set_lane(ids, lane),
+        move |app, _, result| match result {
+            Ok(changed) => {
+                let noun = if changed == 1 { "issue" } else { "issues" };
+                app.toast(
+                    Tone::Success,
+                    format!(
+                        "Moved {changed} {noun} to {}.",
+                        lane.label().to_ascii_lowercase()
+                    ),
+                );
+                reload(app);
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Lane not changed: {e}")),
+        },
+    );
+}
+
+fn bulk_lane(app: &mut App, lane: FindingLane) {
+    let ids: Vec<String> = app.findings.checked.iter().cloned().collect();
+    set_lane(app, ids, lane);
+}
+
+/// Open the SLA panel, its fields filled from the stored policy.
+fn open_sla_panel(app: &mut App) {
+    app.findings.sla_fields = sla_fields_of(&app.findings.sla);
+    set_panel(app, Panel::Sla, true);
+}
+
+/// The SLA panel's day fields for `sla`, in [`SEVERITIES`] order.
+fn sla_fields_of(sla: &SlaPolicy) -> [String; 5] {
+    std::array::from_fn(|i| sla_days(sla, SEVERITIES[i]).to_string())
+}
+
+/// The SLA the panel's fields name, or the first field that is not a whole number of days.
+fn sla_from_fields(base: SlaPolicy, fields: &[String; 5]) -> Result<SlaPolicy, String> {
+    let mut policy = base;
+    for (i, raw) in fields.iter().enumerate() {
+        let days = raw
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|d| (1..=3650).contains(d))
+            .ok_or_else(|| {
+                format!(
+                    "{} needs a whole number of days from 1 to 3650.",
+                    SEVERITIES[i]
+                )
+            })?;
+        policy = with_sla_days(policy, i, days);
+    }
+    Ok(policy)
+}
+
+/// Close the SLA panel, storing its days when they changed.
+fn close_sla_panel(app: &mut App) {
+    app.findings.panel = None;
+    let policy = match sla_from_fields(app.findings.sla, &app.findings.sla_fields) {
+        Ok(p) => p,
+        Err(e) => {
+            app.toast(Tone::Warning, format!("Remediation SLA not saved: {e}"));
+            return;
+        }
+    };
+    if policy == app.findings.sla {
+        return;
+    }
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let before = app.findings.sla;
+    app.findings.sla = policy;
+    app.spawn(host.findings_save_sla(policy), move |app, _, result| {
+        if let Err(e) = result {
+            app.findings.sla = before;
+            app.toast(Tone::Danger, format!("Remediation SLA not saved: {e}"));
+        }
+    });
+}
+
 fn delete_issues(app: &mut App, ids: Vec<String>) {
     let Some(host) = app.host.clone() else {
         return;
@@ -630,15 +872,20 @@ fn bind_evidence(app: &mut App) {
 }
 
 fn retest_selected(app: &mut App) {
+    if let Some(id) = app.findings.selected_id.clone() {
+        retest(app, id);
+    }
+}
+
+/// Replay the finding `finding_id`; the store records the verdict, a `fixed` verdict closing
+/// the finding and a `reproduced` one moving it to the exploited lane.
+fn retest(app: &mut App, finding_id: String) {
     let Some(host) = app.host.clone() else {
         return;
     };
     if app.findings.retest_busy {
         return;
     }
-    let Some(finding_id) = app.findings.selected_id.clone() else {
-        return;
-    };
     app.findings.retest_busy = true;
     app.spawn(host.findings_retest(finding_id), |app, _, result| {
         app.findings.retest_busy = false;
@@ -817,6 +1064,33 @@ fn severity_tone(sev: &str) -> Tone {
     }
 }
 
+fn lane_tone(lane: FindingLane) -> Tone {
+    match lane {
+        FindingLane::Exploited => Tone::Danger,
+        FindingLane::Candidate => Tone::Neutral,
+        FindingLane::Refuted => Tone::Success,
+    }
+}
+
+/// An open finding's due day under `sla`, and whether it has passed at `now`.
+fn due_of(issue: &IssueRow, sla: &SlaPolicy, now: i64) -> Option<(String, bool)> {
+    let due = issue.due_ms(sla)?;
+    let day: String = utc_stamp(due).chars().take(10).collect();
+    Some((day, now > due))
+}
+
+/// "Overdue by 3 days" or "Due in 12 days".
+fn due_words(issue: &IssueRow, sla: &SlaPolicy, now: i64) -> Option<String> {
+    let due = issue.due_ms(sla)?;
+    let days = (due - now).abs() / DAY_MS;
+    let span = plural(usize::try_from(days).unwrap_or(0), "day", "days");
+    Some(if now > due {
+        format!("Overdue by {span}")
+    } else {
+        format!("Due in {span}")
+    })
+}
+
 fn verdict_tone(verdict: &str) -> Tone {
     match verdict {
         "fixed" => Tone::Success,
@@ -972,7 +1246,8 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
-/// The island header's actions (`panes::header_actions`): New finding and Refresh.
+/// The island header's actions (`panes::header_actions`): New finding, Remediation SLA and
+/// Refresh.
 pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     let f = &app.findings;
     let mut out = Vec::new();
@@ -983,6 +1258,21 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .on_press(|app: &mut App, _| new_finding(app))
                 .build(cx)
                 .tooltip("New finding"),
+        );
+    }
+    if matches!(f.tab, FindingsTab::Issues | FindingsTab::Queue) {
+        let open = f.panel == Some(Panel::Sla);
+        out.push(
+            ui::chrome_button("findings-sla", "Remediation SLA", Builtin::Settings)
+                .on_press(move |app: &mut App, _| {
+                    if open {
+                        close_sla_panel(app);
+                    } else {
+                        open_sla_panel(app);
+                    }
+                })
+                .build(cx)
+                .tooltip("Remediation SLA"),
         );
     }
     out.push(
@@ -1000,11 +1290,85 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let size = Size::of(width);
     let body = match app.findings.tab {
         FindingsTab::Issues => issues_view(app, cx, size, width),
+        FindingsTab::Queue => queue_view(app, cx, width),
         FindingsTab::PassiveAlerts => passive_view(app, cx, width),
         FindingsTab::Coverage => coverage_view(app, cx, size, width),
         FindingsTab::Export => export_view(app, cx, size, width),
     };
-    col().key("findings-pane").w_full().h_full().child(body)
+    col()
+        .key("findings-pane")
+        .w_full()
+        .h_full()
+        .child(body)
+        .children((app.findings.panel == Some(Panel::Sla)).then(|| sla_panel(app, cx)))
+}
+
+/// The remediation SLA: days to fix per severity, stored per workspace, with the MTTR so far.
+fn sla_panel(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let f = &app.findings;
+    let mttr = mttr_by_severity(&f.issues);
+    let mut panel = ui::popover_panel("findings-sla-panel", "findings-sla", "Remediation SLA")
+        .child(
+            role::body(
+                t,
+                "Days to fix an open finding, counted from when it was raised.",
+            )
+            .color(t.colors.text_muted),
+        );
+    for (i, name) in SEVERITIES.iter().enumerate() {
+        let key = format!("findings-sla-{}", name.to_ascii_lowercase());
+        let field = ui::field(
+            cx,
+            &key,
+            &format!("{name} SLA days"),
+            f.sla_fields[i].clone(),
+        )
+        .placeholder("Days")
+        .on_change(move |app: &mut App, _, v| {
+            if let Some(slot) = app.findings.sla_fields.get_mut(i) {
+                *slot = v;
+            }
+        })
+        .on_submit(|app: &mut App, _| close_sla_panel(app))
+        .build(cx)
+        .w(72.0);
+        let mttr_words = mttr[i].map_or_else(
+            || "No fixes yet".to_string(),
+            |m| format!("MTTR {}", mttr_days(m)),
+        );
+        panel = panel.child(
+            row()
+                .key(format!("{key}-row"))
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    role::label(t, *name)
+                        .color(t.colors.text_body)
+                        .w(72.0)
+                        .shrink(0.0),
+                )
+                .child(field)
+                .child(role::label(t, "days").shrink(0.0))
+                .child(el().grow(1.0))
+                .child(role::data_muted(t, mttr_words).shrink(0.0)),
+        );
+    }
+    let defaults = sla_fields_of(&SlaPolicy::default());
+    panel
+        .on_reset(f.sla_fields != defaults, move |app: &mut App, _| {
+            app.findings.sla_fields = defaults.clone();
+        })
+        .on_close(|app: &mut App, _| close_sla_panel(app))
+        .build(cx)
+}
+
+/// A mean time to remediate in days, one decimal.
+pub(crate) fn mttr_days(m: Mttr) -> String {
+    let tenths = (m.mean_ms + DAY_MS / 20) / (DAY_MS / 10);
+    format!("{}.{} days", tenths / 10, tenths % 10)
 }
 
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
@@ -1048,12 +1412,32 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         })
         .on_all(|app: &mut App, _, on| app.findings.states = [on; 5])
         .build(cx);
+    let mut lanes = ui::option_list("findings-filter-lane", "Lane");
+    for (i, lane) in FindingLane::ALL.iter().enumerate() {
+        let n = f.issues.iter().filter(|r| lane_bucket(r.lane) == i).count();
+        lanes = lanes.option(
+            format!("findings-filter-lane-{}", lane.as_str()),
+            lane.label(),
+            plural(n, "issue", "issues"),
+            f.lanes[i],
+        );
+    }
+    let lanes = lanes
+        .on_toggle(|app: &mut App, _, i, on| {
+            if let Some(slot) = app.findings.lanes.get_mut(i) {
+                *slot = on;
+            }
+        })
+        .on_all(|app: &mut App, _, on| app.findings.lanes = [on; 3])
+        .build(cx);
     ui::popover_panel("findings-filter-panel", "findings-filter", "Filter")
         .child(sev)
+        .child(lanes)
         .child(states)
         .on_reset(f.active_filters() > 0, |app: &mut App, _| {
             app.findings.severities = [true; 5];
             app.findings.states = [true; 5];
+            app.findings.lanes = [true; 3];
         })
         .on_close(|app: &mut App, _| app.findings.panel = None)
         .build(cx)
@@ -1128,6 +1512,11 @@ fn issues_toolbar(app: &App, cx: &Cx, width: f32, visible: usize) -> El<App> {
             .disabled(none)
             .on_press(move |app: &mut App, _| bulk_triage(app, state))
     };
+    let lane = |label: &str, lane: FindingLane| {
+        MenuOption::new(label)
+            .disabled(none)
+            .on_press(move |app: &mut App, _| bulk_lane(app, lane))
+    };
     ui::toolbar("findings-issues-bar", width)
         .start(Item::new(search, search_w))
         .end(Item::new(count, count_w))
@@ -1147,6 +1536,13 @@ fn issues_toolbar(app: &App, cx: &Cx, width: f32, visible: usize) -> El<App> {
         .more(mark("Mark checked confirmed", "confirmed"))
         .more(mark("Mark checked false positive", "false_positive"))
         .more(mark("Mark checked fixed", "fixed"))
+        .more(MenuOption::separator())
+        .more(lane("Mark checked exploited", FindingLane::Exploited))
+        .more(lane("Refute checked", FindingLane::Refuted))
+        .more(lane(
+            "Move checked back to candidates",
+            FindingLane::Candidate,
+        ))
         .more(
             MenuOption::new("Delete checked")
                 .icon(Builtin::Trash)
@@ -1175,6 +1571,21 @@ fn issue_menu_items(app: &App) -> Vec<MenuOption<App>> {
                 .on_press(move |app: &mut App, _| set_triage(app, vec![id.clone()], state)),
         );
     }
+    let current = app
+        .findings
+        .issues
+        .iter()
+        .find(|i| i.finding.id == id)
+        .map(|i| i.lane);
+    let lanes = FindingLane::ALL
+        .iter()
+        .map(|&lane| {
+            let id = id.clone();
+            MenuOption::new(lane.label())
+                .disabled(current == Some(lane))
+                .on_press(move |app: &mut App, _| set_lane(app, vec![id.clone()], lane))
+        })
+        .collect();
     let del = id.clone();
     vec![
         MenuOption::new("Edit")
@@ -1185,6 +1596,7 @@ fn issue_menu_items(app: &App) -> Vec<MenuOption<App>> {
             .disabled(app.findings.retest_busy)
             .on_press(|app: &mut App, _| retest_selected(app)),
         MenuOption::new("Mark as").submenu(marks),
+        MenuOption::new("Lane").submenu(lanes),
         MenuOption::separator(),
         MenuOption::new("Delete")
             .icon(Builtin::Trash)
@@ -1198,6 +1610,7 @@ fn issue_table(app: &App, cx: &Cx, visible: &[&IssueRow], width: f32) -> El<App>
     let f = &app.findings;
     let ink = grid::Ink::of(t);
     let cols = fit_columns(&f.columns, width);
+    let now = now_ms();
     let ids: Vec<String> = visible.iter().map(|r| r.finding.id.clone()).collect();
     let all_checked = !ids.is_empty() && ids.iter().all(|id| f.checked.contains(id));
     let select_all = Checkbox::new("findings-select-all", "Select all shown")
@@ -1276,7 +1689,16 @@ fn issue_table(app: &App, cx: &Cx, visible: &[&IssueRow], width: f32) -> El<App>
                 }
                 "cwe" => grid::data(&ink, issue.finding.vuln_class.clone(), ink.body)
                     .tooltip(issue.finding.vuln_class.clone()),
+                "lane" => ui::tag(cx, issue.lane.label(), lane_tone(issue.lane)),
                 "status" => cell_words(t, triage_label(&issue.triage_state)),
+                "due" => match due_of(issue, &f.sla, now) {
+                    Some((day, overdue)) => {
+                        grid::data(&ink, day, if overdue { t.colors.danger } else { ink.body })
+                            .text_align(TextAlign::End)
+                            .tooltip(due_words(issue, &f.sla, now).unwrap_or_default())
+                    }
+                    None => grid::data(&ink, String::new(), ink.muted),
+                },
                 _ => grid::data(&ink, utc_stamp(issue.updated_ms), ink.muted)
                     .text_align(TextAlign::End),
             };
@@ -1311,7 +1733,13 @@ fn issue_table(app: &App, cx: &Cx, visible: &[&IssueRow], width: f32) -> El<App>
 fn issues_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let t = cx.theme();
     let f = &app.findings;
-    let visible = filter_issues(&f.issues, &f.severities, &f.states, &f.issues_search);
+    let visible = filter_issues(
+        &f.issues,
+        &f.severities,
+        &f.states,
+        &f.lanes,
+        &f.issues_search,
+    );
     let toolbar = issues_toolbar(app, cx, width, visible.len());
 
     let content = if let Some(stand_in) = issues_placeholder(app, cx) {
@@ -1378,12 +1806,7 @@ fn detail(app: &App, cx: &Cx, size: Size) -> El<App> {
     let tk = Tokens::of(t);
     let finding = &issue.finding;
 
-    let can_retest = finding
-        .poc_script
-        .as_deref()
-        .and_then(extract_request_from_poc)
-        .is_some()
-        || finding.traffic_id.is_some();
+    let retestable = can_retest(issue);
     let edit_btn = ui::button(cx, "findings-edit", "Edit", Kind::Quiet)
         .icon(Builtin::Pencil)
         .on_press(|app: &mut App, _| edit_selected(app))
@@ -1399,7 +1822,7 @@ fn detail(app: &App, cx: &Cx, size: Size) -> El<App> {
         Kind::Quiet,
     )
     .icon(Builtin::Refresh)
-    .disabled(!can_retest || f.retest_busy)
+    .disabled(!retestable || f.retest_busy)
     .on_press(|app: &mut App, _| retest_selected(app))
     .build(cx);
 
@@ -1427,11 +1850,23 @@ fn detail(app: &App, cx: &Cx, size: Size) -> El<App> {
             SEVERITIES[severity_bucket(&finding.severity)],
             severity_tone(&finding.severity),
         ))
+        .child(ui::tag(cx, issue.lane.label(), lane_tone(issue.lane)))
         .child(ui::tag(
             cx,
             triage_label(&issue.triage_state),
             Tone::Neutral,
         ))
+        .children(due_words(issue, &f.sla, now_ms()).map(|words| {
+            let overdue = issue.is_overdue(&f.sla, now_ms());
+            role::label(t, words.clone())
+                .key("findings-detail-due")
+                .color(if overdue {
+                    t.colors.danger
+                } else {
+                    t.colors.text_muted
+                })
+                .shrink(0.0)
+        }))
         .child(role::data(t, host.clone()).tooltip(host).min_w(0.0))
         .children(
             (!finding.vuln_class.trim().is_empty())
@@ -1473,7 +1908,7 @@ fn detail(app: &App, cx: &Cx, size: Size) -> El<App> {
         .child(ui::divider(t))
         .child(remediation_section(cx, issue))
         .child(ui::divider(t))
-        .child(notes_section(cx, issue))
+        .child(notes_section(cx, issue, &f.sla))
 }
 
 fn evidence_section(app: &App, cx: &Cx, issue: &IssueRow, size: Size) -> El<App> {
@@ -1649,18 +2084,32 @@ fn reproduction_section(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
     if issue.retests.is_empty() {
         body.push(role::label(
             t,
-            "Not retested yet. Retest replays the PoC under the scope policy.",
+            "Not retested yet. Retest replays the PoC under the scope policy; a fixed verdict closes the finding.",
         ));
     } else {
-        body.push(role::label(t, "Retests"));
+        body.push(role::label(t, "Retest history"));
         for rt in &issue.retests {
+            // The replay's stored request and response, by content hash.
+            let evidence = rt.evidence_blob_hash.as_deref().map_or_else(
+                || "No evidence stored".to_string(),
+                |h| format!("Evidence {}", h.chars().take(12).collect::<String>()),
+            );
+            let evidence_tip = rt
+                .evidence_blob_hash
+                .as_deref()
+                .map_or_else(String::new, |h| format!("Evidence blob {h}"));
             body.push(
                 row()
                     .key(format!("findings-retest-{}", rt.id))
                     .w_full()
                     .gap(space::SM)
                     .align(Align::Center)
-                    .child(ui::tag(cx, rt.verdict.clone(), verdict_tone(&rt.verdict)))
+                    .child(role::data_muted(t, utc_stamp(rt.timestamp_ms)).shrink(0.0))
+                    .child(ui::tag(
+                        cx,
+                        outcome_label(&rt.verdict),
+                        verdict_tone(&rt.verdict),
+                    ))
                     .children(
                         rt.status_code
                             .map(|c| role::data(t, c.to_string()).shrink(0.0)),
@@ -1672,7 +2121,11 @@ fn reproduction_section(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
                             .min_w(0.0)
                             .grow(1.0),
                     )
-                    .child(role::data_muted(t, utc_stamp(rt.timestamp_ms)).shrink(0.0)),
+                    .child(
+                        role::data_muted(t, evidence)
+                            .tooltip(evidence_tip)
+                            .shrink(0.0),
+                    ),
             );
         }
     }
@@ -1712,12 +2165,20 @@ fn remediation_section(cx: &Cx, issue: &IssueRow) -> El<App> {
     )
 }
 
-fn notes_section(cx: &Cx, issue: &IssueRow) -> El<App> {
+fn notes_section(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
     let t = cx.theme();
     let note = if issue.verification_note.trim().is_empty() {
         role::body(t, "No verification note.").color(t.colors.text_muted)
     } else {
         role::body(t, issue.verification_note.clone())
+    };
+    let lifecycle = match (issue.due_ms(sla), issue.closed_at_ms) {
+        (Some(due), _) => fact(t, "Due", utc_stamp(due)),
+        (None, Some(closed)) => fact(t, "Closed", utc_stamp(closed)),
+        (None, None) if issue.lane == FindingLane::Refuted => {
+            fact(t, "Due", "Not due: refuted".to_string())
+        }
+        (None, None) => fact(t, "Closed", "No close time on record".to_string()),
     };
     region(
         cx,
@@ -1726,6 +2187,8 @@ fn notes_section(cx: &Cx, issue: &IssueRow) -> El<App> {
         Vec::new(),
         vec![
             note,
+            fact(t, "Lane", issue.lane.label().to_string()),
+            lifecycle,
             fact(t, "PoE level", issue.poe_level.clone()),
             fact(t, "Fingerprint", issue.fingerprint.clone()),
             fact(t, "CVSS vector", issue.cvss_vector.clone()),
@@ -1913,6 +2376,12 @@ fn edit_form(app: &App, cx: &Cx, size: Size, draft: &Draft) -> El<App> {
         .w_full()
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
+        .children(
+            draft
+                .traffic_id
+                .filter(|_| creating)
+                .map(|id| fact(t, "Evidence", format!("Exchange #{id}"))),
+        )
         .child(line(
             "findings-edit-title",
             "Title",
@@ -1955,6 +2424,169 @@ fn edit_form(app: &App, cx: &Cx, size: Size, draft: &Draft) -> El<App> {
         .child(head)
         .child(ui::divider(t))
         .child(body)
+}
+
+// ---- Exploitation queue --------------------------------------------------------------------
+
+const QUEUE_LOC_W: f32 = 240.0;
+
+/// Whether Retest has something to replay for `issue`.
+fn can_retest(issue: &IssueRow) -> bool {
+    issue
+        .finding
+        .poc_script
+        .as_deref()
+        .and_then(extract_request_from_poc)
+        .is_some()
+        || issue.finding.traffic_id.is_some()
+}
+
+fn queue_view(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let f = &app.findings;
+    if let Some(stand_in) = issues_placeholder(app, cx) {
+        return stand_in;
+    }
+    let groups = exploitation_queue(&f.issues);
+    if groups.is_empty() {
+        return ui::empty_state(
+            cx,
+            "findings-queue-empty",
+            "No candidates to exploit",
+            Some(
+                "Open candidate findings show here by OWASP Top 10 class. Passive checks, imports and new findings start as candidates.",
+            ),
+            Some(
+                ui::button(cx, "findings-queue-open-issues", "Open issues", Kind::Quiet)
+                    .on_press(|app: &mut App, _| app.findings.tab = FindingsTab::Issues)
+                    .build(cx),
+            ),
+        );
+    }
+    let ink = grid::Ink::of(t);
+    let actions_w = button_w(t, "Retest")
+        + button_w(t, "Mark exploited")
+        + button_w(t, "Refute")
+        + 2.0 * space::XS
+        + 2.0 * space::SM;
+    let wide = width >= 1000.0;
+    let loc_w = if wide { QUEUE_LOC_W } else { 0.0 };
+    let title_w = (width - PASSIVE_SEV_W - loc_w - actions_w).max(TITLE_MIN_W);
+    let mut list = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
+        cx,
+        "findings-queue-list",
+        ui::Surface::Island,
+    );
+    for (class, rows) in &groups {
+        let (key, heading) = match class {
+            Some(c) => (c.id().replace(':', "-"), c.to_string()),
+            None => (
+                "unmapped".to_string(),
+                "Not in the OWASP Top 10 (no mapped CWE)".to_string(),
+            ),
+        };
+        list = list.child(
+            row()
+                .key(format!("findings-queue-group-{key}"))
+                .w_full()
+                .min_h(tk.control_h)
+                .pad_xy(tk.inset, space::SM)
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(role::body_strong(t, heading).role(Role::Heading).min_w(0.0))
+                .child(el().grow(1.0))
+                .child(
+                    role::label(t, plural(rows.len(), "candidate", "candidates")).tabular_nums(),
+                ),
+        );
+        for issue in rows {
+            let id = issue.finding.id.clone();
+            let (rt, ex, rf, pick) = (id.clone(), id.clone(), id.clone(), id.clone());
+            let actions = row()
+                .gap(space::XS)
+                .align(Align::Center)
+                .child(
+                    ui::button(
+                        cx,
+                        &format!("findings-queue-retest-{id}"),
+                        "Retest",
+                        Kind::Ghost,
+                    )
+                    .disabled(f.retest_busy || !can_retest(issue))
+                    .on_press(move |app: &mut App, _| retest(app, rt.clone()))
+                    .build(cx),
+                )
+                .child(
+                    ui::button(
+                        cx,
+                        &format!("findings-queue-exploited-{id}"),
+                        "Mark exploited",
+                        Kind::Ghost,
+                    )
+                    .on_press(move |app: &mut App, _| {
+                        set_lane(app, vec![ex.clone()], FindingLane::Exploited);
+                    })
+                    .build(cx),
+                )
+                .child(
+                    ui::button(
+                        cx,
+                        &format!("findings-queue-refute-{id}"),
+                        "Refute",
+                        Kind::Ghost,
+                    )
+                    .on_press(move |app: &mut App, _| {
+                        set_lane(app, vec![rf.clone()], FindingLane::Refuted);
+                    })
+                    .build(cx),
+                );
+            let mut cells = vec![
+                grid::cell(
+                    &ink,
+                    0,
+                    PASSIVE_SEV_W,
+                    Some(ui::tag(
+                        cx,
+                        SEVERITIES[severity_bucket(&issue.finding.severity)],
+                        severity_tone(&issue.finding.severity),
+                    )),
+                ),
+                grid::cell(
+                    &ink,
+                    1,
+                    title_w,
+                    Some(cell_words(t, issue.finding.title.clone())),
+                ),
+            ];
+            if wide {
+                let loc = issue.location_label();
+                cells.push(grid::cell(
+                    &ink,
+                    2,
+                    loc_w,
+                    Some(grid::data(&ink, loc.clone(), ink.body).tooltip(loc)),
+                ));
+            }
+            cells.push(grid::cell(&ink, cells.len(), actions_w, Some(actions)));
+            list = list.child(
+                grid::row_of(&ink, false, None, 0.0, cells)
+                    .key(format!("findings-queue-row-{id}"))
+                    .on_double_click_with(move |app: &mut App, _| {
+                        app.findings.tab = FindingsTab::Issues;
+                        select_issue(app, pick.clone());
+                    })
+                    .tooltip("Double-click to open the issue"),
+            );
+        }
+    }
+    col()
+        .key("findings-queue")
+        .role(Role::Grid)
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .child(list)
 }
 
 // ---- Passive alerts ------------------------------------------------------------------------
@@ -2597,7 +3229,217 @@ mod tests {
             cvss_score: 0.0,
             cvss_vector: String::new(),
             updated_ms: 1,
+            lane: FindingLane::Candidate,
+            closed_at_ms: None,
         }
+    }
+
+    fn lane_issue(id: &str, severity: &str, vuln_class: &str, lane: FindingLane) -> IssueRow {
+        let mut row = issue(id, id, severity, "pending");
+        row.finding.vuln_class = vuln_class.to_string();
+        row.lane = lane;
+        row
+    }
+
+    #[test]
+    fn filter_issues_hides_lanes_turned_off() {
+        let issues = vec![
+            lane_issue("f-c", "high", "CWE-79", FindingLane::Candidate),
+            lane_issue("f-e", "high", "CWE-79", FindingLane::Exploited),
+            lane_issue("f-r", "high", "CWE-79", FindingLane::Refuted),
+        ];
+        let all = [true; 5];
+        let only_exploited = [false, true, false];
+        let ids: Vec<&str> = filter_issues(&issues, &all, &all, &only_exploited, "")
+            .iter()
+            .map(|r| r.finding.id.as_str())
+            .collect();
+        assert_eq!(ids, ["f-e"]);
+    }
+
+    #[test]
+    fn exploitation_queue_groups_open_candidates_by_owasp_class_most_severe_first() {
+        let mut fixed = lane_issue("f-fixed", "critical", "CWE-89", FindingLane::Candidate);
+        fixed.triage_state = "fixed".to_string();
+        let issues = vec![
+            lane_issue("f-xss-low", "low", "CWE-79", FindingLane::Candidate),
+            lane_issue("f-idor", "medium", "CWE-639", FindingLane::Candidate),
+            lane_issue("f-xss-crit", "critical", "CWE-79", FindingLane::Candidate),
+            lane_issue("f-csp", "high", "missing-csp", FindingLane::Candidate),
+            // An active-check finding names its check slug, not a CWE.
+            lane_issue(
+                "f-sqli",
+                "high",
+                "sql_injection_error",
+                FindingLane::Candidate,
+            ),
+            lane_issue("f-proven", "critical", "CWE-89", FindingLane::Exploited),
+            lane_issue("f-refuted", "critical", "CWE-89", FindingLane::Refuted),
+            fixed,
+        ];
+        let queue = exploitation_queue(&issues);
+        let shape: Vec<(Option<&str>, Vec<&str>)> = queue
+            .iter()
+            .map(|(class, rows)| {
+                (
+                    class.map(penta_agent::OwaspTop10::id),
+                    rows.iter().map(|r| r.finding.id.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (Some("A01:2021"), vec!["f-idor"]),
+                (Some("A03:2021"), vec!["f-xss-crit", "f-sqli", "f-xss-low"]),
+                (None, vec!["f-csp"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn sla_due_dates_overdue_and_mttr_come_from_real_times() {
+        let sla = SlaPolicy::default();
+        let mut open = issue("f-open", "Open high", "high", "pending");
+        open.finding.created_at_ms = 0;
+        assert_eq!(open.due_ms(&sla), Some(30 * DAY_MS));
+        assert!(!open.is_overdue(&sla, 30 * DAY_MS));
+        assert!(open.is_overdue(&sla, 30 * DAY_MS + 1));
+        assert_eq!(
+            due_words(&open, &sla, 33 * DAY_MS).as_deref(),
+            Some("Overdue by 3 days")
+        );
+
+        let mut refuted = open.clone();
+        refuted.lane = FindingLane::Refuted;
+        assert_eq!(refuted.due_ms(&sla), None, "refuted findings are not due");
+
+        let mut fixed_a = issue("f-a", "a", "high", "fixed");
+        fixed_a.finding.created_at_ms = 0;
+        fixed_a.closed_at_ms = Some(2 * DAY_MS);
+        let mut fixed_b = issue("f-b", "b", "high", "fixed");
+        fixed_b.finding.created_at_ms = DAY_MS;
+        fixed_b.closed_at_ms = Some(5 * DAY_MS);
+        // Closed with no time on record: left out of MTTR rather than guessed.
+        let untimed = issue("f-c", "c", "high", "fixed");
+        assert_eq!(fixed_a.due_ms(&sla), None);
+        let mttr = mttr_by_severity(&[open, fixed_a, fixed_b, untimed]);
+        assert_eq!(
+            mttr[1],
+            Some(Mttr {
+                mean_ms: 3 * DAY_MS,
+                fixed: 2
+            })
+        );
+        assert_eq!(mttr_days(mttr[1].unwrap()), "3.0 days");
+        assert_eq!(mttr[0], None);
+    }
+
+    #[test]
+    fn weekly_trend_counts_opened_and_closed_per_monday_week() {
+        // 2024-01-01 was a Monday.
+        let monday = 1_704_067_200_000;
+        let mut a = issue("f-a", "a", "high", "fixed");
+        a.finding.created_at_ms = monday + DAY_MS;
+        a.closed_at_ms = Some(monday + 8 * DAY_MS);
+        let mut b = issue("f-b", "b", "low", "pending");
+        b.finding.created_at_ms = monday + 9 * DAY_MS;
+        let mut old = issue("f-old", "old", "low", "pending");
+        old.finding.created_at_ms = monday - 30 * DAY_MS;
+        let weeks = weekly_trend(&[a, b, old], monday + 10 * DAY_MS, 2);
+        assert_eq!(
+            weeks,
+            [
+                WeekCount {
+                    start_ms: monday,
+                    opened: 1,
+                    closed: 0
+                },
+                WeekCount {
+                    start_ms: monday + 7 * DAY_MS,
+                    opened: 1,
+                    closed: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sla_fields_parse_to_a_policy_or_name_the_bad_severity() {
+        let fields = ["3", "14", "60", "120", "365"].map(String::from);
+        let p = sla_from_fields(SlaPolicy::default(), &fields).unwrap();
+        assert_eq!((p.critical_days, p.high_days, p.info_days), (3, 14, 365));
+        assert_eq!(p.kev_days, SlaPolicy::default().kev_days);
+        let bad = ["3", "soon", "60", "120", "365"].map(String::from);
+        assert!(
+            sla_from_fields(SlaPolicy::default(), &bad)
+                .unwrap_err()
+                .starts_with("High")
+        );
+        let zero = ["0", "14", "60", "120", "365"].map(String::from);
+        assert!(sla_from_fields(SlaPolicy::default(), &zero).is_err());
+    }
+
+    #[test]
+    fn a_finding_recorded_from_a_message_carries_its_url_host_and_exchange() {
+        let msg = Message {
+            method: "POST".to_string(),
+            url: "https://shop.example/api/cart".to_string(),
+            host: "shop.example".to_string(),
+            record: Some(42),
+            source: "History".to_string(),
+            ..Message::default()
+        };
+        let draft = Draft::from_message(&msg);
+        assert_eq!(draft.host, "origin:shop.example");
+        assert!(
+            draft
+                .summary
+                .starts_with("POST https://shop.example/api/cart")
+        );
+        assert!(draft.summary.contains("exchange #42"));
+        let rec = draft.record(None, "F-new".to_string(), 7);
+        assert_eq!(rec.traffic_id, Some(42));
+        assert_eq!(rec.status, "candidate");
+
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        store.upsert_finding(&rec).unwrap();
+        let rows = load_issue_rows(&store).unwrap();
+        assert_eq!(rows[0].lane, FindingLane::Candidate);
+    }
+
+    #[test]
+    fn a_fixed_retest_closes_the_finding_and_a_reproduced_one_proves_it() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let mut rec = issue("F-rt", "Retested", "high", "pending").finding;
+        rec.created_at_ms = 10;
+        store.upsert_finding(&rec).unwrap();
+        store
+            .record_finding_retest(
+                "F-rt",
+                20,
+                "reproduced",
+                Some(200),
+                "Still open",
+                Some("abc"),
+            )
+            .unwrap();
+        let row = load_issue_rows(&store).unwrap().remove(0);
+        assert_eq!(row.lane, FindingLane::Exploited);
+        assert!(row.is_open());
+        store
+            .record_finding_retest("F-rt", 30, "fixed", Some(403), "Now denied", Some("def"))
+            .unwrap();
+        let row = load_issue_rows(&store).unwrap().remove(0);
+        assert!(!row.is_open(), "a fixed verdict closes the finding");
+        assert_eq!(row.closed_at_ms, Some(30));
+        let hashes: Vec<_> = row
+            .retests
+            .iter()
+            .map(|r| r.evidence_blob_hash.as_deref())
+            .collect();
+        assert_eq!(hashes.len(), 2);
+        assert!(hashes.contains(&Some("abc")) && hashes.contains(&Some("def")));
     }
 
     #[test]
@@ -2608,21 +3450,31 @@ mod tests {
             issue("f-3", "Reflected XSS", "weird-level", "fixed"),
         ];
         let all = [true; 5];
+        let lanes = [true; 3];
         let ids = |rows: Vec<&IssueRow>| -> Vec<String> {
             rows.iter().map(|r| r.finding.id.clone()).collect()
         };
-        assert_eq!(ids(filter_issues(&issues, &all, &all, "")).len(), 3);
+        assert_eq!(ids(filter_issues(&issues, &all, &all, &lanes, "")).len(), 3);
         // Off-scale severities count as info.
         let no_info = [true, true, true, true, false];
-        assert_eq!(ids(filter_issues(&issues, &no_info, &all, "")), ["f-1"]);
-        let only_fixed = [false, false, false, true, false];
-        assert_eq!(ids(filter_issues(&issues, &all, &only_fixed, "")), ["f-3"]);
-        assert_eq!(ids(filter_issues(&issues, &all, &all, "invoice")), ["f-1"]);
         assert_eq!(
-            ids(filter_issues(&issues, &all, &all, "127.0.0.1")).len(),
+            ids(filter_issues(&issues, &no_info, &all, &lanes, "")),
+            ["f-1"]
+        );
+        let only_fixed = [false, false, false, true, false];
+        assert_eq!(
+            ids(filter_issues(&issues, &all, &only_fixed, &lanes, "")),
+            ["f-3"]
+        );
+        assert_eq!(
+            ids(filter_issues(&issues, &all, &all, &lanes, "invoice")),
+            ["f-1"]
+        );
+        assert_eq!(
+            ids(filter_issues(&issues, &all, &all, &lanes, "127.0.0.1")).len(),
             3
         );
-        assert!(filter_issues(&issues, &all, &all, "zz-none").is_empty());
+        assert!(filter_issues(&issues, &all, &all, &lanes, "zz-none").is_empty());
     }
 
     fn rendered(format: ExportFormat, content: &str) -> Result<RedactedExport, String> {
@@ -2792,7 +3644,8 @@ mod tests {
             .unwrap();
 
         for fmt in ExportFormat::ALL {
-            let exported = render_redacted_export(&store, "demo-ws", fmt).unwrap();
+            let scope = ["api.example.test".to_string()];
+            let exported = render_redacted_export(&store, "demo-ws", &scope, fmt).unwrap();
             assert_eq!(exported.findings_count, 1);
             assert!(
                 !exported.content.contains(&leaked_token),
@@ -2806,12 +3659,70 @@ mod tests {
             );
         }
 
+        let pdf = render_redacted_export(&store, "demo-ws", &[], ExportFormat::Pdf).unwrap();
+        assert!(
+            pdf.content.starts_with("%PDF-1.4") && pdf.content.contains("Exposed GitHub Token")
+        );
+        // The redacted PDF passes the save gate; the same layout with the secret is refused.
+        let pdf_path = Path::new("/tmp/ws/reports/r.pdf");
+        assert!(host::report_content_to_write(pdf_path, &pdf.content).is_ok());
+        let leaked_pdf = pdf
+            .content
+            .replacen("Exposed GitHub Token", &leaked_token, 1);
+        assert!(host::report_content_to_write(pdf_path, &leaked_pdf).is_err());
+        let attestation =
+            render_redacted_export(&store, "demo-ws", &[], ExportFormat::Attestation).unwrap();
+        assert!(attestation.content.contains("Exposed GitHub Token"));
+
         // Report path traversal guard
         let ws = Path::new("/tmp/ws");
         assert!(validated_report_path(ws, "penta-report.html").is_ok());
         assert!(validated_report_path(ws, "penta-report.sarif").is_ok());
+        assert!(validated_report_path(ws, "penta-report.pdf").is_ok());
         assert!(validated_report_path(ws, "../escape.html").is_err());
         assert!(validated_report_path(ws, "bad.exe").is_err());
+    }
+
+    #[test]
+    fn a_clean_pdf_report_is_saved_unchanged_by_the_secret_gate() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        for i in 0..8 {
+            store
+                .upsert_finding(&FindingRecord {
+                    id: format!("F-{i}"),
+                    title: format!("IDOR on invoice {i}"),
+                    severity: ["critical", "high", "medium", "low"][i % 4].into(),
+                    vuln_class: "sql_injection_error".into(),
+                    status: "candidate".into(),
+                    asset_id: Some("origin:shop.example.test".into()),
+                    traffic_id: Some(i as i64 + 1),
+                    summary: "GET https://shop.example.test/api/invoices/102?id=7 returned \
+                              another tenant's invoice (HTTP 200)."
+                        .into(),
+                    poc_script: Some(
+                        "curl -i -H 'Accept: application/json' \
+                         https://shop.example.test/api/invoices/102"
+                            .into(),
+                    ),
+                    created_at_ms: 1_700_000_000_000 + i as i64,
+                })
+                .unwrap();
+            store
+                .record_finding_retest(
+                    &format!("F-{i}"),
+                    1_700_000_100_000,
+                    "reproduced",
+                    Some(200),
+                    "still 200",
+                    Some(&format!("{i:x}").repeat(64)[..64]),
+                )
+                .unwrap();
+        }
+        let pdf = render_redacted_export(&store, "shop", &[], ExportFormat::Pdf).unwrap();
+        assert_eq!(pdf.secrets_redacted, 0);
+        let saved = host::report_content_to_write(Path::new("/tmp/ws/reports/r.pdf"), &pdf.content)
+            .expect("a clean PDF is not refused");
+        assert_eq!(saved, pdf.content);
     }
 
     #[test]

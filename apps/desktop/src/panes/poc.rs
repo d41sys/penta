@@ -1351,6 +1351,13 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
     );
 }
 
+/// [`receive`], then show `tab` (the message menu's Generate CSRF PoC and Generate
+/// clickjacking PoC).
+pub fn receive_on(app: &mut App, act: &mut Act, msg: &Message, tab: PocTab) {
+    receive(app, act, msg);
+    app.poc.tab = tab;
+}
+
 /// Where Save writes the current tab's page, inside the workspace folder.
 fn save_path(tab: PocTab, ms: i64) -> String {
     let which = match tab {

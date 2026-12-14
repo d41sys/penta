@@ -355,9 +355,11 @@ pub(crate) fn record_exchange(
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
     let encoding = resp.headers.get_joined("content-encoding");
     let body_text = crate::encoding::decode_body_for_text(encoding.as_deref(), &resp.body);
+    // Pinned from writing the bodies until the row names them (see `penta_core::blobs::pin`).
+    let blob_pin = penta_core::blobs::pin();
     let put = |bytes: &[u8]| {
         (!bytes.is_empty())
-            .then(|| blobs.and_then(|b| b.put(bytes).ok()))
+            .then(|| blobs.and_then(|b| b.put(bytes, &blob_pin).ok()))
             .flatten()
     };
     let record = TrafficRecord {
@@ -377,14 +379,14 @@ pub(crate) fn record_exchange(
         state: penta_core::TrafficState::Complete,
         state_reason: String::new(),
     };
-    let id = store
-        .record_traffic_timed(
-            &record,
-            &String::from_utf8_lossy(&req.body),
-            &body_text,
-            Some(duration_ms),
-        )
-        .map_err(|e| ReplayError::Store(e.to_string()))?;
+    let recorded = store.record_traffic_timed(
+        &record,
+        &String::from_utf8_lossy(&req.body),
+        &body_text,
+        Some(duration_ms),
+    );
+    drop(blob_pin);
+    let id = recorded.map_err(|e| ReplayError::Store(e.to_string()))?;
     if let Some(err) = &resp.cert_error {
         crate::note_unverified_tls(store, id, err);
     }

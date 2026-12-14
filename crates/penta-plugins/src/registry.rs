@@ -336,9 +336,9 @@ impl PluginRegistry {
                     plugin.id
                 )));
             }
-            if plugin.tier > 2 {
+            if plugin.tier > 3 {
                 return Err(RegistryError::InvalidSchema(format!(
-                    "plugin '{}' tier {} exceeds maximum allowed tier 2",
+                    "plugin '{}' tier {} exceeds maximum allowed tier 3",
                     plugin.id, plugin.tier
                 )));
             }
@@ -658,7 +658,7 @@ mod tests {
         ));
 
         let mut bad_tier = sample_registry();
-        bad_tier.plugins[0].tier = 3;
+        bad_tier.plugins[0].tier = 4;
         assert!(matches!(
             bad_tier.validate(),
             Err(RegistryError::InvalidSchema(_))

@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use common::{T0, app, seed_history};
-use penta_core::WorkspaceStore;
+use penta_core::{BlobStore, TrafficTool, WebSocketFrameRecord, WorkspaceStore};
 use serde_json::Value;
 use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 
@@ -150,6 +150,7 @@ impl Shot {
 /// The seeded workspace a case runs over: History's exchanges and two Repeater tabs.
 fn workspace(case: &str) -> PathBuf {
     let folder = seed_history(&format!("lint-{case}"));
+    seed_ws(&folder);
     let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let tab = |id: &str, name: &str, raw: &str| {
@@ -177,6 +178,61 @@ fn workspace(case: &str) -> PathBuf {
     );
     store.set_kv("proxy_listener_json", &listener, T0).unwrap();
     folder
+}
+
+/// One `wss://` connection (#1) with three frames (#1-#3, #2 noted and highlighted) and one
+/// frame (#4) that belongs to no connection, for the WebSockets pages. Only the lint seeds it,
+/// so the script snapshots stay as they are.
+fn seed_ws(folder: &Path) {
+    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
+    let conn = store
+        .open_ws_connection(&penta_core::store::NewWsConnection {
+            traffic_id: None,
+            url: "wss://shop.example/socket".to_string(),
+            tool: TrafficTool::Proxy,
+            source_connection_id: None,
+            opened_ms: T0,
+            request_headers_json: r#"[["Host","shop.example"]]"#.to_string(),
+        })
+        .unwrap();
+    let frames: [(Option<i64>, &str, &str); 4] = [
+        (
+            Some(conn),
+            "client_to_server",
+            r#"{"op":"hello","user":"alice"}"#,
+        ),
+        (
+            Some(conn),
+            "server_to_client",
+            r#"{"op":"welcome","id":42}"#,
+        ),
+        (Some(conn), "client_to_server", r#"{"op":"cart","items":3}"#),
+        (None, "server_to_client", "legacy frame"),
+    ];
+    for (i, (connection_id, direction, payload)) in frames.into_iter().enumerate() {
+        let hash = blobs
+            .put(payload.as_bytes(), &penta_core::blobs::pin())
+            .unwrap();
+        store
+            .record_ws_frame(&WebSocketFrameRecord {
+                id: 0,
+                traffic_id: None,
+                timestamp_ms: T0 + 1_000 * i as i64,
+                direction: direction.to_string(),
+                opcode: "text".to_string(),
+                payload_preview: payload.to_string(),
+                payload_blob_hash: Some(hash),
+                connection_id,
+                payload_len: Some(payload.len() as i64),
+                edited: i == 2,
+            })
+            .unwrap();
+    }
+    store
+        .patch_ws_frame_annotations(&[2], Some("welcome id"), Some("yellow"), T0)
+        .unwrap();
 }
 
 fn run_case(case: &'static Case) -> Vec<Shot> {

@@ -19,7 +19,10 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use url::Url;
 
-use crate::payloads::{PayloadSet, build_payloads};
+use crate::payloads::{
+    PayloadSet, PayloadSource, RecursiveGrepRule, build_payload_lists, build_payloads,
+    process_payload, uses_base,
+};
 use crate::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use crate::suite::ToolSource;
 
@@ -60,7 +63,8 @@ pub struct IntruderConfig {
     #[serde(default)]
     pub body_template: String,
     pub mode: IntruderMode,
-    /// One payload list per marker position (Sniper uses list 0 across each marker in turn).
+    /// One payload list per marker position. Sniper uses list 0 across each marker in turn, or
+    /// list `i` at marker `i` when there are several markers and one list for each.
     #[serde(default)]
     pub payload_lists: Vec<Vec<String>>,
     #[serde(default = "default_max_requests")]
@@ -542,10 +546,17 @@ pub fn try_expand_intruder_requests(
     let mut generated = Vec::new();
     match cfg.mode {
         IntruderMode::Sniper => {
-            let Some(list) = cfg.payload_lists.first() else {
+            let Some(first) = cfg.payload_lists.first() else {
                 return Ok(generated);
             };
+            let per_position =
+                compiled.total_markers > 1 && cfg.payload_lists.len() == compiled.total_markers;
             for pos_idx in 0..compiled.total_markers {
+                let list = if per_position {
+                    &cfg.payload_lists[pos_idx]
+                } else {
+                    first
+                };
                 for payload in list {
                     if generated.len() >= cap {
                         return Ok(generated);
@@ -806,18 +817,77 @@ impl CompiledTemplates {
     }
 }
 
-/// The request template with `payload_lists` generated from the attack's payload sets.
+/// The request template with `payload_lists` generated from the attack's payload sets. Set `k`
+/// gets the default value of position `k` as its base value; in a Sniper attack over several
+/// positions whose set uses the base value, set 0 is built once per position, with that
+/// position's own base value.
 fn resolve_payload_lists(attack: &IntruderAttack) -> Result<IntruderConfig, String> {
     let mut cfg = attack.request.clone();
     if !attack.payload_sets.is_empty() {
         let limit = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
-        cfg.payload_lists = attack
-            .payload_sets
-            .iter()
-            .map(|set| build_payloads(set, limit).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
+        let bases = CompiledTemplates::compile(&cfg).defaults();
+        cfg.payload_lists = match attack.payload_sets.first() {
+            Some(set) if cfg.mode == IntruderMode::Sniper && bases.len() > 1 && uses_base(set) => {
+                bases
+                    .iter()
+                    .map(|base| build_payloads(set, Some(base), limit))
+                    .collect::<Result<_, _>>()
+            }
+            _ => build_payload_lists(&attack.payload_sets, &bases, limit),
+        }
+        .map_err(|e| e.to_string())?;
     }
     Ok(cfg)
+}
+
+/// The attack's recursive-grep set, if it has one: its index and compiled rule. Its payloads
+/// come from the responses, so it runs one request at a time, in a Sniper attack with one
+/// position, a Battering ram or a Pitchfork (where the other sets move on one payload a
+/// request) as the only recursive-grep set.
+fn recursive_chain(attack: &IntruderAttack) -> Result<Option<(usize, RecursiveGrepRule)>, String> {
+    let mut chains = attack
+        .payload_sets
+        .iter()
+        .enumerate()
+        .filter_map(|(k, set)| match &set.source {
+            PayloadSource::RecursiveGrep(rule) => Some((k, rule)),
+            _ => None,
+        });
+    let Some((k, rule)) = chains.next() else {
+        return Ok(None);
+    };
+    if chains.next().is_some() {
+        return Err("only one payload set can use recursive grep".into());
+    }
+    let positions = CompiledTemplates::compile(&attack.request).total_markers;
+    match attack.request.mode {
+        IntruderMode::ClusterBomb => {
+            return Err(
+                "recursive grep works in Sniper, Battering ram and Pitchfork attacks".into(),
+            );
+        }
+        IntruderMode::Sniper if positions > 1 => {
+            return Err(
+                "recursive grep in a Sniper attack needs exactly one position; use Battering ram to fill several"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+    rule.compile()
+        .map(|compiled| Some((k, compiled)))
+        .map_err(|e| e.to_string())
+}
+
+/// How many requests a recursive-grep attack can send at most.
+fn chain_cap(cfg: &IntruderConfig, chain: usize) -> usize {
+    let cap = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
+    cfg.payload_lists
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| *j != chain)
+        .map(|(_, list)| list.len())
+        .fold(cap, usize::min)
 }
 
 /// Positions, payload counts and the number of requests an attack would send.
@@ -836,10 +906,12 @@ pub fn preview_intruder_attack(attack: &IntruderAttack) -> IntruderPreview {
         }
     };
     let payload_counts = cfg.payload_lists.iter().map(Vec::len).collect();
-    let (planned_requests, error) = match try_expand_intruder_requests(&cfg) {
-        Ok(items) => (items.len(), None),
-        Err(reason) => (0, Some(reason)),
-    };
+    let (planned_requests, error) =
+        match (recursive_chain(attack), try_expand_intruder_requests(&cfg)) {
+            (Err(reason), _) | (_, Err(reason)) => (0, Some(reason)),
+            (Ok(Some((k, _))), Ok(_)) => (chain_cap(&cfg, k), None),
+            (Ok(None), Ok(items)) => (items.len(), None),
+        };
     IntruderPreview {
         positions,
         payload_counts,
@@ -958,6 +1030,15 @@ async fn send_one(
     index: usize,
     item: ExpandedIntruderRequest,
 ) -> IntruderRow {
+    send_one_keeping(shared, index, item).await.0
+}
+
+/// [`send_one`], also handing back the response.
+async fn send_one_keeping(
+    shared: &AttackShared<'_>,
+    index: usize,
+    item: ExpandedIntruderRequest,
+) -> (IntruderRow, Option<ReplayResponse>) {
     let ExpandedIntruderRequest {
         payloads,
         method,
@@ -969,7 +1050,7 @@ async fn send_one(
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
         ctx.policy.evaluate_url(&url, ActionRisk::Active)
     {
-        return IntruderRow::failed(index, payloads, url, reason);
+        return (IntruderRow::failed(index, payloads, url, reason), None);
     }
     let wait = shared.pool.delay_ms
         + jitter_ms(shared.pool.jitter_ms)
@@ -1010,7 +1091,7 @@ async fn send_one(
     };
     let resp = match outcome {
         Ok(resp) => resp,
-        Err(reason) => return IntruderRow::failed(index, payloads, url, reason),
+        Err(reason) => return (IntruderRow::failed(index, payloads, url, reason), None),
     };
     if !host.is_empty() {
         ctx.pacer.record_status(&host, resp.status_code);
@@ -1033,7 +1114,7 @@ async fn send_one(
     let threshold = (baseline_bytes / 6).max(32);
     let anomaly = baseline_status != resp.status_code || len.abs_diff(baseline_bytes) > threshold;
     let (matches, extracts, reflected) = shared.grep.inspect(&resp, &payloads);
-    IntruderRow {
+    let row = IntruderRow {
         index,
         payloads,
         url,
@@ -1046,7 +1127,8 @@ async fn send_one(
         matches,
         extracts,
         reflected,
-    }
+    };
+    (row, Some(resp))
 }
 
 /// Run an authorized attack: every request is scope-checked, paced by the workspace egress
@@ -1071,9 +1153,10 @@ where
     let prepared = resolve_payload_lists(attack).and_then(|cfg| {
         let items = try_expand_intruder_requests(&cfg)?;
         let grep = CompiledGrep::compile(&attack.grep)?;
-        Ok((cfg, items, grep))
+        let chain = recursive_chain(attack)?;
+        Ok((cfg, items, grep, chain))
     });
-    let (cfg, items, grep) = match prepared {
+    let (cfg, items, grep, chain) = match prepared {
         Ok(prepared) => prepared,
         Err(reason) => {
             let row =
@@ -1125,6 +1208,66 @@ where
         };
         record(row, &mut rows);
     }
+    if let Some((k, rule)) = chain {
+        let bases = CompiledTemplates::compile(&cfg).defaults();
+        let base = bases.get(k).map(String::as_str);
+        let mut raw = rule.initial().to_string();
+        for step in 0..chain_cap(&cfg, k) {
+            if !control.proceed().await {
+                break;
+            }
+            let payload = match process_payload(&attack.payload_sets[k], raw.clone(), base) {
+                Ok(Some(payload)) => payload,
+                Ok(None) => break,
+                Err(e) => {
+                    let row = IntruderRow::failed(
+                        step + 1,
+                        Vec::new(),
+                        cfg.url_template.clone(),
+                        e.to_string(),
+                    );
+                    record(row, &mut rows);
+                    break;
+                }
+            };
+            let mut step_cfg = cfg.clone();
+            for (j, list) in step_cfg.payload_lists.iter_mut().enumerate() {
+                let value = if j == k {
+                    payload.clone()
+                } else {
+                    list.get(step).cloned().unwrap_or_default()
+                };
+                *list = vec![value];
+            }
+            let item = match try_expand_intruder_requests(&step_cfg) {
+                Ok(items) => items.into_iter().next(),
+                Err(reason) => {
+                    let row = IntruderRow::failed(
+                        step + 1,
+                        vec![payload],
+                        cfg.url_template.clone(),
+                        reason,
+                    );
+                    record(row, &mut rows);
+                    break;
+                }
+            };
+            let Some(item) = item else { break };
+            let (row, resp) = send_one_keeping(&shared, step + 1, item).await;
+            record(row, &mut rows);
+            let Some(resp) = resp else { break };
+            let headers: String = resp
+                .headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}\n"))
+                .collect();
+            match rule.next(&headers, &resp.body_utf8, &payload) {
+                Some(next) => raw = next,
+                None => break,
+            }
+        }
+        return finish_run(&shared, rows, control);
+    }
     let mut queue = items.into_iter().enumerate();
     // Without an explicit baseline the first response is the anomaly reference, so send it
     // alone before fanning out.
@@ -1150,7 +1293,15 @@ where
         }
     }
     drop(in_flight);
+    finish_run(&shared, rows, control)
+}
 
+/// The run's result: its rows in order and the baseline the anomalies were measured against.
+fn finish_run(
+    shared: &AttackShared<'_>,
+    mut rows: Vec<IntruderRow>,
+    control: &AttackControl,
+) -> IntruderRunResult {
     rows.sort_by_key(|row| row.index);
     let baseline = *shared
         .baseline
@@ -1168,6 +1319,47 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sniper_gives_each_position_its_own_base_value() -> Result<(), String> {
+        use crate::payloads::ProcessingRule;
+        let attack = IntruderAttack {
+            request: IntruderConfig {
+                method: "GET".to_string(),
+                url_template: "http://127.0.0.1:3000/§alice§/§42§".to_string(),
+                headers: HeaderList::new(),
+                body_template: String::new(),
+                mode: IntruderMode::Sniper,
+                payload_lists: Vec::new(),
+                max_requests: 10,
+            },
+            payload_sets: vec![PayloadSet {
+                source: PayloadSource::List {
+                    items: vec!["{base}-x".into()],
+                },
+                processing: vec![ProcessingRule::ReplaceBase {
+                    placeholder: "{base}".into(),
+                }],
+                url_encode_chars: Some(String::new()),
+            }],
+            grep: GrepSettings::default(),
+            pool: ResourcePool::default(),
+            send_baseline: false,
+        };
+        let cfg = resolve_payload_lists(&attack)?;
+        let urls: Vec<String> = try_expand_intruder_requests(&cfg)?
+            .into_iter()
+            .map(|r| r.url)
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "http://127.0.0.1:3000/alice-x/42",
+                "http://127.0.0.1:3000/alice/42-x",
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn expands_sniper_and_pitchfork_markers() {

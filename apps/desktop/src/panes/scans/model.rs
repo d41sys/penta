@@ -27,6 +27,9 @@ pub enum ScanKind {
     BrowserCrawl,
     BrowserCrawlAndAudit,
     ParamDiscovery,
+    /// The passive rules over exchanges already made: nothing is sent. Started from the
+    /// message menu's Scan ›, not offered by the wizard (not in [`ScanKind::ALL`]).
+    Passive,
 }
 
 impl ScanKind {
@@ -53,6 +56,7 @@ impl ScanKind {
             ScanKind::BrowserCrawl => "Browser Crawl",
             ScanKind::BrowserCrawlAndAudit => "Browser Crawl + Audit",
             ScanKind::ParamDiscovery => "Param Discovery",
+            ScanKind::Passive => "Passive scan",
         }
     }
 
@@ -67,6 +71,7 @@ impl ScanKind {
             ScanKind::BrowserCrawl => "Browser",
             ScanKind::BrowserCrawlAndAudit => "Browser + Audit",
             ScanKind::ParamDiscovery => "Params",
+            ScanKind::Passive => "Passive",
         }
     }
 
@@ -96,6 +101,9 @@ impl ScanKind {
             }
             ScanKind::ParamDiscovery => {
                 "Mines hidden query, header, and body parameter names by response diffing."
+            }
+            ScanKind::Passive => {
+                "Runs the passive rules over responses already received, without sending anything."
             }
         }
     }
@@ -206,6 +214,10 @@ pub struct ScanTaskSpec {
     pub traffic_ids: Vec<i64>,
     #[serde(default)]
     pub requests: Vec<AuditRequest>,
+    /// A passive scan of a message with no History record: its raw response (the request is
+    /// `requests[0]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
     #[serde(default)]
     pub crawl: CrawlLimits,
     #[serde(default)]
@@ -238,6 +250,7 @@ impl ScanTaskSpec {
             seeds: Vec::new(),
             traffic_ids: Vec::new(),
             requests: Vec::new(),
+            response: None,
             crawl: CrawlLimits::default(),
             audit: ActiveAuditConfig::default(),
             use_oast: false,
@@ -496,8 +509,13 @@ pub fn target_label(spec: &ScanTaskSpec) -> String {
             n => format!("{} and {} more", host(first), n - 1),
         };
     }
-    if !spec.traffic_ids.is_empty() {
-        return format!("{} History exchanges", spec.traffic_ids.len());
+    match spec.traffic_ids.as_slice() {
+        [] => {}
+        [id] => return format!("History exchange #{id}"),
+        ids => return format!("{} History exchanges", ids.len()),
+    }
+    if let Some(first) = spec.requests.first() {
+        return host(&first.url);
     }
     if !spec.api.base_url.is_empty() {
         return host(&spec.api.base_url);
@@ -791,6 +809,12 @@ pub fn validate_spec(spec: &ScanTaskSpec) -> Result<(), String> {
         ScanKind::Audit => {
             if !has_requests {
                 return Err("Enter at least one target URL or traffic ID to audit.".to_string());
+            }
+        }
+        ScanKind::Passive => {
+            let unrecorded = spec.response.is_some() && !spec.requests.is_empty();
+            if spec.traffic_ids.is_empty() && !unrecorded {
+                return Err("A passive scan needs a History exchange or a response.".to_string());
             }
         }
         ScanKind::Api => {

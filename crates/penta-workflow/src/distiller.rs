@@ -45,7 +45,8 @@ pub fn distill_tool_output(
     let (redacted_text, redacted_secrets_count) =
         SecretScanner::new().redact_text_for_export(raw_output);
     let (raw_blob_hash, blob_store_error) = match blobs {
-        Some(b) => match b.put(redacted_text.as_bytes()) {
+        // No row names the archived output, so nothing outlives the put itself.
+        Some(b) => match b.put(redacted_text.as_bytes(), &penta_core::blobs::pin()) {
             Ok(hash) => (Some(hash), None),
             Err(err) => (None, Some(err.to_string())),
         },

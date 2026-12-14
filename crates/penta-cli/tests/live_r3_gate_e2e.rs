@@ -480,7 +480,7 @@ fn live_mcp_serve_stdio_query_binary_re_and_summary_e2e() -> Result<(), Box<dyn 
     let blobs = BlobStore::open(&layout.blobs_dir)?;
     let sample_bin =
         b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00hello_penta_re_string\x00";
-    let blob_hash = blobs.put(sample_bin)?;
+    let blob_hash = blobs.put(sample_bin, &penta_core::blobs::pin())?;
 
     let requests = [
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),

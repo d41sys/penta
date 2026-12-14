@@ -60,28 +60,152 @@ impl WorkspaceRoot {
         rel: &Path,
         max_bytes: u64,
     ) -> Result<String, FsConfinementError> {
-        validate_relative(rel)?;
-        let file = self.dir.open(rel).map_err(|e| map_escape(rel, e))?;
-        let mut limited = file.take(max_bytes.saturating_add(1));
-        let mut bytes = Vec::new();
-        let mut chunk = [0_u8; 16 * 1024];
-        loop {
-            let n = limited.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..n]);
-            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
-                return Err(FsConfinementError::TooLarge {
-                    path: rel.display().to_string(),
-                    limit: max_bytes,
-                });
-            }
-        }
+        let bytes = self.read_bytes(rel, max_bytes)?;
         String::from_utf8(bytes)
             .map_err(|e| FsConfinementError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))
     }
 
+    /// Reads the file `rel` as bytes, at most `max_bytes` of them (a longer file is `TooLarge`,
+    /// read no further than one byte past the cap). The same confinement as
+    /// [`WorkspaceRoot::read_to_string`]: `..`, absolute and empty paths are refused, and a
+    /// symlink is followed only while its target stays inside the root (cap-std resolves it
+    /// beneath the root; a link out of it is `EscapeBlocked`).
+    pub fn read_bytes(
+        &self,
+        rel_path: impl AsRef<Path>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, FsConfinementError> {
+        let rel = rel_path.as_ref();
+        validate_relative(rel)?;
+        let file = self
+            .dir
+            .open_with(rel, &read_options(false))
+            .map_err(|e| map_escape(rel, e))?;
+        require_regular(&file, rel)?;
+        read_capped(file, rel, max_bytes)
+    }
+
+    /// Reads the regular file `rel` like [`Self::read_bytes`], but follows no symlink at all:
+    /// every folder on the way is opened one component at a time without following links, the
+    /// file itself is opened with `O_NOFOLLOW`, and a file with more than one hard link is
+    /// refused (a link made inside the root to a file elsewhere would otherwise be read). For
+    /// folders a process that is still running can write to, such as a tool's run folder.
+    pub fn read_bytes_no_links(
+        &self,
+        rel_path: impl AsRef<Path>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, FsConfinementError> {
+        let rel = rel_path.as_ref();
+        validate_relative(rel)?;
+        let blocked = || FsConfinementError::EscapeBlocked {
+            path: rel.display().to_string(),
+        };
+        let name = rel.file_name().ok_or_else(blocked)?;
+        let opened;
+        let parent = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            None => &self.dir,
+            Some(parent) => {
+                opened = self.open_dir_no_links(parent)?;
+                &opened
+            }
+        };
+        let file = parent
+            .open_with(name, &read_options(true))
+            .map_err(|e| map_escape(rel, e))?;
+        let meta = require_regular(&file, rel)?;
+        if meta.nlink() > 1 {
+            return Err(blocked());
+        }
+        read_capped(file, rel, max_bytes)
+    }
+
+    /// Removes the empty directory `rel`. Refuses a symlink and a path with a symlink among its
+    /// parents; a directory that is not empty is left alone (`Io`).
+    pub fn remove_empty_dir(&self, rel_path: impl AsRef<Path>) -> Result<(), FsConfinementError> {
+        let rel = rel_path.as_ref();
+        validate_relative(rel)?;
+        let blocked = || FsConfinementError::EscapeBlocked {
+            path: rel.display().to_string(),
+        };
+        let name = rel.file_name().ok_or_else(blocked)?;
+        let opened;
+        let parent = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            None => &self.dir,
+            Some(parent) => {
+                opened = self.open_dir_no_links(parent)?;
+                &opened
+            }
+        };
+        let meta = parent
+            .symlink_metadata(name)
+            .map_err(|e| map_escape(rel, e))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(blocked());
+        }
+        parent.remove_dir(name).map_err(|e| map_escape(rel, e))
+    }
+}
+
+/// Read-only open options that never block on a FIFO or device (`O_NONBLOCK`), and with
+/// `no_follow` also refuse a symlink as the final component (`O_NOFOLLOW`).
+fn read_options(no_follow: bool) -> cap_std::fs::OpenOptions {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        let mut flags = rustix::fs::OFlags::NONBLOCK;
+        if no_follow {
+            flags |= rustix::fs::OFlags::NOFOLLOW;
+        }
+        options.custom_flags(i32::try_from(flags.bits()).unwrap_or(0));
+    }
+    #[cfg(not(unix))]
+    let _ = no_follow;
+    options
+}
+
+/// The open file's metadata when it is a regular file; a FIFO, device or directory is refused.
+fn require_regular(
+    file: &cap_std::fs::File,
+    rel: &Path,
+) -> Result<cap_std::fs::Metadata, FsConfinementError> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(FsConfinementError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", rel.display()),
+        )));
+    }
+    Ok(meta)
+}
+
+/// Reads `file` to the end, refusing it as `TooLarge` once it passes `max_bytes`.
+fn read_capped(
+    file: cap_std::fs::File,
+    rel: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, FsConfinementError> {
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        let n = limited.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+            return Err(FsConfinementError::TooLarge {
+                path: rel.display().to_string(),
+                limit: max_bytes,
+            });
+        }
+    }
+    Ok(bytes)
+}
+
+impl WorkspaceRoot {
     pub fn write_bytes(
         &self,
         rel_path: impl AsRef<Path>,
@@ -226,8 +350,26 @@ impl WorkspaceRoot {
         rel_path: impl AsRef<Path>,
         data: &[u8],
     ) -> Result<(), FsConfinementError> {
+        self.write_atomic(rel_path.as_ref(), data, false)
+    }
+
+    /// [`Self::write_bytes_atomic`] for a file only its owner may read or write (`0o600` on
+    /// Unix): the file replaced has that mode whatever the one before had.
+    pub fn write_private_atomic(
+        &self,
+        rel_path: impl AsRef<Path>,
+        data: &[u8],
+    ) -> Result<(), FsConfinementError> {
+        self.write_atomic(rel_path.as_ref(), data, true)
+    }
+
+    fn write_atomic(
+        &self,
+        rel: &Path,
+        data: &[u8],
+        private: bool,
+    ) -> Result<(), FsConfinementError> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let rel = rel_path.as_ref();
         validate_relative(rel)?;
         let Some(name) = rel.file_name() else {
             return Err(FsConfinementError::EscapeBlocked {
@@ -242,11 +384,115 @@ impl WorkspaceRoot {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let tmp = rel.with_file_name(tmp_name);
-        self.write_bytes(&tmp, data)?;
+        if private {
+            self.write_new_private(&tmp, data)?;
+        } else {
+            self.write_bytes(&tmp, data)?;
+        }
         self.dir.rename(&tmp, &self.dir, rel).map_err(|e| {
             let _ = self.dir.remove_file(&tmp);
             map_escape(rel, e)
         })
+    }
+}
+
+/// An exclusive advisory lock on a workspace file, held until dropped
+/// ([`WorkspaceRoot::lock_exclusive`]).
+#[derive(Debug)]
+pub struct WorkspaceLock {
+    _file: std::fs::File,
+}
+
+impl WorkspaceRoot {
+    /// Take an exclusive advisory lock (`flock`/`LockFileEx`) on the file `rel`, creating it
+    /// empty when missing. Waits at most `wait` for any other holder, in this process or
+    /// another, to let go, then fails with an [`io::ErrorKind::WouldBlock`] error saying the
+    /// file is busy. The lock is released when the guard is dropped. The file itself is never written:
+    /// it only names the lock. Confined like [`Self::write_bytes`]; a symlink as the final
+    /// component is refused.
+    pub fn lock_exclusive(
+        &self,
+        rel_path: impl AsRef<Path>,
+        wait: std::time::Duration,
+    ) -> Result<WorkspaceLock, FsConfinementError> {
+        let rel = rel_path.as_ref();
+        validate_relative(rel)?;
+        if let Some(parent) = rel.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            self.dir
+                .create_dir_all(parent)
+                .map_err(|e| map_escape(rel, e))?;
+        }
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.custom_flags(i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0));
+        }
+        // cap-std's confined open reports `NotFound` when another locker creates the same
+        // file at that moment; the file then exists, so the next try opens it.
+        let mut tries = 0;
+        let file = loop {
+            match self.dir.open_with(rel, &options) {
+                Ok(file) => break file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && tries < 8 => tries += 1,
+                Err(e) => return Err(map_escape(rel, e)),
+            }
+        };
+        require_regular(&file, rel)?;
+        let file = file.into_std();
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(WorkspaceLock { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "'{}' is busy: another writer has held it for more than {} ms",
+                        rel.display(),
+                        wait.as_millis()
+                    ),
+                )
+                .into());
+            }
+            std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(10)));
+        }
+    }
+}
+
+impl WorkspaceRoot {
+    /// Create `rel` (which must not exist) owner-only and write `data` to it.
+    fn write_new_private(&self, rel: &Path, data: &[u8]) -> Result<(), FsConfinementError> {
+        use std::io::Write;
+        validate_relative(rel)?;
+        if let Some(parent) = rel.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            self.dir
+                .create_dir_all(parent)
+                .map_err(|e| map_escape(rel, e))?;
+        }
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = self
+            .dir
+            .open_with(rel, &options)
+            .map_err(|e| map_escape(rel, e))?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
     }
 }
 
@@ -311,6 +557,32 @@ mod tests {
         std::env::temp_dir().join(format!("penta-fsroot-{label}-{nanos}-{seq}"))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn private_atomic_write_is_owner_only_and_tightens_an_open_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_tmp("private");
+        fs::create_dir_all(&dir)?;
+        let root = WorkspaceRoot::open(&dir)?;
+        let mode = |name: &str| -> std::io::Result<u32> {
+            Ok(fs::metadata(dir.join(name))?.permissions().mode() & 0o777)
+        };
+
+        root.write_private_atomic("fresh.json", b"{}")?;
+        assert_eq!(mode("fresh.json")?, 0o600);
+
+        fs::write(dir.join("open.json"), b"old")?;
+        fs::set_permissions(dir.join("open.json"), fs::Permissions::from_mode(0o644))?;
+        root.write_private_atomic("open.json", b"new")?;
+        assert_eq!(mode("open.json")?, 0o600);
+        assert_eq!(fs::read(dir.join("open.json"))?, b"new");
+        let leftovers = fs::read_dir(&dir)?.count();
+        assert_eq!(leftovers, 2, "no temporary file is left behind");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn rejects_empty_dot_root_and_parent_traversal_paths() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -344,6 +616,59 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_never_block_on_a_fifo_and_the_no_link_read_refuses_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("special");
+        let outside = unique_tmp("special-outside");
+        fs::create_dir_all(dir.join("sub"))?;
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("secret"), b"secret")?;
+        fs::write(dir.join("sub/plain.txt"), b"ok")?;
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.join("pipe"))
+            .status()?;
+        assert!(status.success());
+        let root = WorkspaceRoot::open(&dir)?;
+
+        // A FIFO with no writer is refused at once instead of hanging the reader.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_root = WorkspaceRoot::open(&dir)?;
+        std::thread::spawn(move || {
+            let _ = tx.send((
+                fifo_root.read_bytes("pipe", 64).is_err(),
+                fifo_root.read_bytes_no_links("pipe", 64).is_err(),
+            ));
+        });
+        let refused = rx.recv_timeout(std::time::Duration::from_secs(5))?;
+        assert_eq!(refused, (true, true));
+
+        assert_eq!(root.read_bytes_no_links("sub/plain.txt", 64)?, b"ok");
+        // A hard link to a file elsewhere, a symlinked file and a symlinked folder are refused.
+        fs::hard_link(outside.join("secret"), dir.join("hard"))?;
+        std::os::unix::fs::symlink(outside.join("secret"), dir.join("soft"))?;
+        std::os::unix::fs::symlink(&outside, dir.join("linked"))?;
+        for rel in ["hard", "soft", "linked/secret"] {
+            assert!(
+                root.read_bytes_no_links(rel, 64).is_err(),
+                "{rel} must be refused"
+            );
+        }
+
+        // Only an empty real folder is removed.
+        fs::create_dir_all(dir.join("empty"))?;
+        root.remove_empty_dir("empty")?;
+        assert!(!dir.join("empty").exists());
+        assert!(root.remove_empty_dir("sub").is_err());
+        assert!(root.remove_empty_dir("linked").is_err());
+        assert!(outside.join("secret").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
         Ok(())
     }
 
@@ -600,6 +925,66 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bytes_returns_binary_and_refuses_hostile_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+        let dir = unique_tmp("bytes");
+        let outside = unique_tmp("bytes-outside");
+        fs::create_dir_all(dir.join("bin"))?;
+        fs::create_dir_all(&outside)?;
+        let blob = [0x7f_u8, b'E', b'L', b'F', 0x00, 0xff, 0xfe, 0x80];
+        fs::write(dir.join("bin/tool"), blob)?;
+        fs::write(outside.join("secret.bin"), b"host-secret")?;
+        symlink(outside.join("secret.bin"), dir.join("escape.bin"))?;
+        symlink("bin/tool", dir.join("alias.bin"))?;
+        let root = WorkspaceRoot::open(&dir)?;
+
+        assert_eq!(root.read_bytes("bin/tool", 8)?, blob);
+        // Not UTF-8: read_to_string refuses what read_bytes returns.
+        assert!(root.read_to_string("bin/tool").is_err());
+        assert!(matches!(
+            root.read_bytes("bin/tool", 7),
+            Err(FsConfinementError::TooLarge { limit: 7, .. })
+        ));
+        // Both readers share one rule for symlinks: one inside the root is followed, one out of
+        // it is refused.
+        assert_eq!(root.read_bytes("alias.bin", 8)?, blob);
+        assert!(matches!(
+            root.read_bytes("escape.bin", 64),
+            Err(FsConfinementError::EscapeBlocked { .. })
+        ));
+        assert!(matches!(
+            root.read_to_string("escape.bin"),
+            Err(FsConfinementError::EscapeBlocked { .. })
+        ));
+        for bad in [
+            "",
+            ".",
+            "/",
+            "/etc/passwd",
+            "../outside.bin",
+            "bin/../../x",
+            "./bin/tool",
+        ] {
+            assert!(
+                matches!(
+                    root.read_bytes(bad, 64),
+                    Err(FsConfinementError::EscapeBlocked { .. })
+                ),
+                "expected EscapeBlocked for '{bad}'"
+            );
+        }
+        // Control characters are just bytes of a name that does not exist: never a different file.
+        for odd in ["bin/tool\n", "bin\u{0}/tool", "bin/\u{1b}[2Jtool"] {
+            assert!(root.read_bytes(odd, 64).is_err(), "'{odd:?}' must not read");
+        }
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
         Ok(())

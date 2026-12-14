@@ -16,7 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
-use penta_core::{FindingRecord, WorkspaceLayout, WorkspaceStore, load_manifest};
+use penta_core::{
+    FindingLane, FindingRecord, RESOLVED_FINDING_STATUSES, WorkspaceLayout, WorkspaceStore,
+    load_manifest,
+};
 use penta_protect::{ScanSurface, SecretScanner};
 use serde_json::{Value, json};
 
@@ -308,6 +311,59 @@ impl FromStr for SeverityThreshold {
     }
 }
 
+/// Which findings the CI gate counts by lane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, ValueEnum)]
+pub enum GateLane {
+    /// Every finding, whatever its lane (the gate's behaviour before lanes existed).
+    #[default]
+    Any,
+    /// Only findings proven exploitable ("no exploit, no report").
+    Exploited,
+}
+
+impl GateLane {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Exploited => "exploited",
+        }
+    }
+
+    const fn admits(self, lane: FindingLane) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exploited => matches!(lane, FindingLane::Exploited),
+        }
+    }
+}
+
+/// A workspace finding with its lane, as the gate reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateFinding {
+    pub record: FindingRecord,
+    pub lane: FindingLane,
+}
+
+/// Every finding in `store` with its lane.
+pub fn gate_findings_from_store(store: &WorkspaceStore) -> Result<Vec<GateFinding>, DoctorError> {
+    let lanes: HashMap<String, FindingLane> = store
+        .list_finding_lifecycles()
+        .map_err(|err| DoctorError::StoreError(err.to_string()))?
+        .into_iter()
+        .map(|l| (l.finding_id, l.lane))
+        .collect();
+    Ok(store
+        .list_findings()
+        .map_err(|err| DoctorError::StoreError(err.to_string()))?
+        .into_iter()
+        .map(|record| GateFinding {
+            lane: lanes.get(&record.id).copied().unwrap_or_default(),
+            record,
+        })
+        .collect())
+}
+
 /// Per-severity finding counts computed by [`evaluate_severity_gate`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeverityCounts {
@@ -338,9 +394,11 @@ impl SeverityCounts {
 pub struct SeverityGateReport {
     pub threshold: SeverityThreshold,
     pub include_resolved: bool,
+    pub lane: GateLane,
     pub total_findings: usize,
     pub evaluated_findings: usize,
     pub excluded_resolved: usize,
+    pub excluded_by_lane: usize,
     pub counts: SeverityCounts,
     pub breached: bool,
     pub breaching_count: usize,
@@ -355,9 +413,11 @@ impl SeverityGateReport {
         json!({
             "threshold": self.threshold.as_str(),
             "include_resolved": self.include_resolved,
+            "lane": self.lane.as_str(),
             "total_findings": self.total_findings,
             "evaluated_findings": self.evaluated_findings,
             "excluded_resolved": self.excluded_resolved,
+            "excluded_by_lane": self.excluded_by_lane,
             "counts": self.counts.to_json(),
             "breached": self.breached,
             "breaching_count": self.breaching_count,
@@ -372,12 +432,14 @@ impl SeverityGateReport {
         let verdict = if self.breached { "BREACHED" } else { "PASS" };
         let max_sev = self.max_open_severity.as_deref().unwrap_or("none");
         format!(
-            "Severity gate {verdict} (threshold={}, include_resolved={}, evaluated={}/{}, excluded_resolved={}, breaching={}, max_open_severity={}, exit_code={})\n  counts: critical={} high={} medium={} low={} info={} unknown={}",
+            "Severity gate {verdict} (threshold={}, include_resolved={}, lane={}, evaluated={}/{}, excluded_resolved={}, excluded_by_lane={}, breaching={}, max_open_severity={}, exit_code={})\n  counts: critical={} high={} medium={} low={} info={} unknown={}",
             self.threshold.as_str(),
             self.include_resolved,
+            self.lane.as_str(),
             self.evaluated_findings,
             self.total_findings,
             self.excluded_resolved,
+            self.excluded_by_lane,
             self.breaching_count,
             max_sev,
             self.exit_code,
@@ -394,36 +456,35 @@ impl SeverityGateReport {
 /// Returns `true` when a `FindingRecord.status` represents a resolved or suppressed finding.
 #[must_use]
 pub fn is_resolved_status(status: &str) -> bool {
-    matches!(
-        status.trim().to_ascii_lowercase().as_str(),
-        "fixed"
-            | "false_positive"
-            | "accepted_risk"
-            | "closed"
-            | "resolved"
-            | "duplicate"
-            | "ignored"
-    )
+    RESOLVED_FINDING_STATUSES.contains(&status.trim().to_ascii_lowercase().as_str())
 }
 
 /// Evaluate workspace findings against a CI severity gate threshold.
 ///
-/// Resolved findings (`fixed`, `false_positive`, `accepted_risk`, `closed`, `resolved`,
-/// `duplicate`, `ignored`) are excluded unless `include_resolved` is `true`.
-/// Returns `exit_code == 0` when clean and `exit_code == 2` when breached.
+/// Findings outside `lane` are left out first. Resolved findings (`fixed`, `false_positive`,
+/// `accepted_risk`, `closed`, `resolved`, `duplicate`, `ignored`) are excluded unless
+/// `include_resolved` is `true`. Returns `exit_code == 0` when clean and `exit_code == 2` when
+/// breached.
 #[must_use]
 pub fn evaluate_severity_gate(
-    findings: &[FindingRecord],
+    findings: &[GateFinding],
     threshold: SeverityThreshold,
     include_resolved: bool,
+    lane: GateLane,
 ) -> SeverityGateReport {
     let mut counts = SeverityCounts::default();
     let mut evaluated_findings = 0usize;
     let mut excluded_resolved = 0usize;
+    let mut excluded_by_lane = 0usize;
     let mut breaching_finding_ids = Vec::new();
     let mut max_sev: Option<SeverityThreshold> = None;
 
-    for finding in findings {
+    for gate_finding in findings {
+        if !lane.admits(gate_finding.lane) {
+            excluded_by_lane += 1;
+            continue;
+        }
+        let finding = &gate_finding.record;
         if !include_resolved && is_resolved_status(&finding.status) {
             excluded_resolved += 1;
             continue;
@@ -460,9 +521,11 @@ pub fn evaluate_severity_gate(
     SeverityGateReport {
         threshold,
         include_resolved,
+        lane,
         total_findings: findings.len(),
         evaluated_findings,
         excluded_resolved,
+        excluded_by_lane,
         counts,
         breached,
         breaching_count,
@@ -489,7 +552,7 @@ pub fn validate_workspace_and_sqlite(workspace: &Path) -> Result<(), DoctorError
 /// Refuses symlinked workspace directories, symlinked `workspace.sqlite` (and `-wal`/`-shm`),
 /// missing databases, non-SQLite files, and foreign non-Penta SQLite databases. Supports `0o400`
 /// read-only and `DELETE`-mode databases without mutating a single byte on disk.
-pub fn load_findings_for_gate(workspace: &Path) -> Result<Vec<FindingRecord>, DoctorError> {
+pub fn load_findings_for_gate(workspace: &Path) -> Result<Vec<GateFinding>, DoctorError> {
     validate_workspace_dir(workspace)?;
     let layout = WorkspaceLayout::from_root(workspace);
     let _meta = validate_sqlite_file_no_symlink(&layout.db_file)?;
@@ -1244,7 +1307,7 @@ fn verify_penta_sqlite_schema_readonly(db_path: &Path) -> Result<(), DoctorError
 /// directory (`0o600` writable copy) and run `WorkspaceStore` read queries solely on the snapshot.
 fn inspect_sqlite_via_ephemeral_snapshot(
     db_path: &Path,
-) -> Result<(Vec<String>, Vec<FindingRecord>), DoctorError> {
+) -> Result<(Vec<String>, Vec<GateFinding>), DoctorError> {
     let snapshot_dir = EphemeralPrivateDir::create("doctor-db").map_err(DoctorError::StoreError)?;
     let snapshot_db = snapshot_dir.path().join("workspace.sqlite");
 
@@ -1293,9 +1356,7 @@ fn inspect_sqlite_via_ephemeral_snapshot(
     let migrations = store
         .applied_migrations()
         .map_err(|err| DoctorError::StoreError(err.to_string()))?;
-    let findings = store
-        .list_findings()
-        .map_err(|err| DoctorError::StoreError(err.to_string()))?;
+    let findings = gate_findings_from_store(&store)?;
     drop(store);
     drop(snapshot_dir);
     Ok((migrations, findings))
@@ -1962,16 +2023,23 @@ mod tests {
 
     #[test]
     fn severity_gate_excludes_resolved_by_default_and_includes_when_requested() {
-        let findings = vec![
+        let findings: Vec<GateFinding> = [
             make_finding("F-1", "low", "verified"),
             make_finding("F-2", "medium", "candidate"),
             make_finding("F-3", "critical", "fixed"),
             make_finding("F-4", "high", "false_positive"),
             make_finding("F-5", "high", "accepted_risk"),
             make_finding("F-6", "critical", "closed"),
-        ];
+        ]
+        .into_iter()
+        .map(|record| GateFinding {
+            record,
+            lane: FindingLane::Candidate,
+        })
+        .collect();
 
-        let clean = evaluate_severity_gate(&findings, SeverityThreshold::High, false);
+        let clean =
+            evaluate_severity_gate(&findings, SeverityThreshold::High, false, GateLane::Any);
         assert!(!clean.breached);
         assert_eq!(clean.breaching_count, 0);
         assert_eq!(clean.exit_code, 0);
@@ -1979,13 +2047,54 @@ mod tests {
         assert_eq!(clean.excluded_resolved, 4);
         assert_eq!(clean.max_open_severity.as_deref(), Some("medium"));
 
-        let breached = evaluate_severity_gate(&findings, SeverityThreshold::High, true);
+        let breached =
+            evaluate_severity_gate(&findings, SeverityThreshold::High, true, GateLane::Any);
         assert!(breached.breached);
         assert_eq!(breached.breaching_count, 4);
         assert_eq!(breached.exit_code, 2);
         assert_eq!(breached.evaluated_findings, 6);
         assert_eq!(breached.excluded_resolved, 0);
         assert_eq!(breached.max_open_severity.as_deref(), Some("critical"));
+    }
+
+    #[test]
+    fn severity_gate_with_lane_exploited_counts_only_exploited_findings() {
+        let gf = |id: &str, sev: &str, status: &str, lane: FindingLane| GateFinding {
+            record: make_finding(id, sev, status),
+            lane,
+        };
+        let findings = vec![
+            gf("F-cand", "critical", "candidate", FindingLane::Candidate),
+            gf("F-ref", "high", "candidate", FindingLane::Refuted),
+            gf("F-low", "low", "verified", FindingLane::Exploited),
+            gf("F-fixed", "critical", "fixed", FindingLane::Exploited),
+        ];
+        let any = evaluate_severity_gate(&findings, SeverityThreshold::High, false, GateLane::Any);
+        assert!(
+            any.breached,
+            "today's behaviour: the critical candidate breaches"
+        );
+        assert_eq!(any.excluded_by_lane, 0);
+
+        let exploited = evaluate_severity_gate(
+            &findings,
+            SeverityThreshold::High,
+            false,
+            GateLane::Exploited,
+        );
+        assert!(!exploited.breached);
+        assert_eq!(exploited.excluded_by_lane, 2);
+        assert_eq!(exploited.excluded_resolved, 1);
+        assert_eq!(exploited.evaluated_findings, 1);
+        assert_eq!(exploited.to_json()["lane"], "exploited");
+
+        let low = evaluate_severity_gate(
+            &findings,
+            SeverityThreshold::Low,
+            false,
+            GateLane::Exploited,
+        );
+        assert_eq!(low.breaching_finding_ids, ["F-low"]);
     }
 
     #[test]
@@ -2053,7 +2162,8 @@ mod tests {
 
         let loaded = load_findings_for_gate(&ws)?;
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].id, "F-WAL");
+        assert_eq!(loaded[0].record.id, "F-WAL");
+        assert_eq!(loaded[0].lane, FindingLane::Candidate);
 
         drop(store);
         let _ = fs::remove_dir_all(&ws);

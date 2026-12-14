@@ -5,6 +5,10 @@ use std::collections::HashSet;
 
 use penta_proxy::active::AuditRequest;
 use penta_proxy::decoder::is_printable_text;
+use penta_proxy::decoder_crypto::{
+    AesMode, HmacAlgorithm, JwtKey, JwtVerification, Sha3Bits, jwt_sign, jwt_verify, load_jwt_keys,
+    save_jwt_keys,
+};
 use penta_proxy::intruder::{AttackContext, AttackControl};
 use penta_proxy::jwt_attack::{
     JwtAttackReport, JwtForgeOptions, JwtForgeResult, JwtProbeSummary, JwtVariant,
@@ -46,6 +50,7 @@ enum Open {
     StepOp(usize),
     InputView,
     OutputView,
+    JwtKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,17 +69,27 @@ enum StepKind {
     HexDecode,
     AsciiHexEncode,
     AsciiHexDecode,
+    OctalEncode,
+    OctalDecode,
+    BinaryEncode,
+    BinaryDecode,
     GzipCompress,
     GzipDecompress,
     DeflateCompress,
     DeflateDecompress,
+    BrotliCompress,
+    BrotliDecompress,
     UnicodeEscape,
     UnicodeUnescape,
     Md5,
     Sha1,
     Sha256,
+    Sha384,
     Sha512,
+    Sha3(Sha3Bits),
     HmacSha256,
+    Hmac(HmacAlgorithm),
+    Aes(AesMode, bool),
 }
 
 const STEP_SPECS: &[(StepKind, &str)] = &[
@@ -92,18 +107,74 @@ const STEP_SPECS: &[(StepKind, &str)] = &[
     (StepKind::HexDecode, "Hex decode"),
     (StepKind::AsciiHexEncode, "ASCII hex encode (spaced)"),
     (StepKind::AsciiHexDecode, "ASCII hex decode"),
+    (StepKind::OctalEncode, "Octal encode"),
+    (StepKind::OctalDecode, "Octal decode"),
+    (StepKind::BinaryEncode, "Binary encode"),
+    (StepKind::BinaryDecode, "Binary decode"),
     (StepKind::GzipCompress, "Gzip compress"),
     (StepKind::GzipDecompress, "Gzip decompress"),
     (StepKind::DeflateCompress, "Deflate compress"),
     (StepKind::DeflateDecompress, "Deflate decompress"),
+    (StepKind::BrotliCompress, "Brotli compress"),
+    (StepKind::BrotliDecompress, "Brotli decompress"),
     (StepKind::UnicodeEscape, "Unicode escape"),
     (StepKind::UnicodeUnescape, "Unicode unescape"),
     (StepKind::Md5, "MD5"),
     (StepKind::Sha1, "SHA-1"),
     (StepKind::Sha256, "SHA-256"),
+    (StepKind::Sha384, "SHA-384"),
     (StepKind::Sha512, "SHA-512"),
+    (StepKind::Sha3(Sha3Bits::B224), "SHA3-224"),
+    (StepKind::Sha3(Sha3Bits::B256), "SHA3-256"),
+    (StepKind::Sha3(Sha3Bits::B384), "SHA3-384"),
+    (StepKind::Sha3(Sha3Bits::B512), "SHA3-512"),
+    (StepKind::Hmac(HmacAlgorithm::Sha1), "HMAC-SHA1"),
     (StepKind::HmacSha256, "HMAC-SHA256"),
+    (StepKind::Hmac(HmacAlgorithm::Sha384), "HMAC-SHA384"),
+    (StepKind::Hmac(HmacAlgorithm::Sha512), "HMAC-SHA512"),
+    (StepKind::Aes(AesMode::Ecb, true), "AES-ECB encrypt"),
+    (StepKind::Aes(AesMode::Ecb, false), "AES-ECB decrypt"),
+    (StepKind::Aes(AesMode::Cbc, true), "AES-CBC encrypt"),
+    (StepKind::Aes(AesMode::Cbc, false), "AES-CBC decrypt"),
+    (StepKind::Aes(AesMode::Gcm, true), "AES-GCM encrypt"),
+    (StepKind::Aes(AesMode::Gcm, false), "AES-GCM decrypt"),
 ];
+
+/// What a step's fields hold, carried over when its operation changes.
+#[derive(Debug, Default)]
+struct StepFields {
+    secret: String,
+    key_hex: String,
+    iv_hex: String,
+    padding: bool,
+}
+
+impl StepFields {
+    fn take(step: &mut DecoderStep) -> StepFields {
+        match step {
+            DecoderStep::HmacSha256 { secret } | DecoderStep::Hmac { secret, .. } => StepFields {
+                secret: std::mem::take(secret),
+                padding: true,
+                ..StepFields::default()
+            },
+            DecoderStep::Aes {
+                key_hex,
+                iv_hex,
+                padding,
+                ..
+            } => StepFields {
+                key_hex: std::mem::take(key_hex),
+                iv_hex: std::mem::take(iv_hex),
+                padding: *padding,
+                ..StepFields::default()
+            },
+            _ => StepFields {
+                padding: true,
+                ..StepFields::default()
+            },
+        }
+    }
+}
 
 impl StepKind {
     fn of(step: &DecoderStep) -> StepKind {
@@ -122,17 +193,31 @@ impl StepKind {
             DecoderStep::HexDecode => Self::HexDecode,
             DecoderStep::AsciiHexEncode => Self::AsciiHexEncode,
             DecoderStep::AsciiHexDecode => Self::AsciiHexDecode,
+            DecoderStep::OctalEncode => Self::OctalEncode,
+            DecoderStep::OctalDecode => Self::OctalDecode,
+            DecoderStep::BinaryEncode => Self::BinaryEncode,
+            DecoderStep::BinaryDecode => Self::BinaryDecode,
             DecoderStep::GzipCompress => Self::GzipCompress,
             DecoderStep::GzipDecompress => Self::GzipDecompress,
             DecoderStep::DeflateCompress => Self::DeflateCompress,
             DecoderStep::DeflateDecompress => Self::DeflateDecompress,
+            DecoderStep::BrotliCompress => Self::BrotliCompress,
+            DecoderStep::BrotliDecompress => Self::BrotliDecompress,
             DecoderStep::UnicodeEscape => Self::UnicodeEscape,
             DecoderStep::UnicodeUnescape => Self::UnicodeUnescape,
             DecoderStep::Md5 => Self::Md5,
             DecoderStep::Sha1 => Self::Sha1,
             DecoderStep::Sha256 => Self::Sha256,
+            DecoderStep::Sha384 => Self::Sha384,
             DecoderStep::Sha512 => Self::Sha512,
-            DecoderStep::HmacSha256 { .. } => Self::HmacSha256,
+            DecoderStep::Sha3 { bits } => Self::Sha3(*bits),
+            DecoderStep::HmacSha256 { .. }
+            | DecoderStep::Hmac {
+                algorithm: HmacAlgorithm::Sha256,
+                ..
+            } => Self::HmacSha256,
+            DecoderStep::Hmac { algorithm, .. } => Self::Hmac(*algorithm),
+            DecoderStep::Aes { mode, encrypt, .. } => Self::Aes(*mode, *encrypt),
         }
     }
 
@@ -140,7 +225,7 @@ impl StepKind {
         STEP_SPECS.iter().position(|(k, _)| *k == self).unwrap_or(0)
     }
 
-    fn to_step(self, hmac_secret: &str) -> DecoderStep {
+    fn to_step(self, fields: StepFields) -> DecoderStep {
         match self {
             Self::UrlEncode => DecoderStep::UrlEncode,
             Self::UrlDecode => DecoderStep::UrlDecode,
@@ -156,18 +241,37 @@ impl StepKind {
             Self::HexDecode => DecoderStep::HexDecode,
             Self::AsciiHexEncode => DecoderStep::AsciiHexEncode,
             Self::AsciiHexDecode => DecoderStep::AsciiHexDecode,
+            Self::OctalEncode => DecoderStep::OctalEncode,
+            Self::OctalDecode => DecoderStep::OctalDecode,
+            Self::BinaryEncode => DecoderStep::BinaryEncode,
+            Self::BinaryDecode => DecoderStep::BinaryDecode,
             Self::GzipCompress => DecoderStep::GzipCompress,
             Self::GzipDecompress => DecoderStep::GzipDecompress,
             Self::DeflateCompress => DecoderStep::DeflateCompress,
             Self::DeflateDecompress => DecoderStep::DeflateDecompress,
+            Self::BrotliCompress => DecoderStep::BrotliCompress,
+            Self::BrotliDecompress => DecoderStep::BrotliDecompress,
             Self::UnicodeEscape => DecoderStep::UnicodeEscape,
             Self::UnicodeUnescape => DecoderStep::UnicodeUnescape,
             Self::Md5 => DecoderStep::Md5,
             Self::Sha1 => DecoderStep::Sha1,
             Self::Sha256 => DecoderStep::Sha256,
+            Self::Sha384 => DecoderStep::Sha384,
             Self::Sha512 => DecoderStep::Sha512,
+            Self::Sha3(bits) => DecoderStep::Sha3 { bits },
             Self::HmacSha256 => DecoderStep::HmacSha256 {
-                secret: hmac_secret.to_string(),
+                secret: fields.secret,
+            },
+            Self::Hmac(algorithm) => DecoderStep::Hmac {
+                algorithm,
+                secret: fields.secret,
+            },
+            Self::Aes(mode, encrypt) => DecoderStep::Aes {
+                mode,
+                encrypt,
+                key_hex: fields.key_hex,
+                iv_hex: fields.iv_hex,
+                padding: fields.padding,
             },
         }
     }
@@ -199,6 +303,37 @@ pub struct State {
     attack_raw: String,
     attack_busy: bool,
     attack_report: Option<JwtAttackReport>,
+    // Sign and verify, with the workspace's key list
+    keys: Keys,
+    sign_header: String,
+    sign_payload: String,
+    /// The key signing and verifying use: one of `keys`, else `pasted_key`.
+    key_choice: Option<usize>,
+    pasted_key: String,
+    new_key_name: String,
+    new_key_material: String,
+    /// A changed key list is being written; the list takes no other change until it is.
+    keys_saving: bool,
+    signed: Option<Result<String, String>>,
+    verified: Option<Result<JwtVerification, String>>,
+}
+
+/// The workspace's JWT key list (`.penta-vault-jwt-keys.json`, through `WorkspaceRoot`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Keys {
+    Idle,
+    Loading,
+    Loaded(Vec<JwtKey>),
+    Failed(String),
+}
+
+impl Keys {
+    fn list(&self) -> &[JwtKey] {
+        match self {
+            Keys::Loaded(keys) => keys,
+            _ => &[],
+        }
+    }
 }
 
 impl Default for State {
@@ -232,6 +367,16 @@ impl Default for State {
             attack_raw: String::new(),
             attack_busy: false,
             attack_report: None,
+            keys: Keys::Idle,
+            sign_header: r#"{"alg":"HS256","typ":"JWT"}"#.to_string(),
+            sign_payload: r#"{"sub":"user-101","role":"auditor"}"#.to_string(),
+            key_choice: None,
+            pasted_key: String::new(),
+            new_key_name: String::new(),
+            new_key_material: String::new(),
+            keys_saving: false,
+            signed: None,
+            verified: None,
         }
     }
 }
@@ -262,6 +407,14 @@ impl State {
 
     fn recompute_jwt(&mut self) {
         self.jwt_result = inspect_jwt(&self.jwt_input);
+        self.verified = None;
+    }
+
+    /// The key material signing and verifying use.
+    fn chosen_key(&self) -> &str {
+        self.key_choice
+            .and_then(|i| self.keys.list().get(i))
+            .map_or(self.pasted_key.as_str(), |k| k.material.as_str())
     }
 
     fn effective_output_view(&self) -> ByteView {
@@ -288,7 +441,130 @@ impl State {
     }
 }
 
-pub fn opened(_app: &mut App, _act: &mut Act) {}
+/// Runs when the pane becomes active: the first time, read the workspace's JWT keys.
+pub fn opened(app: &mut App, _act: &mut Act) {
+    if app.decoder.keys == Keys::Idle {
+        load_keys(app);
+    }
+}
+
+fn workspace_dir(app: &App) -> Option<std::path::PathBuf> {
+    app.host.as_ref().map(|h| h.workspace_dir.clone())
+}
+
+fn load_keys(app: &mut App) {
+    let Some(dir) = workspace_dir(app) else {
+        return;
+    };
+    app.decoder.keys = Keys::Loading;
+    let read = async move {
+        tokio::task::spawn_blocking(move || {
+            let root = penta_policy::WorkspaceRoot::open(&dir).map_err(|e| e.to_string())?;
+            load_jwt_keys(&root)
+        })
+        .await
+    };
+    app.spawn(read, |app, _, result| {
+        app.decoder.keys = match result.map_err(|e| e.to_string()).and_then(|r| r) {
+            Ok(keys) => Keys::Loaded(keys),
+            Err(e) => Keys::Failed(e),
+        };
+    });
+}
+
+/// Write `keys` as the workspace's key list, then show it.
+/// Write `keys`; once written they are the list and `choose` moves the chosen key to match.
+fn store_keys(
+    app: &mut App,
+    keys: Vec<JwtKey>,
+    choose: impl FnOnce(Option<usize>) -> Option<usize> + Send + 'static,
+) {
+    let Some(dir) = workspace_dir(app) else {
+        return;
+    };
+    app.decoder.keys_saving = true;
+    let shown = keys.clone();
+    let write = async move {
+        tokio::task::spawn_blocking(move || {
+            let root = penta_policy::WorkspaceRoot::open(&dir).map_err(|e| e.to_string())?;
+            save_jwt_keys(&root, &keys)
+        })
+        .await
+    };
+    app.spawn(write, move |app, _, result| {
+        app.decoder.keys_saving = false;
+        match result.map_err(|e| e.to_string()).and_then(|r| r) {
+            Ok(()) => {
+                let d = &mut app.decoder;
+                d.key_choice = choose(d.key_choice).filter(|&i| i < shown.len());
+                d.keys = Keys::Loaded(shown);
+            }
+            Err(e) => app.toast(Tone::Danger, e),
+        }
+    });
+}
+
+impl State {
+    /// The key list a change starts from: only a loaded list with no save running, so a list
+    /// still loading (or that failed to) is never written over.
+    fn editable_keys(&self) -> Option<Vec<JwtKey>> {
+        match &self.keys {
+            Keys::Loaded(keys) if !self.keys_saving => Some(keys.clone()),
+            _ => None,
+        }
+    }
+
+    /// The list with the New key fields' key added (one of the same name replaced), and its
+    /// index; the fields are emptied. `None` when the list cannot change or the fields are empty.
+    fn with_new_key(&mut self) -> Option<(Vec<JwtKey>, usize)> {
+        let name = self.new_key_name.trim().to_string();
+        let material = self.new_key_material.trim().to_string();
+        if name.is_empty() || material.is_empty() {
+            return None;
+        }
+        let mut keys = self.editable_keys()?;
+        keys.retain(|k| k.name != name);
+        keys.push(JwtKey { name, material });
+        self.new_key_name.clear();
+        self.new_key_material.clear();
+        let at = keys.len() - 1;
+        Some((keys, at))
+    }
+}
+
+/// Where the chosen key is once the key at `removed` is gone.
+fn choice_after_removal(choice: Option<usize>, removed: usize) -> Option<usize> {
+    match choice {
+        Some(i) if i == removed => None,
+        Some(i) if i > removed => Some(i - 1),
+        other => other,
+    }
+}
+
+fn add_key(app: &mut App) {
+    if let Some((keys, at)) = app.decoder.with_new_key() {
+        store_keys(app, keys, move |_| Some(at));
+    }
+}
+
+fn remove_key(app: &mut App, index: usize) {
+    let Some(mut keys) = app.decoder.editable_keys() else {
+        return;
+    };
+    if index >= keys.len() {
+        return;
+    }
+    keys.remove(index);
+    store_keys(app, keys, move |choice| choice_after_removal(choice, index));
+}
+
+fn sign_token(d: &mut State) {
+    d.signed = Some(jwt_sign(&d.sign_header, &d.sign_payload, d.chosen_key()));
+}
+
+fn verify_token(d: &mut State) {
+    d.verified = Some(jwt_verify(&d.jwt_input, d.chosen_key()));
+}
 
 // ---- Pure helpers -------------------------------------------------------------------------
 
@@ -348,6 +624,8 @@ const OUTPUT_MAX_H: f32 = 240.0;
 /// A step row: the room its number takes, and the widest its operation select grows.
 const STEP_NUM_W: f32 = 24.0;
 const STEP_OP_MAX_W: f32 = 240.0;
+/// A step field (HMAC secret, AES key or IV).
+const STEP_FIELD_W: f32 = 160.0;
 /// A single-line field at the end of a form row.
 const FIELD_W: f32 = 260.0;
 
@@ -573,25 +851,45 @@ fn move_step(d: &mut State, index: usize, up: bool) {
     }
 }
 
-/// Step `index` runs the operation `STEP_SPECS[op]`; an HMAC step keeps its secret.
+/// Step `index` runs the operation `STEP_SPECS[op]`; an HMAC step keeps its secret and an
+/// AES step its key, IV and padding.
 fn set_step_op(d: &mut State, index: usize, op: usize) {
     let Some(&(kind, _)) = STEP_SPECS.get(op) else {
         return;
     };
     d.open = None;
     if let Some(step) = d.steps.get_mut(index) {
-        let secret = match step {
-            DecoderStep::HmacSha256 { secret } => std::mem::take(secret),
-            _ => String::new(),
-        };
-        *step = kind.to_step(&secret);
+        let fields = StepFields::take(step);
+        *step = kind.to_step(fields);
         d.recompute_pipeline();
     }
 }
 
-fn set_step_secret(d: &mut State, index: usize, value: String) {
-    if let Some(DecoderStep::HmacSha256 { secret }) = d.steps.get_mut(index) {
-        *secret = value;
+/// Which field of a step an edit is for.
+#[derive(Debug, Clone, Copy)]
+enum Field {
+    Secret,
+    Key,
+    Iv,
+}
+
+fn set_step_field(d: &mut State, index: usize, field: Field, value: String) {
+    let slot = match (d.steps.get_mut(index), field) {
+        (
+            Some(DecoderStep::HmacSha256 { secret } | DecoderStep::Hmac { secret, .. }),
+            Field::Secret,
+        ) => secret,
+        (Some(DecoderStep::Aes { key_hex, .. }), Field::Key) => key_hex,
+        (Some(DecoderStep::Aes { iv_hex, .. }), Field::Iv) => iv_hex,
+        _ => return,
+    };
+    *slot = value;
+    d.recompute_pipeline();
+}
+
+fn toggle_step_padding(d: &mut State, index: usize) {
+    if let Some(DecoderStep::Aes { padding, .. }) = d.steps.get_mut(index) {
+        *padding = !*padding;
         d.recompute_pipeline();
     }
 }
@@ -1143,19 +1441,50 @@ fn step_row(app: &App, idx: usize, step: &DecoderStep, cx: &Cx) -> El<App> {
                 .shrink(0.0),
         )
         .child(op);
-    if let DecoderStep::HmacSha256 { secret } = step {
-        line = line.child(
-            ui::field(
-                cx,
-                &format!("decoder-step-secret-{idx}"),
-                "HMAC secret",
-                secret.clone(),
-            )
-            .placeholder("HMAC secret")
-            .on_change(move |s: &mut App, _, v| set_step_secret(&mut s.decoder, idx, v))
-            .build(cx)
-            .w(160.0),
-        );
+    let field = |key: &str, label: &str, value: &str, which: Field| {
+        ui::field(
+            cx,
+            &format!("decoder-step-{key}-{idx}"),
+            label,
+            value.to_string(),
+        )
+        .placeholder(label)
+        .on_change(move |s: &mut App, _, v| set_step_field(&mut s.decoder, idx, which, v))
+        .build(cx)
+        .w(STEP_FIELD_W)
+    };
+    match step {
+        DecoderStep::HmacSha256 { secret } | DecoderStep::Hmac { secret, .. } => {
+            line = line.child(field("secret", "HMAC secret", secret, Field::Secret));
+        }
+        DecoderStep::Aes {
+            mode,
+            key_hex,
+            iv_hex,
+            padding,
+            ..
+        } => {
+            line = line.child(field("key", "Key (hex)", key_hex, Field::Key));
+            if *mode != AesMode::Ecb {
+                let label = if *mode == AesMode::Gcm {
+                    "Nonce, 12 bytes (hex)"
+                } else {
+                    "IV, 16 bytes (hex)"
+                };
+                line = line.child(field("iv", label, iv_hex, Field::Iv));
+            }
+            if *mode != AesMode::Gcm {
+                line = line.child(
+                    Checkbox::new(format!("decoder-step-padding-{idx}"), "PKCS#7 padding")
+                        .state(*padding)
+                        .on_change(move |s: &mut App, _, _| {
+                            toggle_step_padding(&mut s.decoder, idx);
+                        })
+                        .build(cx),
+                );
+            }
+        }
+        _ => {}
     }
     line = line.child(el().grow(1.0));
     if let Some(st) = traced {
@@ -1305,6 +1634,7 @@ fn jwt_view(app: &App, size: Size, cx: &Cx) -> El<App> {
             .child(form::sections(
                 "decoder-jwt-sections",
                 [
+                    jwt_sign_section(app, size, cx),
                     jwt_forge_section(app, size, cx),
                     jwt_attack_section(app, size, cx),
                 ],
@@ -1447,6 +1777,297 @@ fn sentence(word: &str) -> String {
             .chain(c.flat_map(char::to_lowercase))
             .collect()
     })
+}
+
+/// Sign a header and claims, or verify the token above, with a key from the workspace's list
+/// (or one pasted here); the list is kept in the workspace and its keys are never shown in
+/// messages.
+fn jwt_sign_section(app: &App, size: Size, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let d = &app.decoder;
+    let well = |key: &str, label: &str, value: &str, ph: &str, set: fn(&mut State, String)| {
+        ui::text_area(key, label, value)
+            .placeholder(ph)
+            .mono()
+            .height(64.0)
+            .on_change(move |s: &mut App, _, v: String| set(&mut s.decoder, v))
+            .build(cx)
+    };
+    let keys = d.keys.list();
+    let mut choices: Vec<String> = keys.iter().map(|k| k.name.clone()).collect();
+    choices.push("Pasted key".to_string());
+    let chosen = d
+        .key_choice
+        .filter(|&i| i < keys.len())
+        .unwrap_or(keys.len());
+    let key_select = ui::select("decoder-jwt-key", "Signing key")
+        .options(choices.iter().map(String::as_str))
+        .selected(Some(chosen))
+        .open(d.open == Some(Open::JwtKey))
+        .on_open(opener(Open::JwtKey))
+        .on_choose(|s: &mut App, i| {
+            let d = &mut s.decoder;
+            d.open = None;
+            d.key_choice = (i < d.keys.list().len()).then_some(i);
+        })
+        .max_w(FIELD_W)
+        .build(cx);
+    let key_empty = d.chosen_key().trim().is_empty();
+    let mut rows = vec![
+        form::stacked(
+            cx,
+            "decoder-jwt-sign-header-row",
+            "Header",
+            "JSON. Its alg picks the algorithm: HS256, HS384, HS512, RS256 or ES256.",
+            well(
+                "decoder-jwt-sign-header",
+                "JWT header to sign",
+                &d.sign_header,
+                r#"{"alg":"HS256"}"#,
+                |d, v| d.sign_header = v,
+            ),
+        ),
+        form::stacked(
+            cx,
+            "decoder-jwt-sign-payload-row",
+            "Claims",
+            "JSON, signed as typed.",
+            well(
+                "decoder-jwt-sign-payload",
+                "JWT claims to sign",
+                &d.sign_payload,
+                r#"{"sub":"user-101"}"#,
+                |d, v| d.sign_payload = v,
+            ),
+        ),
+        form::row(
+            cx,
+            "decoder-jwt-key-row",
+            size,
+            "Key",
+            "An HMAC secret, or an RSA or P-256 key as PEM or JWK. Verifying takes a public key too.",
+            key_select,
+        ),
+    ];
+    if d.key_choice.is_none() {
+        rows.push(form::stacked(
+            cx,
+            "decoder-jwt-pasted-key-row",
+            "Pasted key",
+            "Used for this session only; add it to the list to keep it.",
+            well(
+                "decoder-jwt-pasted-key",
+                "Pasted JWT key",
+                &d.pasted_key,
+                "-----BEGIN PRIVATE KEY-----",
+                |d, v| d.pasted_key = v,
+            ),
+        ));
+    }
+    rows.push(form::row(
+        cx,
+        "decoder-jwt-sign-actions-row",
+        size,
+        "Sign or verify",
+        "Verify checks the token in the Token field above.",
+        ui::controls(
+            cx,
+            [
+                ui::button(cx, "decoder-jwt-sign-btn", "Sign", Kind::Quiet)
+                    .disabled(key_empty)
+                    .on_press(|s: &mut App, _| sign_token(&mut s.decoder))
+                    .build(cx),
+                ui::button(cx, "decoder-jwt-verify-btn", "Verify", Kind::Quiet)
+                    .disabled(key_empty || strip_bearer(&d.jwt_input).is_empty())
+                    .on_press(|s: &mut App, _| verify_token(&mut s.decoder))
+                    .build(cx),
+            ],
+        ),
+    ));
+    match &d.verified {
+        Some(Ok(v)) => rows.push(
+            Banner::callout(
+                "decoder-jwt-verified",
+                if v.valid { Tone::Success } else { Tone::Danger },
+                if v.valid {
+                    format!("The {} signature is valid for this key.", v.algorithm)
+                } else {
+                    format!("The {} signature does not match this key.", v.algorithm)
+                },
+            )
+            .title(if v.valid {
+                "Signature valid"
+            } else {
+                "Signature invalid"
+            })
+            .build(cx),
+        ),
+        Some(Err(e)) => rows.push(
+            Banner::callout("decoder-jwt-verified", Tone::Danger, e.clone())
+                .title("Could not verify")
+                .build(cx),
+        ),
+        None => {}
+    }
+    match &d.signed {
+        Some(Ok(token)) => {
+            let (copy_tok, load_tok) = (token.clone(), token.clone());
+            rows.push(
+                col()
+                    .key("decoder-jwt-signed")
+                    .w_full()
+                    .pad_xy(0.0, tk.block)
+                    .gap(tk.gap)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(tk.gap)
+                            .align(Align::Center)
+                            .child(ui::text::body_strong(t, "Signed token").w(0.0).grow(1.0))
+                            .child(
+                                ui::button(cx, "decoder-jwt-signed-load", "Inspect", Kind::Ghost)
+                                    .on_press(move |s: &mut App, _| set_jwt_input(s, &load_tok))
+                                    .build(cx),
+                            )
+                            .child(
+                                ui::icon_button(
+                                    cx,
+                                    "decoder-jwt-signed-copy",
+                                    "Copy signed token",
+                                    Builtin::Copy,
+                                )
+                                .on_press(move |s: &mut App, act| {
+                                    act.copy(copy_tok.clone());
+                                    s.toast(Tone::Neutral, "Copied signed JWT.");
+                                })
+                                .build(cx)
+                                .tooltip("Copy token"),
+                            ),
+                    )
+                    .child(
+                        ui::code_view(
+                            "decoder-jwt-signed-token",
+                            token.clone(),
+                            ui::text_version(token),
+                        )
+                        .max_height(96.0)
+                        .build(cx),
+                    ),
+            );
+        }
+        Some(Err(e)) => rows.push(
+            Banner::callout("decoder-jwt-sign-error", Tone::Danger, e.clone())
+                .title("Could not sign")
+                .build(cx),
+        ),
+        None => {}
+    }
+    rows.push(jwt_keys_list(app, size, cx));
+    form::section(
+        cx,
+        "decoder-jwt-sign-section",
+        "Sign and verify",
+        Some("HS256, HS384, HS512, RS256 and ES256."),
+        rows,
+    )
+}
+
+/// The workspace's key list: loading, failed, empty, or the keys by name; and the add form.
+fn jwt_keys_list(app: &App, size: Size, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let d = &app.decoder;
+    let mut list = col()
+        .key("decoder-jwt-keys")
+        .w_full()
+        .gap(tk.gap)
+        .pad_xy(0.0, tk.block);
+    list = match &d.keys {
+        Keys::Idle | Keys::Loading => list.child(
+            ui::text::label(t, "Reading the workspace's keys…")
+                .key("decoder-jwt-keys-loading")
+                .color(t.colors.text_muted),
+        ),
+        Keys::Failed(e) => list.child(
+            Banner::callout("decoder-jwt-keys-error", Tone::Danger, e.clone())
+                .title("Could not read the key list")
+                .build(cx),
+        ),
+        Keys::Loaded(keys) if keys.is_empty() => list.child(
+            ui::text::label(
+                t,
+                "No saved keys. Add one below to keep it in this workspace.",
+            )
+            .key("decoder-jwt-keys-empty")
+            .color(t.colors.text_muted),
+        ),
+        Keys::Loaded(keys) => keys.iter().enumerate().fold(list, |list, (i, key)| {
+            list.child(
+                row()
+                    .key(format!("decoder-jwt-key-{i}"))
+                    .w_full()
+                    .h(tk.control_h)
+                    .gap(tk.gap)
+                    .align(Align::Center)
+                    .child(ui::text::label(t, key.name.clone()).w(0.0).grow(1.0))
+                    .child(
+                        ui::icon_button(
+                            cx,
+                            &format!("decoder-jwt-key-remove-{i}"),
+                            &format!("Remove key {}", key.name),
+                            Builtin::Close,
+                        )
+                        .disabled(d.keys_saving)
+                        .on_press(move |s: &mut App, _| remove_key(s, i))
+                        .build(cx)
+                        .tooltip("Remove key"),
+                    ),
+            )
+        }),
+    };
+    let can_add = matches!(d.keys, Keys::Loaded(_))
+        && !d.keys_saving
+        && !d.new_key_name.trim().is_empty()
+        && !d.new_key_material.trim().is_empty();
+    list.child(form::row(
+        cx,
+        "decoder-jwt-key-name-row",
+        size,
+        "New key",
+        "A name, then the secret or key below. A key of the same name is replaced.",
+        ui::controls(
+            cx,
+            [
+                ui::field(
+                    cx,
+                    "decoder-jwt-key-name",
+                    "Key name",
+                    d.new_key_name.clone(),
+                )
+                .placeholder("Staging HS256")
+                .on_change(|s: &mut App, _, v| s.decoder.new_key_name = v)
+                .build(cx)
+                .w(160.0),
+                ui::button(cx, "decoder-jwt-key-add", "Add key", Kind::Quiet)
+                    .disabled(!can_add)
+                    .on_press(|s: &mut App, _| add_key(s))
+                    .build(cx),
+            ],
+        ),
+    ))
+    .child(
+        ui::text_area(
+            "decoder-jwt-key-material",
+            "New key material",
+            &d.new_key_material,
+        )
+        .placeholder("Secret, PEM or JWK")
+        .mono()
+        .height(64.0)
+        .on_change(|s: &mut App, _, v: String| s.decoder.new_key_material = v)
+        .build(cx),
+    )
 }
 
 fn jwt_forge_section(app: &App, size: Size, cx: &Cx) -> El<App> {
@@ -1943,6 +2564,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_key_list_changes_only_when_loaded_and_not_saving() {
+        let key = |n: &str| JwtKey {
+            name: n.into(),
+            material: "s".into(),
+        };
+        let mut d = State {
+            new_key_name: "new".into(),
+            new_key_material: "secret".into(),
+            ..State::default()
+        };
+        for keys in [Keys::Idle, Keys::Loading, Keys::Failed("unreadable".into())] {
+            d.keys = keys;
+            assert!(d.with_new_key().is_none());
+            assert_eq!(d.new_key_name, "new", "the typed key is kept");
+        }
+        d.keys = Keys::Loaded(vec![key("a"), key("new")]);
+        d.keys_saving = true;
+        assert!(d.with_new_key().is_none());
+        assert!(d.editable_keys().is_none());
+        d.keys_saving = false;
+        let (keys, at) = d.with_new_key().unwrap_or_default();
+        assert_eq!(
+            keys.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
+            ["a", "new"]
+        );
+        assert_eq!(at, 1);
+        assert!(d.new_key_name.is_empty());
+        assert_eq!(
+            d.key_choice, None,
+            "the choice moves only once the save succeeds"
+        );
+
+        assert_eq!(choice_after_removal(Some(2), 0), Some(1));
+        assert_eq!(choice_after_removal(Some(0), 0), None);
+        assert_eq!(choice_after_removal(Some(0), 1), Some(0));
+    }
+
+    #[test]
     fn pipeline_transforms_chain_and_round_trip() {
         let input = b"hello world & <test>";
         let encoded = run_decoder_pipeline(
@@ -2028,8 +2687,26 @@ mod tests {
         // Empty input passes through every step without error, except the decompressors, for
         // which empty input is no stream and must say so.
         for (kind, _) in STEP_SPECS {
-            let res = one(b"", kind.to_step("k"));
-            let decompress = matches!(kind, StepKind::GzipDecompress | StepKind::DeflateDecompress);
+            let iv = if matches!(kind, StepKind::Aes(AesMode::Gcm, _)) {
+                "00".repeat(12)
+            } else {
+                "00".repeat(16)
+            };
+            let fields = StepFields {
+                secret: "k".into(),
+                key_hex: "00".repeat(16),
+                iv_hex: iv,
+                padding: true,
+            };
+            let res = one(b"", kind.to_step(fields));
+            // Decrypting nothing has no padding block (ECB, CBC) or tag (GCM) to check.
+            let decompress = matches!(
+                kind,
+                StepKind::GzipDecompress
+                    | StepKind::DeflateDecompress
+                    | StepKind::BrotliDecompress
+                    | StepKind::Aes(_, false)
+            );
             assert_eq!(
                 res.steps[0].error.is_some(),
                 decompress,
@@ -2178,7 +2855,7 @@ mod tests {
 
         let hmac = StepKind::HmacSha256.index();
         set_step_op(&mut d, 0, hmac);
-        set_step_secret(&mut d, 0, "k".to_string());
+        set_step_field(&mut d, 0, Field::Secret, "k".to_string());
         set_step_op(&mut d, 0, hmac);
         assert_eq!(
             d.steps[0],
@@ -2187,6 +2864,40 @@ mod tests {
             }
         );
         assert_eq!(StepKind::of(&d.steps[1]), StepKind::UrlEncode);
+        // HMAC-SHA512 keeps the secret; AES keeps its key, IV and padding across modes.
+        set_step_op(&mut d, 0, StepKind::Hmac(HmacAlgorithm::Sha512).index());
+        assert_eq!(
+            d.steps[0],
+            DecoderStep::Hmac {
+                algorithm: HmacAlgorithm::Sha512,
+                secret: "k".to_string()
+            }
+        );
+        set_step_op(&mut d, 0, StepKind::Aes(AesMode::Cbc, true).index());
+        set_step_field(
+            &mut d,
+            0,
+            Field::Key,
+            "2b7e151628aed2a6abf7158809cf4f3c".into(),
+        );
+        set_step_field(
+            &mut d,
+            0,
+            Field::Iv,
+            "000102030405060708090a0b0c0d0e0f".into(),
+        );
+        toggle_step_padding(&mut d, 0);
+        set_step_op(&mut d, 0, StepKind::Aes(AesMode::Cbc, false).index());
+        assert_eq!(
+            d.steps[0],
+            DecoderStep::Aes {
+                mode: AesMode::Cbc,
+                encrypt: false,
+                key_hex: "2b7e151628aed2a6abf7158809cf4f3c".into(),
+                iv_hex: "000102030405060708090a0b0c0d0e0f".into(),
+                padding: false,
+            }
+        );
     }
 
     #[test]

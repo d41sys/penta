@@ -210,6 +210,261 @@ pub fn save_playbook_skill(
     })
 }
 
+/// Most files, total bytes, bytes per file and directory depth of an installed skill folder.
+pub const MAX_SKILL_FILES: usize = 512;
+pub const MAX_SKILL_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_SKILL_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_SKILL_DEPTH: usize = 8;
+/// File extensions a skill folder may carry (documents, data and helper scripts).
+pub const SKILL_FILE_EXTENSIONS: &[&str] = &[
+    "md", "txt", "json", "yml", "yaml", "toml", "csv", "js", "cjs", "mjs", "py",
+];
+
+/// What [`install_skill_folder`] copied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledSkillFolder {
+    pub id: String,
+    pub files: usize,
+    pub bytes: u64,
+    /// Files left out because their extension is not allowed or they are hidden.
+    pub skipped: Vec<String>,
+}
+
+fn allowed_skill_file(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    !name.starts_with('.')
+        && name.rsplit_once('.').is_some_and(|(_, ext)| {
+            SKILL_FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+        })
+}
+
+fn safe_rel_component(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part.len() <= 128
+        && !part
+            .chars()
+            .any(|c| c.is_control() || c == '\\' || c == ':')
+}
+
+/// Copy a whole skill folder (its `SKILL.md` and companion files) into
+/// `<workspace>/skills/<id>/` through [`WorkspaceRoot`], replacing an earlier copy.
+///
+/// Refused: a symlink anywhere, more than [`MAX_SKILL_FILES`] files or
+/// [`MAX_SKILL_TOTAL_BYTES`] bytes, a file over [`MAX_SKILL_FILE_BYTES`], deeper than
+/// [`MAX_SKILL_DEPTH`], or no `SKILL.md`. Hidden files and other extensions are skipped.
+pub fn install_skill_folder(
+    workspace_dir: &Path,
+    id: &str,
+    source_dir: &Path,
+) -> Result<InstalledSkillFolder, String> {
+    if !is_safe_skill_id(id) {
+        return Err(format!("'{id}' is not a valid skill id"));
+    }
+    if is_builtin_skill_id(id) {
+        return Err(format!(
+            "'{id}' is a built-in playbook; an installed skill cannot replace it"
+        ));
+    }
+    let meta = std::fs::symlink_metadata(source_dir).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("the skill folder must be a directory, not a symlink".to_string());
+    }
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut skipped = Vec::new();
+    let mut total: u64 = 0;
+    let mut stack = vec![(source_dir.to_path_buf(), String::new(), 0usize)];
+    while let Some((dir, rel_dir, depth)) = stack.pop() {
+        if depth > MAX_SKILL_DEPTH {
+            return Err(format!(
+                "the skill folder is deeper than {MAX_SKILL_DEPTH} levels"
+            ));
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            let Ok(name) = entry.file_name().into_string() else {
+                return Err("the skill folder has a file name that is not UTF-8".to_string());
+            };
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            if !safe_rel_component(&name) {
+                return Err(format!("unsafe file name in the skill folder: {rel:?}"));
+            }
+            let m = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+            if m.file_type().is_symlink() {
+                return Err(format!("the skill folder contains a symlink: {rel}"));
+            }
+            if m.is_dir() {
+                if name.starts_with('.') {
+                    skipped.push(rel);
+                } else {
+                    stack.push((entry.path(), rel, depth + 1));
+                }
+                continue;
+            }
+            if !m.is_file() || !allowed_skill_file(&rel) {
+                skipped.push(rel);
+                continue;
+            }
+            if m.len() > MAX_SKILL_FILE_BYTES {
+                return Err(format!(
+                    "{rel} is larger than {} KiB",
+                    MAX_SKILL_FILE_BYTES / 1024
+                ));
+            }
+            total += m.len();
+            if total > MAX_SKILL_TOTAL_BYTES {
+                return Err(format!(
+                    "the skill folder is larger than {} MiB",
+                    MAX_SKILL_TOTAL_BYTES / (1024 * 1024)
+                ));
+            }
+            files.push((rel, entry.path()));
+            if files.len() > MAX_SKILL_FILES {
+                return Err(format!(
+                    "the skill folder has more than {MAX_SKILL_FILES} files"
+                ));
+            }
+        }
+    }
+    if !files.iter().any(|(rel, _)| rel == "SKILL.md") {
+        return Err("the skill folder has no SKILL.md".to_string());
+    }
+
+    let root = WorkspaceRoot::open(workspace_dir).map_err(|e| e.to_string())?;
+    let canon_ws = std::fs::canonicalize(workspace_dir).map_err(|e| e.to_string())?;
+    let staging_rel = format!("skills/.incoming-{id}");
+    let staging = canon_ws.join(&staging_rel);
+    if std::fs::symlink_metadata(&staging).is_ok() {
+        remove_confined_dir(&canon_ws, &staging)?;
+    }
+    for (rel, path) in &files {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_SKILL_FILE_BYTES {
+            return Err(format!("{rel} grew while it was copied"));
+        }
+        root.write_bytes(format!("{staging_rel}/{rel}"), &bytes)
+            .map_err(|e| e.to_string())?;
+    }
+    let target = canon_ws.join("skills").join(id);
+    if std::fs::symlink_metadata(&target).is_ok() {
+        remove_confined_dir(&canon_ws, &target)?;
+    }
+    std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
+    Ok(InstalledSkillFolder {
+        id: id.to_string(),
+        files: files.len(),
+        bytes: total,
+        skipped,
+    })
+}
+
+/// Remove `dir` when it is a real directory inside `canon_ws/skills` (never a symlink).
+fn remove_confined_dir(canon_ws: &Path, dir: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{} is a symlink", dir.display()));
+    }
+    let canon = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    if !canon.starts_with(canon_ws.join("skills")) || canon == canon_ws.join("skills") {
+        return Err("refusing to remove a directory outside skills/".to_string());
+    }
+    std::fs::remove_dir_all(&canon).map_err(|e| e.to_string())
+}
+
+/// Checked path of `skills/<id>/<rel>`: no `..`, no symlink on the way, allowed extension.
+fn skill_companion_path(workspace_dir: &Path, id: &str, rel: &str) -> Result<String, String> {
+    if !is_safe_skill_id(id) {
+        return Err(format!("'{id}' is not a valid skill id"));
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() > MAX_SKILL_DEPTH + 1 || !parts.iter().all(|p| safe_rel_component(p)) {
+        return Err(format!("'{rel}' is not a file inside the skill"));
+    }
+    if !allowed_skill_file(rel) {
+        return Err(format!("'{rel}' is not a skill document or script"));
+    }
+    let mut cur = workspace_dir.join("skills").join(id);
+    for part in std::iter::once("").chain(parts.iter().copied()) {
+        if !part.is_empty() {
+            cur.push(part);
+        }
+        let meta = std::fs::symlink_metadata(&cur).map_err(|_| format!("'{rel}' was not found"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("'{rel}' goes through a symlink"));
+        }
+    }
+    Ok(format!("skills/{id}/{rel}"))
+}
+
+/// Read one companion file of an installed skill (referenced from its `SKILL.md`), on demand.
+pub fn read_skill_companion(workspace_dir: &Path, id: &str, rel: &str) -> Result<String, String> {
+    let path = skill_companion_path(workspace_dir, id, rel)?;
+    let meta = std::fs::symlink_metadata(workspace_dir.join(&path)).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > MAX_SKILL_FILE_BYTES {
+        return Err(format!("'{rel}' is not a file of at most 1 MiB"));
+    }
+    let root = WorkspaceRoot::open(workspace_dir).map_err(|e| e.to_string())?;
+    root.read_to_string(&path).map_err(|e| e.to_string())
+}
+
+/// Relative paths of every allowed file in an installed skill, sorted.
+#[must_use]
+pub fn list_skill_files(workspace_dir: &Path, id: &str) -> Vec<String> {
+    if !is_safe_skill_id(id) {
+        return Vec::new();
+    }
+    let base = workspace_dir.join("skills").join(id);
+    if std::fs::symlink_metadata(&base).map_or(true, |m| m.file_type().is_symlink() || !m.is_dir())
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(base, String::new(), 0usize)];
+    while let Some((dir, rel_dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            let Ok(m) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if m.file_type().is_symlink() {
+                continue;
+            }
+            if m.is_dir() && depth < MAX_SKILL_DEPTH && !name.starts_with('.') {
+                stack.push((entry.path(), rel, depth + 1));
+            } else if m.is_file() && allowed_skill_file(&rel) && out.len() < MAX_SKILL_FILES {
+                out.push(rel);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Whether `id` names a built-in playbook.
+#[must_use]
+pub fn is_builtin_skill_id(id: &str) -> bool {
+    BUILTIN_SKILLS.iter().any(|(b, ..)| *b == id)
+}
+
 fn is_safe_skill_id(id: &str) -> bool {
     (2..=48).contains(&id.len())
         && id
@@ -223,6 +478,107 @@ fn is_safe_skill_id(id: &str) -> bool {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn skill_source(label: &str) -> std::io::Result<std::path::PathBuf> {
+        let src = unique_temp_dir(label);
+        std::fs::create_dir_all(src.join("unit-review"))?;
+        std::fs::write(src.join("SKILL.md"), "# Audit\nSee unit-review/plan.md\n")?;
+        std::fs::write(src.join("unit-review/plan.md"), "plan")?;
+        std::fs::write(src.join("advise.cjs"), "console.log(1)")?;
+        std::fs::write(src.join("logo.png"), [0u8, 1, 2])?;
+        std::fs::write(src.join(".env"), "SECRET=1")?;
+        Ok(src)
+    }
+
+    #[test]
+    fn skill_folder_is_copied_whole_with_companions_read_on_demand()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ws = unique_temp_dir("folder-ws");
+        std::fs::create_dir_all(&ws)?;
+        let src = skill_source("folder-src")?;
+        let done = install_skill_folder(&ws, "security-audit", &src)?;
+        assert_eq!(done.files, 3);
+        assert!(done.skipped.contains(&"logo.png".to_string()));
+        assert!(done.skipped.contains(&".env".to_string()));
+        assert_eq!(
+            list_skill_files(&ws, "security-audit"),
+            vec!["SKILL.md", "advise.cjs", "unit-review/plan.md"]
+        );
+        assert_eq!(
+            read_skill_companion(&ws, "security-audit", "unit-review/plan.md")?,
+            "plan"
+        );
+        assert!(
+            list_playbook_skills(Some(&ws))
+                .iter()
+                .any(|s| s.id == "security-audit")
+        );
+        // A second install replaces the first, leaving no staging directory behind.
+        std::fs::remove_file(src.join("advise.cjs"))?;
+        install_skill_folder(&ws, "security-audit", &src)?;
+        assert!(!ws.join("skills/security-audit/advise.cjs").exists());
+        assert!(!ws.join("skills/.incoming-security-audit").exists());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&src);
+        Ok(())
+    }
+
+    #[test]
+    fn hostile_skill_folders_and_paths_are_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let ws = unique_temp_dir("hostile-ws");
+        std::fs::create_dir_all(&ws)?;
+        let src = skill_source("hostile-src")?;
+        install_skill_folder(&ws, "audit", &src)?;
+        for rel in [
+            "../../etc/passwd",
+            "unit-review/../SKILL.md",
+            "/etc/hosts",
+            "a\nb.md",
+            "logo.png",
+            "",
+        ] {
+            assert!(
+                read_skill_companion(&ws, "audit", rel).is_err(),
+                "{rel:?} must be refused"
+            );
+        }
+        assert!(read_skill_companion(&ws, "../x", "SKILL.md").is_err());
+        assert!(install_skill_folder(&ws, "../escape", &src).is_err());
+        // A repository cannot claim a built-in playbook's id.
+        let builtin = BUILTIN_SKILLS[0].0;
+        assert!(install_skill_folder(&ws, builtin, &src).is_err_and(|e| e.contains("built-in")));
+        assert!(!ws.join("skills").join(builtin).exists());
+
+        let big = skill_source("hostile-big")?;
+        std::fs::write(
+            big.join("huge.md"),
+            vec![b'a'; MAX_SKILL_FILE_BYTES as usize + 1],
+        )?;
+        assert!(install_skill_folder(&ws, "big", &big).is_err_and(|e| e.contains("larger")));
+
+        let none = unique_temp_dir("hostile-none");
+        std::fs::create_dir_all(&none)?;
+        std::fs::write(none.join("README.md"), "x")?;
+        assert!(install_skill_folder(&ws, "none", &none).is_err_and(|e| e.contains("SKILL.md")));
+
+        #[cfg(unix)]
+        {
+            let linked = skill_source("hostile-link")?;
+            std::os::unix::fs::symlink("/etc/hosts", linked.join("hosts.md"))?;
+            assert!(
+                install_skill_folder(&ws, "linked", &linked).is_err_and(|e| e.contains("symlink"))
+            );
+            assert!(!ws.join("skills/linked").exists());
+            // A symlink planted inside an installed skill is not followed.
+            std::os::unix::fs::symlink("/etc/hosts", ws.join("skills/audit/hosts.md"))?;
+            assert!(read_skill_companion(&ws, "audit", "hosts.md").is_err());
+            let _ = std::fs::remove_dir_all(&linked);
+        }
+        for d in [&ws, &src, &big, &none] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        Ok(())
+    }
 
     fn unique_temp_dir(label: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()

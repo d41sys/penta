@@ -147,10 +147,21 @@ impl Entry {
         self
     }
 
-    fn matches(&self, needle: &str) -> bool {
-        needle.is_empty()
-            || self.title.to_lowercase().contains(needle)
-            || self.keywords.iter().any(|k| k.contains(needle))
+    /// How well `needle` (lowercase) names this row, best first; `None` when it does not.
+    /// A title match outranks a keyword match, so typing a pane's name picks that pane.
+    fn rank(&self, needle: &str) -> Option<u8> {
+        let title = self.title.to_lowercase();
+        if needle.is_empty() || title == needle {
+            Some(0)
+        } else if title.starts_with(needle) {
+            Some(1)
+        } else if title.contains(needle) {
+            Some(2)
+        } else if self.keywords.iter().any(|k| k.contains(needle)) {
+            Some(3)
+        } else {
+            None
+        }
     }
 }
 
@@ -347,10 +358,13 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
 /// The rows the palette shows for `scope` and `query`.
 fn visible(app: &App, cx: &Cx, scope: Scope, query: &str) -> Vec<Entry> {
     let needle = query.trim().to_lowercase();
-    entries(app, cx, !needle.is_empty())
+    let mut rows: Vec<(u8, Entry)> = entries(app, cx, !needle.is_empty())
         .into_iter()
-        .filter(|e| (scope == Scope::All || e.scope == scope) && e.matches(&needle))
-        .collect()
+        .filter(|e| scope == Scope::All || e.scope == scope)
+        .filter_map(|e| Some((e.rank(&needle)?, e)))
+        .collect();
+    rows.sort_by_key(|(rank, _)| *rank);
+    rows.into_iter().map(|(_, e)| e).collect()
 }
 
 impl App {
@@ -403,7 +417,17 @@ fn pane_keywords(p: Pane) -> &'static [&'static str] {
         Pane::Intercept => &["proxy", "mitm", "breakpoints"],
         Pane::MatchReplace => &["rewrite", "replace", "regex", "luau", "script", "hooks"],
         Pane::Repeater => &["replay", "http2", "race", "curl"],
-        Pane::SiteMap => &["target", "scope", "tree", "hosts"],
+        Pane::SiteMap => &["target", "tree", "hosts"],
+        Pane::Scope => &["target", "allow", "deny", "include", "exclude", "rules"],
+        Pane::Issues => &["target", "definitions", "checks", "cwe", "severity"],
+        Pane::Reverse => &[
+            "binary",
+            "disassembly",
+            "ghidra",
+            "functions",
+            "strings",
+            "elf",
+        ],
         Pane::WebSockets => &["ws", "frames", "realtime"],
         Pane::Intruder => &["fuzz", "payloads", "sniper", "pitchfork"],
         Pane::Decoder => &["encode", "base64", "jwt", "hash"],

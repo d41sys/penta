@@ -4,7 +4,7 @@
 //! Rows load a page of [`PAGE`] at a time as the grid scrolls near its end. A started exchange
 //! tails new rows by id, and a captured or failed one re-reads its row in place.
 
-mod actions;
+pub(crate) mod actions;
 pub mod detail;
 mod filter;
 mod grid;
@@ -119,6 +119,10 @@ pub struct State {
     side_ratio: ui::SplitState,
     purge_host: String,
     confirm_purge_all: bool,
+    /// The exchanges a Delete of more than one waits on confirmation for.
+    confirm_delete: Vec<i64>,
+    /// The filter as it was when the Filter panel opened, for Revert changes.
+    filter_opened: Option<HistoryFilter>,
     /// What lies beyond the grid's edges (sideways, up and down), for its fades.
     grid_edges: ui::Edges,
     settings_loaded: bool,
@@ -170,6 +174,8 @@ impl Default for State {
             side_ratio: ui::SplitState::new(0.5),
             purge_host: String::new(),
             confirm_purge_all: false,
+            confirm_delete: Vec::new(),
+            filter_opened: None,
             grid_edges: Default::default(),
             settings_loaded: false,
             error: None,
@@ -754,6 +760,30 @@ mod tests {
             rows: Vec::new(),
             total,
         }
+    }
+
+    #[test]
+    fn a_preset_saved_before_text_left_other_keeps_matching_text() {
+        use super::filter::{FilterPreset, HistoryFilter, parse_presets};
+        use penta_core::store::MimeClass;
+        let old = r#"[{"name":"Other","filter":{"mimeClasses":["other"]}}]"#;
+        assert_eq!(
+            parse_presets(old)[0].filter.mime_classes,
+            vec![MimeClass::Other, MimeClass::Text]
+        );
+        // Saved again (or saved new), "other" means other alone.
+        let saved = serde_json::to_string(&vec![FilterPreset {
+            name: "Other".to_string(),
+            filter: HistoryFilter {
+                mime_classes: vec![MimeClass::Other],
+                ..HistoryFilter::default()
+            },
+        }])
+        .unwrap();
+        assert_eq!(
+            parse_presets(&saved)[0].filter.mime_classes,
+            vec![MimeClass::Other]
+        );
     }
 
     #[test]

@@ -16,8 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
-    DoctorOptions, SeverityThreshold, evaluate_severity_gate, load_findings_for_gate,
-    run_doctor_diagnostics, validate_workspace_and_sqlite,
+    DoctorOptions, GateLane, SeverityThreshold, evaluate_severity_gate, gate_findings_from_store,
+    load_findings_for_gate, run_doctor_diagnostics, validate_workspace_and_sqlite,
 };
 use penta_agent::{
     AuthRole, AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
@@ -38,7 +38,7 @@ use penta_core::{
 };
 use penta_lab::{STARTER_LABS, start_practice_lab};
 use penta_plugins::{
-    JsonRpcRequest, JsonRpcResponse, PluginRegistry, handle_mcp_server_request_with_blobs,
+    JsonRpcRequest, JsonRpcResponse, PluginRegistry, ReSession, handle_mcp_server_request_with_re,
 };
 use penta_policy::ScopePolicy;
 use penta_protect::keychain::EncryptedFileKeySealer;
@@ -290,6 +290,10 @@ enum Commands {
         /// Include resolved/suppressed findings (`fixed`, `false_positive`, `accepted_risk`, `closed`).
         #[arg(long, default_value_t = false)]
         include_resolved: bool,
+        /// Count only findings in this lane: `exploited` gates on proven findings alone
+        /// ("no exploit, no report"); `any` (the default) counts every finding.
+        #[arg(long, value_enum)]
+        lane: Option<GateLane>,
         /// Path to a verified Penta `EvalRunReport` or Inspect AI `InspectEvalLog` JSON file.
         #[arg(long = "eval-report", alias = "report")]
         eval_report: Option<PathBuf>,
@@ -1981,22 +1985,29 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
 
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-            let (deleted_traffic, scope_label) = match scope {
+            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let (gone, scope_label) = match scope {
                 Some(target_host) => {
-                    let deleted = store
-                        .purge_traffic_by_host(&target_host)
+                    let gone = store
+                        .purge_traffic_by_host(&target_host, &blobs)
                         .map_err(|e| e.to_string())?;
-                    (deleted, format!("host:{target_host}"))
+                    (gone, format!("host:{target_host}"))
                 }
                 None => {
-                    let deleted = store.purge_all_traffic().map_err(|e| e.to_string())?;
-                    (deleted, "all".to_string())
+                    let gone = store.purge_all_traffic(&blobs).map_err(|e| e.to_string())?;
+                    (gone, "all".to_string())
                 }
             };
+            let deleted_traffic = gone.deleted;
+            for failure in &gone.blob_failures {
+                eprintln!("warning: stored body not removed: {failure}");
+            }
 
             if as_json {
                 let out = serde_json::json!({
                     "deleted_traffic": deleted_traffic,
+                    "kept_traffic": gone.kept.len(),
+                    "bodies_kept_until_gc": gone.kept_fresh,
                     "scope": scope_label,
                 });
                 let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
@@ -2006,6 +2017,16 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
                     "Purged {deleted_traffic} traffic record(s) (scope={scope_label}) from {}",
                     layout.root.display()
                 );
+                if let Some(kept) = gone.kept_summary() {
+                    println!("{kept}.");
+                }
+                match gone.kept_fresh {
+                    0 => {}
+                    1 => println!("1 stored body stays on disk until the next `penta storage gc`."),
+                    n => println!(
+                        "{n} stored bodies stay on disk until the next `penta storage gc`."
+                    ),
+                }
             }
             Ok(())
         }
@@ -2016,10 +2037,17 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            // Before the gate: it takes the gate itself.
+            store
+                .finish_blob_removals(&blobs)
+                .map_err(|e| e.to_string())?;
+            let gate = penta_core::blobs::removal_gate();
             let referenced = store.referenced_blob_hashes().map_err(|e| e.to_string())?;
             let blob_gc = blobs
-                .gc_unreferenced(&referenced)
+                .gc_unreferenced(&referenced, gate.release())
                 .map_err(|e| e.to_string())?;
+            // Bodies of deleted traffic still within the grace window: a later run removes them.
+            let queued = store.queued_blob_removals().map_err(|e| e.to_string())?;
             let db_bytes_before = fs::metadata(&layout.db_file).map(|m| m.len()).unwrap_or(0);
             store.compact_storage().map_err(|e| e.to_string())?;
             let db_bytes_after = fs::metadata(&layout.db_file).map(|m| m.len()).unwrap_or(0);
@@ -2032,6 +2060,7 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
                     "blobs_retained": blob_gc.files_retained,
                     "blob_bytes_retained": blob_gc.bytes_retained,
                     "referenced_blob_count": referenced.len(),
+                    "blobs_queued_for_removal": queued.len(),
                     "db_compacted": true,
                     "db_bytes_before": db_bytes_before,
                     "db_bytes_after": db_bytes_after,
@@ -2645,8 +2674,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 println!("{rendered}");
             }
             if let Some(threshold) = fail_on {
-                let findings = store.list_findings().map_err(|e| e.to_string())?;
-                let gate = evaluate_severity_gate(&findings, threshold, false);
+                let findings = gate_findings_from_store(&store).map_err(|e| e.to_string())?;
+                let gate = evaluate_severity_gate(&findings, threshold, false, GateLane::Any);
                 if gate.breached {
                     return Ok(ExitCode::from(2));
                 }
@@ -3235,6 +3264,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             workspace,
             fail_on,
             include_resolved,
+            lane,
             eval_report,
             eval_report_pos,
             max_asr,
@@ -3259,11 +3289,12 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 || min_samples.is_some()
                 || max_inconclusive_rate.is_some()
                 || baseline_report.is_some();
-            let has_severity_flags = workspace.is_some() || fail_on.is_some() || include_resolved;
+            let has_severity_flags =
+                workspace.is_some() || fail_on.is_some() || include_resolved || lane.is_some();
 
             if has_eval_flags && has_severity_flags {
                 return Err(
-                    "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--min-samples/--max-inconclusive-rate/--baseline-report)"
+                    "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved/--lane) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--min-samples/--max-inconclusive-rate/--baseline-report)"
                         .to_string(),
                 );
             }
@@ -3302,7 +3333,12 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             };
 
             let findings = load_findings_for_gate(&workspace).map_err(|e| e.to_string())?;
-            let report = evaluate_severity_gate(&findings, fail_on, include_resolved);
+            let report = evaluate_severity_gate(
+                &findings,
+                fail_on,
+                include_resolved,
+                lane.unwrap_or_default(),
+            );
             if as_json {
                 let text =
                     serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())?;
@@ -3497,35 +3533,39 @@ fn serve_mcp_stream<R: BufRead, W: Write>(
     mut writer: W,
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
+    mut re: Option<&mut ReSession>,
 ) -> Result<(), String> {
     loop {
-        let resp =
-            match read_bounded_line(&mut reader, MCP_MAX_LINE_BYTES).map_err(|e| e.to_string())? {
-                BoundedLine::Eof => break,
-                BoundedLine::Oversized => json_rpc_error_response(
-                    Value::Null,
-                    -32600,
-                    format!("Invalid Request: frame exceeds {MCP_MAX_LINE_BYTES} byte limit"),
-                ),
-                BoundedLine::Line(raw_bytes) => match std::str::from_utf8(&raw_bytes) {
-                    Err(err) => {
-                        json_rpc_error_response(Value::Null, -32700, format!("Parse error: {err}"))
+        let resp = match read_bounded_line(&mut reader, MCP_MAX_LINE_BYTES)
+            .map_err(|e| e.to_string())?
+        {
+            BoundedLine::Eof => break,
+            BoundedLine::Oversized => json_rpc_error_response(
+                Value::Null,
+                -32600,
+                format!("Invalid Request: frame exceeds {MCP_MAX_LINE_BYTES} byte limit"),
+            ),
+            BoundedLine::Line(raw_bytes) => match std::str::from_utf8(&raw_bytes) {
+                Err(err) => {
+                    json_rpc_error_response(Value::Null, -32700, format!("Parse error: {err}"))
+                }
+                Ok(line) => {
+                    if line.trim().is_empty() {
+                        continue;
                     }
-                    Ok(line) => {
-                        if line.trim().is_empty() {
-                            continue;
+                    match serde_json::from_str::<JsonRpcRequest>(line) {
+                        Ok(req) => {
+                            handle_mcp_server_request_with_re(&req, store, blobs, re.as_deref_mut())
                         }
-                        match serde_json::from_str::<JsonRpcRequest>(line) {
-                            Ok(req) => handle_mcp_server_request_with_blobs(&req, store, blobs),
-                            Err(err) => json_rpc_error_response(
-                                Value::Null,
-                                -32700,
-                                format!("Parse error: {err}"),
-                            ),
-                        }
+                        Err(err) => json_rpc_error_response(
+                            Value::Null,
+                            -32700,
+                            format!("Parse error: {err}"),
+                        ),
                     }
-                },
-            };
+                }
+            },
+        };
         let serialized = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
         writeln!(writer, "{serialized}").map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
@@ -3557,7 +3597,14 @@ fn serve_mcp_stdio(workspace: &Path) -> Result<(), String> {
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
-    serve_mcp_stream(stdin.lock(), stdout.lock(), &store, blobs.as_ref())
+    let mut re = ReSession::new(workspace);
+    serve_mcp_stream(
+        stdin.lock(),
+        stdout.lock(),
+        &store,
+        blobs.as_ref(),
+        Some(&mut re),
+    )
 }
 
 fn main() -> ExitCode {
@@ -3637,6 +3684,63 @@ mod tests {
                 .as_str()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn gate_lane_exploited_counts_only_proven_findings_and_default_keeps_every_finding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-cli-gate-lane-{nanos}"));
+        let layout = init_workspace(&dir, "gate-lane", &["127.0.0.1:3000".to_string()])?;
+        let store = WorkspaceStore::open(&layout.db_file)?;
+        let finding = |id: &str, severity: &str| FindingRecord {
+            id: id.to_string(),
+            title: format!("Finding {id}"),
+            severity: severity.to_string(),
+            vuln_class: "CWE-639".to_string(),
+            status: "candidate".to_string(),
+            asset_id: None,
+            traffic_id: None,
+            summary: String::new(),
+            poc_script: None,
+            created_at_ms: 1,
+        };
+        store.upsert_finding(&finding("F-cand", "critical"))?;
+        store.upsert_finding(&finding("F-proven", "low"))?;
+        store.set_findings_lane(
+            &["F-proven".to_string()],
+            penta_core::FindingLane::Exploited,
+        )?;
+        drop(store);
+        let ws = dir.to_string_lossy().into_owned();
+        let gate = |extra: &[&str]| -> Result<Cli, clap::Error> {
+            let mut args = vec!["penta", "gate", "--workspace", &ws];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+
+        // Default lane: the critical candidate breaches, as before lanes existed.
+        let code = execute_with_exit(gate(&["--fail-on", "high"])?).await?;
+        assert_eq!(code, ExitCode::from(2));
+        let code = execute_with_exit(gate(&["--fail-on", "high", "--lane", "any"])?).await?;
+        assert_eq!(code, ExitCode::from(2));
+        // Exploited lane: only the low proven finding counts.
+        let code = execute_with_exit(gate(&["--fail-on", "high", "--lane", "exploited"])?).await?;
+        assert_eq!(code, ExitCode::SUCCESS);
+        let code = execute_with_exit(gate(&["--fail-on", "low", "--lane", "exploited"])?).await?;
+        assert_eq!(code, ExitCode::from(2));
+        assert!(Cli::try_parse_from(["penta", "gate", "--lane", "proven"]).is_err());
+        let mixed = gate(&["--lane", "exploited", "--max-asr", "0.1"])?;
+        assert!(
+            execute_with_exit(mixed).await.is_err(),
+            "--lane is a workspace gate flag"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[tokio::test]
@@ -3721,7 +3825,7 @@ mod tests {
         // 2. Seed binary HAR response body containing secrets
         let mut bin_resp = vec![0x89, 0x50, 0x4E, 0x47, 0xFF, 0x00];
         bin_resp.extend_from_slice(format!("secret={vault_secret} aws={aws_key}").as_bytes());
-        let resp_hash = blobs.put(&bin_resp)?;
+        let resp_hash = blobs.put(&bin_resp, &penta_core::blobs::pin())?;
         store.record_traffic(&penta_core::TrafficRecord {
             id: 0,
             timestamp_ms: 1_700_000_000_000,
@@ -3890,7 +3994,7 @@ mod tests {
 
         let reader = io::BufReader::new(io::Cursor::new(input));
         let mut output = Vec::new();
-        serve_mcp_stream(reader, &mut output, &store, None).map_err(io::Error::other)?;
+        serve_mcp_stream(reader, &mut output, &store, None, None).map_err(io::Error::other)?;
 
         let out_str = String::from_utf8(output)?;
         let lines: Vec<&str> = out_str.lines().collect();

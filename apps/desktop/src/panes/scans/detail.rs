@@ -222,7 +222,7 @@ fn request_rows(detail: &ScanTaskDetail) -> (Vec<RequestRow>, String) {
                 });
             }
         }
-        ScanKind::Audit => {
+        ScanKind::Audit | ScanKind::Passive => {
             for url in &detail.spec.seeds {
                 rows.push(get(url, String::new(), "Seed URL".to_string()));
             }
@@ -237,7 +237,12 @@ fn request_rows(detail: &ScanTaskDetail) -> (Vec<RequestRow>, String) {
             }
             if !detail.spec.traffic_ids.is_empty() {
                 summary = format!(
-                    "Also audits History exchanges {}",
+                    "{} History exchanges {}",
+                    if detail.summary.kind == ScanKind::Passive {
+                        "Reads"
+                    } else {
+                        "Also audits"
+                    },
                     detail
                         .spec
                         .traffic_ids

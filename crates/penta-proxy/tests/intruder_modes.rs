@@ -707,3 +707,101 @@ async fn attack_pauses_on_grep_match_and_stops_without_sending_the_rest()
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn recursive_grep_sends_one_request_at_a_time_and_feeds_each_response_forward()
+-> Result<(), Box<dyn std::error::Error>> {
+    use penta_proxy::payloads::{PayloadSet, PayloadSource, ProcessingRule, RecursiveGrep};
+    use penta_proxy::{
+        AttackContext, AttackControl, GrepSettings, IntruderAttack, ResourcePool,
+        preview_intruder_attack, run_intruder_attack,
+    };
+
+    let (addr, recorded, handle) = start_recording_server().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let pacer = fast_pacer();
+    // The server echoes `GET|/c/<payload>|`; the payload grows by one "a" per request (the
+    // set's suffix rule) and the chain ends when the echo no longer matches 1 to 3 "a"s.
+    let chained = |max_requests: usize, stop_on_duplicate: bool| IntruderAttack {
+        request: IntruderConfig {
+            method: "GET".to_string(),
+            url_template: format!("http://{addr}/c/§seed§"),
+            headers: HeaderList::new(),
+            body_template: String::new(),
+            mode: IntruderMode::Sniper,
+            payload_lists: Vec::new(),
+            max_requests,
+        },
+        payload_sets: vec![PayloadSet {
+            source: PayloadSource::RecursiveGrep(RecursiveGrep {
+                initial: "a".into(),
+                start_after: String::new(),
+                end_at: String::new(),
+                regex: r"/c/(a{1,3})\|".into(),
+                stop_on_duplicate,
+                exclude_headers: true,
+            }),
+            processing: vec![ProcessingRule::Suffix { value: "a".into() }],
+            url_encode_chars: Some(String::new()),
+        }],
+        grep: GrepSettings::default(),
+        pool: ResourcePool {
+            concurrency: 8,
+            ..ResourcePool::default()
+        },
+        send_baseline: false,
+    };
+    let attack = |max_requests: usize| chained(max_requests, false);
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let ctx = || AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+
+    assert_eq!(preview_intruder_attack(&attack(50)).planned_requests, 50);
+    let res = run_intruder_attack(&attack(50), ctx(), &AttackControl::default(), |_| {}).await;
+    let paths: Vec<String> = snapshot_recorded(&recorded)
+        .into_iter()
+        .map(|r| r.path_and_query)
+        .collect();
+    assert_eq!(paths, ["/c/aa", "/c/aaa", "/c/aaaa"]);
+    assert_eq!(res.total_sent, 3);
+    assert_eq!(res.rows.len(), 3);
+    assert_eq!(res.rows[2].payloads, ["aaaa"]);
+
+    // Stop on duplicate compares with the payload sent ("aa", after the suffix rule), which
+    // the server echoes back, so the chain ends after the first request.
+    let echoed =
+        run_intruder_attack(&chained(50, true), ctx(), &AttackControl::default(), |_| {}).await;
+    assert_eq!(echoed.total_sent, 1);
+
+    // The request limit ends the chain too.
+    let capped = run_intruder_attack(&attack(2), ctx(), &AttackControl::default(), |_| {}).await;
+    assert_eq!(capped.total_sent, 2);
+
+    // Every request is still scope-checked: out of scope, nothing is sent and the chain stops.
+    let elsewhere = ScopePolicy::new(vec!["example.invalid".to_string()], vec![], true);
+    let denied = run_intruder_attack(
+        &attack(50),
+        AttackContext {
+            policy: &elsewhere,
+            ..ctx()
+        },
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await;
+    assert_eq!(denied.total_sent, 0);
+    assert_eq!(denied.rows.len(), 1);
+    assert!(denied.rows[0].error.is_some());
+
+    // A cluster bomb cannot chain.
+    let mut cluster = attack(50);
+    cluster.request.mode = IntruderMode::ClusterBomb;
+    assert!(preview_intruder_attack(&cluster).error.is_some());
+    handle.abort();
+    Ok(())
+}

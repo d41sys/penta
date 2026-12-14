@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use penta_core::HeaderList;
 use penta_proxy::{
     HeldWsFrame, InterceptPhase, InterceptResolution, PendingIntercept, QuickExclusion,
-    decode_body_b64, encode_body_b64, path_extension,
+    decode_body_b64, encode_body_b64, path_directory, path_extension,
 };
-use weft::kit::{ContextMenu, MenuOption, Tone};
-use weft::{Act, ContextEvent, Cx, El, KeyEvent, Role, TextAlign, col, el, list};
+use weft::kit::{ContextMenu, Dropdown, MenuOption, Tone};
+use weft::{Act, ContextEvent, Cross, Cx, El, KeyEvent, Role, Side, TextAlign, col, el, list};
 
 use super::table::{W, cell, data, fit, head, note, row_of, words};
 use super::{clock, code};
@@ -367,7 +367,8 @@ fn resolve_all(app: &mut App, drop: bool) {
     });
 }
 
-/// "Skip this host" / "Skip .ext": an exclude rule on top, saved, and the message forwarded.
+/// "Skip this host" / "Skip this directory" / "Skip .ext": an exclude rule on top, saved, and
+/// the message forwarded.
 fn quick_exclude(app: &mut App, id: u64, kind: QuickExclusion) {
     let Some(host) = app.host.clone() else { return };
     if app.intercept.queue.busy {
@@ -526,6 +527,41 @@ pub fn drop_all(app: &mut App) {
 pub fn skip(app: &mut App, kind: QuickExclusion) {
     if let Some(Entry::Http(id)) = shown(&app.intercept) {
         quick_exclude(app, id, kind);
+    }
+}
+
+/// The directory item for the shown request: "Skip /api/v1/" with its directory, or at the
+/// root, where a directory would be the whole host, the host exclusion labelled as one.
+pub fn directory_skip(app: &App) -> (String, QuickExclusion) {
+    let path = match shown(&app.intercept) {
+        Some(Entry::Http(_)) => app
+            .intercept
+            .queue
+            .selected_held()
+            .map(|h| h.item.path.as_str()),
+        _ => None,
+    };
+    let Some(path) = path else {
+        return ("Skip this directory".to_string(), QuickExclusion::Directory);
+    };
+    match path_directory(path) {
+        Some(dir) => (
+            format!("Skip {}", clip_directory(&dir)),
+            QuickExclusion::Directory,
+        ),
+        None => (
+            "Skip this host (the path is /)".to_string(),
+            QuickExclusion::Host,
+        ),
+    }
+}
+
+/// A directory short enough for a menu item: its first 40 characters, then "…".
+fn clip_directory(dir: &str) -> String {
+    const MAX: usize = 40;
+    match dir.char_indices().nth(MAX) {
+        Some((at, _)) => format!("{}…", &dir[..at]),
+        None => dir.to_string(),
     }
 }
 
@@ -838,6 +874,12 @@ fn menu_items(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
             .disabled(busy)
             .on_press(|s: &mut App, _| skip(s, QuickExclusion::Host)),
     );
+    let (dir_label, dir_kind) = directory_skip(app);
+    own.push(
+        MenuOption::new(dir_label)
+            .disabled(busy)
+            .on_press(move |s: &mut App, _| skip(s, dir_kind)),
+    );
     if let Some(ext) = shown_extension(app) {
         own.push(
             MenuOption::new(format!("Skip .{ext}"))
@@ -1019,7 +1061,15 @@ fn http_editor(app: &App, cx: &Cx, size: Size, held: &Held) -> El<App> {
         s.intercept.view_open = open;
     })
     .build(cx);
-    let mut trailing = vec![tabs];
+    let action_trigger =
+        ui::button(cx, "intercept-action-trigger", "Action", ui::Kind::Quiet).build(cx);
+    let action = Dropdown::custom("intercept-action", "Action", action_trigger)
+        .items(menu_items(app, cx))
+        .open(s.action_open)
+        .placement(Side::Bottom, Cross::End)
+        .on_open(|s: &mut App, open| s.intercept.action_open = open)
+        .build(cx);
+    let mut trailing = vec![action, tabs];
     if view == View::Sent && item.request.as_ref().is_some_and(|r| r.was_held) {
         trailing.insert(
             0,

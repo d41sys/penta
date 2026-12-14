@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use penta_plugins::{
     EphemeralPluginDir, MobileWizardConfig, MobileWizardError, PlaywrightLaunchConfig,
     PluginManifest, ProxyEndpoint, RunnerError, WorkspaceCaSummary, build_playwright_launch_args,
-    build_tier2_container_argv, escape_xml, export_mobile_ca_bundle,
+    build_tier2_run_argv, container_name_for, escape_xml, export_mobile_ca_bundle,
     generate_mobile_intercept_wizard, render_and_gate_action_args, verify_plugin_bundle,
 };
 use penta_policy::ScopePolicy;
@@ -134,21 +134,20 @@ fn playwright_plugin_actions_enforce_scope_passive_lock_and_tier2_hardening()
     )));
     assert!(!rendered.iter().any(|a| a == "--ignore-certificate-errors"));
 
-    let container_argv = build_tier2_container_argv(
+    let container_argv = build_tier2_run_argv(
         &manifest,
         &rendered,
         temp.path(),
-        Some("http://127.0.0.1:8788"),
+        temp.path(),
+        &container_name_for(&manifest.id, "crawl"),
     )?;
     assert!(container_argv.contains(&"--cap-drop=ALL".to_string()));
     assert!(container_argv.contains(&"--read-only".to_string()));
     assert!(container_argv.contains(&"--security-opt=no-new-privileges:true".to_string()));
-
-    // Missing proxy URL must be denied for network=proxy_required.
-    assert!(matches!(
-        build_tier2_container_argv(&manifest, &rendered, temp.path(), None),
-        Err(RunnerError::PolicyDenied(_))
-    ));
+    // `network: proxy_required`: the host-loopback proxy is unreachable from a container, so
+    // a real run gets no network and no proxy variables.
+    assert!(container_argv.contains(&"--network=none".to_string()));
+    assert!(!container_argv.iter().any(|a| a.contains("PROXY")));
 
     // Out-of-scope URL must be denied.
     let mut oos_params = params.clone();

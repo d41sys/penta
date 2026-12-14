@@ -1,4 +1,10 @@
+== queue-empty
+press findings-tabs:1
+tick 200
+settle
 == new-finding
+press findings-tabs:0
+tick 100
 press findings-empty-new
 tick 100
 settle
@@ -57,6 +63,12 @@ tick 100
 press findings-issues-bar-more
 tick 100
 settle
+== sla-open
+key Escape
+tick 100
+press findings-sla
+tick 100
+settle
 == filtered-empty
 key Escape
 tick 100
@@ -71,10 +83,14 @@ tick 100
 press findings-edit
 tick 100
 settle
-== passive
+== queue
 press findings-edit-cancel
 tick 100
 press findings-tabs:1
+tick 200
+settle
+== passive
+press findings-tabs:2
 tick 200
 settle
 == passive-filter-empty
@@ -83,7 +99,7 @@ type zz-no-such-alert-zz
 tick 100
 settle
 == coverage-empty
-press findings-tabs:2
+press findings-tabs:3
 tick 200
 settle
 == coverage-filled
@@ -100,12 +116,24 @@ press findings-cov-record
 tick 300
 settle
 == export
-press findings-tabs:3
+press findings-tabs:4
 tick 400
 settle
 == export-json
 press findings-export-format
 tick 100
-press findings-export-format:list:2
+press findings-export-format:list:3
+tick 400
+settle
+== export-pdf
+press findings-export-format
+tick 100
+press findings-export-format:list:1
+tick 400
+settle
+== export-attestation
+press findings-export-format
+tick 100
+press findings-export-format:list:6
 tick 400
 settle

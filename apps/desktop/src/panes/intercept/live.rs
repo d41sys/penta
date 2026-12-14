@@ -247,8 +247,12 @@ fn the_queue_over_a_live_proxy() {
              key End\ntick 100\nsettle\n\
              expect-a11y intercept-queue:r3 states contains selected\n\
              press intercept-toolbar-more\ntick 100\nsettle\n\
-             expect intercept-toolbar-more:menu:4 label = Skip .json\n\
+             expect intercept-toolbar-more:menu:4 label = Skip this host (the path is /)\n\
+             expect intercept-toolbar-more:menu:5 label = Skip .json\n\
              key Escape\ntick 100\nsettle\n\
+             press intercept-action\ntick 100\nsettle\n\
+             key Escape\ntick 100\nsettle\n\
+             focus intercept-queue\n\
              key Home\ntick 100\nsettle\n\
              expect-a11y intercept-queue:r1 states contains selected\n\
              {}",
@@ -388,7 +392,7 @@ fn the_queue_over_a_live_proxy() {
         &mut rt,
         &shots,
         "settle\npress intercept-toolbar-more\ntick 100\nsettle\n\
-         press intercept-toolbar-more:menu:4\ntick 100\nsettle",
+         press intercept-toolbar-more:menu:5\ntick 100\nsettle",
     );
     assert!(reply(&j).ends_with("hello /j.json"));
     assert!(reply(&get(proxy, server, "/k.json")).ends_with("hello /k.json"));

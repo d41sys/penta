@@ -390,13 +390,20 @@ fn compact_and_gc(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
+                // Before the gate: it takes the gate itself.
+                host.store
+                    .finish_blob_removals(&host.blobs)
+                    .map_err(|e| e.to_string())?;
+                // Held only while the references are read: pinned capture waits for that, and
+                // the walk after it keeps any blob written within the grace window.
+                let gate = penta_core::blobs::removal_gate();
                 let referenced = host
                     .store
                     .referenced_blob_hashes()
                     .map_err(|e| e.to_string())?;
                 let gc = host
                     .blobs
-                    .gc_unreferenced(&referenced)
+                    .gc_unreferenced(&referenced, gate.release())
                     .map_err(|e| e.to_string())?;
                 host.store.compact_storage().map_err(|e| e.to_string())?;
                 Ok::<_, String>(gc)

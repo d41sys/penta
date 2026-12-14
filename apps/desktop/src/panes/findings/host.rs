@@ -1,13 +1,14 @@
 //! Async host operations for the Findings pane: loading joined issues/alerts/coverage,
 //! bulk triage & delete, inline triage & PoE evidence binding, live HTTP finding retest,
-//! passive alert promotion, coverage ledger upsert, and redacted report export & saving.
+//! passive alert promotion, coverage ledger upsert, lanes, the workspace's remediation SLA, and
+//! redacted report export & saving.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use penta_core::{
-    CoverageEntryRecord, FindingEvidenceRecord, FindingRecord, FindingRetestRecord, HeaderList,
-    PassiveAlertRecord, TrafficRecord, TrafficScheme,
+    CoverageEntryRecord, FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestRecord,
+    HeaderList, PassiveAlertRecord, SlaPolicy, TrafficRecord, TrafficScheme,
 };
 use penta_protect::SecretScanner;
 use penta_proxy::{ReplayRequest, replay_request};
@@ -28,6 +29,8 @@ pub struct FindingsSnapshot {
     pub coverage: Vec<CoverageEntryRecord>,
     /// The recorded exchanges the issues point at (their own and their evidence), by id.
     pub exchanges: HashMap<i64, TrafficRecord>,
+    /// The workspace's remediation SLA.
+    pub sla: SlaPolicy,
 }
 
 /// How a hand-written finding's save went.
@@ -69,11 +72,13 @@ impl Host {
                         exchanges.insert(id, r);
                     }
                 }
+                let sla = store.finding_sla_policy().map_err(|e| e.to_string())?;
                 Ok(FindingsSnapshot {
                     issues,
                     passive_alerts,
                     coverage,
                     exchanges,
+                    sla,
                 })
             })
             .await
@@ -95,6 +100,41 @@ impl Host {
             tokio::task::spawn_blocking(move || {
                 store
                     .set_findings_triage_state(&ids, &triage_state)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Put a set of findings in `lane`.
+    pub fn findings_set_lane(
+        &self,
+        ids: Vec<String>,
+        lane: FindingLane,
+    ) -> impl Future<Output = Result<usize, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .set_findings_lane(&ids, lane)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Store the workspace's remediation SLA.
+    pub fn findings_save_sla(
+        &self,
+        policy: SlaPolicy,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .set_finding_sla_policy(&policy)
                     .map_err(|e| e.to_string())
             })
             .await
@@ -248,7 +288,7 @@ impl Host {
                 body,
             };
             let ts = now_ms();
-            let (verdict, status_code, summary, evidence_blob_hash) =
+            let (verdict, status_code, summary, evidence_bytes) =
                 match replay_request(&req, &policy, &store, Some(&blobs), Some(&bus)).await {
                     Ok(resp) => {
                         let (verdict_str, summary_str) = classify_retest_status(
@@ -256,13 +296,11 @@ impl Host {
                             resp.body_utf8.len(),
                             resp.duration_ms,
                         );
-                        let blob_bytes = build_retest_evidence_blob(&resp);
-                        let blob_hash = blobs.put(&blob_bytes).ok();
                         (
                             verdict_str.to_string(),
                             Some(resp.status_code),
                             summary_str,
-                            blob_hash,
+                            Some(build_retest_evidence_blob(&resp)),
                         )
                     }
                     Err(err) => (
@@ -273,16 +311,19 @@ impl Host {
                     ),
                 };
 
-            let row_id = store
-                .record_finding_retest(
-                    &finding_id,
-                    ts,
-                    &verdict,
-                    status_code,
-                    &summary,
-                    evidence_blob_hash.as_deref(),
-                )
-                .map_err(|e| e.to_string())?;
+            // Pinned from writing the evidence until the retest row names it.
+            let pin = penta_core::blobs::pin();
+            let evidence_blob_hash = evidence_bytes.and_then(|bytes| blobs.put(&bytes, &pin).ok());
+            let recorded = store.record_finding_retest(
+                &finding_id,
+                ts,
+                &verdict,
+                status_code,
+                &summary,
+                evidence_blob_hash.as_deref(),
+            );
+            drop(pin);
+            let row_id = recorded.map_err(|e| e.to_string())?;
             Ok(FindingRetestRecord {
                 id: row_id,
                 finding_id,
@@ -333,9 +374,11 @@ impl Host {
     ) -> impl Future<Output = Result<RedactedExport, String>> + Send + 'static {
         let store = self.store.clone();
         let workspace_name = self.name.clone();
+        let scope = Arc::clone(&self.scope);
         async move {
+            let hosts = scope.lock().await.allow_hosts().to_vec();
             tokio::task::spawn_blocking(move || {
-                render_redacted_export(&store, &workspace_name, format)
+                render_redacted_export(&store, &workspace_name, &hosts, format)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -356,8 +399,7 @@ impl Host {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .ok_or_else(|| "invalid report filename".to_string())?;
-                // Always enforce redaction gate right before writing to disk.
-                let (safe_content, _) = SecretScanner::new().redact_text_for_export(&content);
+                let safe_content = report_content_to_write(&path, &content)?;
                 let root = penta_policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace root: {e}"))?;
                 let rel = std::path::Path::new("reports").join(clean_name);
@@ -369,4 +411,20 @@ impl Host {
             .map_err(|e| e.to_string())?
         }
     }
+}
+
+/// The redaction gate run right before a report is written: secret-like text is redacted, except
+/// in a PDF, whose cross-reference table records byte offsets so it cannot be edited after
+/// layout. Its fields were redacted before, and anything found now refuses the save.
+pub(super) fn report_content_to_write(
+    path: &std::path::Path,
+    content: &str,
+) -> Result<String, String> {
+    let (safe_content, found) = SecretScanner::new().redact_text_for_export(content);
+    if found > 0 && path.extension().is_some_and(|e| e == "pdf") {
+        return Err(
+            "The PDF still holds secret-like text after redaction; export it again.".to_string(),
+        );
+    }
+    Ok(safe_content)
 }

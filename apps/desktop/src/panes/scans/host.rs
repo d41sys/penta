@@ -164,9 +164,11 @@ impl ScanRegistry {
             target: super::model::target_label(&spec),
             kind: spec.kind,
             state: match spec.kind {
-                ScanKind::Audit | ScanKind::Api | ScanKind::Desync | ScanKind::ParamDiscovery => {
-                    ScanState::Auditing
-                }
+                ScanKind::Audit
+                | ScanKind::Api
+                | ScanKind::Desync
+                | ScanKind::ParamDiscovery
+                | ScanKind::Passive => ScanState::Auditing,
                 ScanKind::Discovery => ScanState::Discovering,
                 ScanKind::Crawl
                 | ScanKind::CrawlAndAudit
@@ -501,6 +503,166 @@ async fn run_browser_crawl_task(
     result
 }
 
+/// One response a passive scan reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PassiveInput {
+    traffic_id: Option<i64>,
+    host: String,
+    path: String,
+    status: Option<u16>,
+    https: bool,
+    origin: Option<String>,
+    headers: HeaderList,
+    body: String,
+}
+
+/// A History exchange's response, for the passive rules.
+fn passive_from_traffic(
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
+    id: i64,
+) -> Option<PassiveInput> {
+    let record = store.get_traffic_by_id(id).ok()??;
+    let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
+    let request_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
+    let raw_body = record
+        .response_blob_hash
+        .as_deref()
+        .and_then(|h| blobs.get(h).ok())
+        .unwrap_or_default();
+    let body = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &raw_body);
+    Some(PassiveInput {
+        traffic_id: Some(id),
+        host: record.host.clone(),
+        path: record.path.clone(),
+        status: (record.status_code > 0).then_some(record.status_code),
+        https: record.scheme == penta_core::store::TrafficScheme::Https,
+        origin: request_headers.get("origin").map(str::to_string),
+        headers,
+        body,
+    })
+}
+
+/// A message with no History record: its request's URL and its raw response.
+fn passive_from_raw(url: &str, origin: Option<&str>, response: &str) -> PassiveInput {
+    let raw = crate::panes::editor::raw::Raw::parse(response);
+    let status = raw
+        .start
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let path = rest[split..].split('#').next().unwrap_or_default();
+    PassiveInput {
+        traffic_id: None,
+        host: rest[..split].to_string(),
+        path: if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        },
+        status,
+        https: scheme.eq_ignore_ascii_case("https"),
+        origin: origin.map(str::to_string),
+        headers: raw
+            .headers()
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+        body: raw.body,
+    }
+}
+
+/// The passive rules over the task's responses, nothing sent: alerts are stored with the other
+/// passive alerts (Findings) and counted on the task.
+fn run_passive_scan(
+    registry: &Arc<ScanRegistry>,
+    ui: &Option<Proxy<App>>,
+    deps: &ScanDeps,
+    id: u64,
+    spec: &ScanTaskSpec,
+) {
+    let mut inputs: Vec<PassiveInput> = spec
+        .traffic_ids
+        .iter()
+        .filter_map(|tid| passive_from_traffic(&deps.store, &deps.blobs, *tid))
+        .collect();
+    if let (Some(response), Some(request)) = (&spec.response, spec.requests.first()) {
+        inputs.push(passive_from_raw(
+            &request.url,
+            request.headers.get("origin"),
+            response,
+        ));
+    }
+    update_and_emit(registry, ui, id, |e| {
+        e.summary.items_total = inputs.len();
+        e.log(
+            "info",
+            format!("Reading {} response(s) passively", inputs.len()),
+        );
+    });
+    for (index, input) in inputs.iter().enumerate() {
+        let ctx = penta_proxy::passive::PassiveScanContext {
+            status_code: input.status,
+            request_origin: input.origin.as_deref(),
+            is_https: input.https,
+            set_cookie_headers: &[],
+            timestamp_ms: now_ms(),
+        };
+        let alerts = match input.traffic_id {
+            Some(tid) => penta_proxy::passive::scan_and_persist_passive_alerts_with_context(
+                &deps.store,
+                tid,
+                &input.host,
+                &input.path,
+                &input.headers,
+                &input.body,
+                &ctx,
+            ),
+            None => {
+                let alerts = penta_proxy::passive::analyze_response_with_context(
+                    None,
+                    &input.host,
+                    &input.path,
+                    &input.headers,
+                    &input.body,
+                    &ctx,
+                );
+                for a in &alerts {
+                    let _ = deps.store.record_passive_alert(a);
+                }
+                alerts
+            }
+        };
+        update_and_emit(registry, ui, id, |e| {
+            e.summary.items_done = index + 1;
+            for a in &alerts {
+                *e.summary
+                    .issue_counts
+                    .entry(a.severity.clone())
+                    .or_default() += 1;
+                e.log(
+                    "issue",
+                    format!("{} at {}{} ({})", a.title, a.host, a.path, a.rule_id),
+                );
+            }
+            if alerts.is_empty() {
+                e.log(
+                    "info",
+                    format!("No passive alerts at {}{}", input.host, input.path),
+                );
+            }
+        });
+    }
+    if inputs.is_empty() {
+        update_and_emit(registry, ui, id, |e| {
+            e.summary.error = Some("The exchange is no longer in History.".to_string());
+            e.log("error", "The exchange is no longer in History.");
+        });
+    }
+}
+
 pub(crate) async fn run_task_in_registry(
     registry: Arc<ScanRegistry>,
     ui: Option<Proxy<App>>,
@@ -514,11 +676,17 @@ pub(crate) async fn run_task_in_registry(
     let policy = deps.scope.lock().await.for_operator();
     let pacer = deps.pacer.lock().await.clone();
 
-    let mut requests: Vec<AuditRequest> = spec
-        .traffic_ids
-        .iter()
-        .filter_map(|tid| request_from_traffic(&deps.store, &deps.blobs, *tid))
-        .collect();
+    if spec.kind == ScanKind::Passive {
+        run_passive_scan(&registry, &ui, &deps, id, &spec);
+    }
+    let mut requests: Vec<AuditRequest> = if spec.kind == ScanKind::Passive {
+        Vec::new()
+    } else {
+        spec.traffic_ids
+            .iter()
+            .filter_map(|tid| request_from_traffic(&deps.store, &deps.blobs, *tid))
+            .collect()
+    };
     requests.extend(spec.requests.iter().cloned());
     requests.extend(spec_requests);
     if spec.kind.is_request_based() && !spec.seeds.is_empty() {

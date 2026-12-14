@@ -27,6 +27,26 @@ use crate::http_text::parse_request;
 use crate::panes::Pane;
 use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
 
+mod plugins;
+
+pub(crate) use plugins::{confirm_exit, confirm_switch, license_tone, license_warning};
+
+/// Stop every running plugin job and wait (bounded) until each process group is killed and
+/// each container stopped. Called before the workspace's host and runtime are dropped:
+/// closing the window, quitting, switching workspace. Returns (and logs) the jobs that had
+/// not stopped in time; their leftover containers are removed when Penta next starts.
+pub(crate) fn stop_running_jobs(st: &State) -> Vec<String> {
+    let left = plugins::stop_running_jobs(&st.plugins, plugins::JOB_TEARDOWN_WAIT);
+    if !left.is_empty() {
+        eprintln!(
+            "penta-weft: still stopping after {} s, abandoned: {}",
+            plugins::JOB_TEARDOWN_WAIT.as_secs(),
+            left.join(", ")
+        );
+    }
+    left
+}
+
 const SCRIPTS_KV: &str = "extensibility_scripts";
 const CHECK_RESULTS_KV: &str = "extensibility_check_results";
 pub const MAX_SCRIPTS: usize = 200;
@@ -464,16 +484,18 @@ pub enum ExtensionsTab {
     YamlTemplates,
     CheckRuns,
     ActiveCheckBench,
+    Runs,
 }
 
 impl ExtensionsTab {
-    const LABELS: [&'static str; 6] = [
+    const LABELS: [&'static str; 7] = [
         "Installed",
         "Store",
         "Scripts",
         "Checks",
         "Check runs",
         "Check bench",
+        "Runs",
     ];
 
     fn index(self) -> usize {
@@ -484,6 +506,7 @@ impl ExtensionsTab {
             Self::YamlTemplates => 3,
             Self::CheckRuns => 4,
             Self::ActiveCheckBench => 5,
+            Self::Runs => 6,
         }
     }
 
@@ -494,16 +517,18 @@ impl ExtensionsTab {
             3 => Self::YamlTemplates,
             4 => Self::CheckRuns,
             5 => Self::ActiveCheckBench,
+            6 => Self::Runs,
             _ => Self::Installed,
         }
     }
 }
 
-/// An installed extension: a saved Luau script or a saved YAML check, by id.
+/// An installed extension: a saved Luau script, a saved YAML check or a workspace plugin, by id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Installed {
     Script(String),
     Check(String),
+    Plugin(String),
 }
 
 /// What the Installed detail shows under the table.
@@ -577,6 +602,9 @@ pub struct State {
     bench_error: Option<String>,
     bench_report: Option<CustomCheckTestReport>,
     splits: ui::Splits,
+
+    // Workspace plugins, their jobs and dialogs
+    plugins: plugins::Plugins,
 }
 
 impl Default for State {
@@ -631,11 +659,19 @@ impl Default for State {
             bench_error: None,
             bench_report: None,
             splits: ui::Splits::default(),
+            plugins: plugins::Plugins::default(),
         }
     }
 }
 
 impl State {
+    /// Show the installed plugin `id` in the Installed table.
+    fn installed_select_plugin(&mut self, id: &str) {
+        self.installed_sel = Some(Installed::Plugin(id.to_string()));
+        self.installed_view = InstalledView::Details;
+        self.installed_query.clear();
+    }
+
     fn select_script(&mut self, rec: Option<&ScriptRecord>) {
         match rec {
             Some(s) => {
@@ -708,6 +744,7 @@ fn refresh_workspace_data(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
     };
+    plugins::refresh(app);
     let store = host.store.clone();
     let blobs = host.blobs.clone();
     app.spawn(
@@ -1317,6 +1354,25 @@ pub fn select_section(app: &mut App, index: usize) {
     app.extensions.open_menu = None;
 }
 
+/// Show plugin `id` in Extensions: its Installed row when it is installed, else its Store entry.
+pub fn show_plugin(app: &mut App, act: &mut Act, id: &str) {
+    app.open_pane(act, Pane::Extensions);
+    if app
+        .extensions
+        .plugins
+        .installed()
+        .iter()
+        .any(|p| p.manifest.id == id)
+    {
+        app.extensions.installed_select_plugin(id);
+        app.extensions.tab = ExtensionsTab::Installed;
+    } else {
+        app.extensions.store_sel = Some(id.to_string());
+        app.extensions.store_query.clear();
+        app.extensions.tab = ExtensionsTab::Store;
+    }
+}
+
 /// Opens the Scripts section on a new, unsaved script.
 fn new_script(app: &mut App) {
     app.extensions.select_script(None);
@@ -1356,7 +1412,15 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .build(cx)
                 .tooltip("New YAML check"),
         ],
-        ExtensionsTab::Store => vec![refresh()],
+        ExtensionsTab::Store => vec![
+            refresh(),
+            ui::chrome_button("extensions-store-git", "Add from Git URL", Builtin::Plus)
+                .disabled(app.host.is_none())
+                .on_press(|app: &mut App, _| plugins::open_add_git(app))
+                .build(cx)
+                .tooltip("Install a plugin or skill from a Git repository"),
+        ],
+        ExtensionsTab::Runs => vec![refresh()],
         ExtensionsTab::LuauScripts => vec![
             new_script_btn(),
             ui::chrome_button("extensions-script-run", "Run script", Builtin::Play)
@@ -1431,8 +1495,14 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         ExtensionsTab::YamlTemplates => view_yaml_templates(app, cx, width, size),
         ExtensionsTab::CheckRuns => view_check_runs(app, cx, width, size),
         ExtensionsTab::ActiveCheckBench => view_active_bench(app, cx, width, size),
+        ExtensionsTab::Runs => plugins::view_runs(app, cx, width, size),
     };
-    col().key("extensions-root").w_full().h_full().child(body)
+    col()
+        .key("extensions-root")
+        .w_full()
+        .h_full()
+        .child(body)
+        .children(plugins::view_dialog(app, cx))
 }
 
 /// A region's one-line note on the inset.
@@ -1519,8 +1589,39 @@ fn installed_rows(st: &State) -> Vec<InstalledRow> {
             severity: Some(t.severity.clone()),
         }
     });
+    let plugins = st.plugins.installed().iter().map(|p| {
+        let m = &p.manifest;
+        InstalledRow {
+            id: Installed::Plugin(m.id.clone()),
+            name: m.name.clone(),
+            kind: match m.runtime.tier {
+                0 => "Tier 0 probe",
+                1 => "Tier 1 binary",
+                2 => "Tier 2 container",
+                _ if m.actions.is_empty() => "Skill",
+                _ => "Tier 3 tool",
+            },
+            enabled: None,
+            error: None,
+            updated_at_ms: 0,
+            size: 0,
+            severity: None,
+        }
+    });
+    let broken = st.plugins.broken.iter().map(|(dir, err)| InstalledRow {
+        id: Installed::Plugin(dir.clone()),
+        name: dir.clone(),
+        kind: "Plugin",
+        enabled: None,
+        error: Some(err.clone()),
+        updated_at_ms: 0,
+        size: 0,
+        severity: None,
+    });
     scripts
         .chain(checks)
+        .chain(plugins)
+        .chain(broken)
         .filter(|r| {
             q.is_empty()
                 || r.name.to_ascii_lowercase().contains(&q)
@@ -1535,7 +1636,10 @@ fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
     let st = &app.extensions;
     let ink = grid::Ink::of(t);
     let rows_data = installed_rows(st);
-    let total = st.scripts.len() + st.templates.len();
+    let total = st.scripts.len()
+        + st.templates.len()
+        + st.plugins.installed().len()
+        + st.plugins.broken.len();
 
     let search_w = if size == Size::Compact { 180.0 } else { 260.0 };
     let count = format!("{} of {total}", rows_data.len());
@@ -1589,17 +1693,36 @@ fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "extensions-installed-scroll", ui::Surface::Island);
-    if total == 0 {
+    if let plugins::Load::Failed(err) = &st.plugins.list {
+        rows = rows.child(ui::error_line(
+            cx,
+            "extensions-installed-plugins-error",
+            format!("Plugins could not be read: {err}"),
+            |app: &mut App, _| plugins::refresh(app),
+        ));
+    }
+    if total == 0 && matches!(st.plugins.list, plugins::Load::Loading) && app.host.is_some() {
+        rows = rows.child(ui::loading_state(
+            cx,
+            "extensions-installed-loading",
+            "Reading installed extensions…",
+        ));
+    } else if total == 0 {
         rows = rows.child(ui::empty_state(
             cx,
             "extensions-installed-empty",
             "No extensions yet",
-            Some("Write a Luau script or a YAML check; saved ones are listed here."),
+            Some("Install a plugin from the Store, or write a Luau script or a YAML check."),
             Some(
-                ui::button(cx, "extensions-installed-new", "New script", Kind::Quiet)
-                    .icon(Builtin::Plus)
-                    .on_press(|app: &mut App, _| new_script(app))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "extensions-installed-new",
+                    "Open the Store",
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Plus)
+                .on_press(|app: &mut App, _| app.extensions.tab = ExtensionsTab::Store)
+                .build(cx),
             ),
         ));
     } else if rows_data.is_empty() {
@@ -1624,6 +1747,7 @@ fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         let key_id = match &r.id {
             Installed::Script(id) => format!("script-{id}"),
             Installed::Check(id) => format!("check-{id}"),
+            Installed::Plugin(id) => format!("plugin-{id}"),
         };
         let enabled_cell = match (&r.id, r.enabled) {
             (Installed::Check(id), Some(on)) => {
@@ -1637,6 +1761,10 @@ fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                 .hide_label()
                 .on_change(move |app: &mut App, _, v| set_template_enabled_action(app, &id, v))
                 .build(cx)
+            }
+            (Installed::Plugin(_), _) => {
+                super::workflows::cell_words(t, "Approved runs", ink.muted)
+                    .tooltip("Plugins run when you approve a run")
             }
             _ => super::workflows::cell_words(t, "Manual", ink.muted)
                 .tooltip("Scripts run when you run them"),
@@ -1662,10 +1790,26 @@ fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                 &ink,
                 3,
                 status_w,
-                Some(match &r.error {
-                    Some(err) => super::workflows::cell_words(t, "Invalid", t.colors.danger)
+                Some(match (&r.error, &r.id) {
+                    (Some(err), _) => super::workflows::cell_words(t, "Invalid", t.colors.danger)
                         .tooltip(err.clone()),
-                    None => super::workflows::cell_words(t, "Valid", ink.body),
+                    (None, Installed::Plugin(id)) => {
+                        let class = st
+                            .plugins
+                            .installed()
+                            .iter()
+                            .find(|p| &p.manifest.id == id)
+                            .map_or(penta_plugins::LicenseClass::Unknown, |p| {
+                                p.manifest.license_class()
+                            });
+                        super::workflows::cell_words(
+                            t,
+                            class.label(),
+                            super::workflows::tone_ink(t, license_tone(class)),
+                        )
+                        .tooltip("Licence")
+                    }
+                    (None, _) => super::workflows::cell_words(t, "Valid", ink.body),
                 }),
             ),
         ];
@@ -1749,6 +1893,26 @@ fn view_installed_detail(app: &App, cx: &Cx, size: Size, r: &InstalledRow) -> El
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.extensions;
+    if let (Installed::Plugin(id), None) = (&r.id, &r.error) {
+        return col()
+            .key("extensions-installed-detail")
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .h(0.0)
+                    .fade_scroll_y(
+                        cx,
+                        "extensions-installed-detail-scroll",
+                        ui::Surface::Island,
+                    )
+                    .pad_xy(tk.inset, tk.block)
+                    .child(plugins::view_detail(app, cx, size, id)),
+            );
+    }
     let views = ["Details", "Output", "Errors"];
     let tabs = ui::segmented(
         "extensions-installed-detail-tabs",
@@ -1789,6 +1953,7 @@ fn view_installed_detail(app: &App, cx: &Cx, size: Size, r: &InstalledRow) -> El
                 }
                 app.extensions.tab = ExtensionsTab::YamlTemplates;
             }
+            Installed::Plugin(_) => app.extensions.tab = ExtensionsTab::Store,
         })
         .build(cx);
     let head = row()
@@ -2042,7 +2207,11 @@ fn view_store(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
             &ink,
             c,
             ver_w,
-            Some(grid::data(&ink, p.version.clone(), ink.body).text_align(TextAlign::End)),
+            Some(
+                grid::data(&ink, p.version.clone(), ink.body)
+                    .text_align(TextAlign::End)
+                    .tooltip(p.version.clone()),
+            ),
         ));
         cells.push(grid::cell(
             &ink,
@@ -2093,6 +2262,7 @@ fn view_store(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                     .gap(tk.gap)
                     .child(ui::text::title(t, p.name.as_str()))
                     .child(role::body(t, p.summary.as_str()).color(t.colors.text_muted))
+                    .child(store_install_row(app, cx, p))
                     .child(form::rows(
                         cx,
                         "extensions-store-facts",
@@ -2145,6 +2315,54 @@ fn view_store(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
             rows,
             detail,
         ))
+}
+
+/// A Store entry's licence badge and Install (or Open, once it is in the workspace).
+fn store_install_row(app: &App, cx: &Cx, p: &super::tools::LoadedPlugin) -> El<App> {
+    let t = cx.theme();
+    let class = penta_plugins::classify_license(&p.license);
+    let installed = app
+        .extensions
+        .plugins
+        .installed()
+        .iter()
+        .any(|i| i.manifest.id == p.id);
+    let action = if installed {
+        let id = p.id.clone();
+        ui::button(cx, "extensions-store-open", "Open installed", Kind::Quiet)
+            .on_press(move |app: &mut App, _| {
+                app.extensions.installed_select_plugin(&id);
+                app.extensions.tab = ExtensionsTab::Installed;
+            })
+            .build(cx)
+    } else {
+        let dir = p.bundle_dir.clone();
+        ui::button(cx, "extensions-store-install", "Install", Kind::Primary)
+            .icon(Builtin::Download)
+            .disabled(app.host.is_none() || dir.is_none())
+            .on_press(move |app: &mut App, _| plugins::install_from_store(app, dir.clone()))
+            .build(cx)
+    };
+    let mut items = Vec::new();
+    if !p.license.is_empty() {
+        items.push(ui::tag(
+            cx,
+            format!("{} · {}", p.license, class.label()),
+            license_tone(class),
+        ));
+    }
+    items.push(ui::tag(cx, format!("Tier {}", p.tier), Tone::Neutral));
+    items.push(el().grow(1.0));
+    items.push(action);
+    col()
+        .w_full()
+        .gap(Tokens::of(t).gap)
+        .child(ui::controls(cx, items))
+        .children(
+            license_warning(class)
+                .filter(|_| !p.license.is_empty())
+                .map(|w| role::body(t, w).color(t.colors.warning)),
+        )
 }
 
 // ---- Scripts -----------------------------------------------------------------------------
@@ -3457,7 +3675,11 @@ mod tests {
             path: path.to_string(),
             status_code: 500,
             request_blob_hash: None,
-            response_blob_hash: Some(blobs.put(body.as_bytes()).expect("blob")),
+            response_blob_hash: Some(
+                blobs
+                    .put(body.as_bytes(), &penta_core::blobs::pin())
+                    .expect("blob"),
+            ),
             request_headers_json: "{}".to_string(),
             response_headers_json: "{}".to_string(),
             scheme: TrafficScheme::Https,

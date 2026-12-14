@@ -114,11 +114,28 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         .selected(Some(s.mode as usize))
         .on_select(|s: &mut App, _, i| set_mode(s, i))
         .build(cx);
+    let http_mode = s.mode == Mode::Http;
+    let presets: Vec<MenuOption<App>> = http::preset_names()
+        .enumerate()
+        .map(|(i, name)| {
+            MenuOption::new(name).on_press(move |s: &mut App, _| http::add_preset(s, i))
+        })
+        .collect();
     ui::toolbar("match-replace-toolbar", width)
         .start(Item::new(add, add_w))
         .start(Item::new(search, search_w))
         .end(Item::new(mode, modes_w))
         .more(MenuOption::new("Variables…").on_press(|s: &mut App, _| http::open_variables(s)))
+        .more(
+            MenuOption::new("Add preset")
+                .disabled(!http_mode)
+                .submenu(presets),
+        )
+        .more(
+            MenuOption::new("Restore defaults…")
+                .disabled(!http_mode)
+                .on_press(|s: &mut App, _| http::ask_restore(s)),
+        )
         .more(
             MenuOption::new("Reload rules")
                 .icon(Builtin::Refresh)
@@ -179,4 +196,5 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 .child(body),
         )
         .children(http::variables_dialog(app, cx))
+        .children(http::restore_dialog(app, cx))
 }
