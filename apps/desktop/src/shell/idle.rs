@@ -23,6 +23,8 @@ const MOST_FRAMES: u64 = 0;
 /// The most steps spent waiting for an opened pane to go quiet (a notice stays 9 s at most), and
 /// how long, on the wall clock, nothing may draw for it to count as quiet.
 const WARM_STEPS: usize = 15 * STEPS_PER_SECOND;
+/// Simulated steps without a frame before a pane counts as quiet.
+const QUIET_STEPS: usize = 2 * STEPS_PER_SECOND;
 const QUIET_FOR: Duration = Duration::from_millis(250);
 /// The terminal starts a real shell, which runs the user's startup files before its prompt.
 const SHELL_QUIET_FOR: Duration = Duration::from_secs(4);
@@ -103,11 +105,18 @@ fn an_idle_window_runs_no_view_and_draws_no_frame_with_any_pane_open() {
             QUIET_FOR
         };
         let mut last = Instant::now();
+        let mut still = 0;
         for _ in 0..WARM_STEPS {
             if step(&mut rt, dt) || !rt.state().toasts.shown().is_empty() {
                 last = Instant::now();
+                still = 0;
+            } else {
+                still += 1;
             }
-            if last.elapsed() > quiet_for {
+            // Quiet is: no timer waits (a one-shot, like Repeater's save, is run out, not
+            // guessed at), nothing drew for a few simulated seconds, and no thread called back
+            // for a while of the wall clock.
+            if rt.timer_delay().is_none() && still >= QUIET_STEPS && last.elapsed() > quiet_for {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
