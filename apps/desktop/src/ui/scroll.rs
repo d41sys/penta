@@ -14,7 +14,10 @@
 //! Fades are drawn inside the scroll tree, above its rows and within its ancestor clips.
 //! They are keyed `<key>-fade-top`, `-fade-bottom`, `-fade-start` and `-fade-end`.
 
-use weft::{Color, Cx, El, Path, Point, ScrollState, Theme, el, path};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use weft::{Act, Color, Cx, El, Path, Point, ScrollState, Theme, WheelSettings, el, path};
 
 use super::tokens::color;
 
@@ -61,13 +64,13 @@ fn over(top: Color, under: Color) -> Color {
 
 /// Whether there is more of the content before and after the view along one axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct More {
-    pub before: bool,
-    pub after: bool,
+struct More {
+    before: bool,
+    after: bool,
 }
 
 /// What lies beyond each edge of a view at `offset` of `viewport` over `content` (px, one axis).
-pub fn more(offset: f32, viewport: f32, content: f32) -> More {
+fn more(offset: f32, viewport: f32, content: f32) -> More {
     let max = content - viewport;
     More {
         before: max > 0.5 && offset > 0.5,
@@ -75,17 +78,15 @@ pub fn more(offset: f32, viewport: f32, content: f32) -> More {
     }
 }
 
-/// What lies beyond each edge of a scroll view. A scroll handler that skips the view
-/// (`Act::view_unchanged`) must not skip it when this changes, or the fades go stale:
-/// `if std::mem::replace(&mut s.edges, Edges::of(&st)) == Edges::of(&st) { a.view_unchanged() }`.
+/// What lies beyond each edge of a scroll view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Edges {
-    pub x: More,
-    pub y: More,
+struct Edges {
+    x: More,
+    y: More,
 }
 
 impl Edges {
-    pub fn of(st: &ScrollState) -> Edges {
+    fn of(st: &ScrollState) -> Edges {
         Edges {
             x: more(st.offset.x, st.viewport.w, st.content.w),
             y: more(st.offset.y, st.viewport.h, st.content.h),
@@ -93,7 +94,27 @@ impl Edges {
     }
 }
 
+/// How the wheel scrolls everywhere (`Runtime::set_wheel`): a notch of a mouse wheel moves
+/// three rows of a table, whatever the system says its lines are worth, and does not glide. A
+/// trackpad reports pixels, which Weft passes through as they come, so the OS's own momentum
+/// is the only easing there is.
+pub fn wheel() -> WheelSettings {
+    WheelSettings {
+        notch: Some(WHEEL_NOTCH),
+        glide: false,
+    }
+}
+
+/// Three rows of 32 px.
+const WHEEL_NOTCH: f32 = 96.0;
+
 /// A scroll view with no bar, faded at an edge with more beyond it.
+///
+/// What a fade draws from (which edges have more beyond them, how big the view is) is kept
+/// by [`track`], which the view's `on_scroll` calls: asking the window for the whole scroll
+/// state (`Cx::scroll`) would run the app's view on every frame of every scroll. A view that
+/// sets its own `on_scroll` after these must call [`track`] in it and run the view when it
+/// says so (see its doc).
 pub trait FadeScroll: Sized {
     /// Scrolls up and down; `key` names it (and is set on it), `on` is what it sits on.
     fn fade_scroll_y(self, cx: &Cx, key: &str, on: Surface) -> Self;
@@ -118,31 +139,120 @@ impl<S: 'static> FadeScroll for El<S> {
     }
 }
 
-/// Absolute children are positioned in the content's coordinates. Adding the scroll offset
-/// keeps them at the viewport edge; z-order puts them above rows without lifting them out
-/// of the scroll view's clip.
+/// What a scroll view's fades are drawn from: the edges with more beyond them and the size of
+/// the view. Moving the offset within them changes nothing that is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Drawn {
+    edges: Edges,
+    viewport: (f32, f32),
+}
+
+thread_local! {
+    /// What each fading view showed when it last said so, by key. The UI is one thread; the
+    /// view reads this instead of asking the window for the scroll state, which would run the
+    /// view for every pixel scrolled.
+    static SEEN: RefCell<HashMap<String, Drawn>> = RefCell::new(HashMap::new());
+}
+
+/// Records what the scroll view `key` shows now. True when its fades are no longer what is
+/// drawn, so the app's view must run again; false when only the offset moved within the same
+/// edges, and the handler should say `Act::view_unchanged()` unless it changed other state:
+///
+/// ```ignore
+/// .fade_scroll_y(cx, KEY, Surface::Island)
+/// .on_scroll_with(|s: &mut App, a: &mut Act, st: ScrollState| {
+///     let fades = ui::track(KEY, &st);
+///     if !load_more(s, &st) && !fades { a.view_unchanged(); }
+/// })
+/// ```
+///
+/// `fade_scroll_*` and the grids lay the fades over (`fades_over`) set a handler that calls
+/// this; a view that replaces it with its own `on_scroll` must call it too.
+pub fn track(key: &str, st: &ScrollState) -> bool {
+    let now = Drawn {
+        edges: Edges::of(st),
+        viewport: (st.viewport.w, st.viewport.h),
+    };
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        match seen.get_mut(key) {
+            Some(was) if *was == now => false,
+            Some(was) => {
+                *was = now;
+                true
+            }
+            None => {
+                seen.insert(key.to_string(), now);
+                true
+            }
+        }
+    })
+}
+
+/// The size of the scroll view `key` as it last said so (`None` before it has): what a key
+/// handler needs to move by a page, since it has no `Cx`.
+pub fn viewport(key: &str) -> Option<(f32, f32)> {
+    drawn(key).map(|d| d.viewport)
+}
+
+/// Whether the scroll view `key` has more content than it shows along y, as it last said so.
+pub fn overflows_y(key: &str) -> bool {
+    drawn(key).is_some_and(|d| d.edges.y != More::default())
+}
+
+fn drawn(key: &str) -> Option<Drawn> {
+    SEEN.with(|seen| seen.borrow().get(key).copied())
+}
+
+/// The handler of a fading view that has no work of its own.
+fn tracker<S: 'static>(view: El<S>, key: &str) -> El<S> {
+    let key = key.to_string();
+    view.on_scroll_with(move |_: &mut S, act: &mut Act, st: ScrollState| {
+        if !track(&key, &st) {
+            act.view_unchanged();
+        }
+    })
+}
+
+/// The fades ride a zero-size holder pinned to the top of the view (`sticky_top`: the runtime
+/// carries it as the content scrolls, with no view run), so only an edge that comes or goes,
+/// or a view that is resized, builds them again. A view that scrolls sideways asks for its
+/// horizontal offset, which has no sticky: it runs the view as it scrolls sideways.
 fn faded<S: 'static>(view: El<S>, cx: &Cx, key: &str, on: Surface, axes: (bool, bool)) -> El<S> {
-    let view = view.key(key);
-    match cx.scroll(key) {
-        Some(st) => view.children(edge_nodes(
-            cx,
-            key,
-            on,
-            axes,
-            &st,
-            (st.offset.x, st.offset.y),
-            0.0,
-        )),
-        None => view,
+    let view = tracker(view.key(key), key);
+    let Some(seen) = drawn(key) else {
+        return view;
+    };
+    let ox = if axes.0 {
+        cx.horizontal_viewport(key).map_or(0.0, |(x, _)| x)
+    } else {
+        0.0
+    };
+    let nodes = edge_nodes(cx, key, on, axes, &seen, 0.0);
+    if nodes.is_empty() {
+        return view;
     }
+    view.child(
+        el().key(format!("{key}-fades"))
+            .absolute()
+            .left(ox)
+            .top(0.0)
+            .w(0.0)
+            .h(0.0)
+            .z_index(1)
+            .sticky_top()
+            .a11y_hidden(true)
+            .children(nodes),
+    )
 }
 
 /// The fades of `key`, a scroll view that builds its own content (a virtual grid with a sticky
 /// header `header` px high, which its top fade starts under), positioned in a box laid exactly
-/// over it: `col().child(grid).children(ui::fades_over(..))`.
+/// over it: `col().child(grid).children(ui::fades_over(..))`. The grid's `on_scroll` must call
+/// [`track`].
 pub fn fades_over<S: 'static>(cx: &Cx, key: &str, on: Surface, header: f32) -> Vec<El<S>> {
-    match cx.scroll(key) {
-        Some(st) => edge_nodes(cx, key, on, (true, true), &st, (0.0, 0.0), header),
+    match drawn(key) {
+        Some(seen) => edge_nodes(cx, key, on, (true, true), &seen, header),
         None => Vec::new(),
     }
 }
@@ -152,23 +262,22 @@ fn edge_nodes<S: 'static>(
     key: &str,
     on: Surface,
     (x, y): (bool, bool),
-    st: &ScrollState,
-    (ox, oy): (f32, f32),
+    seen: &Drawn,
     header: f32,
 ) -> Vec<El<S>> {
     let base = on.color(cx.theme());
-    let (vw, vh) = (st.viewport.w, st.viewport.h);
+    let (vw, vh) = seen.viewport;
     let height = (vh - header).max(0.0);
     let dy = FADE_Y.min(height / 2.0);
     let dx = FADE_X.min(vw / 2.0);
-    fades(st, x, y)
+    fades(&seen.edges, x, y)
         .into_iter()
         .filter_map(|edge| {
             let (left, top, w, h) = match edge {
-                Edge::Top => (ox, oy + header, vw, dy),
-                Edge::Bottom => (ox, oy + vh - dy, vw, dy),
-                Edge::Start => (ox, oy + header, dx, height),
-                Edge::End => (ox + vw - dx, oy + header, dx, height),
+                Edge::Top => (0.0, header, vw, dy),
+                Edge::Bottom => (0.0, vh - dy, vw, dy),
+                Edge::Start => (0.0, header, dx, height),
+                Edge::End => (vw - dx, header, dx, height),
             };
             (w > 0.0 && h > 0.0).then(|| edge.paint(key, base, (left, top, w, h), cx.scale()))
         })
@@ -236,23 +345,21 @@ impl Edge {
 }
 
 /// The edges of a view that fade: those with more beyond them, on the axes it scrolls.
-fn fades(st: &ScrollState, x: bool, y: bool) -> Vec<Edge> {
+fn fades(edges: &Edges, x: bool, y: bool) -> Vec<Edge> {
     let mut out = Vec::new();
     if y {
-        let m = more(st.offset.y, st.viewport.h, st.content.h);
-        if m.before {
+        if edges.y.before {
             out.push(Edge::Top);
         }
-        if m.after {
+        if edges.y.after {
             out.push(Edge::Bottom);
         }
     }
     if x {
-        let m = more(st.offset.x, st.viewport.w, st.content.w);
-        if m.before {
+        if edges.x.before {
             out.push(Edge::Start);
         }
-        if m.after {
+        if edges.x.after {
             out.push(Edge::End);
         }
     }
@@ -348,5 +455,51 @@ mod tests {
         settle(&mut rt);
         assert!(rt.rect_of("list-fade-top").is_some());
         assert!(rt.rect_of("list-fade-bottom").is_none());
+    }
+
+    #[test]
+    fn scrolling_between_the_same_edges_runs_no_view_and_the_fades_stay_on_the_edges() {
+        let mut rt = Runtime::new(Rows(20, None), view, (200.0, 300.0), 1.0, false);
+        settle(&mut rt);
+        rt.scroll_by("list", 0.0, 40.0);
+        settle(&mut rt);
+        let list = rt.rect_of("list").expect("the list is laid out");
+        assert!(rt.rect_of("list-fade-top").is_some());
+        assert!(rt.rect_of("list-fade-bottom").is_some());
+        let views = rt.stats().views_run;
+        for _ in 0..5 {
+            rt.scroll_by("list", 0.0, 20.0);
+            settle(&mut rt);
+        }
+        assert_eq!(rt.stats().views_run, views, "the offset is not state");
+        let top = rt.rect_of("list-fade-top").expect("the top fades");
+        let bottom = rt.rect_of("list-fade-bottom").expect("the bottom fades");
+        assert!((top.y - list.y).abs() < 0.5, "the top fade rides the top");
+        assert!(
+            (bottom.y + FADE_Y - (list.y + list.h)).abs() < 0.5,
+            "the bottom fade rides the bottom"
+        );
+    }
+
+    /// A view that sets its own `on_scroll` replaces the one `fade_scroll_*` set, and its fades
+    /// stop following the view unless the handler calls [`track`].
+    #[test]
+    fn every_scroll_handler_that_replaces_the_fades_keeps_them_tracked() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let src = std::fs::read_to_string(&path).unwrap();
+                    if src.contains(".on_scroll_with(") && !src.contains("track(") {
+                        found.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(std::path::Path::new("src"), &mut found);
+        assert!(found.is_empty(), "no `track` in {found:?}");
     }
 }

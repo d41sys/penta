@@ -21,6 +21,8 @@ use crate::suite::ToolSource;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Responses larger than this are cut off (the rest is not needed to judge a probe).
 pub(crate) const MAX_RAW_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Longest chunk-size line (extensions included) or trailer section a raw read accepts.
+const MAX_CHUNK_META_BYTES: usize = 64 * 1024;
 
 pub(crate) trait RawIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> RawIo for T {}
@@ -120,6 +122,8 @@ impl RawTarget {
             io,
             buf: Vec::new(),
             cert_error,
+            #[cfg(test)]
+            peak_buf: 0,
         })
     }
 }
@@ -169,6 +173,10 @@ pub(crate) struct RawResponse {
     pub body: Vec<u8>,
     /// Why the upstream certificate was not trusted, when the connection was TLS.
     pub cert_error: Option<String>,
+    /// The connection sits at the start of the next response. False when the body was cut
+    /// at [`MAX_RAW_RESPONSE_BYTES`] (the rest is still unread), ran to the close, or the
+    /// response switched protocols: nothing more may be read from it as HTTP/1.1.
+    pub reusable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +193,9 @@ pub(crate) struct RawConn {
     /// Bytes read past the end of the previous response.
     buf: Vec<u8>,
     cert_error: Option<String>,
+    /// The longest `buf` has been, so a test can bound what a response makes it hold.
+    #[cfg(test)]
+    peak_buf: usize,
 }
 
 impl RawConn {
@@ -210,7 +221,29 @@ impl RawConn {
             Ok(Ok(0)) => Ok(false),
             Ok(Ok(n)) => {
                 self.buf.extend_from_slice(&chunk[..n]);
+                #[cfg(test)]
+                {
+                    self.peak_buf = self.peak_buf.max(self.buf.len());
+                }
                 Ok(true)
+            }
+        }
+    }
+
+    /// Read responses until a final one: `1xx` interim responses (`100 Continue`, `103 Early
+    /// Hints`) are skipped, so the response read is the one that answers the request. `101`
+    /// is final.
+    pub(crate) async fn read_final_response(
+        &mut self,
+        timeout: Duration,
+        head_only: bool,
+    ) -> Result<RawResponse, RawReadError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let resp = self.read_response(left, head_only).await?;
+            if !(100..200).contains(&resp.status) || resp.status == 101 {
+                return Ok(resp);
             }
         }
     }
@@ -246,16 +279,20 @@ impl RawConn {
             .collect();
         self.buf.drain(..head_end);
         let header = |name: &str| headers.get(name);
+        let mut reusable = status != 101;
         let body = if head_only || status < 200 || status == 204 || status == 304 {
             Vec::new()
         } else if headers
             .get_all("transfer-encoding")
             .any(|v| v.to_ascii_lowercase().contains("chunked"))
         {
-            self.read_chunked(deadline).await?
+            let (body, cut) = self.read_chunked(deadline).await?;
+            reusable &= !cut;
+            body
         } else if let Some(len) =
             header("content-length").and_then(|v| v.trim().parse::<usize>().ok())
         {
+            reusable &= len <= MAX_RAW_RESPONSE_BYTES;
             let len = len.min(MAX_RAW_RESPONSE_BYTES);
             while self.buf.len() < len {
                 if !self.fill(deadline).await? {
@@ -265,6 +302,7 @@ impl RawConn {
             self.buf.drain(..len).collect()
         } else {
             // Delimited by close.
+            reusable = false;
             loop {
                 if self.buf.len() >= MAX_RAW_RESPONSE_BYTES {
                     break;
@@ -282,47 +320,96 @@ impl RawConn {
             headers,
             body,
             cert_error: self.cert_error.clone(),
+            reusable,
         })
     }
 
-    async fn read_chunked(&mut self, deadline: Instant) -> Result<Vec<u8>, RawReadError> {
+    /// Read a chunked body, keeping at most [`MAX_RAW_RESPONSE_BYTES`] of it; `true` when it
+    /// was cut there.
+    ///
+    /// The declared sizes are not trusted: chunk data is copied into the body as it arrives
+    /// and reading stops once the cap is full while more is declared, so the reader never
+    /// holds more than the cap plus one read, however large a chunk claims to be. The rest
+    /// stays unread, so a cut response leaves the connection unusable for another response.
+    /// A size line (with its extensions) and the trailer section are each bounded by
+    /// [`MAX_CHUNK_META_BYTES`]; a size that does not fit, or is too long to frame, is an
+    /// error.
+    async fn read_chunked(&mut self, deadline: Instant) -> Result<(Vec<u8>, bool), RawReadError> {
         let mut body = Vec::new();
         loop {
-            let line_end = loop {
-                if let Some(i) = find(&self.buf, b"\r\n") {
-                    break i;
-                }
-                if !self.fill(deadline).await? {
-                    return Err(RawReadError::Closed);
-                }
+            let Some(line_end) = self.line_end(deadline).await? else {
+                return Err(RawReadError::Closed);
             };
             let size_text = String::from_utf8_lossy(&self.buf[..line_end]).to_string();
             let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-                .map_err(|_| RawReadError::Invalid(format!("bad chunk size '{size_text}'")))?;
+                .ok()
+                .filter(|size| size.checked_add(2).is_some())
+                .ok_or_else(|| {
+                    RawReadError::Invalid(format!(
+                        "bad chunk size '{}'",
+                        size_text.chars().take(32).collect::<String>()
+                    ))
+                })?;
             self.buf.drain(..line_end + 2);
             if size == 0 {
                 // Trailers end with an empty line.
+                let mut trailers = 0_usize;
                 loop {
-                    if let Some(i) = find(&self.buf, b"\r\n") {
-                        let empty = i == 0;
-                        self.buf.drain(..i + 2);
-                        if empty {
-                            return Ok(body);
-                        }
-                    } else if !self.fill(deadline).await? {
-                        return Ok(body);
+                    let Some(i) = self.line_end(deadline).await? else {
+                        return Ok((body, false));
+                    };
+                    self.buf.drain(..i + 2);
+                    if i == 0 {
+                        return Ok((body, false));
+                    }
+                    trailers += i + 2;
+                    if trailers > MAX_CHUNK_META_BYTES {
+                        return Err(RawReadError::Invalid("trailers too large".into()));
                     }
                 }
             }
-            while self.buf.len() < size + 2 {
+            let mut left = size;
+            while left > 0 {
+                if body.len() == MAX_RAW_RESPONSE_BYTES {
+                    return Ok((body, true));
+                }
+                if self.buf.is_empty() && !self.fill(deadline).await? {
+                    return Err(RawReadError::Closed);
+                }
+                let take = left
+                    .min(self.buf.len())
+                    .min(MAX_RAW_RESPONSE_BYTES - body.len());
+                body.extend_from_slice(&self.buf[..take]);
+                self.buf.drain(..take);
+                left -= take;
+            }
+            while self.buf.len() < 2 {
                 if !self.fill(deadline).await? {
                     return Err(RawReadError::Closed);
                 }
             }
-            if body.len() < MAX_RAW_RESPONSE_BYTES {
-                body.extend_from_slice(&self.buf[..size]);
+            if !self.buf.starts_with(b"\r\n") {
+                return Err(RawReadError::Invalid(
+                    "chunk data longer than its size".into(),
+                ));
             }
-            self.buf.drain(..size + 2);
+            self.buf.drain(..2);
+        }
+    }
+
+    /// Where the next CRLF starts in the buffer, reading more as needed; `None` on end of
+    /// stream. A line longer than [`MAX_CHUNK_META_BYTES`] is an error.
+    async fn line_end(&mut self, deadline: Instant) -> Result<Option<usize>, RawReadError> {
+        loop {
+            if let Some(i) = find(&self.buf, b"\r\n") {
+                return Ok(Some(i));
+            }
+            if self.buf.len() > MAX_CHUNK_META_BYTES {
+                return Err(RawReadError::Invalid("chunk line too long".into()));
+            }
+            if !self.fill(deadline).await? {
+                return Ok(None);
+            }
         }
     }
 }
@@ -570,6 +657,7 @@ pub(crate) async fn send_verbatim(
             body_utf8,
             duration_ms,
             http_version: HttpVersion::Http11,
+            connection_reused: false,
         },
     ))
 }
@@ -588,6 +676,7 @@ mod tests {
             io: Box::new(client),
             buf: Vec::new(),
             cert_error: None,
+            peak_buf: 0,
         }
     }
 
@@ -609,12 +698,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interim_responses_are_skipped_up_to_the_final_one() {
+        let mut c = conn(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+        );
+        let resp = c
+            .read_final_response(Duration::from_secs(2), false)
+            .await
+            .map(|r| (r.status, r.body, r.reusable));
+        assert_eq!(resp, Ok((201, b"ok".to_vec(), true)));
+        let upgrade = c.read_final_response(Duration::from_secs(2), false).await;
+        assert_eq!(
+            upgrade.map(|r| (r.status, r.reusable)),
+            Ok((101, false)),
+            "101 is final, and nothing after it is HTTP/1.1"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_cut_at_the_cap_or_ended_by_close_is_not_reusable() {
+        let mut huge = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            MAX_RAW_RESPONSE_BYTES + 1
+        )
+        .into_bytes();
+        huge.resize(huge.len() + MAX_RAW_RESPONSE_BYTES + 1, b'a');
+        let cut = conn(&huge)
+            .read_response(Duration::from_secs(5), false)
+            .await
+            .map(|r| (r.body.len(), r.reusable));
+        assert_eq!(cut, Ok((MAX_RAW_RESPONSE_BYTES, false)));
+        let to_close = conn(b"HTTP/1.1 200 OK\r\n\r\nall of it")
+            .read_response(Duration::from_secs(2), false)
+            .await
+            .map(|r| (r.body, r.reusable));
+        assert_eq!(to_close, Ok((b"all of it".to_vec(), false)));
+    }
+
+    /// A [`RawConn`] to a local server that writes `pieces` with `gap` between them, then
+    /// holds the connection open for 10 s.
+    async fn served(
+        pieces: Vec<Vec<u8>>,
+        gap: Duration,
+    ) -> Result<RawConn, Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            for piece in pieces {
+                if sock.write_all(&piece).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(gap).await;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        Ok(RawConn {
+            io: Box::new(TcpStream::connect(addr).await?),
+            buf: Vec::new(),
+            cert_error: None,
+            peak_buf: 0,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_chunk_size_that_overflows_is_an_error_not_a_panic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for size in [&b"ffffffffffffffff"[..], b"1ffffffffffffffff", b"zz"] {
+            let mut c = served(
+                vec![head.clone(), [size, b"\r\nabc\r\n0\r\n\r\n"].concat()],
+                Duration::ZERO,
+            )
+            .await?;
+            let read =
+                tokio::spawn(async move { c.read_response(Duration::from_secs(2), false).await })
+                    .await?;
+            assert!(
+                matches!(read, Err(RawReadError::Invalid(_))),
+                "{}: {read:?}",
+                String::from_utf8_lossy(size)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_huge_declared_chunk_is_never_buffered_past_the_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut pieces =
+            vec![b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40000000\r\n".to_vec()];
+        // A trickle that runs past the cap, then nothing more of the declared 1 GiB.
+        pieces.extend(std::iter::repeat_n(
+            vec![b'a'; 64 * 1024],
+            MAX_RAW_RESPONSE_BYTES / (64 * 1024) + 4,
+        ));
+        let mut c = served(pieces, Duration::from_millis(1)).await?;
+        let resp = c.read_response(Duration::from_secs(10), false).await;
+        assert_eq!(
+            resp.as_ref().map(|r| (r.body.len(), r.reusable)),
+            Ok((MAX_RAW_RESPONSE_BYTES, false)),
+            "cut at the cap without waiting for the rest"
+        );
+        assert!(c.peak_buf <= 2 * 16 * 1024, "buffered {}", c.peak_buf);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chunk_lines_and_trailers_are_bounded() {
+        let long_extension = [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x="[..],
+            &vec![b'x'; MAX_CHUNK_META_BYTES + 1],
+        ]
+        .concat();
+        let mut trailers = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();
+        for _ in 0..(MAX_CHUNK_META_BYTES / 1024 + 1) {
+            trailers.extend_from_slice(&[vec![b'x'; 1022], b"\r\n".to_vec()].concat());
+        }
+        trailers.extend_from_slice(b"\r\n");
+        for bytes in [long_extension, trailers] {
+            let read = conn(&bytes)
+                .read_response(Duration::from_secs(2), false)
+                .await;
+            assert!(matches!(read, Err(RawReadError::Invalid(_))), "{read:?}");
+        }
+        let ok = conn(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=b\r\nabc\r\n0\r\nX-T: 1\r\n\r\n")
+            .read_response(Duration::from_secs(2), false)
+            .await
+            .map(|r| (r.body, r.reusable));
+        assert_eq!(ok, Ok((b"abc".to_vec(), true)));
+    }
+
+    #[tokio::test]
     async fn a_silent_server_times_out() {
         let (client, _server) = tokio::io::duplex(64);
         let mut c = RawConn {
             io: Box::new(client),
             buf: Vec::new(),
             cert_error: None,
+            peak_buf: 0,
         };
         assert_eq!(
             c.read_response(Duration::from_millis(50), false).await,

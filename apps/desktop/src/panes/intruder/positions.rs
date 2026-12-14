@@ -127,8 +127,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .w_full()
         .h_full()
         .child(target_row.build(app, cx))
-        .child(marker_row)
-        .child(ui::divider(t));
+        .child(marker_row);
 
     let err = s
         .build_error
@@ -175,7 +174,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                     .key(format!("intruder-pos-tag-{idx}")),
             );
         }
-        out = out.child(ui::divider(t)).child(strip);
+        out = out.child(strip);
     }
     out
 }

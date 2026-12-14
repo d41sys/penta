@@ -846,7 +846,6 @@ pub fn side(app: &App, cx: &Cx, request: bool, size: Size) -> El<App> {
         .w_full()
         .h_full()
         .child(header(app, cx, which, size))
-        .child(ui::divider(cx.theme()))
         .child(lines)
 }
 

@@ -1299,6 +1299,8 @@ mod tests {
             max_backoff_ms: 200,
         })?;
 
+        // The backoff runs from the outcome that opened the circuit, so the clock starts first.
+        let started = Instant::now();
         pacer.record_outcome("compat.lab.local", 502, 10);
         pacer.record_outcome("compat.lab.local", 503, 10);
         assert_eq!(
@@ -1306,7 +1308,6 @@ mod tests {
             CircuitState::Open
         );
 
-        let started = Instant::now();
         pacer.acquire("compat.lab.local").await;
         assert!(started.elapsed() >= Duration::from_millis(25));
         assert_eq!(

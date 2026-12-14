@@ -19,7 +19,7 @@ use penta_proxy::authz::{
 use penta_proxy::intruder::{AttackContext, AttackControl};
 use penta_proxy::{ReplayRequest, decode_body_for_text};
 use serde::{Deserialize, Serialize};
-use weft::kit::{Banner, ContextMenu, ContextMenuModel, MenuOption, ProgressBar, Switch, Tone};
+use weft::kit::{Banner, ContextMenu, ContextMenuModel, MenuOption, ProgressBar, Tone};
 use weft::{Act, Align, Builtin, ContextEvent, Cx, El, Proxy, col, row};
 
 use crate::App;
@@ -1617,8 +1617,7 @@ fn matrix_tab(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(matrix_toolbar(app, cx, width, counts, visible.len()))
-        .child(ui::divider(t));
+        .child(matrix_toolbar(app, cx, width, counts, visible.len()));
 
     if let Some(run) = &s.latest_run {
         let frac = if run.total == 0 {
@@ -1639,28 +1638,26 @@ fn matrix_tab(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             run.tested,
             run.total
         );
-        out = out
-            .child(
-                row()
-                    .key("authz-run-progress-bar")
-                    .w_full()
-                    .shrink(0.0)
-                    .h(tk.control_h)
-                    .pad_xy(tk.inset, 0.0)
-                    .gap(tk.block)
-                    .align(Align::Center)
-                    .child(
-                        ProgressBar::new("authz-progress", "Run progress")
-                            .value(Some(frac))
-                            .value_text(format!("{}%", (frac * 100.0).round() as u32))
-                            .tone(tone)
-                            .build(cx)
-                            .w(0.0)
-                            .grow(1.0),
-                    )
-                    .child(role::label(t, words).color(t.colors.text_muted).shrink(0.0)),
-            )
-            .child(ui::divider(t));
+        out = out.child(
+            row()
+                .key("authz-run-progress-bar")
+                .w_full()
+                .shrink(0.0)
+                .h(tk.control_h)
+                .pad_xy(tk.inset, 0.0)
+                .gap(tk.block)
+                .align(Align::Center)
+                .child(
+                    ProgressBar::new("authz-progress", "Run progress")
+                        .value(Some(frac))
+                        .value_text(format!("{}%", (frac * 100.0).round() as u32))
+                        .tone(tone)
+                        .build(cx)
+                        .w(0.0)
+                        .grow(1.0),
+                )
+                .child(role::label(t, words).color(t.colors.text_muted).shrink(0.0)),
+        );
     }
 
     if !s.loaded && s.results.is_empty() {
@@ -2009,7 +2006,6 @@ fn settings_tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(scroll.child(col().w_full().max_w(PAGE_MAX_W).child(page)))
-        .child(ui::divider(t))
         .child(footer)
 }
 
@@ -2270,7 +2266,7 @@ fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let s = &app.authz;
     let switch = |key: &str, label: &str, on: bool, set: fn(&mut AuthzForm, bool)| {
-        Switch::new(key, label)
+        ui::switch(key, label)
             .on(on)
             .hide_label()
             .on_change(move |app: &mut App, _, v| set(&mut app.authz.form, v))

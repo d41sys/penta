@@ -24,6 +24,8 @@ fi
 
 if [[ $- == *i* && -z ${_penta_integrated-} ]]; then
 _penta_integrated=1
+# The drain secret stays in this shell: programs it starts must not be able to read it.
+builtin export -n PENTA_DRAIN 2>/dev/null
 _penta_dir=${BASH_SOURCE[0]%/*}
 _penta_status=0
 _penta_duration=0
@@ -145,9 +147,28 @@ _penta_precmd_start() {
   return $ret
 }
 
-# Last PROMPT_COMMAND entry: wraps whatever PS1 the user's prompt just set in the prompt marks.
+# Has Penta throw away input typed or pasted while a program ran, before the prompt is drawn:
+# the command line is checked before Penta sends it, and these keys never were. The request
+# carries this session's secret (PENTA_DRAIN, kept out of the environment of everything the shell
+# starts); Penta flushes the terminal's input and answers with `: PENTA-DRAIN-ACK-<secret>` on a
+# line. This reads and drops every line up to that one, and gives up after a second of silence,
+# so a terminal that does not answer costs one second per prompt, not a hang. Needs only
+# `read -t` with whole seconds, so bash 3.2 (macOS's /bin/bash) runs it too.
+_penta_drain() {
+  [[ -n ${PENTA_DRAIN-} ]] || return 0
+  local k
+  builtin printf '\e]6973;drain;%s\e\\' "$PENTA_DRAIN"
+  while builtin read -rs -t 1 k 2>/dev/null; do
+    [[ $k == *"PENTA-DRAIN-ACK-$PENTA_DRAIN" ]] && break
+  done
+  return 0
+}
+
+# Last PROMPT_COMMAND entry: drains typeahead, then wraps whatever PS1 the user's prompt just set
+# in the prompt marks. The exit status is preserved.
 _penta_precmd_end() {
   local ret=$?
+  _penta_drain
   PS1=${PS1//"$_penta_ps1_a"/}
   PS1=${PS1//"$_penta_ps1_b"/}
   PS1=$_penta_ps1_a$PS1$_penta_ps1_b

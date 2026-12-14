@@ -2943,6 +2943,7 @@ dependencies = [
  "penta-core",
  "penta-policy",
  "portable-pty",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "sysinfo",

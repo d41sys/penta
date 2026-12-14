@@ -90,3 +90,46 @@ tick 100
 press intruder-tabs:0
 tick 100
 settle
+== grep-invalid
+press intruder-tabs:1
+press intruder-payload-type
+tick 100
+press intruder-payload-type:list:2
+tick 100
+settle
+== grep-ready
+focus intruder-grep-initial:input
+type t
+focus intruder-grep-after:input
+type next=
+tick 100
+settle
+== settings-one-at-a-time
+press intruder-tabs:2
+tick 100
+settle
+== cluster-refused
+press intruder-tabs:0
+press intruder-mode
+tick 100
+press intruder-mode:list:3
+press intruder-add-marker
+press intruder-tabs:1
+press intruder-payload-set:0
+tick 100
+settle
+== chain-stopped
+press intruder-tabs:0
+press intruder-mode
+tick 100
+press intruder-mode:list:0
+focus intruder-target:input
+key a cmd
+type http://127.0.0.1:{echo}
+press intruder-start
+tick 1000
+settle
+== chain-stopped-select
+press intruder-row-1
+tick 100
+settle

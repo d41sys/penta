@@ -150,17 +150,10 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         .w_full()
         .h(BAR_H)
         .shrink(0.0)
+        .fill(t.colors.page)
         .pad_xy(tk.inset, 0.0)
         .gap(space::MD)
-        .align(Align::Center)
-        .child(
-            el().absolute()
-                .left(0.0)
-                .right(0.0)
-                .top(0.0)
-                .h(1.0)
-                .fill(ui::color::hairline(t)),
-        );
+        .align(Align::Center);
     if !app.headless() {
         bar = bar.on_interval_with(EVERY, |s: &mut App, _| refresh(s));
     }

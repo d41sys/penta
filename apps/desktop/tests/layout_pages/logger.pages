@@ -89,12 +89,49 @@ settle
 == paused
 key Escape
 tick 100
-press logger-live
+focus logger-live
+key Space
 tick 100
 settle
+expect logger-live checked = false
+expect logger-live-label text = Paused
+== paused-count
+key k cmd
+tick 100
+settle
+type Repeater
+tick 100
+key Enter
+tick 200
+focus repeater-target:input
+key a cmd
+type http://127.0.0.1:{echo}
+focus repeater-raw:area
+key a cmd
+type GET /logged-while-paused HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+key Enter
+press repeater-send
+tick 1500
+settle
+expect repeater-status-code label = HTTP 200
+key k cmd
+tick 100
+settle
+type Logger
+tick 100
+key Enter
+tick 500
+settle
+expect logger-live checked = false
+expect logger-live-label text = Paused, 1 new
 == no-match
 press logger-live
 tick 100
+expect logger-live checked = true
+expect logger-live-label text = Live
 focus logger-search:input
 type zzzz-no-such-thing
 tick 100

@@ -32,10 +32,18 @@ tick 1500
 press repeater-history
 tick 100
 settle
+== connection-meta
+key Escape
+tick 100
+settle
 == settings
 key Escape
 tick 100
 press repeater-settings
+tick 100
+settle
+== reuse-off
+press repeater-reuse-connection
 tick 100
 settle
 == redirect-select

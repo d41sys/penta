@@ -21,7 +21,7 @@ use penta_policy::{
 };
 use penta_proxy::{ReplayOptions, ReplayRequest, replay_with_options};
 use serde_json::{Value, json};
-use weft::kit::{MenuOption, Switch, Tone};
+use weft::kit::{MenuOption, Tone};
 use weft::md::Markdown;
 use weft::{Act, Align, Builtin, Cursor, Cx, El, TextAlign, col, el, row};
 
@@ -2111,7 +2111,6 @@ fn view_plugins(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .h(0.0)
         .w_full()
         .child(bar)
-        .child(ui::divider(t))
         .child(
             split
                 .build(cx, master, detail, |s| {
@@ -2223,7 +2222,7 @@ fn view_plugin_guide(app: &App, cx: &Cx, size: Size, sel: &LoadedPlugin) -> El<A
                 cx,
                 [ui::tag(
                     cx,
-                    format!("{} · {}", sel.license, class.label()),
+                    format!("{}, {}", sel.license, class.label()),
                     super::extensions::license_tone(class),
                 )],
             ),
@@ -2389,11 +2388,7 @@ fn view_plugin_guide(app: &App, cx: &Cx, size: Size, sel: &LoadedPlugin) -> El<A
                 .build(cx),
         );
 
-    col()
-        .key("tools-plugins-right")
-        .child(body)
-        .child(ui::divider(t))
-        .child(cmd_bar)
+    col().key("tools-plugins-right").child(body).child(cmd_bar)
 }
 
 // ---- Sub-tab 2: Custom tools -------------------------------------------------------------
@@ -2587,7 +2582,7 @@ fn view_custom_tool_editor(app: &App, cx: &Cx, size: Size) -> El<App> {
         size,
         "Enabled",
         "Agents can call it only while it is on.",
-        Switch::new("tools-ct-enabled", "Enabled")
+        ui::switch("tools-ct-enabled", "Enabled")
             .on(st.ct_enabled)
             .hide_label()
             .on_change(|app: &mut App, _, v| app.tools.ct_enabled = v)
@@ -2667,44 +2662,40 @@ fn view_custom_tool_editor(app: &App, cx: &Cx, size: Size) -> El<App> {
     ];
 
     let approval = st.ct_pending_approval.as_ref().map(|approval| {
-        col()
-            .key("tools-ct-approval")
-            .w_full()
-            .child(
-                row()
-                    .w_full()
-                    .pad_xy(tk.inset, tk.gap)
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(
-                        role::body(
-                            t,
-                            format!(
-                                "Running \"{}\" needs approval: {}",
-                                approval.tool_name, approval.reason
-                            ),
-                        )
-                        .color(t.colors.warning)
-                        .min_w(0.0)
-                        .grow(1.0),
+        col().key("tools-ct-approval").w_full().child(
+            row()
+                .w_full()
+                .pad_xy(tk.inset, tk.gap)
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    role::body(
+                        t,
+                        format!(
+                            "Running \"{}\" needs approval: {}",
+                            approval.tool_name, approval.reason
+                        ),
                     )
-                    .child(
-                        ui::button(cx, "tools-ct-approval-cancel", "Cancel", Kind::Ghost)
-                            .on_press(|app, _| app.tools.ct_pending_approval = None)
-                            .build(cx),
-                    )
-                    .child(
-                        ui::button(
-                            cx,
-                            "tools-ct-approval-run",
-                            "Approve and run",
-                            Kind::Primary,
-                        )
-                        .on_press(|app, _| execute_custom_tool_action(app, true))
+                    .color(t.colors.warning)
+                    .min_w(0.0)
+                    .grow(1.0),
+                )
+                .child(
+                    ui::button(cx, "tools-ct-approval-cancel", "Cancel", Kind::Ghost)
+                        .on_press(|app, _| app.tools.ct_pending_approval = None)
                         .build(cx),
-                    ),
-            )
-            .child(ui::divider(t))
+                )
+                .child(
+                    ui::button(
+                        cx,
+                        "tools-ct-approval-run",
+                        "Approve and run",
+                        Kind::Primary,
+                    )
+                    .on_press(|app, _| execute_custom_tool_action(app, true))
+                    .build(cx),
+                ),
+        )
     });
 
     let mut body = col()
@@ -2864,24 +2855,20 @@ fn view_remote_mcp(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                 ],
             )
         };
-        col()
-            .key("tools-mcp-load-err")
-            .w_full()
-            .child(
-                row()
-                    .w_full()
-                    .pad_xy(tk.inset, tk.gap)
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(
-                        role::body(t, words)
-                            .color(t.colors.danger)
-                            .min_w(0.0)
-                            .grow(1.0),
-                    )
-                    .children(actions),
-            )
-            .child(ui::divider(t))
+        col().key("tools-mcp-load-err").w_full().child(
+            row()
+                .w_full()
+                .pad_xy(tk.inset, tk.gap)
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    role::body(t, words)
+                        .color(t.colors.danger)
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .children(actions),
+        )
     });
 
     let split = master_split(app, cx, "tools-mcp-split", size, width);
@@ -3061,7 +3048,7 @@ fn view_mcp_add(app: &App, cx: &Cx, size: Size) -> El<App> {
             size,
             "Allow local",
             "Let it reach loopback and private addresses.",
-            Switch::new("tools-mcp-local", "Allow local")
+            ui::switch("tools-mcp-local", "Allow local")
                 .on(st.mcp_allow_local)
                 .hide_label()
                 .on_change(|app: &mut App, _, v| app.tools.mcp_allow_local = v)
@@ -3539,7 +3526,6 @@ fn view_practice_labs(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .h(0.0)
         .w_full()
         .child(status)
-        .child(ui::divider(t))
         .child(
             split
                 .build(cx, master, detail, |s| {

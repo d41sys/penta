@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use penta_proxy::{AttackControl, IntruderRow};
-use weft::kit::{Banner, Checkbox, CodeEditor, ContextMenu, MenuOption, Tone};
+use weft::kit::{Banner, CodeEditor, ContextMenu, MenuOption, Tone};
 use weft::{ContextEvent, Cx, El, col, el, list, row, wrap_row};
 
 use super::host::ControlAction;
@@ -240,10 +240,15 @@ fn result_cols(ink: &grid::Ink, size: Size, shown: [bool; 4]) -> Vec<Col> {
     }
     if shown[3] && !compact {
         cols.push(Col {
-            title: "Error",
+            title: "Error or stop",
             w: W::Share(1.0),
             numeric: false,
-            value: |r| r.error.clone().unwrap_or_else(|| "—".to_string()),
+            value: |r| {
+                r.error
+                    .clone()
+                    .or_else(|| r.chain_stop.clone())
+                    .unwrap_or_else(|| "—".to_string())
+            },
         });
     }
     cols
@@ -313,9 +318,11 @@ fn result_row(app: &App, cx: &Cx, row_data: &IntruderRow, cols: &[Col]) -> El<Ap
                     ),
                 );
             }
-            "Error" => {
+            "Error or stop" => {
                 let color = if row_data.error.is_some() {
                     t.colors.danger
+                } else if row_data.chain_stop.is_some() {
+                    ink.body
                 } else {
                     ink.muted
                 };
@@ -390,6 +397,13 @@ fn inspector_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
         );
     };
     let selected_row = s.rows.iter().find(|r| r.index == row_idx);
+    let chain_stop = selected_row
+        .and_then(|r| r.chain_stop.clone())
+        .map(|reason| {
+            Banner::callout("intruder-chain-stop", Tone::Neutral, reason)
+                .title("Recursive grep stopped here")
+                .build(cx)
+        });
 
     if let Some(err) = &s.detail_error {
         return col()
@@ -423,6 +437,7 @@ fn inspector_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
                     .title("Request was not sent or failed")
                     .build(cx),
             )
+            .children(chain_stop)
             .child(role::data_muted(t, row_item.url.clone()).tooltip(row_item.url.clone()));
     }
 
@@ -449,6 +464,16 @@ fn inspector_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
     );
 
     let mut out = col().key("intruder-inspector").w_full().h_full();
+    if let Some(banner) = chain_stop {
+        out = out.child(
+            col()
+                .key("intruder-chain-stop-row")
+                .w_full()
+                .shrink(0.0)
+                .pad_xy(tk.inset, space::SM)
+                .child(banner),
+        );
+    }
     if let Some(row_item) = selected_row
         && !row_item.extracts.is_empty()
     {
@@ -476,7 +501,7 @@ fn inspector_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
                 .unwrap_or("extract");
             strip = strip.child(ui::tag(cx, format!("{name}: {val}"), Tone::Neutral));
         }
-        out = out.child(strip).child(ui::divider(t));
+        out = out.child(strip);
     }
     out.child(col().w_full().grow(1.0).h(0.0).child(split))
 }
@@ -510,7 +535,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let s = &app.intruder;
     ui::popover_panel("intruder-filter-panel", FILTER_KEY, "Filter")
         .child(
-            Checkbox::new("intruder-flagged-only", "Only flagged results")
+            ui::checkbox("intruder-flagged-only", "Only flagged results")
                 .state(s.flagged_only)
                 .on_change(|app: &mut App, _, c| app.intruder.flagged_only = c.is_on())
                 .build(cx),
@@ -566,7 +591,7 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
                 .build(cx),
         )
         .child(
-            Checkbox::new("intruder-sort-desc", "Descending")
+            ui::checkbox("intruder-sort-desc", "Descending")
                 .state(s.sort_desc)
                 .on_change(|app: &mut App, _, c| app.intruder.sort_desc = c.is_on())
                 .build(cx),
@@ -645,8 +670,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .key("intruder-results")
         .w_full()
         .h_full()
-        .child(bar.build(app, cx))
-        .child(ui::divider(t));
+        .child(bar.build(app, cx));
 
     if s.rows.is_empty() {
         let (title, words) = if s.is_running() {

@@ -14,7 +14,7 @@ mod workspace_page;
 use penta_core::WorkspaceStore;
 use penta_policy::ScopeRuleKind;
 use penta_pty::PtyConfig;
-use weft::kit::{Choice, RadioGroup, Switch, Tone};
+use weft::kit::{Choice, Tone};
 use weft::motion::{Motion, Transition};
 use weft::{
     Act, Align, Cx, Edges, El, FileChoice, Icon, Justify, Placement, Role, SaveOptions, col, el,
@@ -506,7 +506,6 @@ pub fn overlay(app: &App, cx: &Cx) -> Vec<El<App>> {
         .size(w, h)
         .radius(tk.radius.island)
         .fill(ui::color::island(t))
-        .border(1.0, ui::color::island_line(t))
         .clip()
         .initial_focus("settings-search:input")
         .on_dismiss_with(|s: &mut App, _| close(s))
@@ -583,7 +582,7 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .child(head)
         .child(scroll);
     let content = match section.and_then(|section| (section.spec().actions)(app, cx)) {
-        Some(bar) => content.child(ui::divider(t)).child(bar),
+        Some(bar) => content.child(bar),
         None => content,
     };
     if folded {
@@ -598,7 +597,6 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
             .w_full()
             .h_full()
             .child(nav(app, cx))
-            .child(ui::vdivider(t))
             .child(content)
     }
 }
@@ -1006,7 +1004,7 @@ fn appearance_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             size,
             "Status bar",
             "The bar along the window's bottom edge.",
-            Switch::new("settings-status-bar", "Status bar")
+            ui::switch("settings-status-bar", "Status bar")
                 .hide_label()
                 .on(a.status_bar)
                 .on_change(|s: &mut App, act, on| change(s, act, |ap| ap.status_bar = on))
@@ -1440,7 +1438,7 @@ fn browser_row(app: &App, cx: &Cx) -> El<App> {
     let name = chosen.as_ref().map_or("browser", |b| b.name.as_str());
     let personal_ok = chosen.as_ref().is_some_and(|b| b.user_data_dir.is_some());
     let p = prefs.clone();
-    let radio = RadioGroup::new(
+    let radio = ui::radio_group(
         "settings-profile",
         "Browser profile",
         [

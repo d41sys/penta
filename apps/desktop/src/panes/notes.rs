@@ -1132,7 +1132,6 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::Notes);
     let size = app.pane_size(cx, Pane::Notes);
     let (bar, body) = match app.notes.tab {
@@ -1158,7 +1157,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .child(bar)
-        .child(ui::divider(t))
         .child(body)
 }
 

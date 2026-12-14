@@ -1770,7 +1770,6 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::Bench);
     let size = app.pane_size(cx, Pane::Bench);
     let root = col().key("bench-root").w_full().h_full();
@@ -1780,13 +1779,11 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .children(new_run_dialog(app, cx)),
         BenchTab::PairedStatsGate => root
             .child(compare_toolbar(app, cx, pane_w))
-            .child(ui::divider(t))
             .child(view_compare(app, cx, size))
             .children(paste_dialog(app, cx))
             .children(settings_dialog(app, cx)),
         BenchTab::InspectPlugins => root
             .child(inspect_toolbar(app, cx, pane_w))
-            .child(ui::divider(t))
             .child(view_inspect(app, cx, size)),
     }
 }
@@ -2113,13 +2110,7 @@ fn run_detail(app: &App, cx: &Cx, size: Size) -> El<App> {
         "bench-suite-right",
         &title,
         trailing,
-        col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(strip)
-            .child(ui::divider(t))
-            .child(body),
+        col().w_full().grow(1.0).h(0.0).child(strip).child(body),
     )
 }
 

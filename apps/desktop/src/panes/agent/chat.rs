@@ -112,7 +112,6 @@ pub fn empty_chat(
                 .gap(space::SM)
                 .align(Align::Center)
                 .radius(tk.radius.control)
-                .border(1.0, color::hairline(t))
                 .hover_fill(color::hover(t))
                 .on_press(move |app: &mut App| fill(app, words.to_string()))
                 .child(

@@ -22,7 +22,7 @@ use penta_protect::{
     HoneytokenKind, HoneytokenRegistry, ScanSurface, SecretScanHit, SecretScanner,
 };
 use serde::{Deserialize, Serialize};
-use weft::kit::{MenuOption, Tone};
+use weft::kit::{ButtonVariant, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cursor, Cx, El, FileChoice, OpenOptions, TextAlign, col, el, row};
 
 use crate::App;
@@ -751,7 +751,7 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
                         app.toast(
                             Tone::Success,
                             format!(
-                                "Triaged {file_name}: {} · entropy {:.2}.",
+                                "Triaged {file_name}: {}, entropy {:.2}.",
                                 format_display_name(report.format),
                                 report.overall_entropy
                             ),
@@ -1025,7 +1025,7 @@ fn triage_and_save_bytes(app: &mut App, file_name: String, bytes: Vec<u8>) {
             app.toast(
                 Tone::Success,
                 format!(
-                    "Triaged {clean_name}: {} · {} strings · entropy {:.2}.",
+                    "Triaged {clean_name}: {}, {} strings, entropy {:.2}.",
                     format_display_name(report.format),
                     report.strings.len(),
                     report.overall_entropy
@@ -1623,7 +1623,6 @@ fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(bar.build(app, cx))
-        .child(ui::divider(t))
         .child(split)
 }
 
@@ -2097,20 +2096,14 @@ fn view_remediation(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
             ],
         ));
 
-    col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(bar)
-        .child(ui::divider(t))
-        .child(
-            split
-                .build(cx, master, detail, |s| {
-                    s.protect.splits.at("protect-rem-split")
-                })
-                .grow(1.0)
-                .h(0.0),
-        )
+    col().w_full().grow(1.0).h(0.0).child(bar).child(
+        split
+            .build(cx, master, detail, |s| {
+                s.protect.splits.at("protect-rem-split")
+            })
+            .grow(1.0)
+            .h(0.0),
+    )
 }
 
 fn posture_keep(filter: PostureFilter, status: PostureStatus) -> bool {
@@ -2123,6 +2116,28 @@ fn posture_keep(filter: PostureFilter, status: PostureStatus) -> bool {
     }
 }
 
+/// One choice of a filter: outlined, filled while it is the chosen one (the shape of the
+/// History filter's chips).
+fn filter_chip(
+    cx: &Cx,
+    key: &str,
+    label: &str,
+    on: bool,
+    set: impl Fn(&mut App) + 'static,
+) -> El<App> {
+    ui::button(cx, key, label, Kind::Quiet)
+        .variant(ButtonVariant::Outline)
+        .selected(on)
+        .on_press(move |s: &mut App, _| set(s))
+        .build(cx)
+}
+
+/// How wide a [`filter_chip`] with `label` needs to be.
+fn filter_chip_w(cx: &Cx, label: &str) -> f32 {
+    let tk = Tokens::of(cx.theme());
+    ui::text_w(tk.text.body.size, label) + 2.0 * tk.block + tk.gap
+}
+
 fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -2131,12 +2146,12 @@ fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
     let summary = compute_posture_score(&st.posture_checks);
 
     let chip = |key: &str, words: String, filter: PostureFilter, priority: u8| {
-        let w = ui::text_w(tk.text.body.size, &words) + 2.0 * tk.block;
+        let w = filter_chip_w(cx, &words);
         let on = st.posture_filter == filter;
         let item = Item::new(
-            ui::chip_toggle(cx, key, &words, on)
-                .on_change(move |s: &mut App, _, _| s.protect.posture_filter = filter)
-                .build(cx),
+            filter_chip(cx, key, &words, on, move |s| {
+                s.protect.posture_filter = filter
+            }),
             w,
         );
         if on || priority == 0 {
@@ -2324,7 +2339,6 @@ fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(bar)
-        .child(ui::divider(t))
         .child(super::workflows::table_head(
             cx,
             "protect-posture-head",
@@ -2355,7 +2369,6 @@ fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
 
 fn view_blue_incidents(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let st = &app.protect;
     let ink = grid::Ink::of(t);
 
@@ -2383,10 +2396,8 @@ fn view_blue_incidents(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
         };
         let set = move |s: &mut App| s.protect.incident_filter_sev = sev.map(str::to_string);
         let item = Item::new(
-            ui::chip_toggle(cx, &key, words, on)
-                .on_change(move |s: &mut App, _, _| set(s))
-                .build(cx),
-            ui::text_w(tk.text.body.size, words) + 2.0 * tk.block,
+            filter_chip(cx, &key, words, on, set),
+            filter_chip_w(cx, words),
         );
         if on || sev.is_none() {
             item
@@ -2532,7 +2543,7 @@ fn view_blue_incidents(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
         .child(rows);
 
     let detail = if st.inc_creating {
-        view_new_incident(app, cx, size)
+        view_new_incident(app, cx)
     } else {
         match selected {
             Some(inc) => view_incident_detail(app, cx, size, inc),
@@ -2552,7 +2563,6 @@ fn view_blue_incidents(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(bar)
-        .child(ui::divider(t))
         .children(
             st.incidents_error
                 .as_ref()
@@ -2606,37 +2616,31 @@ fn incidents_error_notice(cx: &Cx, err: &str, confirming: bool) -> El<App> {
             ],
         )
     };
-    col()
-        .key("protect-blue-load-error")
-        .w_full()
-        .child(
-            row()
-                .w_full()
-                .pad_xy(tk.inset, tk.gap)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    ui::text::body(t, words)
-                        .color(t.colors.danger)
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .children(actions),
-        )
-        .child(ui::divider(t))
+    col().key("protect-blue-load-error").w_full().child(
+        row()
+            .w_full()
+            .pad_xy(tk.inset, tk.gap)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                ui::text::body(t, words)
+                    .color(t.colors.danger)
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .children(actions),
+    )
 }
 
-fn view_new_incident(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect;
     let rows = [
-        form::row(
+        form::field(
             cx,
-            "protect-blue-new-title-row",
-            size,
+            "protect-blue-new-title-field",
             "Title",
-            "The rule or what was seen.",
             ui::field(
                 cx,
                 "protect-blue-new-title",
@@ -2648,12 +2652,10 @@ fn view_new_incident(app: &App, cx: &Cx, size: Size) -> El<App> {
             .build(cx)
             .w(260.0),
         ),
-        form::row(
+        form::field(
             cx,
-            "protect-blue-new-sev-row",
-            size,
+            "protect-blue-new-sev-field",
             "Severity",
-            "",
             ui::select("protect-blue-new-sev", "Severity")
                 .options(SEVERITY_LABELS)
                 .selected(Some(st.new_inc_sev_idx))
@@ -2665,12 +2667,10 @@ fn view_new_incident(app: &App, cx: &Cx, size: Size) -> El<App> {
                 })
                 .build(cx),
         ),
-        form::row(
+        form::field(
             cx,
-            "protect-blue-new-status-row",
-            size,
+            "protect-blue-new-status-field",
             "Status",
-            "",
             ui::select("protect-blue-new-status", "Status")
                 .options(INCIDENT_STATUS_LABELS)
                 .selected(Some(st.new_inc_status_idx))
@@ -2682,12 +2682,10 @@ fn view_new_incident(app: &App, cx: &Cx, size: Size) -> El<App> {
                 })
                 .build(cx),
         ),
-        form::row(
+        form::field(
             cx,
-            "protect-blue-new-iocs-row",
-            size,
+            "protect-blue-new-iocs-field",
             "Indicators",
-            "IPs, domains, hashes or principals.",
             ui::field(
                 cx,
                 "protect-blue-new-iocs",
@@ -2699,11 +2697,10 @@ fn view_new_incident(app: &App, cx: &Cx, size: Size) -> El<App> {
             .build(cx)
             .w(260.0),
         ),
-        form::stacked(
+        form::field(
             cx,
-            "protect-blue-new-notes-row",
+            "protect-blue-new-notes-field",
             "Containment notes",
-            "",
             ui::text_area(
                 "protect-blue-new-notes",
                 "Containment notes",
@@ -2716,7 +2713,6 @@ fn view_new_incident(app: &App, cx: &Cx, size: Size) -> El<App> {
         row()
             .key("protect-blue-new-actions")
             .w_full()
-            .pad_xy(0.0, tk.block)
             .gap(tk.gap)
             .child(el().grow(1.0))
             .child(
@@ -2738,13 +2734,9 @@ fn view_new_incident(app: &App, cx: &Cx, size: Size) -> El<App> {
         .h(0.0)
         .fade_scroll_y(cx, "protect-blue-new-scroll", ui::Surface::Island)
         .pad_xy(tk.inset, tk.inset)
-        .child(form::section(
-            cx,
-            "protect-blue-new-section",
-            "New incident",
-            None,
-            rows,
-        ))
+        .gap(tk.gap)
+        .child(ui::text::title(t, "New incident"))
+        .children(rows)
 }
 
 fn view_incident_detail(app: &App, cx: &Cx, size: Size, inc: &BlueIncident) -> El<App> {
@@ -3132,17 +3124,12 @@ fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
     let left = col()
         .key("protect-re-left")
         .child(bar)
-        .child(ui::divider(t))
         .child(input)
-        .children(st.re_error.as_ref().map(|e| {
-            col().w_full().child(ui::divider(t)).child(note_line(
-                cx,
-                "protect-re-err",
-                e.clone(),
-                true,
-            ))
-        }))
-        .child(ui::divider(t))
+        .children(
+            st.re_error
+                .as_ref()
+                .map(|e| note_line(cx, "protect-re-err", e.clone(), true)),
+        )
         .child(super::workflows::table_head(
             cx,
             "protect-re-saved-head",
@@ -3254,7 +3241,6 @@ fn view_static_re_report(
             ),
             true,
         ))
-        .child(ui::divider(t))
     });
 
     let page = |body: El<App>| {
@@ -3646,10 +3632,13 @@ fn view_static_re_report(
                     200.0,
                 ))
                 .start(Item::new(
-                    ui::chip_toggle(cx, "protect-re-hide-chaff", chaff_l, st.re_hide_chaff)
-                        .on_change(|s: &mut App, _, on| s.protect.re_hide_chaff = on)
+                    ui::checkbox("protect-re-hide-chaff", chaff_l)
+                        .state(st.re_hide_chaff)
+                        .on_change(|s: &mut App, _, _| {
+                            s.protect.re_hide_chaff = !s.protect.re_hide_chaff
+                        })
                         .build(cx),
-                    ui::text_w(tk.text.body.size, chaff_l) + 2.0 * tk.block,
+                    ui::text_w(tk.text.body.size, chaff_l) + tk.icon + 2.0 * tk.block,
                 ))
                 .end(Item::new(
                     ui::text::label(t, count.clone()),
@@ -3701,7 +3690,6 @@ fn view_static_re_report(
                     .grow(1.0)
                     .h(0.0)
                     .child(bar)
-                    .child(ui::divider(t))
                     .child(super::workflows::table_head(
                         cx,
                         "protect-re-str-head",
@@ -3763,17 +3751,11 @@ fn view_static_re_report(
                 .build(app, cx);
             let version = ui::text_version(&text);
             page(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .child(bar)
-                    .child(ui::divider(t))
-                    .child(
-                        col()
-                            .key("protect-re-yara")
-                            .child(ui::code_view("protect-re-yara-view", text, version).build(cx)),
-                    ),
+                col().w_full().grow(1.0).h(0.0).child(bar).child(
+                    col()
+                        .key("protect-re-yara")
+                        .child(ui::code_view("protect-re-yara-view", text, version).build(cx)),
+                ),
             )
         }
     }

@@ -17,9 +17,9 @@ use super::table::{W, cell, data, fit, head, note, row_of, words};
 use super::{clock, code};
 use crate::App;
 use crate::http_text::{RawRequest, parse_request, parse_response, request_text, response_text};
-use crate::panes::Pane;
 use crate::panes::message::{self, MenuKind, Message};
 use crate::panes::websockets::{PayloadViewMode, format_bytes};
+use crate::panes::{Pane, editor};
 use crate::ui::{self, FadeScroll, Size, grid, text as role};
 
 /// A held message and its editor text, made once when it arrives.
@@ -40,6 +40,8 @@ pub struct State {
     pub selected: Option<u64>,
     /// Edits of held messages, kept while another one is shown, until it is resolved.
     drafts: HashMap<u64, String>,
+    /// The Inspector view's new rows and last refused edit.
+    inspector: editor::InspectorState,
     /// A forward, drop, quick exclusion or bulk action is in flight.
     pub busy: bool,
 }
@@ -941,7 +943,8 @@ pub enum View {
     #[default]
     Raw,
     Pretty,
-    Headers,
+    /// The message editor's Inspector over the held message, editing it.
+    Inspector,
     Hex,
     /// A held response's request, as it went upstream.
     Sent,
@@ -950,7 +953,7 @@ pub enum View {
 const VIEWS: [(View, &str); 5] = [
     (View::Raw, "Raw"),
     (View::Pretty, "Pretty"),
-    (View::Headers, "Headers"),
+    (View::Inspector, "Inspector"),
     (View::Hex, "Hex"),
     (View::Sent, "Request"),
 ];
@@ -970,50 +973,29 @@ fn pretty(text: &str) -> String {
     }
 }
 
-/// The header lines of a message's text, from the line after its start line to the blank line.
-fn header_lines(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .skip(1)
-        .take_while(|l| !l.trim().is_empty())
-        .map(|l| match l.split_once(':') {
-            Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
-            None => (l.trim().to_string(), String::new()),
-        })
-        .collect()
-}
-
-fn headers_view(cx: &Cx, text: &str) -> El<App> {
-    let t = cx.theme();
-    let c = &t.colors;
-    let ink = grid::Ink::of(t);
-    let name_w = fit(&ink, 0, "Content-Security-Policy");
-    let cols = [("Name", name_w), ("Value", W::Share(1.0))];
-    let lines = header_lines(text);
-    let rows = lines.into_iter().enumerate().map(|(i, (name, value))| {
-        row_of(
-            format!("intercept-header-{i}"),
-            &ink,
-            false,
-            [
-                cell(&ink, 0, name_w, data(&ink, name, c.text_strong)),
-                cell(&ink, 1, W::Share(1.0), data(&ink, value, c.text_body)),
-            ],
-        )
+/// The Inspector over held message `id` (`source`, the draft if edited): a held request's
+/// tables, or a held response's headers, each edit becoming the draft as a raw edit would.
+fn inspector_view(app: &App, cx: &Cx, id: u64, request: bool, source: &str) -> El<App> {
+    let msg = if request {
+        Message {
+            request: source.to_string(),
+            ..Message::default()
+        }
+    } else {
+        Message {
+            response: Some(source.to_string()),
+            ..Message::default()
+        }
+    };
+    let edits = editor::Edits::new(&app.intercept.queue.inspector, |s: &mut App| {
+        &mut s.intercept.queue.inspector
     });
-    col()
-        .key("intercept-headers")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(head("intercept-headers-head", cx, &ink, &cols))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "intercept-headers-scroll", ui::Surface::Island)
-                .children(rows),
-        )
+    let edits = if request {
+        edits.on_request(move |s: &mut App, _, t| set_draft(s, id, t))
+    } else {
+        edits.on_response(move |s: &mut App, _, t| set_draft(s, id, t))
+    };
+    editor::inspector(cx, "intercept-inspector", &msg, None, Some(edits))
 }
 
 fn read_only(cx: &Cx, key: &str, text: String) -> El<App> {
@@ -1115,7 +1097,7 @@ fn http_editor(app: &App, cx: &Cx, size: Size, held: &Held) -> El<App> {
             raw
         }
         View::Pretty => read_only(cx, "intercept-pretty", pretty(source)),
-        View::Headers => headers_view(cx, source),
+        View::Inspector => inspector_view(app, cx, id, request, source),
         View::Hex => {
             let mut bytes = source.as_bytes().to_vec();
             if item.body_text.is_none() {

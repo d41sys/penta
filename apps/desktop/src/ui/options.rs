@@ -5,9 +5,9 @@
 
 use std::rc::Rc;
 
-use weft::kit::Checkbox;
 use weft::{Act, Align, Cx, El, col, el, row};
 
+use super::checks::checkbox;
 use super::controls::{Kind, button};
 use super::text;
 use super::tokens::{Tokens, space};
@@ -144,7 +144,7 @@ fn option_row(cx: &Cx, i: usize, o: Opt, f: Option<Toggle>) -> El<App> {
     let on = o.on;
     let control = {
         let f = f.clone();
-        Checkbox::new(o.key.as_str(), o.title.as_str())
+        checkbox(o.key.as_str(), o.title.as_str())
             .state(on)
             .hide_label()
             .on_change(move |s: &mut App, a, c| {

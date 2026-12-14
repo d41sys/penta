@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use penta_proxy::{
     RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, validate_rewrite_rule,
 };
-use weft::kit::{AlertDialog, Checkbox, Dialog, Switch, SwitchSize, Tone};
+use weft::kit::{AlertDialog, Dialog, SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
 
 use crate::App;
@@ -976,7 +976,7 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &RewriteRule, size: Size) ->
     let actions: Vec<String> = rule.actions.iter().map(describe_action).collect();
     let kind = draft_from_rule(rule).kind.label();
     let mut on = Some(
-        Switch::new(key("on"), format!("Enable rule {}", rule.name))
+        ui::switch(key("on"), format!("Enable rule {}", rule.name))
             .on(rule.enabled)
             .size(SwitchSize::Small)
             .hide_label()
@@ -1228,7 +1228,7 @@ fn check(
         &format!("{key}-field"),
         label,
         row().h(tk.control_h).align(Align::Center).child(
-            Checkbox::new(key.to_string(), words.to_string())
+            ui::checkbox(key.to_string(), words.to_string())
                 .state(on)
                 .on_change(move |s: &mut App, _, c| with_draft(s, |d| set(d, c.is_on())))
                 .build(cx),

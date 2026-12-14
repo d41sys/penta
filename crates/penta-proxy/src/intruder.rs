@@ -4,7 +4,8 @@
 //! Enforces `ScopePolicy`, `PinnedResolver`, and `EgressPacer` (with 429/503 backoff) on
 //! every generated request and flags anomalous responses by status or body-length delta.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasher as _, RandomState};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -20,8 +21,8 @@ use tokio::sync::Notify;
 use url::Url;
 
 use crate::payloads::{
-    PayloadSet, PayloadSource, RecursiveGrepRule, build_payload_lists, build_payloads,
-    process_payload, uses_base,
+    GrepMiss, MAX_RECURSIVE_GREP_BYTES, PayloadProcessor, PayloadSet, PayloadSource,
+    RecursiveGrepRule, build_payload_lists, build_payloads, uses_base,
 };
 use crate::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use crate::suite::ToolSource;
@@ -96,6 +97,9 @@ pub struct IntruderRow {
     /// Whether any of this row's payloads appear in the response.
     #[serde(default)]
     pub reflected: bool,
+    /// Why the recursive-grep chain this row's request belongs to ended after it.
+    #[serde(default)]
+    pub chain_stop: Option<String>,
 }
 
 impl IntruderRow {
@@ -113,6 +117,7 @@ impl IntruderRow {
             matches: Vec::new(),
             extracts: Vec::new(),
             reflected: false,
+            chain_stop: None,
         }
     }
 }
@@ -219,6 +224,10 @@ pub struct IntruderPreview {
     pub payload_counts: Vec<usize>,
     pub planned_requests: usize,
     pub error: Option<String>,
+    /// The attack sends one request at a time whatever the pool's concurrency, because a
+    /// payload set uses recursive grep.
+    #[serde(default)]
+    pub one_at_a_time: bool,
 }
 
 /// Shared run state the operator uses to pause, resume or stop an attack.
@@ -840,54 +849,300 @@ fn resolve_payload_lists(attack: &IntruderAttack) -> Result<IntruderConfig, Stri
     Ok(cfg)
 }
 
-/// The attack's recursive-grep set, if it has one: its index and compiled rule. Its payloads
-/// come from the responses, so it runs one request at a time, in a Sniper attack with one
-/// position, a Battering ram or a Pitchfork (where the other sets move on one payload a
-/// request) as the only recursive-grep set.
-fn recursive_chain(attack: &IntruderAttack) -> Result<Option<(usize, RecursiveGrepRule)>, String> {
+/// What a position holds in each request of a recursive-grep chain.
+#[derive(Debug, Clone)]
+enum Fill {
+    /// The position's default value (the other positions of a Sniper attack).
+    Default,
+    /// The chain's payload.
+    Chain,
+    /// One payload for the whole chain (a Cluster bomb's outer sets).
+    Fixed(String),
+    /// The list's next payload with each request (a Pitchfork's other sets).
+    Step(Vec<String>),
+}
+
+/// One recursive-grep chain: it starts from the set's initial payload and takes each next one
+/// from the response to the request before.
+#[derive(Debug)]
+struct ChainRun {
+    /// What each position holds, by position.
+    fill: Vec<Fill>,
+    /// The base value the set's processing sees.
+    base: Option<String>,
+    /// The initial payload after the set's processing.
+    first: String,
+    /// Requests the chain may send.
+    limit: usize,
+    /// Why the chain ends when it reaches `limit` and could go on.
+    limit_reason: String,
+    /// The chain as its stop reason names it.
+    name: String,
+}
+
+/// A recursive-grep attack: the set that chains, its rule, and its chains in the order they
+/// run. Its payloads come from the responses, so it sends one request at a time:
+///
+/// - Sniper: one chain per position, in position order, each from the initial payload.
+/// - Battering ram: one chain filling every position.
+/// - Pitchfork: one chain; the other sets move on one payload a request and the chain ends
+///   with the shortest of them.
+/// - Cluster bomb: the recursive set must be the last one, the set that changes fastest. Each
+///   combination of the other sets' payloads (the last of them changing fastest) gets its own
+///   chain.
+///
+/// Several chains share the request limit equally.
+struct ChainPlan {
+    rule: RecursiveGrepRule,
+    /// The recursive set's processing, compiled once for every chain.
+    processor: PayloadProcessor,
+    runs: Vec<ChainRun>,
+}
+
+/// The values a chain used, as found and as sent, kept only while "Stop on a repeated
+/// payload" is on, and as keyed 64-bit hashes so each entry has the same size whatever the
+/// value.
+struct ChainSeen {
+    hasher: RandomState,
+    hashes: Option<HashSet<u64>>,
+}
+
+impl ChainSeen {
+    fn new(track: bool) -> Self {
+        Self {
+            hasher: RandomState::new(),
+            hashes: track.then(HashSet::new),
+        }
+    }
+
+    /// Whether `value` was used before; always `false` when not tracking.
+    fn contains(&self, value: &str) -> bool {
+        self.hashes
+            .as_ref()
+            .is_some_and(|h| h.contains(&self.hasher.hash_one(value)))
+    }
+
+    fn insert(&mut self, value: &str) {
+        if let Some(h) = &mut self.hashes {
+            h.insert(self.hasher.hash_one(value));
+        }
+    }
+}
+
+impl ChainPlan {
+    fn planned(&self) -> usize {
+        self.runs.iter().map(|run| run.limit).sum()
+    }
+}
+
+/// The attack's chain plan when a payload set uses recursive grep; `cfg` is the request with
+/// its payload lists resolved. Refuses an arrangement where a chain has no defined order.
+fn chain_plan(attack: &IntruderAttack, cfg: &IntruderConfig) -> Result<Option<ChainPlan>, String> {
     let mut chains = attack
         .payload_sets
         .iter()
         .enumerate()
         .filter_map(|(k, set)| match &set.source {
-            PayloadSource::RecursiveGrep(rule) => Some((k, rule)),
+            PayloadSource::RecursiveGrep(rule) => Some((k, set, rule)),
             _ => None,
         });
-    let Some((k, rule)) = chains.next() else {
+    let Some((k, set, grep)) = chains.next() else {
         return Ok(None);
     };
     if chains.next().is_some() {
         return Err("only one payload set can use recursive grep".into());
     }
-    let positions = CompiledTemplates::compile(&attack.request).total_markers;
-    match attack.request.mode {
-        IntruderMode::ClusterBomb => {
-            return Err(
-                "recursive grep works in Sniper, Battering ram and Pitchfork attacks".into(),
-            );
-        }
-        IntruderMode::Sniper if positions > 1 => {
-            return Err(
-                "recursive grep in a Sniper attack needs exactly one position; use Battering ram to fill several"
-                    .into(),
-            );
-        }
-        _ => {}
+    let rule = grep.compile().map_err(|e| e.to_string())?;
+    let processor = PayloadProcessor::compile(set).map_err(|e| e.to_string())?;
+    let bases = CompiledTemplates::compile(cfg).defaults();
+    let positions = bases.len();
+    if positions == 0 {
+        return Err("recursive grep needs a payload position; mark one with §".into());
     }
-    rule.compile()
-        .map(|compiled| Some((k, compiled)))
-        .map_err(|e| e.to_string())
+    let base = |p: usize| bases.get(p).cloned();
+    let mut layouts: Vec<(Vec<Fill>, Option<String>, String)> = Vec::new();
+    match cfg.mode {
+        IntruderMode::Sniper => {
+            if attack.payload_sets.len() > 1 {
+                return Err(
+                    "recursive grep in a Sniper attack takes one payload set for every position"
+                        .into(),
+                );
+            }
+            for p in 0..positions {
+                let fill = (0..positions)
+                    .map(|i| if i == p { Fill::Chain } else { Fill::Default })
+                    .collect();
+                let name = if positions == 1 {
+                    "Chain".to_string()
+                } else {
+                    format!("Chain at position {}", p + 1)
+                };
+                layouts.push((fill, base(p), name));
+            }
+        }
+        IntruderMode::BatteringRam => {
+            layouts.push((vec![Fill::Chain; positions], base(0), "Chain".into()));
+        }
+        IntruderMode::Pitchfork => {
+            if k >= positions {
+                return Err(format!("payload set {} has no position to fill", k + 1));
+            }
+            let fill = (0..positions)
+                .map(|j| {
+                    if j == k {
+                        Fill::Chain
+                    } else {
+                        Fill::Step(cfg.payload_lists.get(j).cloned().unwrap_or_default())
+                    }
+                })
+                .collect();
+            layouts.push((fill, base(k), "Chain".into()));
+        }
+        IntruderMode::ClusterBomb => {
+            if k + 1 != positions {
+                return Err(format!(
+                    "recursive grep in a Cluster bomb attack must be the last payload set (set {positions}), the one that changes fastest; set {} uses it",
+                    k + 1
+                ));
+            }
+            let outer: Vec<&[String]> = (0..k)
+                .map(|j| cfg.payload_lists.get(j).map_or(&[][..], Vec::as_slice))
+                .collect();
+            let cap = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
+            let mut combos: usize = 1;
+            for list in &outer {
+                combos = combos
+                    .checked_mul(list.len())
+                    .filter(|&n| n <= cap)
+                    .ok_or_else(|| {
+                        format!(
+                            "cluster_bomb combinatorial product exceeds max_requests cap ({cap}; hard limit {MAX_INTRUDER_REQUESTS})"
+                        )
+                    })?;
+            }
+            let mut idx = vec![0usize; outer.len()];
+            for _ in 0..combos {
+                let values: Vec<String> = outer
+                    .iter()
+                    .zip(&idx)
+                    .map(|(list, &i)| list[i].clone())
+                    .collect();
+                let name = if values.is_empty() {
+                    "Chain".to_string()
+                } else {
+                    format!("Chain for {}", values.join(", "))
+                };
+                let fill = values
+                    .into_iter()
+                    .map(Fill::Fixed)
+                    .chain([Fill::Chain])
+                    .collect();
+                layouts.push((fill, base(k), name));
+                for p in (0..outer.len()).rev() {
+                    idx[p] += 1;
+                    if idx[p] < outer[p].len() {
+                        break;
+                    }
+                    idx[p] = 0;
+                }
+            }
+        }
+    }
+    let cap = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
+    layouts.truncate(cap);
+    let share = cap / layouts.len().max(1);
+    // Chains that share a base value (every chain of a Cluster bomb) share their first payload.
+    let mut firsts: HashMap<Option<String>, String> = HashMap::new();
+    let runs = layouts
+        .into_iter()
+        .map(|(fill, base, name)| {
+            let first = match firsts.get(&base) {
+                Some(first) => first.clone(),
+                None => {
+                    let Some(first) =
+                        processor.apply(rule.initial().to_string(), base.as_deref())
+                    else {
+                        return Err(format!(
+                            "payload set {}: the skip rule drops the initial payload, so the chain cannot start",
+                            k + 1
+                        ));
+                    };
+                    firsts.insert(base.clone(), first.clone());
+                    first
+                }
+            };
+            let shortest = fill
+                .iter()
+                .enumerate()
+                .filter_map(|(j, f)| match f {
+                    Fill::Step(list) => Some((list.len(), j)),
+                    _ => None,
+                })
+                .min();
+            let (limit, limit_reason) = match shortest {
+                Some((len, j)) if len < share => {
+                    (len, format!("payload set {} has no more payloads", j + 1))
+                }
+                _ if share < cap => (
+                    share,
+                    format!("it used its share of the request limit ({share} of {cap})"),
+                ),
+                _ => (share, format!("the request limit ({cap}) is reached")),
+            };
+            Ok(ChainRun {
+                fill,
+                base,
+                first,
+                limit,
+                limit_reason,
+                name,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Some(ChainPlan {
+        rule,
+        processor,
+        runs,
+    }))
 }
 
-/// How many requests a recursive-grep attack can send at most.
-fn chain_cap(cfg: &IntruderConfig, chain: usize) -> usize {
-    let cap = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
-    cfg.payload_lists
-        .iter()
-        .enumerate()
-        .filter(|(j, _)| *j != chain)
-        .map(|(_, list)| list.len())
-        .fold(cap, usize::min)
+/// The next payload of a chain, from the response (`headers` one `name: value` per line, and
+/// `body`) to its last request, put through the set's processing; or why the chain ends
+/// there. `seen` holds the values the chain used.
+fn next_chain_payload(
+    plan: &ChainPlan,
+    base: Option<&str>,
+    headers: &str,
+    body: &str,
+    seen: &mut ChainSeen,
+) -> Result<String, String> {
+    let raw = match plan.rule.next(headers, body) {
+        Ok(raw) => raw,
+        Err(GrepMiss::Nothing) => {
+            return Err("the response has no next payload for the recursive grep rule".into());
+        }
+        Err(GrepMiss::TooLong) => {
+            return Err(format!(
+                "the extracted value is longer than {MAX_RECURSIVE_GREP_BYTES} bytes"
+            ));
+        }
+    };
+    let shown: String = raw.chars().take(MAX_EXTRACT_CHARS).collect();
+    let repeated =
+        || format!("the response gave back '{shown}', a payload this chain already used");
+    if seen.contains(&raw) {
+        return Err(repeated());
+    }
+    let Some(payload) = plan.processor.apply(raw.clone(), base) else {
+        return Err(format!("the skip rule dropped the next payload '{shown}'"));
+    };
+    if seen.contains(&payload) {
+        return Err(repeated());
+    }
+    seen.insert(&raw);
+    seen.insert(&payload);
+    Ok(payload)
 }
 
 /// Positions, payload counts and the number of requests an attack would send.
@@ -902,14 +1157,15 @@ pub fn preview_intruder_attack(attack: &IntruderAttack) -> IntruderPreview {
                 payload_counts: Vec::new(),
                 planned_requests: 0,
                 error: Some(reason),
+                one_at_a_time: is_recursive(attack),
             };
         }
     };
     let payload_counts = cfg.payload_lists.iter().map(Vec::len).collect();
     let (planned_requests, error) =
-        match (recursive_chain(attack), try_expand_intruder_requests(&cfg)) {
+        match (chain_plan(attack, &cfg), try_expand_intruder_requests(&cfg)) {
             (Err(reason), _) | (_, Err(reason)) => (0, Some(reason)),
-            (Ok(Some((k, _))), Ok(_)) => (chain_cap(&cfg, k), None),
+            (Ok(Some(plan)), Ok(_)) => (plan.planned(), None),
             (Ok(None), Ok(items)) => (items.len(), None),
         };
     IntruderPreview {
@@ -917,7 +1173,16 @@ pub fn preview_intruder_attack(attack: &IntruderAttack) -> IntruderPreview {
         payload_counts,
         planned_requests,
         error,
+        one_at_a_time: is_recursive(attack),
     }
+}
+
+/// Whether a payload set of the attack uses recursive grep.
+fn is_recursive(attack: &IntruderAttack) -> bool {
+    attack
+        .payload_sets
+        .iter()
+        .any(|set| matches!(set.source, PayloadSource::RecursiveGrep(_)))
 }
 
 struct CompiledGrep {
@@ -1127,6 +1392,7 @@ async fn send_one_keeping(
         matches,
         extracts,
         reflected,
+        chain_stop: None,
     };
     (row, Some(resp))
 }
@@ -1151,9 +1417,9 @@ where
         stopped: false,
     };
     let prepared = resolve_payload_lists(attack).and_then(|cfg| {
+        let chain = chain_plan(attack, &cfg)?;
         let items = try_expand_intruder_requests(&cfg)?;
         let grep = CompiledGrep::compile(&attack.grep)?;
-        let chain = recursive_chain(attack)?;
         Ok((cfg, items, grep, chain))
     });
     let (cfg, items, grep, chain) = match prepared {
@@ -1208,62 +1474,76 @@ where
         };
         record(row, &mut rows);
     }
-    if let Some((k, rule)) = chain {
-        let bases = CompiledTemplates::compile(&cfg).defaults();
-        let base = bases.get(k).map(String::as_str);
-        let mut raw = rule.initial().to_string();
-        for step in 0..chain_cap(&cfg, k) {
-            if !control.proceed().await {
-                break;
-            }
-            let payload = match process_payload(&attack.payload_sets[k], raw.clone(), base) {
-                Ok(Some(payload)) => payload,
-                Ok(None) => break,
-                Err(e) => {
-                    let row = IntruderRow::failed(
-                        step + 1,
-                        Vec::new(),
-                        cfg.url_template.clone(),
-                        e.to_string(),
-                    );
-                    record(row, &mut rows);
-                    break;
+    if let Some(plan) = chain {
+        // One request at a time, whatever the pool's concurrency: each payload comes from
+        // the response before.
+        let compiled = CompiledTemplates::compile(&cfg);
+        let mut index = 0;
+        'runs: for run in &plan.runs {
+            let mut payload = run.first.clone();
+            let mut seen = ChainSeen::new(plan.rule.stop_on_duplicate());
+            seen.insert(plan.rule.initial());
+            seen.insert(&payload);
+            for step in 0..run.limit {
+                if !control.proceed().await {
+                    break 'runs;
                 }
-            };
-            let mut step_cfg = cfg.clone();
-            for (j, list) in step_cfg.payload_lists.iter_mut().enumerate() {
-                let value = if j == k {
-                    payload.clone()
-                } else {
-                    list.get(step).cloned().unwrap_or_default()
+                index += 1;
+                let value = |fill: &Fill| match fill {
+                    Fill::Default => None,
+                    Fill::Chain => Some(payload.clone()),
+                    Fill::Fixed(v) => Some(v.clone()),
+                    Fill::Step(list) => Some(list.get(step).cloned().unwrap_or_default()),
                 };
-                *list = vec![value];
-            }
-            let item = match try_expand_intruder_requests(&step_cfg) {
-                Ok(items) => items.into_iter().next(),
-                Err(reason) => {
-                    let row = IntruderRow::failed(
-                        step + 1,
-                        vec![payload],
-                        cfg.url_template.clone(),
-                        reason,
-                    );
-                    record(row, &mut rows);
+                // The row lists the chain's payload once, even where it fills every position.
+                let first_chain = run.fill.iter().position(|f| matches!(f, Fill::Chain));
+                let values: Vec<String> = run
+                    .fill
+                    .iter()
+                    .enumerate()
+                    .filter(|&(p, f)| !matches!(f, Fill::Chain) || Some(p) == first_chain)
+                    .filter_map(|(_, f)| value(f))
+                    .collect();
+                let rendered =
+                    compiled.render(&cfg, values.clone(), |p| run.fill.get(p).and_then(value));
+                let (mut row, resp) = match rendered {
+                    Ok(item) => send_one_keeping(&shared, index, item).await,
+                    Err(reason) => (
+                        IntruderRow::failed(index, values, cfg.url_template.clone(), reason),
+                        None,
+                    ),
+                };
+                let next = match resp {
+                    Some(resp) => {
+                        let headers: String = resp
+                            .headers
+                            .iter()
+                            .map(|(name, value)| format!("{name}: {value}\n"))
+                            .collect();
+                        next_chain_payload(
+                            &plan,
+                            run.base.as_deref(),
+                            &headers,
+                            &resp.body_utf8,
+                            &mut seen,
+                        )
+                    }
+                    None => Err("there is no response to take the next payload from".into()),
+                };
+                let end = match next {
+                    Ok(next) if step + 1 < run.limit => {
+                        payload = next;
+                        None
+                    }
+                    Ok(_) => Some(run.limit_reason.clone()),
+                    Err(reason) => Some(reason),
+                };
+                let ended = end.is_some();
+                row.chain_stop = end.map(|reason| format!("{} stopped: {reason}.", run.name));
+                record(row, &mut rows);
+                if ended {
                     break;
                 }
-            };
-            let Some(item) = item else { break };
-            let (row, resp) = send_one_keeping(&shared, step + 1, item).await;
-            record(row, &mut rows);
-            let Some(resp) = resp else { break };
-            let headers: String = resp
-                .headers
-                .iter()
-                .map(|(name, value)| format!("{name}: {value}\n"))
-                .collect();
-            match rule.next(&headers, &resp.body_utf8, &payload) {
-                Some(next) => raw = next,
-                None => break,
             }
         }
         return finish_run(&shared, rows, control);
@@ -1319,6 +1599,434 @@ fn finish_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::payloads::{ProcessingRule, RecursiveGrep};
+    use penta_policy::PaceConfig;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    type Answer = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+    /// A loopback server that records each request target (path and query) and answers it
+    /// with `answer(target)` as the body.
+    async fn token_server(
+        answer: Answer,
+    ) -> std::io::Result<(
+        SocketAddr,
+        Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let answer = Arc::clone(&answer);
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head);
+                    let target = head
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_string();
+                    let body = answer(&target);
+                    log.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(target);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        Ok((addr, seen, server))
+    }
+
+    fn query(target: &str, key: &str) -> String {
+        target
+            .split_once('?')
+            .map(|(_, q)| q)
+            .unwrap_or_default()
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(&format!("{key}=")))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn grep(initial: &str, stop_on_duplicate: bool) -> PayloadSet {
+        PayloadSet {
+            source: PayloadSource::RecursiveGrep(RecursiveGrep {
+                initial: initial.into(),
+                start_after: "next=".into(),
+                end_at: String::new(),
+                regex: String::new(),
+                stop_on_duplicate,
+                exclude_headers: true,
+            }),
+            processing: Vec::new(),
+            url_encode_chars: Some(String::new()),
+        }
+    }
+
+    fn chain_attack(
+        url_template: String,
+        mode: IntruderMode,
+        payload_sets: Vec<PayloadSet>,
+        max_requests: usize,
+    ) -> IntruderAttack {
+        IntruderAttack {
+            request: IntruderConfig {
+                method: "GET".into(),
+                url_template,
+                headers: HeaderList::new(),
+                body_template: String::new(),
+                mode,
+                payload_lists: Vec::new(),
+                max_requests,
+            },
+            payload_sets,
+            grep: GrepSettings::default(),
+            pool: ResourcePool {
+                concurrency: 8,
+                ..ResourcePool::default()
+            },
+            send_baseline: false,
+        }
+    }
+
+    /// Runs `attack` against the server at `addr`; the targets it sent and the result.
+    async fn run_chain(
+        attack: &IntruderAttack,
+        addr: SocketAddr,
+        seen: &Arc<Mutex<Vec<String>>>,
+    ) -> Result<(Vec<String>, IntruderRunResult), Box<dyn std::error::Error>> {
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let pacer = EgressPacer::new(PaceConfig {
+            requests_per_second: 1000.0,
+            burst: 1000.0,
+        });
+        let store = WorkspaceStore::open_in_memory()?;
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &store,
+            blobs: None,
+            bus: None,
+        };
+        let result = run_intruder_attack(attack, ctx, &AttackControl::default(), |_| {}).await;
+        let sent = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Ok((sent, result))
+    }
+
+    /// Answers `next=<value>x` for the one value of `a`, `b` or `t` that is not its default
+    /// (upper case), until the value is three characters long.
+    fn grow_token() -> Answer {
+        Arc::new(|target: &str| {
+            let value = ["a", "b", "t"]
+                .iter()
+                .map(|k| query(target, k))
+                .find(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_lowercase()));
+            match value {
+                Some(v) if v.len() < 3 => format!("next={v}x"),
+                _ => "done".into(),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn sniper_runs_one_chain_per_position_from_the_initial_payload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (addr, seen, server) = token_server(grow_token()).await?;
+        let attack = chain_attack(
+            format!("http://{addr}/p?a=§A§&b=§B§"),
+            IntruderMode::Sniper,
+            vec![grep("t", false)],
+            10,
+        );
+        let preview = preview_intruder_attack(&attack);
+        assert_eq!(preview.error, None);
+        assert_eq!(preview.planned_requests, 10, "5 for each position's chain");
+        assert!(preview.one_at_a_time);
+        let (sent, result) = run_chain(&attack, addr, &seen).await?;
+        server.abort();
+        assert_eq!(
+            sent,
+            [
+                "/p?a=t&b=B",
+                "/p?a=tx&b=B",
+                "/p?a=txx&b=B",
+                "/p?a=A&b=t",
+                "/p?a=A&b=tx",
+                "/p?a=A&b=txx",
+            ]
+        );
+        let stops: Vec<(usize, Option<&str>)> = result
+            .rows
+            .iter()
+            .map(|r| (r.index, r.chain_stop.as_deref()))
+            .collect();
+        let no_next = "the response has no next payload for the recursive grep rule.";
+        assert_eq!(
+            stops,
+            [
+                (1, None),
+                (2, None),
+                (3, Some(&*format!("Chain at position 1 stopped: {no_next}"))),
+                (4, None),
+                (5, None),
+                (6, Some(&*format!("Chain at position 2 stopped: {no_next}"))),
+            ]
+        );
+        assert_eq!(result.rows[4].payloads, ["tx"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cluster_bomb_chains_the_last_set_and_refuses_any_other()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (addr, seen, server) = token_server(grow_token()).await?;
+        let users = PayloadSet {
+            source: PayloadSource::List {
+                items: vec!["alice".into(), "bob".into()],
+            },
+            processing: Vec::new(),
+            url_encode_chars: Some(String::new()),
+        };
+        let mut attack = chain_attack(
+            format!("http://{addr}/c?u=§U§&t=§T§"),
+            IntruderMode::ClusterBomb,
+            vec![users.clone(), grep("tx", false)],
+            10,
+        );
+        assert_eq!(preview_intruder_attack(&attack).planned_requests, 10);
+        let (sent, result) = run_chain(&attack, addr, &seen).await?;
+        assert_eq!(
+            sent,
+            [
+                "/c?u=alice&t=tx",
+                "/c?u=alice&t=txx",
+                "/c?u=bob&t=tx",
+                "/c?u=bob&t=txx",
+            ]
+        );
+        assert_eq!(result.rows[3].payloads, ["bob", "txx"]);
+        assert!(
+            result.rows[1]
+                .chain_stop
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Chain for alice stopped: "))
+        );
+
+        attack.payload_sets = vec![grep("tx", false), users];
+        let preview = preview_intruder_attack(&attack);
+        let refusal = "recursive grep in a Cluster bomb attack must be the last payload set (set 2), the one that changes fastest; set 1 uses it";
+        assert_eq!(preview.error.as_deref(), Some(refusal));
+        assert_eq!(preview.planned_requests, 0);
+        let (sent, result) = run_chain(&attack, addr, &seen).await?;
+        server.abort();
+        assert!(sent.is_empty(), "nothing is sent: {sent:?}");
+        assert_eq!(result.total_sent, 0);
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].error.as_deref(), Some(refusal));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_repeated_payload_stops_the_chain_only_when_asked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // `t` leads to `u` and `u` back to `t`: a cycle, not only the same value twice running.
+        let (addr, seen, server) = token_server(Arc::new(|target: &str| {
+            if target.ends_with("/t") {
+                "next=u".into()
+            } else {
+                "next=t".into()
+            }
+        }))
+        .await?;
+        let url = format!("http://{addr}/d/§x§");
+        let attack = chain_attack(url.clone(), IntruderMode::Sniper, vec![grep("t", true)], 4);
+        let (sent, result) = run_chain(&attack, addr, &seen).await?;
+        assert_eq!(sent, ["/d/t", "/d/u"]);
+        assert_eq!(
+            result.rows[1].chain_stop.as_deref(),
+            Some("Chain stopped: the response gave back 't', a payload this chain already used.")
+        );
+
+        let attack = chain_attack(url, IntruderMode::Sniper, vec![grep("t", false)], 4);
+        let (sent, result) = run_chain(&attack, addr, &seen).await?;
+        server.abort();
+        assert_eq!(sent, ["/d/t", "/d/u", "/d/t", "/d/u"]);
+        assert_eq!(
+            result.rows[3].chain_stop.as_deref(),
+            Some("Chain stopped: the request limit (4) is reached.")
+        );
+        assert!(result.rows[..3].iter().all(|r| r.chain_stop.is_none()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_oversize_extracted_value_stops_the_chain() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // 3 MiB on one line, under the 4 MiB a response body is decoded to text up to.
+        let huge: Answer = Arc::new(|_: &str| format!("next={}", "a".repeat(3 * 1024 * 1024)));
+        let (addr, seen, server) = token_server(huge).await?;
+        let attack = chain_attack(
+            format!("http://{addr}/h/§x§"),
+            IntruderMode::Sniper,
+            vec![grep("t", true)],
+            50,
+        );
+        let (sent, result) = run_chain(&attack, addr, &seen).await?;
+        server.abort();
+        assert_eq!(sent, ["/h/t"]);
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].chain_stop.as_deref(),
+            Some(&*format!(
+                "Chain stopped: the extracted value is longer than {MAX_RECURSIVE_GREP_BYTES} bytes."
+            ))
+        );
+        Ok(())
+    }
+
+    fn plan_for(attack: &IntruderAttack) -> Result<ChainPlan, String> {
+        chain_plan(attack, &resolve_payload_lists(attack)?)?.ok_or_else(|| "no chain".into())
+    }
+
+    #[test]
+    fn seen_values_are_fixed_size_hashes_kept_only_when_asked() -> Result<(), String> {
+        let url = "http://127.0.0.1:1/s/§x§".to_string();
+        for track in [true, false] {
+            let attack = chain_attack(
+                url.clone(),
+                IntruderMode::Sniper,
+                vec![grep("t", track)],
+                10,
+            );
+            let plan = plan_for(&attack)?;
+            let mut seen = ChainSeen::new(plan.rule.stop_on_duplicate());
+            for i in 0..10_000 {
+                let next = next_chain_payload(&plan, None, "", &format!("next=v{i}"), &mut seen)?;
+                assert_eq!(next, format!("v{i}"));
+            }
+            // The type pins each entry to a 64-bit hash, whatever the value's length.
+            let hashes: Option<&HashSet<u64>> = seen.hashes.as_ref();
+            assert_eq!(hashes.map(HashSet::len), track.then_some(10_000));
+            assert_eq!(
+                next_chain_payload(&plan, None, "", "next=v42", &mut seen).is_err(),
+                track,
+                "a repeat stops the chain only when asked"
+            );
+            let over = format!("next={}", "v".repeat(MAX_RECURSIVE_GREP_BYTES + 1));
+            assert_eq!(
+                next_chain_payload(&plan, None, "", &over, &mut seen),
+                Err(format!(
+                    "the extracted value is longer than {MAX_RECURSIVE_GREP_BYTES} bytes"
+                ))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_of_thousands_of_chains_compiles_its_processing_once() -> Result<(), String> {
+        let users = PayloadSet {
+            source: PayloadSource::List {
+                items: (0..2_000).map(|n| format!("u{n}")).collect(),
+            },
+            processing: Vec::new(),
+            url_encode_chars: Some(String::new()),
+        };
+        let mut chained = grep("t", true);
+        chained.processing = vec![ProcessingRule::MatchReplace {
+            pattern: "t+".into(),
+            replacement: "x".into(),
+        }];
+        let attack = chain_attack(
+            "http://127.0.0.1:1/c?u=§U§&t=§T§".into(),
+            IntruderMode::ClusterBomb,
+            vec![users, chained],
+            MAX_INTRUDER_REQUESTS,
+        );
+        let cfg = resolve_payload_lists(&attack)?;
+        let before = crate::payloads::chain_compilations();
+        let plan = chain_plan(&attack, &cfg)?.ok_or("no chain")?;
+        assert_eq!(crate::payloads::chain_compilations() - before, 1);
+        assert_eq!(plan.runs.len(), 2_000);
+        assert!(plan.runs.iter().all(|r| r.first == "x" && r.limit == 5));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn processing_and_the_skip_rule_apply_to_each_extracted_payload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let (addr, seen, server) = token_server(Arc::new(move |_: &str| {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            format!("next={}", ["one", "two", "stop"].get(n).unwrap_or(&"more"))
+        }))
+        .await?;
+        let mut set = grep("t", true);
+        set.processing = vec![
+            ProcessingRule::Prefix { value: "x-".into() },
+            ProcessingRule::Case {
+                case: crate::payloads::CaseRule::Upper,
+            },
+            ProcessingRule::SkipIfMatches {
+                pattern: "STOP".into(),
+            },
+        ];
+        let mut attack = chain_attack(
+            format!("http://{addr}/v/§x§"),
+            IntruderMode::BatteringRam,
+            vec![set],
+            50,
+        );
+        let (sent, result) = run_chain(&attack, addr, &seen).await?;
+        assert_eq!(sent, ["/v/X-T", "/v/X-ONE", "/v/X-TWO"]);
+        assert_eq!(
+            result.rows[2].chain_stop.as_deref(),
+            Some("Chain stopped: the skip rule dropped the next payload 'stop'.")
+        );
+
+        if let PayloadSource::RecursiveGrep(rule) = &mut attack.payload_sets[0].source {
+            rule.initial = "stop".into();
+        }
+        assert_eq!(
+            preview_intruder_attack(&attack).error.as_deref(),
+            Some(
+                "payload set 1: the skip rule drops the initial payload, so the chain cannot start"
+            )
+        );
+        server.abort();
+        Ok(())
+    }
 
     #[test]
     fn sniper_gives_each_position_its_own_base_value() -> Result<(), String> {

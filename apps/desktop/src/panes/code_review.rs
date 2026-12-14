@@ -1811,7 +1811,6 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::CodeReview);
     let size = app.pane_size(cx, Pane::CodeReview);
     let (bar, body) = match app.code_review.tab {
@@ -1836,7 +1835,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     };
     let mut root = col().key("code-review-root").w_full().h_full();
     if let Some(bar) = bar {
-        root = root.child(bar).child(ui::divider(t));
+        root = root.child(bar);
     }
     root.child(body)
         .children(annotation_dialog(app, cx))
@@ -2711,7 +2710,6 @@ fn finding_detail(app: &App, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(strip)
-        .child(ui::divider(t))
         .child(file_viewer(app, cx))
 }
 

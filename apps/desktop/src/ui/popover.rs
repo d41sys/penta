@@ -10,6 +10,7 @@ use std::rc::Rc;
 use weft::motion::{Motion, Transition};
 use weft::{Act, Align, Cross, Cx, El, Placement, Role, Side, col, el, overlay, row};
 
+use super::checks::checkbox;
 use super::controls::{Kind, button};
 use super::scroll::{FadeScroll, Surface};
 use super::text;
@@ -30,6 +31,7 @@ pub struct PopoverPanel {
     title: String,
     width: f32,
     body: Vec<El<App>>,
+    foot: Vec<El<App>>,
     reset: Option<(bool, Press)>,
     close: Option<Press>,
 }
@@ -43,6 +45,7 @@ pub fn popover_panel(key: &str, anchor: &str, title: &str) -> PopoverPanel {
         title: title.to_string(),
         width: PANEL_W,
         body: Vec::new(),
+        foot: Vec::new(),
         reset: None,
         close: None,
     }
@@ -56,6 +59,12 @@ impl PopoverPanel {
 
     pub fn child(mut self, el: El<App>) -> Self {
         self.body.push(el);
+        self
+    }
+
+    /// Something in the footer, after Reset and before Done (a count, an extra action).
+    pub fn foot(mut self, el: El<App>) -> Self {
+        self.foot.push(el);
         self
     }
 
@@ -109,7 +118,7 @@ impl PopoverPanel {
                     .build(cx),
             );
         }
-        foot = foot.child(el().grow(1.0));
+        foot = foot.children(self.foot).child(el().grow(1.0));
         let mut panel = overlay()
             .key(key.as_str())
             .role(Role::Dialog)
@@ -126,7 +135,6 @@ impl PopoverPanel {
             .w(self.width)
             .radius(tk.radius.island)
             .fill(t.colors.raised)
-            .border(1.0, t.colors.line)
             .shadow(t.shadows.high)
             .clip()
             // A press on another control closes the panel and reaches the control.
@@ -142,15 +150,16 @@ impl PopoverPanel {
             );
             panel = panel.on_dismiss_with(move |s: &mut App, a| close(s, a));
         }
+        // The foot is parted from the body by a rule only while the body runs under it.
+        let scrolls = super::overflows_y(&format!("{key}-body"));
         panel.child(
             col()
                 .w_full()
                 .shrink(1.0)
                 .min_h(0.0)
                 .child(head)
-                .child(super::divider(t))
                 .child(body)
-                .child(super::divider(t))
+                .children(scrolls.then(|| super::divider(t)))
                 .child(foot),
         )
     }
@@ -171,23 +180,23 @@ pub fn table_settings(
     on_toggle: impl Fn(&mut App, &mut Act, usize) + 'static,
 ) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let toggle = Rc::new(on_toggle);
-    let mut out = col()
-        .key(key)
-        .w_full()
-        .gap(space::XXS)
-        .child(text::label(t, "Columns"));
+    let mut rows = col().w_full();
     for (i, c) in columns.iter().enumerate() {
         let f = Rc::clone(&toggle);
-        out = out.child(
-            row().w_full().h(tk.control_h).align(Align::Center).child(
-                weft::kit::Checkbox::new(format!("{key}-{}", c.id), c.title)
-                    .state(c.shown)
-                    .on_change(move |s: &mut App, a, _| f(s, a, i))
-                    .build(cx),
-            ),
+        rows = rows.child(
+            checkbox(format!("{key}-{}", c.id), c.title)
+                .state(c.shown)
+                .dense()
+                .on_change(move |s: &mut App, a, _| f(s, a, i))
+                .build(cx)
+                .w_full(),
         );
     }
-    out
+    col()
+        .key(key)
+        .w_full()
+        .gap(space::XS)
+        .child(text::label(t, "Columns"))
+        .child(rows)
 }

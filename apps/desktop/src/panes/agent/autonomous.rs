@@ -1081,6 +1081,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx,
             col()
                 .key("agent-auto-sidebar")
+                .fill(ui::color::well(cx.theme()))
                 .child(task_list(app, cx, false)),
             conversation(app, cx, chat_w, selected),
             |s| &mut s.agent.autonomous.chats_split,

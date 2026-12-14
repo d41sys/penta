@@ -26,6 +26,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
 tempfile = "3"
+# The Terminal's screen: a VT emulator fed with the PTY's bytes (MIT).
+vt100 = "0.18"
 # The status bar's memory in use and the avatar menu's machine name.
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 # Toolbars measure their words with the fonts Weft draws them with.
@@ -39,3 +41,8 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace]
+
+# The terminal's emulator reads every byte a shell prints: unoptimized it parses about 2 MB/s
+# in a dev build, optimized about 7 MB/s.
+[profile.dev.package.vt100]
+opt-level = 3

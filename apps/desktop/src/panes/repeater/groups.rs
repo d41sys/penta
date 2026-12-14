@@ -5,8 +5,7 @@
 
 use std::sync::Arc;
 
-use penta_proxy::group_send::{GroupSendMode, GroupSendOutcome};
-use penta_proxy::replay::RedirectStop;
+use penta_proxy::group_send::{GroupRequest, GroupSendMode, GroupSendOutcome};
 use weft::Act;
 use weft::kit::Tone;
 
@@ -203,6 +202,10 @@ impl State {
             return false;
         }
         r.tabs = kept;
+        // A closed tab keeps no connection; reopened, it starts on a new one.
+        for tab in &gone {
+            tab.connection.clear();
+        }
         r.closed.extend(gone);
         if r.closed.len() > MAX_CLOSED {
             let extra = r.closed.len() - MAX_CLOSED;
@@ -306,7 +309,7 @@ struct Prepared {
     id: String,
     target: String,
     raw: String,
-    request: penta_proxy::ReplayRequest,
+    request: GroupRequest,
 }
 
 /// Send tabs `ids` together as `mode` says; each tab gets the send in its history.
@@ -325,7 +328,11 @@ pub fn send_tabs(app: &mut App, ids: Vec<String>, mode: GroupSendMode) {
                 id: tab.id.clone(),
                 target: tab.target.clone(),
                 raw: tab.text.clone(),
-                request: p.request,
+                request: GroupRequest {
+                    request: p.request,
+                    redirect: tab.redirect,
+                    redirect_cookies: tab.redirect_cookies,
+                },
             }),
             Err(e) => {
                 let name = tab.name.clone();
@@ -338,58 +345,62 @@ pub fn send_tabs(app: &mut App, ids: Vec<String>, mode: GroupSendMode) {
     app.repeater.busy = Some(Busy::Group);
     flush(app);
     let sent_at = now_ms();
-    app.spawn(host.send_group(requests, mode), move |app, _, result| {
-        app.repeater.busy = None;
-        let outcomes = match result {
-            Ok(outcomes) => outcomes,
-            Err(e) => {
-                app.toast(Tone::Danger, format!("Group send failed: {e}"));
-                return;
-            }
-        };
-        for (p, outcome) in prepared.into_iter().zip(outcomes) {
-            let sent = sent_of(sent_at, &p, outcome);
-            if let Some(tab) = app.repeater.tab_by_id(&p.id) {
-                tab.sends.push(sent);
-                if tab.sends.len() > MAX_SENDS {
-                    tab.sends.remove(0);
+    app.spawn(
+        super::host::caught(host.send_group(requests, mode)),
+        move |app, _, result| {
+            app.repeater.busy = None;
+            let outcomes = match result {
+                Ok(outcomes) => outcomes,
+                Err(e) => {
+                    app.toast(Tone::Danger, format!("Group send failed: {e}"));
+                    return;
                 }
-                tab.cursor = Some(tab.sends.len() - 1);
-                tab.hop = None;
+            };
+            for (p, outcome) in prepared.into_iter().zip(outcomes) {
+                let sent = sent_of(sent_at, &p, outcome);
+                if let Some(tab) = app.repeater.tab_by_id(&p.id) {
+                    tab.sends.push(sent);
+                    if tab.sends.len() > MAX_SENDS {
+                        tab.sends.remove(0);
+                    }
+                    tab.cursor = Some(tab.sends.len() - 1);
+                    tab.hop = None;
+                }
             }
-        }
-        changed(app);
-        flush(app);
-    });
+            changed(app);
+            flush(app);
+        },
+    );
 }
 
-/// One tab's part of a group send. The response is read back from History when shown.
+/// One tab's part of a group send, a hop per exchange of its redirect chain. The responses
+/// are read back from History when shown.
 fn sent_of(sent_at_ms: i64, p: &Prepared, o: GroupSendOutcome) -> Sent {
-    let hops = match (o.traffic_id, o.status_code) {
-        (Some(traffic_id), Some(status)) => vec![Arc::new(Hop {
-            method: p.request.method.clone(),
-            url: p.request.url.clone(),
-            traffic_id,
-            status,
-            headers: Default::default(),
-            body_text: String::new(),
-            body: Vec::new(),
-            body_len: 0,
-            duration_ms: o.duration_ms,
-            version: None,
-            restored: Restored::Pending,
-        })],
-        _ => Vec::new(),
-    };
+    let hops = o
+        .hops
+        .into_iter()
+        .map(|h| {
+            Arc::new(Hop {
+                method: h.method,
+                url: h.url,
+                traffic_id: h.traffic_id,
+                status: h.status_code,
+                headers: Default::default(),
+                body_text: String::new(),
+                body: Vec::new(),
+                body_len: 0,
+                duration_ms: h.duration_ms,
+                version: None,
+                reused: None,
+                restored: Restored::Pending,
+            })
+        })
+        .collect();
     Sent {
         sent_at_ms,
         target: p.target.clone(),
         raw: p.raw.clone(),
-        stop: if hops.is_empty() {
-            RedirectStop::Failed
-        } else {
-            RedirectStop::Final
-        },
+        stop: o.stop,
         hops,
         error: o.error,
     }
@@ -398,6 +409,9 @@ fn sent_of(sent_at_ms: i64, p: &Prepared, o: GroupSendOutcome) -> Sent {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use penta_proxy::group_send::GroupHop;
+    use penta_proxy::replay::{RedirectMode, RedirectStop};
+
     use super::*;
 
     fn state(groups: &[(&str, Option<&str>)]) -> State {
@@ -490,40 +504,61 @@ mod tests {
     }
 
     #[test]
-    fn a_group_send_outcome_becomes_a_pending_hop_or_a_failure() {
+    fn a_group_send_outcome_becomes_pending_hops_or_a_failure() {
         let p = Prepared {
             id: "rep-1".into(),
             target: "http://a.test".into(),
             raw: "GET / HTTP/1.1\n\n".into(),
-            request: penta_proxy::ReplayRequest {
-                method: "GET".into(),
-                url: "http://a.test/".into(),
-                headers: Default::default(),
-                body: Vec::new(),
+            request: GroupRequest {
+                request: penta_proxy::ReplayRequest {
+                    method: "GET".into(),
+                    url: "http://a.test/".into(),
+                    headers: Default::default(),
+                    body: Vec::new(),
+                },
+                redirect: RedirectMode::Always,
+                redirect_cookies: true,
             },
+        };
+        let hop = |url: &str, status_code, traffic_id| GroupHop {
+            method: "GET".into(),
+            url: url.into(),
+            status_code,
+            traffic_id,
+            duration_ms: 3,
         };
         let ok = sent_of(
             1,
             &p,
             GroupSendOutcome {
                 index: 0,
-                status_code: Some(204),
-                traffic_id: Some(9),
-                duration_ms: 3,
+                hops: vec![
+                    hop("http://a.test/", 302, 8),
+                    hop("http://b.test/landing", 204, 9),
+                ],
+                stop: RedirectStop::Final,
                 error: None,
             },
         );
         assert_eq!(ok.stop, RedirectStop::Final);
-        assert_eq!((ok.hops[0].traffic_id, ok.hops[0].status), (9, 204));
-        assert_eq!(ok.hops[0].restored, Restored::Pending);
+        assert_eq!(
+            ok.hops
+                .iter()
+                .map(|h| (h.url.as_str(), h.traffic_id, h.status))
+                .collect::<Vec<_>>(),
+            [
+                ("http://a.test/", 8, 302),
+                ("http://b.test/landing", 9, 204)
+            ]
+        );
+        assert!(ok.hops.iter().all(|h| h.restored == Restored::Pending));
         let failed = sent_of(
             1,
             &p,
             GroupSendOutcome {
                 index: 0,
-                status_code: None,
-                traffic_id: None,
-                duration_ms: 0,
+                hops: Vec::new(),
+                stop: RedirectStop::Failed,
                 error: Some("closed".into()),
             },
         );

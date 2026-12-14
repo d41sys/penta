@@ -3,11 +3,13 @@
 //! Enforces `ScopePolicy` + `PinnedResolver` dial-time DNS pinning on every replay and persists
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Request;
+use hyper::client::conn::http1;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use penta_core::{
     Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, WorkspaceStore,
@@ -25,6 +27,7 @@ use crate::egress::{
     self, HookHttpRequest, HookHttpResponse, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
     ProxyPipelineControls,
 };
+use crate::raw_http::RawIo;
 use crate::routing::{ListenerRouting, UpstreamProxy};
 use crate::suite::{HttpExchange, ToolSource};
 use crate::{connect_upstream_tls_alpn, connect_upstream_tls_with_config_alpn};
@@ -63,6 +66,10 @@ pub struct ReplayResponse {
     pub duration_ms: u64,
     #[serde(default)]
     pub http_version: HttpVersion,
+    /// The request went out on a connection an earlier send of the same [`ConnectionSlot`]
+    /// kept open, rather than a new one.
+    #[serde(default)]
+    pub connection_reused: bool,
 }
 
 /// Protocol a response came back over.
@@ -122,6 +129,9 @@ pub struct ReplayOptions<'a> {
     /// While following redirects, send the cookies a response sets on to the next hop on the
     /// same host ([`replay_following_redirects`]).
     pub redirect_cookies: bool,
+    /// The Repeater tab's connection slot: an HTTP/1.1 send to the origin its kept connection
+    /// goes to reuses it ([`ConnectionSlot`]). `None` opens a new connection for every send.
+    pub connection: Option<&'a ConnectionSlot>,
 }
 
 impl Default for ReplayOptions<'_> {
@@ -137,6 +147,7 @@ impl Default for ReplayOptions<'_> {
             routing: None,
             upstream_tls: None,
             redirect_cookies: true,
+            connection: None,
         }
     }
 }
@@ -173,11 +184,7 @@ pub async fn replay_with_pipeline(
             vault_broker: None,
             actor_label: "operator",
             pipeline: Some(pipeline),
-            tool_source: ToolSource::Repeater,
-            http2: false,
-            routing: None,
-            upstream_tls: None,
-            redirect_cookies: true,
+            ..ReplayOptions::default()
         },
     )
     .await
@@ -232,12 +239,7 @@ pub async fn replay_request_with_vault(
             bus,
             vault_broker,
             actor_label,
-            pipeline: None,
-            tool_source: ToolSource::Repeater,
-            http2: false,
-            routing: None,
-            upstream_tls: None,
-            redirect_cookies: true,
+            ..ReplayOptions::default()
         },
     )
     .await
@@ -443,50 +445,12 @@ pub(crate) async fn replay_once(
     const REPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
     let https = scheme == "https";
-    let started = Instant::now();
-    let (tcp, via) = if let Some(proxy) = routed {
-        let tcp = proxy
-            .dial(&host, port, https)
-            .await
-            .map_err(|e| ReplayError::Transport(format!("upstream proxy {proxy} failed: {e}")))?;
-        (tcp, Some(proxy))
-    } else if let Some((pipeline, entry)) = &pooled {
-        let proxy = UpstreamProxy::from_url(entry.url()).map_err(|e| {
+    let via = match (&routed, &pooled) {
+        (Some(proxy), _) => Some(proxy.clone()),
+        (None, Some((_, entry))) => Some(UpstreamProxy::from_url(entry.url()).map_err(|e| {
             ReplayError::Transport(format!("upstream proxy '{}': {e}", entry.masked_display()))
-        })?;
-        let pinned_proxy_addr = pipeline
-            .resolve_and_pin_upstream_proxy(&resolver, policy, entry)
-            .await
-            .map_err(ReplayError::PolicyDenied)?;
-        let connected = match tokio::time::timeout(
-            REPLAY_CONNECT_TIMEOUT,
-            TcpStream::connect(pinned_proxy_addr),
-        )
-        .await
-        {
-            Ok(Ok(tcp)) => proxy.dial_on(tcp, &host, port, https).await,
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "connect timed out",
-            )),
-        };
-        let tcp = connected.map_err(|e| {
-            if let Some(sel) = &pipeline.upstream_proxies {
-                sel.mark_healthy(entry.id(), false);
-            }
-            ReplayError::Transport(format!(
-                "upstream proxy '{}' failed: {e}",
-                entry.masked_display()
-            ))
-        })?;
-        (tcp, Some(proxy))
-    } else {
-        let tcp = tokio::time::timeout(REPLAY_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
-            .await
-            .map_err(|_| ReplayError::Transport("connect timed out".to_string()))?
-            .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
-        (tcp, None)
+        })?),
+        (None, None) => None,
     };
     // Plain HTTP through an HTTP proxy is an absolute-form request on the proxy connection;
     // everything else runs over a tunnel to the destination.
@@ -531,9 +495,65 @@ pub(crate) async fn replay_once(
             .map_err(|e| ReplayError::Transport(e.to_string()))
     };
     let offer_h2 = options.http2 && !absolute_form;
+    let guard_tls = |cert_error: Option<&str>| {
+        crate::upstream_tls::guard_secrets_on_unverified_tls(
+            cert_error,
+            injected
+                .as_ref()
+                .map_or(&[][..], |inj| inj.injected_handles.as_slice()),
+            &host_port,
+            options.bus,
+        )
+        .map_err(ReplayError::PolicyDenied)
+    };
 
-    let mut upstream_cert_error = None;
-    let (upstream_resp, http_version) = if scheme == "https" {
+    // A connection to the destination, or through the upstream proxy picked above, with TLS
+    // done for https.
+    let dial = async || -> Result<Dialed, ReplayError> {
+        let tcp = if let Some(proxy) = &routed {
+            proxy.dial(&host, port, https).await.map_err(|e| {
+                ReplayError::Transport(format!("upstream proxy {proxy} failed: {e}"))
+            })?
+        } else if let (Some((pipeline, entry)), Some(proxy)) = (&pooled, &via) {
+            let pinned_proxy_addr = pipeline
+                .resolve_and_pin_upstream_proxy(&resolver, policy, entry)
+                .await
+                .map_err(ReplayError::PolicyDenied)?;
+            let connected = match tokio::time::timeout(
+                REPLAY_CONNECT_TIMEOUT,
+                TcpStream::connect(pinned_proxy_addr),
+            )
+            .await
+            {
+                Ok(Ok(tcp)) => proxy.dial_on(tcp, &host, port, https).await,
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "connect timed out",
+                )),
+            };
+            connected.map_err(|e| {
+                if let Some(sel) = &pipeline.upstream_proxies {
+                    sel.mark_healthy(entry.id(), false);
+                }
+                ReplayError::Transport(format!(
+                    "upstream proxy '{}' failed: {e}",
+                    entry.masked_display()
+                ))
+            })?
+        } else {
+            tokio::time::timeout(REPLAY_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
+                .await
+                .map_err(|_| ReplayError::Transport("connect timed out".to_string()))?
+                .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?
+        };
+        if !https {
+            return Ok(Dialed {
+                io: Box::new(tcp),
+                h2: offer_h2,
+                cert_error: None,
+            });
+        }
         let alpn: &[&[u8]] = if offer_h2 { &[b"h2", b"http/1.1"] } else { &[] };
         let connected = match options.upstream_tls {
             Some(tls_cfg) if !tls_cfg.is_empty() => {
@@ -542,38 +562,63 @@ pub(crate) async fn replay_once(
             _ => connect_upstream_tls_alpn(tcp, &host, alpn).await,
         }
         .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
-        upstream_cert_error = connected.cert_error;
-        crate::upstream_tls::guard_secrets_on_unverified_tls(
-            upstream_cert_error.as_deref(),
-            injected
-                .as_ref()
-                .map_or(&[][..], |inj| inj.injected_handles.as_slice()),
-            &host_port,
-            options.bus,
-        )
-        .map_err(ReplayError::PolicyDenied)?;
-        let tls = connected.stream;
-        if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
-            (
-                send_h2(tls, build_request(true)?).await?,
-                HttpVersion::Http2,
-            )
-        } else {
-            (
-                send_h1(tls, build_request(false)?).await?,
-                HttpVersion::Http11,
-            )
+        let h2 = connected.stream.get_ref().1.alpn_protocol() == Some(b"h2");
+        Ok(Dialed {
+            io: Box::new(connected.stream),
+            h2,
+            cert_error: connected.cert_error,
+        })
+    };
+
+    // Everything above ran for this send whether or not a connection is reused: only the
+    // socket below may be the one an earlier send of the slot left open. A send through the
+    // legacy pool picks and pins its proxy afresh, so it never takes part.
+    let slot = options.connection.filter(|_| pooled.is_none());
+    let key = ConnectionKey {
+        https,
+        host: host.clone(),
+        port,
+        addr: target_addr,
+        via: via.clone(),
+        tls: options.upstream_tls.filter(|c| !c.is_empty()).cloned(),
+        offer_h2,
+    };
+    let started = Instant::now();
+    let mut upstream_cert_error = None;
+    let mut keep: Option<H1Conn> = None;
+    let mut answered = None;
+    if let Some(mut conn) = slot.and_then(|slot| slot.take(&key, Instant::now())) {
+        guard_tls(conn.cert_error.as_deref())?;
+        match conn.resend(build_request(false)?).await {
+            Ok(resp) => {
+                upstream_cert_error.clone_from(&conn.cert_error);
+                answered = Some((resp, HttpVersion::Http11, true));
+                keep = Some(conn);
+            }
+            // Never written to the kept connection: sent on a new one instead.
+            Err(None) => {}
+            Err(Some(err)) => return Err(err),
         }
-    } else if offer_h2 {
-        (
-            send_h2(tcp, build_request(true)?).await?,
-            HttpVersion::Http2,
-        )
-    } else {
-        (
-            send_h1(tcp, build_request(false)?).await?,
-            HttpVersion::Http11,
-        )
+    }
+    let (upstream_resp, http_version, connection_reused) = match answered {
+        Some(answered) => answered,
+        None => {
+            let dialed = dial().await?;
+            guard_tls(dialed.cert_error.as_deref())?;
+            upstream_cert_error.clone_from(&dialed.cert_error);
+            if dialed.h2 {
+                (
+                    send_h2(dialed.io, build_request(true)?).await?,
+                    HttpVersion::Http2,
+                    false,
+                )
+            } else {
+                let mut conn = H1Conn::handshake(dialed.io, dialed.cert_error).await?;
+                let resp = conn.send(build_request(false)?).await?;
+                keep = slot.and(Some(conn));
+                (resp, HttpVersion::Http11, false)
+            }
+        }
     };
 
     let mut status_code = upstream_resp.status().as_u16();
@@ -583,7 +628,8 @@ pub(crate) async fn replay_once(
         .map_or((MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION), |p| {
             (p.sse_capture_max_bytes, p.sse_capture_duration)
         });
-    let mut resp_bytes = if egress::is_sse_response(&resp_headers) {
+    let sse = egress::is_sse_response(&resp_headers);
+    let mut resp_bytes = if sse {
         egress::read_sse_body_bounded(upstream_resp.into_body(), sse_max_bytes, sse_duration)
             .await
             .map_err(ReplayError::Transport)?
@@ -617,6 +663,15 @@ pub(crate) async fn replay_once(
         }
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+    // Kept only now that the whole response is read, and not when either side asked to close.
+    // A bounded SSE read may stop mid-stream, so it never keeps its connection.
+    if let (Some(slot), Some(conn)) = (slot, keep)
+        && !sse
+        && !asks_to_close(wire_headers)
+        && !asks_to_close(&resp_headers)
+    {
+        slot.keep(key, conn);
+    }
     if let Some(pipeline) = options.pipeline {
         pipeline.record_egress_status(&host_port, status_code);
     }
@@ -787,28 +842,247 @@ pub(crate) async fn replay_once(
         body_utf8,
         duration_ms,
         http_version,
+        connection_reused,
     })
 }
 
 const REPLAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// A kept connection idle this long is closed ([`ConnectionSlot`]).
+pub const KEPT_CONNECTION_IDLE_LIMIT: Duration = Duration::from_secs(30);
+/// How long a kept connection may take to accept its next request.
+const KEPT_READY_TIMEOUT: Duration = Duration::from_secs(2);
 
-async fn send_h1<S>(
-    io: S,
-    req: Request<Full<Bytes>>,
-) -> Result<hyper::Response<hyper::body::Incoming>, ReplayError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
-        .await
-        .map_err(|e| ReplayError::Transport(e.to_string()))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, sender.send_request(req))
-        .await
-        .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
-        .map_err(|e| ReplayError::Transport(e.to_string()))
+/// Whether a `Connection` header of `headers` lists the `close` token.
+pub(crate) fn asks_to_close(headers: &HeaderList) -> bool {
+    headers
+        .get_all("connection")
+        .flat_map(|v| v.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("close"))
+}
+
+/// A new connection, TLS done; `h2` when HTTP/2 goes over it.
+struct Dialed {
+    io: Box<dyn RawIo>,
+    h2: bool,
+    cert_error: Option<String>,
+}
+
+/// A Repeater tab's kept HTTP/1.1 connection: a later send of the same tab to the same origin
+/// goes out on it instead of a new one, as in Burp's Repeater.
+///
+/// Reuse changes only the socket. Every send runs scope, DNS pinning, asset intercept, the
+/// egress lease, pacing, hooks and session rules exactly as on a new connection before it
+/// looks here, and the connection matches only the same scheme, host, port, pinned address,
+/// TLS settings, HTTP/2 offer and upstream proxy. The connection is kept only after a whole
+/// HTTP/1.1 response was read with neither side asking to close; it is closed on any error or
+/// timeout, when it has idled for the slot's idle limit ([`KEPT_CONNECTION_IDLE_LIMIT`] by
+/// default; a timer closes it, no later send is needed), and when a send goes elsewhere.
+/// HTTP/2, verbatim and legacy-pool sends never use it.
+///
+/// A request is sent again on a new connection only when it was provably never written to
+/// the kept one: the connection was found closed before the write, or hyper handed the
+/// request back unsent. A request the server may have read (it closed without answering,
+/// or the send timed out) is never sent twice; the error is reported.
+///
+/// HTTP/1.1 matches a response to a request by order only, so on a reused connection an
+/// extra response the server sent unasked would be taken as the next request's.
+///
+/// One slot belongs to one tab of one workspace: a slot shared wider shares its socket.
+#[derive(Debug)]
+pub struct ConnectionSlot {
+    state: Arc<Mutex<SlotState>>,
+    idle_limit: Duration,
+}
+
+#[derive(Default)]
+struct SlotState {
+    kept: Option<Kept>,
+    /// Counts [`ConnectionSlot::keep`]s, so an idle timer closes only the connection it was
+    /// started for.
+    generation: u64,
+}
+
+struct Kept {
+    key: ConnectionKey,
+    conn: H1Conn,
+    idle_since: Instant,
+    generation: u64,
+}
+
+impl std::fmt::Debug for SlotState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotState")
+            .field("kept", &self.kept.is_some())
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl Default for ConnectionSlot {
+    fn default() -> Self {
+        Self::with_idle_limit(KEPT_CONNECTION_IDLE_LIMIT)
+    }
+}
+
+impl ConnectionSlot {
+    /// A slot whose kept connection is closed after `idle_limit` without a send.
+    #[must_use]
+    pub fn with_idle_limit(idle_limit: Duration) -> Self {
+        Self {
+            state: Arc::default(),
+            idle_limit,
+        }
+    }
+
+    /// Close the kept connection, if any.
+    pub fn clear(&self) {
+        lock_slot(&self.state).kept.take();
+    }
+
+    /// The kept connection when it matches `key`, is still open and has idled less than the
+    /// limit at `now`. A kept connection that does not is closed. The slot is left empty
+    /// either way: the send owns the connection until [`Self::keep`] gives it back.
+    fn take(&self, key: &ConnectionKey, now: Instant) -> Option<H1Conn> {
+        let kept = lock_slot(&self.state).kept.take()?;
+        (kept.key == *key
+            && !kept.conn.sender.is_closed()
+            && now.saturating_duration_since(kept.idle_since) < self.idle_limit)
+            .then_some(kept.conn)
+    }
+
+    /// Keep `conn` and start its idle timer. The timer holds the slot weakly and closes the
+    /// connection only if it is still this generation's, so a send that took it in the
+    /// meantime (and maybe kept it again) is not affected. Runs on the Tokio runtime of the
+    /// send that keeps it.
+    fn keep(&self, key: ConnectionKey, conn: H1Conn) {
+        let generation = {
+            let mut state = lock_slot(&self.state);
+            state.generation += 1;
+            let generation = state.generation;
+            state.kept = Some(Kept {
+                key,
+                conn,
+                idle_since: Instant::now(),
+                generation,
+            });
+            generation
+        };
+        let state = Arc::downgrade(&self.state);
+        let idle_limit = self.idle_limit;
+        tokio::spawn(async move {
+            tokio::time::sleep(idle_limit).await;
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let mut state = lock_slot(&state);
+            if state
+                .kept
+                .as_ref()
+                .is_some_and(|k| k.generation == generation)
+            {
+                state.kept = None;
+            }
+        });
+    }
+}
+
+fn lock_slot(state: &Mutex<SlotState>) -> MutexGuard<'_, SlotState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a kept connection must match to carry a send.
+#[derive(Debug)]
+struct ConnectionKey {
+    https: bool,
+    host: String,
+    port: u16,
+    /// The address this send pinned; a re-pin elsewhere opens a new connection.
+    addr: std::net::SocketAddr,
+    via: Option<UpstreamProxy>,
+    /// `None` for the default TLS settings. The key holds its client identity, so a pointer
+    /// match below cannot be a new identity at a freed address.
+    tls: Option<UpstreamTlsConfig>,
+    offer_h2: bool,
+}
+
+impl PartialEq for ConnectionKey {
+    fn eq(&self, other: &Self) -> bool {
+        let same_tls = match (&self.tls, &other.tls) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.extra_root_certs == b.extra_root_certs
+                    && match (&a.client_identity, &b.client_identity) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        };
+        same_tls
+            && self.https == other.https
+            && self.host == other.host
+            && self.port == other.port
+            && self.addr == other.addr
+            && self.via == other.via
+            && self.offer_h2 == other.offer_h2
+    }
+}
+
+/// An HTTP/1.1 client connection; it takes another request once its last response is read.
+struct H1Conn {
+    sender: http1::SendRequest<Full<Bytes>>,
+    cert_error: Option<String>,
+}
+
+impl H1Conn {
+    async fn handshake(
+        io: Box<dyn RawIo>,
+        cert_error: Option<String>,
+    ) -> Result<Self, ReplayError> {
+        let (sender, conn) = http1::handshake(TokioIo::new(io))
+            .await
+            .map_err(|e| ReplayError::Transport(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(Self { sender, cert_error })
+    }
+
+    async fn send(
+        &mut self,
+        req: Request<Full<Bytes>>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, ReplayError> {
+        tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, self.sender.send_request(req))
+            .await
+            .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
+            .map_err(|e| ReplayError::Transport(e.to_string()))
+    }
+
+    /// Send on a kept connection. `Err(None)` only when the request was provably never
+    /// written: the connection was not ready (closed while idle), or hyper handed the request
+    /// back before serializing it. Then it may go once more on a new connection. Any other
+    /// failure, a timeout included, may follow a request the server read, so it is final.
+    async fn resend(
+        &mut self,
+        req: Request<Full<Bytes>>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, Option<ReplayError>> {
+        if !matches!(
+            tokio::time::timeout(KEPT_READY_TIMEOUT, self.sender.ready()).await,
+            Ok(Ok(()))
+        ) {
+            return Err(None);
+        }
+        match tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, self.sender.try_send_request(req)).await
+        {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(err)) if err.message().is_some() => Err(None),
+            Ok(Err(err)) => Err(Some(ReplayError::Transport(err.into_error().to_string()))),
+            Err(_) => Err(Some(ReplayError::Transport(
+                "upstream request timed out".to_string(),
+            ))),
+        }
+    }
 }
 
 async fn send_h2<S>(
@@ -915,8 +1189,12 @@ pub async fn replay_following_redirects(
     mode: RedirectMode,
     max_hops: usize,
 ) -> Result<RedirectChain, ReplayError> {
-    let max_hops = max_hops.min(MAX_REDIRECT_HOPS);
-    let (mut current, mut response) = match input {
+    let rules = FollowRules {
+        mode,
+        max_hops,
+        cookies: options.redirect_cookies,
+    };
+    let (current, response) = match input {
         ReplayInput::Framed(req) => (
             req.clone(),
             replay_with_options(req, policy, store, options.clone()).await?,
@@ -925,64 +1203,119 @@ pub async fn replay_following_redirects(
             crate::raw_http::send_verbatim(url, raw, policy, store, &options).await?
         }
     };
+    Ok(follow_redirects_from(current, response, policy, store, options, rules).await)
+}
+
+/// The redirect chain that starts with `response` to `current`: each redirect `rules` allow is
+/// sent through [`replay_with_options`]. A hop that fails ends the chain with
+/// [`RedirectStop::Failed`].
+pub(crate) async fn follow_redirects_from(
+    mut current: ReplayRequest,
+    mut response: ReplayResponse,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    options: ReplayOptions<'_>,
+    rules: FollowRules,
+) -> RedirectChain {
     let mut hops: Vec<RedirectHop> = Vec::new();
     loop {
-        let location = redirect_location(&response).map(str::to_string);
-        let status = response.status_code;
+        let step = next_hop(
+            &current,
+            response.status_code,
+            &response.headers,
+            rules,
+            policy,
+            hops.len() + 1,
+        );
         hops.push(RedirectHop {
             method: current.method.clone(),
             url: current.url.clone(),
             response,
         });
-        let stop = match location {
-            None => RedirectStop::Final,
-            Some(_) if mode == RedirectMode::Never => RedirectStop::NotFollowed,
-            Some(location) => match next_redirect_request(&current, status, &location) {
-                None => RedirectStop::InvalidLocation,
-                Some((_, same_origin)) if mode == RedirectMode::SameHost && !same_origin => {
-                    RedirectStop::CrossHost
-                }
-                Some((next, _))
-                    if mode == RedirectMode::InScope
-                        && !matches!(
-                            policy.evaluate_url(&next.url, ActionRisk::Passive),
-                            PolicyDecision::Allow
-                        ) =>
-                {
-                    RedirectStop::OutOfScope
-                }
-                Some(_) if hops.len() > max_hops => RedirectStop::HopLimit,
-                Some((mut next, same_origin)) => {
-                    if same_origin
-                        && options.redirect_cookies
-                        && let Some(last) = hops.last()
-                    {
-                        let secure_ok = next.url.starts_with("https:");
-                        carry_set_cookies(&mut next.headers, &last.response.headers, secure_ok);
-                    }
-                    current = next;
-                    match replay_with_options(&current, policy, store, options.clone()).await {
-                        Ok(next_response) => {
-                            response = next_response;
-                            continue;
-                        }
-                        Err(err) => {
-                            return Ok(RedirectChain {
-                                hops,
-                                stop: RedirectStop::Failed,
-                                error: Some(err.to_string()),
-                            });
-                        }
-                    }
-                }
-            },
+        let next = match step {
+            NextHop::Stop(stop) => {
+                return RedirectChain {
+                    hops,
+                    stop,
+                    error: None,
+                };
+            }
+            NextHop::Follow(request) => request,
         };
-        return Ok(RedirectChain {
-            hops,
-            stop,
-            error: None,
-        });
+        match replay_with_options(&next, policy, store, options.clone()).await {
+            Ok(next_response) => {
+                current = next;
+                response = next_response;
+            }
+            Err(err) => {
+                return RedirectChain {
+                    hops,
+                    stop: RedirectStop::Failed,
+                    error: Some(err.to_string()),
+                };
+            }
+        }
     }
+}
+
+/// How a chain follows redirects: the mode, at most `max_hops` redirects (clamped to
+/// [`MAX_REDIRECT_HOPS`]), and whether cookies a response sets go on to a same-origin hop.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FollowRules {
+    pub mode: RedirectMode,
+    pub max_hops: usize,
+    pub cookies: bool,
+}
+
+/// What comes after a response in a redirect chain.
+#[derive(Debug)]
+pub(crate) enum NextHop {
+    Stop(RedirectStop),
+    /// Send this request next.
+    Follow(ReplayRequest),
+}
+
+/// The step after response `status` with `headers` to `current`, `hops` exchanges into the
+/// chain (this one included). One rule set for every sender: the mode decides whether the
+/// redirect is followed ([`RedirectMode::InScope`] checks the next URL against `policy`),
+/// [`next_redirect_request`] builds the request with only portable headers across origins,
+/// and cookies set here go on only to the same origin.
+pub(crate) fn next_hop(
+    current: &ReplayRequest,
+    status: u16,
+    headers: &HeaderList,
+    rules: FollowRules,
+    policy: &ScopePolicy,
+    hops: usize,
+) -> NextHop {
+    let Some(location) = redirect_location(status, headers) else {
+        return NextHop::Stop(RedirectStop::Final);
+    };
+    if rules.mode == RedirectMode::Never {
+        return NextHop::Stop(RedirectStop::NotFollowed);
+    }
+    let Some((mut request, same_origin)) = next_redirect_request(current, status, location) else {
+        return NextHop::Stop(RedirectStop::InvalidLocation);
+    };
+    if rules.mode == RedirectMode::SameHost && !same_origin {
+        return NextHop::Stop(RedirectStop::CrossHost);
+    }
+    if rules.mode == RedirectMode::InScope
+        && !matches!(
+            policy.evaluate_url(&request.url, ActionRisk::Passive),
+            PolicyDecision::Allow
+        )
+    {
+        return NextHop::Stop(RedirectStop::OutOfScope);
+    }
+    if hops > rules.max_hops.min(MAX_REDIRECT_HOPS) {
+        return NextHop::Stop(RedirectStop::HopLimit);
+    }
+    if same_origin && rules.cookies {
+        let secure_ok = request.url.starts_with("https:");
+        carry_set_cookies(&mut request.headers, headers, secure_ok);
+    }
+    NextHop::Follow(request)
 }
 
 /// Merge the `name=value` of every `Set-Cookie` in `response` into one `Cookie` header of
@@ -1025,15 +1358,19 @@ fn carry_set_cookies(headers: &mut HeaderList, response: &HeaderList, secure_ok:
     headers.set("Cookie", cookie);
 }
 
-fn redirect_location(response: &ReplayResponse) -> Option<&str> {
-    if !matches!(response.status_code, 301 | 302 | 303 | 307 | 308) {
+fn redirect_location(status: u16, headers: &HeaderList) -> Option<&str> {
+    if !is_redirect_status(status) {
         return None;
     }
-    response
-        .headers
+    headers
         .get("location")
         .map(str::trim)
         .filter(|v| !v.is_empty())
+}
+
+/// Whether `status` is a redirect a chain may follow (with a `Location`).
+pub(crate) fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
 /// Build the request for the next hop and report whether it keeps the origin (scheme, host
@@ -1656,6 +1993,343 @@ mod redirect_tests {
             "keeps Content-Type and Cookie, drops Host"
         );
         assert!(next_redirect_request(&req, 302, "ftp://a.test/x").is_none());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Every request a [`kept_server`] read: connection number and path.
+    type Seen = Arc<Mutex<Vec<(usize, String)>>>;
+
+    struct Server {
+        addr: std::net::SocketAddr,
+        accepted: Arc<AtomicUsize>,
+        /// Connections the client closed.
+        client_closed: Arc<AtomicUsize>,
+        seen: Seen,
+    }
+
+    impl Server {
+        fn sends(&self, path: &str) -> usize {
+            self.seen
+                .lock()
+                .map(|s| s.iter().filter(|(_, p)| p == path).count())
+                .unwrap_or(0)
+        }
+    }
+
+    /// Keeps connections open and answers `<connection number>:<path>`, reading any
+    /// `Content-Length` body. `/close` answers with `Connection: close`; after `/then-drop`
+    /// the connection's next request is read and the connection closed unanswered; after
+    /// `/then-partial` it gets half a status line before the close; `/then-idle-close` is
+    /// answered and the connection closed 50 ms later, as a server's idle timeout would.
+    async fn kept_server() -> std::io::Result<Server> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server = Server {
+            addr: listener.local_addr()?,
+            accepted: Arc::default(),
+            client_closed: Arc::default(),
+            seen: Arc::default(),
+        };
+        let (count, closed, log) = (
+            Arc::clone(&server.accepted),
+            Arc::clone(&server.client_closed),
+            Arc::clone(&server.seen),
+        );
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                let (log, closed) = (Arc::clone(&log), Arc::clone(&closed));
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut buf = [0_u8; 4096];
+                    let mut next: Option<String> = None;
+                    loop {
+                        let read = match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => {
+                                closed.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            Ok(read) => read,
+                        };
+                        pending.extend_from_slice(&buf[..read]);
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&pending[..end]).to_string();
+                            let body_len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.split_once(':')
+                                        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                        .and_then(|(_, v)| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if pending.len() < end + 4 + body_len {
+                                break;
+                            }
+                            pending.drain(..end + 4 + body_len);
+                            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            if let Ok(mut log) = log.lock() {
+                                log.push((n, path.clone()));
+                            }
+                            match next.take().as_deref() {
+                                Some("/then-drop") => return,
+                                Some("/then-partial") => {
+                                    let _ = sock.write_all(b"HTTP/1.1 20").await;
+                                    return;
+                                }
+                                _ => {}
+                            }
+                            let body = format!("{n}:{path}");
+                            let close = path == "/close";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\n\r\n{body}",
+                                if close { "Connection: close\r\n" } else { "" },
+                                body.len()
+                            );
+                            if sock.write_all(resp.as_bytes()).await.is_err() || close {
+                                return;
+                            }
+                            if path == "/then-idle-close" {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                return;
+                            }
+                            next = Some(path);
+                        }
+                    }
+                });
+            }
+        });
+        Ok(server)
+    }
+
+    fn request(method: &str, url: String) -> ReplayRequest {
+        ReplayRequest {
+            method: method.to_string(),
+            url,
+            headers: HeaderList::new(),
+            body: if method == "POST" {
+                b"amount=100".to_vec()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    async fn send_as(
+        slot: &ConnectionSlot,
+        policy: &ScopePolicy,
+        store: &WorkspaceStore,
+        method: &str,
+        url: String,
+    ) -> Result<ReplayResponse, ReplayError> {
+        let options = ReplayOptions {
+            connection: Some(slot),
+            ..ReplayOptions::default()
+        };
+        replay_with_options(&request(method, url), policy, store, options).await
+    }
+
+    async fn send_on(
+        slot: &ConnectionSlot,
+        policy: &ScopePolicy,
+        store: &WorkspaceStore,
+        url: String,
+    ) -> Result<ReplayResponse, ReplayError> {
+        send_as(slot, policy, store, "GET", url).await
+    }
+
+    fn setup(
+        addr: std::net::SocketAddr,
+    ) -> Result<(ConnectionSlot, ScopePolicy, WorkspaceStore), Box<dyn std::error::Error>> {
+        let policy = ScopePolicy::new(
+            vec![addr.to_string(), format!("localhost:{}", addr.port())],
+            vec![],
+            true,
+        );
+        Ok((
+            ConnectionSlot::default(),
+            policy,
+            WorkspaceStore::open_in_memory()?,
+        ))
+    }
+
+    #[tokio::test]
+    async fn two_sends_share_one_connection() -> Result<(), Box<dyn std::error::Error>> {
+        let server = kept_server().await?;
+        let addr = server.addr;
+        let (slot, policy, store) = setup(addr)?;
+        let first = send_on(&slot, &policy, &store, format!("http://{addr}/a")).await?;
+        let second = send_on(&slot, &policy, &store, format!("http://{addr}/b")).await?;
+        assert_eq!(
+            (first.body_utf8.as_str(), first.connection_reused),
+            ("1:/a", false)
+        );
+        assert_eq!(
+            (second.body_utf8.as_str(), second.connection_reused),
+            ("1:/b", true)
+        );
+        assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+
+        // Without a slot every send opens its own connection, as before.
+        let plain = replay_with_options(
+            &request("GET", format!("http://{addr}/c")),
+            &policy,
+            &store,
+            ReplayOptions::default(),
+        )
+        .await?;
+        assert!(!plain.connection_reused);
+        assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connection_close_idle_limit_and_another_host_open_a_new_connection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = kept_server().await?;
+        let addr = server.addr;
+        let (slot, policy, store) = setup(addr)?;
+        send_on(&slot, &policy, &store, format!("http://{addr}/close")).await?;
+        let after_close = send_on(&slot, &policy, &store, format!("http://{addr}/b")).await?;
+        assert_eq!(after_close.body_utf8, "2:/b");
+        assert!(!after_close.connection_reused);
+        let kept = send_on(&slot, &policy, &store, format!("http://{addr}/b2")).await?;
+        assert_eq!(kept.body_utf8, "2:/b2");
+        assert!(kept.connection_reused);
+
+        if let Some(kept) = lock_slot(&slot.state).kept.as_mut() {
+            kept.idle_since = Instant::now()
+                .checked_sub(KEPT_CONNECTION_IDLE_LIMIT)
+                .ok_or("clock too early")?;
+        }
+        let after_idle = send_on(&slot, &policy, &store, format!("http://{addr}/c")).await?;
+        assert_eq!(after_idle.body_utf8, "3:/c");
+
+        let other_host = format!("http://localhost:{}/d", addr.port());
+        let elsewhere = send_on(&slot, &policy, &store, other_host).await?;
+        assert_eq!(elsewhere.body_utf8, "4:/d");
+        assert!(!elsewhere.connection_reused);
+        assert_eq!(server.accepted.load(Ordering::SeqCst), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_idle_timer_closes_a_kept_connection_and_spares_a_reused_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = kept_server().await?;
+        let addr = server.addr;
+        let (_, policy, store) = setup(addr)?;
+        let slot = ConnectionSlot::with_idle_limit(Duration::from_millis(200));
+        send_on(&slot, &policy, &store, format!("http://{addr}/a")).await?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Taken and kept again: the first timer must not close it.
+        let again = send_on(&slot, &policy, &store, format!("http://{addr}/b")).await?;
+        assert!(again.connection_reused);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(server.client_closed.load(Ordering::SeqCst), 0);
+        assert!(lock_slot(&slot.state).kept.is_some());
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(lock_slot(&slot.state).kept.is_none());
+        assert_eq!(
+            server.client_closed.load(Ordering::SeqCst),
+            1,
+            "the server sees the close without another send"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_request_the_server_read_and_dropped_is_sent_once_and_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for method in ["GET", "POST"] {
+            let server = kept_server().await?;
+            let addr = server.addr;
+            let (slot, policy, store) = setup(addr)?;
+            send_on(&slot, &policy, &store, format!("http://{addr}/then-drop")).await?;
+            let dropped = send_as(&slot, &policy, &store, method, format!("http://{addr}/x")).await;
+            assert!(
+                matches!(dropped, Err(ReplayError::Transport(_))),
+                "{method}: {dropped:?}"
+            );
+            assert_eq!(server.sends("/x"), 1, "{method}: never sent twice");
+            assert_eq!(server.accepted.load(Ordering::SeqCst), 1, "{method}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_connection_found_closed_before_the_write_is_replaced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = kept_server().await?;
+        let addr = server.addr;
+        let (slot, policy, store) = setup(addr)?;
+        send_on(
+            &slot,
+            &policy,
+            &store,
+            format!("http://{addr}/then-idle-close"),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sent = send_as(&slot, &policy, &store, "POST", format!("http://{addr}/x")).await?;
+        assert_eq!(sent.body_utf8, "2:/x");
+        assert!(!sent.connection_reused);
+        assert_eq!(server.sends("/x"), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_started_response_is_not_retried() -> Result<(), Box<dyn std::error::Error>> {
+        let server = kept_server().await?;
+        let addr = server.addr;
+        let (slot, policy, store) = setup(addr)?;
+        send_on(
+            &slot,
+            &policy,
+            &store,
+            format!("http://{addr}/then-partial"),
+        )
+        .await?;
+        let failed = send_on(&slot, &policy, &store, format!("http://{addr}/y")).await;
+        assert!(
+            matches!(failed, Err(ReplayError::Transport(_))),
+            "{failed:?}"
+        );
+        assert_eq!(
+            server.accepted.load(Ordering::SeqCst),
+            1,
+            "no new connection"
+        );
+        assert_eq!(server.sends("/y"), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_scope_refuses_before_a_kept_connection_is_used()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = kept_server().await?;
+        let addr = server.addr;
+        let (slot, _, store) = setup(addr)?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true)
+            .with_deny_paths(vec!["/admin".to_string()]);
+        send_on(&slot, &policy, &store, format!("http://{addr}/a")).await?;
+        let denied = send_on(&slot, &policy, &store, format!("http://{addr}/admin")).await;
+        assert!(
+            matches!(denied, Err(ReplayError::PolicyDenied(_))),
+            "{denied:?}"
+        );
+        let after = send_on(&slot, &policy, &store, format!("http://{addr}/b")).await?;
+        assert!(after.connection_reused);
+        assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(server.sends("/admin"), 0);
         Ok(())
     }
 }

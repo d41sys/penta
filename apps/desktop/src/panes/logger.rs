@@ -3,6 +3,11 @@
 //! count, Filter with tools, status, methods, scope and HTTPQL, Table settings, More with
 //! Export HAR), the grid, and the selected exchange's request and response under it, each row
 //! and body opening the shared message menu.
+//!
+//! Live / Paused is a view switch, not a capture switch: every tool keeps storing traffic.
+//! Paused freezes the table at the newest exchange stored when it was pressed; filter, sort,
+//! paging and exports read only what was stored up to then, and the exchanges stored since are
+//! counted. Resume shows them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -21,6 +26,7 @@ use weft::{
 
 use crate::App;
 use crate::panes::Pane;
+use crate::panes::filter_form::{Form, check, checks, chip, chip_w, chips, line};
 use crate::panes::history::actions as history_actions;
 use crate::panes::history::detail::{self, Mode};
 use crate::panes::history::{HistoryDetail, expression_error};
@@ -41,7 +47,7 @@ const FILTER_ERROR_PREFIX: &str = "filter: ";
 const FILTER_KEY: &str = "logger-filter";
 const COLUMNS_KEY: &str = "logger-columns";
 /// The Filter panel's width.
-const FILTER_W: f32 = 440.0;
+const FILTER_W: f32 = 640.0;
 const SEARCH_PLACEHOLDER: &str = "Search URL, headers and bodies";
 /// The search field's least width.
 const SEARCH_MIN_W: f32 = 120.0;
@@ -167,6 +173,14 @@ enum Panel {
 /// The methods the Filter panel offers.
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"];
 
+/// A paused log: the newest exchange stored when it was paused, and how many exchanges the
+/// filter keeps were stored since.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Paused {
+    up_to: i64,
+    new: u64,
+}
+
 pub struct State {
     rows: Vec<TrafficQueryRow>,
     total: u64,
@@ -180,8 +194,8 @@ pub struct State {
     httpql_applied: String,
     httpql_error: Option<String>,
     sort: TrafficSort,
-    live: bool,
-    paused_events: u64,
+    /// `None` while live.
+    paused: Option<Paused>,
     selected_id: Option<i64>,
     detail: Option<HistoryDetail>,
     /// Bumped each time `detail` changes; the detail lines' memos key on it.
@@ -210,8 +224,8 @@ pub struct State {
     live_busy: bool,
     want_tail: bool,
     want_settle: BTreeSet<i64>,
-    /// What lies beyond the grid's edges, for its fades.
-    grid_edges: ui::Edges,
+    /// Paused, and exchanges may have been stored since the last count.
+    want_count: bool,
 }
 
 impl Default for State {
@@ -228,8 +242,7 @@ impl Default for State {
             httpql_applied: String::new(),
             httpql_error: None,
             sort: TrafficSort::default(),
-            live: true,
-            paused_events: 0,
+            paused: None,
             selected_id: None,
             detail: None,
             detail_rev: 0,
@@ -253,17 +266,51 @@ impl Default for State {
             live_busy: false,
             want_tail: false,
             want_settle: BTreeSet::new(),
-            grid_edges: ui::Edges::default(),
+            want_count: false,
         }
     }
 }
 
 impl State {
+    /// The filter in force; while paused, only what was stored up to the pause.
     fn query(&self) -> TrafficQueryFilter {
         TrafficQueryFilter {
             status_classes: self.status_classes.clone(),
             methods: self.methods.clone(),
+            up_to_id: self.paused.map(|p| p.up_to),
             ..build_query_filter(&self.tools, &self.search, &self.httpql_applied)
+        }
+    }
+
+    /// While paused, the filter in force over what was stored since the pause.
+    fn since_pause(&self) -> Option<TrafficQueryFilter> {
+        let up_to = self.paused?.up_to;
+        Some(TrafficQueryFilter {
+            after_id: Some(up_to),
+            up_to_id: None,
+            ..self.query()
+        })
+    }
+
+    /// Freeze the table at exchange `up_to` (raised later when the store knows a newer one).
+    fn pause(&mut self, up_to: i64) {
+        self.paused = Some(Paused { up_to, new: 0 });
+        self.want_tail = false;
+        self.want_count = true;
+    }
+
+    fn resume(&mut self) {
+        self.paused = None;
+        self.want_count = false;
+    }
+
+    /// A traffic event or a bus lag: the tail fetches what it names, or, paused, the count
+    /// is taken again.
+    fn traffic_stored(&mut self) {
+        if self.paused.is_some() {
+            self.want_count = true;
+        } else {
+            self.want_tail = true;
         }
     }
 
@@ -310,8 +357,9 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     if !relevant {
         return;
     }
-    if !l.live {
-        l.paused_events += 1;
+    if l.paused.is_some() {
+        l.traffic_stored();
+        pump(app);
         return;
     }
     match ev.kind {
@@ -334,14 +382,14 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
 }
 
 /// The bus dropped events: as [`on_event`] for the rows it would have named. A paused view
-/// keeps its rows and counts the loss as something new.
+/// keeps its rows and counts again.
 pub fn on_lag(app: &mut App) {
     let l = &mut app.logger;
-    if !l.live {
-        l.paused_events += 1;
+    l.traffic_stored();
+    if l.paused.is_some() {
+        pump(app);
         return;
     }
-    l.want_tail = true;
     let pending = l
         .rows
         .iter()
@@ -367,7 +415,6 @@ pub fn reload(app: &mut App) {
     l.paging = true;
     l.want_tail = false;
     l.want_settle.clear();
-    l.paused_events = 0;
     let generation = l.generation;
     let fut = host.query_traffic(
         l.query(),
@@ -407,6 +454,8 @@ fn reloaded(app: &mut App, res: TrafficQueryResult) {
     };
     l.total = res.total;
     l.rows = res.rows;
+    // A paused log under another filter counts what that filter keeps.
+    l.want_count = l.paused.is_some();
     let still_present = l
         .selected_id
         .is_some_and(|id| l.rows.iter().any(|r| r.record.id == id));
@@ -482,6 +531,8 @@ enum Step {
     Settle,
     /// Fetch rows newer than the window: only while live.
     Tail,
+    /// Count the exchanges stored since the pause: only while paused.
+    Count,
 }
 
 fn next_step(l: &State) -> Step {
@@ -489,7 +540,13 @@ fn next_step(l: &State) -> Step {
         Step::Idle
     } else if !l.want_settle.is_empty() {
         Step::Settle
-    } else if l.want_tail && l.live {
+    } else if l.paused.is_some() {
+        if l.want_count {
+            Step::Count
+        } else {
+            Step::Idle
+        }
+    } else if l.want_tail {
         Step::Tail
     } else {
         Step::Idle
@@ -499,6 +556,10 @@ fn next_step(l: &State) -> Step {
 fn pump(app: &mut App) {
     match next_step(&app.logger) {
         Step::Idle => {}
+        Step::Count => {
+            app.logger.want_count = false;
+            count_new(app);
+        }
         Step::Settle => {
             let ids: Vec<i64> = std::mem::take(&mut app.logger.want_settle)
                 .into_iter()
@@ -569,6 +630,36 @@ fn tail(app: &mut App) {
             )
         {
             app.logger.want_tail = true;
+        }
+        pump(app);
+    });
+}
+
+/// How many exchanges the filter keeps were stored since the pause.
+fn count_new(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    let l = &mut app.logger;
+    let Some(filter) = l.since_pause() else {
+        return;
+    };
+    l.live_busy = true;
+    let generation = l.generation;
+    let fut = host.query_traffic(
+        filter,
+        l.in_scope_only,
+        TrafficSort::default(),
+        TrafficPage {
+            offset: 0,
+            limit: 1,
+        },
+    );
+    app.spawn(fut, move |app, _, result| {
+        app.logger.live_busy = false;
+        if app.logger.generation == generation
+            && let Ok(res) = result
+            && let Some(p) = &mut app.logger.paused
+        {
+            p.new = res.total;
         }
         pump(app);
     });
@@ -802,12 +893,37 @@ fn open_menu(app: &mut App, id: i64, at: weft::Point) {
     app.logger.menu.open_at(at);
 }
 
+/// Pause or resume. Paused, the table keeps its rows at the newest exchange shown; the store
+/// is then asked for the newest exchange it holds (a filter may hide newer ones stored before
+/// the pause), which becomes the line. Resume reads the log again with what came since.
 fn toggle_live(app: &mut App) {
-    let next = !app.logger.live;
-    app.logger.live = next;
-    if next {
+    if app.logger.paused.is_some() {
+        app.logger.resume();
         reload(app);
+        return;
     }
+    let shown = app.logger.newest_loaded_id();
+    app.logger.pause(shown);
+    let Some(host) = app.host.clone() else { return };
+    let newest = host.query_traffic(
+        TrafficQueryFilter::default(),
+        false,
+        TrafficSort::default(),
+        TrafficPage {
+            offset: 0,
+            limit: 1,
+        },
+    );
+    app.spawn(newest, |app, _, result| {
+        if let Some(p) = &mut app.logger.paused
+            && let Ok(res) = result
+            && let Some(row) = res.rows.first()
+        {
+            p.up_to = p.up_to.max(row.record.id);
+            app.logger.want_count = true;
+        }
+        pump(app);
+    });
 }
 
 // ---- Sizing helpers ----------------------------------------------------------------------
@@ -827,36 +943,6 @@ fn set_panel(app: &mut App, panel: Panel, on: bool) {
     app.logger.panel = if on { panel } else { Panel::None };
 }
 
-/// A chip of a panel; it wraps with its neighbours.
-fn panel_chip(
-    cx: &Cx,
-    key: impl Into<String>,
-    label: &str,
-    on: bool,
-    f: impl Fn(&mut App) + 'static,
-) -> El<App> {
-    ui::chip_toggle(cx, &key.into(), label, on)
-        .on_change(move |app: &mut App, _, _| f(app))
-        .build(cx)
-}
-
-/// Chips that wrap at the gap.
-fn chip_group(cx: &Cx) -> El<App> {
-    weft::wrap_row()
-        .w_full()
-        .gap(Tokens::of(cx.theme()).gap)
-        .align(Align::Center)
-}
-
-/// A labelled block of a panel: its name over its chips or fields.
-fn block(cx: &Cx, name: &str, body: El<App>) -> El<App> {
-    col()
-        .w_full()
-        .gap(space::XS)
-        .child(ui::text::label(cx.theme(), name))
-        .child(body)
-}
-
 /// Change a filter of the panel and query again.
 fn set_filter(app: &mut App, change: impl FnOnce(&mut State)) {
     change(&mut app.logger);
@@ -872,60 +958,90 @@ fn toggle_in<T: PartialEq>(list: &mut Vec<T>, v: T) {
     }
 }
 
-/// The Filter panel: tools, status classes, methods, scope, and HTTPQL.
+/// The Filter panel, built like History's: a label column and, beside it, outlined chips for the
+/// sets (tools, status classes, methods) and a checkbox for the option that stands alone.
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let l = &app.logger;
-    let mut tools = ui::option_list("logger-f-tools", "Tool").two_columns(true);
-    for tool in ALL_TOOLS {
-        let label = tool_label(tool);
-        tools = tools.option(
-            format!("logger-tool-{}", label.to_ascii_lowercase()),
-            label,
-            "",
-            l.tools.contains(&tool),
-        );
-    }
-    let tools = tools
-        .on_toggle(|app: &mut App, _, i, _| {
-            if let Some(&tool) = ALL_TOOLS.get(i) {
-                set_filter(app, |l| toggle_tool(&mut l.tools, tool));
-            }
-        })
-        .on_all(|app: &mut App, _, all| {
-            set_filter(app, |l| {
-                l.tools = if all { ALL_TOOLS.to_vec() } else { Vec::new() };
-            });
-        })
-        .build(cx);
-    let mut status = chip_group(cx);
-    for c in 1u8..=5 {
-        status = status.child(panel_chip(
-            cx,
-            format!("logger-f-{c}xx"),
-            &format!("{c}xx"),
-            l.status_classes.contains(&c),
-            move |app| set_filter(app, |l| toggle_in(&mut l.status_classes, c)),
-        ));
-    }
-    let mut methods = chip_group(cx);
-    for m in METHODS {
-        methods = methods.child(panel_chip(
-            cx,
-            format!("logger-f-method-{}", m.to_ascii_lowercase()),
-            m,
-            l.methods.iter().any(|x| x == m),
-            move |app| set_filter(app, |l| toggle_in(&mut l.methods, m.to_string())),
-        ));
-    }
-    let scope = chip_group(cx).child(panel_chip(
+    let panel_w = FILTER_W.min(app.pane_width(cx, Pane::Logger));
+    let form = Form::of(cx, panel_w);
+    let tools = chips(
         cx,
-        "logger-f-scope",
-        "In scope only",
-        l.in_scope_only,
-        |app| set_filter(app, |l| l.in_scope_only = !l.in_scope_only),
-    ));
+        form,
+        ALL_TOOLS
+            .into_iter()
+            .map(|tool| {
+                let label = tool_label(tool);
+                (
+                    chip(
+                        cx,
+                        format!("logger-tool-{}", label.to_ascii_lowercase()),
+                        label,
+                        None,
+                        l.tools.contains(&tool),
+                        move |app| set_filter(app, |l| toggle_tool(&mut l.tools, tool)),
+                    ),
+                    chip_w(cx, label, false),
+                )
+            })
+            .collect(),
+    );
+    let status = chips(
+        cx,
+        form,
+        (1u8..=5)
+            .map(|c| {
+                let label = format!("{c}xx");
+                (
+                    chip(
+                        cx,
+                        format!("logger-f-{c}xx"),
+                        &label,
+                        None,
+                        l.status_classes.contains(&c),
+                        move |app| set_filter(app, |l| toggle_in(&mut l.status_classes, c)),
+                    ),
+                    chip_w(cx, &label, false),
+                )
+            })
+            .collect(),
+    );
+    let methods = chips(
+        cx,
+        form,
+        METHODS
+            .into_iter()
+            .map(|m| {
+                (
+                    chip(
+                        cx,
+                        format!("logger-f-method-{}", m.to_ascii_lowercase()),
+                        m,
+                        None,
+                        l.methods.iter().any(|x| x == m),
+                        move |app| set_filter(app, |l| toggle_in(&mut l.methods, m.to_string())),
+                    ),
+                    chip_w(cx, m, false),
+                )
+            })
+            .collect(),
+    );
+    let scope = checks(
+        cx,
+        form,
+        vec![(
+            check(
+                cx,
+                "logger-f-scope",
+                "In scope only",
+                l.in_scope_only,
+                |app| set_filter(app, |l| l.in_scope_only = !l.in_scope_only),
+            ),
+            0.0,
+        )],
+        1,
+    );
     let httpql_field = ui::field(
         cx,
         "logger-httpql",
@@ -972,12 +1088,28 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     }
     let active = l.filters_on() > 0 || !l.httpql_draft.is_empty();
     ui::popover_panel("logger-filter-panel", FILTER_KEY, "Filter")
-        .width(FILTER_W)
-        .child(tools)
-        .child(block(cx, "Status", status))
-        .child(block(cx, "Method", methods))
-        .child(block(cx, "Scope", scope))
-        .child(block(cx, "HTTPQL", httpql))
+        .width(panel_w)
+        .child(
+            col()
+                .w_full()
+                .gap(space::XL)
+                .child(col().w_full().gap(tk.block).child(line(
+                    cx,
+                    form,
+                    "logger-f-row-scope",
+                    "Show",
+                    scope,
+                )))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(tk.block)
+                        .child(line(cx, form, "logger-f-row-status", "Status", status))
+                        .child(line(cx, form, "logger-f-row-method", "Method", methods))
+                        .child(line(cx, form, "logger-f-row-tool", "Tool", tools)),
+                )
+                .child(line(cx, form, "logger-f-row-httpql", "HTTPQL", httpql)),
+        )
         .on_reset(active, |app: &mut App, _| clear_filters(app))
         .on_close(|app: &mut App, _| set_panel(app, Panel::None, false))
         .build(cx)
@@ -1108,14 +1240,17 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let l = &app.logger;
-    let live_label = if l.live {
-        "Live".to_string()
-    } else if l.paused_events > 0 {
-        format!("Paused, {} new", l.paused_events)
-    } else {
-        "Paused".to_string()
+    let live_label = match l.paused {
+        None => "Live".to_string(),
+        Some(Paused { new: 0, .. }) => "Paused".to_string(),
+        Some(Paused { new, .. }) => format!("Paused, {new} new"),
     };
-    let live_w = control_w(t, &live_label, false);
+    let live_tip = if l.paused.is_some() {
+        "The table is frozen; traffic is still being stored. Press to resume and show it."
+    } else {
+        "New traffic appears as it is stored. Pausing freezes the table; traffic is still stored."
+    };
+    let live_w = tk.control_h + space::XS + tk.gap + ui::text_w(tk.text.label.size, &live_label);
     let count_str = if l.total == 1 {
         "1 request".to_string()
     } else {
@@ -1145,16 +1280,32 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     })
     .build(cx)
     .w(search_w);
-    let live = Item::new(
-        ui::chip_toggle(cx, "logger-live", &live_label, l.live)
-            .on_change(|app: &mut App, _, _| toggle_live(app))
-            .build(cx),
-        live_w,
-    )
-    .fold(
+    let live_switch = row()
+        .key("logger-live-switch")
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            ui::switch("logger-live", "Live")
+                .on(l.paused.is_none())
+                .hide_label()
+                .on_change(|app: &mut App, _, _| toggle_live(app))
+                .build(cx),
+        )
+        .child(
+            ui::text::label(t, live_label)
+                .key("logger-live-label")
+                .tabular_nums()
+                .color(if l.paused.is_none() {
+                    t.colors.text_strong
+                } else {
+                    t.colors.text_muted
+                }),
+        )
+        .tooltip(live_tip);
+    let live = Item::new(live_switch, live_w).fold(
         1,
         MenuOption::new("Live tail")
-            .checked(l.live)
+            .checked(l.paused.is_none())
             .on_press(|app: &mut App, _| toggle_live(app)),
     );
     let count = ui::text::figure(t, count_str)
@@ -1355,7 +1506,7 @@ fn sort_by(app: &mut App, col_idx: usize) {
     reload(app);
 }
 
-fn on_grid_key(app: &mut App, act: &mut Act, ev: &KeyEvent) -> bool {
+fn on_grid_key(app: &mut App, act: &mut Act, ev: &KeyEvent, row_h: f32) -> bool {
     let l = &app.logger;
     let n = l.rows.len();
     if n == 0 || ev.mods.alt {
@@ -1373,24 +1524,18 @@ fn on_grid_key(app: &mut App, act: &mut Act, ev: &KeyEvent) -> bool {
     let at = l
         .selected_id
         .and_then(|id| l.rows.iter().position(|r| r.record.id == id));
-    let target = match ev.key.as_str() {
-        "ArrowDown" => Some(at.map_or(0, |p| (p + 1).min(n - 1))),
-        "ArrowUp" => Some(at.map_or(0, |p| p.saturating_sub(1))),
-        "Home" => Some(0),
-        "End" => Some(n - 1),
-        "Enter" => {
-            if let Some(id) = l.selected_id {
-                send_to(app, act, Pane::Repeater, id);
-                return true;
-            }
-            return false;
+    if ev.key == "Enter" {
+        if let Some(id) = l.selected_id {
+            send_to(app, act, Pane::Repeater, id);
+            return true;
         }
-        _ => None,
-    };
-    if let Some(to) = target {
+        return false;
+    }
+    let page = grid::page_rows("logger-grid-scroll", row_h, 0.0);
+    if let Some(to) = grid::nav_target(ev, at, n, page) {
         let id = app.logger.rows[to].record.id;
         select_row(app, id);
-        act.scroll_to_row("logger-grid", to + 1, Align::Stretch);
+        act.scroll_to_row("logger-grid", to, Align::Stretch);
         return true;
     }
     act.view_unchanged();
@@ -1604,7 +1749,9 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     .role(Role::Grid)
     .focusable()
     .focus_ring(t.colors.focus_ring)
-    .on_key_with(on_grid_key);
+    .on_key_with(move |app: &mut App, act: &mut Act, ev: &KeyEvent| {
+        on_grid_key(app, act, ev, ink.row_h)
+    });
 
     // The items are built only while the menu is open, on the row it was opened on.
     let items = match l.menu_row.filter(|_| l.menu.is_open()) {
@@ -1624,8 +1771,7 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .fade_scroll_y(cx, "logger-grid-scroll", ui::Surface::Island)
                 .on_scroll_with(|app: &mut App, act: &mut Act, sc: ScrollState| {
                     let near_end = sc.content.h - (sc.offset.y + sc.viewport.h) < NEAR_END;
-                    let edges = ui::Edges::of(&sc);
-                    let faded = std::mem::replace(&mut app.logger.grid_edges, edges) != edges;
+                    let faded = ui::track("logger-grid-scroll", &sc);
                     if near_end {
                         load_more(app);
                     } else if !faded {
@@ -1769,7 +1915,6 @@ fn detail_side(app: &App, cx: &Cx, is_request: bool, side_size: Size) -> El<App>
         .w_full()
         .h_full()
         .child(head)
-        .child(ui::divider(t))
         .child(body_el)
 }
 
@@ -1852,7 +1997,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .child(toolbar(app, cx, width))
-        .child(ui::divider(t))
         .child(body)
 }
 
@@ -1972,16 +2116,120 @@ mod tests {
     fn a_highlight_settles_while_the_tail_is_paused() {
         let mut l = State {
             loaded: true,
-            live: false,
             ..State::default()
         };
+        l.pause(3);
+        l.want_count = false;
         l.want_tail = true;
         assert_eq!(next_step(&l), Step::Idle);
         l.want_settle.insert(7);
         assert_eq!(next_step(&l), Step::Settle);
         l.want_settle.clear();
-        l.live = true;
+        l.resume();
         assert_eq!(next_step(&l), Step::Tail);
+    }
+
+    #[test]
+    fn traffic_stored_while_paused_is_counted_not_tailed() {
+        let mut l = State {
+            loaded: true,
+            ..State::default()
+        };
+        l.pause(3);
+        assert_eq!(next_step(&l), Step::Count);
+        l.want_count = false;
+        l.traffic_stored();
+        assert!(!l.want_tail, "a paused table takes no new rows");
+        assert_eq!(next_step(&l), Step::Count);
+        l.resume();
+        l.traffic_stored();
+        assert_eq!(next_step(&l), Step::Tail);
+        assert_eq!(l.query().up_to_id, None);
+        assert_eq!(l.since_pause(), None);
+    }
+
+    /// Exchanges stored after the pause: the table, a new filter, a sort and the exports read
+    /// only what was stored up to the pause; the count reads the rest; Resume shows them.
+    #[tokio::test]
+    async fn a_paused_log_reads_only_what_was_stored_up_to_the_pause() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let host = tokio::task::spawn_blocking({
+            let dir = dir.clone();
+            move || crate::host::Host::open(&dir).map(Arc::new)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let record = |tool: TrafficTool, path: &str| {
+            host.store
+                .record_traffic(&penta_core::TrafficRecord {
+                    timestamp_ms: 1,
+                    method: "GET".to_string(),
+                    host: "shop.test".to_string(),
+                    path: path.to_string(),
+                    status_code: 200,
+                    tool,
+                    state: TrafficState::Complete,
+                    ..penta_core::TrafficRecord::default()
+                })
+                .unwrap()
+        };
+        let read = |filter: TrafficQueryFilter, sort: TrafficSort| {
+            host.query_traffic(
+                filter,
+                false,
+                sort,
+                TrafficPage {
+                    offset: 0,
+                    limit: PAGE,
+                },
+            )
+        };
+        let paths = |rows: &[TrafficQueryRow]| -> Vec<String> {
+            rows.iter().map(|r| r.record.path.clone()).collect()
+        };
+        record(TrafficTool::Proxy, "/a");
+        record(TrafficTool::Repeater, "/b");
+        let newest = record(TrafficTool::Proxy, "/c");
+
+        let mut l = State {
+            loaded: true,
+            ..State::default()
+        };
+        l.rows = read(l.query(), l.sort).await.unwrap().rows;
+        l.pause(newest);
+        record(TrafficTool::Repeater, "/new-1");
+        record(TrafficTool::Proxy, "/new-2");
+
+        // The table read again (Refresh) keeps the frozen rows.
+        let frozen = read(l.query(), l.sort).await.unwrap();
+        assert_eq!(paths(&frozen.rows), ["/c", "/b", "/a"]);
+        assert_eq!(frozen.total, 3);
+        let counted = read(l.since_pause().unwrap(), l.sort).await.unwrap();
+        assert_eq!(counted.total, 2);
+
+        // A filter and a sort work on the frozen set; the count follows the filter.
+        toggle_tool(&mut l.tools, TrafficTool::Repeater);
+        let ascending = TrafficSort {
+            column: TrafficSortColumn::Id,
+            descending: false,
+        };
+        let filtered = read(l.query(), ascending).await.unwrap();
+        assert_eq!(paths(&filtered.rows), ["/b"]);
+        let counted = read(l.since_pause().unwrap(), l.sort).await.unwrap();
+        assert_eq!(counted.total, 1);
+        // Export CSV writes the rows the table holds: the frozen ones.
+        let csv = rows_csv(&filtered.rows);
+        assert!(csv.contains(",/b,") && !csv.contains("/new-1"), "{csv}");
+
+        // Resume: what was stored meanwhile shows.
+        l.resume();
+        let shown = read(l.query(), l.sort).await.unwrap();
+        assert_eq!(paths(&shown.rows), ["/new-1", "/b"]);
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
     }
 
     #[test]

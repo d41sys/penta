@@ -91,7 +91,7 @@ pub const OPTIONAL_COLUMNS: [(&str, &str); 4] = [
     ("length", "Length"),
     ("duration", "Duration"),
     ("grep", "Grep match"),
-    ("error", "Error"),
+    ("error", "Error or stop"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -869,8 +869,9 @@ pub fn filter_and_sort_rows<'a>(
                 || row.url.to_ascii_lowercase().contains(&needle)
                 || row
                     .error
-                    .as_deref()
-                    .is_some_and(|e| e.to_ascii_lowercase().contains(&needle))
+                    .iter()
+                    .chain(&row.chain_stop)
+                    .any(|e| e.to_ascii_lowercase().contains(&needle))
                 || row
                     .payloads
                     .iter()
@@ -985,6 +986,39 @@ mod tests {
         };
         s.refresh_preview();
         s
+    }
+
+    #[test]
+    fn recursive_grep_runs_one_at_a_time_and_cluster_bomb_needs_it_last() {
+        use super::sets::PayloadKind;
+        let mut s = state_with(
+            "GET /a/§1§/§2§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
+            IntruderMode::ClusterBomb,
+        );
+        let mut chained = EditablePayloadSet::new(&[]);
+        chained.kind = PayloadKind::RecursiveGrep;
+        chained.grep.initial = "t".into();
+        chained.grep.start_after = "next=".into();
+        s.payload_sets = vec![chained.clone(), EditablePayloadSet::new(&["x", "y"])];
+        s.refresh_preview();
+        let preview = s.preview.clone().unwrap();
+        assert!(preview.one_at_a_time);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("must be the last payload set")),
+            "{preview:?}"
+        );
+        assert!(!can_start(&s));
+
+        s.payload_sets = vec![EditablePayloadSet::new(&["x", "y"]), chained];
+        s.refresh_preview();
+        let preview = s.preview.clone().unwrap();
+        assert_eq!(preview.error, None);
+        assert!(preview.one_at_a_time);
+        assert_eq!(preview.planned_requests, s.max_requests);
+        assert!(can_start(&s));
     }
 
     #[test]
@@ -1248,6 +1282,7 @@ mod tests {
                 matches: vec![true],
                 extracts: vec!["ok".into()],
                 reflected: false,
+                chain_stop: None,
             },
             IntruderRow {
                 index: 2,
@@ -1262,12 +1297,17 @@ mod tests {
                 matches: vec![false],
                 extracts: vec![String::new()],
                 reflected: false,
+                chain_stop: Some("Chain stopped: the request limit (2) is reached.".into()),
             },
         ];
 
         let flagged = filter_and_sort_rows(&rows, "", true, ResultSortKey::Index, false);
         assert_eq!(flagged.len(), 1);
         assert_eq!(flagged[0].index, 1);
+
+        let stopped = filter_and_sort_rows(&rows, "limit", false, ResultSortKey::Index, false);
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].index, 2);
 
         let by_duration = filter_and_sort_rows(&rows, "", false, ResultSortKey::Duration, false);
         assert_eq!(by_duration[0].index, 2);

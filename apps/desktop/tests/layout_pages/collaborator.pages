@@ -136,8 +136,44 @@ tick 300
 press collaborator-dns-stop
 tick 300
 settle
-== payloads-tab
+== smtp-confirm
+focus collaborator-smtp-bind:input
+key a cmd
+type 0.0.0.0
+press collaborator-smtp-start
+tick 100
+settle
+scroll-to-end collaborator-settings-panel-body
+settle
+== smtp-running
+press collaborator-confirm-smtp-cancel
+focus collaborator-smtp-bind:input
+key a cmd
+type 127.0.0.1
+focus collaborator-smtp-port:input
+key a cmd
+type {free2}
+press collaborator-smtp-start
+tick 300
+settle
+scroll-to-end collaborator-settings-panel-body
+settle
+== smtp-interaction
+press collaborator-smtp-test
+tick 500
+settle
 press collaborator-settings
+tick 300
+settle
+== smtp-filter
+press collaborator-type-filter
+tick 100
+press collaborator-type-http
+press collaborator-type-smtp
+tick 100
+settle
+== payloads-tab
+press collaborator-type-filter
 press collaborator-tab:1
 tick 100
 settle

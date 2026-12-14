@@ -21,7 +21,7 @@ use penta_core::{EventKind, WorkspaceEvent};
 use penta_proxy::{
     InterceptController, InterceptDecision, InterceptPhase, InterceptRule, QuickExclusion,
 };
-use weft::kit::{CodeEditor, ContextMenuModel, MenuOption, Switch, Tone};
+use weft::kit::{CodeEditor, ContextMenuModel, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cx, El, Role, col, row};
 
 use crate::App;
@@ -275,7 +275,7 @@ fn master(cx: &Cx, on: bool) -> (El<App>, f32) {
         .gap(tk.gap)
         .align(Align::Center)
         .child(
-            Switch::new("intercept-enabled", "Intercept")
+            ui::switch("intercept-enabled", "Intercept")
                 .on(on)
                 .hide_label()
                 .on_change(|s: &mut App, _, on| set_enabled(s, on))
@@ -317,7 +317,7 @@ fn action_bar(app: &App, cx: &Cx, width: f32) -> El<App> {
         .on_press(|s: &mut App, _| queue::drop_shown(s))
         .build(cx)
         .tooltip("Drop (⌘⇧X): the client gets a 502 page from Penta Intercept");
-    let forward_all = ui::button(cx, "intercept-forward-all", "Forward all", Kind::Ghost)
+    let forward_all = ui::button(cx, "intercept-forward-all", "Forward all", Kind::Quiet)
         .disabled(s.held == 0 || busy)
         .on_press(|s: &mut App, _| queue::forward_all(s))
         .build(cx);
@@ -462,7 +462,7 @@ fn idle(app: &App, cx: &Cx) -> El<App> {
             None,
         );
     }
-    let turn_on = Switch::new("intercept-empty-enable", "Turn Intercept on")
+    let turn_on = ui::switch("intercept-empty-enable", "Turn Intercept on")
         .on(false)
         .on_change(|s: &mut App, _, on| set_enabled(s, on))
         .build(cx);
@@ -553,7 +553,6 @@ fn body(app: &App, cx: &Cx, size: Size) -> El<App> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let width = app.pane_width(cx, Pane::Intercept);
     let size = Size::of(width);
     col()
@@ -561,7 +560,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .child(action_bar(app, cx, width))
-        .child(ui::divider(t))
         .child(
             col()
                 .key(match app.intercept.tab {

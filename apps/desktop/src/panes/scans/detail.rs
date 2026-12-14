@@ -429,7 +429,6 @@ pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
         .h_full()
         .child(header)
         .child(top)
-        .child(ui::divider(t))
         .child(results)
 }
 
@@ -863,7 +862,6 @@ fn finding_inspector(
         .grow(1.0)
         .h(0.0)
         .child(facts)
-        .child(ui::divider(t))
         .child(col().w_full().grow(1.0).h(0.0).child(exchange))
 }
 

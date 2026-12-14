@@ -352,11 +352,27 @@ fn the_queue_over_a_live_proxy() {
              press intercept-editor:copy\n\
              expect-clipboard HTTP/1.1 200 OK\\ncontent-type: text/plain\\ncontent-length: 11\\nconnection: close\\n\\nhello /pair\n\
              {}\n\
+             press intercept-view:2\ntick 100\nsettle\n\
+             expect intercept-inspector-resp-headers-0-value:input value = text/plain\n\
+             scroll-to-end intercept-inspector-scroll\ntick 100\n\
+             focus intercept-inspector-resp-headers-new-name:input\ntype X-Frame-Options\ntick 100\n\
+             focus intercept-inspector-resp-headers-new-value:input\ntype DENY\ntick 100\n\
+             press intercept-inspector-resp-headers-add\ntick 100\nsettle\n\
+             expect intercept-inspector-resp-headers-3-name:input value = X-Frame-Options\n\
+             {}\n\
              press intercept-forward\ntick 100\nsettle",
-            shots_of(&shots, "pair")
+            shots_of(&shots, "pair"),
+            shots_of(&shots, "pair-inspector")
         ),
     );
-    assert!(reply(&pair).ends_with("hello /pair"));
+    let answered = reply(&pair);
+    assert!(answered.ends_with("hello /pair"), "{answered}");
+    assert!(
+        answered
+            .to_ascii_lowercase()
+            .contains("x-frame-options: deny"),
+        "the header added in the Inspector went to the client: {answered}"
+    );
     until(&mut rt, "the queue empty", |app| app.intercept.held == 0);
 
     // Forward all releases every held message unchanged; Drop all answers each with a 502.

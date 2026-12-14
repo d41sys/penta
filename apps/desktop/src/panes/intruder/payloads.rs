@@ -6,7 +6,7 @@
 //! extract (`GrepSettings`).
 
 use penta_proxy::{ExtractRule, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS};
-use weft::kit::{Checkbox, MenuOption};
+use weft::kit::{Banner, MenuOption};
 use weft::{Builtin, Cx, El, col, el, row};
 
 use penta_proxy::payloads::MAX_ITERATOR_POSITIONS;
@@ -196,21 +196,15 @@ fn bar(app: &App, cx: &Cx, key: &str, width: f32, start: Vec<Item>) -> El<App> {
 fn page(cx: &Cx, key: &str, toolbar: El<App>, sections: Vec<El<App>>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    col()
-        .key(key)
-        .w_full()
-        .h_full()
-        .child(toolbar)
-        .child(ui::divider(t))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, &format!("{key}-scroll"), ui::Surface::Island)
-                .pad_xy(tk.inset, space::LG)
-                .child(form::sections(&format!("{key}-sections"), sections)),
-        )
+    col().key(key).w_full().h_full().child(toolbar).child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, &format!("{key}-scroll"), ui::Surface::Island)
+            .pad_xy(tk.inset, space::LG)
+            .child(form::sections(&format!("{key}-sections"), sections)),
+    )
 }
 
 pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
@@ -235,24 +229,37 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             format!("Set {} ({count})", i + 1)
         })
         .collect();
-    let set_w = if size == Size::Compact {
-        super::control_w(t, &set_labels[active.min(set_labels.len() - 1)], true)
+    // One set is a label, not a choice.
+    let (set_seg, set_w) = if set_count == 1 {
+        let words = set_labels[0].clone();
+        let w = ui::text_w(tk.text.label.size, &words);
+        (
+            ui::text::label(t, words.clone())
+                .key("intruder-payload-set")
+                .label(words),
+            w,
+        )
     } else {
-        set_labels
-            .iter()
-            .map(|l| super::control_w(t, l, false))
-            .sum()
+        let w = if size == Size::Compact {
+            super::control_w(t, &set_labels[active.min(set_labels.len() - 1)], true)
+        } else {
+            set_labels
+                .iter()
+                .map(|l| super::control_w(t, l, false))
+                .sum()
+        };
+        let seg = ui::segmented("intruder-payload-set", "Payload set", set_labels)
+            .selected(Some(active))
+            .on_select(|app: &mut App, _, i| {
+                app.intruder.set_menu_open = false;
+                app.intruder.active_set = i;
+            })
+            .fold(size, s.set_menu_open, |app: &mut App, open| {
+                app.intruder.set_menu_open = open;
+            })
+            .build(cx);
+        (seg, w)
     };
-    let set_seg = ui::segmented("intruder-payload-set", "Payload set", set_labels)
-        .selected(Some(active))
-        .on_select(|app: &mut App, _, i| {
-            app.intruder.set_menu_open = false;
-            app.intruder.active_set = i;
-        })
-        .fold(size, s.set_menu_open, |app: &mut App, open| {
-            app.intruder.set_menu_open = open;
-        })
-        .build(cx);
     let toolbar = bar(
         app,
         cx,
@@ -389,7 +396,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             size,
             "Keep the domain",
             "Adds each address's domain after its user names, as in jane.doe@example.com.",
-            Checkbox::new("intruder-usernames-domain", "Keep the domain")
+            ui::checkbox("intruder-usernames-domain", "Keep the domain")
                 .state(keep_domain)
                 .on_change(|app: &mut App, _, _| edit_set(app, |s| s.keep_domain = !s.keep_domain))
                 .build(cx),
@@ -481,7 +488,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     );
     let generator = match (kind, set) {
         (PayloadKind::List | PayloadKind::Usernames, _) | (_, None) => list,
-        (PayloadKind::RecursiveGrep, Some(set)) => grep_section(cx, size, set),
+        (PayloadKind::RecursiveGrep, Some(set)) => grep_section(app, cx, size, set),
         (PayloadKind::CopyOther, Some(set)) => copy_section(app, cx, size, set, set_count),
         (PayloadKind::CustomIterator, Some(set)) => iterator_section(cx, size, set),
         (PayloadKind::EcbBlockShuffler, Some(set)) => ecb_section(cx, size, set),
@@ -571,17 +578,35 @@ fn set_field(
         .w(TEXT_W)
 }
 
-fn grep_section(cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<App> {
+fn grep_section(app: &App, cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<App> {
     let g = &set.grep;
     let row = |key: &str, label: &str, help: &str, control: El<App>| {
         form::row(cx, key, size, label, help, control)
     };
+    let s = &app.intruder;
+    let refused = s
+        .build_error
+        .as_deref()
+        .or_else(|| s.preview.as_ref().and_then(|p| p.error.as_deref()))
+        .map(|msg| {
+            col()
+                .key("intruder-grep-error-row")
+                .w_full()
+                .pad_xy(0.0, Tokens::of(cx.theme()).block)
+                .child(
+                    Banner::callout("intruder-grep-error", Tone::Warning, msg.to_string())
+                        .title("This attack cannot start")
+                        .build(cx),
+                )
+        });
     form::section(
         cx,
         "intruder-grep-source",
         "Recursive grep",
-        Some("Works in Sniper with one position, Battering ram and Pitchfork."),
-        [
+        Some(
+            "Each chain starts from the first payload. Sniper runs one chain per position; in Cluster bomb this must be the last set, and each combination of the others gets its own chain.",
+        ),
+        refused.into_iter().chain([
             row(
                 "intruder-grep-initial-row",
                 "First payload",
@@ -642,7 +667,7 @@ fn grep_section(cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<App> {
                 ui::controls(
                     cx,
                     [
-                        Checkbox::new("intruder-grep-stop", "Stop on a repeated payload")
+                        ui::checkbox("intruder-grep-stop", "Stop on a repeated payload")
                             .state(g.stop_on_duplicate)
                             .on_change(|app: &mut App, _, _| {
                                 edit_set(app, |s| {
@@ -650,7 +675,7 @@ fn grep_section(cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<App> {
                                 });
                             })
                             .build(cx),
-                        Checkbox::new("intruder-grep-body", "Body only")
+                        ui::checkbox("intruder-grep-body", "Body only")
                             .state(g.exclude_headers)
                             .on_change(|app: &mut App, _, _| {
                                 edit_set(app, |s| s.grep.exclude_headers = !s.grep.exclude_headers);
@@ -659,7 +684,7 @@ fn grep_section(cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<App> {
                     ],
                 ),
             ),
-        ],
+        ]),
     )
 }
 
@@ -845,13 +870,13 @@ fn ecb_section(cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<App> {
                 ui::controls(
                     cx,
                     [
-                        Checkbox::new("intruder-ecb-hex", "Value is hex")
+                        ui::checkbox("intruder-ecb-hex", "Value is hex")
                             .state(set.ecb_hex)
                             .on_change(|app: &mut App, _, _| {
                                 edit_set(app, |s| s.ecb_hex = !s.ecb_hex)
                             })
                             .build(cx),
-                        Checkbox::new("intruder-ecb-every", "Every ordering")
+                        ui::checkbox("intruder-ecb-every", "Every ordering")
                             .state(set.ecb_every_order)
                             .on_change(|app: &mut App, _, _| {
                                 edit_set(app, |s| s.ecb_every_order = !s.ecb_every_order);
@@ -980,6 +1005,12 @@ pub fn settings_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let tk = Tokens::of(t);
     let s = &app.intruder;
     let toolbar = bar(app, cx, "intruder-settings-bar", width, Vec::new());
+    let one_at_a_time = s.preview.as_ref().is_some_and(|p| p.one_at_a_time);
+    let concurrency_help = if one_at_a_time {
+        "Recursive grep takes each payload from the response before it, so this attack sends one request at a time.".to_string()
+    } else {
+        format!("1 to {MAX_INTRUDER_CONCURRENCY}.")
+    };
 
     let engine = form::section(
         cx,
@@ -992,7 +1023,7 @@ pub fn settings_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                 "intruder-concurrency-row",
                 size,
                 "Concurrent requests",
-                format!("1 to {MAX_INTRUDER_CONCURRENCY}."),
+                concurrency_help,
                 number(
                     cx,
                     "intruder-concurrency",
@@ -1098,7 +1129,7 @@ pub fn settings_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                 size,
                 "Baseline request",
                 "Send the template unchanged first, to compare each result with.",
-                Checkbox::new("intruder-send-baseline", "Send baseline request first")
+                ui::checkbox("intruder-send-baseline", "Send baseline request first")
                     .state(s.send_baseline)
                     .on_change(|app: &mut App, _, c| app.intruder.send_baseline = c.is_on())
                     .build(cx),

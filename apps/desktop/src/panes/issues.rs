@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use penta_core::{EventKind, FindingRecord, PassiveAlertRecord, WorkspaceEvent};
 use penta_proxy::issue_defs::{self, IssueDef, Severity};
-use weft::kit::{Choice, RadioGroup, Tone};
+use weft::kit::{Choice, Tone};
 use weft::{Act, Align, Builtin, Cx, El, col, row};
 
 use crate::App;
@@ -506,7 +506,7 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 fn sort_panel(app: &App, cx: &Cx) -> El<App> {
     let s = &app.issues;
-    let by = RadioGroup::new(
+    let by = ui::radio_group(
         "issues-sort-by",
         "Sort by",
         SortKey::ALL.map(|k| Choice::new(k.label())),
@@ -740,7 +740,6 @@ fn group_detail(cx: &Cx, g: &IssueGroup<'_>, width: f32) -> El<App> {
         .w_full()
         .h_full()
         .child(head)
-        .child(ui::divider(t))
         .child(table.list(
             cx,
             "issues-instances",

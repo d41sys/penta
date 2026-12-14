@@ -798,10 +798,10 @@ async fn recursive_grep_sends_one_request_at_a_time_and_feeds_each_response_forw
     assert_eq!(denied.rows.len(), 1);
     assert!(denied.rows[0].error.is_some());
 
-    // A cluster bomb cannot chain.
+    // A cluster bomb chains when the recursive set is the last one, as here.
     let mut cluster = attack(50);
     cluster.request.mode = IntruderMode::ClusterBomb;
-    assert!(preview_intruder_attack(&cluster).error.is_some());
+    assert_eq!(preview_intruder_attack(&cluster).error, None);
     handle.abort();
     Ok(())
 }

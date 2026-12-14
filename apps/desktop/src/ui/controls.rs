@@ -12,7 +12,7 @@ use weft::{Act, Align, Cx, El, Icon, Justify, KeyEvent, Role, Theme, col, icon, 
 
 use super::Size;
 use super::text;
-use super::tokens::Tokens;
+use super::tokens::{Tokens, color};
 use crate::App;
 
 /// What a button is for.
@@ -348,6 +348,7 @@ impl Segmented {
         let pick = on_select.clone();
         let cell_key = key.clone();
         let focus_ring = cx.theme().colors.focus_ring;
+        let t = cx.theme();
         let track = track.build_with(cx, move |i, cell| {
             let mut cell = cell
                 .key(format!("{cell_key}:{i}"))
@@ -363,6 +364,11 @@ impl Segmented {
             }
             cell
         });
+        // One fill, one frame: the track is a well with no line of its own, and only the chosen
+        // segment's pill is outlined.
+        let track = track
+            .fill(color::well(t))
+            .border(1.0, weft::Color::TRANSPARENT);
         let Some(f) = on_select else { return track };
         let from = (0..count)
             .find(|i| cx.is_focused(&format!("{key}:{i}")))

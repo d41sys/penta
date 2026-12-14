@@ -94,7 +94,8 @@ pub enum PayloadSource {
         keep_domain: bool,
     },
     /// Each payload after `initial` is taken from the response to the request before it.
-    /// The attack engine runs these requests one at a time; see [`RecursiveGrep`].
+    /// The attack engine runs these requests one at a time, each chain from `initial`; see
+    /// [`RecursiveGrep`] and `run_intruder_attack`.
     RecursiveGrep(RecursiveGrep),
     /// No payloads of its own: each request gets set `set`'s payload (0-based), put through
     /// this set's processing.
@@ -143,7 +144,8 @@ pub struct RecursiveGrep {
     pub end_at: String,
     #[serde(default)]
     pub regex: String,
-    /// End the chain when a response gives back the payload just sent.
+    /// End the chain when a response gives back a value the chain already used, as found or
+    /// as sent (Burp's "stop if duplicate payload found").
     #[serde(default)]
     pub stop_on_duplicate: bool,
     /// Search the body only.
@@ -191,29 +193,32 @@ impl RecursiveGrepRule {
         &self.settings.initial
     }
 
-    /// The next payload found in a response to `previous` (the payload as sent, after the
-    /// set's processing), or `None` when the chain ends.
+    /// Whether the chain ends when a response gives back a value it already used.
     #[must_use]
-    pub fn next(&self, headers: &str, body: &str, previous: &str) -> Option<String> {
+    pub fn stop_on_duplicate(&self) -> bool {
+        self.settings.stop_on_duplicate
+    }
+
+    /// The next raw payload in a response (before the set's processing). Fails when the rule
+    /// finds nothing or only an empty value there, or a value over
+    /// [`MAX_RECURSIVE_GREP_BYTES`], which is never copied.
+    pub fn next(&self, headers: &str, body: &str) -> Result<String, GrepMiss> {
         let haystacks: &[&str] = if self.settings.exclude_headers {
             &[body]
         } else {
             &[headers, body]
         };
-        let found = haystacks.iter().find_map(|h| self.find(h))?;
-        if found.is_empty() || (self.settings.stop_on_duplicate && found == previous) {
-            return None;
+        match haystacks.iter().find_map(|h| self.find(h)) {
+            None | Some("") => Err(GrepMiss::Nothing),
+            Some(found) if found.len() > MAX_RECURSIVE_GREP_BYTES => Err(GrepMiss::TooLong),
+            Some(found) => Ok(found.to_string()),
         }
-        Some(found)
     }
 
-    fn find(&self, text: &str) -> Option<String> {
+    fn find<'a>(&self, text: &'a str) -> Option<&'a str> {
         if let Some(re) = &self.regex {
             let caps = re.captures(text)?;
-            return caps
-                .get(1)
-                .or_else(|| caps.get(0))
-                .map(|m| m.as_str().to_string());
+            return caps.get(1).or_else(|| caps.get(0)).map(|m| m.as_str());
         }
         let s = &self.settings;
         let from = if s.start_after.is_empty() {
@@ -227,8 +232,20 @@ impl RecursiveGrepRule {
         } else {
             rest.find(&s.end_at)?
         };
-        Some(rest[..end].to_string())
+        Some(&rest[..end])
     }
+}
+
+/// Longest value, in bytes, a recursive grep takes from a response as the next payload.
+pub const MAX_RECURSIVE_GREP_BYTES: usize = 8 * 1024;
+
+/// Why a response gives a recursive grep no next payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrepMiss {
+    /// The rule finds nothing, or only an empty value.
+    Nothing,
+    /// The value is longer than [`MAX_RECURSIVE_GREP_BYTES`].
+    TooLong,
 }
 
 fn compile_regex(pattern: &str) -> Result<Regex, PayloadError> {
@@ -431,17 +448,48 @@ pub fn build_payload_lists(
         .collect()
 }
 
-/// Run `set`'s processing on one raw payload and URL-encode it, as [`build_payloads`] does
-/// for each generated one; `None` when a skip rule drops it.
-pub fn process_payload(
-    set: &PayloadSet,
-    raw: String,
-    base: Option<&str>,
-) -> Result<Option<String>, PayloadError> {
-    let chain = CompiledChain::compile(&set.processing)?;
-    Ok(chain
-        .apply(raw, base)
-        .map(|p| percent_encode_chars(&p, encode_chars(set))))
+/// A set's processing, compiled once, for payloads that come one at a time (recursive grep).
+pub struct PayloadProcessor {
+    chain: CompiledChain,
+    encode: String,
+}
+
+impl PayloadProcessor {
+    pub fn compile(set: &PayloadSet) -> Result<Self, PayloadError> {
+        Ok(Self {
+            chain: CompiledChain::compile(&set.processing)?,
+            encode: encode_chars(set).to_string(),
+        })
+    }
+
+    /// Run the processing on one raw payload and URL-encode it, as [`build_payloads`] does
+    /// for each generated one; `None` when a skip rule drops it.
+    #[must_use]
+    pub fn apply(&self, raw: String, base: Option<&str>) -> Option<String> {
+        self.chain
+            .apply(raw, base)
+            .map(|p| percent_encode_chars(&p, &self.encode))
+    }
+}
+
+impl std::fmt::Debug for PayloadProcessor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PayloadProcessor")
+            .field("rules", &self.chain.0.len())
+            .field("encode", &self.encode)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHAIN_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Processing chains compiled on this thread so far.
+#[cfg(test)]
+pub(crate) fn chain_compilations() -> usize {
+    CHAIN_COMPILATIONS.with(std::cell::Cell::get)
 }
 
 /// Whether the set's payloads depend on the base value of the position they go in.
@@ -1090,6 +1138,8 @@ struct CompiledChain(Vec<CompiledRule>);
 
 impl CompiledChain {
     fn compile(rules: &[ProcessingRule]) -> Result<Self, PayloadError> {
+        #[cfg(test)]
+        CHAIN_COMPILATIONS.with(|n| n.set(n.get() + 1));
         let regex = compile_regex;
         rules
             .iter()
@@ -1599,16 +1649,21 @@ mod tests {
             exclude_headers: true,
         };
         let rule = between.compile()?;
+        assert_eq!(rule.next("next=hdr&", "a next=abc&z").as_deref(), Ok("abc"));
         assert_eq!(
-            rule.next("next=hdr&", "a next=abc&z", "start").as_deref(),
-            Some("abc")
+            rule.next("", "next=&"),
+            Err(GrepMiss::Nothing),
+            "an empty value"
         );
+        assert_eq!(rule.next("", "nothing here"), Err(GrepMiss::Nothing));
+        let at_cap = format!("next={}&", "v".repeat(MAX_RECURSIVE_GREP_BYTES));
         assert_eq!(
-            rule.next("", "next=abc&", "abc"),
-            None,
-            "the same payload twice"
+            rule.next("", &at_cap).map(|v| v.len()),
+            Ok(MAX_RECURSIVE_GREP_BYTES)
         );
-        assert_eq!(rule.next("", "nothing here", "abc"), None);
+        let over = format!("next={}&", "v".repeat(MAX_RECURSIVE_GREP_BYTES + 1));
+        assert_eq!(rule.next("", &over), Err(GrepMiss::TooLong));
+        assert!(rule.stop_on_duplicate());
         let by_regex = RecursiveGrep {
             regex: r"token:(\w+)".into(),
             start_after: String::new(),
@@ -1617,10 +1672,7 @@ mod tests {
             ..between.clone()
         }
         .compile()?;
-        assert_eq!(
-            by_regex.next("X-T: token:h1\n", "", "start").as_deref(),
-            Some("h1")
-        );
+        assert_eq!(by_regex.next("X-T: token:h1\n", "").as_deref(), Ok("h1"));
         assert_eq!(
             build_payloads(
                 &set(PayloadSource::RecursiveGrep(between.clone())),

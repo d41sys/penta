@@ -1363,6 +1363,7 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
             .key("sitemap-tree-region")
             .w_full()
             .h_full()
+            .fill(ui::color::well(t))
             .child(head)
             .child(state);
     }
@@ -1509,13 +1510,14 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
         .key("sitemap-tree-region")
         .w_full()
         .h_full()
+        .fill(ui::color::well(t))
         .child(head)
         .child(
             col()
                 .w_full()
                 .grow(1.0)
                 .h(0.0)
-                .fade_scroll_y(cx, "sitemap-tree-scroll", ui::Surface::Island)
+                .fade_scroll_y(cx, "sitemap-tree-scroll", ui::Surface::Well)
                 .child(tree_list.w_full()),
         )
 }
@@ -1976,7 +1978,6 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let s = &app.sitemap;
     let width = app.pane_width(cx, Pane::SiteMap);
     let compact = Size::of(width) == Size::Compact;
@@ -2028,7 +2029,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .child(toolbar_view(app, cx, width))
-        .child(ui::divider(t))
         .child(regions)
 }
 

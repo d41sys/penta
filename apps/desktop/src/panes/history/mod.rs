@@ -7,6 +7,7 @@
 pub(crate) mod actions;
 pub mod detail;
 mod filter;
+mod filter_panel;
 mod grid;
 mod host;
 mod toolbar;
@@ -123,8 +124,6 @@ pub struct State {
     confirm_delete: Vec<i64>,
     /// The filter as it was when the Filter panel opened, for Revert changes.
     filter_opened: Option<HistoryFilter>,
-    /// What lies beyond the grid's edges (sideways, up and down), for its fades.
-    grid_edges: ui::Edges,
     settings_loaded: bool,
     /// Why the last query failed (not an HTTPQL rejection, which shows under its field).
     error: Option<String>,
@@ -176,7 +175,6 @@ impl Default for State {
             confirm_purge_all: false,
             confirm_delete: Vec::new(),
             filter_opened: None,
-            grid_edges: Default::default(),
             settings_loaded: false,
             error: None,
             next_rev: 0,
@@ -739,7 +737,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .child(toolbar::view(app, cx))
-        .child(ui::divider(t))
         .child(body);
     for overlay in toolbar::overlays(app, cx) {
         pane = pane.child(overlay);

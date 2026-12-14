@@ -12,6 +12,7 @@ pub mod decoder;
 pub mod dynamic_re;
 pub mod editor;
 pub mod extensions;
+mod filter_form;
 pub mod findings;
 pub mod graph;
 pub mod history;

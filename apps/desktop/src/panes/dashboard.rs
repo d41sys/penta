@@ -973,14 +973,11 @@ fn overview_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "dashboard-overview-scroll", ui::Surface::Island)
+        .gap(space::LG)
         .child(stat_rows)
-        .child(ui::divider(t))
         .child(severity)
-        .child(ui::divider(t))
         .child(remediation)
-        .child(ui::divider(t))
         .child(llm)
-        .child(ui::divider(t))
         .child(audits)
 }
 
@@ -1406,7 +1403,6 @@ fn logs_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(toolbar)
-        .child(ui::divider(t))
         .child(content)
 }
 
@@ -1492,7 +1488,7 @@ fn log_detail(app: &App, cx: &Cx, entry: &LogEntry) -> El<App> {
                 .children(facts),
         );
     if let Some(text) = body {
-        out = out.child(ui::divider(t)).child(
+        out = out.child(
             col().w_full().pad_xy(tk.inset, tk.block).child(
                 ui::code_view("dashboard-log-body", text.clone(), ui::text_version(&text))
                     .max_height(320.0)

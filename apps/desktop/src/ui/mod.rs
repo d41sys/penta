@@ -53,8 +53,9 @@
 //! list, 36 px on a strip, in the colour of the surface it scrolls on ([`Surface`]). The fades
 //! never take a press and are drawn inside the view, so its clip and its popup hold them. Use
 //! [`FadeScroll`] instead of `.scroll_y()`; a virtual grid with a
-//! sticky header uses [`fades_over`]. A scroll handler that calls `Act::view_unchanged` keeps
-//! the fades right with [`Edges`].
+//! sticky header uses [`fades_over`]. The fades ride the view without running the app's view
+//! as it scrolls; a view that sets its own `on_scroll` calls [`track`] in it and runs the view
+//! when it says so.
 //!
 //! ```ignore
 //! col().grow(1.0).h(0.0)
@@ -69,6 +70,10 @@
 //!
 //! **Forms** ([`form`]): `row` for a single-line control, `stacked` for a well, `section` round
 //! a titled group of rows, `field` for a label over a control in an editor laid out by gaps.
+//!
+//! **Check controls** ([`checkbox`], [`switch`], [`radio_group`]): the only way a pane builds
+//! one. Weft's own label is 15 px; these set the words in the 13 px body, make the row 32 px
+//! high and the whole row the target. `tests/check_labels.rs` fails on one that is not.
 //!
 //! **Options** ([`option_list`]): a group of on/off options with a count, All and None, one or
 //! two columns. Never a wrapping wall of checkboxes.
@@ -127,11 +132,14 @@
 //! ]))
 //! ```
 
+mod checks;
 mod controls;
 pub mod form;
 pub mod grid;
 mod layout;
 mod options;
+#[cfg(test)]
+mod perf;
 mod popover;
 mod scroll;
 mod split;
@@ -140,6 +148,7 @@ pub mod tokens;
 pub mod tool;
 mod wells;
 
+pub use checks::{checkbox, radio_group, switch};
 pub use controls::{
     Kind, button, chip_toggle, chrome_button, controls, field, icon_button, key_hint,
     pill_close_button, segmented, select, tag,
@@ -151,7 +160,7 @@ pub use layout::{
 };
 pub use options::option_list;
 pub use popover::{Column, popover_panel, table_settings};
-pub use scroll::{Edges, FadeScroll, Surface, fades_over};
+pub use scroll::{FadeScroll, Surface, fades_over, overflows_y, track, wheel};
 pub use split::{Axis, Split, SplitState, Splits, split};
 pub use tokens::{Tokens, color, space};
 pub use wells::{
@@ -195,12 +204,12 @@ impl App {
         Size::of(self.pane_width(cx, pane))
     }
 
-    /// The height of `pane`'s body under a one-row toolbar and its hairline (0 when it is not
+    /// The height of `pane`'s body under a one-row toolbar (0 when it is not
     /// shown): the span of a split that fills the rest of the pane.
     pub fn below_toolbar(&self, cx: &weft::Cx, pane: Pane) -> f32 {
         let tk = Tokens::of(cx.theme());
         let body_h = crate::shell::pane_body_size(self, cx, pane).map_or(0.0, |(_, h)| h);
-        (body_h - tk.control_h - 2.0 * space::SM - 1.0).max(0.0)
+        (body_h - tk.control_h - 2.0 * space::SM).max(0.0)
     }
 
     /// The box under a one-row toolbar in `pane` (width, height): the span of a split that

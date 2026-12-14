@@ -676,6 +676,8 @@ pub struct State {
     request_draft: Option<(i64, String)>,
     /// The Inspector shows in place of the response.
     inspector: bool,
+    /// The Inspector's new rows and last refused edit.
+    pub(crate) inspector_state: editor::InspectorState,
     /// The response shows rendered (a picture, an HTML outline) instead of raw.
     render: bool,
     /// The shown item's Render, worked out once per item (`editor::Rendered::of`).
@@ -715,6 +717,7 @@ impl Default for State {
             items_query: 0,
             request_draft: None,
             inspector: false,
+            inspector_state: editor::InspectorState::default(),
             render: false,
             rendered: None,
             paste_scheme: None,
@@ -1388,6 +1391,7 @@ fn sidebar_view(app: &App, cx: &Cx) -> El<App> {
         .w(SIDEBAR_W)
         .shrink(0.0)
         .h_full()
+        .fill(ui::color::well(t))
         .child(ui::section_header(
             cx,
             "organizer-collections-head",
@@ -1468,8 +1472,7 @@ fn edit_collection_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
                     .on_press(|app: &mut App, _| save_rename(app))
                     .build(cx),
             ),
-        )
-        .child(ui::divider(t));
+        );
 
     let confirm_clear = o.confirming == Some(ConfirmAction::Clear);
     let clear_label = if confirm_clear {
@@ -2211,7 +2214,10 @@ fn inspector_well(app: &App, cx: &Cx, detail: &OrganizerItemDetail) -> El<App> {
         ..Message::default()
     };
     let selected = editor::selected_text(cx, REQ_AREA, request);
-    let edits = editor::Edits::default().on_request(|s: &mut App, _, t| set_request_draft(s, t));
+    let edits = editor::Edits::new(&o.inspector_state, |s: &mut App| {
+        &mut s.organizer.inspector_state
+    })
+    .on_request(|s: &mut App, _, t| set_request_draft(s, t));
     col()
         .key("organizer-inspector-well")
         .w_full()
@@ -2227,7 +2233,7 @@ fn inspector_well(app: &App, cx: &Cx, detail: &OrganizerItemDetail) -> El<App> {
             "organizer-inspector-body",
             &msg,
             selected,
-            edits,
+            Some(edits),
         ))
 }
 
@@ -2392,8 +2398,8 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
             .grow(1.0)
             .h(0.0)
             .w_full()
+            .gap(tk.block)
             .child(req_well.w(0.0).grow(1.0).h_full())
-            .child(ui::vdivider(t))
             .child(res_well.w(0.0).grow(1.0).h_full())
     };
 
@@ -2402,7 +2408,6 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .w_full()
         .h_full()
         .child(notes_row)
-        .child(ui::divider(t))
         .child(messages)
 }
 
@@ -2442,13 +2447,12 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let width = app.pane_width(cx, Pane::Organizer);
     let compact = Size::of(width) == Size::Compact;
     let main_w = if compact {
         width
     } else {
-        (width - SIDEBAR_W - 1.0).max(260.0)
+        (width - SIDEBAR_W).max(260.0)
     };
 
     let split = ui::split(
@@ -2482,7 +2486,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h_full()
         .child(main_toolbar(app, cx, main_w))
-        .child(ui::divider(t))
         .child(split);
 
     if compact {
@@ -2497,7 +2500,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .w_full()
             .h_full()
             .child(sidebar_view(app, cx))
-            .child(ui::vdivider(t))
             .child(main_col)
     }
 }

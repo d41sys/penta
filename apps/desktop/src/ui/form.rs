@@ -88,12 +88,15 @@ pub fn field(cx: &Cx, key: &str, label: &str, control: El<App>) -> El<App> {
         .child(weft::row().w_full().child(control))
 }
 
-/// Rows with a hairline above, between and below them.
+/// Rows with a hairline between them, none above the first or below the last.
 pub fn rows(cx: &Cx, key: &str, rows: impl IntoIterator<Item = El<App>>) -> El<App> {
     let t = cx.theme();
-    let mut c = col().key(key).w_full().child(divider(t));
-    for r in rows {
-        c = c.child(r).child(divider(t));
+    let mut c = col().key(key).w_full();
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            c = c.child(divider(t));
+        }
+        c = c.child(r);
     }
     c
 }

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use penta_agent::BreakerStatus;
-use weft::kit::{Switch, Tone};
+use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, el, row};
 
 use crate::App;
@@ -505,7 +505,7 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
             .pad(tk.block)
             .gap(tk.gap)
             .radius(tk.radius.control)
-            .border(1.0, ui::color::hairline(t))
+            .fill(ui::color::well(t))
             .child(text::body_strong(
                 t,
                 if s.edit_provider_id.is_some() {
@@ -569,7 +569,7 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
             .child(
                 controls(cx)
                     .child(
-                        Switch::new("settings-prov-fallback", "Use as failover backup")
+                        ui::switch("settings-prov-fallback", "Use as failover backup")
                             .on(s.prov_fallback)
                             .on_change(|app: &mut App, _, on| {
                                 app.scope.agent_page.prov_fallback = on;
@@ -848,7 +848,7 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
             .pad(tk.block)
             .gap(tk.gap)
             .radius(tk.radius.control)
-            .border(1.0, ui::color::hairline(t))
+            .fill(ui::color::well(t))
             .child(text::body_strong(t, "Add custom ACP agent"))
             .child(
                 controls(cx)

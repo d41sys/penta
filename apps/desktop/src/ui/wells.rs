@@ -117,7 +117,8 @@ impl TextArea {
         let line = if cx.is_focused(&key) {
             color::field_focus(t)
         } else {
-            color::hairline(t)
+            // A well is a surface: no frame at rest, the same width so focus moves nothing.
+            Color::TRANSPARENT
         };
         let (size, lh) = if self.mono {
             (tk.text.label.size, tk.text.label.line)

@@ -705,7 +705,7 @@ fn click(app: &mut App, act: &mut Act, id: i64) {
 /// grows it from the anchor), Space and the shortcut key with Space choose, the shortcut key
 /// with A chooses all, Enter sends the row to Repeater. A key that changes nothing says so,
 /// so the view does not run for it.
-fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, page: usize) -> bool {
+fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, row_h: f32) -> bool {
     let m = ev.mods;
     let h = &mut app.history;
     let n = h.rows.len();
@@ -721,22 +721,12 @@ fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, page: usize) -> bool {
         actions::send_to(app, act, to, id);
         return true;
     }
-    let last = n - 1;
     let at = h
         .grid
         .active
         .and_then(|a| h.rows.iter().position(|r| r.data.record.id == a));
-    let target = match ev.key.as_str() {
-        "ArrowDown" if m.cmd => Some(last),
-        "ArrowUp" if m.cmd => Some(0),
-        "ArrowDown" => Some(at.map_or(0, |p| (p + 1).min(last))),
-        "ArrowUp" => Some(at.map_or(0, |p| p.saturating_sub(1))),
-        "PageDown" => Some(at.map_or(0, |p| (p + page).min(last))),
-        "PageUp" => Some(at.map_or(0, |p| p.saturating_sub(page))),
-        "Home" => Some(0),
-        "End" => Some(last),
-        _ => None,
-    };
+    let page = grid::page_rows(KEY, row_h, row_h);
+    let target = grid::nav_target(ev, at, n, page);
     if let Some(to) = target {
         let id = h.rows[to].data.record.id;
         if !m.shift && h.grid.current() == Some(id) && h.grid.chosen.len() == 1 {
@@ -820,10 +810,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let fit = Rc::new(fit(&h.shown, app.pane_width(cx, Pane::History), keep));
     let ncols = fit.cols.len();
     let row_h = Ink::of(t).row_h;
-    // A page is the rows the grid shows: 44% of the window, less the header.
-    let page = ((cx.size().1 * 0.44 / row_h) as usize)
-        .saturating_sub(1)
-        .max(1);
     let mut grid = list(
         KEY,
         count + 1,
@@ -849,13 +835,12 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     .hide_bar_y()
     .focusable()
     .focus_ring(t.colors.focus_ring)
-    .on_key_with(move |s: &mut App, a: &mut Act, ev: &KeyEvent| on_key(s, a, ev, page))
+    .on_key_with(move |s: &mut App, a: &mut Act, ev: &KeyEvent| on_key(s, a, ev, row_h))
     .on_scroll_with(|s: &mut App, a: &mut Act, st: ScrollState| {
         // Scrolling moves what is drawn, not what the view reads, unless a page is read or an
         // edge's fade comes or goes.
         let near_end = st.content.h - (st.offset.y + st.viewport.h) < NEAR_END;
-        let edges = ui::Edges::of(&st);
-        let faded = std::mem::replace(&mut s.history.grid_edges, edges) != edges;
+        let faded = ui::track(KEY, &st);
         if !(near_end && super::load_more(s)) && !faded {
             a.view_unchanged();
         }

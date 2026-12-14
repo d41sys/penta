@@ -145,7 +145,6 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let width = app.pane_width(cx, Pane::MatchReplace);
     let size = Size::of(width);
     let s = &app.match_replace;
@@ -185,7 +184,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .child(toolbar(app, cx, width))
-        .child(ui::divider(t))
         .child(
             col()
                 .key(key)

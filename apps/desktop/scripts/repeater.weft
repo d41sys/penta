@@ -36,6 +36,9 @@ tick 500
 settle
 expect repeater-status-code label = HTTP 200
 expect repeater-version label = HTTP/1.1
+# The echo server closes every connection, so each send opens a new one.
+expect repeater-connection label = New connection
+expect repeater-connection tooltip contains a response is matched to its request by order
 expect repeater-response-line-1 label = HTTP/1.1 200 OK
 expect repeater-response-line-6 label = {
 expect repeater-response-line-7 label contains "asked": {

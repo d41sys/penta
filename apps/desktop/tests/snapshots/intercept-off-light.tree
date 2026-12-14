@@ -99,16 +99,14 @@ generic #shell @0,0,1280,800
         generic @1223,90,32,32
          button #intercept-toolbar-more @1223,90,32,32 lb="More" tab
           image @1232,99,14,14 deco
-       generic @9,130,1262,1
-       region #intercept-body-queue @9,131,1262,636
-        status #intercept-empty @9,131,1262,636 lb="The proxy is not running"
-         generic @481.68,406,316.65,86
-          text @553.72,406,172.56,20 t="The proxy is not running"
-          text @481.68,434,316.65,18 t="Start it, then turn Intercept on to hold requests here."
-          button #intercept-start-proxy @594.63,460,90.73,32 lb="Start proxy" tab
-           text @606.63,468,66.73,16 t="Start proxy"
+       region #intercept-body-queue @9,130,1262,637
+        status #intercept-empty @9,130,1262,637 lb="The proxy is not running"
+         generic @481.68,405.5,316.65,86
+          text @553.72,405.5,172.56,20 t="The proxy is not running"
+          text @481.68,433.5,316.65,18 t="Start it, then turn Intercept on to hold requests here."
+          button #intercept-start-proxy @594.63,459.5,90.73,32 lb="Start proxy" tab
+           text @606.63,467.5,66.73,16 t="Start proxy"
  status #shell-footer @0,776,1280,24 lb="Status bar"
-  generic @0,776,1280,1
   generic #shell-footer-path @16,781,90.05,14
    image @16,781,14,14 deco
    text @34,781,72.05,14 t="…/acme-shop" tip="…/acme-shop"

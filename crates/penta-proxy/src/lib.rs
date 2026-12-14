@@ -32,6 +32,7 @@ pub mod jwt_attack;
 pub mod linkfinder;
 pub mod oast;
 pub mod oast_dns;
+pub mod oast_smtp;
 pub mod param_miner;
 pub mod passive;
 pub mod payloads;
