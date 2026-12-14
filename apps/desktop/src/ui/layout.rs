@@ -332,7 +332,8 @@ pub const MIN_WINDOW: (f32, f32) = (900.0, 600.0);
 const SECTION_TITLE_ROOM: f32 = MIN_WINDOW.0 / 4.0;
 
 /// The header of a region (Request, Response, a list): `title` on the inset, `trailing` (view
-/// tabs, a count, a tool) at the end, a hairline under it.
+/// tabs, a count, a tool) at the end. No rule under it: the body under it is a well or a table
+/// whose head has its own.
 pub fn section_header(
     cx: &Cx,
     key: &str,
@@ -341,28 +342,24 @@ pub fn section_header(
 ) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    col()
-        .key(key)
-        .shrink(0.0)
-        .child(
-            row()
-                .h(tk.control_h + 2.0 * space::XS)
-                .pad_xy(tk.inset, 0.0)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child({
-                    let head = text::body_strong(t, title).role(Role::Heading).min_w(0.0);
-                    // A title a narrow island can cut carries its whole words.
-                    if text_w(tk.text.body.size, title) > SECTION_TITLE_ROOM {
-                        head.tooltip(title)
-                    } else {
-                        head
-                    }
-                })
-                .child(el().grow(1.0))
-                .children(trailing),
-        )
-        .child(divider(t))
+    col().key(key).shrink(0.0).child(
+        row()
+            .h(tk.control_h + 2.0 * space::XS)
+            .pad_xy(tk.inset, 0.0)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child({
+                let head = text::body_strong(t, title).role(Role::Heading).min_w(0.0);
+                // A title a narrow island can cut carries its whole words.
+                if text_w(tk.text.body.size, title) > SECTION_TITLE_ROOM {
+                    head.tooltip(title)
+                } else {
+                    head
+                }
+            })
+            .child(el().grow(1.0))
+            .children(trailing),
+    )
 }
 
 /// The line between regions: 1 px across its parent.
@@ -521,8 +518,10 @@ const CODE_HEADER_H: f32 = 37.0;
 pub fn code_editor(cx: &Cx, key: &str, editor: CodeEditor<App>) -> El<App> {
     let well = color::well(cx.theme());
     let scroll = format!("{key}-scroll");
-    let editor = match cx.scroll(&scroll) {
-        Some(view) => editor.min_height(view.viewport.h - CODE_HEADER_H),
+    // The region's height as its fades last said it (`scroll::track`): asking the window for
+    // its scroll state would run the view for every line scrolled.
+    let editor = match super::scroll::viewport(&scroll) {
+        Some((_, h)) => editor.min_height(h - CODE_HEADER_H),
         None => editor,
     };
     col()

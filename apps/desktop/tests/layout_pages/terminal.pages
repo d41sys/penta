@@ -18,6 +18,18 @@ type rm -rf /
 key Enter
 tick 300
 settle
+== program-output
+focus terminal-console:input:input
+type printf '\033[1;31mred\033[0m \033[42;30m on green \033[0m \033[38;5;208morange\033[0m \033[7minverse\033[0m\n'
+key Enter
+tick 500
+settle
+== exited
+focus terminal-console:input:input
+type clear; printf 'Session complete\n'; exit
+key Enter
+tick 500
+settle
 == closed-all
 press terminal-close-tab
 tick 100

@@ -11,13 +11,13 @@ pub(crate) mod host;
 pub(crate) mod message;
 mod saved;
 pub(crate) mod view;
-mod wire;
+pub(crate) mod wire;
 
 use std::sync::Arc;
 
 use penta_core::{AuthMacroRecord, HeaderList, SessionCookieRecord};
 use penta_proxy::race::LastByteRaceReport;
-use penta_proxy::replay::{HttpVersion, RedirectChain, RedirectMode, RedirectStop};
+use penta_proxy::replay::{ConnectionSlot, HttpVersion, RedirectChain, RedirectMode, RedirectStop};
 use penta_proxy::{ReplayRequest, SnippetLang, generate_request_snippet};
 use tokio::sync::oneshot;
 use weft::Act;
@@ -69,6 +69,9 @@ pub struct Hop {
     pub body_len: usize,
     pub duration_ms: u64,
     pub version: Option<HttpVersion>,
+    /// The request went out on the tab's kept connection; `None` when not known (a group
+    /// send, or a send saved before this was kept).
+    pub reused: Option<bool>,
     pub restored: Restored,
 }
 
@@ -101,6 +104,7 @@ impl Sent {
                     body: r.body,
                     duration_ms: r.duration_ms,
                     version: Some(r.http_version),
+                    reused: Some(r.connection_reused),
                     restored: Restored::Live,
                 })
             })
@@ -133,6 +137,11 @@ pub struct Tab {
     pub unpack: bool,
     pub http2: bool,
     pub auto_length: bool,
+    /// Sends reuse the HTTP/1.1 connection the tab's last send left open.
+    pub reuse_connection: bool,
+    /// The tab's own kept connection: never shared with another tab, and gone with the tab
+    /// (closing it, or leaving the workspace, which drops every tab).
+    pub connection: Arc<ConnectionSlot>,
     /// The [`groups::TabGroup`] this tab is in.
     pub group: Option<String>,
     pub sends: Vec<Sent>,
@@ -156,6 +165,8 @@ impl Tab {
             unpack: true,
             http2: false,
             auto_length: true,
+            reuse_connection: true,
+            connection: Arc::default(),
             group: None,
             sends: Vec::new(),
             cursor: None,
@@ -251,8 +262,8 @@ pub struct Session {
 }
 
 pub struct State {
-    tabs: Vec<Tab>,
-    active: usize,
+    pub(crate) tabs: Vec<Tab>,
+    pub(crate) active: usize,
     /// Tab groups in the order made; a group's tabs sit next to each other in `tabs`.
     groups: Vec<groups::TabGroup>,
     /// Closed tabs, the newest last, for Reopen closed tab.
@@ -337,7 +348,7 @@ impl Default for State {
 }
 
 impl State {
-    fn tab(&self) -> Option<&Tab> {
+    pub(crate) fn tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
 
@@ -469,6 +480,7 @@ fn tab_of_saved(s: saved::SavedTab) -> Tab {
         group: s.group,
         auto_length: s.auto_length,
         http2: s.http2,
+        reuse_connection: s.reuse_connection,
         sends: s.sends,
         cursor: s.cursor,
         target: s.target,
@@ -706,6 +718,7 @@ fn duplicate_tab(app: &mut App, id: &str) {
         unpack: src.unpack,
         http2: src.http2,
         auto_length: src.auto_length,
+        reuse_connection: src.reuse_connection,
         group: src.group.clone(),
         ..Tab::new(format!("rep-{n}"), format!("{} copy", src.name))
     };
@@ -788,6 +801,15 @@ fn toggle_http2(app: &mut App) {
     changed(app);
 }
 
+/// Turning reuse off closes the connection the tab kept.
+fn toggle_reuse_connection(app: &mut App) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.reuse_connection = !tab.reuse_connection;
+        tab.connection.clear();
+    }
+    changed(app);
+}
+
 fn toggle_redirect_cookies(app: &mut App) {
     if let Some(tab) = app.repeater.tab_mut() {
         tab.redirect_cookies = !tab.redirect_cookies;
@@ -848,12 +870,7 @@ fn send(app: &mut App) {
         tab.text = text;
     }
     let raw = tab.text.clone();
-    let settings = SendSettings {
-        redirect: tab.redirect,
-        redirect_cookies: tab.redirect_cookies,
-        http2: tab.http2,
-    };
-    let replay = host.replay(prepared.request, prepared.raw, settings);
+    let replay = host::caught(host.replay(prepared.request, prepared.raw, send_settings(tab)));
     let (cancel, cancelled) = oneshot::channel::<()>();
     app.repeater.cancel = Some(cancel);
     app.repeater.busy = Some(Busy::Send);
@@ -893,6 +910,17 @@ fn send(app: &mut App) {
         // A send's result is saved as it lands, not after the edit delay.
         flush(app);
     });
+}
+
+/// How `tab` sends: its redirect and HTTP/2 settings, and its own connection slot while it
+/// reuses connections.
+fn send_settings(tab: &Tab) -> SendSettings {
+    SendSettings {
+        redirect: tab.redirect,
+        redirect_cookies: tab.redirect_cookies,
+        http2: tab.http2,
+        connection: tab.reuse_connection.then(|| Arc::clone(&tab.connection)),
+    }
 }
 
 fn cancel(app: &mut App) {
@@ -961,7 +989,7 @@ fn race(app: &mut App) {
     let count = race_count(&app.repeater.race_count);
     app.repeater.race_count = count.to_string();
     app.repeater.busy = Some(Busy::Race);
-    let run = host.race(vec![request; count]);
+    let run = host::caught(host.race(vec![request; count]));
     app.spawn(run, move |app, _, result| {
         app.repeater.busy = None;
         match result {
@@ -990,7 +1018,7 @@ fn probe(app: &mut App) {
         return;
     };
     app.repeater.busy = Some(Busy::Probe);
-    app.spawn(host.probe(request.url), |app, _, result| {
+    app.spawn(host::caught(host.probe(request.url)), |app, _, result| {
         app.repeater.busy = None;
         match result {
             Ok(res) => {
@@ -1332,6 +1360,37 @@ mod tests {
         );
         assert_eq!(app.repeater.tabs.len(), 2);
         assert_eq!(app.repeater.active, 1);
+    }
+
+    #[test]
+    fn each_tab_sends_on_its_own_connection_slot_while_reuse_is_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut app = App::new(&dir, true);
+        app.repeater.load = Load::Loaded;
+        let first = app.repeater.tabs[0].id.clone();
+        let own = |tab: &Tab| {
+            send_settings(tab)
+                .connection
+                .is_some_and(|slot| Arc::ptr_eq(&slot, &tab.connection))
+        };
+        assert!(app.repeater.tabs[0].reuse_connection, "on by default");
+        assert!(own(&app.repeater.tabs[0]));
+
+        duplicate_tab(&mut app, &first);
+        let (a, b) = (&app.repeater.tabs[0], &app.repeater.tabs[1]);
+        assert!(b.reuse_connection && own(b));
+        assert!(
+            !Arc::ptr_eq(&a.connection, &b.connection),
+            "a copy never shares the original's connection"
+        );
+
+        app.repeater.active = 0;
+        toggle_reuse_connection(&mut app);
+        assert!(!app.repeater.tabs[0].reuse_connection);
+        assert!(send_settings(&app.repeater.tabs[0]).connection.is_none());
     }
 
     #[test]

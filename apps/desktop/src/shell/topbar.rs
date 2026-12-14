@@ -577,12 +577,15 @@ fn tab_strip(app: &App, cx: &Cx) -> El<App> {
         .fade_scroll_x(cx, "shell-tab-scroll", ui::Surface::Page)
         // The window or the tabs changed size: the active tab stays in view.
         .on_scroll_with(|s: &mut App, a, st| {
+            let fades = ui::track("shell-tab-scroll", &st);
             let size = (st.viewport.w, st.content.w);
             if s.shell.tab_strip != size {
                 s.shell.tab_strip = size;
                 if let Some(tab) = s.shell.active_tab() {
                     a.scroll_into_view(format!("shell-tab-{}", tab.id));
                 }
+            } else if !fades {
+                a.view_unchanged();
             }
         })
         .child(strip);

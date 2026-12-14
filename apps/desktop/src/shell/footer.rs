@@ -2,11 +2,13 @@
 //! the proxy listener's state at its end.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use penta_policy::WorkspaceRoot;
-use weft::{Align, Builtin, Cx, El, el, icon, row};
+use weft::{Align, Builtin, Cx, El, Proxy, el, icon, row};
 
 use crate::App;
+use crate::host::Host;
 use crate::ui::{self, Tokens, space, text};
 
 /// A path as a person reads it: the home folder as `~`. A headless run (a script, a snapshot)
@@ -32,8 +34,8 @@ pub(super) fn shown_path(app: &App, path: &std::path::Path) -> String {
 
 /// The bar's height.
 const BAR_H: f32 = 24.0;
-/// How often the memory and the branch are read again, in seconds.
-const EVERY: f32 = 5.0;
+/// How often the memory and the branch are read again.
+const EVERY: Duration = Duration::from_secs(10);
 /// The path never takes more than this share of the bar.
 const PATH_SHARE: f32 = 0.5;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -66,19 +68,74 @@ fn branch_of(folder: &Path) -> Option<String> {
     head_branch(&root.read_to_string(".git/HEAD").ok()?)
 }
 
-/// Read the memory and the branch again. Headless runs read no memory, so their pictures and
-/// trees stay the same from run to run.
-pub fn refresh(app: &mut App) {
-    let memory = !app.headless();
-    let folder = app.host.as_ref().map(|h| h.folder.clone());
-    let status = &mut app.shell.chrome.status;
-    if memory {
-        let mut sys = sysinfo::System::new();
-        sys.refresh_memory();
-        status.memory = Some((sys.used_memory(), sys.total_memory())).filter(|(_, all)| *all > 0);
+/// Bytes of memory in use and in all, as the system says now.
+fn memory_now() -> Option<(u64, u64)> {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    Some((sys.used_memory(), sys.total_memory())).filter(|(_, all)| *all > 0)
+}
+
+impl Status {
+    /// Takes what was read; whether what the bar shows changed. Memory is shown in tenths of a
+    /// GiB, so the bytes in between are no change.
+    fn take(
+        &mut self,
+        memory: Option<(u64, u64)>,
+        branch: Option<String>,
+        folder: Option<PathBuf>,
+    ) -> bool {
+        let shown = |m: Option<(u64, u64)>| m.map(|(u, a)| (gib(u), gib(a)));
+        let changed = shown(self.memory) != shown(memory)
+            || self.branch != branch
+            || self.branch_of != folder;
+        self.memory = memory;
+        self.branch = branch;
+        self.branch_of = folder;
+        changed
     }
-    status.branch = folder.as_deref().and_then(branch_of);
-    status.branch_of = folder;
+}
+
+/// Read the memory and the branch now, on the calling thread: at start and when a workspace
+/// opens, so the bar is right at once. Headless runs read no memory, so their pictures and trees
+/// stay the same from run to run. Later reads are [`watch`]'s.
+pub fn refresh(app: &mut App) {
+    let memory = if app.headless() { None } else { memory_now() };
+    let folder = app.host.as_ref().map(|h| h.folder.clone());
+    let branch = folder.as_deref().and_then(branch_of);
+    app.shell.chrome.status.take(memory, branch, folder);
+}
+
+/// Reads the memory and the branch of `host`'s workspace every [`EVERY`] on a blocking thread,
+/// and tells the window when the bar would show something else: a read that changes nothing
+/// runs no view. Ends with the host's runtime; what it reads for a workspace that is no longer
+/// the open one (`epoch`) is dropped.
+pub fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
+    let folder = host.folder.clone();
+    let ui = ui.clone();
+    host.runtime().spawn(async move {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let at = folder.clone();
+            let Ok((memory, branch)) =
+                tokio::task::spawn_blocking(move || (memory_now(), branch_of(&at))).await
+            else {
+                return;
+            };
+            let at = folder.clone();
+            ui.send(move |app: &mut App, act| {
+                let here = app.host.as_ref().map(|h| h.folder.as_path());
+                if app.workspace_epoch != epoch || here != Some(at.as_path()) {
+                    act.view_unchanged();
+                    return;
+                }
+                if !app.shell.chrome.status.take(memory, branch, Some(at)) {
+                    act.view_unchanged();
+                }
+            });
+        }
+    });
 }
 
 /// `s` cut in the middle with an ellipsis so it fits in `max_w` at `size`.
@@ -150,20 +207,10 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         .w_full()
         .h(BAR_H)
         .shrink(0.0)
+        .fill(t.colors.page)
         .pad_xy(tk.inset, 0.0)
         .gap(space::MD)
-        .align(Align::Center)
-        .child(
-            el().absolute()
-                .left(0.0)
-                .right(0.0)
-                .top(0.0)
-                .h(1.0)
-                .fill(ui::color::hairline(t)),
-        );
-    if !app.headless() {
-        bar = bar.on_interval_with(EVERY, |s: &mut App, _| refresh(s));
-    }
+        .align(Align::Center);
     let path = match (&app.host, &app.open_error) {
         (Some(h), _) => Some(shown_path(app, &h.folder)),
         (None, Some(_)) => Some("No workspace".to_string()),
@@ -225,8 +272,36 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_middle, head_branch};
+    use super::{GIB, Status, fit_middle, head_branch};
     use crate::ui;
+
+    #[test]
+    fn a_read_that_shows_the_same_words_is_no_change() {
+        let gib = |g: f64| (g * GIB) as u64;
+        let folder = Some(std::path::PathBuf::from("/w"));
+        let mut s = Status::default();
+        let first = s.take(
+            Some((gib(8.01), gib(16.0))),
+            Some("main".into()),
+            folder.clone(),
+        );
+        assert!(first, "the first read shows something new");
+        // Bytes in between the tenths of a GiB the bar shows.
+        let same = s.take(
+            Some((gib(8.03), gib(16.0))),
+            Some("main".into()),
+            folder.clone(),
+        );
+        assert!(!same);
+        let more = s.take(
+            Some((gib(8.2), gib(16.0))),
+            Some("main".into()),
+            folder.clone(),
+        );
+        assert!(more, "a tenth more memory is shown");
+        let moved = s.take(Some((gib(8.2), gib(16.0))), Some("dev".into()), folder);
+        assert!(moved, "another branch is shown");
+    }
 
     #[test]
     fn head_names_the_branch_or_the_short_commit() {

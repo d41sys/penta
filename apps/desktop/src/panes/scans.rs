@@ -304,7 +304,6 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let width = app.pane_width(cx, Pane::Scans);
     let size = Size::of(width);
     let s = &app.scans;
@@ -331,7 +330,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .w_full()
             .h_full()
             .child(toolbar(app, cx, width))
-            .child(ui::divider(t))
             .child(task_table(app, cx, size));
         if s.selected_id.is_some() {
             let height = crate::shell::pane_body_size(app, cx, Pane::Scans).map_or(0.0, |(_, h)| h);

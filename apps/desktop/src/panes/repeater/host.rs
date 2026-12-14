@@ -13,7 +13,7 @@ use penta_core::{
 };
 use penta_plugins::{Tier0ProbeResult, run_tier0_http_probe};
 use penta_proxy::group_send::{
-    GroupSendMode, GroupSendOutcome, has_vault_placeholders, send_group,
+    GroupRequest, GroupSendMode, GroupSendOutcome, has_vault_placeholders, send_group,
     text_has_vault_placeholders,
 };
 use penta_proxy::race::{LastByteRaceReport, run_last_byte_race};
@@ -55,12 +55,12 @@ server decodes it, or put a space after the opening braces ({{ vault:…}}).";
 /// Refuse requests holding `{{vault:…}}` placeholders, or `raw` bytes holding one: this app
 /// has no agent vault to fill them in, and sending them as typed is not what was meant.
 /// Every Repeater send (single, group, race) refuses the same way.
-pub(crate) fn refuse_vault_placeholders(
-    requests: &[ReplayRequest],
+pub(crate) fn refuse_vault_placeholders<'a>(
+    requests: impl IntoIterator<Item = &'a ReplayRequest>,
     raw: Option<&[u8]>,
 ) -> Result<(), String> {
     let in_raw = raw.is_some_and(|r| text_has_vault_placeholders(&String::from_utf8_lossy(r)));
-    if in_raw || requests.iter().any(has_vault_placeholders) {
+    if in_raw || requests.into_iter().any(has_vault_placeholders) {
         return Err(VAULT_REFUSAL.to_string());
     }
     Ok(())
@@ -91,6 +91,25 @@ fn strip_framing_headers(headers: &mut HeaderList) {
     ] {
         headers.remove(name);
     }
+}
+
+/// Run `fut` as its own task, so that a panic in it comes back as an `Err` and the pane's
+/// callback still runs and clears its busy state ([`crate::App::spawn`] calls back only when
+/// the future completes). Dropping the returned future (a cancelled send) aborts the task.
+/// Must be polled on the host's runtime.
+pub(super) async fn caught<T: Send + 'static>(
+    fut: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, String> {
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let task = tokio::spawn(fut);
+    let _abort = AbortOnDrop(task.abort_handle());
+    task.await
+        .unwrap_or_else(|e| Err(format!("Stopped by an internal error ({e}). Try again.")))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -168,11 +187,12 @@ impl Host {
         }
     }
 
-    /// Send a tab group's requests as `mode` says, each scope-checked and recorded. The
-    /// framing headers are recomputed from each body, as a race does.
+    /// Send a tab group's requests as `mode` says, each scope-checked and recorded and
+    /// following redirects as its tab says. The framing headers are recomputed from each
+    /// body, as a race does.
     pub fn send_group(
         &self,
-        requests: Vec<ReplayRequest>,
+        requests: Vec<GroupRequest>,
         mode: GroupSendMode,
     ) -> impl Future<Output = Result<Vec<GroupSendOutcome>, String>> + Send + 'static {
         let store = self.store.clone();
@@ -181,12 +201,12 @@ impl Host {
         let scope = Arc::clone(&self.scope);
         async move {
             refuse_unapplied(&store, true)?;
-            refuse_vault_placeholders(&requests, None)?;
+            refuse_vault_placeholders(requests.iter().map(|r| &r.request), None)?;
             let policy = scope.lock().await.for_operator();
-            let requests: Vec<ReplayRequest> = requests
+            let requests: Vec<GroupRequest> = requests
                 .into_iter()
                 .map(|mut r| {
-                    strip_framing_headers(&mut r.headers);
+                    strip_framing_headers(&mut r.request.headers);
                     r
                 })
                 .collect();
@@ -368,8 +388,50 @@ impl Host {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_that_panics_still_returns_so_the_pane_is_not_left_busy() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ok = rt.block_on(caught(async { Ok::<_, String>(7) }));
+        assert_eq!(ok, Ok(7));
+        let failed = rt.block_on(caught(async { Err::<u8, _>("refused".to_string()) }));
+        assert_eq!(failed, Err("refused".to_string()));
+        // A bug in a send: an index out of bounds.
+        let panicked = rt.block_on(caught(async {
+            let empty: Vec<u8> = Vec::new();
+            Ok::<u8, String>(empty[0])
+        }));
+        assert!(
+            panicked
+                .as_ref()
+                .is_err_and(|e| e.starts_with("Stopped by an internal error")),
+            "{panicked:?}"
+        );
+    }
+
+    #[test]
+    fn dropping_a_caught_task_aborts_it() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        rt.block_on(async {
+            let run = caught(async move {
+                let _tx = tx;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok::<_, String>(())
+            });
+            // Cancelled as a send is: the select drops it.
+            tokio::select! {
+                _ = run => {}
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        });
+        // The task held `tx`; aborted, it dropped it.
+        let closed = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), rx).await });
+        assert!(matches!(closed, Ok(Err(_))), "{closed:?}");
+    }
 
     #[test]
     fn a_vault_placeholder_anywhere_in_a_send_is_refused() {

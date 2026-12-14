@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use penta_agent::AuthRole;
 use penta_core::{ApprovalRuleRecord, export_workspace_archive};
 use penta_policy::{AssessmentIdentity, EgressPacer, NoiseProfile};
-use weft::kit::{Switch, Tone};
+use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
 use crate::App;
@@ -742,7 +742,7 @@ pub(super) fn rest_api_section(app: &App, cx: &Cx) -> El<App> {
                 .w(space::XXL * 2.0 + space::LG),
             )
             .child(
-                Switch::new("settings-rest-enable", "Enable REST API")
+                ui::switch("settings-rest-enable", "Enable REST API")
                     .on(running)
                     .disabled(s.rest_busy)
                     .on_change(|app: &mut App, _, on| toggle_rest_api(app, on))
@@ -1169,7 +1169,7 @@ pub(super) fn identity_section(app: &App, cx: &Cx) -> El<App> {
         .child(
             controls(cx)
                 .child(
-                    Switch::new("settings-identity-enable", "Send Assessment User-Agent")
+                    ui::switch("settings-identity-enable", "Send Assessment User-Agent")
                         .on(s.identity_enabled)
                         .disabled(s.identity_saved.is_none())
                         .on_change(|app: &mut App, _, on| {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use penta_proxy::race::LastByteRaceReport;
 use penta_proxy::replay::{HttpVersion, RedirectMode, RedirectStop};
-use weft::kit::{Banner, Checkbox, ContextMenu, Dialog, MenuOption, Tone};
+use weft::kit::{Banner, ContextMenu, Dialog, MenuOption, Tone};
 use weft::{
     Align, Builtin, Color, ContextEvent, Cx, El, Family, Shortcuts, col, el, memo, rich, row, text,
     wrap_row,
@@ -22,7 +22,8 @@ use super::{
     cancel, close_others, close_race, close_tab, commit_rename, copy_code, curl, duplicate_tab,
     flush, import_curl, move_tab, probe, race, race_count, refresh_session, run_macro, save_macro,
     select_tab, send, set_redirect, set_target, set_text, show_hop, show_send, start_rename, step,
-    toggle_auto_length, toggle_http2, toggle_redirect_cookies, toggle_unpack,
+    toggle_auto_length, toggle_http2, toggle_redirect_cookies, toggle_reuse_connection,
+    toggle_unpack,
 };
 use crate::App;
 use crate::http_text::response_text;
@@ -43,6 +44,7 @@ const REDIRECTS: [(RedirectMode, &str); 4] = [
 ];
 const COOKIES_TITLE: &str = "Send the cookies a redirect response sets on to the next request, while the redirect stays on the same origin (scheme, host and port). Secure cookies go only to https.";
 const REDIRECT_NOTE: &str = "Credentials stay with their origin: a redirect to another scheme, host or port takes only Accept, Content-Type, User-Agent and similar headers, never Authorization, cookies or custom headers.";
+const REUSE_TITLE: &str = "Send on the connection this tab's last send left open, when the server kept it and the target, TLS and proxy are the same. Off: every send opens a new connection. HTTP/2 and exact-bytes sends always use a new one. On a reused connection a response is matched to its request by order, so an extra response the server sends unasked would show as the next one.";
 const UNPACK_TITLE: &str = "Show gzip, deflate, Brotli and zstd response bodies unpacked. Off: the body as it came over the wire (Hex shows it either way).";
 /// A group's send modes, in its menu's order.
 const GROUP_SENDS: [(GroupSendMode, &str); 3] = [
@@ -210,13 +212,12 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .shortcuts(Shortcuts::new().bind("mod+enter", "repeater-send", |s: &mut App, _| send(s)))
-        .child(tab_strip(app, cx))
-        .child(ui::divider(t));
+        .child(tab_strip(app, cx));
     if let Some(tab) = r.tab() {
         // Side by side, one over the other when the pane is narrow; the divider resizes.
         // Under the tab strip and the action bar.
         let tk = Tokens::of(t);
-        let height = app.below_toolbar(cx, Pane::Repeater) - tk.control_h - 2.0 * space::XS - 1.0;
+        let height = app.below_toolbar(cx, Pane::Repeater) - tk.control_h - 2.0 * space::XS;
         let split = ui::split(
             "repeater-split",
             "Resize request and response",
@@ -640,6 +641,7 @@ fn settings_panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
         .build(cx);
     let changed = tab.redirect != RedirectMode::Never
         || tab.http2
+        || !tab.reuse_connection
         || !tab.auto_length
         || !tab.redirect_cookies
         || !tab.unpack;
@@ -657,7 +659,7 @@ fn settings_panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
                 .max_lines(4),
         )
         .child(
-            Checkbox::new("repeater-redirect-cookies", "Process cookies in redirects")
+            ui::checkbox("repeater-redirect-cookies", "Process cookies in redirects")
                 .state(tab.redirect_cookies)
                 .disabled(tab.redirect == RedirectMode::Never)
                 .on_change(|s: &mut App, _, _| toggle_redirect_cookies(s))
@@ -665,21 +667,28 @@ fn settings_panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
                 .tooltip(COOKIES_TITLE),
         )
         .child(
-            Checkbox::new("repeater-unpack", "Unpack compressed responses")
+            ui::checkbox("repeater-unpack", "Unpack compressed responses")
                 .state(tab.unpack)
                 .on_change(|s: &mut App, _, _| toggle_unpack(s))
                 .build(cx)
                 .tooltip(UNPACK_TITLE),
         )
         .child(
-            Checkbox::new("repeater-http2", "Send over HTTP/2")
+            ui::checkbox("repeater-http2", "Send over HTTP/2")
                 .state(tab.http2)
                 .on_change(|s: &mut App, _, _| toggle_http2(s))
                 .build(cx)
                 .tooltip(HTTP2_TITLE),
         )
         .child(
-            Checkbox::new("repeater-auto-length", "Update Content-Length")
+            ui::checkbox("repeater-reuse-connection", "Reuse connection")
+                .state(tab.reuse_connection)
+                .on_change(|s: &mut App, _, _| toggle_reuse_connection(s))
+                .build(cx)
+                .tooltip(REUSE_TITLE),
+        )
+        .child(
+            ui::checkbox("repeater-auto-length", "Update Content-Length")
                 .state(tab.auto_length)
                 .on_change(|s: &mut App, _, _| toggle_auto_length(s))
                 .build(cx)
@@ -717,6 +726,9 @@ fn settings_panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
             set_redirect(s, RedirectMode::Never);
             if s.repeater.tab().is_some_and(|t| t.http2) {
                 toggle_http2(s);
+            }
+            if s.repeater.tab().is_some_and(|t| !t.reuse_connection) {
+                toggle_reuse_connection(s);
             }
             if s.repeater.tab().is_some_and(|t| !t.auto_length) {
                 toggle_auto_length(s);
@@ -1007,7 +1019,7 @@ fn request_side(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
         session_view(app, size, cx)
     } else {
         col().w_full().grow(1.0).h(0.0).child(
-            ui::text_area("repeater-raw", "Raw HTTP request", &tab.text)
+            ui::bounded_text_area("repeater-raw", "Raw HTTP request", &tab.id, &tab.text)
                 .mono()
                 .on_change(|s: &mut App, _, v: String| set_text(s, &v))
                 .on_submit(|s: &mut App, _| send(s))
@@ -1140,7 +1152,6 @@ fn session_view(app: &App, size: Size, cx: &Cx) -> El<App> {
         out = out.child(cookies);
     }
     out = out
-        .child(ui::divider(t))
         .child(ui::text::body_strong(
             t,
             format!("Auth Refresh Macros ({})", s.macros.len()),
@@ -1240,6 +1251,20 @@ fn response_side(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
             Tone::Neutral,
         );
         *version = std::mem::replace(version, el()).tooltip(HTTP2_TITLE);
+        if let Some(reused) = hop.reused {
+            let connection = badges.push(
+                cx,
+                "repeater-connection",
+                if reused {
+                    "Reused connection"
+                } else {
+                    "New connection"
+                }
+                .to_string(),
+                Tone::Neutral,
+            );
+            *connection = std::mem::replace(connection, el()).tooltip(REUSE_TITLE);
+        }
         if sent.hops.len() > 1 {
             let total: u64 = sent.hops.iter().map(|h| h.duration_ms).sum();
             badges.push(
@@ -1357,7 +1382,6 @@ fn hop_row(tab: &Tab, sent: &Sent, note: Option<String>, cx: &Cx) -> El<App> {
         .w_full()
         .shrink(0.0)
         .child(hops.pad_xy(tk.inset, space::SM))
-        .child(ui::divider(t))
 }
 
 fn race_panel(report: &LastByteRaceReport, cx: &Cx) -> El<App> {
@@ -1422,46 +1446,41 @@ fn race_panel(report: &LastByteRaceReport, cx: &Cx) -> El<App> {
         );
     }
     let summary = race_summary(report);
-    col()
-        .key("repeater-race-panel")
-        .w_full()
-        .shrink(0.0)
-        .child(
-            col()
-                .w_full()
-                .gap(space::SM)
-                .pad_xy(tk.inset, space::SM)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .child(ui::text::body_strong(t, "Race").shrink(0.0))
-                        .child(
-                            ui::text::label(t, summary.clone())
-                                .key("repeater-race-summary")
-                                .tooltip(summary)
-                                .grow(1.0)
-                                .min_w(0.0),
+    col().key("repeater-race-panel").w_full().shrink(0.0).child(
+        col()
+            .w_full()
+            .gap(space::SM)
+            .pad_xy(tk.inset, space::SM)
+            .child(
+                row()
+                    .w_full()
+                    .gap(tk.gap)
+                    .align(Align::Center)
+                    .child(ui::text::body_strong(t, "Race").shrink(0.0))
+                    .child(
+                        ui::text::label(t, summary.clone())
+                            .key("repeater-race-summary")
+                            .tooltip(summary)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        ui::icon_button(
+                            cx,
+                            "repeater-race-close",
+                            "Close race results",
+                            Builtin::Close,
                         )
-                        .child(
-                            ui::icon_button(
-                                cx,
-                                "repeater-race-close",
-                                "Close race results",
-                                Builtin::Close,
-                            )
-                            .on_press(|s: &mut App, _| close_race(s))
-                            .build(cx),
-                        ),
-                )
-                .child(rows.max_h(tk.row_h * 7.0).fade_scroll_y(
-                    cx,
-                    "repeater-race-rows",
-                    ui::Surface::Island,
-                )),
-        )
-        .child(ui::divider(t))
+                        .on_press(|s: &mut App, _| close_race(s))
+                        .build(cx),
+                    ),
+            )
+            .child(rows.max_h(tk.row_h * 7.0).fade_scroll_y(
+                cx,
+                "repeater-race-rows",
+                ui::Surface::Island,
+            )),
+    )
 }
 
 /// The colours a response view draws with, copied so a memoised build owns them.

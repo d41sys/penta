@@ -7,7 +7,7 @@ use penta_proxy::audit_config::AuditStrategy;
 use penta_proxy::browser::BrowserCrawlConfig;
 use penta_proxy::desync::DesyncOptions;
 use penta_proxy::param_miner::ParamMinerConfig;
-use weft::kit::{Banner, Switch, Tone};
+use weft::kit::{Banner, Tone};
 use weft::{Align, Cx, El, col, row};
 
 use super::model::{
@@ -405,7 +405,7 @@ fn check(
     on: bool,
     on_change: impl Fn(&mut App, bool) + 'static,
 ) -> El<App> {
-    Switch::new(key, label)
+    ui::switch(key, label)
         .on(on)
         .hide_label()
         .on_change(move |app: &mut App, _, v| on_change(app, v))
@@ -505,7 +505,6 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .pad_xy(tk.inset, space::LG)
                 .child(col().w_full().max_w(PAGE_MAX_W).child(page)),
         )
-        .child(ui::divider(t))
         .child(
             row()
                 .key("scans-wizard-footer")
@@ -694,7 +693,12 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         ));
     }
 
-    form::section(cx, "scans-wizard-target", "Target", None, rows)
+    col()
+        .key("scans-wizard-target")
+        .w_full()
+        .gap(tk.gap)
+        .child(ui::text::title(cx.theme(), "Target"))
+        .children(rows)
 }
 
 fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {

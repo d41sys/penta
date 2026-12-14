@@ -7,6 +7,7 @@
 pub(crate) mod actions;
 pub mod detail;
 mod filter;
+mod filter_panel;
 mod grid;
 mod host;
 mod toolbar;
@@ -123,8 +124,6 @@ pub struct State {
     confirm_delete: Vec<i64>,
     /// The filter as it was when the Filter panel opened, for Revert changes.
     filter_opened: Option<HistoryFilter>,
-    /// What lies beyond the grid's edges (sideways, up and down), for its fades.
-    grid_edges: ui::Edges,
     settings_loaded: bool,
     /// Why the last query failed (not an HTTPQL rejection, which shows under its field).
     error: Option<String>,
@@ -176,7 +175,6 @@ impl Default for State {
             confirm_purge_all: false,
             confirm_delete: Vec::new(),
             filter_opened: None,
-            grid_edges: Default::default(),
             settings_loaded: false,
             error: None,
             next_rev: 0,
@@ -306,6 +304,8 @@ pub fn opened(app: &mut App, act: &mut Act) {
     }
     if !app.history.loaded {
         reload(app);
+    } else {
+        pump(app);
     }
     act.focus("history-grid");
 }
@@ -456,6 +456,10 @@ pub fn annotated(app: &mut App, ids: &[i64]) {
 
 /// Run the next live update when none is in flight; one at a time, like the React grid's queue.
 fn pump(app: &mut App) {
+    // A grid nobody sees is brought up to date when it comes back, not row by row meanwhile.
+    if !app.pane_visible(Pane::History) {
+        return;
+    }
     let h = &mut app.history;
     if h.live_busy || !h.loaded {
         return;
@@ -739,7 +743,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .child(toolbar::view(app, cx))
-        .child(ui::divider(t))
         .child(body);
     for overlay in toolbar::overlays(app, cx) {
         pane = pane.child(overlay);

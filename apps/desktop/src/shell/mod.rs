@@ -12,6 +12,8 @@ pub mod find;
 pub mod footer;
 pub mod host;
 pub mod icons;
+#[cfg(test)]
+mod idle;
 mod menus;
 mod palette;
 mod stage;

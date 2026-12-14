@@ -21,7 +21,7 @@ use penta_core::{
     CoverageEntryRecord, EventKind, FindingLane, FindingRecord, PassiveAlertRecord, SlaPolicy,
     TrafficRecord, WorkspaceEvent, lookup_living_remediation,
 };
-use weft::kit::{Checkbox, CodeEditor, ContextMenu, ContextMenuModel, MenuOption, Tone};
+use weft::kit::{CodeEditor, ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
     Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, TextAlign, col, el, row, wrap_row,
 };
@@ -31,6 +31,7 @@ use crate::host::now_ms;
 use crate::panes::Pane;
 use crate::panes::dashboard::utc_stamp;
 use crate::panes::message::{self, MenuKind, Message, Part};
+use crate::panes::refresh::{Due, Refresh};
 use crate::ui::{
     self, FadeScroll, Item, Kind, Size, Tokens, color, form, grid, space, text as role, text_w,
 };
@@ -314,6 +315,7 @@ pub struct State {
     next_seq: u64,
     loaded: bool,
     loading: bool,
+    pub(crate) refresh: Refresh,
     load_error: Option<String>,
     pending_reload: bool,
 }
@@ -365,6 +367,7 @@ impl Default for State {
             next_seq: 0,
             loaded: false,
             loading: false,
+            refresh: Refresh::default(),
             load_error: None,
             pending_reload: false,
         }
@@ -429,6 +432,8 @@ impl State {
 pub fn opened(app: &mut App, _act: &mut Act) {
     if !app.findings.loaded && !app.findings.loading {
         reload(app);
+    } else if app.findings.refresh.opened() {
+        read_again(app);
     }
 }
 
@@ -444,11 +449,27 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     }
 }
 
-/// Read the findings again once they have been opened, after the load in flight if there is one.
+/// What an event that outdates the findings does: read it again at once, a little later, or when
+/// it is next on screen (`panes::refresh`).
 pub fn on_lag(app: &mut App) {
     if !app.findings.loaded {
         return;
     }
+    match app
+        .findings
+        .refresh
+        .outdated(app.pane_visible(Pane::Findings))
+    {
+        Due::Now => read_again(app),
+        Due::Later(wait) => app.spawn(
+            async move { tokio::time::sleep(wait).await },
+            |app, _, ()| read_again(app),
+        ),
+        Due::Never => {}
+    }
+}
+
+fn read_again(app: &mut App) {
     if app.findings.loading {
         app.findings.pending_reload = true;
     } else {
@@ -462,6 +483,7 @@ pub fn reload(app: &mut App) {
     };
     app.findings.loading = true;
     app.findings.pending_reload = false;
+    app.findings.refresh.started();
     app.spawn(host.findings_load(), |app, _, result| {
         app.findings.loading = false;
         app.findings.loaded = true;
@@ -498,7 +520,8 @@ pub fn reload(app: &mut App) {
             apply_reveal(app, reveal);
         }
         if app.findings.pending_reload {
-            reload(app);
+            app.findings.pending_reload = false;
+            on_lag(app);
         }
     });
 }
@@ -1117,7 +1140,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// A region's words on the inset, under the region's hairline.
+/// A region: its title and body on the inset, parted from its neighbours by space.
 fn region(cx: &Cx, key: &str, title: &str, trailing: Vec<El<App>>, body: Vec<El<App>>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -1613,7 +1636,7 @@ fn issue_table(app: &App, cx: &Cx, visible: &[&IssueRow], width: f32) -> El<App>
     let now = now_ms();
     let ids: Vec<String> = visible.iter().map(|r| r.finding.id.clone()).collect();
     let all_checked = !ids.is_empty() && ids.iter().all(|id| f.checked.contains(id));
-    let select_all = Checkbox::new("findings-select-all", "Select all shown")
+    let select_all = ui::checkbox("findings-select-all", "Select all shown")
         .hide_label()
         .state(all_checked)
         .on_change(move |app: &mut App, _, c| {
@@ -1660,7 +1683,7 @@ fn issue_table(app: &App, cx: &Cx, visible: &[&IssueRow], width: f32) -> El<App>
         let id = issue.finding.id.clone();
         let chosen = f.selected_id.as_deref() == Some(id.as_str());
         let id_check = id.clone();
-        let check = Checkbox::new(
+        let check = ui::checkbox(
             format!("findings-chk-{id}"),
             format!("Check {}", issue.finding.title),
         )
@@ -1731,7 +1754,6 @@ fn issue_table(app: &App, cx: &Cx, visible: &[&IssueRow], width: f32) -> El<App>
 }
 
 fn issues_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
-    let t = cx.theme();
     let f = &app.findings;
     let visible = filter_issues(
         &f.issues,
@@ -1783,7 +1805,6 @@ fn issues_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(toolbar)
-        .child(ui::divider(t))
         .child(content)
 }
 
@@ -1899,15 +1920,10 @@ fn detail(app: &App, cx: &Cx, size: Size) -> El<App> {
         .h(0.0)
         .fade_scroll_y(cx, "findings-detail-scroll", ui::Surface::Island)
         .child(head)
-        .child(ui::divider(t))
         .child(description)
-        .child(ui::divider(t))
         .child(evidence_section(app, cx, issue, size))
-        .child(ui::divider(t))
         .child(reproduction_section(app, cx, issue))
-        .child(ui::divider(t))
         .child(remediation_section(cx, issue))
-        .child(ui::divider(t))
         .child(notes_section(cx, issue, &f.sla))
 }
 
@@ -2422,7 +2438,6 @@ fn edit_form(app: &App, cx: &Cx, size: Size, draft: &Draft) -> El<App> {
         .h(0.0)
         .fade_scroll_y(cx, "findings-edit-scroll", ui::Surface::Island)
         .child(head)
-        .child(ui::divider(t))
         .child(body)
 }
 
@@ -2660,7 +2675,6 @@ fn passive_view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(toolbar)
-        .child(ui::divider(t))
         .child(content)
 }
 
@@ -2823,7 +2837,6 @@ fn passive_table(app: &App, cx: &Cx, visible: &[&PassiveAlertRecord], width: f32
 
 fn coverage_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let f = &app.findings;
 
     let surface = ui::field(
@@ -2871,7 +2884,6 @@ fn coverage_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             .key("findings-cov-form")
             .w_full()
             .shrink(0.0)
-            .pad_xy(tk.inset, space::SM)
             .gap(space::SM)
             .align(Align::Center)
             .child(surface.min_w(0.0).grow(2.0))
@@ -2884,7 +2896,6 @@ fn coverage_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             .key("findings-cov-form")
             .w_full()
             .shrink(0.0)
-            .pad_xy(tk.inset, space::SM)
             .gap(space::SM)
             .child(
                 row()
@@ -2971,8 +2982,13 @@ fn coverage_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(form)
-        .child(ui::divider(t))
+        .child(region(
+            cx,
+            "findings-cov-form-region",
+            "Record coverage",
+            Vec::new(),
+            vec![form],
+        ))
         .child(list)
 }
 
@@ -3154,9 +3170,7 @@ fn export_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(controls_bar)
-        .child(ui::divider(t))
         .child(strip)
-        .child(ui::divider(t))
         .child(preview_area)
 }
 

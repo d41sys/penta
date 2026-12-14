@@ -14,7 +14,7 @@ use penta_core::HeaderList;
 use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use weft::kit::{Banner, CodeEditor, Slider, SliderModel, Switch, Tone};
+use weft::kit::{Banner, CodeEditor, Slider, SliderModel, Tone};
 use weft::{Act, Align, Builtin, Cx, El, col, row};
 
 use crate::App;
@@ -1667,7 +1667,7 @@ fn csrf_config_pane(app: &App, cx: &Cx) -> El<App> {
     }
 
     let switch = |key: &str, label: &str, on: bool, set: fn(&mut CsrfOptions, bool)| {
-        Switch::new(key, label)
+        ui::switch(key, label)
             .on(on)
             .hide_label()
             .on_change(move |app: &mut App, _, v| {

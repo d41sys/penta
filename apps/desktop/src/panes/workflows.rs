@@ -282,7 +282,7 @@ pub fn preview_workflow_dry_run(
                 format!("{scope_allow_count} in-scope host pattern(s)")
             };
             let summary = format!(
-                "DAG valid ({} stages) · {scope_note} · {gated_count} gated · {blocked_count} blocked · cleanup: {}",
+                "DAG valid ({} stages), {scope_note}, {gated_count} gated, {blocked_count} blocked, cleanup: {}",
                 stages.len(),
                 spec.cleanup_hook
             );
@@ -932,7 +932,6 @@ fn view_canonical(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(bar)
-        .child(ui::divider(t))
         .child(
             split
                 .build(cx, master, detail, |s| {
@@ -1509,12 +1508,7 @@ fn view_bench(app: &App, cx: &Cx, size: Size) -> El<App> {
                 ),
             )
         };
-        return col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .children(error.map(|e| col().w_full().child(e).child(ui::divider(t))))
-            .child(body);
+        return col().w_full().grow(1.0).h(0.0).children(error).child(body);
     };
 
     let yes_no = |b: bool| if b { "Yes" } else { "No" };
@@ -1588,29 +1582,32 @@ fn view_bench(app: &App, cx: &Cx, size: Size) -> El<App> {
         .map(|c| view_bench_check(cx, c))
         .collect();
 
-    col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .children(error.map(|e| col().w_full().child(e).child(ui::divider(t))))
-        .child(
-            col()
-                .key("workflows-bench-report")
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "workflows-bench-scroll", ui::Surface::Island)
-                .pad_xy(tk.inset, tk.inset)
-                .gap(space::XL)
-                .child(form::section(cx, "workflows-bench-summary", "Summary", None, summary))
-                .child(form::section(
-                    cx,
-                    "workflows-bench-checks",
-                    "Checks",
-                    Some("Guardrails, zero-leak vault, precision and recall, latency and context caps."),
-                    checks,
-                )),
-        )
+    col().w_full().grow(1.0).h(0.0).children(error).child(
+        col()
+            .key("workflows-bench-report")
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "workflows-bench-scroll", ui::Surface::Island)
+            .pad_xy(tk.inset, tk.inset)
+            .gap(space::XL)
+            .child(form::section(
+                cx,
+                "workflows-bench-summary",
+                "Summary",
+                None,
+                summary,
+            ))
+            .child(form::section(
+                cx,
+                "workflows-bench-checks",
+                "Checks",
+                Some(
+                    "Guardrails, zero-leak vault, precision and recall, latency and context caps.",
+                ),
+                checks,
+            )),
+    )
 }
 
 fn view_bench_check(cx: &Cx, check: &BenchmarkCheckResult) -> El<App> {
@@ -1789,7 +1786,6 @@ fn view_cbom(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(bar.build(app, cx))
-        .child(ui::divider(t))
         .child(split)
 }
 

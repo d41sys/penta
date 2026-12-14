@@ -35,6 +35,7 @@ pub struct SavedTab {
     pub group: Option<String>,
     pub auto_length: bool,
     pub http2: bool,
+    pub reuse_connection: bool,
     pub sends: Vec<Sent>,
     pub cursor: Option<usize>,
 }
@@ -120,6 +121,9 @@ fn tab_json(tab: &Tab) -> Value {
                     if let Some(v) = hop.version {
                         h.insert("httpVersion".into(), json!(version_name(v)));
                     }
+                    if let Some(reused) = hop.reused {
+                        h.insert("connectionReused".into(), json!(reused));
+                    }
                     Value::Object(h)
                 })
                 .collect();
@@ -145,6 +149,7 @@ fn tab_json(tab: &Tab) -> Value {
     t.insert("redirectMode".into(), json!(mode_name(tab.redirect)));
     t.insert("autoContentLength".into(), json!(tab.auto_length));
     t.insert("http2".into(), json!(tab.http2));
+    t.insert("reuseConnection".into(), json!(tab.reuse_connection));
     t.insert(
         "history".into(),
         json!({ "cursor": cursor, "entries": entries }),
@@ -211,6 +216,7 @@ fn read_draft(row: &Map<String, Value>) -> Option<SavedTab> {
         unpack: row.get("unpack") != Some(&Value::Bool(false)),
         group: str_of(row, "group").map(str::to_string),
         http2: row.get("http2") == Some(&Value::Bool(true)),
+        reuse_connection: row.get("reuseConnection") != Some(&Value::Bool(false)),
         auto_length: row.get("autoContentLength") != Some(&Value::Bool(false)),
         sends,
         cursor,
@@ -236,6 +242,7 @@ fn read_hop(value: &Value) -> Option<Hop> {
         body_len: num("bodyLen").unwrap_or(0.0) as usize,
         duration_ms: num("durationMs").unwrap_or(0.0) as u64,
         version,
+        reused: row.get("connectionReused").and_then(Value::as_bool),
         restored: Restored::Pending,
     })
 }
@@ -349,6 +356,7 @@ mod tests {
         tab.group = saved.group;
         tab.auto_length = saved.auto_length;
         tab.http2 = saved.http2;
+        tab.reuse_connection = saved.reuse_connection;
         tab.sends = saved.sends;
         tab.cursor = saved.cursor;
         tab
@@ -407,6 +415,8 @@ mod tests {
         tabs[1].redirect = RedirectMode::InScope;
         tabs[1].redirect_cookies = false;
         tabs[1].unpack = false;
+        tabs[1].reuse_connection = false;
+        Arc::make_mut(&mut tabs[1].sends[1].hops[0]).reused = Some(true);
         let groups = vec![TabGroup {
             id: "grp-1".into(),
             name: "Checkout".into(),
@@ -419,6 +429,9 @@ mod tests {
         let login = &again.tabs[1];
         assert_eq!(login.redirect, RedirectMode::InScope);
         assert!(!login.redirect_cookies && !login.unpack);
+        assert!(!login.reuse_connection && again.tabs[0].reuse_connection);
+        let hops = &login.sends[1].hops;
+        assert_eq!((hops[0].reused, hops[1].reused), (Some(true), None));
         let junk = deserialize(
             r#"{"version":3,"tabs":[],"groups":[{"id":"g","name":"G","color":"plaid"},{"name":"no id"}]}"#,
         );

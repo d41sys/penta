@@ -115,6 +115,53 @@ settle
 press history-f-revert
 tick 200
 settle
+== filter-several
+press history-f-scope
+press history-f-404
+press history-f-4xx
+press history-f-5xx
+press history-f-write
+press history-f-mime-json
+press history-f-mime-html
+press history-f-tool-repeater
+press history-f-tool-scanner
+press history-f-color-red
+press history-f-color-blue
+focus history-f-hide:input
+type png, css
+tick 200
+settle
+== filter-cleared
+press history-f-show-all
+tick 200
+settle
+== filter-narrow
+key Escape
+tick 100
+press shell-add
+tick 100
+settle
+press shell-add:right-repeater
+tick 200
+settle
+press history-chip-filter
+tick 100
+press history-f-4xx
+press history-f-mime-css
+press history-f-color-green
+tick 200
+settle
+== filter-narrow-closed
+key Escape
+tick 100
+press shell-island-repeater-close
+tick 200
+settle
+press history-chip-filter
+tick 100
+press history-f-show-all
+tick 100
+settle
 == columns
 press history-chip-filter
 tick 100

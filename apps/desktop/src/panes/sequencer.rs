@@ -12,7 +12,7 @@ use penta_proxy::{
     CompiledTokenLocation, EntropyReport, FipsStatus, FipsTestResult, ReplayError, ReplayRequest,
     TokenLocation, ToolSource,
 };
-use weft::kit::{Banner, Checkbox, MenuOption, Tone};
+use weft::kit::{Banner, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cx, El, col, el, row};
 
 use crate::App;
@@ -730,7 +730,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .child(toolbar(app, width, cx))
-        .child(ui::divider(t))
         .child(scroll)
 }
 
@@ -882,7 +881,7 @@ fn options_panel(app: &App, cx: &Cx) -> El<App> {
             .w(button_w(&tk, "00000", false))
     };
     let check = |key: &str, label: &str, on: bool, flip: fn(&mut State)| {
-        Checkbox::new(key.to_string(), label)
+        ui::checkbox(key.to_string(), label)
             .state(on)
             .on_change(move |s: &mut App, _, _| {
                 flip(&mut s.sequencer);
@@ -926,7 +925,7 @@ fn options_panel(app: &App, cx: &Cx) -> El<App> {
             |s| s.pad = !s.pad,
         ))
         .child(
-            Checkbox::new("sequencer-opt-pad-start", "Pad at the start")
+            ui::checkbox("sequencer-opt-pad-start", "Pad at the start")
                 .state(sq.pad_at_start)
                 .disabled(!sq.pad)
                 .on_change(|s: &mut App, _, _| {
@@ -1152,7 +1151,6 @@ fn samples_section(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let sq = &app.sequencer;
-    let count = parse_samples(&sq.samples).len();
     let help = if sq.source == SourceMode::LiveCapture {
         "Captured tokens land here. You can also paste more."
     } else {
@@ -1166,7 +1164,7 @@ fn samples_section(app: &App, cx: &Cx) -> El<App> {
         [ui::form::stacked(
             cx,
             "sequencer-samples-row",
-            &format!("{count} sample{}", if count == 1 { "" } else { "s" }),
+            "Tokens",
             help,
             ui::text_area(
                 "sequencer-samples-input",
@@ -1313,7 +1311,6 @@ fn results_section(app: &App, report: &EntropyReport, size: Size, cx: &Cx) -> El
         .key("sequencer-results")
         .w_full()
         .shrink(0.0)
-        .child(ui::divider(t))
         .child(ui::section_header(
             cx,
             "sequencer-results-head",
@@ -1384,7 +1381,7 @@ fn table_head(t: &weft::Theme, cols: &[(&str, f32, bool)]) -> El<App> {
     col().w_full().child(head).child(ui::divider(t))
 }
 
-/// A table row on the inset, a hairline under it.
+/// A table row on the inset.
 fn table_row(t: &weft::Theme, key: String) -> El<App> {
     let tk = Tokens::of(t);
     row()
@@ -1417,32 +1414,30 @@ fn fips_table_view(fips: &[FipsTestResult], stream: &[FipsTestResult], cx: &Cx) 
             ],
         ));
     for (i, r) in rows.iter().enumerate() {
-        out = out
-            .child(
-                table_row(t, format!("sequencer-fips-row-{i}"))
-                    .child(ui::text::body(t, r.label).max_lines(1).w(W[0]).shrink(0.0))
-                    .child(
-                        row()
-                            .w(W[1])
-                            .shrink(0.0)
-                            .child(ui::tag(cx, r.status_label, r.tone)),
-                    )
-                    .child(ui::text::figure(t, r.statistic.clone()).w(W[2]).shrink(0.0))
-                    .child(
-                        ui::text::data_muted(t, r.bounds.clone())
-                            .tooltip(r.bounds.clone())
-                            .w(W[3])
-                            .shrink(0.0),
-                    )
-                    .child(
-                        ui::text::label(t, r.detail.clone())
-                            .tooltip(r.detail.clone())
-                            .w(0.0)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    ),
-            )
-            .child(ui::divider(t));
+        out = out.child(
+            table_row(t, format!("sequencer-fips-row-{i}"))
+                .child(ui::text::body(t, r.label).max_lines(1).w(W[0]).shrink(0.0))
+                .child(
+                    row()
+                        .w(W[1])
+                        .shrink(0.0)
+                        .child(ui::tag(cx, r.status_label, r.tone)),
+                )
+                .child(ui::text::figure(t, r.statistic.clone()).w(W[2]).shrink(0.0))
+                .child(
+                    ui::text::data_muted(t, r.bounds.clone())
+                        .tooltip(r.bounds.clone())
+                        .w(W[3])
+                        .shrink(0.0),
+                )
+                .child(
+                    ui::text::label(t, r.detail.clone())
+                        .tooltip(r.detail.clone())
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
     }
     out
 }
@@ -1483,33 +1478,31 @@ fn char_positions_view(report: &EntropyReport, cx: &Cx) -> El<App> {
             t.colors.danger
         };
         let top_text = format!("'{}' {}%", p.top_char, (p.top_ratio * 100.0).round() as u32);
-        out = out
-            .child(
-                table_row(t, format!("sequencer-char-row-{i}"))
-                    .child(
-                        ui::text::figure(t, p.position.to_string())
-                            .w(W[0])
-                            .shrink(0.0),
-                    )
-                    .child(
-                        ui::text::figure(t, p.distinct.to_string())
-                            .w(W[1])
-                            .shrink(0.0),
-                    )
-                    .child(
-                        ui::text::figure(t, format!("{:.2} of {:.2}", p.entropy_bits, p.max_bits))
-                            .w(W[2])
-                            .shrink(0.0),
-                    )
-                    .child(
-                        ui::text::data_muted(t, top_text.clone())
-                            .tooltip(top_text)
-                            .w(W[3])
-                            .shrink(0.0),
-                    )
-                    .child(meter_bar(ratio, bar_color, cx).w(0.0).grow(1.0)),
-            )
-            .child(ui::divider(t));
+        out = out.child(
+            table_row(t, format!("sequencer-char-row-{i}"))
+                .child(
+                    ui::text::figure(t, p.position.to_string())
+                        .w(W[0])
+                        .shrink(0.0),
+                )
+                .child(
+                    ui::text::figure(t, p.distinct.to_string())
+                        .w(W[1])
+                        .shrink(0.0),
+                )
+                .child(
+                    ui::text::figure(t, format!("{:.2} of {:.2}", p.entropy_bits, p.max_bits))
+                        .w(W[2])
+                        .shrink(0.0),
+                )
+                .child(
+                    ui::text::data_muted(t, top_text.clone())
+                        .tooltip(top_text)
+                        .w(W[3])
+                        .shrink(0.0),
+                )
+                .child(meter_bar(ratio, bar_color, cx).w(0.0).grow(1.0)),
+        );
     }
     out
 }
@@ -1544,34 +1537,32 @@ fn bit_positions_view(report: &EntropyReport, cx: &Cx) -> El<App> {
         } else {
             t.colors.success
         };
-        out = out
-            .child(
-                table_row(t, format!("sequencer-bit-row-{i}"))
-                    .child(ui::text::figure(t, b.bit.to_string()).w(W[0]).shrink(0.0))
-                    .child(
-                        ui::text::figure(t, b.char_position.to_string())
-                            .w(W[1])
-                            .shrink(0.0),
-                    )
-                    .child(
-                        ui::text::figure(t, format!("{:.2}", b.ones_ratio))
-                            .w(W[2])
-                            .shrink(0.0),
-                    )
-                    .child(
-                        ui::text::figure(t, format!("{:.2}", b.expected_ratio))
-                            .color(t.colors.text_muted)
-                            .w(W[3])
-                            .shrink(0.0),
-                    )
-                    .child(meter_bar(ratio, bar_color, cx).w(0.0).grow(1.0))
-                    .child(row().w(W[4]).shrink(0.0).child(if b.biased {
-                        ui::tag(cx, "biased", Tone::Danger)
-                    } else {
-                        ui::text::data_muted(t, "ok")
-                    })),
-            )
-            .child(ui::divider(t));
+        out = out.child(
+            table_row(t, format!("sequencer-bit-row-{i}"))
+                .child(ui::text::figure(t, b.bit.to_string()).w(W[0]).shrink(0.0))
+                .child(
+                    ui::text::figure(t, b.char_position.to_string())
+                        .w(W[1])
+                        .shrink(0.0),
+                )
+                .child(
+                    ui::text::figure(t, format!("{:.2}", b.ones_ratio))
+                        .w(W[2])
+                        .shrink(0.0),
+                )
+                .child(
+                    ui::text::figure(t, format!("{:.2}", b.expected_ratio))
+                        .color(t.colors.text_muted)
+                        .w(W[3])
+                        .shrink(0.0),
+                )
+                .child(meter_bar(ratio, bar_color, cx).w(0.0).grow(1.0))
+                .child(row().w(W[4]).shrink(0.0).child(if b.biased {
+                    ui::tag(cx, "biased", Tone::Danger)
+                } else {
+                    ui::text::data_muted(t, "ok")
+                })),
+        );
     }
     out
 }

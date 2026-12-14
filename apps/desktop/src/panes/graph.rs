@@ -797,6 +797,7 @@ fn canvas(app: &App, cx: &Cx, c: Canvas<'_>) -> El<App> {
         .value_text(format!("{pct}%"))
         .w_full()
         .h_full()
+        .fill(color::well(t))
         .clip()
         .focusable()
         .focus_ring(t.colors.focus_ring)
@@ -836,7 +837,7 @@ fn fact(t: &weft::Theme, label: &str, value: String) -> El<App> {
         .child(role::data(t, value.clone()).tooltip(value).min_w(0.0))
 }
 
-/// An inspector's region under a hairline: its title, then its rows, on the inset.
+/// An inspector's region: its title, then its rows, on the inset; space parts it from the next.
 fn region(cx: &Cx, key: &str, title: &str, body: Vec<El<App>>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -1198,7 +1199,7 @@ fn asset_graph_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
 
     let mut out = col().w_full().grow(1.0).h(0.0).child(toolbar);
     if let Some(err) = &g.dsl_error {
-        out = out.child(ui::divider(t)).child(
+        out = out.child(
             row()
                 .key("graph-dsl-error")
                 .w_full()
@@ -1212,7 +1213,7 @@ fn asset_graph_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                 ),
         );
     }
-    out.child(ui::divider(t)).child(canvas_split(
+    out.child(canvas_split(
         app,
         cx,
         size,
@@ -1239,7 +1240,7 @@ fn asset_inspector(app: &App, cx: &Cx, visible: &[AssetNode]) -> El<App> {
         body = body.child(col().w_full().pad_xy(tk.inset, tk.block).child(
             role::body(t, "Choose a node on the canvas or in the list.").color(t.colors.text_muted),
         ));
-        body = body.child(ui::divider(t)).child(
+        body = body.child(
             row()
                 .w_full()
                 .pad_xy(tk.inset, space::SM)
@@ -1337,11 +1338,12 @@ fn asset_inspector(app: &App, cx: &Cx, visible: &[AssetNode]) -> El<App> {
         links.push(role::label(t, "No connections."));
     }
 
-    body.child(head)
-        .child(ui::divider(t))
-        .child(metadata)
-        .child(ui::divider(t))
-        .child(region(cx, "graph-asset-connections", "Connections", links))
+    body.child(head).child(metadata).child(region(
+        cx,
+        "graph-asset-connections",
+        "Connections",
+        links,
+    ))
 }
 
 /// A connection of the chosen asset: where it leads (or comes from) and how; pressing it
@@ -1481,7 +1483,7 @@ fn exploration_graph_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App>
                         )),
                 ),
         );
-        body = body.child(ui::divider(t)).child(region(
+        body = body.child(region(
             cx,
             "graph-exp-facts",
             "Details",
@@ -1500,7 +1502,7 @@ fn exploration_graph_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App>
         body = body.child(col().w_full().pad_xy(tk.inset, tk.block).child(
             role::body(t, "Choose a node on the canvas or in the list.").color(t.colors.text_muted),
         ));
-        body = body.child(ui::divider(t)).child(
+        body = body.child(
             row()
                 .w_full()
                 .pad_xy(tk.inset, space::SM)
@@ -1529,7 +1531,6 @@ fn exploration_graph_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App>
         .grow(1.0)
         .h(0.0)
         .child(toolbar)
-        .child(ui::divider(t))
         .child(canvas_split(app, cx, size, canvas_area, body))
 }
 
@@ -1567,7 +1568,6 @@ fn hypotheses_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .key("graph-hyp-form")
         .w_full()
         .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
         .gap(space::SM)
         .align(Align::Center)
         .child(stmt_field.min_w(0.0).grow(2.0))
@@ -1672,14 +1672,17 @@ fn hypotheses_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             .and_then(|id| g.hypotheses.iter().find(|h| h.id == id))
         {
             Some(h) => col().w_full().grow(1.0).h(0.0).child(
-                // Below the toolbar sits the one-row hypothesis form and its hairline.
+                // Below the toolbar sits the "New hypothesis" region: its title and one row of fields.
                 ui::split(
                     "graph-hyp-split",
                     "Resize the hypotheses and the chosen one",
                     &g.hyp_split,
                     (
                         app.pane_width(cx, Pane::Graph),
-                        (app.below_toolbar(cx, Pane::Graph) - tk.control_h - 2.0 * tk.block - 1.0)
+                        (app.below_toolbar(cx, Pane::Graph)
+                            - 2.0 * tk.control_h
+                            - 2.0 * tk.block
+                            - space::SM)
                             .max(0.0),
                     ),
                 )
@@ -1697,8 +1700,7 @@ fn hypotheses_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(form)
-        .child(ui::divider(t))
+        .child(region(cx, "graph-hyp-record", "New hypothesis", vec![form]))
         .child(list)
 }
 

@@ -4,22 +4,15 @@
 //! acts on one exchange is in its message menu; Send to Repeater is also in the island's
 //! header.
 
-use penta_core::TrafficTool;
-use penta_core::store::MimeClass;
 use weft::kit::{AlertDialog, MenuOption};
 use weft::{
     Act, Align, Builtin, Cross, Cx, El, Placement, Side, Theme, col, overlay, row, wrap_row,
 };
 
 use super::actions::{self as a, set_filter};
-use super::filter::{
-    FILTER_TOOLS, HistoryFilter, MIME_CLASSES, STATIC_EXTENSIONS, WRITE_METHODS, mime_label,
-    toggle_in, tool_name,
-};
 use super::{Open, Panel, grid};
 use crate::App;
 use crate::panes::Pane;
-use crate::theme;
 use crate::ui::{self, Item, Kind, Tokens};
 
 const HTTPQL_EXAMPLE: &str =
@@ -31,11 +24,11 @@ const PURGE_PLACEHOLDER: &str = "Host to purge (e.g. 127.0.0.1:3000)";
 /// The search field's least width.
 const SEARCH_MIN_W: f32 = 120.0;
 /// The Filter panel's width.
-const FILTER_W: f32 = 520.0;
+pub(super) const FILTER_W: f32 = 640.0;
 /// The HTTPQL reference's width.
 const HELP_W: f32 = 480.0;
 /// The keys of the row's two panel buttons, which scripts press.
-const FILTER_KEY: &str = "history-chip-filter";
+pub(super) const FILTER_KEY: &str = "history-chip-filter";
 const COLUMNS_KEY: &str = "history-chip-columns";
 const ROW_KEY: &str = "history-search-row";
 
@@ -45,7 +38,7 @@ fn words_w(t: &Theme, words: &str) -> f32 {
 }
 
 /// How wide a control holding `words` (and an icon) is, on the side of too wide.
-fn control_w(t: &Theme, words: &str, icon: bool) -> f32 {
+pub(super) fn control_w(t: &Theme, words: &str, icon: bool) -> f32 {
     let tk = Tokens::of(t);
     words_w(t, words) + 2.0 * tk.block + if icon { tk.icon + tk.gap } else { 0.0 }
 }
@@ -77,7 +70,7 @@ fn set_open(s: &mut App, which: Open, on: bool) {
     s.history.open = if on { Some(which) } else { None };
 }
 
-fn set_panel(s: &mut App, panel: Panel, on: bool) {
+pub(super) fn set_panel(s: &mut App, panel: Panel, on: bool) {
     s.history.open = None;
     s.history.panel = if on { panel } else { Panel::None };
     s.history.filter_opened = (s.history.panel == Panel::Filter).then(|| s.history.filter.clone());
@@ -166,7 +159,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let search_w = (room - ends_w).clamp(SEARCH_MIN_W, wanted.max(SEARCH_MIN_W));
     let filter_open = h.panel == Panel::Filter;
     let columns_open = h.panel == Panel::Columns;
-    let filter = filter_open.then(|| filter_panel(app, cx));
+    let filter = filter_open.then(|| super::filter_panel::build(app, cx));
     let columns = columns_open.then(|| columns_panel(app, cx));
     let mut bar = ui::toolbar(ROW_KEY, width)
         .start(Item::new(
@@ -201,16 +194,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     out
 }
 
-/// A labelled block of a panel: its name over its chips or fields.
-fn block(cx: &Cx, name: &str, body: El<App>) -> El<App> {
-    let t = cx.theme();
-    col()
-        .w_full()
-        .gap(ui::space::XS)
-        .child(ui::text::label(t, name))
-        .child(body)
-}
-
 /// Chips and fields that wrap at the gap.
 fn group(cx: &Cx) -> El<App> {
     wrap_row()
@@ -219,13 +202,9 @@ fn group(cx: &Cx) -> El<App> {
         .align(Align::Center)
 }
 
-fn mime_name(m: MimeClass) -> &'static str {
-    m.as_db_str()
-}
-
 /// The HTTPQL field with its reference chip and Clear, its error under it, and the saved
 /// expressions.
-fn httpql_block(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn httpql_block(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let h = &app.history;
@@ -334,183 +313,13 @@ fn httpql_block(app: &App, cx: &Cx) -> El<App> {
     )
 }
 
-/// The Filter panel: what the quick chips set and the rest of the filter.
-fn filter_panel(app: &App, cx: &Cx) -> El<App> {
+/// The saved filters: the list, a name for the next one, Save and Delete.
+pub(super) fn preset_row(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let h = &app.history;
-    let f = &h.filter;
-    let show = group(cx)
-        .child(panel_chip(
-            cx,
-            "history-f-scope",
-            "In scope only",
-            f.in_scope_only,
-            |s, _| {
-                set_filter(s, |f| f.in_scope_only = !f.in_scope_only);
-            },
-        ))
-        .child(panel_chip(
-            cx,
-            "history-f-response",
-            "Hide items without response",
-            f.hide_without_response,
-            |s, _| set_filter(s, |f| f.hide_without_response = !f.hide_without_response),
-        ))
-        .child(panel_chip(
-            cx,
-            "history-f-404",
-            "Hide 404s",
-            f.hide_not_found,
-            |s, _| set_filter(s, |f| f.hide_not_found = !f.hide_not_found),
-        ))
-        .child(panel_chip(
-            cx,
-            "history-f-params",
-            "Only with parameters",
-            f.only_with_params,
-            |s, _| set_filter(s, |f| f.only_with_params = !f.only_with_params),
-        ))
-        .child(panel_chip(
-            cx,
-            "history-f-note",
-            "Only with notes",
-            f.has_note,
-            |s, _| {
-                set_filter(s, |f| f.has_note = !f.has_note);
-            },
-        ));
-    let mut status = group(cx);
-    for c in 1u8..=5 {
-        status = status.child(panel_chip(
-            cx,
-            format!("history-f-{c}xx"),
-            &format!("{c}xx"),
-            f.status_classes.contains(&c),
-            move |s, _| set_filter(s, |f| toggle_in(&mut f.status_classes, c)),
-        ));
-    }
-    let write_only = f.write_only();
-    status = status.child(panel_chip(
-        cx,
-        "history-f-write",
-        "POST/PUT",
-        write_only,
-        move |s, _| {
-            set_filter(s, |f| {
-                f.methods = if write_only {
-                    Vec::new()
-                } else {
-                    WRITE_METHODS.map(str::to_string).to_vec()
-                }
-            });
-        },
-    ));
-    let mut mime = group(cx);
-    for m in MIME_CLASSES {
-        mime = mime.child(panel_chip(
-            cx,
-            format!("history-f-mime-{}", mime_name(m)),
-            mime_label(m),
-            f.mime_shown(m),
-            move |s, _| set_filter(s, |f| f.toggle_mime(m)),
-        ));
-    }
-    let mut tools = group(cx);
-    for tool in FILTER_TOOLS {
-        tools = tools.child(panel_chip(
-            cx,
-            format!("history-f-tool-{}", tool_name(tool)),
-            tool_name(tool),
-            f.tools.contains(&tool),
-            move |s, _| set_filter(s, |f| toggle_in::<TrafficTool>(&mut f.tools, tool)),
-        ));
-    }
-    let mut colors = group(cx);
-    for name in theme::HIGHLIGHTS {
-        let mut title = name.to_string();
-        if let Some(first) = title.get_mut(0..1) {
-            first.make_ascii_uppercase();
-        }
-        colors = colors.child(panel_chip(
-            cx,
-            format!("history-f-color-{name}"),
-            &title,
-            f.colors.iter().any(|c| c == name),
-            move |s, _| set_filter(s, |f| toggle_in(&mut f.colors, name.to_string())),
-        ));
-    }
-    let hide_static = f.hides_static();
-    let show_ph = "Show only: html, php";
-    let hide_ph = "Hide: png, css";
-    let extensions = group(cx)
-        .child(
-            ui::field(
-                cx,
-                "history-f-show",
-                "Show only extensions",
-                f.show_extensions.clone(),
-            )
-            .placeholder(show_ph)
-            .on_change(|s: &mut App, _, v| set_filter(s, |f| f.show_extensions = v))
-            .build(cx)
-            .w(control_w(t, show_ph, false)),
-        )
-        .child(
-            ui::field(
-                cx,
-                "history-f-hide",
-                "Hide extensions",
-                f.hide_extensions.clone(),
-            )
-            .placeholder(hide_ph)
-            .on_change(|s: &mut App, _, v| set_filter(s, |f| f.hide_extensions = v))
-            .build(cx)
-            .w(control_w(t, hide_ph, false)),
-        )
-        .child(panel_chip(
-            cx,
-            "history-f-static",
-            "Hide static",
-            hide_static,
-            move |s, _| {
-                set_filter(s, |f| {
-                    f.hide_extensions = if hide_static {
-                        String::new()
-                    } else {
-                        STATIC_EXTENSIONS.to_string()
-                    }
-                });
-            },
-        ));
-    let search = group(cx)
-        .child(panel_chip(
-            cx,
-            "history-f-regex",
-            "Regex",
-            f.search_regex,
-            |s, _| {
-                set_filter(s, |f| f.search_regex = !f.search_regex);
-            },
-        ))
-        .child(panel_chip(
-            cx,
-            "history-f-case",
-            "Case-sensitive",
-            f.search_case_sensitive,
-            |s, _| set_filter(s, |f| f.search_case_sensitive = !f.search_case_sensitive),
-        ))
-        .child(panel_chip(
-            cx,
-            "history-f-negate",
-            "Negative match",
-            f.search_negate,
-            |s, _| {
-                set_filter(s, |f| f.search_negate = !f.search_negate);
-            },
-        ));
     let presets_label = "Saved filters…";
     let name = h.preset_name.trim();
-    let saved = group(cx)
+    group(cx)
         .child(
             ui::select("history-presets", presets_label)
                 .options(h.presets.iter().map(|p| p.name.clone()))
@@ -546,42 +355,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
                 .disabled(!h.presets.iter().any(|p| p.name == name))
                 .on_press(|s: &mut App, _| a::delete_preset(s))
                 .build(cx),
-        );
-    let active = !f.describe().is_empty() || !h.httpql_draft.is_empty();
-    let changed = h.filter_opened.as_ref().is_some_and(|o| o != f);
-    let bulk = group(cx)
-        .child(
-            ui::button(cx, "history-f-show-all", "Show all", Kind::Quiet)
-                .disabled(!active)
-                .on_press(|s: &mut App, _| a::reset_filter(s))
-                .build(cx),
         )
-        .child(
-            ui::button(cx, "history-f-hide-all", "Hide all", Kind::Quiet)
-                .disabled(f.hide_all_mime)
-                .on_press(|s: &mut App, _| set_filter(s, HistoryFilter::hide_all))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "history-f-revert", "Revert changes", Kind::Ghost)
-                .disabled(!changed)
-                .on_press(|s: &mut App, _| a::revert_filter(s))
-                .build(cx),
-        );
-    ui::popover_panel("history-filter-panel", FILTER_KEY, "Filter")
-        .width(FILTER_W)
-        .child(block(cx, "Show", show))
-        .child(block(cx, "Status and method", status))
-        .child(block(cx, "MIME type", mime))
-        .child(block(cx, "Tool", tools))
-        .child(block(cx, "Highlight", colors))
-        .child(block(cx, "Extensions", extensions))
-        .child(block(cx, "Search", search))
-        .child(block(cx, "HTTPQL", httpql_block(app, cx)))
-        .child(block(cx, "Saved filters", saved))
-        .child(bulk)
-        .on_close(|s: &mut App, _| set_panel(s, Panel::None, false))
-        .build(cx)
 }
 
 /// The Table settings panel: the grid's columns.
@@ -700,7 +474,7 @@ fn httpql_help(cx: &Cx) -> El<App> {
         .pad(tk.block)
         .radius(tk.radius.control)
         .fill(t.colors.raised)
-        .border(1.0, ui::color::hairline(t))
+        .shadow(t.shadows.high)
         .child(
             col()
                 .w_full()

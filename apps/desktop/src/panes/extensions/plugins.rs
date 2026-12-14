@@ -21,7 +21,7 @@ use penta_policy::{
     EntryKind, OutputCallback, SandboxBackend, SandboxProfile, ScopePolicy, StreamedOutcome,
     WorkspaceRoot, detect_sandbox_backend, proxy_only_enforced, run_sandboxed_command_streaming,
 };
-use weft::kit::{Banner, Dialog, Switch, SwitchSize, Tone};
+use weft::kit::{Banner, Dialog, SwitchSize, Tone};
 use weft::{Align, Builtin, Cursor, Cx, El, TextAlign, col, el, row, wrap_row};
 
 use crate::App;
@@ -1728,7 +1728,7 @@ fn view_action_form(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<Ap
             ParamKind::Bool => {
                 let on = matches!(draft, Some(Draft::Switch(true)));
                 let k = dkey.clone();
-                Switch::new(key.clone(), label.clone())
+                ui::switch(key.clone(), label.clone())
                     .on(on)
                     .size(SwitchSize::Small)
                     .hide_label()

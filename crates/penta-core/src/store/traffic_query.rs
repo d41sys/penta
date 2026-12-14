@@ -201,6 +201,8 @@ pub struct TrafficQueryFilter {
     pub ids: Option<Vec<i64>>,
     /// Only exchanges with an id greater than this (History live tail).
     pub after_id: Option<i64>,
+    /// Only exchanges with an id at most this (Logger's paused view: what was stored then).
+    pub up_to_id: Option<i64>,
     pub hide_without_response: bool,
     /// Hide exchanges answered 404 Not Found.
     pub hide_not_found: bool,
@@ -744,6 +746,10 @@ fn filter_sql(filter: &TrafficQueryFilter) -> (String, Vec<Value>) {
         clauses.push("t.id > ?".to_string());
         args.push(Value::Integer(after_id));
     }
+    if let Some(up_to_id) = filter.up_to_id {
+        clauses.push("t.id <= ?".to_string());
+        args.push(Value::Integer(up_to_id));
+    }
 
     if clauses.is_empty() {
         (String::new(), args)
@@ -1121,6 +1127,32 @@ mod tests {
         )?;
         assert_eq!(ids(&tail), vec![6, 5]);
         assert_eq!(tail.total, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn up_to_id_keeps_older_rows_with_the_other_filters_and_an_expression() -> Result<(), StoreError>
+    {
+        let store = seeded()?;
+        let frozen = query(
+            &store,
+            TrafficQueryFilter {
+                up_to_id: Some(4),
+                ..TrafficQueryFilter::default()
+            },
+        )?;
+        assert_eq!(ids(&frozen), vec![4, 3, 2, 1]);
+        assert_eq!(frozen.total, 4);
+        let filtered = query(
+            &store,
+            TrafficQueryFilter {
+                up_to_id: Some(4),
+                expression: Some("id >= 2".to_string()),
+                ..TrafficQueryFilter::default()
+            },
+        )?;
+        assert_eq!(ids(&filtered), vec![4, 3, 2]);
+        assert_eq!(filtered.total, 3);
         Ok(())
     }
 

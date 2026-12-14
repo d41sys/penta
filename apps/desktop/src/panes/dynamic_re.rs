@@ -1259,7 +1259,6 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::DynamicRe);
     let size = app.pane_size(cx, Pane::DynamicRe);
     let st = &app.dynamic_re;
@@ -1280,7 +1279,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     };
     let mut root = col().key("dynamic-re-root").w_full().h_full();
     if let Some(bar) = bar {
-        root = root.child(bar).child(ui::divider(t));
+        root = root.child(bar);
     }
     root.child(body)
 }
@@ -1738,7 +1737,6 @@ fn crash_body(app: &App, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(strip)
-        .child(ui::divider(t))
         .child(grid::Table::new(&ink, &FRAME_COLS).list(
             cx,
             "dynamic-re-crash-frames",
@@ -1842,7 +1840,6 @@ fn view_observer(app: &App, cx: &Cx, size: Size) -> El<App> {
                         ),
                     )),
             )
-            .child(ui::divider(t))
             .child(ui::code_editor(cx, "dynamic-re-observer-code", editor))
     } else {
         ui::empty_state(

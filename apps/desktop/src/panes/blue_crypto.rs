@@ -1812,7 +1812,11 @@ fn view_crypto_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                 st.timing_baseline_input.clone(),
             )
             .placeholder("Comma-separated readings")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.timing_baseline_input = v)
+            .on_change(|s: &mut App, a, v| {
+                s.blue_crypto.timing_baseline_input = v;
+                // Only an action reads the text: the view has nothing to redraw.
+                a.view_unchanged();
+            })
             .build(cx),
         ));
         options.push(option_row(
@@ -1826,10 +1830,13 @@ fn view_crypto_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                 st.timing_candidate_input.clone(),
             )
             .placeholder("Comma-separated readings")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.timing_candidate_input = v)
+            .on_change(|s: &mut App, a, v| {
+                s.blue_crypto.timing_candidate_input = v;
+                // Only an action reads the text: the view has nothing to redraw.
+                a.view_unchanged();
+            })
             .build(cx),
         ));
-        options.push(ui::divider(t));
     }
     options.push(ui::code_editor(cx, "blue-crypto-audit-editor", editor));
     let input = region("blue-crypto-audit-left", t, bar, options);
@@ -2380,7 +2387,6 @@ fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                         .build(cx),
                     ),
                 ),
-                ui::divider(t),
                 editor_region(
                     cx,
                     "blue-crypto-kev-input-code",
@@ -2994,8 +3000,7 @@ fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                             Tone::Neutral,
                         ),
                     ],
-                ))
-                .child(ui::divider(t));
+                ));
             match session.current_inject() {
                 Some(inject) => {
                     body = body
@@ -3076,7 +3081,7 @@ fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                         if selected {
                             line = line.fill(ui::color::selection(t));
                         }
-                        choices = choices.child(line).child(ui::divider(t));
+                        choices = choices.child(line);
                     }
                     body = body.child(choices).child(
                         col().w_full().shrink(0.0).pad_xy(tk.inset, tk.block).child(

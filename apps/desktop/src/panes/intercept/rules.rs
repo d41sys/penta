@@ -7,7 +7,7 @@ use penta_proxy::{
     InterceptPhase, InterceptRule, InterceptRuleAction, InterceptRuleScope, STATIC_FILE_EXTENSIONS,
     STATIC_FILES_RULE_ID, WsDirection,
 };
-use weft::kit::{Checkbox, Dialog, Switch, SwitchSize, Tone};
+use weft::kit::{Dialog, SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
 
 use super::table::{W, cell, control_w, data, empty, fit, head, row_of, words};
@@ -450,7 +450,7 @@ fn form(app: &App, cx: &Cx) -> El<App> {
         "intercept-rule-in-scope-field",
         "Scope",
         row().h(tk.control_h).align(Align::Center).child(
-            Checkbox::new("intercept-rule-in-scope", "Only in scope")
+            ui::checkbox("intercept-rule-in-scope", "Only in scope")
                 .state(d.only_in_scope)
                 .on_change(|s: &mut App, _, c| {
                     s.intercept.rule_form.draft.only_in_scope = c.is_on();
@@ -635,7 +635,7 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &InterceptRule, size: Size) 
         .map(|(i, (col, _, w))| {
             let inner = match col {
                 "num" => data(&ink, n.to_string(), c.text_muted),
-                "on" => Switch::new(format!("intercept-rule-{n}-on"), format!("Enable rule {n}"))
+                "on" => ui::switch(format!("intercept-rule-{n}-on"), format!("Enable rule {n}"))
                     .on(on)
                     .size(SwitchSize::Small)
                     .hide_label()
@@ -778,7 +778,6 @@ pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .gap(tk.block)
         .pad_xy(0.0, space::XS)
         .child(hold_options(app, cx))
-        .child(ui::divider(t))
         .child(form(app, cx))
         .child(table(app, cx, size));
     Dialog::new("intercept-rules-dialog", "Intercept rules")

@@ -12,7 +12,7 @@ use penta_proxy::session_rules::{
     save_session_rules,
 };
 use penta_proxy::{MAX_AUTH_MACRO_STEPS, TokenExtractor};
-use weft::kit::{MenuOption, Switch, SwitchSize, Tone};
+use weft::kit::{MenuOption, SwitchSize, Tone};
 use weft::{Act, Align, Builtin, Cx, El, col, el, row, wrap_row};
 
 use crate::App;
@@ -603,29 +603,27 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         ));
     }
 
-    root = root.child(toolbar(app, width, cx)).child(ui::divider(t));
+    root = root.child(toolbar(app, width, cx));
     if let Some(err) = &s.last_error {
-        root = root
-            .child(
-                row()
-                    .key("sessions-error")
-                    .w_full()
-                    .shrink(0.0)
-                    .pad_xy(tk.inset, space::SM)
-                    .child(
-                        ui::text::label(t, err.clone())
-                            .color(t.colors.danger)
-                            .tooltip(err.clone())
-                            .min_w(0.0),
-                    ),
-            )
-            .child(ui::divider(t));
+        root = root.child(
+            row()
+                .key("sessions-error")
+                .w_full()
+                .shrink(0.0)
+                .pad_xy(tk.inset, space::SM)
+                .child(
+                    ui::text::label(t, err.clone())
+                        .color(t.colors.danger)
+                        .tooltip(err.clone())
+                        .min_w(0.0),
+                ),
+        );
     }
 
     // Side by side when wide, the table over the editor otherwise; the divider resizes.
     // Less the error strip, when one shows.
     let error_h = if s.last_error.is_some() {
-        tk.row_h + 1.0
+        tk.row_h
     } else {
         0.0
     };
@@ -786,7 +784,7 @@ fn rules_table(app: &App, cx: &Cx, width: f32) -> El<App> {
         } else {
             rule.name.clone()
         };
-        let toggle = Switch::new(format!("sessions-rule-{idx}-on"), format!("Enable {name}"))
+        let toggle = ui::switch(format!("sessions-rule-{idx}-on"), format!("Enable {name}"))
             .size(SwitchSize::Small)
             .hide_label()
             .on(rule.enabled)
@@ -969,7 +967,7 @@ fn rule_editor(app: &App, size: Size, cx: &Cx) -> El<App> {
                     size,
                     "Enabled",
                     "A disabled rule is kept but not applied.",
-                    Switch::new("sessions-edit-enabled", "Enabled")
+                    ui::switch("sessions-edit-enabled", "Enabled")
                         .hide_label()
                         .on(rule.enabled)
                         .on_change(|app: &mut App, _, on| edit_selected(app, |r| r.enabled = on))
@@ -1069,24 +1067,19 @@ fn rule_editor(app: &App, size: Size, cx: &Cx) -> El<App> {
         action_rows,
     );
 
-    col()
-        .w_full()
-        .h_full()
-        .child(head)
-        .child(ui::divider(t))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "sessions-editor-scroll", ui::Surface::Island)
-                .child(
-                    col()
-                        .w_full()
-                        .pad_xy(tk.inset, space::XL)
-                        .child(form::sections("sessions-editor", [general, actions])),
-                ),
-        )
+    col().w_full().h_full().child(head).child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "sessions-editor-scroll", ui::Surface::Island)
+            .child(
+                col()
+                    .w_full()
+                    .pad_xy(tk.inset, space::XL)
+                    .child(form::sections("sessions-editor", [general, actions])),
+            ),
+    )
 }
 
 fn action_block(
@@ -1342,9 +1335,7 @@ fn action_block(
                     step_count,
                     size,
                 };
-                block = block
-                    .child(ui::divider(t))
-                    .child(login_step_block(app, step_ctx, step, cx));
+                block = block.child(login_step_block(app, step_ctx, step, cx));
             }
 
             let add_step_btn = ui::button(

@@ -35,7 +35,6 @@ const RECENT_MAX_H: f32 = 192.0;
 const LIST_H: f32 = 168.0;
 const ADD_PANEL_W: f32 = 420.0;
 const MODES: [&str; 3] = ["Words", "Lines", "Bytes"];
-const LAYOUTS: [&str; 2] = ["Unified", "Side by side"];
 
 /// How the text modes lay the diff out: one column of lines, or A beside B.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -742,7 +741,6 @@ pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let width = app.pane_width(cx, Pane::Comparer);
     let size = Size::of(width);
     let c = &app.comparer;
@@ -790,7 +788,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .child(toolbar(app, width, size, cx))
-        .child(ui::divider(t))
         .child(body)
 }
 
@@ -848,20 +845,6 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
         .tooltip("Remove item");
 
     let side = c.layout == LineLayout::SideBySide;
-    let layout_seg = ui::segmented("comparer-layout", "Layout", LAYOUTS)
-        .selected(Some(usize::from(side)))
-        .on_select(|s: &mut App, _, i| {
-            set_layout(
-                s,
-                if i == 1 {
-                    LineLayout::SideBySide
-                } else {
-                    LineLayout::Unified
-                },
-            );
-        })
-        .build(cx);
-
     let mut bar = ui::toolbar("comparer-toolbar", width);
     // Bytes has its own hex layout; the choice is for the text modes.
     if c.mode != DiffMode::Bytes {
@@ -916,23 +899,6 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
             |s, on| s.comparer.open = on.then_some(Open::Masks),
             masks_open.then(|| masks_panel(app, cx)),
         );
-        bar = bar.end(
-            Item::new(layout_seg, segments_w(&tk, &LAYOUTS)).fold(
-                2,
-                MenuOption::new("Side by side")
-                    .checked(side)
-                    .on_press(move |s: &mut App, _| {
-                        set_layout(
-                            s,
-                            if side {
-                                LineLayout::Unified
-                            } else {
-                                LineLayout::SideBySide
-                            },
-                        );
-                    }),
-            ),
-        );
     }
     bar.start(Item::new(mode_seg, mode_w))
         .start(Item::new(add_btn, button_w(&tk, "Add", true)))
@@ -945,6 +911,21 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
             ),
         )
         .end(Item::new(remove_btn, tk.control_h))
+        .more(
+            MenuOption::new("Side by side")
+                .checked(side)
+                .disabled(c.mode == DiffMode::Bytes)
+                .on_press(move |s: &mut App, _| {
+                    set_layout(
+                        s,
+                        if side {
+                            LineLayout::Unified
+                        } else {
+                            LineLayout::SideBySide
+                        },
+                    );
+                }),
+        )
         .more(
             MenuOption::new("Ignore whitespace")
                 .checked(c.ignore_whitespace)
@@ -1275,7 +1256,7 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .key("comparer-legend")
         .w_full()
         .shrink(0.0)
-        .h(tk.control_h + 2.0 * space::XS)
+        .h(grid::Ink::of(t).row_h)
         .pad_xy(tk.inset, 0.0)
         .gap(tk.block)
         .align(Align::Center)
@@ -1326,8 +1307,7 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .key("comparer-diff-area")
         .w_full()
         .h_full()
-        .child(legend)
-        .child(ui::divider(t));
+        .child(legend);
 
     if summary.coarse || summary.truncated {
         let mut msg = String::new();

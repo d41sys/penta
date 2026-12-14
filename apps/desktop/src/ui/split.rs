@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use weft::kit::Divider;
 use weft::motion::Motion;
 use weft::{Act, Adjust, Cursor, Cx, DragPhase, El, KeyEvent, Role, col, el, row};
 
@@ -332,17 +331,17 @@ impl Split {
             (false, false) => (3.0, 28.0),
         };
         let c = &t.colors;
-        let grip = el()
+        // No line at rest: the gutter parts the sides. The grip shows while the pointer or the
+        // keyboard focus is on the bar, and stays while it is dragged.
+        let mut grip = el()
             .size(gw, gh)
             .radius(t.radii.pill)
             .fill(if active { c.accent } else { c.line_strong })
             .hover_fill(c.text_muted)
             .animate(Motion::ease(t.motion.fast));
-        let line = if stacked {
-            Divider::horizontal().build(cx)
-        } else {
-            Divider::vertical().build(cx)
-        };
+        if !active {
+            grip = grip.show_on_hover();
+        }
         let bar = el()
             .key(divider_key)
             .role(Role::Splitter)
@@ -435,8 +434,7 @@ impl Split {
             .on_double_click_with(reset)
             .on_key_with(keys)
             .on_adjust_with(adjust)
-            .child(grip)
-            .child(el().absolute().w_full().h_full().center().child(line));
+            .child(grip);
 
         if stacked { col() } else { row() }
             .key(self.key)

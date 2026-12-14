@@ -18,7 +18,7 @@ use penta_proxy::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use weft::kit::{CodeEditor, MenuOption, Switch, SwitchSize, Tone};
+use weft::kit::{CodeEditor, MenuOption, SwitchSize, Tone};
 use weft::{Act, Align, Builtin, Cursor, Cx, El, TextAlign, col, el, row};
 
 use crate::App;
@@ -1752,7 +1752,7 @@ fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         let enabled_cell = match (&r.id, r.enabled) {
             (Installed::Check(id), Some(on)) => {
                 let id = id.clone();
-                Switch::new(
+                ui::switch(
                     format!("extensions-installed-on-{key_id}"),
                     format!("Enable {}", r.name),
                 )
@@ -1846,7 +1846,6 @@ fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .h(0.0)
         .w_full()
         .child(bar)
-        .child(ui::divider(t))
         .child(super::workflows::table_head(
             cx,
             "extensions-installed-head",
@@ -2301,7 +2300,6 @@ fn view_store(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .h(0.0)
         .w_full()
         .child(bar)
-        .child(ui::divider(t))
         .child(super::workflows::table_head(
             cx,
             "extensions-store-head",
@@ -2347,7 +2345,7 @@ fn store_install_row(app: &App, cx: &Cx, p: &super::tools::LoadedPlugin) -> El<A
     if !p.license.is_empty() {
         items.push(ui::tag(
             cx,
-            format!("{} · {}", p.license, class.label()),
+            format!("{}, {}", p.license, class.label()),
             license_tone(class),
         ));
     }
@@ -2578,20 +2576,16 @@ fn view_luau_scripts(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         ))
         .child(out_body);
 
-    let detail = col()
-        .key("extensions-scripts-right")
-        .child(bar)
-        .child(ui::divider(t))
-        .child(
-            split(app, "extensions-script-out-split", split_at.layout().second)
-                .axis(ui::Axis::Vertical)
-                .initial(0.65)
-                .build(cx, col().child(editor), output, |s| {
-                    s.extensions.splits.at("extensions-script-out-split")
-                })
-                .grow(1.0)
-                .h(0.0),
-        );
+    let detail = col().key("extensions-scripts-right").child(bar).child(
+        split(app, "extensions-script-out-split", split_at.layout().second)
+            .axis(ui::Axis::Vertical)
+            .initial(0.65)
+            .build(cx, col().child(editor), output, |s| {
+                s.extensions.splits.at("extensions-script-out-split")
+            })
+            .grow(1.0)
+            .h(0.0),
+    );
 
     col()
         .key("extensions-luau-tab")
@@ -2757,7 +2751,7 @@ fn view_yaml_templates(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
             ),
         )
         .end(Item::new(
-            Switch::new("extensions-tpl-enabled", on_l)
+            ui::switch("extensions-tpl-enabled", on_l)
                 .on(st.yaml_enabled)
                 .on_change(|app: &mut App, _, v| app.extensions.yaml_enabled = v)
                 .build(cx),
@@ -2804,9 +2798,7 @@ fn view_yaml_templates(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
     let detail = col()
         .key("extensions-tpl-right")
         .child(bar)
-        .child(ui::divider(t))
         .child(validation)
-        .child(ui::divider(t))
         .child(col().w_full().grow(1.0).h(0.0).child(editor));
 
     col()
@@ -3101,7 +3093,6 @@ fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
             summary,
             t.colors.text_muted,
         ))
-        .child(ui::divider(t))
         .child(super::workflows::table_head(
             cx,
             "extensions-runs-head",
@@ -3238,7 +3229,6 @@ fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                 t.colors.warning
             },
         ))
-        .child(ui::divider(t))
         .child(
             col().w_full().grow(1.0).h(0.0).child(ui::code_editor(
                 cx,
@@ -3543,9 +3533,7 @@ fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .h(0.0)
         .w_full()
         .child(bar)
-        .child(ui::divider(t))
         .child(editors)
-        .child(ui::divider(t))
         .child(
             col()
                 .w_full()

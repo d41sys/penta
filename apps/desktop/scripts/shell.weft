@@ -96,11 +96,13 @@ expect shell-island-history w > 300
 expect shell-island-repeater w > 300
 
 # Focus follows a press.
-press shell-island-repeater
+press-at 1130 60
+move -1 -1
 tick 100
 settle
 expect shell-tab-1 label = Repeater
-press shell-island-history
+press-at 550 60
+move -1 -1
 tick 100
 settle
 expect shell-tab-1 label = HTTP History
@@ -224,7 +226,15 @@ tick 100
 settle
 expect shell-palette:search w > 100
 expect shell-palette-group-panes w > 0
+# The list builds the rows in sight: the last group is there once it is scrolled to.
+scroll-to-end shell-palette-list
+tick 100
+settle
 expect shell-palette-group-settings w > 0
+scroll shell-palette-list -100000
+tick 100
+settle
+expect shell-palette-group-panes w > 0
 key ArrowRight
 tick 100
 settle
@@ -263,8 +273,48 @@ settle
 snapshot shell-split-dark
 dark off
 
+# A click focuses its pane without any movement: the button goes down and up at one point. A
+# click on a control in a pane that is not focused focuses the pane and works the control.
+down 1130 60
+up 1130 60
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Repeater
+down 656 106
+up 656 106
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Intercept
+expect intercept-rules-dialog w > 100
+key Escape
+tick 100
+settle
+expect-missing intercept-rules-dialog
+down 939 147
+up 939 147
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Repeater
+expect repeater-target:input focused = true
+down 407 61
+up 407 61
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Match and replace
+down 135 61
+up 135 61
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Intercept
+
 # Cmd+W closes the focused pane.
-press shell-island-repeater
+press-at 1130 60
+move -1 -1
 tick 100
 key w cmd
 tick 100

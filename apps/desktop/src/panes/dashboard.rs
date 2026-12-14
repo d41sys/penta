@@ -19,6 +19,7 @@ use weft::{Act, Align, Builtin, Color, Cursor, Cx, El, Family, Role, TextAlign, 
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
+use crate::panes::refresh::{Due, Refresh};
 use crate::ui::{
     self, FadeScroll, Item, Kind, Size, Tokens, color, form, grid, space, text as role, text_w,
 };
@@ -88,6 +89,7 @@ pub struct State {
     loading: bool,
     load_error: Option<String>,
     pending_reload: bool,
+    pub(crate) refresh: Refresh,
 }
 
 impl Default for State {
@@ -130,6 +132,7 @@ impl Default for State {
             loading: false,
             load_error: None,
             pending_reload: false,
+            refresh: Refresh::default(),
         }
     }
 }
@@ -146,6 +149,8 @@ impl State {
 pub fn opened(app: &mut App, _act: &mut Act) {
     if !app.dashboard.loaded && !app.dashboard.loading {
         refresh(app);
+    } else if app.dashboard.refresh.opened() {
+        read_again(app);
     }
 }
 
@@ -174,13 +179,29 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
 
 /// Read the numbers again once the dashboard has been opened, after the load in flight if there
 /// is one.
+/// What an event that outdates the numbers does: read it again at once, a little later, or when
+/// it is next on screen (`panes::refresh`).
 pub fn on_lag(app: &mut App) {
-    let d = &mut app.dashboard;
-    if !d.loaded {
+    if !app.dashboard.loaded {
         return;
     }
-    if d.loading {
-        d.pending_reload = true;
+    match app
+        .dashboard
+        .refresh
+        .outdated(app.pane_visible(Pane::Dashboard))
+    {
+        Due::Now => read_again(app),
+        Due::Later(wait) => app.spawn(
+            async move { tokio::time::sleep(wait).await },
+            |app, _, ()| read_again(app),
+        ),
+        Due::Never => {}
+    }
+}
+
+fn read_again(app: &mut App) {
+    if app.dashboard.loading {
+        app.dashboard.pending_reload = true;
     } else {
         refresh(app);
     }
@@ -192,6 +213,7 @@ pub fn refresh(app: &mut App) {
     };
     app.dashboard.loading = true;
     app.dashboard.pending_reload = false;
+    app.dashboard.refresh.started();
     app.spawn(host.dashboard_load(), |app, _, result| {
         app.dashboard.loading = false;
         app.dashboard.loaded = true;
@@ -214,7 +236,8 @@ pub fn refresh(app: &mut App) {
             Err(e) => app.dashboard.load_error = Some(e),
         }
         if app.dashboard.pending_reload {
-            refresh(app);
+            app.dashboard.pending_reload = false;
+            on_lag(app);
         }
     });
 }
@@ -973,14 +996,11 @@ fn overview_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "dashboard-overview-scroll", ui::Surface::Island)
+        .gap(space::LG)
         .child(stat_rows)
-        .child(ui::divider(t))
         .child(severity)
-        .child(ui::divider(t))
         .child(remediation)
-        .child(ui::divider(t))
         .child(llm)
-        .child(ui::divider(t))
         .child(audits)
 }
 
@@ -1406,7 +1426,6 @@ fn logs_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(toolbar)
-        .child(ui::divider(t))
         .child(content)
 }
 
@@ -1492,7 +1511,7 @@ fn log_detail(app: &App, cx: &Cx, entry: &LogEntry) -> El<App> {
                 .children(facts),
         );
     if let Some(text) = body {
-        out = out.child(ui::divider(t)).child(
+        out = out.child(
             col().w_full().pad_xy(tk.inset, tk.block).child(
                 ui::code_view("dashboard-log-body", text.clone(), ui::text_version(&text))
                     .max_height(320.0)

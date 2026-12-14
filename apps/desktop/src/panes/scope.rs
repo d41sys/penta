@@ -12,7 +12,7 @@ use std::sync::Arc;
 use penta_core::{Actor, EventKind, WorkspaceEvent, WorkspaceStore};
 use penta_policy::{ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
 use serde::{Deserialize, Serialize};
-use weft::kit::{Checkbox, Switch, Tone};
+use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, col, row, wrap_row};
 
 use crate::App;
@@ -624,7 +624,7 @@ pub fn hosts_field(app: &App, cx: &Cx, key: &str, deny: bool) -> El<App> {
 
 /// The allow-loopback switch, keyed `key`.
 pub fn loopback_switch(app: &App, cx: &Cx, key: &str) -> El<App> {
-    Switch::new(key, "Allow loopback target")
+    ui::switch(key, "Allow loopback target")
         .hide_label()
         .on(app.target_scope.loopback)
         .on_change(|s: &mut App, _, on| s.target_scope.loopback = on)
@@ -634,7 +634,7 @@ pub fn loopback_switch(app: &App, cx: &Cx, key: &str) -> El<App> {
 /// The record-out-of-scope switch, keyed `key`; it saves as it flips.
 pub fn record_switch(app: &App, cx: &Cx, key: &str) -> El<App> {
     let record = app.target_scope.record;
-    Switch::new(key, "Record out-of-scope traffic")
+    ui::switch(key, "Record out-of-scope traffic")
         .hide_label()
         .on(record == Some(true))
         .disabled(record.is_none())
@@ -914,7 +914,7 @@ fn rule_editor(app: &App, cx: &Cx, at: usize) -> Option<El<App>> {
         .on_change(|app: &mut App, _, v| edit_rule(app, |r| r.host = v))
         .build(cx)
         .w(PATTERN_W);
-    let regex = Checkbox::new("scope-rule-regex", "Host is a regex")
+    let regex = ui::checkbox("scope-rule-regex", "Host is a regex")
         .state(rule.host_regex)
         .on_change(|app: &mut App, _, c| edit_rule(app, |r| r.host_regex = c.is_on()))
         .build(cx);
@@ -937,7 +937,7 @@ fn rule_editor(app: &App, cx: &Cx, at: usize) -> Option<El<App>> {
         .on_change(|app: &mut App, _, v| edit_rule(app, |r| r.path = v))
         .build(cx)
         .w(PATTERN_W);
-    let enabled = Switch::new("scope-rule-enabled", "Enabled")
+    let enabled = ui::switch("scope-rule-enabled", "Enabled")
         .on(rule.enabled)
         .on_change(|app: &mut App, _, on| edit_rule(app, |r| r.enabled = on))
         .build(cx);

@@ -22,7 +22,10 @@ use penta_core::{
 use penta_lab::RunningLab;
 use penta_policy::{EgressPacer, ScopePolicy, ScopeRule};
 use penta_proxy::oast_dns::RunningDnsCatcher;
-use penta_proxy::replay::{RedirectChain, RedirectMode, ReplayInput, replay_following_redirects};
+use penta_proxy::oast_smtp::RunningSmtpCatcher;
+use penta_proxy::replay::{
+    ConnectionSlot, RedirectChain, RedirectMode, ReplayInput, replay_following_redirects,
+};
 use penta_proxy::{
     AttackControl, InterceptController, InterceptRule, ListenerRouting, ProxyConfig,
     ProxyPipelineControls, ProxyStartOptions, ReplayOptions, ReplayRequest, RunningOastCatcher,
@@ -40,12 +43,6 @@ const LISTENER_KV: &str = "proxy_listener_json";
 const INTERCEPT_RULES_FILE: &str = "intercept-rules.json";
 const CA_NAME: &str = "penta-desktop";
 const MAX_REDIRECT_HOPS: usize = 10;
-
-/// A live native PTY session and its bounded scrollback buffer.
-pub struct PtyEntry {
-    pub session: PtySession,
-    pub scrollback: Arc<StdMutex<Vec<u8>>>,
-}
 
 /// Summary of a role sealed inside the workspace credential vault.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -75,11 +72,12 @@ pub struct Host {
     pub(crate) active_socks5: Arc<Mutex<Option<RunningSocks5Proxy>>>,
     pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
     pub(crate) active_oast_dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
+    pub(crate) active_oast_smtp: Arc<Mutex<Option<RunningSmtpCatcher>>>,
     pub(crate) session_jar: SessionJarStore,
     pub(crate) ws_sessions: Arc<StdMutex<HashMap<i64, Arc<WsRepeaterSession>>>>,
     pub(crate) sequencer_stops: Arc<StdMutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub(crate) intruder_controls: Arc<StdMutex<HashMap<u64, Arc<AttackControl>>>>,
-    pub(crate) pty_sessions: Arc<Mutex<BTreeMap<String, PtyEntry>>>,
+    pub(crate) pty_sessions: Arc<Mutex<BTreeMap<String, PtySession>>>,
     pub(crate) authz_live: Arc<AtomicBool>,
     /// This workspace's scan tasks: another workspace never lists or controls them.
     pub(crate) scan_tasks: Arc<crate::panes::scans::ScanRegistry>,
@@ -201,6 +199,7 @@ impl Host {
             active_socks5: Arc::new(Mutex::new(None)),
             active_oast: Arc::new(Mutex::new(None)),
             active_oast_dns: Arc::new(Mutex::new(None)),
+            active_oast_smtp: Arc::new(Mutex::new(None)),
             session_jar,
             ws_sessions: Arc::new(StdMutex::new(HashMap::new())),
             sequencer_stops: Arc::new(StdMutex::new(HashMap::new())),
@@ -553,6 +552,7 @@ impl Host {
                     bus: Some(&bus),
                     http2: settings.http2,
                     redirect_cookies: settings.redirect_cookies,
+                    connection: settings.connection.as_deref(),
                     ..ReplayOptions::default()
                 },
                 settings.redirect,
@@ -565,12 +565,14 @@ impl Host {
 }
 
 /// How [`Host::replay`] sends: which redirects it follows, whether cookies set on the way are
-/// sent on, and whether it offers HTTP/2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// sent on, whether it offers HTTP/2, and the Repeater tab's connection slot when the tab
+/// reuses its connection.
+#[derive(Debug, Clone)]
 pub struct SendSettings {
     pub redirect: RedirectMode,
     pub redirect_cookies: bool,
     pub http2: bool,
+    pub connection: Option<Arc<ConnectionSlot>>,
 }
 
 impl Default for SendSettings {
@@ -579,6 +581,7 @@ impl Default for SendSettings {
             redirect: RedirectMode::Never,
             redirect_cookies: true,
             http2: false,
+            connection: None,
         }
     }
 }

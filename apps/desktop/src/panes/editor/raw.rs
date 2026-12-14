@@ -2,8 +2,39 @@
 //! query, cookies, body parameters) and put back together, keeping everything it did not touch
 //! byte for byte: the line endings, the header order and case, the other parameters' encoding.
 //! Whenever the body changes, `Content-Length` follows it.
+//!
+//! An Inspector edit (set, add or remove a row) writes what a person would type in the raw
+//! view: query and form text URL-encoded, a cookie in cookie syntax, a header as one line. An
+//! edit that would break that syntax (a line break in a header, a `;` in a cookie value) is
+//! refused with the reason ([`Edit`]) rather than changed behind the person's back.
 
 use super::convert::{url_decode, url_encode};
+
+/// Why an Inspector edit was not made, in words for the person who typed it.
+pub type Refused = &'static str;
+
+/// An Inspector edit: the rewritten message, or why it was refused.
+pub type Edit = Result<Raw, Refused>;
+
+pub const LINE_BREAK: Refused =
+    "Not changed: a line break would start a new header line. Type the value on one line.";
+pub const HEADER_NAME: Refused =
+    "Not changed: a header name cannot contain a colon, a space or a line break.";
+pub const COOKIE_NAME: Refused =
+    "Not changed: a cookie name cannot contain =, ;, a comma, a space or a line break.";
+pub const COOKIE_VALUE: Refused = "Not changed: a semicolon would start another cookie. Add it as its own row, or write it as %3B.";
+pub const NO_NAME: Refused = "Not added: type a name for the new row first.";
+pub const PART_NAME: Refused = "Not changed: a part name cannot contain a quote or a line break.";
+pub const PART_BOUNDARY: Refused = "Not changed: the value contains the multipart boundary, which would end the part. Change it in the raw view.";
+pub const FILE_PART: Refused = "Not changed: a file part's content is edited in the raw view.";
+pub const NO_CLOSE: Refused =
+    "Not added: the multipart body has no closing boundary. Fix the body in the raw view first.";
+pub const NOT_OBJECT: Refused = "Not added: the body is not a JSON object.";
+pub const NO_PARAMS: Refused = "Not added: the body has no parameter format. Set a Content-Type for a form, JSON or multipart body first.";
+
+fn has_line_break(text: &str) -> bool {
+    text.contains(['\r', '\n'])
+}
 
 /// A message split at its first blank line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +176,10 @@ impl Raw {
             .retain(|l| !header_field(l).is_some_and(|(n, _)| n.eq_ignore_ascii_case(name)));
     }
 
+    fn is_cookie_line(line: &str) -> bool {
+        header_field(line).is_some_and(|(n, _)| n.eq_ignore_ascii_case("cookie"))
+    }
+
     /// Rewrite header `index`'s name or value; the other half of the line stays as written.
     fn set_header_at(&mut self, index: usize, which: Field, text: &str) {
         let Some(i) = self.line_of(index) else { return };
@@ -181,36 +216,87 @@ impl Raw {
     }
 }
 
-/// One `name=value` pair of a query or a form, as written.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pair {
-    pub name: String,
-    pub value: String,
+/// One non-empty `name=value` segment of a query or a form, as written: its span in the text
+/// and where its `=` is (a segment may have none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seg {
+    start: usize,
+    end: usize,
+    eq: Option<usize>,
 }
 
-/// `a=1&b=2` split into pairs as written (no decoding); empty segments are skipped.
-pub fn pairs(text: &str) -> Vec<Pair> {
-    text.split('&')
-        .filter(|s| !s.is_empty())
-        .map(|s| match s.split_once('=') {
-            Some((n, v)) => Pair {
-                name: n.to_string(),
-                value: v.to_string(),
-            },
-            None => Pair {
-                name: s.to_string(),
-                value: String::new(),
-            },
-        })
+impl Seg {
+    fn name(self, text: &str) -> &str {
+        &text[self.start..self.eq.unwrap_or(self.end)]
+    }
+
+    fn value(self, text: &str) -> &str {
+        self.eq.map_or("", |e| &text[e + 1..self.end])
+    }
+}
+
+/// `a=1&b=2` split at `&`; empty segments are skipped.
+fn segs(text: &str) -> Vec<Seg> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for part in text.split('&') {
+        let end = start + part.len();
+        if !part.is_empty() {
+            out.push(Seg {
+                start,
+                end,
+                eq: part.find('=').map(|e| start + e),
+            });
+        }
+        start = end + 1;
+    }
+    out
+}
+
+/// The segments' names and values, decoded for reading.
+fn decoded_segs(text: &str) -> Vec<(String, String)> {
+    segs(text)
+        .into_iter()
+        .map(|s| (form_decode(s.name(text)), form_decode(s.value(text))))
         .collect()
 }
 
-pub fn join_pairs(pairs: &[Pair]) -> String {
-    pairs
-        .iter()
-        .map(|p| format!("{}={}", p.name, p.value))
-        .collect::<Vec<_>>()
-        .join("&")
+/// `text` with segment `index`'s name or value replaced by `with` (already encoded); a
+/// segment written without `=` gains one for its value. The other segments stay as written.
+fn set_seg(text: &str, index: usize, field: Field, with: &str) -> String {
+    let Some(s) = segs(text).get(index).copied() else {
+        return text.to_string();
+    };
+    match (field, s.eq) {
+        (Field::Name, eq) => splice(text, (s.start, eq.unwrap_or(s.end)), with),
+        (Field::Value, Some(eq)) => splice(text, (eq + 1, s.end), with),
+        (Field::Value, None) => splice(text, (s.end, s.end), &format!("={with}")),
+    }
+}
+
+/// `text` with `name=value` (already encoded) added last.
+fn add_seg(text: &str, name: &str, value: &str) -> String {
+    let sep = if text.is_empty() || text.ends_with('&') {
+        ""
+    } else {
+        "&"
+    };
+    format!("{text}{sep}{name}={value}")
+}
+
+/// `text` without segment `index` and one `&` beside it.
+fn remove_seg(text: &str, index: usize) -> String {
+    let Some(s) = segs(text).get(index).copied() else {
+        return text.to_string();
+    };
+    let span = if text[s.end..].starts_with('&') {
+        (s.start, s.end + 1)
+    } else if s.start > 0 {
+        (s.start - 1, s.end)
+    } else {
+        (s.start, s.end)
+    };
+    splice(text, span, "")
 }
 
 /// A query or form value as a person reads it: `+` is a space, `%XX` decoded; as written when
@@ -242,89 +328,233 @@ pub enum Field {
 /// The query parameters of a request, decoded for reading.
 pub fn query_params(raw: &Raw) -> Vec<(String, String)> {
     let (_, target, _) = raw.request_line();
-    split_target(target)
-        .1
-        .map(pairs)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| (form_decode(&p.name), form_decode(&p.value)))
-        .collect()
+    split_target(target).1.map(decoded_segs).unwrap_or_default()
 }
 
-/// The request with query parameter `index`'s name or value replaced by `text` (encoded).
-pub fn set_query_param(raw: &Raw, index: usize, field: Field, text: &str) -> Raw {
+/// The request with its query rewritten by `edit`; a query left empty drops its `?`.
+fn with_query(raw: &Raw, edit: impl FnOnce(&str) -> String) -> Raw {
     let mut out = raw.clone();
     let (method, target, version) = raw.request_line();
     let (path, query) = split_target(target);
-    let mut list = query.map(pairs).unwrap_or_default();
-    if let Some(p) = list.get_mut(index) {
-        match field {
-            Field::Name => p.name = form_encode(text),
-            Field::Value => p.value = form_encode(text),
+    let query = edit(query.unwrap_or_default());
+    let target = if query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{query}")
+    };
+    out.set_request_line(method, &target, version);
+    out
+}
+
+/// The request with query parameter `index`'s name or value replaced by `text` (encoded).
+pub fn set_query_param(raw: &Raw, index: usize, field: Field, text: &str) -> Edit {
+    Ok(with_query(raw, |q| {
+        set_seg(q, index, field, &form_encode(text))
+    }))
+}
+
+/// The request with `name=value` (encoded) added as its last query parameter.
+pub fn add_query_param(raw: &Raw, name: &str, value: &str) -> Edit {
+    Ok(with_query(raw, |q| {
+        add_seg(q, &form_encode(name), &form_encode(value))
+    }))
+}
+
+/// The request without query parameter `index`.
+pub fn remove_query_param(raw: &Raw, index: usize) -> Raw {
+    with_query(raw, |q| remove_seg(q, index))
+}
+
+/// One cookie of a Cookie header: the head line it is on and, in that line, the spans of its
+/// name and of its value (when it has `=`), trimmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Crumb {
+    line: usize,
+    name: (usize, usize),
+    value: Option<(usize, usize)>,
+}
+
+impl Crumb {
+    /// The span of the whole `name=value`.
+    fn entry(self) -> (usize, usize) {
+        (self.name.0, self.value.map_or(self.name.1, |v| v.1))
+    }
+}
+
+fn trim_span(text: &str, (s, e): (usize, usize)) -> (usize, usize) {
+    let t = &text[s..e];
+    let from = s + (t.len() - t.trim_start().len());
+    (from, (s + t.trim_end().len()).max(from))
+}
+
+/// The cookies of every Cookie header line, in order.
+fn crumbs(raw: &Raw) -> Vec<Crumb> {
+    let mut out = Vec::new();
+    for (li, line) in raw.lines.iter().enumerate() {
+        if !Raw::is_cookie_line(line) {
+            continue;
+        }
+        let Some(colon) = line.find(':') else {
+            continue;
+        };
+        let mut at = colon + 1;
+        for part in line[colon + 1..].split(';') {
+            let end = at + part.len();
+            let (s, e) = trim_span(line, (at, end));
+            if s < e {
+                out.push(match line[s..e].find('=') {
+                    Some(q) => Crumb {
+                        line: li,
+                        name: trim_span(line, (s, s + q)),
+                        value: Some(trim_span(line, (s + q + 1, e))),
+                    },
+                    None => Crumb {
+                        line: li,
+                        name: (s, e),
+                        value: None,
+                    },
+                });
+            }
+            at = end + 1;
         }
     }
-    let target = format!("{path}?{}", join_pairs(&list));
-    out.set_request_line(method, &target, version);
     out
 }
 
 /// The `name=value` pairs of the Cookie header(s), as written.
 pub fn cookies(raw: &Raw) -> Vec<(String, String)> {
-    raw.headers()
+    crumbs(raw)
         .into_iter()
-        .filter(|(n, _)| n.eq_ignore_ascii_case("cookie"))
-        .flat_map(|(_, v)| v.split(';'))
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(|c| match c.split_once('=') {
-            Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
-            None => (c.to_string(), String::new()),
+        .map(|c| {
+            let line = &raw.lines[c.line];
+            let value = c.value.map_or("", |v| &line[v.0..v.1]);
+            (line[c.name.0..c.name.1].to_string(), value.to_string())
         })
         .collect()
 }
 
-/// The request with cookie `index` changed; the cookies are written back as one header.
-pub fn set_cookie(raw: &Raw, index: usize, field: Field, text: &str) -> Raw {
-    let mut list = cookies(raw);
-    if let Some((n, v)) = list.get_mut(index) {
-        // A cookie value or name cannot hold `;` or a line break: they would start another.
-        let clean: String = text
-            .chars()
-            .filter(|c| !matches!(c, ';' | '\r' | '\n'))
-            .collect();
-        match field {
-            Field::Name => *n = clean.replace('=', ""),
-            Field::Value => *v = clean,
-        }
+/// Whether `text` can be written as a cookie's name or value.
+fn cookie_text(field: Field, text: &str) -> Result<(), Refused> {
+    match field {
+        Field::Name if text.contains(['=', ';', ',', ' ', '\t', '\r', '\n']) => Err(COOKIE_NAME),
+        Field::Value if has_line_break(text) => Err(LINE_BREAK),
+        Field::Value if text.contains(';') => Err(COOKIE_VALUE),
+        _ => Ok(()),
     }
+}
+
+/// The request with cookie `index`'s name or value replaced: only that cookie's text changes.
+pub fn set_cookie(raw: &Raw, index: usize, field: Field, text: &str) -> Edit {
+    cookie_text(field, text)?;
     let mut out = raw.clone();
-    let joined = list
-        .iter()
-        .map(|(n, v)| format!("{n}={v}"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    let is_cookie =
-        |l: &String| header_field(l).is_some_and(|(n, _)| n.eq_ignore_ascii_case("cookie"));
-    let first = out.lines.iter().position(is_cookie);
-    out.lines.retain(|l| !is_cookie(l));
-    let at = first.unwrap_or(out.lines.len()).min(out.lines.len());
-    out.lines.insert(at, format!("Cookie: {joined}"));
+    let Some(c) = crumbs(raw).get(index).copied() else {
+        return Ok(out);
+    };
+    let line = &raw.lines[c.line];
+    out.lines[c.line] = match (field, c.value) {
+        (Field::Name, _) => splice(line, c.name, text),
+        (Field::Value, Some(v)) => splice(line, v, text),
+        (Field::Value, None) => splice(line, (c.name.1, c.name.1), &format!("={text}")),
+    };
+    Ok(out)
+}
+
+/// The request with cookie `name=value` added last, to the last Cookie header (one is added
+/// when there is none).
+pub fn add_cookie(raw: &Raw, name: &str, value: &str) -> Edit {
+    if name.is_empty() {
+        return Err(NO_NAME);
+    }
+    cookie_text(Field::Name, name)?;
+    cookie_text(Field::Value, value)?;
+    let mut out = raw.clone();
+    let last = raw.lines.iter().rposition(|l| Raw::is_cookie_line(l));
+    match last.and_then(|li| Some((li, raw.lines[li].find(':')?))) {
+        Some((li, colon)) => {
+            let line = &raw.lines[li];
+            out.lines[li] = if line[colon + 1..].trim().is_empty() {
+                format!("{}: {name}={value}", &line[..colon])
+            } else {
+                let base = line.trim_end();
+                let sep = if base.ends_with(';') { " " } else { "; " };
+                format!("{base}{sep}{name}={value}")
+            };
+        }
+        None => out.lines.push(format!("Cookie: {name}={value}")),
+    }
+    Ok(out)
+}
+
+/// The request without cookie `index` and the `;` beside it; a Cookie header left empty is
+/// removed.
+pub fn remove_cookie(raw: &Raw, index: usize) -> Raw {
+    let mut out = raw.clone();
+    let Some(c) = crumbs(raw).get(index).copied() else {
+        return out;
+    };
+    let line = &raw.lines[c.line];
+    let (s, e) = c.entry();
+    let rest = &line[e..];
+    let after = rest.trim_start();
+    let span = if after.starts_with(';') {
+        let semi = e + (rest.len() - after.len());
+        let next = &line[semi + 1..];
+        (s, semi + 1 + (next.len() - next.trim_start().len()))
+    } else {
+        match line[..s].trim_end().strip_suffix(';') {
+            Some(before) => (before.len(), e),
+            None => (s, e),
+        }
+    };
+    let left = splice(line, span, "");
+    let empty = left
+        .split_once(':')
+        .is_none_or(|(_, v)| v.trim_matches([';', ' ', '\t']).is_empty());
+    if empty {
+        out.lines.remove(c.line);
+    } else {
+        out.lines[c.line] = left;
+    }
     out
 }
 
-/// A header name or value as typed, without the line breaks that would start another header.
-fn header_text(text: &str) -> String {
-    text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect()
+/// Whether `text` can be written as a header's name or value.
+fn header_text(field: Field, text: &str) -> Result<(), Refused> {
+    match field {
+        Field::Name if text.is_empty() => Err(NO_NAME),
+        Field::Name if text.contains([':', ' ', '\t', '\r', '\n']) => Err(HEADER_NAME),
+        Field::Value if has_line_break(text) => Err(LINE_BREAK),
+        _ => Ok(()),
+    }
 }
 
 /// The message with header `index`'s name or value replaced: only that line changes.
-pub fn set_header(raw: &Raw, index: usize, which: Field, text: &str) -> Raw {
+pub fn set_header(raw: &Raw, index: usize, which: Field, text: &str) -> Edit {
+    header_text(which, text)?;
     let mut out = raw.clone();
-    let text = match which {
-        Field::Name => header_text(text).replace(':', ""),
-        Field::Value => header_text(text),
-    };
-    out.set_header_at(index, which, &text);
+    out.set_header_at(index, which, text);
+    Ok(out)
+}
+
+/// The message with header `name: value` added as the last head line.
+pub fn add_header(raw: &Raw, name: &str, value: &str) -> Edit {
+    header_text(Field::Name, name)?;
+    header_text(Field::Value, value)?;
+    let mut out = raw.clone();
+    out.lines.push(format!("{name}: {value}"));
+    Ok(out)
+}
+
+/// The message without header `index`'s line (and the folded lines that continue it).
+pub fn remove_header(raw: &Raw, index: usize) -> Raw {
+    let mut out = raw.clone();
+    if let Some(at) = raw.line_of(index) {
+        let folded = raw.lines[at + 1..]
+            .iter()
+            .take_while(|l| l.starts_with([' ', '\t']))
+            .count();
+        out.lines.drain(at..=at + folded);
+    }
     out
 }
 
@@ -522,12 +752,13 @@ fn json_unquote(raw: &str) -> String {
 
 // ---- Multipart ---------------------------------------------------------------------------
 
-/// One part of a multipart body: the span of its `name` value in the body, of its content, and
-/// whether it is a file.
+/// One part of a multipart body: the span of its `name` value in the body, of its content, of
+/// the whole part (its delimiter line up to the next delimiter), and whether it is a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Part {
     name: (usize, usize),
     content: (usize, usize),
+    whole: (usize, usize),
     file: bool,
 }
 
@@ -565,6 +796,7 @@ fn parts(body: &str, boundary: &str) -> Vec<Part> {
                     out.push(Part {
                         name: (ns, ns + ne_rel),
                         content: (content_start, content_end.max(content_start)),
+                        whole: (at - delim.len(), next),
                         file: lower.contains("filename="),
                     });
                 }
@@ -583,11 +815,11 @@ fn parts(body: &str, boundary: &str) -> Vec<Part> {
 /// not shown).
 pub fn body_params(raw: &Raw) -> Vec<BodyParam> {
     match body_kind(raw) {
-        Some(BodyKind::Form) => pairs(&raw.body)
+        Some(BodyKind::Form) => decoded_segs(&raw.body)
             .into_iter()
-            .map(|p| BodyParam {
-                name: form_decode(&p.name),
-                value: form_decode(&p.value),
+            .map(|(name, value)| BodyParam {
+                name,
+                value,
                 editable_value: true,
             })
             .collect(),
@@ -643,20 +875,39 @@ fn splice(body: &str, span: (usize, usize), with: &str) -> String {
     out
 }
 
+/// A multipart part name as written in `name="…"`: refused with a quote or a line break.
+fn part_name(text: &str) -> Result<(), Refused> {
+    if text.contains(['"', '\r', '\n']) {
+        return Err(PART_NAME);
+    }
+    Ok(())
+}
+
+/// A multipart part's text content: refused when it holds the boundary's delimiter.
+fn part_value(text: &str, boundary: &str) -> Result<(), Refused> {
+    if text.contains(&format!("--{boundary}")) {
+        return Err(PART_BOUNDARY);
+    }
+    Ok(())
+}
+
+/// A value added to a JSON object: as typed when it reads as JSON (a number, `true`, an
+/// object, a quoted string), else as a JSON string.
+fn json_value(text: &str) -> String {
+    if serde_json::from_str::<serde_json::Value>(text).is_ok() {
+        text.trim().to_string()
+    } else {
+        json_string(text)
+    }
+}
+
 /// The request with body parameter `index`'s name or value replaced by `text`, written as the
 /// body's kind writes it (form-encoded, a JSON string or a raw JSON value, a multipart name).
-pub fn set_body_param(raw: &Raw, index: usize, field: Field, text: &str) -> Raw {
+pub fn set_body_param(raw: &Raw, index: usize, field: Field, text: &str) -> Edit {
     let mut out = raw.clone();
     match body_kind(raw) {
         Some(BodyKind::Form) => {
-            let mut list = pairs(&raw.body);
-            if let Some(p) = list.get_mut(index) {
-                match field {
-                    Field::Name => p.name = form_encode(text),
-                    Field::Value => p.value = form_encode(text),
-                }
-            }
-            out.body = join_pairs(&list);
+            out.body = set_seg(&raw.body, index, field, &form_encode(text));
         }
         Some(BodyKind::Json) => {
             if let Some(m) = members(&raw.body).and_then(|ms| ms.get(index).copied()) {
@@ -682,17 +933,96 @@ pub fn set_body_param(raw: &Raw, index: usize, field: Field, text: &str) -> Raw 
             {
                 out.body = match field {
                     Field::Name => {
-                        let clean: String = text
-                            .chars()
-                            .filter(|c| !matches!(c, '"' | '\r' | '\n'))
-                            .collect();
-                        splice(&raw.body, p.name, &clean)
+                        part_name(text)?;
+                        splice(&raw.body, p.name, text)
                     }
-                    Field::Value if !p.file && !text.contains(&format!("--{b}")) => {
+                    Field::Value if p.file => return Err(FILE_PART),
+                    Field::Value => {
+                        part_value(text, &b)?;
                         splice(&raw.body, p.content, text)
                     }
-                    Field::Value => raw.body.clone(),
                 };
+            }
+        }
+        None => {}
+    }
+    Ok(out)
+}
+
+/// The request with body parameter `name` = `value` added last, written as the body's kind
+/// writes it: a form pair (encoded), a JSON member (in the object's own spacing), or a text
+/// part before the closing boundary (in the body's own line endings).
+pub fn add_body_param(raw: &Raw, name: &str, value: &str) -> Edit {
+    let mut out = raw.clone();
+    match body_kind(raw) {
+        Some(BodyKind::Form) => {
+            out.body = add_seg(&raw.body, &form_encode(name), &form_encode(value));
+        }
+        Some(BodyKind::Json) => {
+            let ms = members(&raw.body).ok_or(NOT_OBJECT)?;
+            let body = &raw.body;
+            let (key, val) = (json_string(name), json_value(value));
+            out.body = match ms.as_slice() {
+                [] => {
+                    let open = skip_ws(body.as_bytes(), 0) + 1;
+                    splice(body, (open, open), &format!("{key}:{val}"))
+                }
+                [first, rest @ ..] => {
+                    let colon = &body[first.key.1..first.value.0];
+                    let sep = match rest.first() {
+                        Some(second) => &body[first.value.1..second.key.0],
+                        None if colon.contains(' ') => ", ",
+                        None => ",",
+                    };
+                    let end = rest.last().unwrap_or(first).value.1;
+                    splice(body, (end, end), &format!("{sep}{key}{colon}{val}"))
+                }
+            };
+        }
+        Some(BodyKind::Multipart) => {
+            let b = boundary(&raw.content_type_raw()).ok_or(NO_CLOSE)?;
+            part_name(name)?;
+            part_value(value, &b)?;
+            let close = raw.body.rfind(&format!("--{b}--")).ok_or(NO_CLOSE)?;
+            let first = raw.body.find(&format!("--{b}")).unwrap_or(close);
+            let eol = if raw.body[first + b.len() + 2..].starts_with("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let part = format!(
+                "--{b}{eol}Content-Disposition: form-data; name=\"{name}\"{eol}{eol}{value}{eol}"
+            );
+            out.body = splice(&raw.body, (close, close), &part);
+        }
+        None => return Err(NO_PARAMS),
+    }
+    Ok(out)
+}
+
+/// The request without body parameter `index`: a form pair and one `&`, a JSON member and one
+/// comma, or a whole multipart part.
+pub fn remove_body_param(raw: &Raw, index: usize) -> Raw {
+    let mut out = raw.clone();
+    match body_kind(raw) {
+        Some(BodyKind::Form) => out.body = remove_seg(&raw.body, index),
+        Some(BodyKind::Json) => {
+            let ms = members(&raw.body).unwrap_or_default();
+            let span = match (index.checked_sub(1), ms.get(index), ms.get(index + 1)) {
+                (_, Some(m), Some(next)) => Some((m.key.0, next.key.0)),
+                (Some(prev), Some(m), None) => ms.get(prev).map(|p| (p.value.1, m.value.1)),
+                (None, Some(m), None) => Some((m.key.0, m.value.1)),
+                _ => None,
+            };
+            if let Some(span) = span {
+                out.body = splice(&raw.body, span, "");
+            }
+        }
+        Some(BodyKind::Multipart) => {
+            if let Some(b) = boundary(&raw.content_type_raw())
+                && let Some(p) = parts(&raw.body, &b).get(index)
+            {
+                out.body = splice(&raw.body, p.whole, "");
             }
         }
         None => {}
@@ -933,7 +1263,9 @@ mod tests {
                 ("y".to_string(), "a b".to_string())
             ]
         );
-        let out = set_query_param(&raw, 0, Field::Value, "1&z=2").to_text();
+        let out = set_query_param(&raw, 0, Field::Value, "1&z=2")
+            .unwrap()
+            .to_text();
         assert!(
             out.starts_with("POST /cart?x=1%26z%3d2&y=a%20b HTTP/1.1\r\n"),
             "{out}"
@@ -943,21 +1275,28 @@ mod tests {
     #[test]
     fn a_form_body_edit_keeps_content_length_right() {
         let raw = Raw::parse(POST);
-        let out = set_body_param(&raw, 1, Field::Value, "Alice Smith").to_text();
+        let out = set_body_param(&raw, 1, Field::Value, "Alice Smith")
+            .unwrap()
+            .to_text();
         assert_eq!(body(&out), "q=1&name=Alice%20Smith");
         assert_eq!(cl(&out), body(&out).len());
     }
 
     #[test]
-    fn cookies_edit_back_into_one_header_without_injection() {
+    fn cookie_edits_change_only_their_cookie_and_refuse_injection() {
         let raw = Raw::parse(POST);
         assert_eq!(cookies(&raw)[1], ("theme".to_string(), "dark".to_string()));
-        let out = set_cookie(&raw, 1, Field::Value, "light; admin=1\r\nX: y");
+        let out = set_cookie(&raw, 1, Field::Value, "light").unwrap();
+        assert_eq!(out.to_text(), POST.replace("theme=dark", "theme=light"));
         assert_eq!(
-            out.header("cookie"),
-            Some("sid=abc; theme=light admin=1X: y")
+            set_cookie(&raw, 1, Field::Value, "light; admin=1"),
+            Err(COOKIE_VALUE)
         );
-        assert_eq!(out.headers().len(), raw.headers().len());
+        assert_eq!(
+            set_cookie(&raw, 1, Field::Value, "light\r\nX: y"),
+            Err(LINE_BREAK)
+        );
+        assert_eq!(set_cookie(&raw, 0, Field::Name, "a=b"), Err(COOKIE_NAME));
     }
 
     #[test]
@@ -985,9 +1324,11 @@ mod tests {
         let text = "GET / HTTP/1.1\r\nHost:   a.test  \r\nX-Folded: one\r\n  two\r\nnot a header\r\nContent-Length: 3\r\ncontent-length: 4\r\nX-Last:v\r\n\r\nabc";
         let raw = Raw::parse(text);
         assert_eq!(raw.to_text(), text);
-        let out = set_header(&raw, 4, Field::Value, "w").to_text();
+        let out = set_header(&raw, 4, Field::Value, "w").unwrap().to_text();
         assert_eq!(out, text.replace("X-Last:v", "X-Last: w"));
-        let out = set_header(&raw, 1, Field::Name, "X-Renamed").to_text();
+        let out = set_header(&raw, 1, Field::Name, "X-Renamed")
+            .unwrap()
+            .to_text();
         assert_eq!(out, text.replace("X-Folded: one", "X-Renamed: one"));
         // A body edit sets every Content-Length, the rest stays.
         let mut longer = raw.clone();
@@ -1027,15 +1368,15 @@ mod tests {
     }
 
     #[test]
-    fn header_edits_cannot_add_lines() {
-        let out = set_header(
-            &Raw::parse(POST),
-            0,
-            Field::Value,
-            "evil.test\r\nX-Injected: 1",
-        );
-        assert_eq!(out.header("host"), Some("evil.testX-Injected: 1"));
-        assert!(!out.to_text().contains("\r\nX-Injected"));
+    fn header_edits_with_a_line_break_are_refused() {
+        let raw = Raw::parse(POST);
+        for text in ["evil.test\r\nX-Injected: 1", "a\nb", "a\rb"] {
+            assert_eq!(set_header(&raw, 0, Field::Value, text), Err(LINE_BREAK));
+            assert_eq!(add_header(&raw, "X-New", text), Err(LINE_BREAK));
+        }
+        assert_eq!(set_header(&raw, 0, Field::Name, "X\r\nY"), Err(HEADER_NAME));
+        assert_eq!(set_header(&raw, 0, Field::Name, "X: y"), Err(HEADER_NAME));
+        assert_eq!(add_header(&raw, "", "v"), Err(NO_NAME));
     }
 
     #[test]
@@ -1051,14 +1392,14 @@ mod tests {
             shown,
             vec![("b", "1"), ("a", "x\"y"), ("o", "{\"k\": [1,2]}")]
         );
-        let out = set_body_param(&raw, 0, Field::Value, "true");
+        let out = set_body_param(&raw, 0, Field::Value, "true").unwrap();
         assert_eq!(
             out.body,
             "{\"b\": true, \"a\": \"x\\\"y\", \"o\": {\"k\": [1,2]}}"
         );
-        let out = set_body_param(&raw, 1, Field::Value, "q\"");
+        let out = set_body_param(&raw, 1, Field::Value, "q\"").unwrap();
         assert!(out.body.contains("\"a\": \"q\\\"\""), "{}", out.body);
-        let out = set_body_param(&raw, 2, Field::Name, "renamed");
+        let out = set_body_param(&raw, 2, Field::Name, "renamed").unwrap();
         assert!(out.body.contains("\"renamed\": {"), "{}", out.body);
         let text = out.to_text();
         assert_eq!(cl(&text), out.body.len());
@@ -1077,11 +1418,19 @@ mod tests {
         assert_eq!(params[0].value, "bob");
         assert_eq!(params[1].name, "f");
         assert!(!params[1].editable_value);
-        let out = set_body_param(&raw, 0, Field::Name, "login\"x");
-        assert!(out.body.contains("name=\"loginx\""), "{}", out.body);
-        let out = set_body_param(&raw, 0, Field::Value, "alice");
+        assert_eq!(
+            set_body_param(&raw, 0, Field::Name, "login\"x"),
+            Err(PART_NAME)
+        );
+        let out = set_body_param(&raw, 0, Field::Name, "login").unwrap();
+        assert!(out.body.contains("name=\"login\""), "{}", out.body);
+        let out = set_body_param(&raw, 0, Field::Value, "alice").unwrap();
         assert!(out.body.contains("\r\n\r\nalice\r\n--XyZ"), "{}", out.body);
-        assert_eq!(set_body_param(&raw, 1, Field::Value, "x").body, raw.body);
+        assert_eq!(set_body_param(&raw, 1, Field::Value, "x"), Err(FILE_PART));
+        assert_eq!(
+            set_body_param(&raw, 0, Field::Value, "a\r\n--XyZ--"),
+            Err(PART_BOUNDARY)
+        );
         let out_text = out.to_text();
         assert_eq!(cl(&out_text), out.body.len());
     }
@@ -1152,5 +1501,231 @@ mod tests {
         assert!(out.start.starts_with("PUTx /cart?x=1"), "{}", out.start);
         let out = set_attribute(&raw, Attribute::Path, "/new path");
         assert_eq!(out.start, "POST /newpath HTTP/1.1");
+    }
+
+    /// `text` parsed, edited by `edit` and written back.
+    fn edited(text: &str, edit: impl FnOnce(&Raw) -> Edit) -> String {
+        edit(&Raw::parse(text)).unwrap().to_text()
+    }
+
+    fn removed(text: &str, remove: impl FnOnce(&Raw) -> Raw) -> String {
+        remove(&Raw::parse(text)).to_text()
+    }
+
+    #[test]
+    fn query_rows_add_last_encoded_and_remove_with_their_ampersand() {
+        let added = edited(POST, |r| add_query_param(r, "a b", "1&2"));
+        assert_eq!(
+            added,
+            POST.replace("?x=1&y=a%20b ", "?x=1&y=a%20b&a%20b=1%262 ")
+        );
+        assert_eq!(removed(&added, |r| remove_query_param(r, 2)), POST);
+        assert_eq!(
+            removed(POST, |r| remove_query_param(r, 0)),
+            POST.replace("?x=1&y=a%20b", "?y=a%20b")
+        );
+        let last = removed(POST, |r| remove_query_param(r, 1));
+        assert_eq!(last, POST.replace("?x=1&y=a%20b", "?x=1"));
+        assert_eq!(
+            removed(&last, |r| remove_query_param(r, 0)),
+            POST.replace("?x=1&y=a%20b", "")
+        );
+        // LF message, no query yet, an empty value.
+        let lf = "GET /s HTTP/1.1\nHost: a\n\n";
+        let added = edited(lf, |r| add_query_param(r, "n", ""));
+        assert_eq!(added, "GET /s?n= HTTP/1.1\nHost: a\n\n");
+        assert_eq!(removed(&added, |r| remove_query_param(r, 0)), lf);
+        // A segment without `=` and the other segments stay as written.
+        let odd = "GET /s?flag&b=%41 HTTP/1.1\r\nHost: a\r\n\r\n";
+        assert_eq!(
+            removed(odd, |r| remove_query_param(r, 1)),
+            "GET /s?flag HTTP/1.1\r\nHost: a\r\n\r\n"
+        );
+        assert_eq!(
+            edited(odd, |r| set_query_param(r, 0, Field::Value, "1")),
+            "GET /s?flag=1&b=%41 HTTP/1.1\r\nHost: a\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn form_rows_add_and_remove_with_content_length_following() {
+        let added = edited(POST, |r| add_body_param(r, "name 2", "x y"));
+        let want = "q=1&name=Al&name%202=x%20y";
+        assert_eq!(
+            added,
+            POST.replace(
+                "Content-Length: 11",
+                &format!("Content-Length: {}", want.len())
+            )
+            .replace("q=1&name=Al", want)
+        );
+        assert_eq!(removed(&added, |r| remove_body_param(r, 2)), POST);
+        assert_eq!(
+            removed(POST, |r| remove_body_param(r, 0)),
+            POST.replace("Content-Length: 11", "Content-Length: 7")
+                .replace("q=1&name=Al", "name=Al")
+        );
+        // A chunked body keeps its framing: no Content-Length is added.
+        let chunked = "POST /p HTTP/1.1\nContent-Type: application/x-www-form-urlencoded\nTransfer-Encoding: chunked\n\na=1";
+        assert_eq!(
+            edited(chunked, |r| add_body_param(r, "b", "")),
+            format!("{chunked}&b=")
+        );
+    }
+
+    #[test]
+    fn cookie_rows_add_to_the_last_header_and_remove_with_their_semicolon() {
+        let added = edited(POST, |r| add_cookie(r, "lang", "en"));
+        assert_eq!(added, POST.replace("theme=dark", "theme=dark; lang=en"));
+        assert_eq!(removed(&added, |r| remove_cookie(r, 2)), POST);
+        assert_eq!(
+            removed(POST, |r| remove_cookie(r, 0)),
+            POST.replace("sid=abc; ", "")
+        );
+        let one = removed(POST, |r| remove_cookie(r, 1));
+        assert_eq!(one, POST.replace("; theme=dark", ""));
+        assert_eq!(
+            removed(&one, |r| remove_cookie(r, 0)),
+            POST.replace("Cookie: sid=abc; theme=dark\r\n", "")
+        );
+        // Compact cookies and two Cookie lines, LF: only the touched text changes.
+        let lf = "GET / HTTP/1.1\nCookie: a=1;b=2\nCookie: c=\nHost: h\n\n";
+        assert_eq!(
+            removed(lf, |r| remove_cookie(r, 0)),
+            lf.replace("a=1;b=2", "b=2")
+        );
+        assert_eq!(
+            edited(lf, |r| set_cookie(r, 1, Field::Value, "3")),
+            lf.replace("b=2", "b=3")
+        );
+        assert_eq!(
+            removed(lf, |r| remove_cookie(r, 2)),
+            lf.replace("Cookie: c=\n", "")
+        );
+        assert_eq!(
+            edited(lf, |r| add_cookie(r, "d", "")),
+            lf.replace("c=\n", "c=; d=\n")
+        );
+        let bare = "GET / HTTP/1.1\nHost: h\n\n";
+        assert_eq!(
+            edited(bare, |r| add_cookie(r, "s", "1")),
+            "GET / HTTP/1.1\nHost: h\nCookie: s=1\n\n"
+        );
+        let raw = Raw::parse(bare);
+        assert_eq!(add_cookie(&raw, "", "1"), Err(NO_NAME));
+        assert_eq!(add_cookie(&raw, "a b", "1"), Err(COOKIE_NAME));
+        assert_eq!(add_cookie(&raw, "s", "1;x=2"), Err(COOKIE_VALUE));
+        assert_eq!(add_cookie(&raw, "s", "1\r\nX: y"), Err(LINE_BREAK));
+    }
+
+    #[test]
+    fn header_rows_add_last_and_remove_only_their_line() {
+        let crlf = "GET / HTTP/1.1\r\nX-A: 1\r\nX-A: 2\r\nX-Folded: a\r\n  b\r\nHost: h\r\n\r\n";
+        // A duplicate name: the second X-A alone goes, or alone changes.
+        assert_eq!(
+            removed(crlf, |r| remove_header(r, 1)),
+            crlf.replace("X-A: 2\r\n", "")
+        );
+        assert_eq!(
+            edited(crlf, |r| set_header(r, 1, Field::Value, "")),
+            crlf.replace("X-A: 2", "X-A: ")
+        );
+        // A folded header goes with its continuation.
+        assert_eq!(
+            removed(crlf, |r| remove_header(r, 2)),
+            crlf.replace("X-Folded: a\r\n  b\r\n", "")
+        );
+        let added = edited(crlf, |r| add_header(r, "X-A", ""));
+        assert_eq!(added, crlf.replace("Host: h\r\n", "Host: h\r\nX-A: \r\n"));
+        assert_eq!(removed(&added, |r| remove_header(r, 4)), crlf);
+        let lf = "HTTP/1.1 200 OK\nContent-Type: text/plain\nContent-Length: 2\n\nok";
+        assert_eq!(
+            edited(lf, |r| add_header(r, "Set-Cookie", "s=1; HttpOnly")),
+            lf.replace("Length: 2\n", "Length: 2\nSet-Cookie: s=1; HttpOnly\n")
+        );
+        assert_eq!(
+            removed(lf, |r| remove_header(r, 0)),
+            lf.replace("Content-Type: text/plain\n", "")
+        );
+    }
+
+    #[test]
+    fn json_rows_add_in_the_object_s_spacing_and_remove_with_one_comma() {
+        let msg = |body: &str| {
+            format!(
+                "POST /api HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let spaced = msg("{\"b\": 1, \"a\": \"x\"}");
+        assert_eq!(
+            edited(&spaced, |r| add_body_param(r, "c", "2")),
+            msg("{\"b\": 1, \"a\": \"x\", \"c\": 2}")
+        );
+        assert_eq!(
+            edited(&spaced, |r| add_body_param(r, "d", "hi")),
+            msg("{\"b\": 1, \"a\": \"x\", \"d\": \"hi\"}")
+        );
+        assert_eq!(
+            edited(&msg("{\"a\":1}"), |r| add_body_param(r, "c", "")),
+            msg("{\"a\":1,\"c\":\"\"}")
+        );
+        assert_eq!(
+            edited(&msg("{}"), |r| add_body_param(r, "c", "true")),
+            msg("{\"c\":true}")
+        );
+        assert_eq!(
+            removed(&spaced, |r| remove_body_param(r, 0)),
+            msg("{\"a\": \"x\"}")
+        );
+        assert_eq!(
+            removed(&spaced, |r| remove_body_param(r, 1)),
+            msg("{\"b\": 1}")
+        );
+        assert_eq!(
+            removed(&msg("{\"b\": 1}"), |r| remove_body_param(r, 0)),
+            msg("{}")
+        );
+        let list = Raw::parse(&msg("[1]"));
+        assert_eq!(add_body_param(&list, "a", "1"), Err(NOT_OBJECT));
+        let plain = Raw::parse("POST / HTTP/1.1\r\nContent-Type: text/plain\r\n\r\nhi");
+        assert_eq!(add_body_param(&plain, "a", "1"), Err(NO_PARAMS));
+    }
+
+    #[test]
+    fn multipart_rows_add_a_text_part_before_the_closing_boundary() {
+        let msg = |body: &str, eol: &str| {
+            format!(
+                "POST /up HTTP/1.1{eol}Content-Type: multipart/form-data; boundary=XyZ{eol}Content-Length: {}{eol}{eol}{body}",
+                body.len()
+            )
+        };
+        for eol in ["\r\n", "\n"] {
+            let user = format!(
+                "--XyZ{eol}Content-Disposition: form-data; name=\"user\"{eol}{eol}bob{eol}"
+            );
+            let role = format!(
+                "--XyZ{eol}Content-Disposition: form-data; name=\"role\"{eol}{eol}admin{eol}"
+            );
+            let close = format!("--XyZ--{eol}");
+            let text = msg(&format!("{user}{close}"), eol);
+            let added = edited(&text, |r| add_body_param(r, "role", "admin"));
+            assert_eq!(added, msg(&format!("{user}{role}{close}"), eol));
+            let shown = body_params(&Raw::parse(&added));
+            assert_eq!(
+                (shown[1].name.as_str(), shown[1].value.as_str()),
+                ("role", "admin")
+            );
+            assert_eq!(removed(&added, |r| remove_body_param(r, 1)), text);
+            assert_eq!(
+                removed(&added, |r| remove_body_param(r, 0)),
+                msg(&format!("{role}{close}"), eol)
+            );
+        }
+        let raw = Raw::parse(&msg("--XyZ--\r\n", "\r\n"));
+        assert_eq!(add_body_param(&raw, "a\"b", "v"), Err(PART_NAME));
+        assert_eq!(add_body_param(&raw, "a", "x--XyZ"), Err(PART_BOUNDARY));
+        let open = Raw::parse(&msg("--XyZ\r\n", "\r\n"));
+        assert_eq!(add_body_param(&open, "a", "v"), Err(NO_CLOSE));
     }
 }

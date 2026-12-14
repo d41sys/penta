@@ -9,12 +9,13 @@ use std::collections::{HashMap, HashSet};
 
 use penta_core::{EventKind, FindingRecord, PassiveAlertRecord, WorkspaceEvent};
 use penta_proxy::issue_defs::{self, IssueDef, Severity};
-use weft::kit::{Choice, RadioGroup, Tone};
+use weft::kit::{Choice, Tone};
 use weft::{Act, Align, Builtin, Cx, El, col, row};
 
 use crate::App;
 use crate::host::Host;
 use crate::panes::intercept::table::{control_w, segmented_w};
+use crate::panes::refresh::{Due, Refresh};
 use crate::panes::{Pane, findings};
 use crate::ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
 
@@ -328,6 +329,7 @@ pub struct State {
     loaded: bool,
     loading: bool,
     pending_reload: bool,
+    pub(crate) refresh: Refresh,
     error: Option<String>,
     found_query: String,
     /// Found shows only the issues raised on this host name (Site map's host badge).
@@ -345,12 +347,15 @@ pub struct State {
 pub fn opened(app: &mut App, _act: &mut Act) {
     if !app.issues.loaded && !app.issues.loading {
         reload(app);
+    } else if app.issues.refresh.opened() {
+        read_again(app);
     }
 }
 
 fn reload(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.issues.loading = true;
+    app.issues.refresh.started();
     app.spawn(host.issues_load(), |app, _, result| {
         let s = &mut app.issues;
         s.loading = false;
@@ -363,7 +368,7 @@ fn reload(app: &mut App) {
             Err(e) => s.error = Some(e),
         }
         if std::mem::take(&mut app.issues.pending_reload) {
-            reload(app);
+            on_lag(app);
         }
     });
 }
@@ -380,11 +385,23 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     }
 }
 
-/// Read the issues again once they have been opened, after the load in flight if there is one.
+/// What an event that outdates the issues does: read it again at once, a little later, or when
+/// it is next on screen (`panes::refresh`).
 pub fn on_lag(app: &mut App) {
     if !app.issues.loaded {
         return;
     }
+    match app.issues.refresh.outdated(app.pane_visible(Pane::Issues)) {
+        Due::Now => read_again(app),
+        Due::Later(wait) => app.spawn(
+            async move { tokio::time::sleep(wait).await },
+            |app, _, ()| read_again(app),
+        ),
+        Due::Never => {}
+    }
+}
+
+fn read_again(app: &mut App) {
     if app.issues.loading {
         app.issues.pending_reload = true;
     } else {
@@ -506,7 +523,7 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 fn sort_panel(app: &App, cx: &Cx) -> El<App> {
     let s = &app.issues;
-    let by = RadioGroup::new(
+    let by = ui::radio_group(
         "issues-sort-by",
         "Sort by",
         SortKey::ALL.map(|k| Choice::new(k.label())),
@@ -740,7 +757,6 @@ fn group_detail(cx: &Cx, g: &IssueGroup<'_>, width: f32) -> El<App> {
         .w_full()
         .h_full()
         .child(head)
-        .child(ui::divider(t))
         .child(table.list(
             cx,
             "issues-instances",

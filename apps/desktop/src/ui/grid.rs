@@ -10,7 +10,9 @@
 
 use std::rc::Rc;
 
-use weft::{Align, Color, Cursor, Cx, El, Family, Role, TextAlign, Theme, col, el, row, text};
+use weft::{
+    Align, Color, Cursor, Cx, El, Family, KeyEvent, Role, TextAlign, Theme, col, el, row, text,
+};
 
 use super::scroll::{FadeScroll, Surface};
 use super::tokens::{REGULAR, SEMIBOLD, Tokens, color};
@@ -125,6 +127,32 @@ pub fn mono<S>(ink: &Ink, s: impl Into<String>, color: Color) -> El<S> {
 /// A figure of a numeric column: mono, tabular, right-aligned.
 pub fn figure<S>(ink: &Ink, s: impl Into<String>) -> El<S> {
     data(ink, s, ink.body).text_align(TextAlign::End)
+}
+
+/// The rows a Page key moves in the table whose scroll view is `scroll_key`: the rows its view
+/// shows less `head` px of sticky header, one row less so the one at the edge stays in sight.
+/// A table that has not been laid out yet moves by one.
+pub fn page_rows(scroll_key: &str, row_h: f32, head: f32) -> usize {
+    let shown = super::scroll::viewport(scroll_key).map_or(0.0, |(_, h)| (h - head) / row_h);
+    (shown as usize).saturating_sub(1).max(1)
+}
+
+/// Where the keys of a table of `count` rows move its choice from row `at` (none yet): an
+/// arrow one row, with the shortcut key to the first or last, Page Up and Down by `page` rows
+/// (see [`page_rows`]), Home and End to the ends. `None` for any other key, or an empty table.
+pub fn nav_target(ev: &KeyEvent, at: Option<usize>, count: usize, page: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    match ev.key.as_str() {
+        "ArrowDown" if ev.mods.cmd => Some(last),
+        "ArrowUp" if ev.mods.cmd => Some(0),
+        "ArrowDown" => Some(at.map_or(0, |p| (p + 1).min(last))),
+        "ArrowUp" => Some(at.map_or(0, |p| p.saturating_sub(1))),
+        "PageDown" => Some(at.map_or(0, |p| (p + page).min(last))),
+        "PageUp" => Some(at.map_or(0, |p| p.saturating_sub(page))),
+        "Home" => Some(0),
+        "End" => Some(last),
+        _ => None,
+    }
 }
 
 /// A table column: its head, its width (the least width when it fills), whether it holds
@@ -357,7 +385,7 @@ impl<S> Line<S> {
 }
 
 /// A row of `cells`: the selection tint when `selected`, a `tint` of its own (a highlight)
-/// under it, the hover wash, and the hairline under it.
+/// under it and the hover wash. No rule: the fills carry the rows.
 pub fn row_of<S: 'static>(
     ink: &Ink,
     selected: bool,
@@ -386,12 +414,5 @@ pub fn row_of<S: 'static>(
                 .fill(tint),
         );
     }
-    line.children(cells).child(
-        el().absolute()
-            .left(0.0)
-            .right(0.0)
-            .bottom(0.0)
-            .h(1.0)
-            .fill(ink.line),
-    )
+    line.children(cells)
 }

@@ -1,15 +1,17 @@
 //! The message editor's shared parts (Open Suite's `MessageEditor`): the Inspector, Convert
 //! selection, the request edits (Change request method, Change body encoding, Paste URL as
 //! request) and the Render view. Each is a pure function over the raw text ([`convert`],
-//! [`raw`], [`render`]) and a view part that hands the rewritten text back to its caller; no
-//! part holds state of its own.
+//! [`raw`], [`render`]) and a view part that hands the rewritten text back to its caller; what
+//! a part keeps between view builds (the Inspector's [`InspectorState`]) the caller keeps.
 //!
 //! How a pane takes them in (Organizer's request and response views do):
 //! - **Inspector.** [`inspector`]`(cx, key, msg, selected, edits)` beside or instead of the raw
 //!   view. `selected` is the text selected in the raw view ([`selected_text`] reads it from the
-//!   text area's key). [`Edits`] names who takes an edited request: without one, the request's
-//!   tables are read-only. The response's headers are shown read-only: no pane edits a
-//!   response in this wave (Organizer's is stashed evidence).
+//!   text area's key). `edits` is `None` for a read-only Inspector; [`Edits::new`] over the
+//!   caller's [`InspectorState`] names who takes an edited request ([`Edits::on_request`]) and,
+//!   where the response is editable (Intercept's held response), an edited response
+//!   ([`Edits::on_response`]). A half with no taker shows its tables read-only. Each edit is
+//!   one rewrite of the raw text through [`raw`], handed to the same taker as a raw view edit.
 //! - **Convert selection and the request edits.** [`edit_menu`]`(text, area, apply, paste)`
 //!   gives the items of an Edit dropdown (one level of submenus, as the kit's menus allow);
 //!   [`edit_dropdown`] builds the dropdown itself with the shell's overflow key. `area` is the
@@ -29,7 +31,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use weft::kit::{Dropdown, MenuOption, Tone};
+use weft::kit::{Banner, Dropdown, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cx, El, ImageFit, Picture, col, row};
 
 use crate::App;
@@ -37,25 +39,192 @@ use crate::panes::message::Message;
 use crate::ui::{self, FadeScroll, Tokens, form, grid, space, text as role};
 
 use convert::{Conversion, GROUPS};
-use raw::{Attribute, BodyKind, Field, Raw};
+use raw::{Attribute, BodyKind, Edit, Field, Raw, Refused};
 
-/// Who takes an edited message half: the new raw text.
 /// Takes an edited message text. `Send` so it can wait for work done off the UI thread.
 pub type OnText = Arc<dyn Fn(&mut App, &mut Act, String) + Send + Sync>;
 
-/// Where the Inspector's request edits go; with no taker its tables are read-only.
-#[derive(Clone, Default)]
-pub struct Edits {
-    request: Option<OnText>,
+/// A table of the Inspector whose rows can be added and removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Query,
+    Body,
+    Cookies,
+    RequestHeaders,
+    ResponseHeaders,
 }
 
-impl Edits {
+impl Section {
+    const COUNT: usize = 5;
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Query => "query",
+            Self::Body => "body",
+            Self::Cookies => "cookies",
+            Self::RequestHeaders => "req-headers",
+            Self::ResponseHeaders => "resp-headers",
+        }
+    }
+
+    /// The rows: name, value, and whether the value can be edited (a file part's cannot).
+    fn rows(self, raw: &Raw) -> Vec<(String, String, bool)> {
+        let editable =
+            |l: Vec<(String, String)>| l.into_iter().map(|(n, v)| (n, v, true)).collect();
+        match self {
+            Self::Query => editable(raw::query_params(raw)),
+            Self::Body => raw::body_params(raw)
+                .into_iter()
+                .map(|p| (p.name, p.value, p.editable_value))
+                .collect(),
+            Self::Cookies => editable(raw::cookies(raw)),
+            Self::RequestHeaders | Self::ResponseHeaders => raw
+                .headers()
+                .into_iter()
+                .map(|(n, v)| (n.to_string(), v.to_string(), true))
+                .collect(),
+        }
+    }
+
+    /// Row `index`'s name or value set to `text`.
+    pub fn set(self, raw: &Raw, index: usize, field: Field, text: &str) -> Edit {
+        match self {
+            Self::Query => raw::set_query_param(raw, index, field, text),
+            Self::Body => raw::set_body_param(raw, index, field, text),
+            Self::Cookies => raw::set_cookie(raw, index, field, text),
+            Self::RequestHeaders | Self::ResponseHeaders => {
+                raw::set_header(raw, index, field, text)
+            }
+        }
+    }
+
+    /// A row `name` = `value` added last; a new row needs a name.
+    pub fn add(self, raw: &Raw, name: &str, value: &str) -> Edit {
+        if name.is_empty() {
+            return Err(raw::NO_NAME);
+        }
+        match self {
+            Self::Query => raw::add_query_param(raw, name, value),
+            Self::Body => raw::add_body_param(raw, name, value),
+            Self::Cookies => raw::add_cookie(raw, name, value),
+            Self::RequestHeaders | Self::ResponseHeaders => raw::add_header(raw, name, value),
+        }
+    }
+
+    /// Row `index` removed.
+    pub fn remove(self, raw: &Raw, index: usize) -> Raw {
+        match self {
+            Self::Query => raw::remove_query_param(raw, index),
+            Self::Body => raw::remove_body_param(raw, index),
+            Self::Cookies => raw::remove_cookie(raw, index),
+            Self::RequestHeaders | Self::ResponseHeaders => raw::remove_header(raw, index),
+        }
+    }
+}
+
+/// What the Inspector keeps between view builds; the pane hosting it keeps one per Inspector.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InspectorState {
+    /// The name and value typed into each section's new row, by [`Section`] order.
+    adding: [(String, String); Section::COUNT],
+    /// The section whose last edit was refused, and why. Cleared by the next edit made.
+    refused: Option<(Section, Refused)>,
+}
+
+type StateOf = Rc<dyn Fn(&mut App) -> &mut InspectorState>;
+
+/// Where the Inspector's edits go: the state it keeps (the caller's) and a taker per half;
+/// a half with no taker is read-only.
+#[derive(Clone)]
+pub struct Edits<'a> {
+    state: &'a InspectorState,
+    of: StateOf,
+    request: Option<OnText>,
+    response: Option<OnText>,
+}
+
+impl<'a> Edits<'a> {
+    /// Edits over `state`, which `of` reaches in the app.
+    pub fn new(
+        state: &'a InspectorState,
+        of: impl Fn(&mut App) -> &mut InspectorState + 'static,
+    ) -> Self {
+        Self {
+            state,
+            of: Rc::new(of),
+            request: None,
+            response: None,
+        }
+    }
+
     pub fn on_request(
         mut self,
         f: impl Fn(&mut App, &mut Act, String) + Send + Sync + 'static,
     ) -> Self {
         self.request = Some(Arc::new(f));
         self
+    }
+
+    /// Only where the response itself is being edited (Intercept's held response); a
+    /// response shown as a record stays read-only.
+    pub fn on_response(
+        mut self,
+        f: impl Fn(&mut App, &mut Act, String) + Send + Sync + 'static,
+    ) -> Self {
+        self.response = Some(Arc::new(f));
+        self
+    }
+
+    fn taker(&self, on: Option<&OnText>) -> Option<Taker<'a>> {
+        on.map(|on| Taker {
+            state: self.state,
+            of: Rc::clone(&self.of),
+            on: Arc::clone(on),
+        })
+    }
+}
+
+/// One half's taker: its edits go to `on`, its refusals and new rows to the state.
+#[derive(Clone)]
+struct Taker<'a> {
+    state: &'a InspectorState,
+    of: StateOf,
+    on: OnText,
+}
+
+impl Taker<'_> {
+    /// A handler that hands `edit`'s text on, or keeps why `section` refused it.
+    fn handler(
+        &self,
+        section: Option<Section>,
+        edit: impl Fn(&mut App) -> Edit + 'static,
+    ) -> impl Fn(&mut App, &mut Act) + 'static {
+        let (of, on) = (Rc::clone(&self.of), Arc::clone(&self.on));
+        move |s: &mut App, act: &mut Act| {
+            let edit = edit(s);
+            take(s, act, &of, &on, section, edit);
+        }
+    }
+}
+
+fn take(
+    s: &mut App,
+    act: &mut Act,
+    of: &StateOf,
+    on: &OnText,
+    section: Option<Section>,
+    edit: Edit,
+) {
+    match edit {
+        Ok(raw) => {
+            of(s).refused = None;
+            on(s, act, raw.to_text());
+        }
+        Err(why) => {
+            if let Some(section) = section {
+                of(s).refused = Some((section, why));
+            }
+        }
     }
 }
 
@@ -86,32 +255,35 @@ const MAX_SELECTED: usize = 4_096;
 
 /// The Inspector: the request's attributes, query and body parameters, cookies and headers,
 /// the response's headers, and the selected text's decodings. Edits rewrite the raw message
-/// (Content-Length follows the body) and go to `edits`. Rows are edited in place; adding or
-/// removing one is done in the raw view.
+/// (Content-Length follows the body) and go to `edits`' taker for that half: a row edited in
+/// place, a row added last (each editable table ends in a new row), a row removed. An edit
+/// that would break the message's syntax is refused, and the reason shows under its table.
 pub fn inspector(
     cx: &Cx,
     key: &str,
     msg: &Message,
     selected: Option<&str>,
-    edits: Edits,
+    edits: Option<Edits>,
 ) -> El<App> {
-    let request = Rc::new(Raw::parse(&msg.request));
     let mut parts = Vec::new();
     if let Some(text) = selected.filter(|s| !s.is_empty()) {
         parts.push(selected_section(cx, key, text));
     }
     if !msg.request.is_empty() {
-        parts.extend(request_sections(cx, key, &request, edits.request.as_ref()));
+        let request = Rc::new(Raw::parse(&msg.request));
+        let taker = edits.as_ref().and_then(|e| e.taker(e.request.as_ref()));
+        parts.extend(request_sections(cx, key, &request, taker.as_ref()));
     }
     if let Some(resp) = msg.response.as_deref().filter(|r| !r.is_empty()) {
         let response = Rc::new(Raw::parse(resp));
-        let rows = header_rows(cx, &format!("{key}-resp-headers"), &response, None);
-        parts.push(form::section(
+        let taker = edits.as_ref().and_then(|e| e.taker(e.response.as_ref()));
+        parts.extend(table(
             cx,
-            &format!("{key}-resp-headers"),
-            &format!("Response headers ({})", response.headers().len()),
-            None,
-            rows,
+            key,
+            &response,
+            Section::ResponseHeaders,
+            "Response headers",
+            taker.as_ref(),
         ));
     }
     if parts.is_empty() {
@@ -188,30 +360,33 @@ fn value_row(cx: &Cx, name: &str, value: &str) -> El<App> {
 /// value most of a narrow Inspector.
 const NAME_W: f32 = 104.0;
 
-type Rewrite = Rc<dyn Fn(&Raw, &str) -> Raw>;
+type Rewrite = Rc<dyn Fn(&Raw, &str) -> Edit>;
+type Remove = Rc<dyn Fn(&Raw) -> Raw>;
 
 /// One editable row: a name field and a value field, each rewriting `raw` through its own
 /// function (`set`: the name's, the value's; `None` keeps that field read-only) and handing
-/// the result to `on`. A half with no taker shows the row read-only.
+/// the result to the taker, then a remove button when the row can go (`remove`). A half with
+/// no taker shows the row read-only.
 fn edit_row(
     cx: &Cx,
     key: &str,
     raw: &Rc<Raw>,
-    on: Option<&OnText>,
+    (taker, section): (Option<&Taker>, Option<Section>),
     (name, value): (&str, &str),
     (set_name, set_value): (Option<Rewrite>, Option<Rewrite>),
+    remove: Option<Remove>,
 ) -> El<App> {
-    let Some(on) = on else {
+    let Some(taker) = taker else {
         return value_row(cx, name, value);
     };
     let field = |k: String, label: &str, text: &str, set: Option<Rewrite>| -> El<App> {
         let input = ui::field(cx, &k, label, text);
         match set {
             Some(set) => {
-                let (raw, on) = (Rc::clone(raw), Arc::clone(on));
+                let (raw, of, on) = (Rc::clone(raw), Rc::clone(&taker.of), Arc::clone(&taker.on));
                 input
                     .on_change(move |s: &mut App, act, typed| {
-                        on(s, act, set(&raw, &typed).to_text())
+                        take(s, act, &of, &on, section, set(&raw, &typed))
                     })
                     .build(cx)
             }
@@ -227,6 +402,13 @@ fn edit_row(
             cx.theme().colors.text_muted,
         ),
     };
+    let remove = remove.map(|remove| {
+        let raw = Rc::clone(raw);
+        ui::icon_button(cx, &format!("{key}-remove"), "Remove row", Builtin::Trash)
+            .on_press(taker.handler(section, move |_| Ok(remove(&raw))))
+            .build(cx)
+            .shrink(0.0)
+    });
     row()
         .w_full()
         .gap(space::SM)
@@ -237,21 +419,129 @@ fn edit_row(
                 .grow(1.0)
                 .w(0.0),
         )
+        .children(remove)
 }
 
-fn request_sections(cx: &Cx, key: &str, req: &Rc<Raw>, on: Option<&OnText>) -> Vec<El<App>> {
+/// The new row ending an editable table: a name field, a value field and Add (Return in the
+/// value field adds too). What is typed is kept in the Inspector's state until it is added.
+fn add_row(cx: &Cx, key: &str, raw: &Rc<Raw>, section: Section, taker: &Taker) -> El<App> {
+    let slot = section as usize;
+    let (name, value) = &taker.state.adding[slot];
+    let add = {
+        let raw = Rc::clone(raw);
+        let of = Rc::clone(&taker.of);
+        move |s: &mut App| {
+            let (name, value) = &of(s).adding[slot];
+            let edit = section.add(&raw, name, value);
+            if edit.is_ok() {
+                of(s).adding[slot] = Default::default();
+            }
+            edit
+        }
+    };
+    let add = Rc::new(taker.handler(Some(section), add));
+    let typed = |i: usize, k: String, label: &str, text: &str| {
+        let of = Rc::clone(&taker.of);
+        ui::field(cx, &k, label, text)
+            .placeholder(label)
+            .on_change(move |s: &mut App, _, typed| {
+                let row = &mut of(s).adding[slot];
+                *if i == 0 { &mut row.0 } else { &mut row.1 } = typed;
+            })
+    };
+    let submit = Rc::clone(&add);
+    row()
+        .key(format!("{key}-new"))
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Center)
+        .child(
+            typed(0, format!("{key}-new-name"), "New name", name)
+                .build(cx)
+                .w(NAME_W)
+                .shrink(0.0),
+        )
+        .child(
+            typed(1, format!("{key}-new-value"), "New value", value)
+                .on_submit(move |s: &mut App, act| submit(s, act))
+                .build(cx)
+                .grow(1.0)
+                .w(0.0),
+        )
+        .child(
+            ui::icon_button(cx, &format!("{key}-add"), "Add row", Builtin::Plus)
+                .disabled(name.is_empty())
+                .on_press(move |s: &mut App, act| add(s, act))
+                .build(cx)
+                .shrink(0.0),
+        )
+}
+
+/// An editable table of `raw` (`section`): its rows, then, with a taker, the new row and the
+/// reason the last edit in it was refused. A read-only table with no rows is left out.
+fn table(
+    cx: &Cx,
+    key: &str,
+    raw: &Rc<Raw>,
+    section: Section,
+    title: &str,
+    taker: Option<&Taker>,
+) -> Option<El<App>> {
+    let list = section.rows(raw);
+    if list.is_empty() && taker.is_none() {
+        return None;
+    }
+    let count = list.len();
+    let key = format!("{key}-{}", section.slug());
+    let mut rows: Vec<El<App>> = list
+        .iter()
+        .enumerate()
+        .map(|(i, (n, v, editable))| {
+            let name_set: Rewrite =
+                Rc::new(move |r: &Raw, t: &str| section.set(r, i, Field::Name, t));
+            let value_set = editable.then(|| {
+                Rc::new(move |r: &Raw, t: &str| section.set(r, i, Field::Value, t)) as Rewrite
+            });
+            edit_row(
+                cx,
+                &format!("{key}-{i}"),
+                raw,
+                (taker, Some(section)),
+                (n, v),
+                (Some(name_set), value_set),
+                Some(Rc::new(move |r: &Raw| section.remove(r, i))),
+            )
+        })
+        .collect();
+    let refused = taker.and_then(|t| t.state.refused.filter(|(s, _)| *s == section));
+    if let Some(taker) = taker {
+        rows.push(add_row(cx, &key, raw, section, taker));
+    }
+    let table = form::section(cx, &key, &format!("{title} ({count})"), None, rows);
+    Some(match refused {
+        Some((_, why)) => {
+            table.child(Banner::callout(format!("{key}-refused"), Tone::Danger, why).build(cx))
+        }
+        None => table,
+    })
+}
+
+fn request_sections(cx: &Cx, key: &str, req: &Rc<Raw>, taker: Option<&Taker>) -> Vec<El<App>> {
     let (method, target, version) = req.request_line();
     let attr = |i: usize, label: &str, value: &str, which: Attribute| {
         edit_row(
             cx,
             &format!("{key}-attr-{i}"),
             req,
-            on,
+            (taker, None),
             (label, value),
             (
                 None,
-                Some(Rc::new(move |r: &Raw, t: &str| raw::set_attribute(r, which, t)) as Rewrite),
+                Some(
+                    Rc::new(move |r: &Raw, t: &str| Ok(raw::set_attribute(r, which, t))) as Rewrite,
+                ),
             ),
+            None,
         )
     };
     let attrs = vec![
@@ -259,108 +549,55 @@ fn request_sections(cx: &Cx, key: &str, req: &Rc<Raw>, on: Option<&OnText>) -> V
         attr(1, "Path", target, Attribute::Path),
         attr(2, "Protocol", version, Attribute::Protocol),
     ];
-    let mut out = vec![form::section(
-        cx,
-        &format!("{key}-attrs"),
-        "Request attributes",
-        None,
-        attrs,
-    )];
+    // Three one-line rows of one height: parted by the gap, not a rule each.
+    let t = cx.theme();
+    let mut out = vec![
+        col()
+            .key(format!("{key}-attrs"))
+            .w_full()
+            .gap(Tokens::of(t).gap)
+            .child(role::title(t, "Request attributes"))
+            .child(
+                col()
+                    .key(format!("{key}-attrs-rows"))
+                    .w_full()
+                    .children(attrs),
+            ),
+    ];
 
-    let params = |section: &str,
-                  title: &str,
-                  list: Vec<(String, String, bool)>,
-                  set: fn(&Raw, usize, Field, &str) -> Raw| {
-        let rows: Vec<El<App>> = list
-            .iter()
-            .enumerate()
-            .map(|(i, (n, v, editable))| {
-                let name_set: Rewrite = Rc::new(move |r: &Raw, t: &str| set(r, i, Field::Name, t));
-                let value_set: Option<Rewrite> = editable.then(|| {
-                    Rc::new(move |r: &Raw, t: &str| set(r, i, Field::Value, t)) as Rewrite
-                });
-                edit_row(
-                    cx,
-                    &format!("{key}-{section}-{i}"),
-                    req,
-                    on,
-                    (n, v),
-                    (Some(name_set), value_set),
-                )
-            })
-            .collect();
-        (!rows.is_empty()).then(|| {
-            form::section(
-                cx,
-                &format!("{key}-{section}"),
-                &format!("{title} ({})", rows.len()),
-                None,
-                rows,
-            )
-        })
-    };
-    let with_edit = |l: Vec<(String, String)>| l.into_iter().map(|(n, v)| (n, v, true)).collect();
-    out.extend(params(
-        "query",
-        "Query parameters",
-        with_edit(raw::query_params(req)),
-        raw::set_query_param,
-    ));
-    let body = raw::body_params(req);
-    let body_title = match raw::body_kind(req) {
-        Some(BodyKind::Json) => "Body parameters, JSON",
-        Some(BodyKind::Multipart) => "Body parameters, multipart",
-        _ => "Body parameters",
-    };
-    out.extend(params(
-        "body",
-        body_title,
-        body.into_iter()
-            .map(|p| (p.name, p.value, p.editable_value))
-            .collect(),
-        raw::set_body_param,
-    ));
-    out.extend(params(
-        "cookies",
-        "Request cookies",
-        with_edit(raw::cookies(req)),
-        raw::set_cookie,
-    ));
-    let rows = header_rows(cx, &format!("{key}-req-headers"), req, on);
-    out.push(form::section(
+    out.extend(table(
         cx,
-        &format!("{key}-req-headers"),
-        &format!("Request headers ({})", req.headers().len()),
-        None,
-        rows,
+        key,
+        req,
+        Section::Query,
+        "Query parameters",
+        taker,
+    ));
+    // A body takes new parameters only in a format that carries them.
+    let (body_title, body_taker) = match raw::body_kind(req) {
+        Some(BodyKind::Json) => ("Body parameters, JSON", taker),
+        Some(BodyKind::Multipart) => ("Body parameters, multipart", taker),
+        Some(BodyKind::Form) => ("Body parameters", taker),
+        None => ("Body parameters", None),
+    };
+    out.extend(table(cx, key, req, Section::Body, body_title, body_taker));
+    out.extend(table(
+        cx,
+        key,
+        req,
+        Section::Cookies,
+        "Request cookies",
+        taker,
+    ));
+    out.extend(table(
+        cx,
+        key,
+        req,
+        Section::RequestHeaders,
+        "Request headers",
+        taker,
     ));
     out
-}
-
-fn header_rows(cx: &Cx, key: &str, raw: &Rc<Raw>, on: Option<&OnText>) -> Vec<El<App>> {
-    raw.headers()
-        .into_iter()
-        .enumerate()
-        .map(|(i, (n, v))| {
-            edit_row(
-                cx,
-                &format!("{key}-{i}"),
-                raw,
-                on,
-                (n, v),
-                (
-                    Some(
-                        Rc::new(move |r: &Raw, t: &str| raw::set_header(r, i, Field::Name, t))
-                            as Rewrite,
-                    ),
-                    Some(
-                        Rc::new(move |r: &Raw, t: &str| raw::set_header(r, i, Field::Value, t))
-                            as Rewrite,
-                    ),
-                ),
-            )
-        })
-        .collect()
 }
 
 /// Convert selection: a submenu per group (URL, HTML, Base64, Construct string). Each item
@@ -598,5 +835,126 @@ pub fn render_view(cx: &Cx, key: &str, rendered: &Rendered) -> El<App> {
             Some("Pictures and HTML pages render here; Raw shows everything else."),
             None,
         ),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use serde_json::Value;
+    use weft::Runtime;
+
+    use super::*;
+
+    const REQUEST: &str = "POST /cart?x=1 HTTP/1.1\r\nHost: shop.test\r\nCookie: sid=abc\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\nq=1";
+    const RESPONSE: &str = "HTTP/1.1 200 OK\nContent-Type: text/plain\nContent-Length: 2\n\nok";
+
+    thread_local! {
+        /// Whether the hosted response is being edited (Intercept's held response).
+        static EDIT_RESPONSE: Cell<bool> = const { Cell::new(false) };
+        /// The last text each half's taker got: (request, response).
+        static TAKEN: RefCell<(Option<String>, Option<String>)> = const { RefCell::new((None, None)) };
+    }
+
+    fn view(app: &App, cx: &Cx) -> El<App> {
+        let msg = Message {
+            request: REQUEST.to_string(),
+            response: Some(RESPONSE.to_string()),
+            ..Message::default()
+        };
+        let mut edits = Edits::new(&app.organizer.inspector_state, |s: &mut App| {
+            &mut s.organizer.inspector_state
+        })
+        .on_request(|_, _, t| TAKEN.with(|k| k.borrow_mut().0 = Some(t)));
+        if EDIT_RESPONSE.get() {
+            edits = edits.on_response(|_, _, t| TAKEN.with(|k| k.borrow_mut().1 = Some(t)));
+        }
+        col()
+            .w_full()
+            .h_full()
+            .child(inspector(cx, "t", &msg, None, Some(edits)))
+    }
+
+    fn window(edit_response: bool) -> (tempfile::TempDir, Runtime<App>) {
+        EDIT_RESPONSE.set(edit_response);
+        TAKEN.with(|k| *k.borrow_mut() = (None, None));
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let rt = Runtime::new(App::new(&dir, true), view, (520.0, 2400.0), 1.0, false);
+        (temp, rt)
+    }
+
+    fn has(rt: &mut Runtime<App>, key: &str) -> bool {
+        fn find(n: &Value, key: &str) -> bool {
+            n["key"] == key
+                || n["children"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|c| find(c, key)))
+        }
+        find(&rt.tree(), key)
+    }
+
+    fn taken() -> (Option<String>, Option<String>) {
+        TAKEN.with(|k| k.borrow().clone())
+    }
+
+    #[test]
+    fn a_response_shown_as_a_record_keeps_its_headers_read_only() {
+        let (_temp, mut rt) = window(false);
+        assert!(has(&mut rt, "t-req-headers-0-value"));
+        assert!(has(&mut rt, "t-req-headers-add"));
+        assert!(has(&mut rt, "t-resp-headers"));
+        assert!(!has(&mut rt, "t-resp-headers-0-value"));
+        assert!(!has(&mut rt, "t-resp-headers-0-remove"));
+        assert!(!has(&mut rt, "t-resp-headers-add"));
+    }
+
+    #[test]
+    fn an_edited_response_adds_and_removes_header_rows() {
+        let (_temp, mut rt) = window(true);
+        assert!(has(&mut rt, "t-resp-headers-0-value"));
+        assert!(rt.press_key("t-resp-headers-0-remove"));
+        assert_eq!(
+            taken().1.as_deref(),
+            Some("HTTP/1.1 200 OK\nContent-Length: 2\n\nok")
+        );
+        assert!(rt.focus("t-resp-headers-new-name:input"));
+        assert!(rt.type_text("X-Frame-Options"));
+        assert!(rt.focus("t-resp-headers-new-value:input"));
+        assert!(rt.type_text("DENY"));
+        assert!(rt.press_key("t-resp-headers-add"));
+        assert_eq!(
+            taken().1.as_deref(),
+            Some(
+                "HTTP/1.1 200 OK\nContent-Type: text/plain\nContent-Length: 2\nX-Frame-Options: DENY\n\nok"
+            )
+        );
+        assert_eq!(taken().0, None, "the request was not touched");
+        // The new row is empty again for the next one.
+        assert_eq!(
+            rt.state().organizer.inspector_state,
+            InspectorState::default()
+        );
+    }
+
+    #[test]
+    fn a_refused_add_says_why_under_its_table_and_changes_nothing() {
+        let (_temp, mut rt) = window(false);
+        assert!(rt.focus("t-cookies-new-name:input"));
+        assert!(rt.type_text("a b"));
+        assert!(rt.press_key("t-cookies-add"));
+        assert_eq!(taken(), (None, None));
+        assert!(has(&mut rt, "t-cookies-refused"));
+        // The next edit made clears the reason.
+        assert!(rt.press_key("t-query-0-remove"));
+        assert_eq!(
+            taken().0.as_deref(),
+            Some(REQUEST.replace("/cart?x=1", "/cart").as_str())
+        );
+        assert!(!has(&mut rt, "t-cookies-refused"));
     }
 }

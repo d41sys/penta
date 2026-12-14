@@ -15,7 +15,7 @@ expect history-r45-duration text = 25.02 s
 expect history-r46-title text = Page 39
 expect history-r45-tool text = Repeater
 expect history-r46-version text = HTTP/2
-expect history-grid:r48 y = 163
+expect history-grid:r48 y = 162
 # No frame budget here: this runs as a debug build, where a frame that lays out new text
 # (a sort, a filter, a detail that lands: 40 lines a side) takes 10-30 ms. A key that moves
 # the selection builds only the two rows whose choice changed; the optimised build was
@@ -25,19 +25,19 @@ expect history-grid:r48 y = 163
 press history-grid:h:host
 tick 100
 settle
-expect history-grid:r10 y = 163
+expect history-grid:r10 y = 162
 press history-grid:h:id
 tick 100
 settle
-expect history-grid:r48 y = 163
+expect history-grid:r48 y = 162
 
 # More rows lie below, none above: the bottom edge fades (22 px over the grid's last pixels,
-# from y 450; the fade is a box of no size that its strokes are drawn from), the top does
-# not. A press on the fade reaches the row under it, #39.
-expect history-grid-fade-bottom y > 449.9
-expect history-grid-fade-bottom y < 450.1
+# from y 449; the fade is a box of no size that its strokes are drawn from), the top does
+# not. A press on the fade (y 465, inside it, over the row #39 that runs 450 to 482) reaches the row.
+expect history-grid-fade-bottom y > 448.9
+expect history-grid-fade-bottom y < 449.1
 expect-missing history-grid-fade-top
-press-at 600 471
+press-at 600 465
 tick 100
 settle
 expect-a11y history-grid:r39 states contains selected
@@ -142,7 +142,7 @@ expect history-response-t2 text = 00000020  65 3a 20 69 6d 61 67 65  2f 70 6e 67
 
 # A row's menu acts on that row (#43, the sixth row): one scope item that flips once the
 # host is added, Copy › URL, Highlight, Annotate › a note, Copy › Python.
-expect history-grid:r43 y = 323
+expect history-grid:r43 y = 322
 secondary-press-at 600 339
 tick 100
 settle
@@ -235,8 +235,8 @@ settle
 press history-col-color
 tick 100
 settle
-expect history-grid:r43 y = 323
-expect history-r43-color y = 333
+expect history-grid:r43 y = 322
+expect history-r43-color y = 332
 
 # More, Purge all asks first; Cancel keeps everything. Purge host drops one host's rows.
 press history-chip-columns

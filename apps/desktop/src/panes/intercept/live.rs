@@ -352,11 +352,27 @@ fn the_queue_over_a_live_proxy() {
              press intercept-editor:copy\n\
              expect-clipboard HTTP/1.1 200 OK\\ncontent-type: text/plain\\ncontent-length: 11\\nconnection: close\\n\\nhello /pair\n\
              {}\n\
+             press intercept-view:2\ntick 100\nsettle\n\
+             expect intercept-inspector-resp-headers-0-value:input value = text/plain\n\
+             scroll-to-end intercept-inspector-scroll\ntick 100\n\
+             focus intercept-inspector-resp-headers-new-name:input\ntype X-Frame-Options\ntick 100\n\
+             focus intercept-inspector-resp-headers-new-value:input\ntype DENY\ntick 100\n\
+             press intercept-inspector-resp-headers-add\ntick 100\nsettle\n\
+             expect intercept-inspector-resp-headers-3-name:input value = X-Frame-Options\n\
+             {}\n\
              press intercept-forward\ntick 100\nsettle",
-            shots_of(&shots, "pair")
+            shots_of(&shots, "pair"),
+            shots_of(&shots, "pair-inspector")
         ),
     );
-    assert!(reply(&pair).ends_with("hello /pair"));
+    let answered = reply(&pair);
+    assert!(answered.ends_with("hello /pair"), "{answered}");
+    assert!(
+        answered
+            .to_ascii_lowercase()
+            .contains("x-frame-options: deny"),
+        "the header added in the Inspector went to the client: {answered}"
+    );
     until(&mut rt, "the queue empty", |app| app.intercept.held == 0);
 
     // Forward all releases every held message unchanged; Drop all answers each with a 502.
@@ -634,4 +650,160 @@ fn match_and_replace_applies_through_the_proxy_and_the_capture_views_read_the_st
         &shots,
         "press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle",
     );
+}
+
+/// A server that reads each request whole, head and body, and keeps its bytes.
+fn upload_server() -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let log = Arc::clone(&log);
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                let mut chunk = [0_u8; 65536];
+                let need = loop {
+                    let Some(head_end) = got.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        match conn.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                got.extend_from_slice(&chunk[..n]);
+                                continue;
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    break head_end + 4 + length;
+                };
+                while got.len() < need {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                log.lock().unwrap().push(got);
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// A 1 MiB request held by the queue, edited in the head of the editor and forwarded, reaches
+/// the server byte for byte: the headers with the edit, then the body as it was. Copy all and
+/// Find's Replace all act on the whole of it.
+#[test]
+fn a_large_held_request_is_forwarded_exactly() {
+    let (server, seen) = upload_server();
+    let folder = workspace(server, "large");
+    let shots = folder.parent().unwrap().join("shots");
+    std::fs::create_dir_all(shots.join("trees")).unwrap();
+    let mut rt = Runtime::new(
+        App::new(&folder, true),
+        crate::view,
+        (1512.0, 949.0),
+        1.0,
+        false,
+    );
+    crate::setup(&mut rt, true);
+    step(
+        &mut rt,
+        &shots,
+        "size 1512 949\na11y on\nkey 2 cmd\ntick 100\nsettle\n\
+         press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle\n\
+         press intercept-enabled\ntick 100\nsettle\n\
+         expect intercept-enabled checked = true",
+    );
+    let proxy: SocketAddr = rt.state().proxy_addr.clone().unwrap().parse().unwrap();
+    let mut body = String::new();
+    let mut n = 0;
+    while body.len() < 1 << 20 {
+        body.push_str(&format!("{{\"row\":{n},\"v\":\"caf\u{e9} \u{20ac}\"}}\n"));
+        n += 1;
+    }
+    let sent = format!(
+        "POST http://{server}/up HTTP/1.1\r\nHost: {server}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (tx, rx) = channel();
+    let proxy_in = proxy;
+    thread::spawn(move || {
+        let mut stream = TcpStream::connect(proxy_in).unwrap();
+        stream.write_all(sent.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = stream.read_to_string(&mut out);
+        let _ = tx.send(out);
+    });
+    until(&mut rt, "the upload held", |app| app.intercept.held == 1);
+    step(
+        &mut rt,
+        &shots,
+        "settle\nexpect intercept-editor-capped w > 10",
+    );
+
+    // Edit a header at the top of the editor.
+    assert!(rt.focus("intercept-editor:input"));
+    for key in [
+        weft::KeyEvent::new("ArrowUp").cmd(),
+        weft::KeyEvent::new("ArrowDown"),
+    ] {
+        rt.key_down(&key);
+        rt.run_proxied();
+        rt.frame();
+    }
+    assert!(rt.ime_insert("X-Edit: 1\n", None));
+    rt.run_proxied();
+    rt.frame();
+    step(&mut rt, &shots, "tick 100\nsettle");
+
+    // Copy all puts the whole message on the clipboard.
+    assert!(rt.press_key("intercept-editor-copy-all"));
+    step(&mut rt, &shots, "tick 100\nsettle");
+    let copied = rt.clipboard().unwrap_or_default();
+    assert!(copied.contains("X-Edit: 1") && copied.ends_with(&body.replace("\r\n", "\n")));
+
+    // Replace all reaches the part the editor does not show.
+    let held = crate::panes::intercept::queue::find_held(rt.state())
+        .unwrap()
+        .to_string();
+    assert!(held.len() > 1 << 20 && held.ends_with(&body));
+    let (all, count) = crate::shell::find::matching::Finder::new(
+        "row",
+        crate::shell::find::matching::Options::default(),
+    )
+    .unwrap()
+    .unwrap()
+    .replace_all(&held, "ROW");
+    assert_eq!(count, n);
+    rt.update(|app, _| crate::panes::intercept::queue::find_set_held(app, &all));
+    step(&mut rt, &shots, "tick 100\nsettle");
+    let held = crate::panes::intercept::queue::find_held(rt.state())
+        .unwrap()
+        .to_string();
+    assert_eq!(held, all, "the replaced text is the message");
+    rt.update(|app, _| crate::panes::intercept::queue::find_set_held(app, &copied));
+    step(&mut rt, &shots, "tick 100\nsettle");
+
+    // Forward: the server reads the head with the edit and the body as it was.
+    assert!(rt.press_key("intercept-forward"));
+    step(&mut rt, &shots, "tick 100\nsettle");
+    let _ = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    let got = seen.lock().unwrap()[0].clone();
+    let head_end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
+    assert!(head.contains("x-edit: 1"), "{head}");
+    assert_eq!(got.len() - head_end, body.len(), "the body's length");
+    assert!(got[head_end..] == *body.as_bytes(), "the body's bytes");
 }

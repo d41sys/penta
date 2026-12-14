@@ -25,6 +25,14 @@
 //!    sideways at rest (a clipped placeholder, a half-cut column).
 //! 6. `stretch`: a segmented control's segments and a select hug their labels.
 //!
+//! 7. `rules`: a boundary has one device. Two parallel rules within 24 px of each other with
+//!    nothing but padding between them are one too many, and a rule directly under a section or
+//!    region title (a heading, or 15+ px at 600) draws a line under a name for the content it
+//!    names. The island header's rule is the one structural rule and is exempt from the second.
+//!    The tree has no fill or border field (Weft's `tree` step is outside this repo), so a rule is
+//!    a childless box at most 1.5 px high and 24 px wide, and "a rule plus a surface step" is not
+//!    detected.
+//!
 //! § 6's rule 7 (copy: middle dots, eyebrows) is waived: the owner keeps React's words.
 //!
 //! Pane cases still waiting for their restyle are listed in `tests/layout_lint.allow`: their
@@ -769,16 +777,18 @@ enum Rule {
     Inset,
     Clip,
     Stretch,
+    Rules,
 }
 
 impl Rule {
-    const ALL: [Rule; 6] = [
+    const ALL: [Rule; 7] = [
         Rule::ControlSize,
         Rule::Type,
         Rule::Spacing,
         Rule::Inset,
         Rule::Clip,
         Rule::Stretch,
+        Rule::Rules,
     ];
 
     fn name(self) -> &'static str {
@@ -789,6 +799,7 @@ impl Rule {
             Rule::Inset => "4 inset",
             Rule::Clip => "5 clip",
             Rule::Stretch => "6 stretch",
+            Rule::Rules => "7 rules",
         }
     }
 }
@@ -1612,7 +1623,211 @@ fn lint_shot(typer: &mut Typer, shot: &Shot) -> Vec<Finding> {
         insets(&mut lint, body, &owner);
     }
     overlaps(&mut lint, &shot.tree, window);
+    let mut scopes = Vec::new();
+    rule_scopes(&shot.tree, "shell", &mut scopes);
+    for (scope, owner) in scopes {
+        rules(&mut lint, scope, &owner);
+    }
     lint.out
+}
+
+/// What rule 7 looks at as one piece: an island (its header, toolbar and body) or an overlay (a
+/// popover, a dialog, a menu), with its owner. Overlays are scopes of their own and are not part
+/// of what they open from.
+fn rule_scopes<'a>(n: &'a Node, owner: &str, out: &mut Vec<(&'a Node, String)>) {
+    if n.leaving {
+        return;
+    }
+    let body = n
+        .kids
+        .iter()
+        .find(|k| k.key.starts_with("shell-island-") && k.key.ends_with("-body"));
+    let mut owner = owner.to_string();
+    if let Some(body) = body {
+        owner = body
+            .key
+            .trim_start_matches("shell-island-")
+            .trim_end_matches("-body")
+            .to_string();
+        out.push((n, owner.clone()));
+    } else if n.overlay {
+        let pane = PANES
+            .iter()
+            .filter(|p| {
+                n.key
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|k| k.starts_with('-'))
+            })
+            .max_by_key(|p| p.len());
+        owner = pane.cloned().unwrap_or_else(|| "shell".to_string());
+        out.push((n, owner.clone()));
+    }
+    for k in &n.kids {
+        rule_scopes(k, &owner, out);
+    }
+}
+
+/// A rule: a box with nothing in it, at most 1.5 px high and 24 px wide.
+fn hline(n: &Node) -> bool {
+    n.kids.is_empty()
+        && n.b.h > 0.0
+        && n.b.h <= 1.5
+        && n.b.w >= 24.0
+        && n.role != "splitter"
+        && !n.key.contains("-fade")
+}
+
+/// What a rule sits among: its rules and what shows between them.
+#[derive(Default)]
+struct Drawn {
+    rules: Vec<(Rect, String)>,
+    content: Vec<Rect>,
+}
+
+fn collect_rules(n: &Node, anchor: &str, root: bool, out: &mut Drawn) {
+    if n.leaving || n.b.empty() && !n.kids.is_empty() || (n.overlay && !root) {
+        return;
+    }
+    if code_editor(n) || markdown(n) || canvas(n) {
+        out.content.push(n.b);
+        return;
+    }
+    let anchor = if n.key.is_empty() { anchor } else { &n.key };
+    if hline(n) {
+        out.rules
+            .push((n.b, format!("{anchor}/rule@y{:.0}", n.b.y)));
+        return;
+    }
+    if n.content()
+        || matches!(
+            n.role.as_str(),
+            "menuitem" | "row" | "cell" | "gridcell" | "listitem" | "option" | "tab" | "image"
+        )
+    {
+        out.content.push(n.b);
+    }
+    for k in &n.kids {
+        collect_rules(k, anchor, false, out);
+    }
+}
+
+/// Rule 7. See the module comment.
+fn rules(lint: &mut Lint, scope: &Node, owner: &str) {
+    let mut seen = Drawn::default();
+    collect_rules(scope, &scope.key, true, &mut seen);
+    let mut sorted: Vec<&(Rect, String)> = seen.rules.iter().collect();
+    sorted.sort_by(|a, b| a.0.y.total_cmp(&b.0.y).then(a.0.x.total_cmp(&b.0.x)));
+    let ctx = Ctx {
+        owner: owner.to_string(),
+        zone: Zone::Other,
+        clip: lint.window,
+        clip_by: "window".to_string(),
+        in_control: None,
+        tip: false,
+        tip_dist: None,
+        overlay: false,
+        in_cell: false,
+        cell: None,
+        in_kit: false,
+        in_select: false,
+        frame: None,
+    };
+    for (i, (a, an)) in sorted.iter().enumerate() {
+        for (b, bn) in &sorted[i + 1..] {
+            let dy = (b.y - a.bottom()).max(0.0);
+            if dy >= 24.0 {
+                break;
+            }
+            let shared = a.right().min(b.right()) - a.x.max(b.x);
+            if shared < 0.5 * a.w.min(b.w) {
+                continue;
+            }
+            let (lo, hi) = (a.x.max(b.x), a.right().min(b.right()));
+            let between = seen.content.iter().any(|c| {
+                c.bottom() > a.bottom() + EPS
+                    && c.y < b.y - EPS
+                    && c.x < hi - EPS
+                    && c.right() > lo + EPS
+                    && !c.nothing()
+            });
+            if between {
+                continue;
+            }
+            lint.out.push(Finding {
+                owner: ctx.owner.clone(),
+                place: lint.place.clone(),
+                rule: Rule::Rules,
+                element: an.clone(),
+                detail: format!(
+                    "parallel rules {dy:.0} px apart with only padding between them: {an} and {bn}"
+                ),
+            });
+        }
+    }
+    title_rules(lint, scope, &ctx);
+}
+
+/// A title in `n` that ends within 24 px above `y`: a heading, or text of 15+ px at 600.
+fn title_above(lint: &mut Lint, n: &Node, y: f32) -> Option<String> {
+    if n.leaving || n.overlay || n.b.empty() && !n.kids.is_empty() {
+        return None;
+    }
+    let near = n.b.bottom() <= y + EPS && y - n.b.bottom() <= 24.0;
+    if near && n.role == "heading" {
+        return Some(n.name());
+    }
+    if near
+        && n.role == "text"
+        && let Some(t) = n.text.as_deref().filter(|t| !t.trim().is_empty())
+        && let Ident::Known(face) = lint.typer.identify(t, n.b)
+        && face.size >= 15.0
+        && face.weight >= 600
+    {
+        return Some(n.name());
+    }
+    n.kids.iter().find_map(|k| title_above(lint, k, y))
+}
+
+fn title_rules(lint: &mut Lint, n: &Node, ctx: &Ctx) {
+    if n.leaving || n.b.empty() && !n.kids.is_empty() {
+        return;
+    }
+    if code_editor(n) || markdown(n) || canvas(n) {
+        return;
+    }
+    // The rule under an island's header is its one structural rule.
+    let tile = n
+        .kids
+        .iter()
+        .any(|k| k.key.starts_with("shell-island-") && k.key.ends_with("-body"));
+    if !tile {
+        let mut before: Option<&Node> = None;
+        for k in &n.kids {
+            if k.b.nothing() {
+                continue;
+            }
+            if hline(k)
+                && let Some(p) = before
+                && !hline(p)
+                && let Some(title) = title_above(lint, p, k.b.y)
+            {
+                let anchor = if n.key.is_empty() { "row" } else { &n.key };
+                lint.out.push(Finding {
+                    owner: ctx.owner.clone(),
+                    place: lint.place.clone(),
+                    rule: Rule::Rules,
+                    element: format!("{anchor}/rule@y{:.0}", k.b.y),
+                    detail: format!("a rule directly under the title {title}"),
+                });
+            }
+            before = Some(k);
+        }
+    }
+    for k in &n.kids {
+        if !(k.overlay && !n.overlay) {
+            title_rules(lint, k, ctx);
+        }
+    }
 }
 
 /// Rule 5, drawn over: two things that show do not cover one another (a segment's words over
@@ -1788,14 +2003,20 @@ fn every_pane() {
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let found = std::sync::Mutex::new(BTreeMap::new());
+    let broken = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..workers.min(panes.len()) {
             s.spawn(|| {
                 while let Some((id, title)) =
                     panes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
-                    let list = pane_findings(id, title);
-                    found.lock().unwrap().insert(id.clone(), list);
+                    // A pane whose script cannot run is reported with the rest, not instead of them.
+                    match std::panic::catch_unwind(|| pane_findings(id, title)) {
+                        Ok(list) => {
+                            found.lock().unwrap().insert(id.clone(), list);
+                        }
+                        Err(_) => broken.lock().unwrap().push(id.clone()),
+                    }
                 }
             });
         }
@@ -1806,6 +2027,11 @@ fn every_pane() {
         .filter(|(owner, list)| std::panic::catch_unwind(|| verdict(owner, list)).is_err())
         .map(|(owner, _)| owner)
         .collect();
+    let broken = broken.into_inner().unwrap();
+    assert!(
+        broken.is_empty(),
+        "the script of {broken:?} did not run (layout findings in {failed:?})"
+    );
     assert!(failed.is_empty(), "layout findings in {failed:?}");
 }
 

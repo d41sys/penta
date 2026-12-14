@@ -19,7 +19,7 @@ use penta_proxy::{
     run_decoder_pipeline, smart_decode,
 };
 use serde_json::{Map, Value};
-use weft::kit::{Banner, Checkbox, MenuOption, Tone};
+use weft::kit::{Banner, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cx, El, col, el, row};
 
 use crate::App;
@@ -1122,7 +1122,6 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message, part: Part) {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let width = app.pane_width(cx, Pane::Decoder);
     let size = Size::of(width);
     let body = match app.decoder.tab {
@@ -1134,7 +1133,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .child(toolbar(app, width, cx))
-        .child(ui::divider(t))
         .child(body)
 }
 
@@ -1326,9 +1324,7 @@ fn pipeline_view(app: &App, size: Size, cx: &Cx) -> El<App> {
         );
     }
     for (idx, step) in d.steps.iter().enumerate() {
-        chain = chain
-            .child(step_row(app, idx, step, cx))
-            .child(ui::divider(t));
+        chain = chain.child(step_row(app, idx, step, cx));
     }
     content = content.child(chain);
 
@@ -1475,7 +1471,7 @@ fn step_row(app: &App, idx: usize, step: &DecoderStep, cx: &Cx) -> El<App> {
             }
             if *mode != AesMode::Gcm {
                 line = line.child(
-                    Checkbox::new(format!("decoder-step-padding-{idx}"), "PKCS#7 padding")
+                    ui::checkbox(format!("decoder-step-padding-{idx}"), "PKCS#7 padding")
                         .state(*padding)
                         .on_change(move |s: &mut App, _, _| {
                             toggle_step_padding(&mut s.decoder, idx);
@@ -1690,11 +1686,12 @@ fn jwt_parts(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
     if size == Size::Compact {
         col().w_full().shrink(0.0).child(header).child(claims)
     } else {
+        // Two rounded wells: a gap between them, not a line that would run into their corners.
         row()
             .w_full()
             .shrink(0.0)
+            .gap(Tokens::of(t).block)
             .child(header.w(0.0).grow(1.0))
-            .child(ui::vdivider(t))
             .child(claims.w(0.0).grow(1.0))
     }
 }
@@ -1765,7 +1762,7 @@ fn jwt_verification(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
         "decoder-jwt-verify",
         "Verification",
         Some(&description),
-        rows,
+        [form::sections("decoder-jwt-verify-stack", rows)],
     )
 }
 
@@ -1969,7 +1966,7 @@ fn jwt_sign_section(app: &App, size: Size, cx: &Cx) -> El<App> {
         "decoder-jwt-sign-section",
         "Sign and verify",
         Some("HS256, HS384, HS512, RS256 and ES256."),
-        rows,
+        [form::sections("decoder-jwt-sign-section-stack", rows)],
     )
 }
 
@@ -2248,7 +2245,7 @@ fn jwt_forge_section(app: &App, size: Size, cx: &Cx) -> El<App> {
         "decoder-jwt-forge-section",
         "Forge and re-sign",
         Some("Forge variants builds every attack token; pick the ones to send below."),
-        rows,
+        [form::sections("decoder-jwt-forge-section-stack", rows)],
     )
 }
 
@@ -2291,7 +2288,7 @@ fn variants_list(app: &App, forged: &JwtForgeResult, cx: &Cx) -> El<App> {
         let vid = variant.id.clone();
         let copy_tok = variant.token.clone();
         let load_tok = variant.token.clone();
-        list = list.child(ui::divider(t)).child(
+        list = list.child(
             row()
                 .key(format!("decoder-jwt-variant-{i}"))
                 .w_full()
@@ -2299,7 +2296,7 @@ fn variants_list(app: &App, forged: &JwtForgeResult, cx: &Cx) -> El<App> {
                 .gap(tk.gap)
                 .align(Align::Center)
                 .child(
-                    Checkbox::new(
+                    ui::checkbox(
                         format!("decoder-jwt-var-check-{i}"),
                         format!("Send {}", variant.id),
                     )
@@ -2504,9 +2501,6 @@ fn jwt_attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
                 .response
                 .as_ref()
                 .map_or_else(|| "—".to_string(), |p| format!("{} B", p.length));
-            if i > 0 {
-                table = table.child(ui::divider(t));
-            }
             table = table.child(
                 row()
                     .key(format!("decoder-jwt-attack-row-{i}"))
@@ -2544,7 +2538,7 @@ fn jwt_attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
         Some(
             "Each chosen variant replaces the token in this request, within workspace scope and pacing.",
         ),
-        rows,
+        [form::sections("decoder-jwt-attack-section-stack", rows)],
     )
 }
 

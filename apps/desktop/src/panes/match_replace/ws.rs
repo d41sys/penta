@@ -3,7 +3,7 @@
 //! `host.ws_controller()`. The rule being edited is the table's selection.
 
 use penta_proxy::{WsMatchKind, WsRewriteRule, WsRuleDirection};
-use weft::kit::{Checkbox, Switch, SwitchSize, Tone};
+use weft::kit::{SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
 
 use crate::App;
@@ -259,7 +259,7 @@ fn rule_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
     };
     let selected = app.match_replace.ws.form.editing.as_ref() == Some(&rule.id);
     let cols = rule_cols(&ink, size);
-    let sw = Switch::new(
+    let sw = ui::switch(
         format!("websockets-rule-on-{i}"),
         format!("Enable rule {}", rule.pattern),
     )
@@ -479,7 +479,7 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
             "websockets-rule-in-scope-field",
             "Items",
             row().h(tk.control_h).align(Align::Center).child(
-                Checkbox::new("websockets-rule-in-scope", "Only in-scope items")
+                ui::checkbox("websockets-rule-in-scope", "Only in-scope items")
                     .state(f.in_scope_only)
                     .on_change(|s: &mut App, _, c| {
                         s.match_replace.ws.form.in_scope_only = c.is_on();

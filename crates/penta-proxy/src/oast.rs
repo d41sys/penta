@@ -127,7 +127,11 @@ pub async fn start_oast_catcher(
             tokio::select! {
                 _ = &mut rx => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, remote)) = accepted else { break };
+                    let Ok((stream, remote)) = accepted else {
+                        // A failed accept (out of descriptors) is temporary: pause, keep listening.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
                     let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
                         drop(stream);
                         continue;

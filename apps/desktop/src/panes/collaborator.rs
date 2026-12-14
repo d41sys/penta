@@ -1,6 +1,6 @@
-//! Collaborator (OAST) pane: built-in HTTP and DNS callback catchers (`penta_proxy::oast`,
-//! `penta_proxy::oast_dns`), unique payload identifier generation, live interaction attribution,
-//! and headers/body detail inspection.
+//! Collaborator (OAST) pane: built-in HTTP, DNS and SMTP callback catchers
+//! (`penta_proxy::oast`, `penta_proxy::oast_dns`, `penta_proxy::oast_smtp`), unique payload
+//! identifier generation, live interaction attribution, and request, lookup and mail detail.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -11,12 +11,17 @@ use penta_core::{EventKind, OastCallbackRecord, WorkspaceEvent, WorkspaceStore};
 use penta_proxy::oast_dns::{
     RunningDnsCatcher, default_answer_ip, normalize_dns_zone, start_dns_catcher,
 };
+use penta_proxy::oast_smtp::{
+    RunningSmtpCatcher, SMTP_LABEL, SmtpConversation, SmtpLimits, SmtpOutcome, SmtpTurn,
+    smtp_payload_address, start_smtp_catcher,
+};
 use penta_proxy::{
     RunningOastCatcher, attribute_oast_callback, generate_oast_identifier, reachable_callback_addr,
     start_oast_catcher,
 };
 use serde::{Deserialize, Serialize};
-use weft::kit::{Banner, Checkbox, ContextMenu, ContextMenuModel, MenuOption, Switch, Tone};
+use tokio::sync::Mutex;
+use weft::kit::{Banner, ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{Act, Align, Builtin, ContextEvent, Cx, El, col, row};
 
 use crate::App;
@@ -73,6 +78,8 @@ pub struct CollaboratorSettings {
     pub dns_zone: String,
     /// IPv4 address `A` answers carry; empty uses this machine's address.
     pub dns_answer_ip: String,
+    pub smtp_bind_address: String,
+    pub smtp_port: u16,
 }
 
 impl Default for CollaboratorSettings {
@@ -86,6 +93,8 @@ impl Default for CollaboratorSettings {
             dns_port: 8853,
             dns_zone: String::new(),
             dns_answer_ip: String::new(),
+            smtp_bind_address: "127.0.0.1".to_string(),
+            smtp_port: 8825,
         }
     }
 }
@@ -105,6 +114,14 @@ pub struct DnsCatcherStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmtpCatcherStatus {
+    pub listen_addr: String,
+    pub reachable_addr: String,
+    pub hits_total: u64,
+    pub network_exposed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollaboratorStatus {
     pub running: bool,
     pub listen_addr: Option<String>,
@@ -114,6 +131,7 @@ pub struct CollaboratorStatus {
     pub settings: CollaboratorSettings,
     pub payload_base: String,
     pub dns: Option<DnsCatcherStatus>,
+    pub smtp: Option<SmtpCatcherStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +139,8 @@ pub struct CollaboratorPayload {
     pub identifier: String,
     pub url: String,
     pub dns_host: Option<String>,
+    /// The payload as a mail address while the SMTP listener runs.
+    pub mail: Option<String>,
     pub created_at_ms: i64,
 }
 
@@ -129,6 +149,7 @@ pub struct CollaboratorIdentifierRow {
     pub identifier: String,
     pub url: String,
     pub dns_host: Option<String>,
+    pub mail: Option<String>,
     pub created_at_ms: i64,
     pub hits: usize,
     pub last_hit_ms: Option<i64>,
@@ -138,6 +159,8 @@ pub struct CollaboratorIdentifierRow {
 pub struct CollaboratorInteraction {
     pub record: OastCallbackRecord,
     pub matched_identifier: Option<String>,
+    /// The envelope and conversation of an SMTP interaction, read once when polled.
+    pub smtp: Option<SmtpConversation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +284,17 @@ fn dns_host(settings: &CollaboratorSettings, identifier: &str) -> Option<String>
     (!settings.dns_zone.is_empty()).then(|| format!("{identifier}.{}", settings.dns_zone))
 }
 
+/// The payload as a mail address, while the SMTP listener runs: under the DNS zone when one is
+/// set, else at the listener's reachable address.
+fn mail_address(
+    settings: &CollaboratorSettings,
+    smtp: Option<&RunningSmtpCatcher>,
+    identifier: &str,
+) -> Option<String> {
+    let zone = (!settings.dns_zone.is_empty()).then_some(settings.dns_zone.as_str());
+    smtp.map(|c| smtp_payload_address(identifier, zone, c.reachable_addr.ip()))
+}
+
 fn network_callback_url(status: &CollaboratorStatus) -> Option<String> {
     if !status.running || !status.network_exposed {
         return None;
@@ -271,8 +305,84 @@ fn network_callback_url(status: &CollaboratorStatus) -> Option<String> {
         .map(|addr| format!("http://{addr}/cb/"))
 }
 
-fn is_dns_interaction(interaction: &CollaboratorInteraction) -> bool {
-    interaction.record.label == "dns"
+/// What kind of callback an interaction is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proto {
+    Http,
+    Dns,
+    Smtp,
+}
+
+impl Proto {
+    fn of(interaction: &CollaboratorInteraction) -> Proto {
+        match interaction.record.label.as_str() {
+            "dns" => Proto::Dns,
+            SMTP_LABEL => Proto::Smtp,
+            _ => Proto::Http,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Proto::Http => "HTTP",
+            Proto::Dns => "DNS",
+            Proto::Smtp => "SMTP",
+        }
+    }
+}
+
+/// One line for an SMTP interaction: who sent to whom.
+fn smtp_summary(conv: &SmtpConversation, recipients: &str) -> String {
+    let sender = if conv.mail_from.is_empty() {
+        "<>"
+    } else {
+        &conv.mail_from
+    };
+    if recipients.is_empty() {
+        format!("From {sender}, no recipient")
+    } else {
+        format!("From {sender} to {recipients}")
+    }
+}
+
+/// The conversation as it went: client turns `C:`, server turns `S:`, and the message, in
+/// place where it was sent, one `M:` line per CRLF line. Everything received is escaped, so a
+/// message line or a CR inside a command cannot pass for a turn.
+fn smtp_transcript(conv: &SmtpConversation, message: &str) -> String {
+    let mut out = String::new();
+    for turn in &conv.turns {
+        match turn {
+            SmtpTurn::Client(line) => {
+                out.push_str("C: ");
+                out.push_str(&shown(line));
+            }
+            SmtpTurn::Server(line) => {
+                out.push_str("S: ");
+                out.push_str(&shown(line));
+            }
+            SmtpTurn::Message => {
+                let body = message.strip_suffix("\r\n").unwrap_or(message);
+                for (i, line) in body.split("\r\n").enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str("M: ");
+                    out.push_str(&shown(line));
+                }
+                if conv.outcome == SmtpOutcome::MessageTooLarge {
+                    out.push_str(&format!(
+                        "\n[Cut off after {} bytes; the first part is kept]",
+                        conv.message_bytes
+                    ));
+                }
+            }
+        }
+        out.push('\n');
+    }
+    if conv.turns_cut {
+        out.push_str("[Later turns were not kept]\n");
+    }
+    out
 }
 
 fn callback_headers(headers_json: &str) -> Vec<(String, String)> {
@@ -317,25 +427,32 @@ fn dns_query_type(interaction: &CollaboratorInteraction) -> String {
         })
 }
 
-/// Which kinds of interaction the Filter shows: HTTP, DNS, each on or off.
+/// Which kinds of interaction the Filter shows: HTTP, DNS, SMTP, each on or off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Kinds {
     http: bool,
     dns: bool,
+    smtp: bool,
 }
 
 impl Kinds {
     const ALL: Kinds = Kinds {
         http: true,
         dns: true,
+        smtp: true,
     };
 
     fn keeps(self, item: &CollaboratorInteraction) -> bool {
-        if is_dns_interaction(item) {
-            self.dns
-        } else {
-            self.http
+        match Proto::of(item) {
+            Proto::Http => self.http,
+            Proto::Dns => self.dns,
+            Proto::Smtp => self.smtp,
         }
+    }
+
+    /// How many kinds are turned off.
+    fn hidden(self) -> usize {
+        usize::from(!self.http) + usize::from(!self.dns) + usize::from(!self.smtp)
     }
 }
 
@@ -353,13 +470,14 @@ fn filter_interactions<'a>(
                 return true;
             }
             let haystack = format!(
-                "{}\n{}\n{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 item.matched_identifier.as_deref().unwrap_or(""),
                 item.record.token,
                 item.record.method,
                 item.record.path,
                 item.record.remote_addr,
                 item.record.body_preview,
+                item.smtp.as_ref().map_or("", |c| c.mail_from.as_str()),
             )
             .to_ascii_lowercase();
             haystack.contains(&needle)
@@ -367,14 +485,56 @@ fn filter_interactions<'a>(
         .collect()
 }
 
-fn status_of(
-    store: &WorkspaceStore,
-    catcher: Option<&RunningOastCatcher>,
-    dns: Option<&RunningDnsCatcher>,
-) -> CollaboratorStatus {
+/// The three listeners' slots, shared with the host.
+#[derive(Debug, Clone)]
+struct Catchers {
+    http: Arc<Mutex<Option<RunningOastCatcher>>>,
+    dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
+    smtp: Arc<Mutex<Option<RunningSmtpCatcher>>>,
+}
+
+impl Catchers {
+    /// A snapshot under all three locks, taken in the order every caller locks them: HTTP,
+    /// DNS, SMTP.
+    async fn snapshot(
+        &self,
+        store: &WorkspaceStore,
+        limit: usize,
+    ) -> Result<CollaboratorSnapshot, String> {
+        let http = self.http.lock().await;
+        let dns = self.dns.lock().await;
+        let smtp = self.smtp.lock().await;
+        build_snapshot(
+            store,
+            Listeners {
+                http: http.as_ref(),
+                dns: dns.as_ref(),
+                smtp: smtp.as_ref(),
+            },
+            limit,
+        )
+    }
+}
+
+/// The running listeners, borrowed while their locks are held.
+#[derive(Debug, Clone, Copy, Default)]
+struct Listeners<'a> {
+    http: Option<&'a RunningOastCatcher>,
+    dns: Option<&'a RunningDnsCatcher>,
+    smtp: Option<&'a RunningSmtpCatcher>,
+}
+
+fn status_of(store: &WorkspaceStore, on: Listeners) -> CollaboratorStatus {
     let settings = load_settings(store);
+    let catcher = on.http;
     CollaboratorStatus {
-        dns: dns.map(|d| DnsCatcherStatus {
+        smtp: on.smtp.map(|c| SmtpCatcherStatus {
+            listen_addr: c.listen_addr.to_string(),
+            reachable_addr: c.reachable_addr.to_string(),
+            hits_total: c.hits_total.load(Ordering::Relaxed),
+            network_exposed: !c.listen_addr.ip().is_loopback(),
+        }),
+        dns: on.dns.map(|d| DnsCatcherStatus {
             listen_addr: d.listen_addr.to_string(),
             zone: d.zone.clone(),
             hits_total: d.hits_total.load(Ordering::Relaxed),
@@ -392,11 +552,10 @@ fn status_of(
 
 fn build_snapshot(
     store: &WorkspaceStore,
-    catcher: Option<&RunningOastCatcher>,
-    dns: Option<&RunningDnsCatcher>,
+    on: Listeners,
     limit: usize,
 ) -> Result<CollaboratorSnapshot, String> {
-    let status = status_of(store, catcher, dns);
+    let status = status_of(store, on);
     let generated: Vec<GeneratedIdentifier> = load_json(store, IDENTIFIERS_KV);
     let callbacks = store
         .list_oast_callbacks(HIT_COUNT_WINDOW)
@@ -415,6 +574,7 @@ fn build_snapshot(
         if record.id > status.settings.cleared_through_id && interactions.len() < shown {
             interactions.push(CollaboratorInteraction {
                 matched_identifier: matched.map(str::to_string),
+                smtp: SmtpConversation::of(&record),
                 record,
             });
         }
@@ -428,6 +588,7 @@ fn build_snapshot(
                 identifier: g.identifier.clone(),
                 url: format!("{}/{}", status.payload_base, g.identifier),
                 dns_host: dns_host(&status.settings, &g.identifier),
+                mail: mail_address(&status.settings, on.smtp, &g.identifier),
                 created_at_ms: g.created_at_ms,
                 hits: count.unwrap_or(0),
                 last_hit_ms: last,
@@ -444,14 +605,16 @@ fn build_snapshot(
     })
 }
 
+/// Make and register `count` identifiers. Callers hold the HTTP listener's lock, which keeps
+/// two of them from losing each other's identifiers.
 fn generate_identifiers(
     store: &WorkspaceStore,
-    catcher: Option<&RunningOastCatcher>,
+    on: Listeners,
     count: usize,
 ) -> Result<Vec<CollaboratorPayload>, String> {
     let count = count.clamp(1, MAX_GENERATE_PER_CALL);
     let settings = load_settings(store);
-    let base = payload_base(&settings, catcher);
+    let base = payload_base(&settings, on.http);
     let mut generated: Vec<GeneratedIdentifier> = load_json(store, IDENTIFIERS_KV);
     let created_at_ms = now_ms();
     let fresh: Vec<GeneratedIdentifier> = (0..count)
@@ -469,6 +632,7 @@ fn generate_identifiers(
         .map(|g| CollaboratorPayload {
             url: format!("{base}/{}", g.identifier),
             dns_host: dns_host(&settings, &g.identifier),
+            mail: mail_address(&settings, on.smtp, &g.identifier),
             identifier: g.identifier,
             created_at_ms: g.created_at_ms,
         })
@@ -478,6 +642,14 @@ fn generate_identifiers(
 // ---- Host backend wiring ------------------------------------------------------------------
 
 impl Host {
+    fn catchers(&self) -> Catchers {
+        Catchers {
+            http: Arc::clone(&self.active_oast),
+            dns: Arc::clone(&self.active_oast_dns),
+            smtp: Arc::clone(&self.active_oast_smtp),
+        }
+    }
+
     /// Effective callback base for out-of-band probes (`<base>/cb`; append `/<token>`): the public
     /// override when set, otherwise the running listener's reachable address. `None` while the
     /// listener is stopped.
@@ -501,13 +673,8 @@ impl Host {
         limit: usize,
     ) -> impl Future<Output = Result<CollaboratorSnapshot, String>> + Send + 'static {
         let store = self.store.clone();
-        let http = Arc::clone(&self.active_oast);
-        let dns = Arc::clone(&self.active_oast_dns);
-        async move {
-            let http_guard = http.lock().await;
-            let dns_guard = dns.lock().await;
-            build_snapshot(&store, http_guard.as_ref(), dns_guard.as_ref(), limit)
-        }
+        let catchers = self.catchers();
+        async move { catchers.snapshot(&store, limit).await }
     }
 
     /// Save the comment of interaction `id` ("" removes it); the comments after the change.
@@ -537,36 +704,31 @@ impl Host {
     ) -> impl Future<Output = Result<CollaboratorSnapshot, String>> + Send + 'static {
         let store = self.store.clone();
         let bus = self.bus.clone();
-        let http = Arc::clone(&self.active_oast);
-        let dns = Arc::clone(&self.active_oast_dns);
+        let catchers = self.catchers();
         async move {
             let mut settings = load_settings(&store);
             settings.bind_address = bind_address.trim().to_string();
             settings.port = port;
             settings.public_base_url = normalize_public_base(&public_base_url)?;
             let addr = listen_socket(&settings.bind_address, settings.port)?;
-            let mut http_guard = http.lock().await;
-            if let Some(mut previous) = http_guard.take() {
-                previous.shutdown();
+            {
+                let mut http_guard = catchers.http.lock().await;
+                if let Some(mut previous) = http_guard.take() {
+                    previous.shutdown();
+                }
+                let catcher = start_oast_catcher(
+                    &addr.to_string(),
+                    allow_network,
+                    store.clone(),
+                    bus,
+                    None,
+                    None,
+                )
+                .await?;
+                save_json(&store, SETTINGS_KV, &settings)?;
+                *http_guard = Some(catcher);
             }
-            let catcher = start_oast_catcher(
-                &addr.to_string(),
-                allow_network,
-                store.clone(),
-                bus,
-                None,
-                None,
-            )
-            .await?;
-            save_json(&store, SETTINGS_KV, &settings)?;
-            *http_guard = Some(catcher);
-            let dns_guard = dns.lock().await;
-            build_snapshot(
-                &store,
-                http_guard.as_ref(),
-                dns_guard.as_ref(),
-                INTERACTION_LIMIT,
-            )
+            catchers.snapshot(&store, INTERACTION_LIMIT).await
         }
     }
 
@@ -574,20 +736,12 @@ impl Host {
         &self,
     ) -> impl Future<Output = Result<CollaboratorSnapshot, String>> + Send + 'static {
         let store = self.store.clone();
-        let http = Arc::clone(&self.active_oast);
-        let dns = Arc::clone(&self.active_oast_dns);
+        let catchers = self.catchers();
         async move {
-            let mut http_guard = http.lock().await;
-            if let Some(mut catcher) = http_guard.take() {
+            if let Some(mut catcher) = catchers.http.lock().await.take() {
                 catcher.shutdown();
             }
-            let dns_guard = dns.lock().await;
-            build_snapshot(
-                &store,
-                http_guard.as_ref(),
-                dns_guard.as_ref(),
-                INTERACTION_LIMIT,
-            )
+            catchers.snapshot(&store, INTERACTION_LIMIT).await
         }
     }
 
@@ -601,8 +755,7 @@ impl Host {
     ) -> impl Future<Output = Result<CollaboratorSnapshot, String>> + Send + 'static {
         let store = self.store.clone();
         let bus = self.bus.clone();
-        let http = Arc::clone(&self.active_oast);
-        let dns = Arc::clone(&self.active_oast_dns);
+        let catchers = self.catchers();
         async move {
             let mut settings = load_settings(&store);
             settings.dns_bind_address = bind_address.trim().to_string();
@@ -619,7 +772,7 @@ impl Host {
                     .map_err(|_| format!("'{}' is not an IPv4 address", settings.dns_answer_ip))?
             };
             {
-                let mut dns_guard = dns.lock().await;
+                let mut dns_guard = catchers.dns.lock().await;
                 if let Some(mut previous) = dns_guard.take() {
                     previous.shutdown();
                 }
@@ -635,14 +788,7 @@ impl Host {
                 save_json(&store, SETTINGS_KV, &settings)?;
                 *dns_guard = Some(catcher);
             }
-            let http_guard = http.lock().await;
-            let dns_guard = dns.lock().await;
-            build_snapshot(
-                &store,
-                http_guard.as_ref(),
-                dns_guard.as_ref(),
-                INTERACTION_LIMIT,
-            )
+            catchers.snapshot(&store, INTERACTION_LIMIT).await
         }
     }
 
@@ -650,23 +796,94 @@ impl Host {
         &self,
     ) -> impl Future<Output = Result<CollaboratorSnapshot, String>> + Send + 'static {
         let store = self.store.clone();
-        let http = Arc::clone(&self.active_oast);
-        let dns = Arc::clone(&self.active_oast_dns);
+        let catchers = self.catchers();
         async move {
-            {
-                let mut dns_guard = dns.lock().await;
-                if let Some(mut catcher) = dns_guard.take() {
-                    catcher.shutdown();
-                }
+            if let Some(mut catcher) = catchers.dns.lock().await.take() {
+                catcher.shutdown();
             }
-            let http_guard = http.lock().await;
-            let dns_guard = dns.lock().await;
-            build_snapshot(
-                &store,
-                http_guard.as_ref(),
-                dns_guard.as_ref(),
-                INTERACTION_LIMIT,
-            )
+            catchers.snapshot(&store, INTERACTION_LIMIT).await
+        }
+    }
+
+    pub(crate) fn collaborator_smtp_start(
+        &self,
+        bind_address: String,
+        port: u16,
+        allow_network: bool,
+    ) -> impl Future<Output = Result<CollaboratorSnapshot, String>> + Send + 'static {
+        let store = self.store.clone();
+        let bus = self.bus.clone();
+        let catchers = self.catchers();
+        async move {
+            let mut settings = load_settings(&store);
+            settings.smtp_bind_address = bind_address.trim().to_string();
+            settings.smtp_port = port;
+            let addr = listen_socket(&settings.smtp_bind_address, port)?;
+            {
+                let mut smtp_guard = catchers.smtp.lock().await;
+                if let Some(mut previous) = smtp_guard.take() {
+                    previous.shutdown();
+                }
+                let catcher = start_smtp_catcher(
+                    &addr.to_string(),
+                    allow_network,
+                    SmtpLimits::default(),
+                    store.clone(),
+                    bus,
+                )
+                .await?;
+                save_json(&store, SETTINGS_KV, &settings)?;
+                *smtp_guard = Some(catcher);
+            }
+            catchers.snapshot(&store, INTERACTION_LIMIT).await
+        }
+    }
+
+    pub(crate) fn collaborator_smtp_stop(
+        &self,
+    ) -> impl Future<Output = Result<CollaboratorSnapshot, String>> + Send + 'static {
+        let store = self.store.clone();
+        let catchers = self.catchers();
+        async move {
+            if let Some(mut catcher) = catchers.smtp.lock().await.take() {
+                catcher.shutdown();
+            }
+            catchers.snapshot(&store, INTERACTION_LIMIT).await
+        }
+    }
+
+    /// Make a payload and send one test mail to its address through the running SMTP listener;
+    /// the address it went to. The locks are let go before the mail is sent, so Stop, Start
+    /// and Poll never wait on the exchange.
+    pub(crate) fn collaborator_smtp_test(
+        &self,
+    ) -> impl Future<Output = Result<(String, CollaboratorSnapshot), String>> + Send + 'static {
+        let store = self.store.clone();
+        let catchers = self.catchers();
+        async move {
+            let (target, address) = {
+                let http_guard = catchers.http.lock().await;
+                let smtp_guard = catchers.smtp.lock().await;
+                let Some(smtp) = smtp_guard.as_ref() else {
+                    return Err("Start the SMTP listener to send a test mail.".to_string());
+                };
+                let made = generate_identifiers(
+                    &store,
+                    Listeners {
+                        http: http_guard.as_ref(),
+                        dns: None,
+                        smtp: Some(smtp),
+                    },
+                    1,
+                )?;
+                let address = made
+                    .into_iter()
+                    .find_map(|p| p.mail)
+                    .ok_or_else(|| "No payload made.".to_string())?;
+                (smtp.test_mail_target(), address)
+            };
+            target.send(&address).await?;
+            Ok((address, catchers.snapshot(&store, INTERACTION_LIMIT).await?))
         }
     }
 
@@ -675,20 +892,12 @@ impl Host {
         public_base_url: String,
     ) -> impl Future<Output = Result<CollaboratorSnapshot, String>> + Send + 'static {
         let store = self.store.clone();
-        let http = Arc::clone(&self.active_oast);
-        let dns = Arc::clone(&self.active_oast_dns);
+        let catchers = self.catchers();
         async move {
             let mut settings = load_settings(&store);
             settings.public_base_url = normalize_public_base(&public_base_url)?;
             save_json(&store, SETTINGS_KV, &settings)?;
-            let http_guard = http.lock().await;
-            let dns_guard = dns.lock().await;
-            build_snapshot(
-                &store,
-                http_guard.as_ref(),
-                dns_guard.as_ref(),
-                INTERACTION_LIMIT,
-            )
+            catchers.snapshot(&store, INTERACTION_LIMIT).await
         }
     }
 
@@ -699,19 +908,18 @@ impl Host {
     + Send
     + 'static {
         let store = self.store.clone();
-        let http = Arc::clone(&self.active_oast);
-        let dns = Arc::clone(&self.active_oast_dns);
+        let catchers = self.catchers();
         async move {
-            let http_guard = http.lock().await;
-            let created = generate_identifiers(&store, http_guard.as_ref(), count)?;
-            let dns_guard = dns.lock().await;
-            let snap = build_snapshot(
-                &store,
-                http_guard.as_ref(),
-                dns_guard.as_ref(),
-                INTERACTION_LIMIT,
-            )?;
-            Ok((created, snap))
+            let http = catchers.http.lock().await;
+            let dns = catchers.dns.lock().await;
+            let smtp = catchers.smtp.lock().await;
+            let on = Listeners {
+                http: http.as_ref(),
+                dns: dns.as_ref(),
+                smtp: smtp.as_ref(),
+            };
+            let created = generate_identifiers(&store, on, count)?;
+            Ok((created, build_snapshot(&store, on, INTERACTION_LIMIT)?))
         }
     }
 
@@ -719,8 +927,7 @@ impl Host {
         &self,
     ) -> impl Future<Output = Result<CollaboratorSnapshot, String>> + Send + 'static {
         let store = self.store.clone();
-        let http = Arc::clone(&self.active_oast);
-        let dns = Arc::clone(&self.active_oast_dns);
+        let catchers = self.catchers();
         async move {
             let newest = store
                 .list_oast_callbacks(1)
@@ -730,14 +937,7 @@ impl Host {
             let mut settings = load_settings(&store);
             settings.cleared_through_id = newest;
             save_json(&store, SETTINGS_KV, &settings)?;
-            let http_guard = http.lock().await;
-            let dns_guard = dns.lock().await;
-            build_snapshot(
-                &store,
-                http_guard.as_ref(),
-                dns_guard.as_ref(),
-                INTERACTION_LIMIT,
-            )
+            catchers.snapshot(&store, INTERACTION_LIMIT).await
         }
     }
 
@@ -745,18 +945,10 @@ impl Host {
         &self,
     ) -> impl Future<Output = Result<CollaboratorSnapshot, String>> + Send + 'static {
         let store = self.store.clone();
-        let http = Arc::clone(&self.active_oast);
-        let dns = Arc::clone(&self.active_oast_dns);
+        let catchers = self.catchers();
         async move {
             save_json(&store, IDENTIFIERS_KV, &Vec::<GeneratedIdentifier>::new())?;
-            let http_guard = http.lock().await;
-            let dns_guard = dns.lock().await;
-            build_snapshot(
-                &store,
-                http_guard.as_ref(),
-                dns_guard.as_ref(),
-                INTERACTION_LIMIT,
-            )
+            catchers.snapshot(&store, INTERACTION_LIMIT).await
         }
     }
 }
@@ -783,6 +975,11 @@ pub struct State {
     dns_answer_ip: String,
     allow_dns_network: bool,
     confirm_dns_network: bool,
+    // SMTP catcher form
+    smtp_bind: String,
+    smtp_port_text: String,
+    allow_smtp_network: bool,
+    confirm_smtp_network: bool,
     // Payload generator & interactions
     count_text: String,
     filter: String,
@@ -842,6 +1039,10 @@ impl Default for State {
             dns_answer_ip: defaults.dns_answer_ip,
             allow_dns_network: false,
             confirm_dns_network: false,
+            smtp_bind: defaults.smtp_bind_address,
+            smtp_port_text: defaults.smtp_port.to_string(),
+            allow_smtp_network: false,
+            confirm_smtp_network: false,
             count_text: "1".to_string(),
             filter: String::new(),
             selected_interaction_id: None,
@@ -868,6 +1069,8 @@ impl State {
         self.dns_port_text = settings.dns_port.to_string();
         self.dns_zone = settings.dns_zone.clone();
         self.dns_answer_ip = settings.dns_answer_ip.clone();
+        self.smtp_bind = settings.smtp_bind_address.clone();
+        self.smtp_port_text = settings.smtp_port.to_string();
     }
 
     fn apply_snapshot(&mut self, snap: CollaboratorSnapshot, sync_form: bool) {
@@ -1126,7 +1329,122 @@ fn stop_dns(app: &mut App) {
     });
 }
 
-fn generate_payloads(app: &mut App, copy_dns: bool) {
+fn start_smtp(app: &mut App, force_allow_network: bool) {
+    let Some(host) = app.host.clone() else { return };
+    if app.collaborator.busy {
+        return;
+    }
+    let Some(port) = parse_port(&app.collaborator.smtp_port_text) else {
+        app.toast(Tone::Danger, "SMTP port must be a number from 1 to 65535.");
+        return;
+    };
+    let bind = app.collaborator.smtp_bind.trim().to_string();
+    let allow_network = force_allow_network || app.collaborator.allow_smtp_network;
+    if !is_loopback_address(&bind) && !allow_network {
+        app.collaborator.confirm_smtp_network = true;
+        return;
+    }
+    app.collaborator.confirm_smtp_network = false;
+    app.collaborator.busy = true;
+    app.spawn(
+        host.collaborator_smtp_start(bind, port, allow_network),
+        |app, _, res| {
+            app.collaborator.busy = false;
+            match res {
+                Ok(snap) => {
+                    let addr = snap
+                        .status
+                        .smtp
+                        .as_ref()
+                        .map(|s| s.listen_addr.clone())
+                        .unwrap_or_default();
+                    app.collaborator.apply_snapshot(snap, true);
+                    app.toast(Tone::Success, format!("SMTP catcher listening on {addr}."));
+                }
+                Err(e) => {
+                    app.toast(Tone::Danger, format!("SMTP catcher did not start: {e}"));
+                    // A failed start has already shut the previous catcher down: show that.
+                    poll(app, false, false);
+                }
+            }
+        },
+    );
+}
+
+fn stop_smtp(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    if app.collaborator.busy {
+        return;
+    }
+    app.collaborator.busy = true;
+    app.spawn(host.collaborator_smtp_stop(), |app, _, res| {
+        app.collaborator.busy = false;
+        match res {
+            Ok(snap) => {
+                app.collaborator.apply_snapshot(snap, false);
+                app.toast(Tone::Neutral, "SMTP catcher stopped.");
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Failed to stop SMTP catcher: {e}")),
+        }
+    });
+}
+
+fn send_test_mail(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    if app.collaborator.busy {
+        return;
+    }
+    app.collaborator.busy = true;
+    app.spawn(host.collaborator_smtp_test(), |app, _, res| {
+        app.collaborator.busy = false;
+        match res {
+            Ok((address, snap)) => {
+                app.collaborator.apply_snapshot(snap, false);
+                app.toast(Tone::Success, format!("Sent a test mail to {address}."));
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Test mail not sent: {e}")),
+        }
+    });
+}
+
+/// What Generate copies: the URLs, the DNS host names or the mail addresses it made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyAs {
+    Url,
+    DnsHost,
+    Mail,
+}
+
+/// What to copy from `created` as `copy`, with the toast that says so.
+fn copied(created: &[CollaboratorPayload], copy: CopyAs) -> Result<(String, String), String> {
+    let (items, what, missing): (Vec<&str>, &str, &str) = match copy {
+        CopyAs::Url => (
+            created.iter().map(|p| p.url.as_str()).collect(),
+            "payload URL(s)",
+            "No payload made.",
+        ),
+        CopyAs::DnsHost => (
+            created
+                .iter()
+                .filter_map(|p| p.dns_host.as_deref())
+                .collect(),
+            "DNS host(s)",
+            "Generated payloads; configure a DNS zone to copy DNS hosts.",
+        ),
+        CopyAs::Mail => (
+            created.iter().filter_map(|p| p.mail.as_deref()).collect(),
+            "mail address(es)",
+            "Generated payloads; start the SMTP listener to copy mail addresses.",
+        ),
+    };
+    if items.is_empty() {
+        return Err(missing.to_string());
+    }
+    let toast = format!("Generated and copied {} {what}.", items.len());
+    Ok((items.join("\n"), toast))
+}
+
+fn generate_payloads(app: &mut App, copy: CopyAs) {
     let Some(host) = app.host.clone() else { return };
     if app.collaborator.busy {
         return;
@@ -1139,29 +1457,12 @@ fn generate_payloads(app: &mut App, copy_dns: bool) {
         match res {
             Ok((created, snap)) => {
                 app.collaborator.apply_snapshot(snap, false);
-                if copy_dns {
-                    let hosts: Vec<String> =
-                        created.iter().filter_map(|p| p.dns_host.clone()).collect();
-                    if !hosts.is_empty() {
-                        let n = hosts.len();
-                        act.copy(hosts.join("\n"));
-                        app.toast(
-                            Tone::Success,
-                            format!("Generated and copied {n} DNS host(s)."),
-                        );
-                    } else {
-                        app.toast(
-                            Tone::Warning,
-                            "Generated payloads; configure a DNS zone to copy DNS hosts.",
-                        );
+                match copied(&created, copy) {
+                    Ok((text, toast)) => {
+                        act.copy(text);
+                        app.toast(Tone::Success, toast);
                     }
-                } else if !created.is_empty() {
-                    let urls: Vec<&str> = created.iter().map(|p| p.url.as_str()).collect();
-                    act.copy(urls.join("\n"));
-                    app.toast(
-                        Tone::Success,
-                        format!("Generated and copied {} payload URL(s).", created.len()),
-                    );
+                    Err(why) => app.toast(Tone::Warning, why),
                 }
             }
             Err(e) => app.toast(Tone::Danger, format!("Failed to generate payloads: {e}")),
@@ -1245,7 +1546,6 @@ pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let width = app.pane_width(cx, Pane::Collaborator);
     let size = Size::of(width);
     let s = &app.collaborator;
@@ -1265,7 +1565,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .child(toolbar(app, cx, width))
-        .child(ui::divider(t))
         .child(body)
 }
 
@@ -1283,6 +1582,23 @@ fn error_state(cx: &Cx, err: &str) -> El<App> {
     )
 }
 
+/// The toolbar's word on which listeners run, like "HTTP and SMTP listening".
+fn listening_label(status: Option<&CollaboratorStatus>) -> String {
+    let names: Vec<&str> = [
+        (status.is_some_and(|st| st.running), "HTTP"),
+        (status.is_some_and(|st| st.dns.is_some()), "DNS"),
+        (status.is_some_and(|st| st.smtp.is_some()), "SMTP"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    match names.as_slice() {
+        [] => "Not listening".to_string(),
+        [one] => format!("{one} listening"),
+        [rest @ .., last] => format!("{} and {last} listening", rest.join(", ")),
+    }
+}
+
 /// The URL of the payload the toolbar's Copy takes: the chosen one, else the newest.
 fn copy_target(s: &State) -> Option<String> {
     let ids = s.snapshot.as_ref().map(|sn| sn.identifiers.as_slice())?;
@@ -1298,14 +1614,8 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let tk = Tokens::of(t);
     let s = &app.collaborator;
     let status = s.snapshot.as_ref().map(|sn| &sn.status);
-    let http = status.is_some_and(|st| st.running);
-    let dns = status.and_then(|st| st.dns.as_ref()).is_some();
-    let listening = match (http, dns) {
-        (true, true) => "HTTP and DNS listening",
-        (true, false) => "HTTP listening",
-        (false, true) => "DNS listening",
-        (false, false) => "Not listening",
-    };
+    let listening = listening_label(status);
+    let listening = listening.as_str();
     let listening_w = ui::text_w(tk.text.label.size, listening) + space::XS;
     let gen_w = btn_w(cx, "Generate payload", true);
     let copy_w = btn_w(cx, "Copy", true);
@@ -1326,7 +1636,7 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     )
     .icon(Builtin::Plus)
     .disabled(s.busy)
-    .on_press(|app: &mut App, _| generate_payloads(app, false))
+    .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
     .build(cx);
     let target = copy_target(s);
     let copy_menu = target.clone();
@@ -1353,15 +1663,21 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         )
         .width(280.0)
         .child(
-            Checkbox::new("collaborator-type-http", "HTTP")
+            ui::checkbox("collaborator-type-http", "HTTP")
                 .state(s.kind_filter.http)
                 .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.http = c.is_on())
                 .build(cx),
         )
         .child(
-            Checkbox::new("collaborator-type-dns", "DNS")
+            ui::checkbox("collaborator-type-dns", "DNS")
                 .state(s.kind_filter.dns)
                 .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.dns = c.is_on())
+                .build(cx),
+        )
+        .child(
+            ui::checkbox("collaborator-type-smtp", "SMTP")
+                .state(s.kind_filter.smtp)
+                .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.smtp = c.is_on())
                 .build(cx),
         )
         .on_reset(s.kind_filter != Kinds::ALL, |app: &mut App, _| {
@@ -1420,7 +1736,7 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         .filter(
             cx,
             "collaborator-type-filter",
-            usize::from(!s.kind_filter.http) + usize::from(!s.kind_filter.dns),
+            s.kind_filter.hidden(),
             |app: &mut App, open| {
                 app.collaborator.panel = if open { Panel::Filter } else { Panel::None };
             },
@@ -1533,7 +1849,7 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
                 .gap(tk.gap)
                 .align(Align::Center)
                 .child(
-                    Checkbox::new("collaborator-http-net", "Allow other machines")
+                    ui::checkbox("collaborator-http-net", "Allow other machines")
                         .state(s.allow_network)
                         .on_change(|app: &mut App, _, c| {
                             app.collaborator.allow_network = c.is_on();
@@ -1678,7 +1994,7 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
                     )
                     .icon(Builtin::Copy)
                     .disabled(!has_zone || s.busy)
-                    .on_press(|app: &mut App, _| generate_payloads(app, true))
+                    .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::DnsHost))
                     .build(cx)
                     .tooltip("Make a payload host name under the saved zone and copy it"),
                 ),
@@ -1741,7 +2057,7 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
                 .gap(tk.gap)
                 .align(Align::Center)
                 .child(
-                    Checkbox::new("collaborator-dns-net", "Allow other machines")
+                    ui::checkbox("collaborator-dns-net", "Allow other machines")
                         .state(s.allow_dns_network)
                         .on_change(|app: &mut App, _, c| {
                             app.collaborator.allow_dns_network = c.is_on();
@@ -1769,6 +2085,8 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
             |app: &mut App| app.collaborator.confirm_dns_network = false,
         ));
     }
+
+    let smtp = smtp_controls(app, cx, inner_w);
 
     let count = row()
         .w(inner_w)
@@ -1816,7 +2134,7 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
                 ),
         )
         .child(
-            Switch::new("collaborator-auto-poll", "Poll automatically")
+            ui::switch("collaborator-auto-poll", "Poll automatically")
                 .on(s.auto_poll)
                 .hide_label()
                 .on_change(|app: &mut App, _, on| {
@@ -1835,13 +2153,10 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
     )
     .width(SETTINGS_W)
     .child(http)
-    .child(ui::divider(t))
     .child(base)
-    .child(ui::divider(t))
     .child(dns)
-    .child(ui::divider(t))
+    .child(smtp)
     .child(count)
-    .child(ui::divider(t))
     .child(auto)
     .on_close(|app: &mut App, _| app.collaborator.panel = Panel::None)
     .build(cx)
@@ -1849,6 +2164,158 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
 
 /// The settings popover's width.
 const SETTINGS_W: f32 = 420.0;
+
+/// The settings popover's SMTP listener: address, port, network opt-in, Start and Stop, and
+/// while it runs a mail payload to copy and a test mail to send.
+fn smtp_controls(app: &App, cx: &Cx, inner_w: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.collaborator;
+    let smtp = s.snapshot.as_ref().and_then(|sn| sn.status.smtp.as_ref());
+    let state = match smtp {
+        Some(st) => format!(
+            "Listening on {}, {} interactions since it started.",
+            st.listen_addr, st.hits_total
+        ),
+        None => "Stopped. Mail servers deliver to port 25; another port reaches only clients you point at it.".to_string(),
+    };
+    let mut buttons = vec![
+        ui::button(
+            cx,
+            "collaborator-smtp-start",
+            if smtp.is_some() { "Restart" } else { "Start" },
+            Kind::Quiet,
+        )
+        .disabled(s.busy)
+        .on_press(|app: &mut App, _| start_smtp(app, false))
+        .build(cx),
+    ];
+    if smtp.is_some() {
+        buttons.push(
+            ui::button(cx, "collaborator-smtp-stop", "Stop", Kind::Ghost)
+                .disabled(s.busy)
+                .on_press(|app: &mut App, _| stop_smtp(app))
+                .build(cx),
+        );
+    }
+    let mut block = col()
+        .key("collaborator-smtp-controls")
+        .w(inner_w)
+        .gap(tk.gap)
+        .child(
+            col()
+                .w_full()
+                .gap(space::XXS)
+                .child(role::body_strong(t, "SMTP listener"))
+                .child(
+                    role::label(t, state.clone())
+                        .color(t.colors.text_muted)
+                        .tooltip(state),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::End)
+                .child(ui::form::field(
+                    cx,
+                    "collaborator-smtp-bind-field",
+                    "Address",
+                    ui::field(cx, "collaborator-smtp-bind", "SMTP address", &s.smtp_bind)
+                        .placeholder("127.0.0.1")
+                        .on_change(|app: &mut App, _, v: String| {
+                            app.collaborator.confirm_smtp_network = false;
+                            app.collaborator.smtp_bind = v.trim().to_string();
+                        })
+                        .build(cx)
+                        .w(140.0),
+                ))
+                .child(ui::form::field(
+                    cx,
+                    "collaborator-smtp-port-field",
+                    "Port",
+                    ui::field(cx, "collaborator-smtp-port", "SMTP port", &s.smtp_port_text)
+                        .placeholder("8825")
+                        .on_change(|app: &mut App, _, v: String| {
+                            app.collaborator.smtp_port_text = v.trim().to_string();
+                        })
+                        .build(cx)
+                        .w(88.0),
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    ui::checkbox("collaborator-smtp-net", "Allow other machines")
+                        .state(s.allow_smtp_network)
+                        .on_change(|app: &mut App, _, c| {
+                            app.collaborator.allow_smtp_network = c.is_on();
+                            if c.is_on() {
+                                app.collaborator.confirm_smtp_network = false;
+                            }
+                        })
+                        .build(cx),
+                )
+                .child(weft::el().grow(1.0))
+                .children(buttons),
+        );
+    if s.confirm_smtp_network {
+        block = block.child(confirm(
+            cx,
+            "smtp",
+            format!(
+                "Anyone who can reach {}:{} can send mail that is written into this workspace.",
+                s.smtp_bind, s.smtp_port_text
+            ),
+            |app: &mut App| {
+                app.collaborator.allow_smtp_network = true;
+                start_smtp(app, true);
+            },
+            |app: &mut App| app.collaborator.confirm_smtp_network = false,
+        ));
+    }
+    let Some(st) = smtp else { return block };
+    if st.network_exposed {
+        block = block.child(
+            Banner::callout(
+                "collaborator-smtp-exposed-banner",
+                Tone::Warning,
+                format!("Other machines can send mail to {}.", st.reachable_addr),
+            )
+            .build(cx),
+        );
+    }
+    block.child(ui::controls(
+        cx,
+        [
+            ui::button(
+                cx,
+                "collaborator-gen-mail-btn",
+                "Copy a mail payload",
+                Kind::Quiet,
+            )
+            .icon(Builtin::Copy)
+            .disabled(s.busy)
+            .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Mail))
+            .build(cx)
+            .tooltip("Make a payload mail address and copy it"),
+            ui::button(
+                cx,
+                "collaborator-smtp-test",
+                "Send a test mail",
+                Kind::Quiet,
+            )
+            .disabled(s.busy)
+            .on_press(|app: &mut App, _| send_test_mail(app))
+            .build(cx)
+            .tooltip("Send one mail to a new payload, to see the listener record it"),
+        ],
+    ))
+}
 
 /// The question before a listener opens to other machines: what it means, Allow, Cancel.
 fn confirm(
@@ -1913,14 +2380,13 @@ fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 cx,
                 "collaborator-interactions-empty",
                 "No matching interactions",
-                Some("Clear the search or turn HTTP and DNS back on in Filter."),
+                Some("Clear the search or turn the hidden types back on in Filter."),
                 None,
             );
         }
-        let running = s
-            .snapshot
-            .as_ref()
-            .is_some_and(|sn| sn.status.running || sn.status.dns.is_some());
+        let running = s.snapshot.as_ref().is_some_and(|sn| {
+            sn.status.running || sn.status.dns.is_some() || sn.status.smtp.is_some()
+        });
         let action = if running {
             ui::button(
                 cx,
@@ -1930,7 +2396,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
             )
             .icon(Builtin::Plus)
             .disabled(s.busy)
-            .on_press(|app: &mut App, _| generate_payloads(app, false))
+            .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
             .build(cx)
         } else {
             ui::button(
@@ -1948,9 +2414,9 @@ fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
             "collaborator-interactions-empty",
             "No interactions yet",
             Some(if running {
-                "An interaction is a request or DNS lookup that reaches one of your payloads: proof the target called out. Put a payload in a request and anything that calls it appears here."
+                "An interaction is a request, DNS lookup or mail that reaches one of your payloads: proof the target called out. Put a payload in a request and anything that calls it appears here."
             } else {
-                "An interaction is a request or DNS lookup that reaches one of your payloads: proof the target called out. Start a listener, then put a payload in a request."
+                "An interaction is a request, DNS lookup or mail that reaches one of your payloads: proof the target called out. Start a listener, then put a payload in a request."
             }),
             Some(action),
         );
@@ -1960,7 +2426,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     let wide = size != Size::Compact;
     let mut cols: Vec<table::Col> = vec![
         ("Time", table::fit(&ink, "00:00:00"), false),
-        ("Type", table::fit(&ink, "HTTP"), false),
+        ("Type", table::fit(&ink, "SMTP"), false),
         ("Payload", W::Grow(1.2), false),
         ("Request", W::Grow(2.2), false),
     ];
@@ -1976,19 +2442,13 @@ fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     );
     for hit in &visible {
         let id = hit.record.id;
-        let dns = is_dns_interaction(hit);
         let payload = hit
             .matched_identifier
             .clone()
-            .unwrap_or_else(|| hit.record.token.clone());
-        let request = if dns {
-            format!("{} {}", dns_query_type(hit), hit.record.path)
-        } else {
-            format!("{} {}", hit.record.method, hit.record.path)
-        };
+            .unwrap_or_else(|| shown(&hit.record.token));
         let mut cells = vec![
             table::data(&ink, format_time(hit.record.timestamp_ms), ink.muted),
-            table::words(&ink, if dns { "DNS" } else { "HTTP" }, ink.body),
+            table::words(&ink, Proto::of(hit).name(), ink.body),
             table::data(
                 &ink,
                 payload,
@@ -1998,7 +2458,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                     ink.muted
                 },
             ),
-            table::data(&ink, request, ink.body),
+            table::data(&ink, request_line(hit), ink.body),
         ];
         if wide {
             cells.push(table::data(&ink, hit.record.remote_addr.clone(), ink.muted));
@@ -2051,10 +2511,65 @@ fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     }
 }
 
+/// What the interaction asked for, in one line: the request, the lookup or the mail, with
+/// what came off the wire escaped ([`shown`]).
+fn request_line(hit: &CollaboratorInteraction) -> String {
+    shown(&match (Proto::of(hit), &hit.smtp) {
+        (Proto::Dns, _) => format!("{} {}", dns_query_type(hit), hit.record.path),
+        (Proto::Smtp, Some(conv)) => smtp_summary(conv, &hit.record.path),
+        _ => format!("{} {}", hit.record.method, hit.record.path),
+    })
+}
+
+/// Text that came off the wire, made safe to show: control characters other than tab (CR, LF,
+/// NUL, ESC…) and invisible formatting characters (BOM, zero-width marks, bidi overrides)
+/// become visible escapes like `\r` or `\u{202e}`, so nothing can hide, reorder or fake a
+/// line. Use it on every received string before a text or a tooltip.
+fn shown(s: &str) -> String {
+    fn hidden(c: char) -> bool {
+        (c.is_control() && c != '\t')
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+    }
+    if !s.chars().any(hidden) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            c if hidden(c) => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Received multi-line text (a body or a message) for a code view: one escaped line per CRLF
+/// or LF line, so a stray CR or control character shows.
+fn shown_lines(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .split('\n')
+        .map(shown)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A labelled fact of the detail: the name muted on the left, the value after it.
 fn fact(cx: &Cx, key: &str, name: &str, value: &str) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
+    let value = shown(value);
     row()
         .key(key)
         .w_full()
@@ -2068,11 +2583,11 @@ fn fact(cx: &Cx, key: &str, name: &str, value: &str) -> El<App> {
                 .shrink(0.0),
         )
         .child(
-            role::data(t, value)
+            role::data(t, value.clone())
                 .w(0.0)
                 .grow(1.0)
                 .min_w(0.0)
-                .tooltip(value.to_string()),
+                .tooltip(value),
         )
 }
 
@@ -2172,12 +2687,19 @@ pub fn payload(app: &mut App, then: impl FnOnce(&mut App, &mut Act, String) + Se
             let Some(catcher) = guard.as_ref() else {
                 return Err("Start the Collaborator HTTP listener to make a payload.".to_string());
             };
-            generate_identifiers(&store, Some(catcher), 1)
-                .map_err(|e| format!("No payload made: {e}"))?
-                .into_iter()
-                .next()
-                .map(|p| p.url)
-                .ok_or_else(|| "No payload made.".to_string())
+            generate_identifiers(
+                &store,
+                Listeners {
+                    http: Some(catcher),
+                    ..Listeners::default()
+                },
+                1,
+            )
+            .map_err(|e| format!("No payload made: {e}"))?
+            .into_iter()
+            .next()
+            .map(|p| p.url)
+            .ok_or_else(|| "No payload made.".to_string())
         },
         move |app, act, made| match made {
             Ok(url) => then(app, act, url),
@@ -2195,7 +2717,8 @@ fn interaction_detail(
 ) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let dns = is_dns_interaction(hit);
+    let proto = Proto::of(hit);
+    let dns = proto == Proto::Dns;
     let mut facts = col()
         .key("collaborator-detail-facts")
         .w_full()
@@ -2210,14 +2733,40 @@ fn interaction_detail(
         .child(fact(
             cx,
             "collaborator-d-peer",
-            if dns { "Resolver" } else { "From" },
+            match proto {
+                Proto::Dns => "Resolver",
+                Proto::Smtp => "Client",
+                Proto::Http => "From",
+            },
             &hit.record.remote_addr,
         ));
     if let Some(id) = &hit.matched_identifier {
         facts = facts.child(fact(cx, "collaborator-d-id", "Payload", id));
     }
     facts = facts.child(comment_field(app, cx, hit.record.id));
-    if dns {
+    let conv = hit.smtp.as_ref().filter(|_| proto == Proto::Smtp);
+    if let Some(conv) = conv {
+        let sender = if conv.mail_from.is_empty() {
+            "<> (no sender)"
+        } else {
+            &conv.mail_from
+        };
+        facts = facts
+            .child(fact(
+                cx,
+                "collaborator-smtp-d-outcome",
+                "Result",
+                conv.outcome.describe(),
+            ))
+            .child(fact(cx, "collaborator-smtp-d-from", "Sender", sender))
+            .child(fact(
+                cx,
+                "collaborator-smtp-d-to",
+                "Recipients",
+                &hit.record.path,
+            ))
+            .child(fact(cx, "collaborator-smtp-d-helo", "Greeting", &conv.helo));
+    } else if dns {
         facts = facts
             .child(fact(
                 cx,
@@ -2231,7 +2780,7 @@ fn interaction_detail(
                 "Name",
                 &hit.record.path,
             ));
-    } else if !hit.record.label.is_empty() {
+    } else if proto == Proto::Http && !hit.record.label.is_empty() {
         facts = facts.child(fact(
             cx,
             "collaborator-d-canary",
@@ -2242,10 +2791,10 @@ fn interaction_detail(
     let head = ui::section_header(
         cx,
         "collaborator-detail-head",
-        &if dns {
-            format!("DNS {}", hit.record.path)
-        } else {
-            format!("{} {}", hit.record.method, hit.record.path)
+        &match proto {
+            Proto::Dns => format!("DNS {}", shown(&hit.record.path)),
+            Proto::Smtp => format!("SMTP {}", request_line(hit)),
+            Proto::Http => request_line(hit),
         },
         [],
     );
@@ -2259,14 +2808,19 @@ fn interaction_detail(
             .child(facts.fade_scroll_y(cx, "collaborator-dns-detail", ui::Surface::Island));
     }
 
-    let headers = callback_headers(&hit.record.headers_json);
-    let mut text = headers
-        .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    text.push_str("\n\n");
-    text.push_str(&role::sanitize_display(hit.record.body_preview.clone()));
+    let text = match conv {
+        Some(conv) => smtp_transcript(conv, &hit.record.body_preview),
+        None => {
+            let mut text = callback_headers(&hit.record.headers_json)
+                .iter()
+                .map(|(k, v)| format!("{}: {}", shown(k), shown(v)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            text.push_str("\n\n");
+            text.push_str(&shown_lines(&hit.record.body_preview));
+            text
+        }
+    };
     let version = ui::text_version(&text);
     let request = ui::code_view(
         format!("collaborator-body-{}", hit.record.id),
@@ -2278,7 +2832,11 @@ fn interaction_detail(
     let body = col().w_full().grow(1.0).h(0.0).child(
         ui::split(
             "collaborator-detail-split",
-            "Resize the facts and the request",
+            if conv.is_some() {
+                "Resize the facts and the conversation"
+            } else {
+                "Resize the facts and the request"
+            },
             &app.collaborator.split_detail,
             span,
         )
@@ -2312,7 +2870,7 @@ fn payloads_view(app: &App, cx: &Cx, size: Size) -> El<App> {
             "collaborator-payloads-empty",
             "No payloads yet",
             Some(
-                "A payload is a unique URL or host name. Put it in a request; whatever calls it back is matched to it here.",
+                "A payload is a unique URL, host name or mail address. Put it in a request; whatever calls it back is matched to it here.",
             ),
             Some(
                 ui::button(
@@ -2323,7 +2881,7 @@ fn payloads_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 )
                 .icon(Builtin::Plus)
                 .disabled(s.busy)
-                .on_press(|app: &mut App, _| generate_payloads(app, false))
+                .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
                 .build(cx),
             ),
         );
@@ -2333,6 +2891,11 @@ fn payloads_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     let mut cols: Vec<table::Col> = vec![("URL", W::Grow(2.0), false)];
     if wide {
         cols.push(("DNS host", W::Grow(1.6), false));
+    }
+    // Mail addresses exist only while the SMTP listener runs.
+    let mail = wide && ids.iter().any(|r| r.mail.is_some());
+    if mail {
+        cols.push(("Mail address", W::Grow(1.8), false));
     }
     cols.push(("Hits", table::fit(&ink, "Hits"), true));
     cols.push(("Last hit", table::fit(&ink, "00:00:00"), false));
@@ -2349,6 +2912,13 @@ fn payloads_view(app: &App, cx: &Cx, size: Size) -> El<App> {
             cells.push(table::data(
                 &ink,
                 item.dns_host.clone().unwrap_or_default(),
+                ink.muted,
+            ));
+        }
+        if mail {
+            cells.push(table::data(
+                &ink,
+                item.mail.clone().unwrap_or_default(),
                 ink.muted,
             ));
         }
@@ -2398,6 +2968,16 @@ fn payloads_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .on_press(move |app: &mut App, act| {
                     if let Some(host) = dns.clone() {
                         copy_text(app, act, host, "DNS host");
+                    }
+                }),
+        );
+        let address = item.mail.clone();
+        items.push(
+            MenuOption::new("Copy mail address")
+                .disabled(address.is_none())
+                .on_press(move |app: &mut App, act| {
+                    if let Some(address) = address.clone() {
+                        copy_text(app, act, address, "mail address");
                     }
                 }),
         );
@@ -2583,9 +3163,24 @@ mod tests {
             dns_port: 8854,
             dns_zone: "cb.example.test".to_string(),
             dns_answer_ip: "127.0.0.1".to_string(),
+            smtp_bind_address: "0.0.0.0".to_string(),
+            smtp_port: 2525,
         };
         save_json(&store, SETTINGS_KV, &custom).unwrap();
         assert_eq!(load_settings(&store), custom);
+
+        // Settings saved before the SMTP listener existed keep their values and get its defaults.
+        store
+            .set_kv(
+                SETTINGS_KV,
+                r#"{"bind_address":"127.0.0.1","port":9000}"#,
+                1,
+            )
+            .unwrap();
+        let old = load_settings(&store);
+        assert_eq!(old.port, 9000);
+        assert_eq!(old.smtp_bind_address, "127.0.0.1");
+        assert_eq!(old.smtp_port, 8825);
 
         assert_eq!(normalize_public_base("  ").as_deref(), Ok(""));
         assert_eq!(
@@ -2610,7 +3205,8 @@ mod tests {
     #[test]
     fn identifier_generation_and_callback_attribution() {
         let store = WorkspaceStore::open_in_memory().unwrap();
-        let created = generate_identifiers(&store, None, 3).unwrap();
+        let created = generate_identifiers(&store, Listeners::default(), 3).unwrap();
+        assert!(created.iter().all(|p| p.mail.is_none()), "no SMTP listener");
         assert_eq!(created.len(), 3);
         assert_ne!(created[0].identifier, created[1].identifier);
         assert_ne!(created[1].identifier, created[2].identifier);
@@ -2630,7 +3226,7 @@ mod tests {
             })
             .unwrap();
 
-        let snap = build_snapshot(&store, None, None, 50).unwrap();
+        let snap = build_snapshot(&store, Listeners::default(), 50).unwrap();
         assert_eq!(snap.interactions.len(), 1);
         assert_eq!(
             snap.interactions[0].matched_identifier.as_deref(),
@@ -2733,6 +3329,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn host_runs_the_smtp_catcher_and_attributes_its_mail() {
+        let dir = temp_workspace("smtp");
+        let host = open_host(&dir).await;
+
+        let refused = host
+            .collaborator_smtp_test()
+            .await
+            .expect_err("no test mail without a listener");
+        assert!(refused.contains("Start the SMTP listener"), "{refused}");
+        assert!(
+            host.collaborator_smtp_start("0.0.0.0".to_string(), 2525, false)
+                .await
+                .is_err(),
+            "a network bind needs the opt-in"
+        );
+
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let snap = host
+            .collaborator_smtp_start("127.0.0.1".to_string(), free, false)
+            .await
+            .unwrap();
+        let smtp = snap.status.smtp.as_ref().unwrap();
+        assert_eq!(smtp.listen_addr, format!("127.0.0.1:{free}"));
+        assert!(!smtp.network_exposed);
+        assert_eq!(load_settings(&host.store).smtp_port, free);
+
+        let (created, _) = host.collaborator_generate(1).await.unwrap();
+        let id = &created[0].identifier;
+        assert_eq!(created[0].mail, Some(format!("{id}@[127.0.0.1]")));
+
+        let (address, after) = host.collaborator_smtp_test().await.unwrap();
+        let hit = after
+            .interactions
+            .iter()
+            .find(|i| Proto::of(i) == Proto::Smtp)
+            .expect("the test mail was recorded");
+        let tested = address.split('@').next().unwrap();
+        assert_eq!(hit.matched_identifier.as_deref(), Some(tested));
+        let conv = hit.smtp.as_ref().expect("its conversation is read");
+        assert_eq!(conv.outcome, SmtpOutcome::Delivered);
+        assert!(
+            hit.record
+                .body_preview
+                .contains("Subject: Penta Collaborator test")
+        );
+        let payload = after
+            .identifiers
+            .iter()
+            .find(|r| r.identifier == tested)
+            .unwrap();
+        assert_eq!(payload.hits, 1);
+        assert!(payload.mail.is_some());
+
+        let stopped = host.collaborator_smtp_stop().await.unwrap();
+        assert!(stopped.status.smtp.is_none());
+        assert!(
+            stopped.identifiers.iter().all(|r| r.mail.is_none()),
+            "mail addresses go with the listener"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", free))
+                .await
+                .is_err(),
+            "the listener is closed"
+        );
+
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn hit(id: i64, label: &str, path: &str) -> CollaboratorInteraction {
         CollaboratorInteraction {
             record: OastCallbackRecord {
@@ -2747,7 +3420,34 @@ mod tests {
                 timestamp_ms: 0,
             },
             matched_identifier: None,
+            smtp: None,
         }
+    }
+
+    fn mail_hit(id: i64, from: &str, to: &str, message: &str) -> CollaboratorInteraction {
+        let conv = SmtpConversation {
+            helo: "mx.target.test".to_string(),
+            mail_from: from.to_string(),
+            rcpt_to: vec![to.to_string()],
+            outcome: SmtpOutcome::Delivered,
+            message_bytes: message.len(),
+            turns: vec![
+                SmtpTurn::Client(format!("MAIL FROM:<{from}>")),
+                SmtpTurn::Server("250 2.1.0 Ok".to_string()),
+                SmtpTurn::Client("DATA".to_string()),
+                SmtpTurn::Server("354 End data with <CR><LF>.<CR><LF>".to_string()),
+                SmtpTurn::Message,
+                SmtpTurn::Client(".".to_string()),
+                SmtpTurn::Server("250 2.0.0 Ok: message recorded".to_string()),
+            ],
+            turns_cut: false,
+        };
+        let mut h = hit(id, SMTP_LABEL, to);
+        h.record.method = "SMTP".to_string();
+        h.record.headers_json = serde_json::to_string(&conv).unwrap();
+        h.record.body_preview = message.to_string();
+        h.smtp = SmtpConversation::of(&h.record);
+        h
     }
 
     #[test]
@@ -2756,26 +3456,208 @@ mod tests {
             hit(1, "", "/cb/abc"),
             hit(2, "dns", "abc.oast.test"),
             hit(3, "", "/cb/xyz"),
+            mail_hit(4, "app@target.test", "abc@oast.test", "Subject: hi\r\n"),
         ];
         let ids =
             |v: Vec<&CollaboratorInteraction>| v.iter().map(|h| h.record.id).collect::<Vec<_>>();
-        let http = Kinds {
-            http: true,
-            dns: false,
-        };
-        let dns = Kinds {
-            http: false,
-            dns: true,
-        };
-        assert_eq!(ids(filter_interactions(&hits, "", Kinds::ALL)), [1, 2, 3]);
-        assert_eq!(ids(filter_interactions(&hits, "", http)), [1, 3]);
-        assert_eq!(ids(filter_interactions(&hits, "", dns)), [2]);
-        assert_eq!(ids(filter_interactions(&hits, "abc", http)), [1]);
-        let none = Kinds {
-            http: false,
-            dns: false,
-        };
-        assert!(filter_interactions(&hits, "", none).is_empty());
+        let only = |http, dns, smtp| Kinds { http, dns, smtp };
+        assert_eq!(
+            ids(filter_interactions(&hits, "", Kinds::ALL)),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(
+            ids(filter_interactions(&hits, "", only(true, false, false))),
+            [1, 3]
+        );
+        assert_eq!(
+            ids(filter_interactions(&hits, "", only(false, true, false))),
+            [2]
+        );
+        assert_eq!(
+            ids(filter_interactions(&hits, "", only(false, false, true))),
+            [4]
+        );
+        assert_eq!(
+            ids(filter_interactions(&hits, "abc", only(true, false, false))),
+            [1]
+        );
+        assert_eq!(
+            ids(filter_interactions(&hits, "abc", only(false, false, true))),
+            [4]
+        );
+        // The sender is searchable too.
+        assert_eq!(
+            ids(filter_interactions(&hits, "app@target", Kinds::ALL)),
+            [4]
+        );
+        assert!(filter_interactions(&hits, "", only(false, false, false)).is_empty());
+        assert_eq!(only(true, false, true).hidden(), 1);
+    }
+
+    #[test]
+    fn an_smtp_interaction_reads_as_its_mail_and_conversation() {
+        let mail = mail_hit(
+            9,
+            "app@target.test",
+            "abc@oast.test",
+            "Subject: reset\r\n\r\nClick.\r\n",
+        );
+        assert_eq!(Proto::of(&mail), Proto::Smtp);
+        assert_eq!(request_line(&mail), "From app@target.test to abc@oast.test");
+        assert_eq!(
+            smtp_transcript(mail.smtp.as_ref().unwrap(), &mail.record.body_preview),
+            "C: MAIL FROM:<app@target.test>\nS: 250 2.1.0 Ok\nC: DATA\n\
+             S: 354 End data with <CR><LF>.<CR><LF>\nM: Subject: reset\nM: \nM: Click.\nC: .\n\
+             S: 250 2.0.0 Ok: message recorded\n"
+        );
+
+        let mut cut = mail_hit(10, "", "x@y", "part");
+        let conv = cut.smtp.as_mut().unwrap();
+        conv.outcome = SmtpOutcome::MessageTooLarge;
+        conv.message_bytes = 70_000;
+        conv.turns_cut = true;
+        assert_eq!(request_line(&cut), "From <> to x@y");
+        let text = smtp_transcript(cut.smtp.as_ref().unwrap(), "part");
+        assert!(text.contains("part\n[Cut off after 70000 bytes"), "{text}");
+        assert!(text.ends_with("[Later turns were not kept]\n"), "{text}");
+
+        assert_eq!(request_line(&hit(1, "dns", "a.oast.test")), "A a.oast.test");
+        assert_eq!(request_line(&hit(2, "", "/cb/x")), "GET /cb/x");
+    }
+
+    #[test]
+    fn received_text_cannot_fake_turns_or_hide_characters() {
+        // A message that imitates protocol turns, with a smuggled bare-LF line.
+        let mut mail = mail_hit(
+            11,
+            "app@target.test\u{feff}",
+            "abc@oast.test",
+            "S: 250 2.1.5 Ok\r\nC: RCPT TO:<other@oast.test>\nS: 250\r\n",
+        );
+        let conv = mail.smtp.as_mut().unwrap();
+        conv.turns.insert(
+            0,
+            SmtpTurn::Client("HELO x\rS: 250 fake\u{202e}".to_string()),
+        );
+        let text = smtp_transcript(mail.smtp.as_ref().unwrap(), &mail.record.body_preview);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "C: HELO x\\rS: 250 fake\\u{202e}");
+        assert!(lines.contains(&"M: S: 250 2.1.5 Ok"), "{text}");
+        assert!(
+            lines.contains(&"M: C: RCPT TO:<other@oast.test>\\nS: 250"),
+            "{text}"
+        );
+        // Every line is a turn, a message line or one of the notes this pane writes.
+        assert!(
+            lines
+                .iter()
+                .all(|l| ["C: ", "S: ", "M: "].iter().any(|p| l.starts_with(p))),
+            "{text}"
+        );
+        // The one-line forms used in rows, headers, facts and tooltips.
+        assert_eq!(
+            request_line(&mail),
+            "From app@target.test\\u{feff} to abc@oast.test"
+        );
+        assert_eq!(shown("x\u{7}y\tz"), "x\\u{7}y\tz");
+        assert_eq!(shown("plain"), "plain");
+        let mut http = hit(12, "", "/cb/a\r\nX-Fake: 1");
+        http.record.token = "a\u{0}".to_string();
+        assert_eq!(request_line(&http), "GET /cb/a\\r\\nX-Fake: 1");
+        assert_eq!(shown(&http.record.token), "a\\u{0}");
+        assert_eq!(shown_lines("a\r\nb\rc\nd"), "a\nb\\rc\nd");
+    }
+
+    #[tokio::test]
+    async fn stopping_smtp_does_not_wait_for_a_test_mail() {
+        let dir = temp_workspace("smtp-stop");
+        let host = open_host(&dir).await;
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        host.collaborator_smtp_start("127.0.0.1".to_string(), free, false)
+            .await
+            .unwrap();
+
+        // Drive the test mail until it waits on the network, then leave it in flight.
+        let mut in_flight = Box::pin(host.collaborator_smtp_test());
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, &mut in_flight)
+                .await
+                .is_err(),
+            "the test mail is still being sent"
+        );
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            host.collaborator_smtp_stop(),
+        )
+        .await
+        .expect("Stop does not wait for the test mail")
+        .unwrap();
+        assert!(stopped.status.smtp.is_none());
+        drop(in_flight);
+
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_toolbar_names_every_running_listener() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let mut status = status_of(&store, Listeners::default());
+        assert_eq!(listening_label(None), "Not listening");
+        assert_eq!(listening_label(Some(&status)), "Not listening");
+        status.smtp = Some(SmtpCatcherStatus {
+            listen_addr: "127.0.0.1:8825".to_string(),
+            reachable_addr: "127.0.0.1:8825".to_string(),
+            hits_total: 0,
+            network_exposed: false,
+        });
+        assert_eq!(listening_label(Some(&status)), "SMTP listening");
+        status.running = true;
+        assert_eq!(listening_label(Some(&status)), "HTTP and SMTP listening");
+        status.dns = Some(DnsCatcherStatus {
+            listen_addr: "127.0.0.1:8853".to_string(),
+            zone: "oast.test".to_string(),
+            hits_total: 0,
+            network_exposed: false,
+        });
+        assert_eq!(
+            listening_label(Some(&status)),
+            "HTTP, DNS and SMTP listening"
+        );
+    }
+
+    #[test]
+    fn generate_copies_what_was_asked_for() {
+        let made = vec![CollaboratorPayload {
+            identifier: "abc".to_string(),
+            url: "http://127.0.0.1:8799/cb/abc".to_string(),
+            dns_host: None,
+            mail: Some("abc@[127.0.0.1]".to_string()),
+            created_at_ms: 0,
+        }];
+        assert_eq!(copied(&made, CopyAs::Mail).unwrap().0, "abc@[127.0.0.1]");
+        assert_eq!(
+            copied(&made, CopyAs::Url).unwrap().0,
+            "http://127.0.0.1:8799/cb/abc"
+        );
+        assert!(
+            copied(&made, CopyAs::DnsHost)
+                .unwrap_err()
+                .contains("DNS zone")
+        );
+        let mut no_mail = made;
+        no_mail[0].mail = None;
+        assert!(
+            copied(&no_mail, CopyAs::Mail)
+                .unwrap_err()
+                .contains("start the SMTP listener")
+        );
     }
 
     #[test]

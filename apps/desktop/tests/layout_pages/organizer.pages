@@ -48,6 +48,40 @@ tick 100
 press organizer-inspector
 tick 100
 settle
+== inspector-add-row
+scroll-to-end organizer-inspector-body-scroll
+tick 100
+focus organizer-inspector-body-req-headers-new-name:input
+type X-Debug
+tick 100
+focus organizer-inspector-body-req-headers-new-value:input
+type 1
+tick 100
+press organizer-inspector-body-req-headers-add
+tick 100
+scroll-to-end organizer-inspector-body-scroll
+tick 100
+settle
+expect organizer-inspector-body-req-headers-new-name:input value = ""
+expect organizer-inspector-body-req-headers-4-name:input value = X-Debug
+== inspector-row-removed
+press organizer-inspector-body-req-headers-0-remove
+tick 100
+settle
+expect organizer-inspector-body-req-headers-0-name:input value = User-Agent
+expect-missing organizer-inspector-body-req-headers-4-name:input
+== inspector-refused
+scroll-to-end organizer-inspector-body-scroll
+tick 100
+focus organizer-inspector-body-req-headers-new-name:input
+type Bad Name
+tick 100
+press organizer-inspector-body-req-headers-add
+tick 100
+scroll-to-end organizer-inspector-body-scroll
+tick 100
+settle
+expect organizer-inspector-body-req-headers-refused w > 10
 == render
 press organizer-inspector
 tick 100

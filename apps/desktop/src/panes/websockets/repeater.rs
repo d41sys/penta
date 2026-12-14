@@ -638,6 +638,5 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .w_full()
         .h_full()
         .child(target)
-        .child(ui::divider(t))
         .child(body)
 }

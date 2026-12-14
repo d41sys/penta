@@ -429,7 +429,14 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
         .child(bar)
         .child(ui::divider(t))
         .child(body)
-        .on_press(move |s: &mut App| s.shell.focus(pane))
+        // A press anywhere in the island focuses its pane. It listens to the drag every press
+        // starts, not to the press: a press handler would take the press from text selection
+        // in every pane.
+        .on_drag(move |s: &mut App, e: weft::DragEvent| {
+            if e.phase == weft::DragPhase::Start {
+                s.shell.focus(pane);
+            }
+        })
         .on_focus_change(move |s: &mut App, inside| {
             if inside {
                 s.shell.focus(pane);

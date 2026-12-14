@@ -187,7 +187,7 @@ fn loading(cx: &Cx, path: &str, (stage, done, total): (Stage, u64, u64)) -> El<A
         ))
         .child(
             el().key("reverse-progress-tick")
-                .on_interval(PROGRESS_TICK, poll_progress),
+                .on_interval_with(PROGRESS_TICK, poll_progress),
         )
 }
 
@@ -251,12 +251,7 @@ fn toolbar(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
             search_w,
         ),
         None => {
-            let words = format!(
-                "{} · {} · {}",
-                format_words(doc.summary.format),
-                doc.summary.machine,
-                ui::count_label(doc.sections.len(), "section", "sections")
-            );
+            let words = ui::count_label(doc.sections.len(), "section", "sections");
             let w = ui::text_w(tk.text.body.size, &words);
             Item::new(ui::text::body(t, words).max_lines(1), w)
         }
@@ -744,7 +739,7 @@ fn strings_tab(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
                 .child(ui::text::caption(
                     t,
                     format!(
-                        "{} · {} · {}",
+                        "{}, {}, {}",
                         hex(st.addr),
                         bytes_words(st.len),
                         if st.utf16 { "UTF-16" } else { "ASCII" }
@@ -755,7 +750,6 @@ fn strings_tab(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
                 .w_full()
                 .h_full()
                 .child(head)
-                .child(ui::divider(t))
                 .child(xref_table(
                     cx,
                     &ink,
@@ -893,7 +887,7 @@ fn sections_tab(cx: &Cx, doc: &Doc) -> El<App> {
     }
     let mut head = ui::strip(cx, "reverse-summary")
         .child(ui::text::heading(t, doc.path.clone()).max_lines(2))
-        .child(ui::text::body(t, facts.join(" · ")))
+        .child(ui::text::body(t, facts.join(", ")))
         .child(ui::text::data_muted(t, format!("BLAKE3 {}", sum.binary_blake3)).max_lines(2));
     if !sum.libraries.is_empty() {
         head = head.child(
@@ -946,7 +940,6 @@ fn sections_tab(cx: &Cx, doc: &Doc) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(head)
-        .child(ui::divider(t))
         .child(table.list(
             cx,
             "reverse-section-list",

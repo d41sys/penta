@@ -2255,7 +2255,11 @@ fn view_ace_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                 st.ace_target_url.clone(),
             )
             .placeholder("http:// or https:// inside the scope")
-            .on_change(|s: &mut App, _, v| s.policy_grc.ace_target_url = v)
+            .on_change(|s: &mut App, a, v| {
+                s.policy_grc.ace_target_url = v;
+                // Only an action reads the text: the view has nothing to redraw.
+                a.view_unchanged();
+            })
             .build(cx),
         ))
         .child(option_row(
@@ -2269,7 +2273,11 @@ fn view_ace_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                 st.ace_max_requests.clone(),
             )
             .placeholder(format!("1 to {MAX_ACE_REQUESTS}"))
-            .on_change(|s: &mut App, _, v| s.policy_grc.ace_max_requests = v)
+            .on_change(|s: &mut App, a, v| {
+                s.policy_grc.ace_max_requests = v;
+                // Only an action reads the text: the view has nothing to redraw.
+                a.view_unchanged();
+            })
             .build(cx),
         ))
         .child(option_row(
@@ -2283,7 +2291,11 @@ fn view_ace_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                 st.ace_min_delay_ms.clone(),
             )
             .placeholder(format!("0 to {MAX_ACE_DELAY_MS}"))
-            .on_change(|s: &mut App, _, v| s.policy_grc.ace_min_delay_ms = v)
+            .on_change(|s: &mut App, a, v| {
+                s.policy_grc.ace_min_delay_ms = v;
+                // Only an action reads the text: the view has nothing to redraw.
+                a.view_unchanged();
+            })
             .build(cx),
         ))
         .child(option_row(
@@ -2297,7 +2309,11 @@ fn view_ace_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                 st.ace_block_statuses.clone(),
             )
             .placeholder("429, 403, 423")
-            .on_change(|s: &mut App, _, v| s.policy_grc.ace_block_statuses = v)
+            .on_change(|s: &mut App, a, v| {
+                s.policy_grc.ace_block_statuses = v;
+                // Only an action reads the text: the view has nothing to redraw.
+                a.view_unchanged();
+            })
             .build(cx),
         ))
         .child(option_row(
@@ -2311,7 +2327,11 @@ fn view_ace_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                 st.ace_block_markers.clone(),
             )
             .placeholder("rate limit, locked, too many requests")
-            .on_change(|s: &mut App, _, v| s.policy_grc.ace_block_markers = v)
+            .on_change(|s: &mut App, a, v| {
+                s.policy_grc.ace_block_markers = v;
+                // Only an action reads the text: the view has nothing to redraw.
+                a.view_unchanged();
+            })
             .build(cx),
         ))
         .child(option_row(
@@ -2344,7 +2364,11 @@ fn view_ace_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                     .placeholder("Optional JSON body; {{seq}} becomes the probe number")
                     .mono()
                     .min_height(96.0)
-                    .on_change(|s: &mut App, _, v| s.policy_grc.ace_body_template = v)
+                    .on_change(|s: &mut App, a, v| {
+                        s.policy_grc.ace_body_template = v;
+                        // Only an action reads the text: the view has nothing to redraw.
+                        a.view_unchanged();
+                    })
                     .build(cx),
                 ),
         );

@@ -8,6 +8,9 @@ mod positions;
 mod results;
 mod sets;
 
+use std::cell::RefCell;
+use std::ops::Deref;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use penta_core::HeaderList;
@@ -91,7 +94,7 @@ pub const OPTIONAL_COLUMNS: [(&str, &str); 4] = [
     ("length", "Length"),
     ("duration", "Duration"),
     ("grep", "Grep match"),
-    ("error", "Error"),
+    ("error", "Error or stop"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +103,129 @@ pub enum AttackStatus {
     Paused,
     Stopped,
     Finished,
+}
+
+/// The attack's results and the order the table shows them in. The order is worked out when
+/// asked for and kept until the rows, the filter or the sort change, so a view run that changes
+/// none of them (a hover, a chosen row, a key typed in another field) neither filters nor sorts
+/// the whole attack.
+#[derive(Default)]
+pub struct Results {
+    rows: Vec<IntruderRow>,
+    /// Bumped by every change of `rows`.
+    rev: u64,
+    /// Rows that stand for a request sent (index above 0).
+    sent: usize,
+    /// A row came in with an index below an earlier one's.
+    unordered: bool,
+    shown: RefCell<Option<(ShownKey, Shown)>>,
+}
+
+/// What the order of the table was worked out from.
+#[derive(Clone, PartialEq, Eq)]
+struct ShownKey {
+    rev: u64,
+    needle: String,
+    flagged_only: bool,
+    sort_key: ResultSortKey,
+    descending: bool,
+}
+
+/// The rows the table shows, in order: (the row's index, its position in the results).
+pub type Shown = Rc<[(usize, usize)]>;
+
+impl Deref for Results {
+    type Target = [IntruderRow];
+
+    fn deref(&self) -> &[IntruderRow] {
+        &self.rows
+    }
+}
+
+impl Results {
+    /// The results of a finished attack, replacing what streamed in.
+    pub fn replace(&mut self, rows: Vec<IntruderRow>) {
+        self.sent = rows.iter().filter(|r| r.index > 0).count();
+        self.unordered = rows.windows(2).any(|w| w[1].index <= w[0].index);
+        self.rows = rows;
+        self.rev += 1;
+    }
+
+    pub fn clear(&mut self) {
+        self.replace(Vec::new());
+    }
+
+    /// A result as it streams in; one for an index already held is ignored. Results arrive in
+    /// index order but for the ones a concurrent attack finishes early.
+    pub fn push(&mut self, row: IntruderRow) {
+        match self.rows.last() {
+            Some(last) if last.index >= row.index => {
+                if self.rows.iter().any(|r| r.index == row.index) {
+                    return;
+                }
+                self.unordered = true;
+            }
+            _ => {}
+        }
+        self.sent += usize::from(row.index > 0);
+        self.rows.push(row);
+        self.rev += 1;
+    }
+
+    /// Requests sent so far.
+    pub fn sent(&self) -> usize {
+        self.sent
+    }
+
+    /// The row of result `index`.
+    pub fn row(&self, index: usize) -> Option<&IntruderRow> {
+        if !self.unordered {
+            let at = self.rows.partition_point(|r| r.index < index);
+            return self.rows.get(at).filter(|r| r.index == index);
+        }
+        self.rows.iter().find(|r| r.index == index)
+    }
+
+    /// The rows `filter_and_sort_rows` keeps, in its order, as they were last worked out.
+    pub fn shown(
+        &self,
+        filter_text: &str,
+        flagged_only: bool,
+        sort_key: ResultSortKey,
+        descending: bool,
+    ) -> Shown {
+        let key = ShownKey {
+            rev: self.rev,
+            needle: filter_text.trim().to_ascii_lowercase(),
+            flagged_only,
+            sort_key,
+            descending,
+        };
+        if let Some((was, shown)) = &*self.shown.borrow()
+            && *was == key
+        {
+            return Rc::clone(shown);
+        }
+        let plain = key.needle.is_empty()
+            && !flagged_only
+            && sort_key == ResultSortKey::Index
+            && !self.unordered;
+        let shown: Shown = if plain {
+            let rows = self.rows.iter().enumerate();
+            if descending {
+                rows.rev().map(|(at, r)| (r.index, at)).collect()
+            } else {
+                rows.map(|(at, r)| (r.index, at)).collect()
+            }
+        } else {
+            filter_and_sort_rows(&self.rows, filter_text, flagged_only, sort_key, descending)
+                .into_iter()
+                .map(|at| (self.rows[at].index, at))
+                .collect()
+        };
+        *self.shown.borrow_mut() = Some((key, Rc::clone(&shown)));
+        shown
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -146,7 +272,7 @@ pub struct State {
     /// Positions in the template, from [`template_positions`].
     positions: usize,
     pub result_grep: GrepSettings,
-    pub rows: Vec<IntruderRow>,
+    pub rows: Results,
     pub filter_text: String,
     pub flagged_only: bool,
     pub sort_key: ResultSortKey,
@@ -218,7 +344,7 @@ impl Default for State {
             planned_for_run: 0,
             positions: 0,
             result_grep: GrepSettings::default(),
-            rows: Vec::new(),
+            rows: Results::default(),
             filter_text: String::new(),
             flagged_only: false,
             sort_key: ResultSortKey::Index,
@@ -845,17 +971,28 @@ pub fn row_flagged(row: &IntruderRow) -> bool {
     row.anomaly || row.error.is_some() || row.reflected || row.matches.iter().any(|&m| m)
 }
 
-pub fn filter_and_sort_rows<'a>(
-    rows: &'a [IntruderRow],
+/// Whether `text` holds `lower` (already lower case), whatever case `text` is in, without
+/// copying `text`: the filter asks it of every field of every result at every key.
+fn contains_ignoring_case(text: &str, lower: &str) -> bool {
+    let (text, lower) = (text.as_bytes(), lower.as_bytes());
+    text.len() >= lower.len()
+        && text
+            .windows(lower.len())
+            .any(|w| w.eq_ignore_ascii_case(lower))
+}
+
+/// The positions in `rows` of the results the filter keeps, in the order asked for.
+pub fn filter_and_sort_rows(
+    rows: &[IntruderRow],
     filter_text: &str,
     flagged_only: bool,
     sort_key: ResultSortKey,
     descending: bool,
-) -> Vec<&'a IntruderRow> {
+) -> Vec<usize> {
     let needle = filter_text.trim().to_ascii_lowercase();
-    let mut out: Vec<&IntruderRow> = rows
-        .iter()
-        .filter(|row| {
+    let mut out: Vec<usize> = (0..rows.len())
+        .filter(|&at| {
+            let row = &rows[at];
             if flagged_only && !row_flagged(row) {
                 return false;
             }
@@ -866,23 +1003,25 @@ pub fn filter_and_sort_rows<'a>(
                 .status_code
                 .map_or_else(|| "err".to_string(), |c| c.to_string());
             status.contains(&needle)
-                || row.url.to_ascii_lowercase().contains(&needle)
+                || contains_ignoring_case(&row.url, &needle)
                 || row
                     .error
-                    .as_deref()
-                    .is_some_and(|e| e.to_ascii_lowercase().contains(&needle))
+                    .iter()
+                    .chain(&row.chain_stop)
+                    .any(|e| contains_ignoring_case(e, &needle))
                 || row
                     .payloads
                     .iter()
-                    .any(|p| p.to_ascii_lowercase().contains(&needle))
+                    .any(|p| contains_ignoring_case(p, &needle))
                 || row
                     .extracts
                     .iter()
-                    .any(|x| x.to_ascii_lowercase().contains(&needle))
+                    .any(|x| contains_ignoring_case(x, &needle))
         })
         .collect();
 
-    out.sort_by(|a, b| {
+    out.sort_by(|&a, &b| {
+        let (a, b) = (&rows[a], &rows[b]);
         let ord = match sort_key {
             ResultSortKey::Index => a.index.cmp(&b.index),
             ResultSortKey::Payload => a.payloads.cmp(&b.payloads),
@@ -985,6 +1124,39 @@ mod tests {
         };
         s.refresh_preview();
         s
+    }
+
+    #[test]
+    fn recursive_grep_runs_one_at_a_time_and_cluster_bomb_needs_it_last() {
+        use super::sets::PayloadKind;
+        let mut s = state_with(
+            "GET /a/§1§/§2§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
+            IntruderMode::ClusterBomb,
+        );
+        let mut chained = EditablePayloadSet::new(&[]);
+        chained.kind = PayloadKind::RecursiveGrep;
+        chained.grep.initial = "t".into();
+        chained.grep.start_after = "next=".into();
+        s.payload_sets = vec![chained.clone(), EditablePayloadSet::new(&["x", "y"])];
+        s.refresh_preview();
+        let preview = s.preview.clone().unwrap();
+        assert!(preview.one_at_a_time);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("must be the last payload set")),
+            "{preview:?}"
+        );
+        assert!(!can_start(&s));
+
+        s.payload_sets = vec![EditablePayloadSet::new(&["x", "y"]), chained];
+        s.refresh_preview();
+        let preview = s.preview.clone().unwrap();
+        assert_eq!(preview.error, None);
+        assert!(preview.one_at_a_time);
+        assert_eq!(preview.planned_requests, s.max_requests);
+        assert!(can_start(&s));
     }
 
     #[test]
@@ -1248,6 +1420,7 @@ mod tests {
                 matches: vec![true],
                 extracts: vec!["ok".into()],
                 reflected: false,
+                chain_stop: None,
             },
             IntruderRow {
                 index: 2,
@@ -1262,15 +1435,104 @@ mod tests {
                 matches: vec![false],
                 extracts: vec![String::new()],
                 reflected: false,
+                chain_stop: Some("Chain stopped: the request limit (2) is reached.".into()),
             },
         ];
 
         let flagged = filter_and_sort_rows(&rows, "", true, ResultSortKey::Index, false);
         assert_eq!(flagged.len(), 1);
-        assert_eq!(flagged[0].index, 1);
+        assert_eq!(rows[flagged[0]].index, 1);
+
+        let stopped = filter_and_sort_rows(&rows, "limit", false, ResultSortKey::Index, false);
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(rows[stopped[0]].index, 2);
 
         let by_duration = filter_and_sort_rows(&rows, "", false, ResultSortKey::Duration, false);
-        assert_eq!(by_duration[0].index, 2);
-        assert_eq!(by_duration[1].index, 1);
+        assert_eq!(rows[by_duration[0]].index, 2);
+        assert_eq!(rows[by_duration[1]].index, 1);
+    }
+
+    fn row_at(index: usize) -> IntruderRow {
+        IntruderRow {
+            index,
+            payloads: vec![format!("p{index}")],
+            url: format!("http://127.0.0.1/{index}"),
+            status_code: Some(200),
+            response_bytes: 100,
+            duration_ms: index as u64,
+            traffic_id: None,
+            anomaly: false,
+            error: None,
+            matches: Vec::new(),
+            extracts: Vec::new(),
+            reflected: false,
+            chain_stop: None,
+        }
+    }
+
+    #[test]
+    fn the_filter_ignores_case_in_every_field_it_reads() {
+        let mut row = row_at(1);
+        row.url = "http://127.0.0.1/Admin/Panel".into();
+        row.payloads = vec!["Secret-TOKEN".into()];
+        let rows = vec![row];
+        for (needle, kept) in [
+            ("admin", 1),
+            ("  ADMIN ", 1),
+            ("token", 1),
+            ("nope", 0),
+            ("200", 1),
+        ] {
+            let at = filter_and_sort_rows(&rows, needle, false, ResultSortKey::Index, false);
+            assert_eq!(at.len(), kept, "{needle}");
+        }
+    }
+
+    #[test]
+    fn results_keep_their_order_as_rows_stream_in_and_ignore_repeats() {
+        let mut results = Results::default();
+        for index in [1, 2, 4, 4, 3, 1] {
+            results.push(row_at(index));
+        }
+        let held: Vec<usize> = results.iter().map(|r| r.index).collect();
+        assert_eq!(
+            held,
+            [1, 2, 4, 3],
+            "an index already held is not held twice"
+        );
+        assert_eq!(results.sent(), 4);
+        // 3 came in after 4: the table puts it back.
+        let shown = results.shown("", false, ResultSortKey::Index, false);
+        let order: Vec<usize> = shown.iter().map(|&(index, _)| index).collect();
+        assert_eq!(order, [1, 2, 3, 4]);
+        assert_eq!(results.row(3).map(|r| r.index), Some(3));
+        assert!(results.row(9).is_none());
+        let newest_first = results.shown("", false, ResultSortKey::Index, true);
+        let order: Vec<usize> = newest_first.iter().map(|&(index, _)| index).collect();
+        assert_eq!(order, [4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn results_work_the_order_out_again_only_when_something_changed() {
+        let mut results = Results::default();
+        results.replace((1..=5).map(row_at).collect());
+        let a = results.shown("", false, ResultSortKey::Index, false);
+        assert!(Rc::ptr_eq(
+            &a,
+            &results.shown("  ", false, ResultSortKey::Index, false)
+        ));
+        let filtered = results.shown("p3", false, ResultSortKey::Index, false);
+        assert_eq!(filtered.iter().map(|&(i, _)| i).collect::<Vec<_>>(), [3]);
+        let b = results.shown("", false, ResultSortKey::Index, false);
+        assert!(!Rc::ptr_eq(&a, &b), "the filter had replaced the order");
+        results.push(row_at(6));
+        let c = results.shown("", false, ResultSortKey::Index, false);
+        assert_eq!(c.len(), 6);
+        results.clear();
+        assert_eq!(
+            results.shown("", false, ResultSortKey::Index, false).len(),
+            0
+        );
+        assert_eq!(results.sent(), 0);
     }
 }
