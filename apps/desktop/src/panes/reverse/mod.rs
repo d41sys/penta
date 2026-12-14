@@ -358,13 +358,18 @@ fn cancel(app: &mut App) {
 }
 
 /// Copy the running analysis's progress into the state the view draws.
-fn poll_progress(app: &mut App) {
+fn poll_progress(app: &mut App, act: &mut Act) {
     if let Load::Running {
         control, progress, ..
     } = &mut app.reverse.load
     {
-        *progress = control.progress();
+        let now = control.progress();
+        if *progress != now {
+            *progress = now;
+            return;
+        }
     }
+    act.view_unchanged();
 }
 
 fn retry(app: &mut App) {

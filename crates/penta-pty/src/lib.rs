@@ -1091,13 +1091,20 @@ mod tests {
                 counted.fetch_add(PIECE, Ordering::Relaxed);
             }
         });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let held = pushed.load(Ordering::Relaxed);
-        assert!(held <= CAP + PIECE, "{held} bytes pushed with nothing read");
-        assert!(
-            held >= CAP,
-            "the writer stopped at {held} bytes, before the bound"
-        );
+        // The writer gets to the bound however long the machine takes, and goes no further.
+        let waiting = std::time::Instant::now();
+        while pushed.load(Ordering::Relaxed) < CAP {
+            assert!(
+                waiting.elapsed() < std::time::Duration::from_secs(60),
+                "the writer never reached the bound"
+            );
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..100 {
+            let held = pushed.load(Ordering::Relaxed);
+            assert!(held <= CAP + PIECE, "{held} bytes pushed with nothing read");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
 
         let mut read = 0;
         while let Some(bytes) = rx.recv().await {

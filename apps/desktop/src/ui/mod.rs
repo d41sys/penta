@@ -132,10 +132,12 @@
 //! ]))
 //! ```
 
+pub mod bounded;
 mod checks;
 mod controls;
 pub mod form;
 pub mod grid;
+mod held;
 mod layout;
 mod options;
 #[cfg(test)]
@@ -153,6 +155,7 @@ pub use controls::{
     Kind, button, chip_toggle, chrome_button, controls, field, icon_button, key_hint,
     pill_close_button, segmented, select, tag,
 };
+pub use held::{Held, memo_block};
 pub use layout::{
     Item, MIN_WINDOW, code_editor, control_w, count_label, data_w, dialog_footer, divider,
     empty_state, error_line, error_state, fonts, loading_state, region, section_header, strip,
@@ -164,7 +167,8 @@ pub use scroll::{FadeScroll, Surface, fades_over, overflows_y, track, wheel};
 pub use split::{Axis, Split, SplitState, Splits, split};
 pub use tokens::{Tokens, color, space};
 pub use wells::{
-    Marks, code_view, line_ranges, marked_spans, marks_version, text_area, text_version,
+    Marks, bounded_text_area, code_view, line_ranges, marked_spans, marks_version, text_area,
+    text_version,
 };
 
 use crate::App;

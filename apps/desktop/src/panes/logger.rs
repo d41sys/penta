@@ -10,6 +10,7 @@
 //! counted. Resume shows them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -21,7 +22,7 @@ use penta_core::{EventKind, TrafficState, TrafficTool, WorkspaceEvent};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
     Act, Align, Builtin, ContextEvent, Cursor, Cx, El, KeyEvent, Role, ScrollState, SortOrder,
-    TextAlign, Theme, col, el, icon, list, row,
+    TextAlign, Theme, col, el, icon, list, memo, row,
 };
 
 use crate::App;
@@ -182,7 +183,7 @@ struct Paused {
 }
 
 pub struct State {
-    rows: Vec<TrafficQueryRow>,
+    pub(crate) rows: Vec<TrafficQueryRow>,
     total: u64,
     tools: Vec<TrafficTool>,
     /// Status classes by hundreds digit (2 = 2xx), the methods kept, and in scope only.
@@ -342,6 +343,8 @@ impl State {
 pub fn opened(app: &mut App, act: &mut Act) {
     if !app.logger.loaded {
         reload(app);
+    } else {
+        pump(app);
     }
     act.focus("logger-grid");
 }
@@ -554,6 +557,10 @@ fn next_step(l: &State) -> Step {
 }
 
 fn pump(app: &mut App) {
+    // A log nobody sees is brought up to date when it comes back, not row by row meanwhile.
+    if !app.pane_visible(Pane::Logger) {
+        return;
+    }
     match next_step(&app.logger) {
         Step::Idle => {}
         Step::Count => {
@@ -1542,6 +1549,121 @@ fn on_grid_key(app: &mut App, act: &mut Act, ev: &KeyEvent, row_h: f32) -> bool 
     false
 }
 
+/// What a row of the grid shows, owned: the row's version is a hash of it.
+#[derive(Hash)]
+struct Line {
+    id: i64,
+    tool: &'static str,
+    method: String,
+    host: String,
+    path: String,
+    status: String,
+    muted: bool,
+    status_code: i64,
+    length: String,
+    duration: String,
+    params: String,
+    color: String,
+}
+
+impl Line {
+    fn of(r: &TrafficQueryRow) -> Line {
+        let (status, muted) = status_text(r);
+        Line {
+            id: r.record.id,
+            tool: tool_label(r.record.tool),
+            method: r.record.method.clone(),
+            host: r.record.host.clone(),
+            path: r.record.path.clone(),
+            status,
+            muted,
+            status_code: i64::from(r.record.status_code),
+            length: format_bytes(r.response_length),
+            duration: duration_text(r),
+            params: r.param_count.map_or_else(String::new, |n| n.to_string()),
+            color: r.color.clone(),
+        }
+    }
+}
+
+/// One row of the grid.
+fn log_row(
+    t: &weft::Theme,
+    line: &Line,
+    chosen: bool,
+    cols: &[(usize, f32)],
+    min_w: f32,
+) -> El<App> {
+    let ink = grid::Ink::of(t);
+    let id = line.id;
+    let cells = cols.iter().enumerate().map(|(d, &(ci, w))| {
+        let inner = match LOG_COLS[ci].id {
+            "id" => Some(
+                grid::data(&ink, format!("#{id}"), ink.muted)
+                    .text_align(TextAlign::End)
+                    .tooltip(format!("#{id}")),
+            ),
+            "tool" => Some(grid::data(&ink, line.tool, ink.body).tooltip(line.tool)),
+            "method" => Some(
+                grid::data(
+                    &ink,
+                    line.method.clone(),
+                    theme::method_color(t, &line.method),
+                )
+                .weight(ink.semibold)
+                .tooltip(line.method.clone()),
+            ),
+            "host" => {
+                Some(grid::data(&ink, line.host.clone(), ink.body).tooltip(line.host.clone()))
+            }
+            "path" => {
+                Some(grid::data(&ink, line.path.clone(), ink.body).tooltip(line.path.clone()))
+            }
+            "status" => {
+                let color = if line.muted {
+                    ink.muted
+                } else {
+                    theme::status_color(t, u16::try_from(line.status_code).ok().filter(|c| *c > 0))
+                };
+                let mut cell = grid::data(&ink, line.status.clone(), color)
+                    .text_align(TextAlign::End)
+                    .tooltip(line.status.clone());
+                if !line.muted {
+                    cell = cell.weight(ink.semibold);
+                }
+                Some(cell)
+            }
+            "length" => Some(
+                grid::data(&ink, line.length.clone(), ink.body)
+                    .text_align(TextAlign::End)
+                    .tooltip(line.length.clone()),
+            ),
+            "duration" => Some(
+                grid::data(&ink, line.duration.clone(), ink.muted)
+                    .text_align(TextAlign::End)
+                    .tooltip(line.duration.clone()),
+            ),
+            "query" => {
+                let q = line.path.split_once('?').map_or("", |(_, q)| q).to_string();
+                Some(grid::data(&ink, q.clone(), ink.body).tooltip(q))
+            }
+            "params" => Some(
+                grid::data(&ink, line.params.clone(), ink.body)
+                    .text_align(TextAlign::End)
+                    .tooltip(line.params.clone()),
+            ),
+            _ => None,
+        };
+        grid::cell(&ink, d, w, inner)
+    });
+    let tint = theme::highlight_color(t, &line.color).map(|c| theme::highlight_tint(c, chosen));
+    grid::row_of(&ink, chosen, tint, min_w, cells)
+        .cursor(Cursor::Pointer)
+        .on_press(move |app: &mut App| select_row(app, id))
+        .on_double_click_with(move |app: &mut App, act| send_to(app, act, Pane::Repeater, id))
+        .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| open_menu(app, id, ev.at))
+}
+
 fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let l = &app.logger;
@@ -1637,113 +1759,40 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     );
 
     let cols_body = Rc::clone(&cols);
+    let ids: Rc<[i64]> = l.rows.iter().map(|r| r.record.id).collect();
+    let dark = t.scheme == weft::Scheme::Dark;
+    let layout = {
+        let mut h = std::hash::DefaultHasher::new();
+        for (c, w) in cols.iter() {
+            (c, w.to_bits()).hash(&mut h);
+        }
+        min_w.to_bits().hash(&mut h);
+        dark.hash(&mut h);
+        h.finish()
+    };
     let body_list = list(
         "logger-grid",
         row_count,
-        |i| format!("logger-r-{i}"),
+        move |i| format!("logger-r-{}", ids[i]),
         move |app: &App, cx: &Cx, i| {
             let Some(r) = app.logger.rows.get(i) else {
                 return el();
             };
-            let t = cx.theme();
-            let ink = grid::Ink::of(t);
             let id = r.record.id;
             let chosen = selected_id == Some(id);
-            let cells = cols_body.iter().enumerate().map(|(d, &(ci, w))| {
-                let inner = match LOG_COLS[ci].id {
-                    "id" => Some(
-                        grid::data(&ink, format!("#{id}"), ink.muted)
-                            .text_align(TextAlign::End)
-                            .tooltip(format!("#{id}")),
-                    ),
-                    "tool" => Some(
-                        grid::data(&ink, tool_label(r.record.tool), ink.body)
-                            .tooltip(tool_label(r.record.tool)),
-                    ),
-                    "method" => Some(
-                        grid::data(
-                            &ink,
-                            r.record.method.clone(),
-                            theme::method_color(t, &r.record.method),
-                        )
-                        .weight(ink.semibold)
-                        .tooltip(r.record.method.clone()),
-                    ),
-                    "host" => Some(
-                        grid::data(&ink, r.record.host.clone(), ink.body)
-                            .tooltip(r.record.host.clone()),
-                    ),
-                    "path" => Some(
-                        grid::data(&ink, r.record.path.clone(), ink.body)
-                            .tooltip(r.record.path.clone()),
-                    ),
-                    "status" => {
-                        let (s, muted) = status_text(r);
-                        let color = if muted {
-                            ink.muted
-                        } else {
-                            theme::status_color(
-                                t,
-                                (r.record.status_code > 0).then_some(r.record.status_code),
-                            )
-                        };
-                        let mut cell = grid::data(&ink, s.clone(), color)
-                            .text_align(TextAlign::End)
-                            .tooltip(s);
-                        if !muted {
-                            cell = cell.weight(ink.semibold);
-                        }
-                        Some(cell)
-                    }
-                    "length" => {
-                        let s = format_bytes(r.response_length);
-                        Some(
-                            grid::data(&ink, s.clone(), ink.body)
-                                .text_align(TextAlign::End)
-                                .tooltip(s),
-                        )
-                    }
-                    "duration" => {
-                        let s = duration_text(r);
-                        Some(
-                            grid::data(&ink, s.clone(), ink.muted)
-                                .text_align(TextAlign::End)
-                                .tooltip(s),
-                        )
-                    }
-                    "query" => {
-                        let q = r
-                            .record
-                            .path
-                            .split_once('?')
-                            .map_or("", |(_, q)| q)
-                            .to_string();
-                        Some(grid::data(&ink, q.clone(), ink.body).tooltip(q))
-                    }
-                    "params" => {
-                        let s = r.param_count.map_or_else(String::new, |n| n.to_string());
-                        Some(
-                            grid::data(&ink, s.clone(), ink.body)
-                                .text_align(TextAlign::End)
-                                .tooltip(s),
-                        )
-                    }
-                    _ => None,
-                };
-                grid::cell(&ink, d, w, inner)
-            });
-            let tint =
-                theme::highlight_color(t, &r.color).map(|c| theme::highlight_tint(c, chosen));
-            grid::row_of(&ink, chosen, tint, min_w, cells)
-                .key(format!("logger-row-{id}"))
-                .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| select_row(app, id))
-                .on_double_click_with(move |app: &mut App, act| {
-                    send_to(app, act, Pane::Repeater, id)
-                })
-                .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
-                    open_menu(app, id, ev.at)
-                })
+            let line = Line::of(r);
+            let version = {
+                let mut h = std::hash::DefaultHasher::new();
+                (&line, chosen, layout).hash(&mut h);
+                h.finish()
+            };
+            let theme = cx.theme().clone();
+            let cols = Rc::clone(&cols_body);
+            // A row is built again only when what it shows changes: a new row above it
+            // moves it, it does not change it.
+            memo(format!("logger-row-{id}"), version, move || {
+                log_row(&theme, &line, chosen, &cols, min_w)
+            })
         },
     )
     .role(Role::Grid)

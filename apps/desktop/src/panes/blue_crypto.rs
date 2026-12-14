@@ -1812,7 +1812,11 @@ fn view_crypto_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                 st.timing_baseline_input.clone(),
             )
             .placeholder("Comma-separated readings")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.timing_baseline_input = v)
+            .on_change(|s: &mut App, a, v| {
+                s.blue_crypto.timing_baseline_input = v;
+                // Only an action reads the text: the view has nothing to redraw.
+                a.view_unchanged();
+            })
             .build(cx),
         ));
         options.push(option_row(
@@ -1826,7 +1830,11 @@ fn view_crypto_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                 st.timing_candidate_input.clone(),
             )
             .placeholder("Comma-separated readings")
-            .on_change(|s: &mut App, _, v| s.blue_crypto.timing_candidate_input = v)
+            .on_change(|s: &mut App, a, v| {
+                s.blue_crypto.timing_candidate_input = v;
+                // Only an action reads the text: the view has nothing to redraw.
+                a.view_unchanged();
+            })
             .build(cx),
         ));
     }

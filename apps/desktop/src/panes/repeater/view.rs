@@ -1019,7 +1019,7 @@ fn request_side(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
         session_view(app, size, cx)
     } else {
         col().w_full().grow(1.0).h(0.0).child(
-            ui::text_area("repeater-raw", "Raw HTTP request", &tab.text)
+            ui::bounded_text_area("repeater-raw", "Raw HTTP request", &tab.id, &tab.text)
                 .mono()
                 .on_change(|s: &mut App, _, v: String| set_text(s, &v))
                 .on_submit(|s: &mut App, _| send(s))

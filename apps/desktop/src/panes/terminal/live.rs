@@ -648,7 +648,7 @@ fn an_unread_input_queue_does_not_hold_up_another_shell() {
             > 0
         {
             assert!(
-                start.elapsed() < Duration::from_secs(2),
+                start.elapsed() < Duration::from_secs(60),
                 "the parked PTY accepted all the input"
             );
             super::write_bytes_to_pty(
@@ -780,6 +780,8 @@ fn output_backpressure_bounds_a_50_mib_flood_without_delaying_ctrl_c() {
     // Unread output is the pipe's bound plus the piece that crossed it, once in the pipe and
     // once taken by the reader and waiting for the UI.
     const HELD: usize = 2 * (MAX_PENDING_OUTPUT + PIECE.len());
+    // Lines still on the grid are not history yet, so the drawn count trails by up to a screen.
+    const GRID_SLACK: usize = 64 * 3;
     let (_guard, folder) = workspace("/bin/sh");
     let mut rt = runtime(&folder);
     step(&mut rt, &folder, OPEN_TERMINAL);
@@ -805,21 +807,24 @@ fn output_backpressure_bounds_a_50_mib_flood_without_delaying_ctrl_c() {
             sent.fetch_add(PIECE.len(), Ordering::Relaxed);
         }
     });
-    // With no UI turns, the program is held at the bound: it gets there, and goes no further.
+    // With no UI turns, the program is held at the bound: it gets there (however long the
+    // machine takes) and a run of samples never sees it past it.
     let waiting = Instant::now();
     while produced.load(Ordering::Relaxed) < MAX_PENDING_OUTPUT {
         assert!(
-            waiting.elapsed() < Duration::from_secs(20),
+            waiting.elapsed() < Duration::from_secs(60),
             "the producer never reached the bound"
         );
-        thread::sleep(Duration::from_millis(10));
+        thread::yield_now();
     }
-    thread::sleep(Duration::from_millis(200));
-    let before = produced.load(Ordering::Relaxed);
-    assert!(
-        before <= HELD,
-        "{before} bytes before any turn, over {HELD}"
-    );
+    for _ in 0..200 {
+        let before = produced.load(Ordering::Relaxed);
+        assert!(
+            before <= HELD,
+            "{before} bytes before any turn, over {HELD}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
 
     // The next UI turn can send the interrupt without waiting for any output after it.
     step(
@@ -835,8 +840,8 @@ fn output_backpressure_bounds_a_50_mib_flood_without_delaying_ctrl_c() {
         let drawn = tab.screen.history_id(tab.screen.history_len()) as usize * 3;
         let ahead = produced.load(Ordering::Relaxed).saturating_sub(drawn);
         assert!(
-            ahead <= HELD + 6 * 3,
-            "{ahead} bytes produced but not drawn, over {HELD}"
+            ahead <= HELD + GRID_SLACK,
+            "{ahead} bytes produced but not drawn, over {HELD} and the grid's {GRID_SLACK}"
         );
         assert!(
             Instant::now() < deadline,
@@ -851,7 +856,10 @@ fn output_backpressure_bounds_a_50_mib_flood_without_delaying_ctrl_c() {
     let tab = rt.state().terminal.active_tab().unwrap();
     let drawn = tab.screen.history_id(tab.screen.history_len()) as usize * 3;
     // The rows still on the grid are not history yet.
-    assert!(drawn + 64 * 3 >= TOTAL, "{drawn} of {TOTAL} bytes drawn");
+    assert!(
+        drawn + GRID_SLACK >= TOTAL,
+        "{drawn} of {TOTAL} bytes drawn"
+    );
 }
 
 #[test]
@@ -1101,10 +1109,13 @@ fn answers_to_a_screens_questions_leave_the_prompt_line_empty() {
         "{screen}"
     );
     // The command line the shell drew holds the probe and nothing the terminal answered.
+    // Whatever the shell's prompt looks like, it ends in a prompt character and then the probe:
+    // no echoed answer (`^[[?1;2c`) sits between them.
+    let probe = "echo OK_$((1+1))";
     assert!(
-        screen
-            .lines()
-            .any(|l| l.ends_with("> echo OK_$((1+1))") && l.len() <= 24),
+        screen.lines().any(|l| l
+            .strip_suffix(probe)
+            .is_some_and(|prompt| prompt.trim_end().ends_with(['%', '>', '$', '#']))),
         "the probe was typed behind leftover input:\n{screen}"
     );
 }

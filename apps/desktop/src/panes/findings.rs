@@ -31,6 +31,7 @@ use crate::host::now_ms;
 use crate::panes::Pane;
 use crate::panes::dashboard::utc_stamp;
 use crate::panes::message::{self, MenuKind, Message, Part};
+use crate::panes::refresh::{Due, Refresh};
 use crate::ui::{
     self, FadeScroll, Item, Kind, Size, Tokens, color, form, grid, space, text as role, text_w,
 };
@@ -314,6 +315,7 @@ pub struct State {
     next_seq: u64,
     loaded: bool,
     loading: bool,
+    pub(crate) refresh: Refresh,
     load_error: Option<String>,
     pending_reload: bool,
 }
@@ -365,6 +367,7 @@ impl Default for State {
             next_seq: 0,
             loaded: false,
             loading: false,
+            refresh: Refresh::default(),
             load_error: None,
             pending_reload: false,
         }
@@ -429,6 +432,8 @@ impl State {
 pub fn opened(app: &mut App, _act: &mut Act) {
     if !app.findings.loaded && !app.findings.loading {
         reload(app);
+    } else if app.findings.refresh.opened() {
+        read_again(app);
     }
 }
 
@@ -444,11 +449,27 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     }
 }
 
-/// Read the findings again once they have been opened, after the load in flight if there is one.
+/// What an event that outdates the findings does: read it again at once, a little later, or when
+/// it is next on screen (`panes::refresh`).
 pub fn on_lag(app: &mut App) {
     if !app.findings.loaded {
         return;
     }
+    match app
+        .findings
+        .refresh
+        .outdated(app.pane_visible(Pane::Findings))
+    {
+        Due::Now => read_again(app),
+        Due::Later(wait) => app.spawn(
+            async move { tokio::time::sleep(wait).await },
+            |app, _, ()| read_again(app),
+        ),
+        Due::Never => {}
+    }
+}
+
+fn read_again(app: &mut App) {
     if app.findings.loading {
         app.findings.pending_reload = true;
     } else {
@@ -462,6 +483,7 @@ pub fn reload(app: &mut App) {
     };
     app.findings.loading = true;
     app.findings.pending_reload = false;
+    app.findings.refresh.started();
     app.spawn(host.findings_load(), |app, _, result| {
         app.findings.loading = false;
         app.findings.loaded = true;
@@ -498,7 +520,8 @@ pub fn reload(app: &mut App) {
             apply_reveal(app, reveal);
         }
         if app.findings.pending_reload {
-            reload(app);
+            app.findings.pending_reload = false;
+            on_lag(app);
         }
     });
 }

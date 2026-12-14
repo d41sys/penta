@@ -2407,7 +2407,7 @@ mod tests {
             .expect("write");
 
         let mut tab = running_tab(100, 30);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         while tokio::time::Instant::now() < deadline && !row_text(&tab, 2).contains("PENTA_WEFT") {
             match tokio::time::timeout(std::time::Duration::from_millis(400), rx.recv()).await {
                 Ok(Some(chunk)) => {

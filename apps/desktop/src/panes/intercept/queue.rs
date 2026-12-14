@@ -1063,23 +1063,32 @@ fn http_editor(app: &App, cx: &Cx, size: Size, held: &Held) -> El<App> {
     let body = match view {
         View::Raw => {
             let phase = if request { "request" } else { "response" };
-            let mut raw = col()
-                .key("intercept-editor-text")
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .child(ui::code_editor(
+            let scope = format!("{id}-{phase}");
+            let held_text = ui::bounded::shown("intercept-editor", &scope, source);
+            let mut raw = col().key("intercept-editor-text").w_full().grow(1.0).h(0.0);
+            if let Some(total) = held_text.capped {
+                raw = raw.child(ui::bounded::strip(
                     cx,
                     "intercept-editor",
-                    code(
-                        "intercept-editor",
-                        format!("Raw intercepted {phase} {id}"),
-                        source,
-                        "http",
-                    )
-                    .read_only(false)
-                    .on_change(move |s: &mut App, _, text: String| set_draft(s, id, text)),
+                    &scope,
+                    total,
+                    Some(|app| find_held(app).map(str::to_string)),
                 ));
+            }
+            raw = raw.child(ui::code_editor(
+                cx,
+                "intercept-editor",
+                code(
+                    "intercept-editor",
+                    format!("Raw intercepted {phase} {id}"),
+                    held_text.head,
+                    "http",
+                )
+                .read_only(false)
+                .on_change(move |s: &mut App, _, text: String| {
+                    set_draft(s, id, ui::bounded::merged("intercept-editor", &scope, text))
+                }),
+            ));
             if let Some(e) = draft.and_then(|d| target_error(item, d)) {
                 raw = raw.child(note(cx, "intercept-target-error", e, c.danger).role(Role::Alert));
             }

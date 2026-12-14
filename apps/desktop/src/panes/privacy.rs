@@ -15,6 +15,7 @@
 //!   a mandatory redaction gate covering `GDPR`, `CCPA/CPRA`, `HIPAA`, `ISO/IEC 27701`, and `EU AI Act`.
 //! - `penta_workflow::catalog`: Live `W18` (`privacy-lineage-dsar-audit`) approval-gated workflow DAG.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use penta_core::{
@@ -38,7 +39,7 @@ use penta_proxy::{
 };
 use penta_workflow::{WorkflowNodeKind, WorkflowSpec, find_builtin_workflow};
 use weft::kit::{CodeEditor, MenuOption, Tone};
-use weft::{Act, Align, Builtin, Cx, El, TextAlign, col, row};
+use weft::{Act, Align, Builtin, Cx, El, TextAlign, Theme, col, row};
 
 use crate::App;
 use crate::panes::Pane;
@@ -665,7 +666,7 @@ pub struct State {
 
     // Tab 1: Shadow-PII & LINDDUN
     lineage_input: String,
-    lineage_report: Option<PrivacyLineageReport>,
+    lineage_report: Option<Rc<ui::Held<PrivacyLineageReport>>>,
     lineage_sel: usize,
     lineage_error: Option<String>,
 
@@ -705,7 +706,8 @@ impl Default for State {
         let lineage_input = sample_privacy_lineage_json(false);
         let lineage_report = parse_privacy_lineage_input_json(&lineage_input)
             .and_then(|parsed| analyze_privacy_lineage(&parsed))
-            .ok();
+            .ok()
+            .map(ui::Held::new);
 
         let preconsent_input = sample_pre_consent_exchanges_json(false);
         let preconsent_report = serde_json::from_str::<Vec<PreConsentExchange>>(&preconsent_input)
@@ -795,7 +797,7 @@ fn run_lineage_action(app: &mut App, notify: bool) {
             let flows = report.shadow_pii_flow_count;
             let ai_alerts = report.ai_training_violation_count;
             let risk = report.overall_risk_score;
-            app.privacy.lineage_report = Some(report);
+            app.privacy.lineage_report = Some(ui::Held::new(report));
             app.privacy.lineage_error = None;
             if notify {
                 app.toast(
@@ -1298,7 +1300,6 @@ fn risk_tone(score: u8) -> Tone {
 // ---- Tab 1: Shadow-PII & LINDDUN ----------------------------------------------------------
 
 fn view_lineage_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
     let t = cx.theme();
     let st = &app.privacy;
     let bar = ui::toolbar("privacy-lineage-bar", st.splits.input_w(width))
@@ -1394,44 +1395,13 @@ fn view_lineage_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                 ));
             } else {
                 let sel = st.lineage_sel.min(report.findings.len() - 1);
-                let lines = report
-                    .findings
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, f)| {
-                        grid::Line::new(
-                            format!("privacy-finding-{idx}"),
-                            vec![
-                                grid::words(
-                                    &ink,
-                                    lineage_severity_label(f.severity),
-                                    tone_ink(t, lineage_severity_tone(f.severity)),
-                                ),
-                                grid::words(
-                                    &ink,
-                                    sentence_case(&f.surface.replace('_', " ")),
-                                    ink.body,
-                                ),
-                                grid::words(&ink, f.title.as_str(), ink.body),
-                                grid::mono(&ink, f.location.as_str(), ink.body),
-                            ],
-                        )
-                        .chosen(idx == sel, move |s: &mut App| s.privacy.lineage_sel = idx)
-                    })
-                    .collect();
-                scroll = scroll.child(
-                    grid::Table::new(
-                        &grid::Ink::of(cx.theme()),
-                        &[
-                            grid::Col::text("Severity", 96.0),
-                            grid::Col::text("Surface", 140.0).drops(2),
-                            grid::Col::fill("Finding", 160.0),
-                            grid::Col::text("Location", 160.0).drops(3),
-                        ],
-                    )
-                    .fit(rw)
-                    .block("privacy-findings", lines),
-                );
+                scroll = scroll.child(ui::memo_block(
+                    cx,
+                    "privacy-findings",
+                    report,
+                    &[sel as u64, u64::from(rw.to_bits())],
+                    move |t, r| findings_table(t, r, sel, rw),
+                ));
                 if let Some(f) = report.findings.get(sel) {
                     let refs = f.compliance_refs.join(", ");
                     scroll = scroll.child(detail(
@@ -1456,102 +1426,24 @@ fn view_lineage_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                     None,
                 ));
             } else {
-                let lines = report
-                    .flows
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, flow)| {
-                        let pii = flow
-                            .pii_categories
-                            .iter()
-                            .map(|c| pii_category_label(*c))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        grid::Line::new(
-                            format!("privacy-flow-{idx}"),
-                            vec![
-                                grid::mono(
-                                    &ink,
-                                    format!("{} -> {}", flow.source, flow.destination),
-                                    ink.body,
-                                ),
-                                grid::words(
-                                    &ink,
-                                    consent_basis_label(flow.legal_basis),
-                                    tone_ink(t, consent_basis_tone(flow.legal_basis)),
-                                ),
-                                grid::words(&ink, pii, ink.body),
-                                grid::data(
-                                    &grid::Ink::of(t),
-                                    flow.risk_score.to_string(),
-                                    tone_ink(t, risk_tone(flow.risk_score)),
-                                )
-                                .text_align(TextAlign::End),
-                                grid::words(
-                                    &ink,
-                                    if flow.shadow_pii {
-                                        "Shadow"
-                                    } else {
-                                        "Declared"
-                                    },
-                                    if flow.shadow_pii {
-                                        tone_ink(t, Tone::Danger)
-                                    } else {
-                                        ink.body
-                                    },
-                                ),
-                            ],
-                        )
-                    })
-                    .collect();
-                scroll = scroll.child(
-                    grid::Table::new(
-                        &grid::Ink::of(cx.theme()),
-                        &[
-                            grid::Col::fill("Flow", 160.0),
-                            grid::Col::text("Legal basis", 112.0),
-                            grid::Col::text("Personal data", 140.0).drops(2),
-                            grid::Col::num("Risk", 56.0),
-                            grid::Col::text("Status", 80.0).drops(1),
-                        ],
-                    )
-                    .fit(rw)
-                    .block("privacy-flows", lines),
-                );
+                scroll = scroll.child(ui::memo_block(
+                    cx,
+                    "privacy-flows",
+                    report,
+                    &[u64::from(rw.to_bits())],
+                    move |t, r| flows_table(t, r, rw),
+                ));
             }
 
-            let lines = report
-                .linddun_matrix
-                .iter()
-                .enumerate()
-                .map(|(idx, item)| {
-                    let (label, tone) = item.max_severity.map_or(("None", Tone::Success), |s| {
-                        (lineage_severity_label(s), lineage_severity_tone(s))
-                    });
-                    grid::Line::new(
-                        format!("privacy-linddun-cell-{idx}"),
-                        vec![
-                            grid::words(&ink, linddun_label(item.category), ink.body),
-                            grid::figure(&ink, item.finding_count.to_string()),
-                            grid::words(&ink, label, tone_ink(t, tone)),
-                        ],
-                    )
-                })
-                .collect();
             scroll = scroll
                 .child(table_head(cx, "privacy-linddun-head", "LINDDUN threats"))
-                .child(
-                    grid::Table::new(
-                        &grid::Ink::of(cx.theme()),
-                        &[
-                            grid::Col::fill("Category", 160.0),
-                            grid::Col::num("Findings", 80.0),
-                            grid::Col::text("Highest severity", 128.0),
-                        ],
-                    )
-                    .fit(rw)
-                    .block("privacy-linddun-matrix", lines),
-                );
+                .child(ui::memo_block(
+                    cx,
+                    "privacy-linddun-matrix",
+                    report,
+                    &[u64::from(rw.to_bits())],
+                    move |t, r| linddun_table(t, r, rw),
+                ));
 
             let ai_alerts = ai_governance_alerts(report);
             scroll = scroll.child(table_head(cx, "privacy-ai-gov-head", "AI training data"));
@@ -1563,36 +1455,13 @@ fn view_lineage_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                     None,
                 ));
             } else {
-                let lines = ai_alerts
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, a)| {
-                        grid::Line::new(
-                            format!("privacy-ai-alert-{idx}"),
-                            vec![
-                                grid::words(
-                                    &ink,
-                                    lineage_severity_label(a.severity),
-                                    tone_ink(t, lineage_severity_tone(a.severity)),
-                                ),
-                                grid::mono(&ink, a.location.as_str(), ink.body),
-                                grid::words(&ink, a.summary.as_str(), ink.body),
-                            ],
-                        )
-                    })
-                    .collect();
-                scroll = scroll.child(
-                    grid::Table::new(
-                        &grid::Ink::of(cx.theme()),
-                        &[
-                            grid::Col::text("Severity", 96.0),
-                            grid::Col::text("Location", 180.0).drops(1),
-                            grid::Col::fill("Alert", 160.0),
-                        ],
-                    )
-                    .fit(rw)
-                    .block("privacy-ai-gov-alerts", lines),
-                );
+                scroll = scroll.child(ui::memo_block(
+                    cx,
+                    "privacy-ai-gov-alerts",
+                    report,
+                    &[u64::from(rw.to_bits())],
+                    move |t, r| ai_alerts_table(t, r, rw),
+                ));
             }
 
             let copy = report.mermaid_dfd.clone();
@@ -1624,6 +1493,172 @@ fn view_lineage_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
     }
     let result = result_region(cx, "privacy-lineage-right", "Assessment", trailing, scroll);
     tool(app, cx, "privacy-lineage-body", width, input, result)
+}
+
+// The tables of the lineage tab, each built from the analysis alone (`ui::memo_block`).
+
+fn findings_table(t: &Theme, r: &PrivacyLineageReport, sel: usize, rw: f32) -> El<App> {
+    let ink = grid::Ink::of(t);
+    let lines = r
+        .findings
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            grid::Line::new(
+                format!("privacy-finding-{idx}"),
+                vec![
+                    grid::words(
+                        &ink,
+                        lineage_severity_label(f.severity),
+                        tone_ink(t, lineage_severity_tone(f.severity)),
+                    ),
+                    grid::words(&ink, sentence_case(&f.surface.replace('_', " ")), ink.body),
+                    grid::words(&ink, f.title.as_str(), ink.body),
+                    grid::mono(&ink, f.location.as_str(), ink.body),
+                ],
+            )
+            .chosen(idx == sel, move |s: &mut App| s.privacy.lineage_sel = idx)
+        })
+        .collect();
+    grid::Table::new(
+        &ink,
+        &[
+            grid::Col::text("Severity", 96.0),
+            grid::Col::text("Surface", 140.0).drops(2),
+            grid::Col::fill("Finding", 160.0),
+            grid::Col::text("Location", 160.0).drops(3),
+        ],
+    )
+    .fit(rw)
+    .block("privacy-findings", lines)
+}
+
+fn flows_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
+    let ink = grid::Ink::of(t);
+    let lines = r
+        .flows
+        .iter()
+        .enumerate()
+        .map(|(idx, flow)| {
+            let pii = flow
+                .pii_categories
+                .iter()
+                .map(|c| pii_category_label(*c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            grid::Line::new(
+                format!("privacy-flow-{idx}"),
+                vec![
+                    grid::mono(
+                        &ink,
+                        format!("{} -> {}", flow.source, flow.destination),
+                        ink.body,
+                    ),
+                    grid::words(
+                        &ink,
+                        consent_basis_label(flow.legal_basis),
+                        tone_ink(t, consent_basis_tone(flow.legal_basis)),
+                    ),
+                    grid::words(&ink, pii, ink.body),
+                    grid::data(
+                        &ink,
+                        flow.risk_score.to_string(),
+                        tone_ink(t, risk_tone(flow.risk_score)),
+                    )
+                    .text_align(TextAlign::End),
+                    grid::words(
+                        &ink,
+                        if flow.shadow_pii {
+                            "Shadow"
+                        } else {
+                            "Declared"
+                        },
+                        if flow.shadow_pii {
+                            tone_ink(t, Tone::Danger)
+                        } else {
+                            ink.body
+                        },
+                    ),
+                ],
+            )
+        })
+        .collect();
+    grid::Table::new(
+        &ink,
+        &[
+            grid::Col::fill("Flow", 160.0),
+            grid::Col::text("Legal basis", 112.0),
+            grid::Col::text("Personal data", 140.0).drops(2),
+            grid::Col::num("Risk", 56.0),
+            grid::Col::text("Status", 80.0).drops(1),
+        ],
+    )
+    .fit(rw)
+    .block("privacy-flows", lines)
+}
+
+fn linddun_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
+    let ink = grid::Ink::of(t);
+    let lines = r
+        .linddun_matrix
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let (label, tone) = item.max_severity.map_or(("None", Tone::Success), |s| {
+                (lineage_severity_label(s), lineage_severity_tone(s))
+            });
+            grid::Line::new(
+                format!("privacy-linddun-cell-{idx}"),
+                vec![
+                    grid::words(&ink, linddun_label(item.category), ink.body),
+                    grid::figure(&ink, item.finding_count.to_string()),
+                    grid::words(&ink, label, tone_ink(t, tone)),
+                ],
+            )
+        })
+        .collect();
+    grid::Table::new(
+        &ink,
+        &[
+            grid::Col::fill("Category", 160.0),
+            grid::Col::num("Findings", 80.0),
+            grid::Col::text("Highest severity", 128.0),
+        ],
+    )
+    .fit(rw)
+    .block("privacy-linddun-matrix", lines)
+}
+
+fn ai_alerts_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
+    let ink = grid::Ink::of(t);
+    let lines = ai_governance_alerts(r)
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| {
+            grid::Line::new(
+                format!("privacy-ai-alert-{idx}"),
+                vec![
+                    grid::words(
+                        &ink,
+                        lineage_severity_label(a.severity),
+                        tone_ink(t, lineage_severity_tone(a.severity)),
+                    ),
+                    grid::mono(&ink, a.location.as_str(), ink.body),
+                    grid::words(&ink, a.summary.as_str(), ink.body),
+                ],
+            )
+        })
+        .collect();
+    grid::Table::new(
+        &ink,
+        &[
+            grid::Col::text("Severity", 96.0),
+            grid::Col::text("Location", 180.0).drops(1),
+            grid::Col::fill("Alert", 160.0),
+        ],
+    )
+    .fit(rw)
+    .block("privacy-ai-gov-alerts", lines)
 }
 
 // ---- Tab 2: Trackers & DSAR Verifier ------------------------------------------------------

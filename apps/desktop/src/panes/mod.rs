@@ -28,6 +28,7 @@ pub mod poc;
 pub mod policy_grc;
 pub mod privacy;
 pub mod protect;
+mod refresh;
 pub mod repeater;
 pub mod reverse;
 pub mod scans;

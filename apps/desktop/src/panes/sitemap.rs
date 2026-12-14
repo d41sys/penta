@@ -21,6 +21,7 @@ use weft::{
 use crate::App;
 use crate::host::{Detail, Host};
 use crate::panes::message::{self, MenuKind, Message};
+use crate::panes::refresh::{Due, Refresh};
 use crate::panes::{Pane, history, issues, repeater, scope};
 use crate::theme;
 use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
@@ -405,16 +406,130 @@ fn absorb(node: &mut SiteMapNode, row: &SiteMapRow) {
     }
 }
 
+/// The order of a node's children: by label, ignoring case, then by case.
+fn label_order(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_ascii_lowercase()
+        .cmp(&b.to_ascii_lowercase())
+        .then_with(|| a.cmp(b))
+}
+
 fn sort_tree(nodes: &mut [SiteMapNode]) {
-    nodes.sort_by(|a, b| {
-        a.label
-            .to_ascii_lowercase()
-            .cmp(&b.label.to_ascii_lowercase())
-            .then_with(|| a.label.cmp(&b.label))
-    });
+    nodes.sort_by(|a, b| label_order(&a.label, &b.label));
     for node in nodes {
         node.own_ids.sort_by(|a, b| b.cmp(a));
         sort_tree(&mut node.children);
+    }
+}
+
+/// Whether the filter shows `row`; `needle` is its text, trimmed and lower case.
+fn keeps(row: &SiteMapRow, filter: &MapFilter, needle: &str) -> bool {
+    !((filter.in_scope_only && !row.in_scope)
+        || filter
+            .hidden_status
+            .contains(&StatusClass::of(row.status_code))
+        || filter.hidden_mime.contains(&row.mime)
+        || !row_matches(row, needle))
+}
+
+/// Puts `row` in the tree as `build_site_map` would have, every node staying in its place in
+/// the order: the work of one new exchange, not of all of them.
+fn insert_row(origins: &mut Vec<SiteMapNode>, row: &SiteMapRow) {
+    fn child<'a>(
+        nodes: &'a mut Vec<SiteMapNode>,
+        make: impl FnOnce() -> SiteMapNode,
+        label: &str,
+    ) -> &'a mut SiteMapNode {
+        let at = match nodes.binary_search_by(|n| label_order(&n.label, label)) {
+            Ok(at) => at,
+            Err(at) => {
+                nodes.insert(at, make());
+                at
+            }
+        };
+        &mut nodes[at]
+    }
+    let at = match origins
+        .iter()
+        .position(|o| o.scheme == row.scheme && o.host_port == row.host)
+    {
+        Some(at) => at,
+        None => {
+            let label = origin_label(row.scheme, &row.host);
+            // After the origins of the same label, as a stable sort leaves them.
+            let at = origins.partition_point(|o| label_order(&o.label, &label).is_le());
+            origins.insert(at, new_node(row.scheme, &row.host, "/".to_string(), label));
+            at
+        }
+    };
+    let mut current = &mut origins[at];
+    absorb(current, row);
+    let mut path = String::new();
+    for seg in path_segments(&row.path) {
+        path.push('/');
+        path.push_str(seg);
+        current = child(
+            &mut current.children,
+            || new_node(row.scheme, &row.host, path.clone(), seg.to_string()),
+            seg,
+        );
+        absorb(current, row);
+    }
+    let at = current.own_ids.partition_point(|&id| id > row.id);
+    current.own_ids.insert(at, row.id);
+}
+
+/// Works the counts of the nodes on `row`'s path out again from the rows they hold, after
+/// the row changed (its status came, a finding was raised on it).
+fn refresh_path(
+    origins: &mut [SiteMapNode],
+    row: &SiteMapRow,
+    rows: &[SiteMapRow],
+    by_id: &HashMap<i64, usize>,
+) {
+    fn refresh(
+        node: &mut SiteMapNode,
+        segs: &[&str],
+        rows: &[SiteMapRow],
+        by_id: &HashMap<i64, usize>,
+    ) {
+        if let Some((seg, rest)) = segs.split_first()
+            && let Some(c) = node.children.iter_mut().find(|c| c.label == *seg)
+        {
+            refresh(c, rest, rows, by_id);
+        }
+        node.request_count = node.own_ids.len();
+        node.findings = 0;
+        node.in_scope = false;
+        node.latest_ts = i64::MIN;
+        node.latest_status = 0;
+        for r in node
+            .own_ids
+            .iter()
+            .filter_map(|id| by_id.get(id).and_then(|&i| rows.get(i)))
+        {
+            node.findings += r.findings;
+            node.in_scope |= r.in_scope;
+            if r.timestamp_ms > node.latest_ts {
+                node.latest_ts = r.timestamp_ms;
+                node.latest_status = r.status_code;
+            }
+        }
+        for c in &node.children {
+            node.request_count += c.request_count;
+            node.findings += c.findings;
+            node.in_scope |= c.in_scope;
+            if c.latest_ts > node.latest_ts {
+                node.latest_ts = c.latest_ts;
+                node.latest_status = c.latest_status;
+            }
+        }
+    }
+    if let Some(origin) = origins
+        .iter_mut()
+        .find(|o| o.scheme == row.scheme && o.host_port == row.host)
+    {
+        let segs = path_segments(&row.path);
+        refresh(origin, &segs, rows, by_id);
     }
 }
 
@@ -425,13 +540,7 @@ pub fn build_site_map(rows: &[SiteMapRow], filter: &MapFilter) -> Vec<SiteMapNod
     let mut origin_idx: HashMap<String, usize> = HashMap::new();
 
     for row in rows {
-        if (filter.in_scope_only && !row.in_scope)
-            || filter
-                .hidden_status
-                .contains(&StatusClass::of(row.status_code))
-            || filter.hidden_mime.contains(&row.mime)
-            || !row_matches(row, &needle)
-        {
+        if !keeps(row, filter, &needle) {
             continue;
         }
         let origin_key = format!("{}://{}", row.scheme, row.host);
@@ -711,6 +820,7 @@ pub struct State {
     loading: bool,
     load_error: Option<String>,
     pending_reload: bool,
+    pub(crate) refresh: Refresh,
     exchange: Option<Exchange>,
     /// The tree's share of the body (beside the rest, over it when the pane is narrow), and
     /// the share of the rest the requests take.
@@ -718,6 +828,9 @@ pub struct State {
     requests_ratio: ui::SplitState,
     menu: ContextMenuModel,
     menu_target: Option<MenuTarget>,
+    /// How many times the tree was built whole.
+    #[cfg(test)]
+    builds: u32,
 }
 
 impl Default for State {
@@ -739,17 +852,82 @@ impl Default for State {
             loading: false,
             load_error: None,
             pending_reload: false,
+            refresh: Refresh::default(),
             exchange: None,
             tree_split: ui::SplitState::default(),
             requests_ratio: ui::SplitState::new(0.45),
             menu: ContextMenuModel::new(),
             menu_target: None,
+            #[cfg(test)]
+            builds: 0,
         }
     }
 }
 
 impl State {
+    /// Takes the rows a read returned. When the rows held are all still there and only the
+    /// new ones and the answers to old ones differ (a status that came), the tree is brought
+    /// up to date for those rows alone; any other change builds it again.
+    fn apply_rows(&mut self, rows: Vec<SiteMapRow>) {
+        let needle = self.filter.text.trim().to_ascii_lowercase();
+        let mut known = 0;
+        let mut changed = Vec::new();
+        let mut fresh = Vec::new();
+        let mut same_shape = !self.rows.is_empty();
+        for (at, r) in rows.iter().enumerate() {
+            let Some(&i) = self.rows_by_id.get(&r.id) else {
+                fresh.push(at);
+                continue;
+            };
+            known += 1;
+            let old = &self.rows[i];
+            if old == r {
+                continue;
+            }
+            same_shape &= old.method == r.method
+                && old.scheme == r.scheme
+                && old.host == r.host
+                && old.path == r.path
+                && keeps(old, &self.filter, &needle) == keeps(r, &self.filter, &needle);
+            changed.push((i, at));
+        }
+        if !same_shape || known != self.rows.len() {
+            self.rows_by_id = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+            self.rows = rows;
+            self.rebuild_tree();
+            return;
+        }
+        let mut rows: Vec<Option<SiteMapRow>> = rows.into_iter().map(Some).collect();
+        let mut touched = Vec::new();
+        for (i, at) in changed {
+            if let Some(r) = rows[at].take() {
+                self.rows[i] = r;
+                touched.push(i);
+            }
+        }
+        for at in fresh {
+            if let Some(r) = rows[at].take() {
+                self.rows_by_id.insert(r.id, self.rows.len());
+                if keeps(&r, &self.filter, &needle) {
+                    insert_row(&mut self.tree, &r);
+                }
+                self.rows.push(r);
+            }
+        }
+        for i in touched {
+            let r = &self.rows[i];
+            if keeps(r, &self.filter, &needle) {
+                refresh_path(&mut self.tree, r, &self.rows, &self.rows_by_id);
+            }
+        }
+        self.rebuild_visible();
+    }
+
     fn rebuild_tree(&mut self) {
+        #[cfg(test)]
+        {
+            self.builds += 1;
+        }
         self.tree = build_site_map(&self.rows, &self.filter);
         self.rebuild_visible();
     }
@@ -801,6 +979,8 @@ impl State {
 pub fn opened(app: &mut App, _act: &mut Act) {
     if !app.sitemap.loaded && !app.sitemap.loading {
         reload(app);
+    } else if app.sitemap.refresh.opened() {
+        read_again(app);
     }
     scope::ensure_loaded(app);
 }
@@ -814,11 +994,27 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     }
 }
 
-/// Read the map again once it has been opened, after the load in flight if there is one.
+/// What an event that outdates the map does: read it again at once, a little later, or when
+/// it is next on screen (`panes::refresh`).
 pub fn on_lag(app: &mut App) {
     if !app.sitemap.loaded {
         return;
     }
+    match app
+        .sitemap
+        .refresh
+        .outdated(app.pane_visible(Pane::SiteMap))
+    {
+        Due::Now => read_again(app),
+        Due::Later(wait) => app.spawn(
+            async move { tokio::time::sleep(wait).await },
+            |app, _, ()| read_again(app),
+        ),
+        Due::Never => {}
+    }
+}
+
+fn read_again(app: &mut App) {
     if app.sitemap.loading {
         app.sitemap.pending_reload = true;
     } else {
@@ -830,6 +1026,7 @@ fn reload(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.sitemap.loading = true;
     app.sitemap.pending_reload = false;
+    app.sitemap.refresh.started();
     app.spawn(host.sitemap_load(), |app, _, result| {
         app.sitemap.loading = false;
         app.sitemap.loaded = true;
@@ -837,16 +1034,15 @@ fn reload(app: &mut App) {
             Ok(SiteMapData { rows, host_issues }) => {
                 let s = &mut app.sitemap;
                 s.load_error = None;
-                s.rows_by_id = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
-                s.rows = rows;
                 s.host_issues = host_issues;
-                s.rebuild_tree();
+                s.apply_rows(rows);
                 load_chosen(app);
             }
             Err(e) => app.sitemap.load_error = Some(e),
         }
         if app.sitemap.pending_reload {
-            reload(app);
+            app.sitemap.pending_reload = false;
+            on_lag(app);
         }
     });
 }
@@ -2036,6 +2232,52 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn mixed(n: i64) -> Vec<SiteMapRow> {
+        let urls = [
+            ("http", "a.test:80", "/x/y?q=1"),
+            ("https", "a.test:80", "/x"),
+            ("https", "b.test:443", "/"),
+            ("https", "b.test:443", "/Z/y/w"),
+            ("http", "a.test:80", "/x/y"),
+            ("https", "b.test:443", "/z/y"),
+        ];
+        (1..=n)
+            .map(|id| {
+                let (scheme, host, path) = urls[(id as usize * 7) % urls.len()];
+                row(id, id * 10, (scheme, host, path), 200, id % 3 != 0, 0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn new_exchanges_and_answers_change_the_tree_as_a_rebuild_would() {
+        for in_scope_only in [false, true] {
+            let mut s = State::default();
+            s.filter.in_scope_only = in_scope_only;
+            s.apply_rows(mixed(4));
+            // The tree is brought up to date, not built again.
+            let builds = s.builds;
+            // Rows come in newest first, as the store gives them; ones held change.
+            let mut next = mixed(11);
+            next.reverse();
+            for r in next.iter_mut().filter(|r| r.id == 2 || r.id == 4) {
+                r.status_code = 404;
+                r.findings = 2;
+            }
+            s.apply_rows(next);
+            assert_eq!(s.rows.len(), 11);
+            assert_eq!(s.builds, builds, "{in_scope_only}: built again");
+            assert_eq!(
+                s.tree,
+                build_site_map(&s.rows, &s.filter),
+                "{in_scope_only}"
+            );
+            // A row that left the answer builds the tree again.
+            s.apply_rows(mixed(11).into_iter().skip(3).collect());
+            assert_eq!(s.tree, build_site_map(&s.rows, &s.filter));
+        }
+    }
 
     fn row(
         id: i64,

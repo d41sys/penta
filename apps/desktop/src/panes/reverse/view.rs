@@ -187,7 +187,7 @@ fn loading(cx: &Cx, path: &str, (stage, done, total): (Stage, u64, u64)) -> El<A
         ))
         .child(
             el().key("reverse-progress-tick")
-                .on_interval(PROGRESS_TICK, poll_progress),
+                .on_interval_with(PROGRESS_TICK, poll_progress),
         )
 }
 

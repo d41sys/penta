@@ -46,3 +46,11 @@ expect_used = "deny"
 # in a dev build, optimized about 7 MB/s.
 [profile.dev.package.vt100]
 opt-level = 3
+
+# The build to use the app with day to day: optimized, quick to link. A dev build is several
+# times slower per frame. `make run-desktop` builds and starts it.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = false

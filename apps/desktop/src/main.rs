@@ -366,6 +366,9 @@ impl App {
         shell::footer::refresh(self);
         if let Some(ui) = self.ui.as_ref() {
             start_bus_bridge(&new_host, ui, self.workspace_epoch);
+            if !self.inline {
+                shell::footer::watch(&new_host, ui, self.workspace_epoch);
+            }
         }
         if !self.inline {
             let rest_host = Arc::clone(&new_host);
@@ -544,8 +547,9 @@ const TOAST_STAY_LONG: f32 = 9.0;
 const TOASTS_SHOWN: usize = 4;
 /// A toast's width: its words wrap inside it.
 const TOAST_W: f32 = 360.0;
-/// How often a running toast's time is counted, in seconds.
-const TOAST_TICK: f32 = 0.1;
+/// How often a running toast's time is counted, in seconds. A count that takes none off the
+/// screen runs no view, so this is the lateness of a toast that goes, not a redraw rate.
+const TOAST_TICK: f32 = 0.5;
 
 /// One notice in the corner.
 #[derive(Clone, Debug, PartialEq)]
@@ -591,11 +595,13 @@ impl ToastQueue {
         self.hovered = false;
     }
 
-    /// Lets `seconds` go by for the toasts that show; those that ran out go.
-    fn tick(&mut self, seconds: f32) {
+    /// Lets `seconds` go by for the toasts that show; those that ran out go. Whether the
+    /// toasts on the screen changed: the time left is not drawn.
+    fn tick(&mut self, seconds: f32) -> bool {
         if self.hovered {
-            return;
+            return false;
         }
+        let before = self.items.len();
         for item in self.items.iter_mut().take(TOASTS_SHOWN) {
             item.left -= seconds;
         }
@@ -604,6 +610,7 @@ impl ToastQueue {
             at += 1;
             at > TOASTS_SHOWN || i.left > 0.0
         });
+        self.items.len() != before
     }
 }
 
@@ -674,7 +681,11 @@ fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
     }
     stack = stack.on_hover_with(|s: &mut App, _, on| s.toasts.hovered = on);
     if !app.toasts.hovered {
-        stack = stack.on_interval_with(TOAST_TICK, |s: &mut App, a| s.toasts.tick(a.elapsed()));
+        stack = stack.on_interval_with(TOAST_TICK, |s: &mut App, a| {
+            if !s.toasts.tick(a.elapsed()) {
+                a.view_unchanged();
+            }
+        });
     }
     // An overlay that takes no focus and lets presses outside it through: it covers what is
     // under it without being part of the layout, and keys stay where they were.
@@ -753,6 +764,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     if let Some(host) = rt.state().host.clone() {
         start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
         if !headless {
+            shell::footer::watch(&host, &ui, rt.state().workspace_epoch);
             let ui_rest = ui.clone();
             let resume = host.resume_rest_api();
             host.runtime().spawn(async move {
@@ -802,7 +814,16 @@ mod tests {
         q.hovered = true;
         q.dismiss(q.shown()[0].id);
         q.push(Tone::Success, "second".into());
-        q.tick(TOAST_STAY + 0.1);
+        assert!(q.tick(TOAST_STAY + 0.1));
         assert!(q.shown().is_empty());
+    }
+
+    #[test]
+    fn a_tick_says_whether_a_toast_went() {
+        let mut q = ToastQueue::default();
+        q.push(Tone::Success, "first".into());
+        assert!(!q.tick(1.0), "time passing is not drawn");
+        assert!(q.tick(TOAST_STAY), "the toast ran out");
+        assert!(!q.tick(1.0), "nothing is left to go");
     }
 }

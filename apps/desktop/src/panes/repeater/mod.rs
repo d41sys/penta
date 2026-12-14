@@ -11,7 +11,7 @@ pub(crate) mod host;
 pub(crate) mod message;
 mod saved;
 pub(crate) mod view;
-mod wire;
+pub(crate) mod wire;
 
 use std::sync::Arc;
 
@@ -262,8 +262,8 @@ pub struct Session {
 }
 
 pub struct State {
-    tabs: Vec<Tab>,
-    active: usize,
+    pub(crate) tabs: Vec<Tab>,
+    pub(crate) active: usize,
     /// Tab groups in the order made; a group's tabs sit next to each other in `tabs`.
     groups: Vec<groups::TabGroup>,
     /// Closed tabs, the newest last, for Reopen closed tab.
@@ -348,7 +348,7 @@ impl Default for State {
 }
 
 impl State {
-    fn tab(&self) -> Option<&Tab> {
+    pub(crate) fn tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
 

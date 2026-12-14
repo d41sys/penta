@@ -14,6 +14,7 @@ use weft::{
     text_area as field,
 };
 
+use super::bounded;
 use super::scroll::{FadeScroll, Surface};
 use super::tokens::{Tokens, color, space};
 use crate::App;
@@ -36,6 +37,9 @@ pub struct TextArea {
     mono: bool,
     on_change: Option<Change>,
     on_submit: Option<Submit>,
+    /// Set for an editor of a message that may be too long to hold whole: which message, and
+    /// its whole length when the field holds only its head (see [`bounded`]).
+    bounded: Option<(String, Option<usize>)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -64,7 +68,25 @@ pub fn text_area(
         mono: false,
         on_change: None,
         on_submit: None,
+        bounded: None,
     }
+}
+
+/// A [`text_area`] for message `scope` whose text may be long: a text over [`bounded::CAP`]
+/// shows its head under a strip with Edit all, and `on_change` gets the whole text, the
+/// tail put back. `full` is not copied beyond what the field shows.
+pub fn bounded_text_area(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    scope: impl Into<String>,
+    full: &str,
+) -> TextArea {
+    let (key, scope) = (key.into(), scope.into());
+    let shown = bounded::shown(&format!("{key}:area"), &scope, full);
+    let capped = shown.capped;
+    let mut area = text_area(key, label, shown.head);
+    area.bounded = Some((scope, capped));
+    area
 }
 
 impl TextArea {
@@ -126,7 +148,7 @@ impl TextArea {
             (tk.text.body.size, tk.text.body.line)
         };
         // The field is the well: one multi-line box, its words `WELL_PAD` in.
-        let mut area = field(key)
+        let mut area = field(key.clone())
             .label(self.label)
             .value(&self.value)
             .w_full()
@@ -152,13 +174,31 @@ impl TextArea {
         if let Some(p) = &self.placeholder {
             area = area.placeholder(p);
         }
+        let scope = self.bounded.as_ref().map(|(scope, _)| scope.clone());
         if let Some(f) = self.on_change {
-            area = area.on_change(move |s: &mut App, a, v: &str| f(s, a, v.to_string()));
+            let editor = key.clone();
+            area = area.on_change(move |s: &mut App, a, v: &str| {
+                let text = match &scope {
+                    Some(scope) => bounded::merged(&editor, scope, v.to_string()),
+                    None => v.to_string(),
+                };
+                f(s, a, text)
+            });
         }
         if let Some(f) = self.on_submit {
             area = area.on_submit(move |s: &mut App, a| f(s, a));
         }
-        area
+        match self.bounded {
+            Some((scope, Some(total))) => {
+                let strip = bounded::strip(cx, &key, &scope, total, None);
+                let held = col().w_full().child(strip).child(area);
+                match self.height {
+                    Height::Fill => held.grow(1.0).h(0.0),
+                    _ => held,
+                }
+            }
+            _ => area,
+        }
     }
 }
 

@@ -10,7 +10,7 @@
 //! for a text until its print (length and hash) changes; the text itself is built once per
 //! use, never to lay out the bar.
 
-mod matching;
+pub(crate) mod matching;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -396,10 +396,16 @@ fn close(app: &mut App, act: &mut Act) {
 /// Make the current match the one the text has now, then select it in its field, or bring
 /// its line into view in a text that is only shown.
 fn show_current(app: &mut App, act: &mut Act) {
-    let Some((access, current, at, line)) = found(app).map(|f| {
+    let Some((access, current, at, line, total)) = found(app).map(|f| {
         let at = f.current_match();
         let line = at.as_ref().map(|r| f.text[..r.start].matches('\n').count());
-        (f.access, f.current, at.map(|r| (r, f.print)), line)
+        (
+            f.access,
+            f.current,
+            at.map(|r| (r, f.print)),
+            line,
+            f.text.len(),
+        )
     }) else {
         return;
     };
@@ -410,7 +416,11 @@ fn show_current(app: &mut App, act: &mut Act) {
         return;
     };
     match access {
-        Access::Editable { field, .. } => act.set_selection(field, r.start, r.end),
+        Access::Editable { field, .. } => {
+            // A match past what a long message's editor shows: the editor takes all of it.
+            crate::ui::bounded::reveal(field, total, r.end);
+            act.set_selection(field, r.start, r.end)
+        }
         Access::ReadOnly {
             reveal: Some(reveal),
         } => reveal(app, act, line),

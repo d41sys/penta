@@ -2161,7 +2161,12 @@ fn request_well(app: &App, cx: &Cx) -> El<App> {
             copy,
         ]),
     );
-    let area = ui::text_area(REQ_AREA, "Request", text)
+    let scope = o
+        .detail
+        .as_ref()
+        .map(|d| d.item.id.to_string())
+        .unwrap_or_default();
+    let area = ui::bounded_text_area(REQ_AREA, "Request", scope, &text)
         .mono()
         .fill()
         .on_change(|s: &mut App, _, t| set_request_draft(s, t))

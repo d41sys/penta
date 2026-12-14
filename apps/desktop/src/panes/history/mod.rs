@@ -304,6 +304,8 @@ pub fn opened(app: &mut App, act: &mut Act) {
     }
     if !app.history.loaded {
         reload(app);
+    } else {
+        pump(app);
     }
     act.focus("history-grid");
 }
@@ -454,6 +456,10 @@ pub fn annotated(app: &mut App, ids: &[i64]) {
 
 /// Run the next live update when none is in flight; one at a time, like the React grid's queue.
 fn pump(app: &mut App) {
+    // A grid nobody sees is brought up to date when it comes back, not row by row meanwhile.
+    if !app.pane_visible(Pane::History) {
+        return;
+    }
     let h = &mut app.history;
     if h.live_busy || !h.loaded {
         return;

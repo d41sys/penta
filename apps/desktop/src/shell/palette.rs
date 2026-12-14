@@ -519,6 +519,38 @@ fn scope_chip(cx: &Cx, scope: Scope, on: bool) -> El<App> {
     chip
 }
 
+/// What a row of the palette's list is.
+#[derive(Clone, Copy)]
+enum Item {
+    Heading(Scope),
+    /// The entry at this place of the shown entries.
+    Row(usize),
+}
+
+/// The list of the palette's rows: only the ones in sight are built.
+const ITEMS: &str = "shell-palette-items";
+
+/// The height of a category's heading.
+const HEAD_H: f32 = 32.0;
+
+/// How far past the list's edge rows are built, in px.
+const OVERSCAN_PX: f32 = 80.0;
+
+fn heading(cx: &Cx, scope: Scope) -> El<App> {
+    row()
+        .key(format!("shell-palette-group-{}", scope.id()))
+        .w_full()
+        .h(HEAD_H)
+        .align(Align::End)
+        .pad_edges(weft::Edges {
+            top: 0.0,
+            right: space::SM,
+            bottom: space::XS,
+            left: space::SM,
+        })
+        .child(text::caption(cx.theme(), scope.label()))
+}
+
 fn entry_row(cx: &Cx, e: &Entry, selected: bool, run: Handler) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -608,17 +640,33 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
     let rows = visible(app, cx, scope, &query);
     let count = rows.len();
     let active = app.palette.active().min(count.saturating_sub(1));
-    let runs: Vec<(String, Handler)> = rows
-        .iter()
-        .map(|e| {
-            let run = e.run.clone();
-            let f: Handler =
-                Rc::new(move |s: &mut App, a: &mut Act| s.run_entry(a, run.clone(), dark));
-            (format!("shell-palette-row-{}", e.id), f)
-        })
-        .collect();
-
+    let rows = Rc::new(rows);
+    let runs: Rc<Vec<Handler>> = Rc::new(
+        rows.iter()
+            .map(|e| {
+                let run = e.run.clone();
+                let f: Handler =
+                    Rc::new(move |s: &mut App, a: &mut Act| s.run_entry(a, run.clone(), dark));
+                f
+            })
+            .collect(),
+    );
+    // What the list shows, in order: a heading where the category changes, then its rows.
+    let mut items: Vec<Item> = Vec::with_capacity(count + Scope::ALL.len());
+    let mut place: Vec<usize> = Vec::with_capacity(count);
+    let mut under = None;
+    for (i, e) in rows.iter().enumerate() {
+        if under != Some(e.scope) {
+            under = Some(e.scope);
+            items.push(Item::Heading(e.scope));
+        }
+        place.push(items.len());
+        items.push(Item::Row(i));
+    }
+    let items = Rc::new(items);
     let nav = runs.clone();
+    let place = Rc::new(place);
+    let nav_place = place.clone();
     let empty = query.is_empty();
     let search = text_field("shell-palette:search")
         .role(Role::ComboBox)
@@ -639,8 +687,8 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
             let plain = !(m.ctrl || m.alt || m.cmd || m.shift);
             let go = |s: &mut App, a: &mut Act, delta: isize| {
                 s.palette.step(delta, count);
-                if let Some((key, _)) = nav.get(s.palette.active()) {
-                    a.scroll_into_view(key.clone());
+                if let Some(at) = nav_place.get(s.palette.active()) {
+                    a.scroll_to_row(ITEMS, *at, Align::Stretch);
                 }
             };
             match ev.key.as_str() {
@@ -654,7 +702,7 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
                 "Enter" => {
                     let at = s.palette.active().min(count.saturating_sub(1));
                     match nav.get(at) {
-                        Some((_, run)) => run(s, a),
+                        Some(run) => run(s, a),
                         None => return false,
                     }
                 }
@@ -717,22 +765,28 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
             .pad_xy(space::MD, space::XL),
         );
     }
-    let mut heading = None;
-    for (i, (e, (_, run))) in rows.iter().zip(runs).enumerate() {
-        if heading != Some(e.scope) {
-            heading = Some(e.scope);
-            list = list.child(
-                text::caption(t, e.scope.label())
-                    .key(format!("shell-palette-group-{}", e.scope.id()))
-                    .pad_edges(weft::Edges {
-                        top: space::MD,
-                        right: space::SM,
-                        bottom: space::XS,
-                        left: space::SM,
-                    }),
-            );
-        }
-        list = list.child(entry_row(cx, e, i == active, run));
+    if !rows.is_empty() {
+        let (row_items, row_rows) = (items.clone(), rows.clone());
+        let estimate_items = items.clone();
+        list = list.child(
+            weft::list(
+                ITEMS,
+                items.len(),
+                move |i| match row_items[i] {
+                    Item::Heading(s) => format!("shell-palette-group-{}", s.id()),
+                    Item::Row(r) => format!("shell-palette-row-{}", row_rows[r].id),
+                },
+                move |_: &App, cx: &Cx, i| match items[i] {
+                    Item::Heading(s) => heading(cx, s),
+                    Item::Row(r) => entry_row(cx, &rows[r], r == active, runs[r].clone()),
+                },
+            )
+            .overscan(OVERSCAN_PX)
+            .estimate(move |i| match estimate_items[i] {
+                Item::Heading(_) => HEAD_H,
+                Item::Row(_) => ROW_H,
+            }),
+        );
     }
 
     let footer = row()

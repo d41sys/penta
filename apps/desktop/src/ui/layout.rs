@@ -518,8 +518,10 @@ const CODE_HEADER_H: f32 = 37.0;
 pub fn code_editor(cx: &Cx, key: &str, editor: CodeEditor<App>) -> El<App> {
     let well = color::well(cx.theme());
     let scroll = format!("{key}-scroll");
-    let editor = match cx.scroll(&scroll) {
-        Some(view) => editor.min_height(view.viewport.h - CODE_HEADER_H),
+    // The region's height as its fades last said it (`scroll::track`): asking the window for
+    // its scroll state would run the view for every line scrolled.
+    let editor = match super::scroll::viewport(&scroll) {
+        Some((_, h)) => editor.min_height(h - CODE_HEADER_H),
         None => editor,
     };
     col()

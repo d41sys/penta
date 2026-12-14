@@ -5,7 +5,7 @@ press logger-response-mode:3
 tick 100
 settle
 == raw-binary
-press logger-r-4
+press logger-r-44
 tick 100
 press logger-request-mode:2
 tick 100
@@ -13,7 +13,7 @@ press logger-response-mode:0
 tick 100
 settle
 == failed
-press logger-r-1
+press logger-r-47
 tick 100
 settle
 == sorted
