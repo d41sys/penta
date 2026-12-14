@@ -148,8 +148,13 @@ fn trees(id: &str, title: &str) -> Result<Vec<(String, Value)>, String> {
     std::fs::create_dir_all(&dir).unwrap();
     let mut script = String::from("size 1512 949\na11y on\ndark on\nsettle\n");
     let mut files = Vec::new();
-    // WebSockets' pages press a connection the layout lint seeds; it has no check control.
-    let take = if id == "websockets" { 1 } else { usize::MAX };
+    // WebSockets' pages press a connection the layout lint seeds, and Terminal's wait on a
+    // real shell whose speed is the machine's; neither pane has a check control.
+    let take = if matches!(id, "websockets" | "terminal") {
+        1
+    } else {
+        usize::MAX
+    };
     for (i, steps) in pages(id).iter().take(take).enumerate() {
         if i == 0 {
             script.push_str(&format!(
