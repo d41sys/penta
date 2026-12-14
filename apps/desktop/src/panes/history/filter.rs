@@ -13,15 +13,30 @@ use serde::{Deserialize, Serialize};
 pub const STATIC_EXTENSIONS: &str = "png jpg jpeg gif svg ico css js woff woff2 ttf map";
 pub const WRITE_METHODS: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
 
-pub const MIME_CLASSES: [MimeClass; 7] = [
+pub const MIME_CLASSES: [MimeClass; 8] = [
     MimeClass::Html,
     MimeClass::Script,
     MimeClass::Css,
     MimeClass::Json,
     MimeClass::Xml,
     MimeClass::Image,
+    MimeClass::Text,
     MimeClass::Other,
 ];
+
+/// A MIME class as the filter names it.
+pub fn mime_label(m: MimeClass) -> &'static str {
+    match m {
+        MimeClass::Html => "HTML",
+        MimeClass::Script => "Script",
+        MimeClass::Css => "CSS",
+        MimeClass::Json => "JSON",
+        MimeClass::Xml => "XML",
+        MimeClass::Image => "Images",
+        MimeClass::Text => "Other text",
+        MimeClass::Other => "Other binary",
+    }
+}
 
 pub const FILTER_TOOLS: [TrafficTool; 10] = [
     TrafficTool::Proxy,
@@ -59,10 +74,15 @@ pub fn tool_name(tool: TrafficTool) -> &'static str {
 pub struct HistoryFilter {
     pub in_scope_only: bool,
     pub hide_without_response: bool,
+    /// Hide exchanges answered 404 Not Found.
+    pub hide_not_found: bool,
     pub only_with_params: bool,
     /// Empty: every class.
     pub status_classes: Vec<u8>,
+    /// The MIME classes shown. Empty: every class, unless [`HistoryFilter::hide_all_mime`].
     pub mime_classes: Vec<MimeClass>,
+    /// Every MIME class hidden (Hide all), so nothing is shown.
+    pub hide_all_mime: bool,
     pub show_extensions: String,
     pub hide_extensions: String,
     pub search: String,
@@ -114,9 +134,11 @@ impl HistoryFilter {
     pub fn to_native(&self) -> TrafficQueryFilter {
         TrafficQueryFilter {
             hide_without_response: self.hide_without_response,
+            hide_not_found: self.hide_not_found,
             only_with_params: self.only_with_params,
             status_classes: self.status_classes.clone(),
             mime_classes: self.mime_classes.clone(),
+            hide_all_mime: self.hide_all_mime,
             show_extensions: parse_extension_list(&self.show_extensions),
             hide_extensions: parse_extension_list(&self.hide_extensions),
             search: (!self.search.is_empty()).then(|| TrafficSearch {
@@ -132,6 +154,35 @@ impl HistoryFilter {
             expression: Some(self.expression.trim().to_string()).filter(|e| !e.is_empty()),
             ..TrafficQueryFilter::default()
         }
+    }
+
+    /// Whether MIME class `m` is shown.
+    pub fn mime_shown(&self, m: MimeClass) -> bool {
+        if self.hide_all_mime {
+            false
+        } else {
+            self.mime_classes.is_empty() || self.mime_classes.contains(&m)
+        }
+    }
+
+    /// Show `m` when hidden, hide it when shown. Every class shown is the empty list again,
+    /// none shown is [`HistoryFilter::hide_all_mime`].
+    pub fn toggle_mime(&mut self, m: MimeClass) {
+        let mut shown: Vec<MimeClass> = MIME_CLASSES
+            .into_iter()
+            .filter(|&c| self.mime_shown(c) != (c == m))
+            .collect();
+        self.hide_all_mime = shown.is_empty();
+        if shown.len() == MIME_CLASSES.len() {
+            shown.clear();
+        }
+        self.mime_classes = shown;
+    }
+
+    /// Open Suite's Hide all: every MIME class hidden.
+    pub fn hide_all(&mut self) {
+        self.mime_classes.clear();
+        self.hide_all_mime = true;
     }
 
     pub fn hides_static(&self) -> bool {
@@ -151,6 +202,9 @@ impl HistoryFilter {
         if self.hide_without_response {
             parts.push("with response".to_string());
         }
+        if self.hide_not_found {
+            parts.push("no 404".to_string());
+        }
         if self.only_with_params {
             parts.push("with params".to_string());
         }
@@ -162,8 +216,10 @@ impl HistoryFilter {
                 .collect();
             parts.push(classes.join("/"));
         }
-        if !self.mime_classes.is_empty() {
-            let m: Vec<&str> = self.mime_classes.iter().map(|m| m.as_db_str()).collect();
+        if self.hide_all_mime {
+            parts.push("no MIME type".to_string());
+        } else if !self.mime_classes.is_empty() {
+            let m: Vec<&str> = self.mime_classes.iter().map(|&m| mime_label(m)).collect();
             parts.push(m.join("/"));
         }
         let show = parse_extension_list(&self.show_extensions);
@@ -214,10 +270,25 @@ impl HistoryFilter {
 }
 
 /// A saved whole filter (`FilterPreset`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilterPreset {
     pub name: String,
     pub filter: HistoryFilter,
+}
+
+/// The MIME classes a saved preset names: 2 since text responses left "other" for "text"
+/// (store migration 0021). A preset without it is older, and its "other" covers text too.
+const PRESET_MIME_VERSION: u64 = 2;
+
+impl Serialize for FilterPreset {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("FilterPreset", 3)?;
+        s.serialize_field("name", &self.name)?;
+        s.serialize_field("filter", &self.filter)?;
+        s.serialize_field("mimeVersion", &PRESET_MIME_VERSION)?;
+        s.end()
+    }
 }
 
 /// A saved HTTPQL expression (`SavedFilterExpression`).
@@ -261,7 +332,14 @@ pub fn parse_presets(raw: &str) -> Vec<FilterPreset> {
             if name.is_empty() {
                 return None;
             }
-            let filter = item.get("filter").map(normalize_filter).unwrap_or_default();
+            let mut filter = item.get("filter").map(normalize_filter).unwrap_or_default();
+            let mime_version = item.get("mimeVersion").and_then(serde_json::Value::as_u64);
+            if mime_version.unwrap_or(1) < PRESET_MIME_VERSION
+                && filter.mime_classes.contains(&MimeClass::Other)
+                && !filter.mime_classes.contains(&MimeClass::Text)
+            {
+                filter.mime_classes.push(MimeClass::Text);
+            }
             Some(FilterPreset { name, filter })
         })
         .collect()
@@ -290,12 +368,14 @@ fn normalize_filter(raw: &serde_json::Value) -> HistoryFilter {
     HistoryFilter {
         in_scope_only: b("inScopeOnly", base.in_scope_only),
         hide_without_response: b("hideWithoutResponse", false),
+        hide_not_found: b("hideNotFound", false),
         only_with_params: b("onlyWithParams", false),
         status_classes: list::<u8>(raw, "statusClasses")
             .into_iter()
             .filter(|c| (1..=5).contains(c))
             .collect(),
         mime_classes: list(raw, "mimeClasses"),
+        hide_all_mime: b("hideAllMime", false),
         show_extensions: s("showExtensions"),
         hide_extensions: s("hideExtensions"),
         search: s("search"),

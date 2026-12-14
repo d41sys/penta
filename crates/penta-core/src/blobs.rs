@@ -5,11 +5,149 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Orders writing a blob and storing the row that names it against deleting rows and their
+/// blobs: writers share it, a deletion holds it alone from its transaction to its last removal.
+static REFERENCE_GATE: RwLock<()> = RwLock::new(());
+
+/// Held from [`BlobStore::put`] until the row naming the blob is stored, so no deletion can
+/// decide the blob is unreferenced and remove it in between.
+#[must_use = "the pin protects the blob only while it is held"]
+#[derive(Debug)]
+pub struct BlobPin {
+    _held: RwLockReadGuard<'static, ()>,
+}
+
+/// Pin blobs about to be written and referenced (see [`BlobPin`]).
+pub fn pin() -> BlobPin {
+    BlobPin {
+        _held: REFERENCE_GATE
+            .read()
+            .unwrap_or_else(PoisonError::into_inner),
+    }
+}
+
+/// How long before a deletion a blob still counts as just written, and stays. Every writer,
+/// pinned or not and in any process, stores the row naming a blob within this long of its
+/// [`BlobStore::put`] (which always marks the file as written now), so a deletion that found
+/// the blob unreferenced never removes a body a row is about to name. File systems that keep
+/// times in whole or even seconds stay well inside it.
+pub const BLOB_REMOVAL_GRACE: Duration = Duration::from_secs(60);
+
+/// Held alone by a deletion while it reads which blobs rows reference: pinned writers have
+/// stored their rows before it, or write after it (and so within [`BLOB_REMOVAL_GRACE`]).
+/// [`RemovalGate::release`] gives the [`RemovalCutoff`] the removals then run with, without
+/// the gate, so capture never waits on file removals.
+#[derive(Debug)]
+pub struct RemovalGate {
+    _held: RwLockWriteGuard<'static, ()>,
+    taken: SystemTime,
+}
+
+impl RemovalGate {
+    /// Let writers in again; blobs written within [`BLOB_REMOVAL_GRACE`] before the gate was
+    /// taken, or any time since, stay.
+    #[must_use]
+    pub fn release(self) -> RemovalCutoff {
+        RemovalCutoff {
+            fresh_from: self
+                .taken
+                .checked_sub(BLOB_REMOVAL_GRACE)
+                .unwrap_or(SystemTime::UNIX_EPOCH),
+        }
+    }
+}
+
+/// Wait for pinned writers to finish and keep new ones out until the gate is released.
+pub fn removal_gate() -> RemovalGate {
+    let held = REFERENCE_GATE
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    RemovalGate {
+        _held: held,
+        taken: SystemTime::now(),
+    }
+}
+
+/// Which blobs a deletion may remove: only those last written before `fresh_from`.
+#[derive(Debug, Clone, Copy)]
+pub struct RemovalCutoff {
+    fresh_from: SystemTime,
+}
+
+impl RemovalCutoff {
+    /// A file written at or after the cutoff, or whose time cannot be read, may be about to
+    /// be named by a row. A time further in the future than the grace (a clock step, a file
+    /// copied from a machine whose clock ran ahead) proves nothing and counts as stale.
+    fn is_fresh(self, meta: &fs::Metadata) -> bool {
+        meta.modified().map_or(true, |at| {
+            at >= self.fresh_from && at <= SystemTime::now() + BLOB_REMOVAL_GRACE
+        })
+    }
+}
+
+/// What [`BlobStore::remove`] did with a blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobRemoval {
+    Removed,
+    /// Written within [`BLOB_REMOVAL_GRACE`] of the deletion, so left on disk; the next
+    /// storage clean-up removes it if nothing names it by then.
+    KeptFresh,
+    /// No regular file by that hash (gone already, or a symlink, which is left alone).
+    Absent,
+}
+
+/// Mark the regular file at `target` as written now, without following a symlink there.
+/// `false` when it is not a file this process may touch (missing, a link, a foreign owner,
+/// read-only media): the caller then writes a fresh copy in its place.
+fn refresh(target: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(target) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(file) = fs::File::open(target) else {
+        return false;
+    };
+    // The path may have been swapped for a link between the two looks.
+    if !file
+        .metadata()
+        .is_ok_and(|opened| same_file(&meta, &opened))
+    {
+        return false;
+    }
+    file.set_modified(SystemTime::now()).is_ok()
+}
+
+#[cfg(unix)]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    b.file_type().is_file() && a.len() == b.len()
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// The name a blob is moved to while its removal decides: `<hash>.del.<pid>.<seq>`.
+fn tombstone_for(target: &Path, hash: &str) -> Option<PathBuf> {
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    Some(target.parent()?.join(format!("{hash}.del.{pid}.{seq}")))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobGcReport {
@@ -58,7 +196,11 @@ impl BlobStore {
     }
 
     /// Store raw bytes and return the lowercase hex BLAKE3 digest.
-    pub fn put(&self, data: &[u8]) -> Result<String, BlobError> {
+    ///
+    /// `pin` (from [`pin`]) must stay held until the row naming the blob is stored: a deletion
+    /// in this process waits for it, however long the writer then waits on the store. Writers
+    /// in other processes are covered by [`BLOB_REMOVAL_GRACE`] alone.
+    pub fn put(&self, data: &[u8], _pin: &BlobPin) -> Result<String, BlobError> {
         if data.len() > self.max_bytes {
             return Err(BlobError::TooLarge {
                 size: data.len(),
@@ -67,7 +209,9 @@ impl BlobStore {
         }
         let hash = blake3::hash(data).to_hex().to_string();
         let target = self.path_for_hash(&hash)?;
-        if target.exists() {
+        // A deletion must see this blob as just written. The second look catches a removal
+        // that moved the file aside before the refresh: the body is then written again.
+        if refresh(&target) && is_regular_file(&target) {
             return Ok(hash);
         }
         let parent = target.parent().ok_or_else(|| {
@@ -137,13 +281,62 @@ impl BlobStore {
         Ok(bytes)
     }
 
+    /// Remove the blob `hash` (a deleted row's body nothing else references), unless it was
+    /// written after `cutoff` (a new row may name it). A symlink in its place is left alone.
+    ///
+    /// The file is first moved aside and its time read again there, so a [`BlobStore::put`]
+    /// racing the removal either sees the file gone and writes it again, or has refreshed it
+    /// and the removal puts it back. The path itself is never unlinked.
+    pub fn remove(&self, hash: &str, cutoff: RemovalCutoff) -> Result<BlobRemoval, BlobError> {
+        let target = self.path_for_hash(hash)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_file() => {
+                if cutoff.is_fresh(&meta) {
+                    return Ok(BlobRemoval::KeptFresh);
+                }
+            }
+            Ok(_) => return Ok(BlobRemoval::Absent),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BlobRemoval::Absent),
+            Err(err) => return Err(err.into()),
+        }
+        let tomb = tombstone_for(&target, hash).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "blob path has no directory")
+        })?;
+        match fs::rename(&target, &tomb) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BlobRemoval::Absent),
+            Err(err) => return Err(err.into()),
+        }
+        // A clean-up in another process may take the moved file meanwhile: removed if it
+        // was unreferenced, put back if not; either way nothing is left for this removal.
+        let meta = match fs::symlink_metadata(&tomb) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BlobRemoval::Absent),
+            Err(err) => return Err(err.into()),
+        };
+        if !meta.file_type().is_file() || cutoff.is_fresh(&meta) {
+            // Refreshed between the two looks: a new row names it.
+            fs::rename(&tomb, &target)?;
+            return Ok(BlobRemoval::KeptFresh);
+        }
+        match fs::remove_file(&tomb) {
+            Ok(()) => Ok(BlobRemoval::Removed),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BlobRemoval::Absent),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Remove blob files not present in `referenced_hashes` and report reclaimed space.
     ///
-    /// Active `.tmp.*` write staging files are skipped and symlinked directories/files
-    /// are never followed.
+    /// `cutoff` comes from the [`RemovalGate`] held while `referenced_hashes` was read from the
+    /// store; a blob written since, or within [`BLOB_REMOVAL_GRACE`] before, is kept, and each
+    /// file goes as in [`BlobStore::remove`]. The walk holds no lock. Active `.tmp.*` write
+    /// staging files are skipped, a blob a crashed removal left moved aside is put back when
+    /// its path is free, and symlinked directories/files are never followed.
     pub fn gc_unreferenced(
         &self,
         referenced_hashes: &HashSet<String>,
+        cutoff: RemovalCutoff,
     ) -> Result<BlobGcReport, BlobError> {
         let mut report = BlobGcReport {
             files_removed: 0,
@@ -177,13 +370,39 @@ impl BlobStore {
                 if is_staging_temp_name(&name) {
                     continue;
                 }
+                if let Some((hash, _)) = name.split_once(".del.") {
+                    // Moved aside by a removal. A referenced body goes back in place (or is
+                    // a duplicate of the copy written since); an unreferenced one that is
+                    // stale goes; a fresh one belongs to a removal still deciding.
+                    let target = p_path.join(hash);
+                    if referenced_hashes.contains(hash) && self.path_for_hash(hash).is_ok() {
+                        if is_regular_file(&target) {
+                            let _ = fs::remove_file(&b_path);
+                        } else {
+                            let _ = fs::rename(&b_path, &target);
+                        }
+                    } else if !cutoff.is_fresh(&b_meta) {
+                        let _ = fs::remove_file(&b_path);
+                    }
+                    continue;
+                }
                 let size = b_meta.len();
                 if referenced_hashes.contains(&name) {
                     report.files_retained += 1;
                     report.bytes_retained = report.bytes_retained.saturating_add(size);
-                } else if fs::remove_file(&b_path).is_ok() {
-                    report.files_removed += 1;
-                    report.bytes_freed = report.bytes_freed.saturating_add(size);
+                    continue;
+                }
+                match self.remove(&name, cutoff) {
+                    Ok(BlobRemoval::Removed) => {
+                        report.files_removed += 1;
+                        report.bytes_freed = report.bytes_freed.saturating_add(size);
+                    }
+                    Ok(BlobRemoval::KeptFresh) => {
+                        report.files_retained += 1;
+                        report.bytes_retained = report.bytes_retained.saturating_add(size);
+                    }
+                    // Not a blob name, or gone meanwhile.
+                    Ok(BlobRemoval::Absent) | Err(_) => {}
                 }
             }
         }
@@ -209,6 +428,21 @@ mod tests {
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// Date blob `hash` `secs` seconds back.
+    fn written_ago(
+        store: &BlobStore,
+        hash: &str,
+        secs: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = store.path_for_hash(hash)?;
+        fs::File::open(path)?.set_modified(SystemTime::now() - Duration::from_secs(secs))?;
+        Ok(())
+    }
+
+    fn modified(path: &Path) -> Result<SystemTime, Box<dyn std::error::Error>> {
+        Ok(fs::symlink_metadata(path)?.modified()?)
+    }
+
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn unique_tmp(label: &str) -> PathBuf {
@@ -227,14 +461,14 @@ mod tests {
         let store = BlobStore::open(&dir)?.with_max_bytes(16);
 
         assert!(matches!(
-            store.put(&[0_u8; 17]),
+            store.put(&[0_u8; 17], &pin()),
             Err(BlobError::TooLarge {
                 size: 17,
                 limit: 16
             })
         ));
 
-        let hash = store.put(b"hello")?;
+        let hash = store.put(b"hello", &pin())?;
         assert_eq!(store.get(&hash)?, b"hello");
 
         // Uppercase hex must fail with InvalidHash rather than IntegrityMismatch on case-insensitive FS
@@ -259,13 +493,167 @@ mod tests {
     }
 
     #[test]
+    fn remove_deletes_one_blob_and_refuses_hostile_hashes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = unique_tmp("remove");
+        let store = BlobStore::open(&dir)?;
+        let keep = store.put(b"keep", &pin())?;
+        let gone = store.put(b"gone", &pin())?;
+        age(&store, &gone)?;
+        let cutoff = removal_gate().release();
+        assert_eq!(store.remove(&gone, cutoff)?, BlobRemoval::Removed);
+        assert_eq!(store.remove(&gone, cutoff)?, BlobRemoval::Absent);
+        assert_eq!(store.get(&keep)?, b"keep");
+        let upper = "A".repeat(64);
+        for hostile in [
+            "../../etc/passwd",
+            "ab/../../x",
+            upper.as_str(),
+            "",
+            "\u{0}",
+        ] {
+            assert!(matches!(
+                store.remove(hostile, cutoff),
+                Err(BlobError::InvalidHash(_))
+            ));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Date blob `hash` an hour back, as a body captured long before a deletion.
+    fn age(store: &BlobStore, hash: &str) -> Result<(), Box<dyn std::error::Error>> {
+        written_ago(store, hash, 3600)
+    }
+
+    #[test]
+    fn a_blob_put_by_an_unpinned_writer_seconds_before_the_deletion_stays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("remove-grace");
+        let store = BlobStore::open(&dir)?;
+        // A writer that does not pin put the body 2 s before the deletion took the gate and
+        // stores its row after the deletion: the body must still be there.
+        let recent = store.put(b"recent body", &pin())?;
+        written_ago(&store, &recent, 2)?;
+        let stale = store.put(b"stale body", &pin())?;
+        written_ago(&store, &stale, BLOB_REMOVAL_GRACE.as_secs() + 5)?;
+        let cutoff = removal_gate().release();
+        assert_eq!(store.remove(&recent, cutoff)?, BlobRemoval::KeptFresh);
+        assert_eq!(store.remove(&stale, cutoff)?, BlobRemoval::Removed);
+        assert_eq!(store.get(&recent)?, b"recent body");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_refreshes_a_read_only_blob_and_never_touches_a_symlink_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_tmp("put-refresh");
+        let store = BlobStore::open(&dir)?;
+        let read_only = store.put(b"read only", &pin())?;
+        age(&store, &read_only)?;
+        let path = store.path_for_hash(&read_only)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+        let before = modified(&path)?;
+        assert_eq!(store.put(b"read only", &pin())?, read_only);
+        assert!(
+            modified(&path)? > before,
+            "the read-only blob was not marked as written"
+        );
+
+        // A symlink planted at a blob's path: put writes the body in its place and leaves
+        // the file the link points to as it was.
+        let outside = unique_tmp("put-refresh-outside");
+        fs::create_dir_all(&outside)?;
+        let victim = outside.join("victim");
+        fs::write(&victim, b"victim")?;
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::open(&victim)?.set_modified(old)?;
+        let hash = blake3::hash(b"linked").to_hex().to_string();
+        let link = store.path_for_hash(&hash)?;
+        if let Some(parent) = link.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(&victim, &link)?;
+        assert_eq!(store.put(b"linked", &pin())?, hash);
+        assert!(fs::symlink_metadata(&link)?.file_type().is_file());
+        assert_eq!(store.get(&hash)?, b"linked");
+        assert_eq!(modified(&victim)?, old);
+        assert_eq!(fs::read(&victim)?, b"victim");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    #[test]
+    fn a_blob_put_again_during_a_deletion_survives_its_removal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("remove-race");
+        let store = BlobStore::open(&dir)?;
+        let hash = store.put(b"{\"ok\":true}", &pin())?;
+        age(&store, &hash)?;
+        // The deletion has found the blob unreferenced; a capture of the same body lands
+        // before the removal and stores a row naming it.
+        let cutoff = removal_gate().release();
+        assert_eq!(store.put(b"{\"ok\":true}", &pin())?, hash);
+        assert_eq!(store.remove(&hash, cutoff)?, BlobRemoval::KeptFresh);
+        assert_eq!(store.get(&hash)?, b"{\"ok\":true}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_deletion_waits_for_a_pinned_writer_to_store_its_row() {
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+        let writer = pin();
+        let deleter = thread::spawn(move || {
+            let gate = removal_gate();
+            let _ = taken_tx.send(());
+            drop(gate);
+        });
+        assert!(
+            taken_rx
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "the deletion ran while a writer held its pin"
+        );
+        drop(writer);
+        assert!(
+            taken_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok()
+        );
+        let _ = deleter.join();
+    }
+
+    #[test]
     fn gc_unreferenced_skips_active_tmp_files_and_symlinks()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = unique_tmp("gc");
         let store = BlobStore::open(&dir)?;
 
-        let kept = store.put(b"keep-me")?;
-        let unref = store.put(b"delete-me")?;
+        let kept = store.put(b"keep-me", &pin())?;
+        let unref = store.put(b"delete-me", &pin())?;
+        age(&store, &unref)?;
+        let fresh = store.put(b"just-written", &pin())?;
+        // A removal that stopped after moving its blob aside: GC puts the body back.
+        let interrupted = store.put(b"moved-aside", &pin())?;
+        let interrupted_path = store.path_for_hash(&interrupted)?;
+        let tomb = interrupted_path.with_file_name(format!("{interrupted}.del.1.1"));
+        fs::rename(&interrupted_path, &tomb)?;
+        // The same for a deleted body nothing names: GC finishes the removal.
+        let deleted = store.put(b"deleted secret", &pin())?;
+        age(&store, &deleted)?;
+        let deleted_path = store.path_for_hash(&deleted)?;
+        let deleted_tomb = deleted_path.with_file_name(format!("{deleted}.del.1.2"));
+        fs::rename(&deleted_path, &deleted_tomb)?;
+        // A body dated far in the future (a clock that ran ahead) is stale, not fresh.
+        let future = store.put(b"from the future", &pin())?;
+        fs::File::open(store.path_for_hash(&future)?)?
+            .set_modified(SystemTime::now() + 10 * BLOB_REMOVAL_GRACE)?;
         let tmp_file = dir.join(&kept[..2]).join(format!("{kept}.tmp.1234.99"));
         fs::write(&tmp_file, b"in-flight-write")?;
 
@@ -278,13 +666,21 @@ mod tests {
             out
         };
 
-        let referenced = HashSet::from([kept.clone()]);
-        let report = store.gc_unreferenced(&referenced)?;
-        assert_eq!(report.files_retained, 1);
-        assert_eq!(report.files_removed, 1);
+        let gate = removal_gate();
+        let referenced = HashSet::from([kept.clone(), interrupted.clone()]);
+        let report = store.gc_unreferenced(&referenced, gate.release())?;
+        // kept is referenced, fresh was written within the grace window (the restored blob
+        // counts too when the walk meets it again).
+        assert!(report.files_retained >= 2, "{report:?}");
+        assert_eq!(report.files_removed, 2);
+        assert!(store.get(&future).is_err());
+        assert!(!deleted_tomb.exists() && store.get(&deleted).is_err());
         assert!(tmp_file.exists(), "active .tmp.* file must not be removed");
         assert!(store.get(&kept).is_ok());
+        assert!(store.get(&fresh).is_ok());
         assert!(store.get(&unref).is_err());
+        assert_eq!(store.get(&interrupted)?, b"moved-aside");
+        assert!(!tomb.exists());
 
         #[cfg(unix)]
         {
@@ -310,7 +706,7 @@ mod tests {
         for _ in 0..16 {
             let store = Arc::clone(&store);
             let payload = Arc::clone(&payload);
-            handles.push(thread::spawn(move || store.put(&payload)));
+            handles.push(thread::spawn(move || store.put(&payload, &pin())));
         }
 
         let mut hashes = HashSet::new();
@@ -333,7 +729,7 @@ mod tests {
         let hash = blake3::hash(&payload).to_hex().to_string();
 
         let writer_store = BlobStore::open(&dir)?.with_max_bytes(64);
-        let stored_hash = writer_store.put(&payload)?;
+        let stored_hash = writer_store.put(&payload, &pin())?;
         assert_eq!(stored_hash, hash);
 
         let tight_store = BlobStore::open(&dir)?.with_max_bytes(16);

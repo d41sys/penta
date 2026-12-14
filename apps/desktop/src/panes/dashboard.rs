@@ -1,4 +1,5 @@
-//! Dashboard pane: the workspace overview (a stat row, findings by severity, LLM usage by model),
+//! Dashboard pane: the workspace overview (a stat row, findings by severity, the remediation
+//! trend with MTTR and overdue findings, LLM usage by model),
 //! one log table merging LLM turn telemetry, risk-scored command audits and the live event
 //! stream (with the chosen line's detail), and task goals, the staged lesson promotion gate and
 //! RSI engagement lessons.
@@ -22,11 +23,12 @@ use crate::ui::{
     self, FadeScroll, Item, Kind, Size, Tokens, color, form, grid, space, text as role, text_w,
 };
 
+use crate::panes::findings::{DAY_MS, mttr_days};
 use model::{
-    DashboardTab, LessonMode, LogEntry, LogLevel, LogStream, WorkspaceAnalytics,
-    estimate_turn_cost_usd, format_tokens, format_usd, is_lesson_receipt_verified, log_entries,
-    promote_lesson_with_operator_signoff, reject_lesson_with_reason, short_blake3,
-    stage_lesson_candidate, staged_lesson_counts,
+    DashboardTab, LessonMode, LogEntry, LogLevel, LogStream, RemediationMetrics,
+    WorkspaceAnalytics, estimate_turn_cost_usd, format_tokens, format_usd,
+    is_lesson_receipt_verified, log_entries, promote_lesson_with_operator_signoff,
+    reject_lesson_with_reason, short_blake3, stage_lesson_candidate, staged_lesson_counts,
 };
 #[cfg(test)]
 use model::{compute_workspace_analytics, load_staged_lessons_kv, save_staged_lessons_kv};
@@ -63,6 +65,7 @@ pub struct State {
     goals: Vec<TaskGoalRecord>,
     lessons: Vec<RsiLessonRecord>,
     staged_lessons: Vec<StagedLesson>,
+    remediation: RemediationMetrics,
     logs_search: String,
     goal_title: String,
     goal_constraint: String,
@@ -104,6 +107,7 @@ impl Default for State {
             goals: Vec::new(),
             lessons: Vec::new(),
             staged_lessons: Vec::new(),
+            remediation: RemediationMetrics::default(),
             logs_search: String::new(),
             goal_title: String::new(),
             goal_constraint: String::new(),
@@ -205,6 +209,7 @@ pub fn refresh(app: &mut App) {
                 d.goals = snap.goals;
                 d.lessons = snap.lessons;
                 d.staged_lessons = snap.staged_lessons;
+                d.remediation = snap.remediation;
             }
             Err(e) => app.dashboard.load_error = Some(e),
         }
@@ -880,6 +885,7 @@ fn overview_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         Some(ui::count_label(total, "finding", "findings")),
         sev_rows,
     );
+    let remediation = remediation_region(cx, &d.remediation, width);
 
     // LLM usage by model.
     let num_w = 104.0;
@@ -971,9 +977,201 @@ fn overview_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .child(ui::divider(t))
         .child(severity)
         .child(ui::divider(t))
+        .child(remediation)
+        .child(ui::divider(t))
         .child(llm)
         .child(ui::divider(t))
         .child(audits)
+}
+
+/// Opened vs closed findings per week, MTTR per severity against its SLA, and the open
+/// findings past due; an empty state until a finding is recorded.
+fn remediation_region(cx: &Cx, m: &RemediationMetrics, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let ink = grid::Ink::of(t);
+    if m.findings == 0 {
+        return region(
+            cx,
+            "dashboard-remediation-block",
+            "Remediation",
+            None,
+            [
+                row()
+                    .key("dashboard-remediation-empty")
+                    .w_full()
+                    .pad_xy(tk.inset, 0.0)
+                    .gap(tk.gap)
+                    .align(Align::Center)
+                    .child(
+                        role::body(
+                            t,
+                            "No findings yet. Findings opened and closed per week, time to remediate and overdue findings show here once findings are recorded.",
+                        )
+                        .color(t.colors.text_muted)
+                        .min_w(0.0)
+                        .grow(1.0),
+                    )
+                    .child(
+                        ui::button(cx, "dashboard-remediation-open", "Open Findings", Kind::Quiet)
+                            .on_press(|app: &mut App, act| app.open_pane(act, Pane::Findings))
+                            .build(cx),
+                    ),
+                el().w_full().h(tk.block),
+            ],
+        );
+    }
+    let closed: usize = m.weeks.iter().map(|w| w.closed).sum();
+    let opened: usize = m.weeks.iter().map(|w| w.opened).sum();
+    let stats = row()
+        .key("dashboard-remediation-stats")
+        .w_full()
+        .child(stat(
+            cx,
+            "dashboard-remediation-open-count",
+            "Open",
+            m.open.to_string(),
+            None,
+        ))
+        .child(stat(
+            cx,
+            "dashboard-remediation-overdue",
+            "Overdue",
+            m.overdue.to_string(),
+            (m.overdue > 0).then_some(t.colors.danger),
+        ))
+        .child(stat(
+            cx,
+            "dashboard-remediation-opened",
+            &format!("Opened in {} weeks", m.weeks.len()),
+            opened.to_string(),
+            None,
+        ))
+        .child(stat(
+            cx,
+            "dashboard-remediation-closed",
+            &format!("Closed in {} weeks", m.weeks.len()),
+            closed.to_string(),
+            None,
+        ));
+
+    // Opened and closed per week, each bar a share of the busiest week.
+    let (week_w, num_w) = (120.0, 88.0);
+    let bar_w = (width - week_w - 2.0 * num_w).max(120.0);
+    let peak = m
+        .weeks
+        .iter()
+        .map(|w| w.opened.max(w.closed))
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let share = |n: usize| n as f32 / peak as f32;
+    let mut week_rows = vec![grid_head(
+        t,
+        [
+            ("Week of", week_w, false),
+            ("Opened", num_w, true),
+            ("Closed", num_w, true),
+            ("", bar_w, false),
+        ],
+    )];
+    for w in &m.weeks {
+        let day: String = utc_stamp(w.start_ms).chars().take(10).collect();
+        let bars = col()
+            .w_full()
+            .gap(space::XS)
+            .child(severity_bar(t, share(w.opened), t.colors.warning))
+            .child(severity_bar(t, share(w.closed), t.colors.success));
+        let cells = [
+            grid::data(&ink, day.clone(), ink.body),
+            grid::data(&ink, w.opened.to_string(), ink.body).text_align(TextAlign::End),
+            grid::data(&ink, w.closed.to_string(), ink.body).text_align(TextAlign::End),
+            bars,
+        ];
+        week_rows.push(
+            grid::row_of(
+                &ink,
+                false,
+                None,
+                0.0,
+                cells
+                    .into_iter()
+                    .zip([week_w, num_w, num_w, bar_w])
+                    .enumerate()
+                    .map(|(d, (inner, w))| grid::cell(&ink, d, w, Some(inner))),
+            )
+            .key(format!("dashboard-week-{day}"))
+            .tooltip(format!(
+                "Week of {day}: {} opened, {} closed",
+                w.opened, w.closed
+            )),
+        );
+    }
+
+    // MTTR per severity beside its SLA.
+    let (sev_w, sla_w, mttr_w) = (120.0, 104.0, 120.0);
+    let fixed_w = (width - sev_w - sla_w - mttr_w).max(104.0);
+    let mut mttr_rows = vec![grid_head(
+        t,
+        [
+            ("Severity", sev_w, false),
+            ("SLA", sla_w, true),
+            ("MTTR", mttr_w, true),
+            ("Fixed with a close time", fixed_w, true),
+        ],
+    )];
+    let slas = [
+        m.sla.critical_days,
+        m.sla.high_days,
+        m.sla.medium_days,
+        m.sla.low_days,
+        m.sla.info_days,
+    ];
+    for (i, label) in ["Critical", "High", "Medium", "Low", "Info"]
+        .iter()
+        .enumerate()
+    {
+        let (mttr, fixed, late) = match m.mttr[i] {
+            Some(x) => (
+                mttr_days(x),
+                x.fixed.to_string(),
+                x.mean_ms > i64::from(slas[i]) * DAY_MS,
+            ),
+            None => ("None fixed".to_string(), "0".to_string(), false),
+        };
+        let cells = [
+            role::label(t, *label).color(t.colors.text_body),
+            grid::data(&ink, format!("{} days", slas[i]), ink.muted).text_align(TextAlign::End),
+            grid::data(&ink, mttr, if late { t.colors.danger } else { ink.body })
+                .text_align(TextAlign::End),
+            grid::data(&ink, fixed, ink.body).text_align(TextAlign::End),
+        ];
+        mttr_rows.push(
+            grid::row_of(
+                &ink,
+                false,
+                None,
+                0.0,
+                cells
+                    .into_iter()
+                    .zip([sev_w, sla_w, mttr_w, fixed_w])
+                    .enumerate()
+                    .map(|(d, (inner, w))| grid::cell(&ink, d, w, Some(inner))),
+            )
+            .key(format!("dashboard-mttr-{}", label.to_ascii_lowercase())),
+        );
+    }
+
+    region(
+        cx,
+        "dashboard-remediation-block",
+        "Remediation",
+        Some(format!("Last {} weeks", m.weeks.len())),
+        std::iter::once(stats)
+            .chain(week_rows)
+            .chain(std::iter::once(el().w_full().h(tk.block)))
+            .chain(mttr_rows),
+    )
 }
 
 fn level_tone(level: LogLevel) -> Tone {
@@ -2425,5 +2623,45 @@ mod tests {
         let found = log_entries(&[turn], &audits, &[], "gpt", &all, &all);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "turn-1");
+    }
+
+    #[test]
+    fn remediation_trend_is_empty_without_findings_and_built_from_stored_records() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let day = crate::panes::findings::DAY_MS;
+        let now = 100 * day;
+        let empty = super::model::remediation_metrics(&store, now).unwrap();
+        assert_eq!(empty.findings, 0);
+        assert!(empty.weeks.iter().all(|w| w.opened == 0 && w.closed == 0));
+
+        let finding = |id: &str, severity: &str, created: i64| FindingRecord {
+            id: id.into(),
+            title: id.into(),
+            severity: severity.into(),
+            vuln_class: "CWE-79".into(),
+            status: "candidate".into(),
+            asset_id: None,
+            traffic_id: None,
+            summary: String::new(),
+            poc_script: None,
+            created_at_ms: created,
+        };
+        // A critical raised 10 days ago is past its 7-day SLA; the high one is fixed by retest.
+        store
+            .upsert_finding(&finding("F-crit", "critical", now - 10 * day))
+            .unwrap();
+        store
+            .upsert_finding(&finding("F-high", "high", now - 6 * day))
+            .unwrap();
+        store
+            .record_finding_retest("F-high", now - 2 * day, "fixed", Some(403), "denied", None)
+            .unwrap();
+        let m = super::model::remediation_metrics(&store, now).unwrap();
+        assert_eq!((m.findings, m.open, m.overdue), (2, 1, 1));
+        assert_eq!(m.weeks.len(), super::model::TREND_WEEKS);
+        assert_eq!(m.weeks.iter().map(|w| w.opened).sum::<usize>(), 2);
+        assert_eq!(m.weeks.iter().map(|w| w.closed).sum::<usize>(), 1);
+        assert_eq!(m.mttr[1].map(|x| x.mean_ms), Some(4 * day));
+        assert_eq!(m.mttr[0], None);
     }
 }

@@ -27,9 +27,10 @@ secondary-press-at 600 200
 tick 100
 settle
 == row-menu-highlight
-hover logger-menu:menu:7
+hover logger-menu:menu:8
 tick 600
 settle
+expect logger-menu:menu:8 label = Highlight
 == body-menu
 key Escape
 tick 100
@@ -39,9 +40,10 @@ secondary-press-at 300 760
 tick 100
 settle
 == body-menu-send-to
-hover logger-request-menu:menu:5
+hover logger-request-menu:menu:4
 tick 600
 settle
+expect logger-request-menu:menu:4 label = Send to
 == filter-panel
 key Escape
 tick 100
@@ -67,6 +69,16 @@ press logger-filter
 tick 100
 press logger-columns
 tick 100
+settle
+== columns-query
+press logger-col-query
+press logger-col-params
+tick 200
+settle
+== columns-restored
+press logger-col-query
+press logger-col-params
+tick 200
 settle
 == more-menu
 press logger-columns

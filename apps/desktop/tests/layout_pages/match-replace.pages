@@ -2,6 +2,22 @@
 press match-replace-toolbar-more
 tick 200
 settle
+== more-presets
+hover match-replace-toolbar-more:menu:1
+tick 600
+settle
+expect match-replace-toolbar-more:menu:1 label = Add preset
+== restore-confirm
+press match-replace-toolbar-more:menu:2
+tick 200
+settle
+expect match-replace-restore-confirm x > -1
+== restore-cancelled
+key Escape
+tick 200
+press match-replace-toolbar-more
+tick 200
+settle
 == variables
 press match-replace-toolbar-more:menu:0
 tick 200

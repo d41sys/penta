@@ -30,3 +30,7 @@ press sequencer-analyze
 tick 100
 == cleared
 press sequencer-clear
+== options
+press sequencer-options
+tick 100
+settle

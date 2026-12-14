@@ -76,6 +76,8 @@ pub struct State {
     view: queue::View,
     /// The view menu of a compact pane is open.
     view_open: bool,
+    /// The held message's Action menu is open.
+    action_open: bool,
     /// The table's share of the body, as last dragged.
     split: ui::SplitState,
     menu: ContextMenuModel,
@@ -104,6 +106,7 @@ impl Default for State {
             ws_focus: false,
             view: queue::View::default(),
             view_open: false,
+            action_open: false,
             split: ui::SplitState::new(SPLIT),
             menu: ContextMenuModel::new(),
             handled_at: None,
@@ -412,7 +415,13 @@ fn action_bar(app: &App, cx: &Cx, width: f32) -> El<App> {
             MenuOption::new("Skip this host")
                 .disabled(!queue_tab || !shown_http || busy)
                 .on_press(|s: &mut App, _| queue::skip(s, QuickExclusion::Host)),
-        );
+        )
+        .more({
+            let (label, kind) = queue::directory_skip(app);
+            MenuOption::new(label)
+                .disabled(!queue_tab || !shown_http || busy)
+                .on_press(move |s: &mut App, _| queue::skip(s, kind))
+        });
     if let Some(ext) = queue::shown_extension(app).filter(|_| queue_tab) {
         bar = bar.more(
             MenuOption::new(format!("Skip .{ext}"))

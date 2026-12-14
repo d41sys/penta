@@ -119,6 +119,9 @@ pub struct ReplayOptions<'a> {
     pub routing: Option<&'a ListenerRouting>,
     /// Optional upstream TLS client certificate (mTLS) and extra trusted root CAs.
     pub upstream_tls: Option<&'a UpstreamTlsConfig>,
+    /// While following redirects, send the cookies a response sets on to the next hop on the
+    /// same host ([`replay_following_redirects`]).
+    pub redirect_cookies: bool,
 }
 
 impl Default for ReplayOptions<'_> {
@@ -133,6 +136,7 @@ impl Default for ReplayOptions<'_> {
             http2: false,
             routing: None,
             upstream_tls: None,
+            redirect_cookies: true,
         }
     }
 }
@@ -173,6 +177,7 @@ pub async fn replay_with_pipeline(
             http2: false,
             routing: None,
             upstream_tls: None,
+            redirect_cookies: true,
         },
     )
     .await
@@ -232,6 +237,7 @@ pub async fn replay_request_with_vault(
             http2: false,
             routing: None,
             upstream_tls: None,
+            redirect_cookies: true,
         },
     )
     .await
@@ -656,15 +662,21 @@ pub(crate) async fn replay_once(
     }
 
     // Store ONLY the un-injected (placeholder-preserving) request headers & body in blobs/SQLite
+    // Pinned from writing the bodies until the row names them (see `penta_core::blobs::pin`).
+    let blob_pin = penta_core::blobs::pin();
     let req_hash = if working_body.is_empty() {
         None
     } else {
-        options.blobs.and_then(|b| b.put(&working_body).ok())
+        options
+            .blobs
+            .and_then(|b| b.put(&working_body, &blob_pin).ok())
     };
     let resp_hash = if resp_bytes.is_empty() {
         None
     } else {
-        options.blobs.and_then(|b| b.put(&resp_bytes).ok())
+        options
+            .blobs
+            .and_then(|b| b.put(&resp_bytes, &blob_pin).ok())
     };
 
     let record = TrafficRecord {
@@ -688,14 +700,14 @@ pub(crate) async fn replay_once(
         state: penta_core::TrafficState::Complete,
         state_reason: String::new(),
     };
-    let traffic_id = store
-        .record_traffic_timed(
-            &record,
-            &String::from_utf8_lossy(&working_body),
-            &body_utf8,
-            Some(duration_ms),
-        )
-        .map_err(|e| ReplayError::Store(e.to_string()))?;
+    let recorded = store.record_traffic_timed(
+        &record,
+        &String::from_utf8_lossy(&working_body),
+        &body_utf8,
+        Some(duration_ms),
+    );
+    drop(blob_pin);
+    let traffic_id = recorded.map_err(|e| ReplayError::Store(e.to_string()))?;
     if let Some(err) = upstream_cert_error.as_deref() {
         crate::note_unverified_tls(store, traffic_id, err);
     }
@@ -826,8 +838,10 @@ pub enum RedirectMode {
     /// Return the redirect response as-is.
     #[default]
     Never,
-    /// Follow only while the next URL keeps the same hostname.
+    /// Follow only while the next URL keeps the same origin: scheme, host and port.
     SameHost,
+    /// Follow only while the next URL is in the workspace scope.
+    InScope,
     /// Follow every redirect, up to the hop limit.
     Always,
 }
@@ -843,8 +857,10 @@ pub enum RedirectStop {
     Final,
     /// The last response is a redirect, and the mode is [`RedirectMode::Never`].
     NotFollowed,
-    /// The next hop changes hostname under [`RedirectMode::SameHost`].
+    /// The next hop changes origin (scheme, host or port) under [`RedirectMode::SameHost`].
     CrossHost,
+    /// The next hop is out of the workspace scope under [`RedirectMode::InScope`].
+    OutOfScope,
     /// Following the next redirect would exceed the hop limit.
     HopLimit,
     /// The `Location` header is not a usable HTTP or HTTPS URL.
@@ -886,7 +902,8 @@ pub enum ReplayInput<'a> {
 /// Send `input`, then follow redirects according to `mode`, following at most `max_hops`
 /// redirects (clamped to [`MAX_REDIRECT_HOPS`]). Each redirect goes through
 /// [`replay_with_options`], so scope policy, DNS pinning and traffic recording apply to every
-/// hop. Cookies a response sets are sent on to the next hop when it stays on the same host.
+/// hop. Cookies a response sets are sent on to the next hop when it stays on the same host,
+/// unless `options.redirect_cookies` is off.
 ///
 /// A failure on the first request is returned as an error; a failure on a later hop ends the
 /// chain with [`RedirectStop::Failed`] so the hops already sent stay visible.
@@ -922,13 +939,26 @@ pub async fn replay_following_redirects(
             Some(_) if mode == RedirectMode::Never => RedirectStop::NotFollowed,
             Some(location) => match next_redirect_request(&current, status, &location) {
                 None => RedirectStop::InvalidLocation,
-                Some((_, same_host)) if mode == RedirectMode::SameHost && !same_host => {
+                Some((_, same_origin)) if mode == RedirectMode::SameHost && !same_origin => {
                     RedirectStop::CrossHost
                 }
+                Some((next, _))
+                    if mode == RedirectMode::InScope
+                        && !matches!(
+                            policy.evaluate_url(&next.url, ActionRisk::Passive),
+                            PolicyDecision::Allow
+                        ) =>
+                {
+                    RedirectStop::OutOfScope
+                }
                 Some(_) if hops.len() > max_hops => RedirectStop::HopLimit,
-                Some((mut next, same_host)) => {
-                    if same_host && let Some(last) = hops.last() {
-                        carry_set_cookies(&mut next.headers, &last.response.headers);
+                Some((mut next, same_origin)) => {
+                    if same_origin
+                        && options.redirect_cookies
+                        && let Some(last) = hops.last()
+                    {
+                        let secure_ok = next.url.starts_with("https:");
+                        carry_set_cookies(&mut next.headers, &last.response.headers, secure_ok);
                     }
                     current = next;
                     match replay_with_options(&current, policy, store, options.clone()).await {
@@ -956,10 +986,18 @@ pub async fn replay_following_redirects(
 }
 
 /// Merge the `name=value` of every `Set-Cookie` in `response` into one `Cookie` header of
-/// `headers`; a cookie set again replaces the earlier value, new names are appended.
-fn carry_set_cookies(headers: &mut HeaderList, response: &HeaderList) {
+/// `headers`; a cookie set again replaces the earlier value, new names are appended. A
+/// `Secure` cookie is carried only when `secure_ok` (the next hop is https).
+fn carry_set_cookies(headers: &mut HeaderList, response: &HeaderList, secure_ok: bool) {
     let set: Vec<(&str, &str)> = response
         .get_all("set-cookie")
+        .filter(|line| {
+            secure_ok
+                || !line
+                    .split(';')
+                    .skip(1)
+                    .any(|attr| attr.trim().eq_ignore_ascii_case("secure"))
+        })
         .filter_map(|line| line.split(';').next()?.split_once('='))
         .map(|(name, value)| (name.trim(), value.trim()))
         .filter(|(name, _)| !name.is_empty())
@@ -998,9 +1036,12 @@ fn redirect_location(response: &ReplayResponse) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
-/// Build the request for the next hop and report whether it keeps the hostname.
+/// Build the request for the next hop and report whether it keeps the origin (scheme, host
+/// and port all the same).
 /// 303, and 301/302 after POST, become a bodiless GET (HEAD stays HEAD); 307/308 resend as-is.
-/// `Host` is dropped so it follows the new URL; credentials are dropped when the host changes;
+/// `Host` is dropped so it follows the new URL; on a hop to another origin (a scheme downgrade
+/// or a port change too) only [`is_portable_header`]'s headers go along, so credentials of any
+/// name stay with their origin;
 /// `Content-Length` and `Transfer-Encoding` are recomputed (a verbatim first send may carry
 /// them as typed).
 fn next_redirect_request(
@@ -1013,10 +1054,10 @@ fn next_redirect_request(
     if !matches!(next.scheme(), "http" | "https") || next.host_str().is_none() {
         return None;
     }
-    let same_host = next
-        .host_str()
-        .zip(base.host_str())
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    // `Url` lowercases hosts and fills in default ports, so equal origins compare equal.
+    let same_origin = next.scheme() == base.scheme()
+        && next.host_str() == base.host_str()
+        && next.port_or_known_default() == base.port_or_known_default();
     let method = current.method.to_ascii_uppercase();
     let to_get =
         status == 303 && method != "HEAD" || matches!(status, 301 | 302) && method == "POST";
@@ -1024,14 +1065,10 @@ fn next_redirect_request(
     headers.retain(|name, _| {
         let name = name.to_ascii_lowercase();
         let framing = matches!(name.as_str(), "content-length" | "transfer-encoding");
-        let credential = matches!(
-            name.as_str(),
-            "authorization" | "cookie" | "proxy-authorization"
-        );
         name != "host"
             && !framing
             && !(to_get && name == "content-type")
-            && !(credential && !same_host)
+            && (same_origin || is_portable_header(&name))
     });
     let mut next_url = next;
     next_url.set_fragment(None);
@@ -1050,8 +1087,28 @@ fn next_redirect_request(
                 current.body.clone()
             },
         },
-        same_host,
+        same_origin,
     ))
+}
+
+/// The headers a hop to another origin keeps: what a browser sends again there, plus what
+/// keeps it the same request (its body's type, encoding and language). Every other header,
+/// a custom one too, may hold a credential and stays with its origin.
+fn is_portable_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "accept"
+            | "accept-encoding"
+            | "accept-language"
+            | "cache-control"
+            | "content-encoding"
+            | "content-language"
+            | "content-type"
+            | "dnt"
+            | "pragma"
+            | "upgrade-insecure-requests"
+            | "user-agent"
+    )
 }
 
 /// Replay a previously captured exchange from `WorkspaceStore` with optional header overrides.
@@ -1077,11 +1134,23 @@ pub async fn replay_traffic_by_id(
     for (k, v) in override_headers.iter() {
         headers.set(k, v);
     }
-    let body = rec
-        .request_blob_hash
-        .as_deref()
-        .and_then(|h| blobs.and_then(|b| b.get(h).ok()))
-        .unwrap_or_default();
+    // A recorded body that cannot be read fails the replay: sending it empty would be
+    // another request than the one recorded.
+    let body = match rec.request_blob_hash.as_deref() {
+        None => Vec::new(),
+        Some(hash) => blobs
+            .ok_or_else(|| {
+                ReplayError::Store(format!(
+                    "traffic_id {traffic_id} has a request body, but no blob store was given to read it"
+                ))
+            })?
+            .get(hash)
+            .map_err(|e| {
+                ReplayError::Store(format!(
+                    "the request body of traffic_id {traffic_id} could not be read: {e}"
+                ))
+            })?,
+    };
 
     let req = ReplayRequest {
         method: rec.method,
@@ -1188,10 +1257,55 @@ mod redirect_tests {
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    if path == "/echo" {
+                        let cookie = req
+                            .lines()
+                            .find_map(|l| {
+                                l.split_once(':')
+                                    .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                                    .map(|(_, v)| v.trim())
+                            })
+                            .unwrap_or("")
+                            .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cookie}",
+                            cookie.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if path == "/echo-auth" {
+                        let header = |name: &str| {
+                            req.lines()
+                                .find_map(|l| {
+                                    l.split_once(':')
+                                        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                                        .map(|(_, v)| v.trim())
+                                })
+                                .unwrap_or("")
+                                .to_string()
+                        };
+                        let body = format!("{}|{}", header("cookie"), header("authorization"));
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if path == "/login" {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: /echo\r\nSet-Cookie: sid=abc; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
                     let location = match path.as_str() {
                         "/same" => Some("/middle".to_string()),
                         "/middle" => Some(format!("http://127.0.0.1:{port}/final")),
                         "/cross" => Some(format!("http://localhost:{port}/final")),
+                        p if p.starts_with("/hop/") => Some(p["/hop/".len()..].to_string()),
                         p if p.starts_with("/loop/") => {
                             let n: u32 = p["/loop/".len()..].parse().unwrap_or(0);
                             Some(format!("/loop/{}", n + 1))
@@ -1297,6 +1411,215 @@ mod redirect_tests {
         assert_eq!(chain.stop, RedirectStop::HopLimit);
         assert!(chain.hops[3].url.ends_with("/loop/3"));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_scope_follows_inside_the_scope_and_stops_at_its_edge()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let addr = start_redirect_server().await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        // Only 127.0.0.1 is in scope: `/cross` sends the next hop to `localhost`.
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let follow = |path: &str| ReplayRequest {
+            method: "GET".to_string(),
+            url: format!("http://{addr}{path}"),
+            headers: HeaderList::new(),
+            body: Vec::new(),
+        };
+        for (path, want, stop) in [
+            ("/same", vec![302, 302, 200], RedirectStop::Final),
+            ("/cross", vec![302], RedirectStop::OutOfScope),
+        ] {
+            let req = follow(path);
+            let chain = replay_following_redirects(
+                ReplayInput::Framed(&req),
+                &policy,
+                &store,
+                ReplayOptions::default(),
+                RedirectMode::InScope,
+                10,
+            )
+            .await?;
+            assert_eq!(statuses(&chain), want, "{path}");
+            assert_eq!(chain.stop, stop, "{path}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn redirect_cookies_are_carried_only_when_asked() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let addr = start_redirect_server().await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let req = ReplayRequest {
+            method: "GET".to_string(),
+            url: format!("http://{addr}/login"),
+            headers: HeaderList::new(),
+            body: Vec::new(),
+        };
+        for (carry, want) in [(true, "sid=abc"), (false, "")] {
+            let chain = replay_following_redirects(
+                ReplayInput::Framed(&req),
+                &policy,
+                &store,
+                ReplayOptions {
+                    redirect_cookies: carry,
+                    ..ReplayOptions::default()
+                },
+                RedirectMode::SameHost,
+                10,
+            )
+            .await?;
+            assert_eq!(statuses(&chain), vec![302, 200]);
+            assert_eq!(chain.hops[1].response.body_utf8, want, "carry {carry}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn credentials_cross_only_to_the_same_origin_in_every_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let a = start_redirect_server().await?;
+        let b = start_redirect_server().await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(
+            vec![
+                a.to_string(),
+                b.to_string(),
+                format!("localhost:{}", a.port()),
+            ],
+            vec![],
+            true,
+        );
+        let same = format!("http://{a}/echo-auth");
+        let port = format!("http://{b}/echo-auth");
+        let host = format!("http://localhost:{}/echo-auth", a.port());
+        for mode in [
+            RedirectMode::SameHost,
+            RedirectMode::InScope,
+            RedirectMode::Always,
+        ] {
+            for (target, kept) in [(&same, true), (&port, false), (&host, false)] {
+                let req = ReplayRequest {
+                    method: "GET".to_string(),
+                    url: format!("http://{a}/hop/{target}"),
+                    headers: [("Cookie", "s=1"), ("Authorization", "Bearer t")]
+                        .into_iter()
+                        .collect(),
+                    body: Vec::new(),
+                };
+                let chain = replay_following_redirects(
+                    ReplayInput::Framed(&req),
+                    &policy,
+                    &store,
+                    ReplayOptions::default(),
+                    mode,
+                    10,
+                )
+                .await?;
+                if !kept && mode == RedirectMode::SameHost {
+                    assert_eq!(chain.stop, RedirectStop::CrossHost, "{mode:?} {target}");
+                    continue;
+                }
+                assert_eq!(statuses(&chain), vec![302, 200], "{mode:?} {target}");
+                let want = if kept { "s=1|Bearer t" } else { "|" };
+                assert_eq!(chain.hops[1].response.body_utf8, want, "{mode:?} {target}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaying_a_row_whose_body_cannot_be_read_fails_and_sends_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let addr = start_redirect_server().await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let id = store.record_traffic(&penta_core::TrafficRecord {
+            id: 0,
+            timestamp_ms: 0,
+            method: "POST".into(),
+            host: addr.to_string(),
+            path: "/echo".into(),
+            status_code: 200,
+            request_blob_hash: Some("0".repeat(64)),
+            response_blob_hash: None,
+            request_headers_json: "[]".into(),
+            response_headers_json: "[]".into(),
+            scheme: Default::default(),
+            tool: Default::default(),
+            http_version: String::new(),
+            state: Default::default(),
+            state_reason: String::new(),
+        })?;
+        let dir = std::env::temp_dir().join(format!("penta-replay-blob-{}", std::process::id()));
+        let blobs = BlobStore::open(&dir)?;
+        for given in [None, Some(&blobs)] {
+            let err = replay_traffic_by_id(id, &HeaderList::new(), &policy, &store, given, None)
+                .await
+                .err()
+                .ok_or("the replay must fail")?;
+            assert!(matches!(err, ReplayError::Store(_)), "{err}");
+        }
+        assert!(
+            store.get_traffic_by_id(id + 1)?.is_none(),
+            "nothing was sent or recorded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_downgrade_or_port_change_is_another_origin() -> Result<(), Box<dyn std::error::Error>> {
+        let req = ReplayRequest {
+            method: "GET".to_string(),
+            url: "https://a.test/start".to_string(),
+            headers: [
+                ("Authorization", "Bearer t"),
+                ("X-Api-Key", "k"),
+                ("Cookie2", "c"),
+                ("Private-Token", "p"),
+                ("X-Amz-Security-Token", "a"),
+                ("X-Vault-Token", "v"),
+                ("X-Anything-Custom", "secret"),
+                ("Accept", "*/*"),
+            ]
+            .into_iter()
+            .collect(),
+            body: Vec::new(),
+        };
+        for location in [
+            "http://a.test/x",
+            "https://a.test:8443/x",
+            "https://b.test/x",
+        ] {
+            let (next, same) =
+                next_redirect_request(&req, 302, location).ok_or("expected a next request")?;
+            assert!(!same, "{location}");
+            assert_eq!(next.headers.len(), 1, "{location}: only Accept is left");
+        }
+        let (next, same) = next_redirect_request(&req, 302, "https://A.test:443/y")
+            .ok_or("expected a next request")?;
+        assert!(same);
+        assert_eq!(next.headers.len(), 8, "the same origin keeps every header");
+        Ok(())
+    }
+
+    #[test]
+    fn secure_cookies_are_carried_only_to_https() {
+        let response: HeaderList = [
+            ("Set-Cookie", "sid=1; Path=/; Secure; HttpOnly"),
+            ("Set-Cookie", "theme=dark"),
+        ]
+        .into_iter()
+        .collect();
+        let mut plain = HeaderList::new();
+        carry_set_cookies(&mut plain, &response, false);
+        assert_eq!(plain.get("cookie"), Some("theme=dark"));
+        let mut tls = HeaderList::new();
+        carry_set_cookies(&mut tls, &response, true);
+        assert_eq!(tls.get("cookie"), Some("sid=1; theme=dark"));
     }
 
     #[test]

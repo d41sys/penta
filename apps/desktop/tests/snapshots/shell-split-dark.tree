@@ -176,7 +176,7 @@ generic #shell @0,0,1512,949 hov
           button #repeater-forward @1364.01,131,32,32 lb="Next send" dis
            image @1373.01,140,14,14 deco dis
           generic @1404.01,147,2.99,0
-          button #repeater-settings @1415,131,32,32 lb="Request settings" ck=false tab tip="Redirects, HTTP/2, Content-Length, race size, probe"
+          button #repeater-settings @1415,131,32,32 lb="Request settings" ck=false tab tip="Redirects, cookies, unpacking, HTTP/2, Content-Length, race size, probe"
            image @1424,140,14,14 deco
           generic @1455,131,32,32
            button #repeater-toolbar-more @1455,131,32,32 lb="More" tab

@@ -21,6 +21,7 @@ pub mod js_deobf;
 pub mod notify;
 pub mod privacy_export;
 pub mod protocols;
+pub mod re;
 pub mod re_llm_packet;
 pub mod static_re;
 pub mod store;
@@ -77,6 +78,9 @@ pub use dsl::{
     DslError, SearchableAsset, SiteMapEndpoint, SiteMapHost, build_site_map, filter_assets_dsl,
 };
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
+pub use export::{
+    AttestationInput, PdfBlock, export_attestation_markdown, export_findings_pdf, render_pdf,
+};
 pub use export::{
     CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,
     LivingRemediation, deduplicate_enriched_findings, default_cvss4_for_finding, enrich_findings,
@@ -159,17 +163,18 @@ pub use static_re::{
 pub use store::{
     AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, AuditTemplateRecord,
     AuthMacroRecord, CommandAuditRecord, CoverageEntryRecord, CustomToolRecord,
-    FindingEvidenceRecord, FindingRecord, FindingRetestInput, FindingRetestRecord,
-    FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport, KmsKeyRow,
-    LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
+    FindingEvidenceRecord, FindingLane, FindingLifecycle, FindingRecord, FindingRetestInput,
+    FindingRetestRecord, FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport,
+    KmsKeyRow, LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
     MAX_LLM_TELEMETRY_LIMIT, NewWsConnection, OastCallbackRecord, PamDynamicLeaseRow,
     PamElevationRow, PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule,
     PkiCertificateRow, PocReplayRecord, ProtectionAuditRow, ProviderTelemetrySummary,
-    ProxyPoolRecord, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord,
-    SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord,
-    TrafficRecord, TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow,
-    WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord,
+    ProxyPoolRecord, RESOLVED_FINDING_STATUSES, RetestTransitionOutcome, RetestVerdict,
+    RsiLessonRecord, SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord,
+    TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme,
+    TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord,
+    WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
 };
 pub use triage::{
     EpssScore, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM, MAX_CWE_IDS_PER_ITEM,
@@ -230,8 +235,8 @@ mod tests {
     fn blob_store_hashes_dedups_and_verifies() -> Result<(), Box<dyn std::error::Error>> {
         let dir = unique_tmp("blobs");
         let store = BlobStore::open(&dir)?;
-        let h1 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello")?;
-        let h2 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello")?;
+        let h1 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello", &crate::blobs::pin())?;
+        let h2 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello", &crate::blobs::pin())?;
         assert_eq!(h1, h2);
         assert_eq!(store.get(&h1)?, b"HTTP/1.1 200 OK\r\n\r\nhello");
         let _ = fs::remove_dir_all(&dir);
@@ -270,6 +275,12 @@ mod tests {
                 "0018_traffic_lifecycle",
                 "0019_highlight_colour_names",
                 "0020_code_review_ledger",
+                "0021_traffic_provenance_columns",
+                "0022_ws_frame_annotations",
+                "0023_finding_lanes",
+                "0024_organizer_highlight",
+                "0025_blob_and_evidence_reference_indexes",
+                "0026_blob_removal_queue",
             ]
         );
 
@@ -352,8 +363,8 @@ mod tests {
 
         let req_body = r#"{"user":"alice","invoice_id":102}"#;
         let resp_body = r#"{"flag":"PENTA{idor_verified_102}","owner":"bob"}"#;
-        let req_hash = blobs.put(req_body.as_bytes())?;
-        let resp_hash = blobs.put(resp_body.as_bytes())?;
+        let req_hash = blobs.put(req_body.as_bytes(), &crate::blobs::pin())?;
+        let resp_hash = blobs.put(resp_body.as_bytes(), &crate::blobs::pin())?;
 
         let tid = store.record_traffic_with_fts(
             &TrafficRecord {

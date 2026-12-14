@@ -3,7 +3,7 @@
 //! `host.ws_controller()`. The rule being edited is the table's selection.
 
 use penta_proxy::{WsMatchKind, WsRewriteRule, WsRuleDirection};
-use weft::kit::{Switch, SwitchSize, Tone};
+use weft::kit::{Checkbox, Switch, SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
 
 use crate::App;
@@ -32,6 +32,8 @@ pub struct RuleForm {
     pub pattern: String,
     pub replacement: String,
     pub comment: String,
+    /// Only connections whose URL is in the workspace scope.
+    pub in_scope_only: bool,
     pub dir_open: bool,
     pub kind_open: bool,
     pub error: Option<String>,
@@ -47,6 +49,7 @@ impl Default for RuleForm {
             pattern: String::new(),
             replacement: String::new(),
             comment: String::new(),
+            in_scope_only: false,
             dir_open: false,
             kind_open: false,
             error: None,
@@ -139,6 +142,7 @@ fn apply_form(rules: &mut Vec<WsRewriteRule>, form: &RuleForm, new_id: impl FnOn
         pattern: form.pattern.clone(),
         replacement: form.replacement.clone(),
         comment: form.comment.clone(),
+        in_scope_only: form.in_scope_only,
     };
     match at {
         Some(r) => *r = next,
@@ -178,6 +182,7 @@ fn edit_rule(app: &mut App, index: usize) {
         pattern: rule.pattern,
         replacement: rule.replacement,
         comment: rule.comment,
+        in_scope_only: rule.in_scope_only,
         dir_open: false,
         kind_open: false,
         error: None,
@@ -469,6 +474,21 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
             "Optional note",
             |f, v| f.comment = v,
         ),
+        form::field(
+            cx,
+            "websockets-rule-in-scope-field",
+            "Items",
+            row().h(tk.control_h).align(Align::Center).child(
+                Checkbox::new("websockets-rule-in-scope", "Only in-scope items")
+                    .state(f.in_scope_only)
+                    .on_change(|s: &mut App, _, c| {
+                        s.match_replace.ws.form.in_scope_only = c.is_on();
+                    })
+                    .build(cx)
+                    .tooltip(super::http::IN_SCOPE_HINT),
+            ),
+        )
+        .w(FIELD_W),
     ];
     let mut body = col()
         .key("websockets-rule-form")
@@ -565,6 +585,7 @@ mod tests {
             pattern: pattern.to_string(),
             replacement: String::new(),
             comment: String::new(),
+            in_scope_only: false,
         }
     }
 

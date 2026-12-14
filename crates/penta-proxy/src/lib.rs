@@ -17,15 +17,19 @@ pub mod comparer;
 pub mod crawler;
 pub mod crypto_audit;
 pub mod decoder;
+pub mod decoder_crypto;
 pub mod desync;
 pub mod discovery;
 pub mod egress;
 pub mod encoding;
 pub mod enrich;
+pub mod group_send;
 mod in_flight;
 pub mod intercept;
 pub mod intruder;
+pub mod issue_defs;
 pub mod jwt_attack;
+pub mod linkfinder;
 pub mod oast;
 pub mod oast_dns;
 pub mod param_miner;
@@ -41,6 +45,7 @@ pub mod sca;
 pub mod sequencer;
 pub mod session;
 pub mod session_rules;
+pub mod show;
 pub mod socks5;
 pub mod suite;
 pub mod templates;
@@ -63,6 +68,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use penta_core::store::TrafficProvenance;
 use penta_core::{
     Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficState,
     TrafficTool, WorkspaceStore,
@@ -116,8 +122,9 @@ pub use ca::{
 };
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{
-    ByteDiffRange, ByteDiffResult, DiffLine, DiffOp, DiffResult, DiffSpan, WordDiffResult,
-    compute_byte_diff, compute_text_diff, compute_word_diff,
+    ByteDiffRange, ByteDiffResult, DiffLine, DiffMasks, DiffOp, DiffResult, DiffSpan,
+    WordDiffResult, compute_byte_diff, compute_text_diff, compute_text_diff_masked,
+    compute_word_diff, compute_word_diff_masked,
 };
 pub use crawler::{
     CrawlConfig, CrawlError, CrawlOptions, CrawlReport, CrawlStrategy, Crawler,
@@ -160,7 +167,7 @@ pub use intercept::{
     InterceptResolveError, InterceptRule, InterceptRuleAction, InterceptRuleError,
     InterceptRuleScope, MAX_INTERCEPT_HISTORY, PendingIntercept, QuickExclusion,
     STATIC_FILE_EXTENSIONS, STATIC_FILES_RULE_ID, decode_body_b64, default_intercept_rules,
-    encode_body_b64, path_extension, request_has_params, validate_intercept_rules,
+    encode_body_b64, path_directory, path_extension, request_has_params, validate_intercept_rules,
 };
 pub use intruder::{
     AttackContext, AttackControl, ExtractRule, GrepSettings, IntruderAttack, IntruderConfig,
@@ -385,6 +392,8 @@ struct ProxyState {
     passthrough_out_of_scope: bool,
     routing: Arc<RwLock<Arc<ListenerRouting>>>,
     upstream_tls: UpstreamTlsConfig,
+    /// The port the listener is bound to, recorded with each exchange.
+    listen_port: u16,
 }
 
 impl ProxyState {
@@ -596,6 +605,7 @@ pub async fn start_proxy_with_options(
         passthrough_out_of_scope: options.passthrough_out_of_scope,
         routing: Arc::clone(&routing),
         upstream_tls: options.upstream_tls,
+        listen_port: addr.port(),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -852,6 +862,9 @@ async fn forward_http_exchange(
     if mitm_host.is_none() && host.eq_ignore_ascii_case(ca::CA_DOWNLOAD_HOST) {
         return ca_download_response(&state.ca, &path_and_query);
     }
+    if mitm_host.is_none() && host.eq_ignore_ascii_case(show::SHOW_HOST) {
+        return show::response(&path_and_query);
+    }
 
     let host_port = format!("{host}:{port}");
     let initial_policy = state.scope_snapshot();
@@ -947,14 +960,22 @@ async fn forward_http_exchange(
             }
         };
 
-    // 1. Request-phase compiled rewrite rules
+    // 1. Request-phase compiled rewrite rules. "Only in-scope items" is decided once per
+    // exchange, on the URL the client asked for, and only a declared scope counts: an empty
+    // one would otherwise let such a rule (an injected token, say) reach every host.
+    let rewrite_in_scope = initial_policy.url_in_declared_scope(&format!(
+        "{}://{host_port}{path_and_query}",
+        if upstream_tls { "https" } else { "http" }
+    ));
     let req_trace = state.rewrite.apply_request(
         &mut method_str,
         &host_port,
         &mut path_and_query,
         &mut req_headers,
         &mut req_bytes,
+        rewrite_in_scope,
     );
+    let mut edited = !req_trace.is_empty();
     emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &req_trace);
 
     // Validate the origin-form path after rewrite, before the request controls run.
@@ -1075,6 +1096,7 @@ async fn forward_http_exchange(
             if let Err(err) = egress::validate_request_target_path(&path_and_query) {
                 return error_response(StatusCode::BAD_REQUEST, &err);
             }
+            edited = true;
         }
         Some(InterceptResolution::Drop { reason }) => {
             if let Some(pending) = in_flight.take() {
@@ -1438,6 +1460,7 @@ async fn forward_http_exchange(
                 &host_port,
                 &path_and_query,
                 status_code,
+                rewrite_in_scope,
             ))
     {
         encoding::unpack_body(
@@ -1482,8 +1505,10 @@ async fn forward_http_exchange(
         &mut status_code,
         &mut resp_headers,
         &mut resp_bytes,
+        rewrite_in_scope,
     );
     emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &resp_trace);
+    edited |= !resp_trace.is_empty();
 
     // 4. Response-phase interactive intercept breakpoint
     let response_resolution = if from_crawler {
@@ -1520,6 +1545,7 @@ async fn forward_http_exchange(
                     Err(err) => return error_response(StatusCode::BAD_REQUEST, &err),
                 }
             }
+            edited = true;
         }
         Some(InterceptResolution::Drop { reason }) => dropped_reason = Some(reason),
     }
@@ -1535,8 +1561,20 @@ async fn forward_http_exchange(
     // 5. Persist evidence receipt (metadata -> SQLite + FTS5, raw bodies -> BLAKE3 blobs)
     let req_bytes_obj = Bytes::from(req_bytes);
     let resp_bytes_obj = Bytes::from(resp_bytes);
-    let req_hash = maybe_store_blob(&state, &req_bytes_obj);
-    let resp_hash = maybe_store_blob(&state, &resp_bytes_obj);
+    // Bodies are written only for an exchange History records (one with a pending row);
+    // pass-through traffic leaves none on disk.
+    let pending = in_flight.take();
+    // Pinned from writing the bodies until the row names them: a History delete running
+    // meanwhile cannot remove a body it found unreferenced a moment before.
+    let blob_pin = penta_core::blobs::pin();
+    let (req_hash, resp_hash) = if pending.is_some() {
+        (
+            maybe_store_blob(&state, &req_bytes_obj, &blob_pin),
+            maybe_store_blob(&state, &resp_bytes_obj, &blob_pin),
+        )
+    } else {
+        (None, None)
+    };
     let record = TrafficRecord {
         id: 0,
         timestamp_ms: ts_ms,
@@ -1583,10 +1621,34 @@ async fn forward_http_exchange(
         set_cookie_headers: &[],
         timestamp_ms: ts_ms,
     };
-    let recorded_traffic_id = if let Some(traffic_id) = in_flight
-        .take()
-        .and_then(|pending| pending.complete(&record, &req_text, &resp_text, duration_ms))
-    {
+    let completion = pending.map(|p| p.complete(&record, &req_text, &resp_text, duration_ms));
+    drop(blob_pin);
+    let completed = match completion {
+        Some(in_flight::Completion::Recorded(id)) => Some(id),
+        Some(in_flight::Completion::Gone) => {
+            // The pending row was deleted meanwhile: nothing names the bodies just written.
+            let written: Vec<String> = record
+                .request_blob_hash
+                .iter()
+                .chain(&record.response_blob_hash)
+                .cloned()
+                .collect();
+            if !written.is_empty() {
+                let _ = state.store.discard_blobs(&written, &state.blobs);
+            }
+            None
+        }
+        Some(in_flight::Completion::Failed) | None => None,
+    };
+    let recorded_traffic_id = if let Some(traffic_id) = completed {
+        let _ = state.store.set_traffic_provenance(
+            traffic_id,
+            &TrafficProvenance {
+                edited,
+                remote_ip: target_addr.ip().to_string(),
+                listener_port: Some(state.listen_port),
+            },
+        );
         let _ = passive::scan_and_persist_passive_alerts_with_context(
             &state.store,
             traffic_id,
@@ -1851,6 +1913,8 @@ where
     let trailing = header_buf[header_end..].to_vec();
     if status_num == 101 {
         let on_upgrade = hyper::upgrade::on(req);
+        // For WebSocket rules marked "only in-scope items": a declared scope only.
+        let in_scope = state.scope_snapshot().url_in_declared_scope(&ws_url);
         let relay = WsRelayContext {
             store: state.store.clone(),
             blobs: state.blobs.clone(),
@@ -1860,6 +1924,7 @@ where
             url: ws_url,
             request_headers_json: req_headers.to_json(),
             record: record_this,
+            in_scope,
         };
         tokio::spawn(async move {
             let Ok(upgraded) = on_upgrade.await else {
@@ -2202,11 +2267,15 @@ fn extract_target(
     Err("proxy request missing target host".to_string())
 }
 
-fn maybe_store_blob(state: &ProxyState, data: &Bytes) -> Option<String> {
+fn maybe_store_blob(
+    state: &ProxyState,
+    data: &Bytes,
+    pin: &penta_core::blobs::BlobPin,
+) -> Option<String> {
     if !state.config.record_bodies || data.is_empty() || data.len() > state.config.max_body_bytes {
         return None;
     }
-    state.blobs.put(data).ok()
+    state.blobs.put(data, pin).ok()
 }
 
 /// Every header line as hyper received it: one pair per entry, in iteration order (insertion
@@ -2591,6 +2660,163 @@ mod tests {
         blocked_client.read_to_end(&mut blocked_buf).await?;
         assert!(String::from_utf8_lossy(&blocked_buf).contains("403 Forbidden"));
 
+        running.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_records_rewrite_edits_remote_ip_and_listener_port()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = upstream.accept().await {
+                    let mut buf = [0_u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("penta-proxy-prov-{}", now_ms()));
+        let store = WorkspaceStore::open_in_memory()?;
+        let running = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                record_bodies: true,
+                max_body_bytes: 1024 * 1024,
+            },
+            ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true),
+            store.clone(),
+            BlobStore::open(dir.join("blobs"))?,
+            EventBus::new(),
+            "prov-test",
+        )
+        .await?;
+        running.rewrite.upsert_rule(RewriteRule {
+            id: "tag".to_string(),
+            name: "Tag".to_string(),
+            enabled: true,
+            priority: 1,
+            phase: RewritePhase::Request,
+            matcher: RewriteMatcher {
+                path_regex: Some("^/edit".to_string()),
+                in_scope_only: true,
+                ..RewriteMatcher::default()
+            },
+            actions: vec![RewriteAction::SetHeader {
+                name: "X-Tag".to_string(),
+                value: "1".to_string(),
+            }],
+        })?;
+        for path in ["/edit", "/plain"] {
+            let mut client = TcpStream::connect(running.addr).await?;
+            client
+                .write_all(
+                    format!(
+                        "GET http://{upstream_addr}{path} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await?;
+        }
+        let rows = store
+            .query_traffic(
+                &penta_core::store::TrafficQueryFilter::default(),
+                penta_core::store::TrafficSort::default(),
+                penta_core::store::TrafficPage::default(),
+            )?
+            .rows;
+        let row = |path: &str| rows.iter().find(|r| r.record.path == path);
+        let edited = row("/edit").ok_or("no /edit row")?;
+        let plain = row("/plain").ok_or("no /plain row")?;
+        assert!(edited.edited && !plain.edited);
+        for r in [edited, plain] {
+            assert_eq!(r.remote_ip, "127.0.0.1");
+            assert_eq!(r.listener_port, Some(running.addr.port()));
+        }
+        running.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_scope_only_rules_skip_everything_while_the_scope_is_empty()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream.accept().await {
+                let mut buf = [0_u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = seen_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("penta-proxy-unscoped-{}", now_ms()));
+        let store = WorkspaceStore::open_in_memory()?;
+        // The operator's policy with nothing in scope: every host may be reached.
+        let running = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                record_bodies: true,
+                max_body_bytes: 1024 * 1024,
+            },
+            ScopePolicy::new(vec![], vec![], true).for_operator(),
+            store.clone(),
+            BlobStore::open(dir.join("blobs"))?,
+            EventBus::new(),
+            "unscoped-test",
+        )
+        .await?;
+        for (id, phase, header) in [
+            ("token", RewritePhase::Request, "Authorization"),
+            ("mark", RewritePhase::Response, "X-Mark"),
+        ] {
+            running.rewrite.upsert_rule(RewriteRule {
+                id: id.to_string(),
+                name: id.to_string(),
+                enabled: true,
+                priority: 1,
+                phase,
+                matcher: RewriteMatcher {
+                    in_scope_only: true,
+                    ..RewriteMatcher::default()
+                },
+                actions: vec![RewriteAction::SetHeader {
+                    name: header.to_string(),
+                    value: "Bearer secret".to_string(),
+                }],
+            })?;
+        }
+        let mut client = TcpStream::connect(running.addr).await?;
+        client
+            .write_all(
+                format!(
+                    "GET http://{upstream_addr}/ HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await?;
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.recv())
+            .await
+            .map_err(|_| "upstream saw nothing")?
+            .ok_or("upstream saw nothing")?;
+        assert!(
+            !seen.to_ascii_lowercase().contains("authorization"),
+            "an in-scope-only rule added its header with nothing in scope: {seen}"
+        );
+        assert!(!String::from_utf8_lossy(&out).contains("X-Mark"));
         running.shutdown();
         let _ = fs::remove_dir_all(&dir);
         Ok(())

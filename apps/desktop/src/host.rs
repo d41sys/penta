@@ -164,6 +164,9 @@ impl Host {
         let _ = store.interrupt_pending_traffic();
         let blobs = BlobStore::open(&layout.blobs_dir)
             .map_err(|err| format!("Cannot open workspace blob store: {err}"))?;
+        // Bodies deleted traffic left behind (kept while just written, or a removal the last
+        // session did not finish) go now; one that fails stays for the next deletion or clean-up.
+        let _ = store.finish_blob_removals(&blobs);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("penta-weft")
@@ -504,21 +507,24 @@ impl Host {
         }
     }
 
-    /// Send a Repeater request under the operator policy, following redirects per `mode`.
-    /// With `raw`, those exact bytes go to `request.url`'s origin (HTTP/1.x); otherwise the
-    /// request is framed from its body. Every hop is recorded as a traffic row.
+    /// Send a Repeater request under the operator policy, following redirects as `settings`
+    /// say. With `raw`, those exact bytes go to `request.url`'s origin (HTTP/1.x); otherwise
+    /// the request is framed from its body. Every hop is recorded as a traffic row.
     pub fn replay(
         &self,
         request: ReplayRequest,
         raw: Option<Vec<u8>>,
-        mode: RedirectMode,
-        http2: bool,
+        settings: SendSettings,
     ) -> impl Future<Output = Result<RedirectChain, String>> + Send + 'static {
         let store = self.store.clone();
         let blobs = self.blobs.clone();
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         async move {
+            crate::panes::repeater::host::refuse_vault_placeholders(
+                std::slice::from_ref(&request),
+                raw.as_deref(),
+            )?;
             let mut unapplied = unapplied_routing(&store)?;
             // The Tauri host runs request hooks on framed sends only.
             if raw.is_none() && request_hooks_enabled(&store)? {
@@ -545,14 +551,34 @@ impl Host {
                 ReplayOptions {
                     blobs: Some(&blobs),
                     bus: Some(&bus),
-                    http2,
+                    http2: settings.http2,
+                    redirect_cookies: settings.redirect_cookies,
                     ..ReplayOptions::default()
                 },
-                mode,
+                settings.redirect,
                 MAX_REDIRECT_HOPS,
             )
             .await
             .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// How [`Host::replay`] sends: which redirects it follows, whether cookies set on the way are
+/// sent on, and whether it offers HTTP/2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendSettings {
+    pub redirect: RedirectMode,
+    pub redirect_cookies: bool,
+    pub http2: bool,
+}
+
+impl Default for SendSettings {
+    fn default() -> Self {
+        SendSettings {
+            redirect: RedirectMode::Never,
+            redirect_cookies: true,
+            http2: false,
         }
     }
 }
@@ -1099,7 +1125,7 @@ mod unapplied_tests {
             body: Vec::new(),
         };
         let refused = host
-            .replay(request, None, RedirectMode::Never, false)
+            .replay(request, None, SendSettings::default())
             .await
             .unwrap_err();
         assert!(refused.contains("upstream proxy rules"), "{refused}");

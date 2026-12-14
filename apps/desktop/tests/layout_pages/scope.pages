@@ -1,0 +1,35 @@
+== test-in-scope
+focus scope-test-url:input
+type https://shop.example/cart
+tick 100
+settle
+== test-out-of-scope
+focus scope-test-url:input
+select-all
+type ftp://elsewhere
+tick 100
+settle
+== rule-editing
+press scope-rule-add
+tick 100
+focus scope-rule-host:input
+type shop.example
+focus scope-rule-path:input
+type /admin
+tick 100
+settle
+== rule-protocol-open
+press scope-rule-protocol
+tick 100
+settle
+== rule-added
+key Escape
+tick 100
+press scope-rule-done
+tick 100
+settle
+== dirty
+focus scope-allow:input
+type api.example
+tick 100
+settle

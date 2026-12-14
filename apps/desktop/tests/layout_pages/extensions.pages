@@ -34,3 +34,18 @@ settle
 press extensions-installed-detail-tabs:1
 tick 100
 settle
+== store-copyleft
+press extensions-subtab:1
+tick 100
+press extensions-store-row-shannon
+tick 100
+settle
+== store-git
+press extensions-store-git
+tick 100
+settle
+== plugin-runs
+key Escape
+press extensions-subtab:6
+tick 300
+settle

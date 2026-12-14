@@ -5,30 +5,39 @@
 //! the caller supports) to [`menu`]. A row that has only the recorded exchange's summary passes
 //! [`Message::from_record`]: the menu reads the exchange in full before it sends or copies it.
 //!
-//! The kit's menus do not scroll, so the menu keeps to about nine rows: the tools but Repeater
-//! go under Send to, notes and tags under Annotate, the copies under Copy as, and a caller's
-//! entries, when there are more than [`EXTRA_FLAT`], under a submenu named by the message's
+//! The kit's menus do not scroll, so the menu keeps to about nine rows: the tools go under
+//! Send to, the scans, PoCs, finds and browser views under Engagement tools, notes, tags and
+//! Record an issue under Annotate, the copies under Copy, and the caller's entries with its
+//! Delete, when there are more than [`EXTRA_FLAT`], under a submenu named by the message's
 //! source. No submenu holds another.
+//!
+//! Find comments, Find scripts and Find references show what they find in a dialog
+//! ([`State`], drawn by [`overlay`]) with Copy. Open response in browser and Request in
+//! browser use the testing browser, which goes through the proxy: the response is served
+//! sandboxed from `penta_proxy::show`, never written to a file.
 
 use std::rc::Rc;
 
 use penta_core::store::TrafficAnnotationPatch;
-use penta_core::{HeaderList, TrafficRecord};
+use penta_core::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
 use penta_proxy::codegen::{pastes_as_typed, printf_command, shell_escape, shell_line};
-use penta_proxy::{ReplayRequest, SnippetLang, generate_request_snippet};
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Builtin, Cx};
+use penta_proxy::linkfinder::{self, Script};
+use penta_proxy::{ReplayRequest, SnippetLang, decode_body_for_text, generate_request_snippet};
+use weft::kit::{Dialog, MenuOption, Tone};
+use weft::{Act, Builtin, Cx, El, col};
 
 use penta_policy::{ScopePolicy, ScopeRule, ScopeRuleKind};
 
 use crate::App;
 use crate::host::{Detail, record_url};
 use crate::panes::organizer::OrganizerItemDetail;
+use crate::panes::poc::PocTab;
 use crate::panes::{
-    Pane, comparer, decoder, history, intruder, logger, organizer, poc, repeater, sequencer,
-    settings,
+    Pane, comparer, decoder, findings, history, intruder, logger, organizer, poc, repeater, scans,
+    sequencer, settings,
 };
 use crate::theme;
+use crate::ui::{self, Tokens, grid, space, text as role};
 
 /// One recorded or held exchange, as much of it as the sender has.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -177,13 +186,14 @@ pub fn send(app: &mut App, act: &mut Act, to: Pane, msg: &Message, part: Part) {
 }
 
 type Press = Rc<dyn Fn(&mut App, &mut Act)>;
+/// What Highlight does with the colour chosen ("" for none).
+type Paint = Rc<dyn Fn(&mut App, &'static str)>;
 
 /// What the caller supports beyond the items every message has (scope, Send to, Copy).
 #[derive(Default)]
 pub struct MenuKind {
-    /// The recorded exchanges Highlight colours (the whole choice when the menu's row is in
-    /// it) and the target's colour; `None`: no Highlight.
-    highlight: Option<(Vec<i64>, String)>,
+    /// What a colour of Highlight writes, and the target's colour; `None`: no Highlight.
+    highlight: Option<(Paint, String)>,
     note: Option<(String, Press)>,
     annotate: Vec<MenuOption<App>>,
     extra: Vec<MenuOption<App>>,
@@ -193,8 +203,20 @@ pub struct MenuKind {
 impl MenuKind {
     /// Highlight › the colours, written to the annotations of the exchanges `ids`; `current`
     /// is the target's colour ("" for none).
-    pub fn highlight(mut self, ids: Vec<i64>, current: &str) -> Self {
-        self.highlight = Some((ids, current.to_string()));
+    pub fn highlight(self, ids: Vec<i64>, current: &str) -> Self {
+        self.highlight_with(current, move |s: &mut App, color| {
+            annotate_color(s, ids.clone(), color);
+        })
+    }
+
+    /// Highlight › the colours, written by `paint` (an Organizer item's own highlight);
+    /// `current` is the target's colour ("" for none).
+    pub fn highlight_with(
+        mut self,
+        current: &str,
+        paint: impl Fn(&mut App, &'static str) + 'static,
+    ) -> Self {
+        self.highlight = Some((Rc::new(paint), current.to_string()));
         self
     }
 
@@ -210,8 +232,8 @@ impl MenuKind {
         self
     }
 
-    /// The caller's own entries, after Annotate and Highlight. More than [`EXTRA_FLAT`] go in
-    /// a submenu named by the message's source (the caller: "Intercept" › Forward, Drop…).
+    /// The caller's own entries, last. With Delete, more than [`EXTRA_FLAT`] go in a submenu
+    /// named by the message's source (the caller: "Intercept" › Forward, Drop…).
     pub fn extra(mut self, items: Vec<MenuOption<App>>) -> Self {
         self.extra = items;
         self
@@ -224,8 +246,9 @@ impl MenuKind {
     }
 }
 
-/// The most entries of the caller's the menu shows at its top level; more go in a submenu.
-pub const EXTRA_FLAT: usize = 3;
+/// The most of the caller's entries (Delete included) the menu shows at its top level; more
+/// go in a submenu.
+pub const EXTRA_FLAT: usize = 2;
 
 /// The scope entry the menu shows: exactly one, by what the workspace policy decides for the
 /// host and by whether the allow list alone puts it there.
@@ -564,11 +587,11 @@ fn heading(url: &str) -> String {
 }
 
 /// The message menu, in Open Suite's order and short enough to open in half of a 600 px
-/// window (the kit's menus do not scroll): the URL, scope (one item), Send to Repeater, Send to
-/// › the other tools, Annotate › the note and the caller's annotations, Highlight › the
-/// colours, the caller's entries (a submenu named by the message's source when more than
-/// [`EXTRA_FLAT`]), Delete, Copy URL,
-/// Copy as › curl and code. No submenu holds another.
+/// window (the kit's menus do not scroll): the URL, scope (one item), Send to › the tools,
+/// Engagement tools › the scans, the PoCs, the finds and the browser views, Annotate › the
+/// note, the caller's annotations and Record an issue, Highlight › the colours, Copy › the
+/// URL, curl, code and the response's links, then the caller's entries and Delete (a submenu
+/// named by the message's source when more than [`EXTRA_FLAT`]). No submenu holds another.
 pub fn menu(app: &App, _cx: &Cx, msg: &Message, kind: MenuKind) -> Vec<MenuOption<App>> {
     let msg = Rc::new(msg.clone());
     let mut items = vec![MenuOption::heading(heading(&msg.url))];
@@ -578,11 +601,11 @@ pub fn menu(app: &App, _cx: &Cx, msg: &Message, kind: MenuKind) -> Vec<MenuOptio
     }
     items.push(MenuOption::separator());
     items.push(
-        send_item("Send to Repeater", &msg, Pane::Repeater, Part::Request)
+        MenuOption::new("Send to")
             .icon(Builtin::Send)
-            .hint(TO_REPEATER),
+            .submenu(send_to(&msg)),
     );
-    items.push(MenuOption::new("Send to").submenu(send_to(&msg)));
+    items.push(MenuOption::new("Engagement tools").submenu(engagement(&msg)));
     let MenuKind {
         highlight,
         note,
@@ -597,48 +620,103 @@ pub fn menu(app: &App, _cx: &Cx, msg: &Message, kind: MenuKind) -> Vec<MenuOptio
         .into_iter()
         .collect();
     notes.extend(annotate);
-    if !notes.is_empty() || highlight.is_some() {
-        items.push(MenuOption::separator());
-    }
     if !notes.is_empty() {
-        items.push(MenuOption::new("Annotate").submenu(notes));
+        notes.push(MenuOption::separator());
     }
-    if let Some((ids, current)) = highlight {
-        items.push(MenuOption::new("Highlight").submenu(colors(ids, &current)));
+    let for_issue = Rc::clone(&msg);
+    notes.push(
+        MenuOption::new("Record an issue…").on_press(move |s: &mut App, act| {
+            with_read(s, act, &for_issue, findings::record_issue);
+        }),
+    );
+    items.push(MenuOption::separator());
+    items.push(MenuOption::new("Annotate").submenu(notes));
+    if let Some((paint, current)) = highlight {
+        items.push(MenuOption::new("Highlight").submenu(colors(paint, &current)));
     }
-    if !extra.is_empty() {
-        items.push(MenuOption::separator());
-        if extra.len() > EXTRA_FLAT {
-            items.push(MenuOption::new(msg.source.clone()).submenu(extra));
-        } else {
-            items.extend(extra);
-        }
-    }
+    items.push(
+        MenuOption::new("Copy")
+            .icon(Builtin::Copy)
+            .submenu(copies(&msg)),
+    );
+    let entries = extra.len() + usize::from(delete.is_some());
+    let mut own = extra;
     if let Some((label, press)) = delete {
-        items.push(MenuOption::separator());
-        items.push(
+        if !own.is_empty() {
+            own.push(MenuOption::separator());
+        }
+        own.push(
             MenuOption::new(label)
                 .icon(Builtin::Trash)
                 .danger(true)
                 .on_press(move |s: &mut App, act| press(s, act)),
         );
     }
-    items.push(MenuOption::separator());
-    let url = msg.url.clone();
-    items.push(MenuOption::new("Copy URL").icon(Builtin::Copy).on_press(
-        move |s: &mut App, act| {
-            act.copy(url.clone());
-            s.toast(Tone::Neutral, "URL copied");
-        },
-    ));
-    items.push(MenuOption::new("Copy as").submenu(copies(&msg)));
+    if !own.is_empty() {
+        items.push(MenuOption::separator());
+        if entries > EXTRA_FLAT {
+            items.push(MenuOption::new(msg.source.clone()).submenu(own));
+        } else {
+            items.extend(own);
+        }
+    }
     items
 }
 
-/// Send to › every tool but Repeater (which has its own item): Intruder, Sequencer, Comparer
-/// (the request, and the response when there is one), Decoder, Organizer, the CSRF PoC.
+/// Engagement tools › a passive scan (the passive rules over the response, nothing sent) and
+/// an active scan (the audit checks against the request), each a task in Scans; the CSRF and
+/// clickjacking PoCs; Find references, comments and scripts; then the response and the
+/// request in the testing browser.
+fn engagement(msg: &Rc<Message>) -> Vec<MenuOption<App>> {
+    let has_response = msg.response.is_some() || !msg.is_read();
+    let scan = |label: &str, active: bool| {
+        let msg = Rc::clone(msg);
+        MenuOption::new(label)
+            .on_press(move |s: &mut App, act| scans::scan_message(s, act, &msg, active))
+    };
+    let poc_item = |label: &str, tab: PocTab| {
+        let msg = Rc::clone(msg);
+        MenuOption::new(label).on_press(move |s: &mut App, act| {
+            with_read(s, act, &msg, move |s, act, m| {
+                poc::receive_on(s, act, m, tab)
+            });
+        })
+    };
+    let find = |label: &str, what: Find| {
+        let msg = Rc::clone(msg);
+        MenuOption::new(label)
+            .disabled(what != Find::References && !has_response)
+            .on_press(move |s: &mut App, act| find_in(s, act, &msg, what))
+    };
+    let for_show = Rc::clone(msg);
+    let url = msg.url.clone();
+    let method = msg.method.clone();
+    vec![
+        scan("Passive scan this message", false),
+        scan("Active scan this message", true),
+        MenuOption::separator(),
+        poc_item("Generate CSRF PoC", PocTab::Csrf),
+        poc_item("Generate clickjacking PoC", PocTab::Clickjack),
+        MenuOption::separator(),
+        find("Find references", Find::References),
+        find("Find comments", Find::Comments),
+        find("Find scripts", Find::Scripts),
+        MenuOption::separator(),
+        MenuOption::new("Open response in browser")
+            .disabled(!has_response)
+            .on_press(move |s: &mut App, act| {
+                with_read(s, act, &for_show, |s, _, m| show_response(s, m));
+            }),
+        MenuOption::new("Request in browser")
+            .on_press(move |s: &mut App, _| request_in_browser(s, &method, &url)),
+    ]
+}
+
+/// Send to › Repeater, Intruder, Sequencer, Comparer (the request, and the response when there
+/// is one), Decoder, Organizer.
 fn send_to(msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     let mut items = vec![
+        send_item("Repeater", msg, Pane::Repeater, Part::Request).hint(TO_REPEATER),
         send_item("Intruder", msg, Pane::Intruder, Part::Request).hint(TO_INTRUDER),
         send_item("Sequencer", msg, Pane::Sequencer, Part::Request),
         send_item("Comparer (request)", msg, Pane::Comparer, Part::Request),
@@ -655,40 +733,39 @@ fn send_to(msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     if msg.source != "Organizer" {
         items.push(send_item("Organizer", msg, Pane::Organizer, Part::Request).hint(TO_ORGANIZER));
     }
-    items.push(send_item(
-        "Generate CSRF PoC",
-        msg,
-        Pane::Poc,
-        Part::Request,
-    ));
     items
 }
 
 /// Highlight › the colours, the current one checked, then None.
-fn colors(ids: Vec<i64>, current: &str) -> Vec<MenuOption<App>> {
-    let ids = Rc::new(ids);
+fn colors(paint: Paint, current: &str) -> Vec<MenuOption<App>> {
     let mut items: Vec<MenuOption<App>> = theme::HIGHLIGHTS
         .into_iter()
         .map(|name| {
-            let ids = Rc::clone(&ids);
+            let paint = Rc::clone(&paint);
             MenuOption::new(title_case(name))
                 .checked(current == name)
-                .on_press(move |s: &mut App, _| annotate_color(s, ids.to_vec(), name))
+                .on_press(move |s: &mut App, _| paint(s, name))
         })
         .collect();
     items.push(MenuOption::separator());
     items.push(
         MenuOption::new("None")
             .disabled(current.is_empty())
-            .on_press(move |s: &mut App, _| annotate_color(s, ids.to_vec(), "")),
+            .on_press(move |s: &mut App, _| paint(s, "")),
     );
     items
 }
 
-/// Copy as › a curl command, then code in each language (auth headers redacted).
+/// Copy › the URL, a curl command, code in each language (auth headers redacted), then the
+/// links the response holds.
 fn copies(msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     let for_curl = Rc::clone(msg);
+    let url = msg.url.clone();
     let mut items = vec![
+        MenuOption::new("URL").on_press(move |s: &mut App, act| {
+            act.copy(url.clone());
+            s.toast(Tone::Neutral, "URL copied");
+        }),
         MenuOption::new("curl command").on_press(move |s: &mut App, act| {
             with_read(s, act, &for_curl, |s, act, m| {
                 act.copy(curl(m));
@@ -708,13 +785,552 @@ fn copies(msg: &Rc<Message>) -> Vec<MenuOption<App>> {
             });
         })
     }));
+    let for_links = Rc::clone(msg);
+    items.push(MenuOption::separator());
+    items.push(
+        MenuOption::new("Links in response")
+            .disabled(msg.response.is_none() && msg.is_read())
+            .on_press(move |s: &mut App, act| {
+                with_read(s, act, &for_links, |s, act, m| {
+                    let links = linkfinder::links(response_body(m), &m.url);
+                    if links.is_empty() {
+                        s.toast(Tone::Neutral, "The response holds no links");
+                    } else {
+                        act.copy(links.join("\n"));
+                        s.toast(Tone::Neutral, format!("{} links copied", links.len()));
+                    }
+                });
+            }),
+    );
     items
+}
+
+// ---- Engagement tools ------------------------------------------------------------------
+
+/// The response's body: after its blank line ("" with no response).
+fn response_body(msg: &Message) -> &str {
+    let resp = msg.response.as_deref().unwrap_or_default();
+    resp.split_once("\r\n\r\n")
+        .or_else(|| resp.split_once("\n\n"))
+        .map_or("", |(_, b)| b)
+}
+
+/// Whether the response is a script (its comments are read as script throughout).
+fn response_is_script(msg: &Message) -> bool {
+    let resp = msg.response.as_deref().unwrap_or_default();
+    let head = resp.split("\r\n\r\n").next().unwrap_or_default();
+    head.lines().skip(1).any(|l| {
+        l.split_once(':').is_some_and(|(n, v)| {
+            let v = v.to_ascii_lowercase();
+            n.trim().eq_ignore_ascii_case("content-type")
+                && (v.contains("javascript") || v.contains("ecmascript"))
+        })
+    })
+}
+
+/// What the results dialog looks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Find {
+    References,
+    Comments,
+    Scripts,
+}
+
+impl Find {
+    const fn title(self) -> &'static str {
+        match self {
+            Find::References => "References",
+            Find::Comments => "Comments",
+            Find::Scripts => "Scripts",
+        }
+    }
+
+    const fn columns(self) -> [&'static str; 2] {
+        match self {
+            Find::References => ["Request", "URL"],
+            Find::Comments => ["Kind", "Comment"],
+            Find::Scripts => ["Kind", "Script"],
+        }
+    }
+
+    const fn none(self) -> &'static str {
+        match self {
+            Find::References => "No recorded page links here",
+            Find::Comments => "The response has no comments",
+            Find::Scripts => "The response runs no scripts",
+        }
+    }
+}
+
+/// The results dialog's rows, or where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Load {
+    Loading,
+    Failed(String),
+    Ready(Vec<[String; 2]>),
+}
+
+/// The open results dialog: what it finds, in which message, and what it found.
+#[derive(Clone, Debug)]
+pub struct Results {
+    find: Find,
+    msg: Message,
+    load: Load,
+    /// Which find this is: an answer for an earlier one is dropped.
+    request: u64,
+}
+
+/// The message menu's own state: its results dialog.
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    results: Option<Results>,
+    /// The last find started; each new one takes the next number.
+    requests: u64,
+}
+
+/// The comments or scripts of `msg`'s response, as the dialog's rows.
+fn found_in(msg: &Message, find: Find) -> Vec<[String; 2]> {
+    let body = response_body(msg);
+    match find {
+        Find::Comments => linkfinder::comments(body, response_is_script(msg))
+            .into_iter()
+            .map(|c| [c.kind.label().to_string(), c.text])
+            .collect(),
+        Find::Scripts => linkfinder::scripts(body, &msg.url)
+            .into_iter()
+            .map(|s| match s {
+                Script::External(url) => ["External".to_string(), url],
+                Script::Inline(code) => ["Inline".to_string(), code],
+            })
+            .collect(),
+        Find::References => Vec::new(),
+    }
+}
+
+/// The recorded pages whose responses link to `url`: the History search for its path names
+/// the candidates, and each candidate's body is read to be sure.
+fn references_to(
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
+    url: &str,
+) -> Result<Vec<[String; 2]>, String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let path_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let path = rest[path_at..].split(['?', '#']).next().unwrap_or_default();
+    let needle = if path.len() > 1 {
+        path
+    } else {
+        &rest[..path_at]
+    };
+    let hits = store
+        .search_traffic_fts(needle, linkfinder::MAX_RESULTS)
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for hit in hits {
+        let rec = hit.record;
+        let Some(bytes) = rec
+            .response_blob_hash
+            .as_deref()
+            .and_then(|h| blobs.get(h).ok())
+        else {
+            continue;
+        };
+        let headers = HeaderList::from_json(&rec.response_headers_json).unwrap_or_default();
+        let text = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &bytes);
+        let page = record_url(&rec);
+        if linkfinder::references(&text, &page, url) {
+            out.push([
+                format!("#{} {} {}", rec.id, rec.method, rec.status_code),
+                page,
+            ]);
+        }
+    }
+    Ok(out)
+}
+
+/// Open the results dialog for `what` in `msg` and fill it.
+fn find_in(app: &mut App, act: &mut Act, msg: &Message, what: Find) {
+    app.message.requests += 1;
+    let request = app.message.requests;
+    app.message.results = Some(Results {
+        find: what,
+        msg: msg.clone(),
+        load: Load::Loading,
+        request,
+    });
+    if what == Find::References {
+        let Some(host) = app.host.clone() else {
+            app.message.results = None;
+            return;
+        };
+        let (store, blobs) = (host.store.clone(), host.blobs.clone());
+        let url = msg.url.clone();
+        app.spawn(
+            async move {
+                tokio::task::spawn_blocking(move || references_to(&store, &blobs, &url))
+                    .await
+                    .map_err(|e| e.to_string())?
+            },
+            move |app, _, result| fill(&mut app.message, request, result),
+        );
+        return;
+    }
+    with_read(app, act, msg, move |app, _, m| {
+        let rows = found_in(m, what);
+        if let Some(r) = app
+            .message
+            .results
+            .as_mut()
+            .filter(|r| r.request == request)
+        {
+            r.msg = m.clone();
+        }
+        fill(&mut app.message, request, Ok(rows));
+    });
+}
+
+/// Put find `request`'s answer in the dialog, unless a later find (or closing) replaced it.
+fn fill(state: &mut State, request: u64, result: Result<Vec<[String; 2]>, String>) {
+    if let Some(r) = state.results.as_mut().filter(|r| r.request == request) {
+        r.load = match result {
+            Ok(rows) => Load::Ready(rows),
+            Err(e) => Load::Failed(e),
+        };
+    }
+}
+
+/// Open response in browser: stage the response as it was received and open the one-time
+/// link in the testing browser. A recorded exchange is staged from its stored bytes (decoded
+/// of any content encoding), so pictures and other binary bodies show as they were; a message
+/// held only as text is staged only when its content type is text.
+fn show_response(app: &mut App, msg: &Message) {
+    let Some(host) = app.host.clone() else { return };
+    let url = msg.url.clone();
+    if let Some(id) = msg.record {
+        let (store, blobs) = (host.store.clone(), host.blobs.clone());
+        app.spawn(
+            async move {
+                tokio::task::spawn_blocking(move || stage_record(&store, &blobs, id, &url))
+                    .await
+                    .map_err(|e| e.to_string())?
+            },
+            |app, _, staged| open_staged(app, staged),
+        );
+        return;
+    }
+    let Some(resp) = msg.response.as_deref() else {
+        app.toast(Tone::Neutral, "The message has no response.");
+        return;
+    };
+    let (head, body) = penta_proxy::show::split(resp);
+    let staged = if is_text_type(&header_value(head, "content-type").unwrap_or_default()) {
+        penta_proxy::show::stage(head, body, Some(&url)).map_err(|e| e.to_string())
+    } else {
+        Err("Penta holds this response as text only, so it cannot show it as received. Open it from History, which keeps the bytes.".to_string())
+    };
+    open_staged(app, staged);
+}
+
+fn open_staged(app: &mut App, staged: Result<String, String>) {
+    let Some(host) = app.host.clone() else { return };
+    match staged {
+        Ok(link) => app.spawn(host.open_testing_browser_url(link), |app, _, result| {
+            if let Err(e) = result {
+                app.toast(
+                    Tone::Danger,
+                    format!("The testing browser did not open: {e}"),
+                );
+            }
+        }),
+        Err(e) => app.toast(Tone::Danger, format!("Not opened: {e}")),
+    }
+}
+
+/// Stage exchange `id`'s response from its stored bytes.
+fn stage_record(
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
+    id: i64,
+    url: &str,
+) -> Result<String, String> {
+    let record = store
+        .get_traffic_by_id(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("exchange #{id} is gone"))?;
+    let hash = record
+        .response_blob_hash
+        .as_deref()
+        .ok_or("the exchange has no response body")?;
+    let raw = blobs.get(hash).map_err(|e| e.to_string())?;
+    let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
+    let body = match headers.get_joined("content-encoding") {
+        Some(enc) => {
+            penta_proxy::encoding::decode_http_body(Some(&enc), &raw, penta_proxy::show::MAX_BYTES)
+                .map_err(|e| format!("the {enc} body could not be decoded: {e}"))?
+                .bytes
+        }
+        None => raw,
+    };
+    let content_type = headers.get_joined("content-type").unwrap_or_default();
+    let head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {content_type}",
+        record.status_code
+    );
+    penta_proxy::show::stage(&head, &body, Some(url)).map_err(|e| e.to_string())
+}
+
+/// The value of header `name` in a response head (status line, then header lines).
+fn header_value(head: &str, name: &str) -> Option<String> {
+    head.lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .find(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim().to_string())
+}
+
+/// Whether a body of `content_type` survives being held as text: text, JSON, XML, JavaScript
+/// and SVG, and a response with no content type (served as plain text).
+fn is_text_type(content_type: &str) -> bool {
+    let t = content_type.to_ascii_lowercase();
+    let t = t.split(';').next().unwrap_or_default().trim();
+    t.is_empty()
+        || t.starts_with("text/")
+        || t.ends_with("+json")
+        || t.ends_with("+xml")
+        || matches!(
+            t,
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/ecmascript"
+                | "image/svg+xml"
+        )
+}
+
+/// Whether `url` may be handed to the browser: an absolute `http` or `https` URL (anything
+/// else, a leading `-` above all, could be read as a browser flag or a local file).
+fn is_web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && url.len() > "https://".len()
+        && !url.chars().any(char::is_control)
+}
+
+/// Open the request's URL in the testing browser. Only a GET can be made by opening a URL;
+/// for another method the toast points to the CSRF PoC, which makes it from a page.
+fn request_in_browser(app: &mut App, method: &str, url: &str) {
+    if !is_web_url(url) {
+        app.toast(
+            Tone::Neutral,
+            "Only an http or https URL opens in the browser.",
+        );
+        return;
+    }
+    if !method.eq_ignore_ascii_case("GET") {
+        app.toast(
+            Tone::Neutral,
+            format!(
+                "Only a GET opens in a browser. For this {method}, use Engagement tools › Generate CSRF PoC."
+            ),
+        );
+        return;
+    }
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(
+        host.open_testing_browser_url(url.to_string()),
+        |app, _, result| {
+            if let Err(e) = result {
+                app.toast(
+                    Tone::Danger,
+                    format!("The testing browser did not open: {e}"),
+                );
+            }
+        },
+    );
+}
+
+/// The results dialog's list height: about ten rows.
+const RESULTS_H: f32 = 240.0;
+const RESULTS_W: f32 = 640.0;
+
+/// The results dialog, when it is open.
+pub fn overlay(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let Some(r) = &app.message.results else {
+        return Vec::new();
+    };
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let ink = grid::Ink::of(t);
+    let cols_titles = r.find.columns();
+    let cols = [
+        grid::Col::text(cols_titles[0], 140.0),
+        grid::Col::fill(cols_titles[1], 240.0),
+    ];
+    let table = grid::Table::new(&ink, &cols);
+    let what = r.find;
+    let retry_msg = r.msg.clone();
+    let region: El<App> = match &r.load {
+        Load::Loading => ui::loading_state(
+            cx,
+            "message-results-loading",
+            "Looking through the response",
+        ),
+        Load::Failed(e) => ui::error_state(cx, "message-results-error", e, move |s, act| {
+            find_in(s, act, &retry_msg, what);
+        }),
+        Load::Ready(rows) if rows.is_empty() => ui::empty_state(
+            cx,
+            "message-results-empty",
+            what.none(),
+            Some(match what {
+                Find::References => "Only pages already in History are searched.",
+                _ => "Comments and scripts are read from the response body.",
+            }),
+            None,
+        ),
+        Load::Ready(rows) => {
+            let lines = rows
+                .iter()
+                .map(|[a, b]| {
+                    table.row(
+                        false,
+                        [
+                            Some(grid::words(&ink, a.clone(), t.colors.text_muted)),
+                            Some(grid::mono(
+                                &ink,
+                                role::sanitize_display(b),
+                                t.colors.text_body,
+                            )),
+                        ],
+                    )
+                })
+                .collect();
+            table.list(
+                cx,
+                "message-results-table",
+                "message-results-scroll",
+                lines,
+                None,
+            )
+        }
+    };
+    let copy = match &r.load {
+        Load::Ready(rows) if !rows.is_empty() => {
+            let text = rows
+                .iter()
+                .map(|[a, b]| format!("{a}\t{b}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let n = rows.len();
+            Some(
+                ui::button(cx, "message-results-copy", "Copy", ui::Kind::Quiet)
+                    .icon(Builtin::Copy)
+                    .on_press(move |s: &mut App, act| {
+                        act.copy(text.clone());
+                        s.toast(Tone::Neutral, format!("{n} rows copied"));
+                    })
+                    .build(cx),
+            )
+        }
+        _ => None,
+    };
+    let count = match &r.load {
+        Load::Ready(rows) => format!("{} found in {}", rows.len(), heading(&r.msg.url)),
+        _ => heading(&r.msg.url),
+    };
+    let body = col()
+        .w_full()
+        .gap(tk.gap)
+        .child(
+            role::caption(t, count)
+                .color(t.colors.text_muted)
+                .max_lines(2),
+        )
+        .child(col().w_full().h(RESULTS_H).min_h(0.0).child(region))
+        .child(ui::dialog_footer(cx, copy.into_iter().collect()))
+        .pad_xy(0.0, space::XS);
+    Dialog::new("message-results", what.title())
+        .size(RESULTS_W)
+        .close_label("Close")
+        .child(body)
+        .on_dismiss(|s: &mut App, _| s.message.results = None)
+        .build(cx)
+        .into()
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_for_an_earlier_find_is_dropped() {
+        let msg = Message::from_raw(
+            "https://a.test/",
+            "GET / HTTP/1.1\r\n\r\n".into(),
+            None,
+            "Test",
+        );
+        let mut state = State {
+            results: Some(Results {
+                find: Find::References,
+                msg,
+                load: Load::Loading,
+                request: 2,
+            }),
+            requests: 2,
+        };
+        fill(&mut state, 1, Ok(vec![["old".into(), "row".into()]]));
+        assert!(matches!(
+            state.results.as_ref().map(|r| &r.load),
+            Some(Load::Loading)
+        ));
+        fill(&mut state, 2, Ok(vec![["new".into(), "row".into()]]));
+        assert!(matches!(
+            state.results.as_ref().map(|r| &r.load),
+            Some(Load::Ready(rows)) if rows[0][0] == "new"
+        ));
+    }
+
+    #[test]
+    fn only_a_web_url_goes_to_the_browser() {
+        for ok in ["https://shop.test/a?b=1", "HTTP://shop.test/"] {
+            assert!(is_web_url(ok), "{ok}");
+        }
+        for bad in [
+            "--remote-debugging-port=9222",
+            "-x https://shop.test/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "shop.test/a",
+            "https://",
+            "https://shop.test/\n--flag",
+        ] {
+            assert!(!is_web_url(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_held_response_is_staged_only_when_its_type_is_text() {
+        let head = "HTTP/1.1 200 OK\r\nX-A: 1\r\ncontent-TYPE:  image/png ";
+        assert_eq!(
+            header_value(head, "Content-Type").as_deref(),
+            Some("image/png")
+        );
+        assert!(!is_text_type("image/png"));
+        assert!(!is_text_type("application/octet-stream"));
+        for ok in [
+            "",
+            "text/html; charset=utf-8",
+            "application/json",
+            "application/problem+json",
+            "image/svg+xml",
+            "Application/JavaScript",
+        ] {
+            assert!(is_text_type(ok), "{ok}");
+        }
+    }
 
     fn policy(allow: &[&str], deny: &[&str]) -> ScopePolicy {
         let list = |h: &[&str]| h.iter().map(|h| h.to_string()).collect();

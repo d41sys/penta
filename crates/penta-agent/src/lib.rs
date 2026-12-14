@@ -49,7 +49,10 @@ pub use guardrails::{
 pub use ingest::{
     MAX_INGEST_BYTES, MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, ingest_scan_output,
 };
-pub use knowledge::{KnowledgeEntry, search_knowledge};
+pub use knowledge::{
+    KnowledgeEntry, OWASP_TOP10_UNMAPPED_CWES, OwaspTop10, cwe_number, owasp_top10_for_cwe,
+    owasp_top10_for_vuln_class, search_knowledge,
+};
 pub use lesson_gate::{
     LESSON_PROMOTION_DOMAIN, LessonGateError, LessonStage, LessonVerificationReceipt,
     MAX_LESSON_BODY_BYTES, MAX_LESSON_ID_BYTES, MAX_LESSON_TAG_BYTES, MAX_LESSON_TAGS,
@@ -68,7 +71,10 @@ pub use side_question::{
     PooledSideQuestionResponse, SideQuestionExchange, SideQuestionResponse, answer_side_question,
     answer_side_question_with_pool, build_side_question_snapshot,
 };
-pub use skills::{PlaybookSkill, list_playbook_skills, save_playbook_skill};
+pub use skills::{
+    InstalledSkillFolder, PlaybookSkill, install_skill_folder, is_builtin_skill_id,
+    list_playbook_skills, list_skill_files, read_skill_companion, save_playbook_skill,
+};
 pub use tabletop::{
     IrPhase, MAX_TABLETOP_RATIONALE_BYTES, PhaseScoreSummary, RubricCriterion,
     TabletopAfterActionReport, TabletopChoice, TabletopDifficulty, TabletopError, TabletopGrade,

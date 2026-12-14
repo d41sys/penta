@@ -189,8 +189,8 @@ impl Host {
         }
     }
 
-    /// Exclude a held message's host or extension from now on, forward it, and save the rules
-    /// (`add_intercept_quick_exclusion`).
+    /// Exclude a held message's host, directory or extension from now on, forward it, and save
+    /// the rules (`add_intercept_quick_exclusion`).
     pub fn intercept_quick_exclusion(
         &self,
         id: u64,
@@ -207,7 +207,9 @@ impl Host {
                 .intercept
                 .add_quick_exclusion(id, kind)
                 .ok_or_else(|| match kind {
-                    QuickExclusion::Host => format!("Intercept #{id} is no longer pending."),
+                    QuickExclusion::Host | QuickExclusion::Directory => {
+                        format!("Intercept #{id} is no longer pending.")
+                    }
                     QuickExclusion::Extension => {
                         format!("Intercept #{id} is gone or its path has no file extension.")
                     }

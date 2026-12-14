@@ -57,7 +57,8 @@ scripts!(
     privacy,
     policy_grc,
     find,
-    settings
+    settings,
+    target
 );
 
 #[test]

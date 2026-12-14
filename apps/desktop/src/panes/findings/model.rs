@@ -1,16 +1,22 @@
-//! Pure domain logic for the Findings pane: issue enrichment & joining, triage/severity filtering,
-//! PoC URL extraction, retest verdict classification, passive alert promotion, coverage ledger
-//! validation, and redacted multi-format report export.
+//! Pure domain logic for the Findings pane: issue enrichment & joining, triage/severity/lane
+//! filtering, PoC URL extraction, retest verdict classification, passive alert promotion,
+//! coverage ledger validation, the exploitation queue, SLA due dates and MTTR, and redacted
+//! multi-format report export.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use penta_agent::{CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome, compute_finding_fingerprint};
+use penta_agent::{
+    CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome, OwaspTop10, compute_finding_fingerprint,
+    owasp_top10_for_cwe, owasp_top10_for_vuln_class,
+};
 use penta_core::{
-    CoverageEntryRecord, FindingEvidenceRecord, FindingRecord, FindingRetestRecord,
-    FindingTriageRecord, PassiveAlertRecord, WorkspaceStore, default_cvss4_for_finding,
-    enrich_findings, export_executive_report_html, export_findings_csv, export_findings_json,
-    export_findings_markdown, export_findings_sarif,
+    AttestationInput, CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane,
+    FindingRecord, FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord, SlaPolicy,
+    WorkspaceStore, default_cvss4_for_finding, enrich_findings, enrich_findings_with_retests,
+    export_attestation_markdown, export_executive_report_html, export_findings_csv,
+    export_findings_json, export_findings_markdown, export_findings_pdf, export_findings_sarif,
+    finding_is_open, redact_enriched_findings,
 };
 use penta_protect::SecretScanner;
 use penta_proxy::ReplayResponse;
@@ -23,14 +29,16 @@ use crate::host::now_ms;
 pub enum FindingsTab {
     #[default]
     Issues,
+    Queue,
     PassiveAlerts,
     Coverage,
     Export,
 }
 
 impl FindingsTab {
-    pub const ALL: [FindingsTab; 4] = [
+    pub const ALL: [FindingsTab; 5] = [
         FindingsTab::Issues,
+        FindingsTab::Queue,
         FindingsTab::PassiveAlerts,
         FindingsTab::Coverage,
         FindingsTab::Export,
@@ -39,6 +47,7 @@ impl FindingsTab {
     pub const fn label(self) -> &'static str {
         match self {
             FindingsTab::Issues => "Issues",
+            FindingsTab::Queue => "Exploitation queue",
             FindingsTab::PassiveAlerts => "Passive alerts",
             FindingsTab::Coverage => "Coverage",
             FindingsTab::Export => "Export",
@@ -82,6 +91,14 @@ pub fn triage_bucket(state: &str) -> usize {
 /// PoE levels selectable in triage and evidence binding.
 pub const POE_LEVELS: [&str; 5] = ["L0", "L1", "L2", "L3", "L4"];
 
+/// The lanes the filter shows or hides, in [`FindingLane::ALL`] order.
+pub fn lane_bucket(lane: FindingLane) -> usize {
+    FindingLane::ALL
+        .iter()
+        .position(|&l| l == lane)
+        .unwrap_or(0)
+}
+
 /// Multi-format export choices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -91,31 +108,38 @@ pub enum ExportFormat {
     Json,
     Csv,
     Sarif,
+    Pdf,
+    Attestation,
 }
 
 impl ExportFormat {
-    pub const ALL: [ExportFormat; 5] = [
+    pub const ALL: [ExportFormat; 7] = [
         ExportFormat::Html,
+        ExportFormat::Pdf,
         ExportFormat::Markdown,
         ExportFormat::Json,
         ExportFormat::Csv,
         ExportFormat::Sarif,
+        ExportFormat::Attestation,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
             ExportFormat::Html => "HTML report",
+            ExportFormat::Pdf => "PDF report",
             ExportFormat::Markdown => "Markdown",
             ExportFormat::Json => "JSON",
             ExportFormat::Csv => "CSV",
             ExportFormat::Sarif => "SARIF",
+            ExportFormat::Attestation => "Attestation report",
         }
     }
 
     pub const fn extension(self) -> &'static str {
         match self {
             ExportFormat::Html => "html",
-            ExportFormat::Markdown => "md",
+            ExportFormat::Pdf => "pdf",
+            ExportFormat::Markdown | ExportFormat::Attestation => "md",
             ExportFormat::Json => "json",
             ExportFormat::Csv => "csv",
             ExportFormat::Sarif => "sarif",
@@ -125,15 +149,19 @@ impl ExportFormat {
     pub const fn code_language(self) -> &'static str {
         match self {
             ExportFormat::Html => "html",
-            ExportFormat::Markdown => "markdown",
+            ExportFormat::Markdown | ExportFormat::Attestation => "markdown",
             ExportFormat::Json | ExportFormat::Sarif => "json",
-            ExportFormat::Csv => "text",
+            ExportFormat::Csv | ExportFormat::Pdf => "text",
         }
     }
 
     pub fn default_filename(self, timestamp_ms: i64) -> String {
         let secs = (timestamp_ms / 1000).max(0);
-        format!("penta-findings-{secs}.{}", self.extension())
+        let stem = match self {
+            ExportFormat::Attestation => "penta-attestation",
+            _ => "penta-findings",
+        };
+        format!("{stem}-{secs}.{}", self.extension())
     }
 }
 
@@ -163,9 +191,29 @@ pub struct IssueRow {
     pub cvss_vector: String,
     /// When the finding, its triage, evidence or a retest last changed.
     pub updated_ms: i64,
+    pub lane: FindingLane,
+    /// When it was closed: `None` while open, or when no close time is on record.
+    pub closed_at_ms: Option<i64>,
 }
 
 impl IssueRow {
+    /// Still to fix: not resolved and not refuted.
+    pub fn is_open(&self) -> bool {
+        finding_is_open(&self.finding.status, &self.triage_state, self.lane)
+    }
+
+    /// When an open finding is due under `policy`: created plus its severity's SLA days.
+    pub fn due_ms(&self, policy: &SlaPolicy) -> Option<i64> {
+        self.is_open().then(|| {
+            self.finding.created_at_ms
+                + i64::from(sla_days(policy, &self.finding.severity)) * DAY_MS
+        })
+    }
+
+    pub fn is_overdue(&self, policy: &SlaPolicy, now_ms: i64) -> bool {
+        self.due_ms(policy).is_some_and(|due| now_ms > due)
+    }
+
     pub fn location_label(&self) -> String {
         match (&self.host, &self.path) {
             (Some(h), Some(p)) => format!("{h}{p}"),
@@ -177,6 +225,132 @@ impl IssueRow {
                 .unwrap_or_else(|| "workspace".to_string()),
         }
     }
+}
+
+pub const DAY_MS: i64 = 86_400_000;
+const WEEK_MS: i64 = 7 * DAY_MS;
+
+/// The SLA days `policy` gives a finding of `severity`.
+pub fn sla_days(policy: &SlaPolicy, severity: &str) -> u32 {
+    match severity_bucket(severity) {
+        0 => policy.critical_days,
+        1 => policy.high_days,
+        2 => policy.medium_days,
+        3 => policy.low_days,
+        _ => policy.info_days,
+    }
+}
+
+/// `policy` with the days of [`SEVERITIES`]`[bucket]` set to `days`.
+pub fn with_sla_days(policy: SlaPolicy, bucket: usize, days: u32) -> SlaPolicy {
+    let mut p = policy;
+    match bucket {
+        0 => p.critical_days = days,
+        1 => p.high_days = days,
+        2 => p.medium_days = days,
+        3 => p.low_days = days,
+        _ => p.info_days = days,
+    }
+    p
+}
+
+/// Mean time to remediate one severity: the mean of close minus open over its fixed findings
+/// that have a close time on record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mttr {
+    pub mean_ms: i64,
+    pub fixed: usize,
+}
+
+/// [`Mttr`] per [`SEVERITIES`] bucket, `None` where nothing was fixed with a close time.
+pub fn mttr_by_severity(rows: &[IssueRow]) -> [Option<Mttr>; 5] {
+    let mut sums = [(0i64, 0usize); 5];
+    for row in rows {
+        let fixed = row.finding.status.trim().eq_ignore_ascii_case("fixed")
+            || row.triage_state.trim().eq_ignore_ascii_case("fixed");
+        if let (true, Some(closed)) = (fixed, row.closed_at_ms) {
+            let slot = &mut sums[severity_bucket(&row.finding.severity)];
+            slot.0 += (closed - row.finding.created_at_ms).max(0);
+            slot.1 += 1;
+        }
+    }
+    sums.map(|(sum, n)| {
+        (n > 0).then(|| Mttr {
+            mean_ms: sum / i64::try_from(n).unwrap_or(i64::MAX),
+            fixed: n,
+        })
+    })
+}
+
+/// Findings opened and closed in one week (Monday 00:00 UTC onward).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeekCount {
+    pub start_ms: i64,
+    pub opened: usize,
+    pub closed: usize,
+}
+
+/// The last `weeks` weeks up to the one holding `now_ms`, oldest first.
+pub fn weekly_trend(rows: &[IssueRow], now_ms: i64, weeks: usize) -> Vec<WeekCount> {
+    // 1970-01-01 was a Thursday: Monday-aligned weeks start 3 days before the epoch's week.
+    let monday = |ms: i64| (ms + 3 * DAY_MS).div_euclid(WEEK_MS) * WEEK_MS - 3 * DAY_MS;
+    let last = monday(now_ms);
+    let span = i64::try_from(weeks).unwrap_or(0);
+    let first = last - (span - 1) * WEEK_MS;
+    let mut out: Vec<WeekCount> = (0..span)
+        .map(|i| WeekCount {
+            start_ms: first + i * WEEK_MS,
+            opened: 0,
+            closed: 0,
+        })
+        .collect();
+    let slot = |ms: i64| -> Option<usize> {
+        (ms >= first && ms < last + WEEK_MS)
+            .then(|| usize::try_from((ms - first) / WEEK_MS).ok())
+            .flatten()
+    };
+    for row in rows {
+        if let Some(i) = slot(row.finding.created_at_ms) {
+            out[i].opened += 1;
+        }
+        if let Some(i) = row.closed_at_ms.and_then(slot) {
+            out[i].closed += 1;
+        }
+    }
+    out
+}
+
+/// The OWASP Top 10 (2021) class of a finding's `vuln_class`: a `CWE-n` it names, else the CWE
+/// of the Penta check whose id it is (active check slugs, API rule ids, passive rule ids).
+pub fn owasp_class_of(vuln_class: &str) -> Option<OwaspTop10> {
+    owasp_top10_for_vuln_class(vuln_class).or_else(|| {
+        penta_proxy::issue_defs::find(vuln_class.trim())
+            .and_then(|d| d.cwe)
+            .and_then(owasp_top10_for_cwe)
+    })
+}
+
+/// Open candidates grouped by OWASP Top 10 (2021) class in the Top 10's order, findings whose
+/// class names no mapped CWE last; most severe first within a group.
+pub fn exploitation_queue(rows: &[IssueRow]) -> Vec<(Option<OwaspTop10>, Vec<&IssueRow>)> {
+    let mut groups: BTreeMap<(bool, Option<OwaspTop10>), Vec<&IssueRow>> = BTreeMap::new();
+    for row in rows
+        .iter()
+        .filter(|r| r.lane == FindingLane::Candidate && r.is_open())
+    {
+        let class = owasp_class_of(&row.finding.vuln_class);
+        groups
+            .entry((class.is_none(), class))
+            .or_default()
+            .push(row);
+    }
+    groups
+        .into_iter()
+        .map(|((_, class), mut rows)| {
+            rows.sort_by_key(|r| (severity_rank(&r.finding.severity), r.finding.created_at_ms));
+            (class, rows)
+        })
+        .collect()
 }
 
 /// Where a severity sorts: critical first, anything off the scale with info, last.
@@ -194,6 +368,12 @@ pub fn severity_rank(severity: &str) -> u8 {
 /// most severe first (the store's order kept within a severity).
 pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> {
     let findings = store.list_findings().map_err(|e| e.to_string())?;
+    let mut lifecycles: HashMap<String, (FindingLane, Option<i64>)> = store
+        .list_finding_lifecycles()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|l| (l.finding_id, (l.lane, l.closed_at_ms)))
+        .collect();
     let mut triages: HashMap<String, FindingTriageRecord> = store
         .list_finding_triages()
         .map_err(|e| e.to_string())?
@@ -290,7 +470,10 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 .chain(retests.iter().map(|r| r.timestamp_ms))
                 .chain(triage_updated)
                 .fold(finding.created_at_ms, i64::max);
+            let (lane, closed_at_ms) = lifecycles.remove(&finding.id).unwrap_or_default();
             Ok(IssueRow {
+                lane,
+                closed_at_ms,
                 finding,
                 triage_state,
                 poe_level,
@@ -315,6 +498,7 @@ pub fn filter_issues<'a>(
     issues: &'a [IssueRow],
     severities: &[bool; 5],
     states: &[bool; 5],
+    lanes: &[bool; 3],
     query: &str,
 ) -> Vec<&'a IssueRow> {
     let needle = query.trim().to_ascii_lowercase();
@@ -323,6 +507,7 @@ pub fn filter_issues<'a>(
         .filter(|row| {
             severities[severity_bucket(&row.finding.severity)]
                 && states[triage_bucket(&row.triage_state)]
+                && lanes[lane_bucket(row.lane)]
                 && (needle.is_empty()
                     || row.finding.title.to_ascii_lowercase().contains(&needle)
                     || row
@@ -584,10 +769,24 @@ pub fn upsert_finding_triage_preserving_fingerprint(
     Ok(rec)
 }
 
+/// [`SecretScanner`] as the redactor of structured finding fields.
+struct ScannerRedactor(SecretScanner);
+
+impl ExportRedactor for ScannerRedactor {
+    fn redact(&self, input: &str) -> (String, usize) {
+        self.0.redact_text_for_export(input)
+    }
+}
+
 /// Render workspace findings in `format` and ALWAYS pass through `SecretScanner::redact_text_for_export`.
+///
+/// PDF and the attestation report are laid out from fields redacted one by one before
+/// rendering: redacting a PDF afterwards would move the byte offsets its cross-reference table
+/// records. `scope` is the workspace's in-scope hosts, which the attestation report lists.
 pub fn render_redacted_export(
     store: &WorkspaceStore,
     workspace_name: &str,
+    scope: &[String],
     format: ExportFormat,
 ) -> Result<RedactedExport, String> {
     let findings = store.list_findings().map_err(|e| e.to_string())?;
@@ -610,6 +809,13 @@ pub fn render_redacted_export(
         ExportFormat::Json => export_findings_json(&enriched),
         ExportFormat::Csv => export_findings_csv(&enriched),
         ExportFormat::Sarif => export_findings_sarif(&enriched),
+        ExportFormat::Pdf | ExportFormat::Attestation => {
+            let retests = store
+                .list_finding_retests(None)
+                .map_err(|e| e.to_string())?;
+            let enriched = enrich_findings_with_retests(&findings, &triages, &evidence, &retests);
+            return render_laid_out(store, workspace_name, scope, format, &enriched);
+        }
     };
     let (redacted, secrets_redacted) = SecretScanner::new().redact_text_for_export(&rendered);
     Ok(RedactedExport {
@@ -620,7 +826,50 @@ pub fn render_redacted_export(
     })
 }
 
-const REPORT_EXTENSIONS: &[&str] = &["html", "md", "json", "csv", "sarif"];
+/// PDF or the attestation report of `enriched`, its fields redacted before layout.
+fn render_laid_out(
+    store: &WorkspaceStore,
+    workspace_name: &str,
+    scope: &[String],
+    format: ExportFormat,
+    enriched: &[penta_core::EnrichedFinding],
+) -> Result<RedactedExport, String> {
+    let lanes: HashMap<String, FindingLane> = store
+        .list_finding_lifecycles()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|l| (l.finding_id, l.lane))
+        .collect();
+    let (redacted, secrets_redacted) =
+        redact_enriched_findings(enriched, &ScannerRedactor(SecretScanner::new()));
+    let content = if format == ExportFormat::Pdf {
+        export_findings_pdf(workspace_name, &redacted, &lanes, now_ms())
+    } else {
+        let systems = store.tested_systems().map_err(|e| e.to_string())?;
+        let coverage = store
+            .list_coverage_entries()
+            .map_err(|e| format!("list coverage entries: {e}"))?;
+        let markdown = export_attestation_markdown(&AttestationInput {
+            workspace_name,
+            scope,
+            systems: &systems,
+            coverage: &coverage,
+            findings: &redacted,
+            lanes: &lanes,
+            generated_at_ms: now_ms(),
+        });
+        // Hosts and coverage notes are not finding fields; the whole text is redacted too.
+        SecretScanner::new().redact_text_for_export(&markdown).0
+    };
+    Ok(RedactedExport {
+        format,
+        content,
+        secrets_redacted,
+        findings_count: enriched.len(),
+    })
+}
+
+const REPORT_EXTENSIONS: &[&str] = &["html", "md", "json", "csv", "sarif", "pdf"];
 const MAX_REPORT_NAME_LEN: usize = 120;
 
 /// Validate a plain report filename inside `<workspace_dir>/reports/` to prevent path traversal.
@@ -638,7 +887,7 @@ pub fn validated_report_path(workspace_dir: &Path, file_name: &str) -> Result<Pa
         || file_name.len() > MAX_REPORT_NAME_LEN
     {
         return Err(format!(
-            "report file name '{file_name}' must be a plain name ending in .html, .md, .json, .csv, or .sarif"
+            "report file name '{file_name}' must be a plain name ending in .html, .md, .json, .csv, .sarif, or .pdf"
         ));
     }
     Ok(workspace_dir.join("reports").join(file_name))

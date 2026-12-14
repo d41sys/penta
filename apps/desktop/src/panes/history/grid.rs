@@ -6,9 +6,9 @@
 //! did. A frame that moves the selection builds the two rows that changed; the others are
 //! kept as they were, layout and shaped text included.
 //!
-//! The columns fit the pane: while the default set is shown, the least needed leave first as
-//! the pane narrows (never a half-cut column) and the URL takes what room is left. A set the
-//! person chose stays whole and scrolls sideways when it is wider than the pane.
+//! The columns fit the pane: the least needed of the default set leave first as the pane
+//! narrows (never a half-cut column) and the URL takes what room is left. A column the person
+//! turned on stays; the grid scrolls sideways when those alone are wider than the pane.
 
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -66,7 +66,7 @@ const fn c(
     }
 }
 
-pub const COLS: [Col; 17] = [
+pub const COLS: [Col; 21] = [
     c("id", "#", 72.0, TrafficSortColumn::Id, true, 12),
     c("tool", "Tool", 90.0, TrafficSortColumn::Tool, true, 7),
     c("host", "Host", 168.0, TrafficSortColumn::Host, true, 8),
@@ -119,7 +119,46 @@ pub const COLS: [Col; 17] = [
     ),
     c("color", "Color", 64.0, TrafficSortColumn::Color, false, 3),
     c("note", "Note", 160.0, TrafficSortColumn::Note, true, 3),
+    c(
+        "edited",
+        "Edited",
+        64.0,
+        TrafficSortColumn::Edited,
+        false,
+        1,
+    ),
+    c("ip", "IP", 120.0, TrafficSortColumn::RemoteIp, false, 1),
+    c(
+        "cookies",
+        "Cookies",
+        140.0,
+        TrafficSortColumn::Cookies,
+        false,
+        1,
+    ),
+    c(
+        "listener",
+        "Listener port",
+        96.0,
+        TrafficSortColumn::ListenerPort,
+        false,
+        1,
+    ),
 ];
+
+/// The names of the cookies a response sets, comma-separated (the Cookies column).
+pub fn set_cookie_names(response_headers_json: &str) -> String {
+    penta_core::HeaderList::from_json(response_headers_json)
+        .unwrap_or_default()
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, value)| {
+            let name = value.split(['=', ';']).next()?.trim();
+            (!name.is_empty()).then_some(name)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 pub const NOTE: usize = 16;
 const URL: usize = 4;
@@ -315,6 +354,13 @@ fn content(t: &Theme, row: &TrafficQueryRow, col: usize) -> Content {
             .to_string(),
         ),
         "version" => plain(r.http_version.clone()),
+        "edited" => plain(if row.edited { "yes" } else { "" }.to_string()),
+        "ip" => plain(row.remote_ip.clone()),
+        "cookies" => plain(set_cookie_names(&r.response_headers_json)),
+        "listener" => plain(
+            row.listener_port
+                .map_or_else(String::new, |p| p.to_string()),
+        ),
         "time" => plain(time_text(r.timestamp_ms)),
         "duration" => plain(duration_text(row)),
         "color" => theme::highlight_color(t, &row.color).map_or(Content::Empty, |c| {
@@ -443,12 +489,11 @@ pub struct Fit {
     stamp: u64,
 }
 
-/// The shown columns fitted to `room` px: with the default set the least needed leave until
-/// the rest fit with the URL at [`URL_MIN`] or wider (`keep` never leaves: the note being
-/// written). The URL, else the last column, takes the room left over.
+/// The shown columns fitted to `room` px: the least needed of the default set leave until the
+/// rest fit with the URL at [`URL_MIN`] or wider (`keep` and the columns turned on in Table
+/// settings never leave). The URL, else the last column, takes the room left over.
 pub fn fit(shown: &Shown, room: f32, keep: Option<usize>) -> Fit {
     let mut cols: Vec<usize> = (0..COLS.len()).filter(|&i| shown[i]).collect();
-    let chosen = *shown != COLS.each_ref().map(|c| c.default_on);
     let flex = |cols: &[usize]| {
         cols.iter()
             .position(|&i| i == URL)
@@ -467,9 +512,9 @@ pub fn fit(shown: &Shown, room: f32, keep: Option<usize>) -> Fit {
             })
             .sum()
     };
-    while !chosen && cols.len() > 1 && least(&cols) > room {
+    while cols.len() > 1 && least(&cols) > room {
         let Some(at) = (0..cols.len())
-            .filter(|&at| Some(cols[at]) != keep)
+            .filter(|&at| Some(cols[at]) != keep && COLS[cols[at]].default_on)
             .min_by_key(|&at| COLS[cols[at]].keep)
         else {
             break;
@@ -710,6 +755,15 @@ fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, page: usize) -> bool {
         return true;
     }
     match ev.key.as_str() {
+        "Delete" | "Backspace" if !m.cmd && !m.shift => {
+            let ids = app.history.chosen();
+            if ids.is_empty() {
+                act.view_unchanged();
+                return false;
+            }
+            actions::ask_delete(app, ids);
+            true
+        }
         "Space" | " " => {
             let Some(id) = at.map(|p| h.rows[p].data.record.id) else {
                 act.view_unchanged();

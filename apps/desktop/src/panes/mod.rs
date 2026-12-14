@@ -10,12 +10,14 @@ pub mod comparer;
 pub mod dashboard;
 pub mod decoder;
 pub mod dynamic_re;
+pub mod editor;
 pub mod extensions;
 pub mod findings;
 pub mod graph;
 pub mod history;
 pub mod intercept;
 pub mod intruder;
+pub mod issues;
 pub mod logger;
 pub mod match_replace;
 pub mod message;
@@ -26,7 +28,9 @@ pub mod policy_grc;
 pub mod privacy;
 pub mod protect;
 pub mod repeater;
+pub mod reverse;
 pub mod scans;
+pub mod scope;
 pub mod sequencer;
 pub mod sessions;
 pub mod settings;
@@ -77,6 +81,9 @@ pub enum Pane {
     Privacy,
     PolicyGrc,
     MatchReplace,
+    Scope,
+    Issues,
+    Reverse,
 }
 
 /// Tools that share one header: a pane of a group shows the group's title and its members as
@@ -84,24 +91,28 @@ pub enum Pane {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Group {
     Proxy,
+    Target,
 }
 
 impl Group {
     pub fn id(self) -> &'static str {
         match self {
             Group::Proxy => "proxy",
+            Group::Target => "target",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
             Group::Proxy => "Proxy",
+            Group::Target => "Target",
         }
     }
 
     pub fn icon(self) -> Icon {
         match self {
             Group::Proxy => icons::radio(),
+            Group::Target => icons::target(),
         }
     }
 
@@ -114,6 +125,7 @@ impl Group {
                 Pane::WebSockets,
                 Pane::MatchReplace,
             ],
+            Group::Target => &[Pane::SiteMap, Pane::Scope, Pane::Issues],
         }
     }
 }
@@ -121,7 +133,7 @@ impl Group {
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 33] = [
+    pub const ALL: [Pane; 36] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -155,6 +167,9 @@ impl Pane {
         Pane::Privacy,
         Pane::PolicyGrc,
         Pane::MatchReplace,
+        Pane::Scope,
+        Pane::Issues,
+        Pane::Reverse,
     ];
 
     /// Stable id: element keys (`shell-island-<id>`) and palette command ids.
@@ -193,6 +208,9 @@ impl Pane {
             Pane::BlueCrypto => "blue-crypto",
             Pane::Privacy => "privacy",
             Pane::PolicyGrc => "policy-grc",
+            Pane::Scope => "scope",
+            Pane::Issues => "issues",
+            Pane::Reverse => "reverse",
         }
     }
 
@@ -231,6 +249,9 @@ impl Pane {
             Pane::BlueCrypto => "Crypto & Blue Ops",
             Pane::Privacy => "Privacy & DSAR",
             Pane::PolicyGrc => "Policy & GRC",
+            Pane::Scope => "Scope",
+            Pane::Issues => "Issues",
+            Pane::Reverse => "Reverse Engineering",
         }
     }
 
@@ -270,6 +291,9 @@ impl Pane {
             Pane::BlueCrypto => Builtin::Shield.icon(),
             Pane::Privacy => Builtin::Lock.icon(),
             Pane::PolicyGrc => Builtin::ListChecks.icon(),
+            Pane::Scope => icons::target(),
+            Pane::Issues => Builtin::Bug.icon(),
+            Pane::Reverse => Builtin::Cube.icon(),
         }
     }
 
@@ -291,7 +315,7 @@ impl Pane {
 
     /// The pane with this [`Pane::id`].
     pub fn group(self) -> Option<Group> {
-        [Group::Proxy]
+        [Group::Proxy, Group::Target]
             .into_iter()
             .find(|g| g.members().contains(&self))
     }
@@ -394,10 +418,16 @@ pub fn subtabs(app: &App, pane: Pane) -> Vec<SubTab> {
         Pane::Repeater => repeater::subtabs(app),
         Pane::Scans => scans::subtabs(app),
         Pane::Sessions => sessions::subtabs(app),
-        Pane::SiteMap => sitemap::subtabs(app),
         Pane::Terminal => terminal::subtabs(app),
+        Pane::Reverse => reverse::subtabs(app),
         // Members of a group: the group's members are their header's tabs.
-        Pane::History | Pane::Intercept | Pane::WebSockets | Pane::MatchReplace => Vec::new(),
+        Pane::History
+        | Pane::Intercept
+        | Pane::WebSockets
+        | Pane::MatchReplace
+        | Pane::SiteMap
+        | Pane::Scope
+        | Pane::Issues => Vec::new(),
     }
 }
 
@@ -439,6 +469,9 @@ pub fn header_actions(app: &App, cx: &Cx, pane: Pane) -> Vec<El<App>> {
         Pane::BlueCrypto => blue_crypto::header_actions(app, cx),
         Pane::Privacy => privacy::header_actions(app, cx),
         Pane::PolicyGrc => policy_grc::header_actions(app, cx),
+        Pane::Scope => scope::header_actions(app, cx),
+        Pane::Issues => issues::header_actions(app, cx),
+        Pane::Reverse => reverse::header_actions(app, cx),
     }
 }
 
@@ -478,9 +511,15 @@ pub fn select_subtab(app: &mut App, act: &mut Act, pane: Pane, index: usize) {
         Pane::Repeater => repeater::select_section(app, index),
         Pane::Scans => scans::select_section(app, index),
         Pane::Sessions => sessions::select_section(app, index),
-        Pane::SiteMap => sitemap::select_section(app, index),
         Pane::Terminal => terminal::select_section(app, index),
-        Pane::History | Pane::Intercept | Pane::WebSockets | Pane::MatchReplace => {}
+        Pane::Reverse => reverse::select_section(app, index),
+        Pane::History
+        | Pane::Intercept
+        | Pane::WebSockets
+        | Pane::MatchReplace
+        | Pane::SiteMap
+        | Pane::Scope
+        | Pane::Issues => {}
     }
 }
 
@@ -520,6 +559,9 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::BlueCrypto => blue_crypto::view(app, cx),
         Pane::Privacy => privacy::view(app, cx),
         Pane::PolicyGrc => policy_grc::view(app, cx),
+        Pane::Scope => scope::view(app, cx),
+        Pane::Issues => issues::view(app, cx),
+        Pane::Reverse => reverse::view(app, cx),
     }
 }
 
@@ -559,6 +601,9 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::BlueCrypto => blue_crypto::opened(app, act),
         Pane::Privacy => privacy::opened(app, act),
         Pane::PolicyGrc => policy_grc::opened(app, act),
+        Pane::Scope => scope::opened(app, act),
+        Pane::Issues => issues::opened(app, act),
+        Pane::Reverse => reverse::opened(app, act),
     }
 }
 
@@ -574,7 +619,8 @@ pub fn on_event(app: &mut App, act: &mut Act, ev: &WorkspaceEvent) {
     dashboard::on_event(app, act, ev);
     findings::on_event(app, act, ev);
     agent::on_event(app, act, ev);
-    settings::on_event(app, act, ev);
+    scope::on_event(app, act, ev);
+    issues::on_event(app, act, ev);
 }
 
 /// The event bus dropped events before the UI read them: what the panes keep live from it is
@@ -586,7 +632,8 @@ pub fn on_lag(app: &mut App) {
     intercept::refresh(app);
     findings::on_lag(app);
     dashboard::on_lag(app);
-    settings::on_lag(app);
+    scope::on_lag(app);
+    issues::on_lag(app);
 }
 
 /// A file panel answered; its tag starts with the key prefix of the pane that asked.
@@ -595,5 +642,7 @@ pub fn on_file_choice(app: &mut App, act: &mut Act, choice: &FileChoice) {
         settings::on_file_choice(app, act, choice);
     } else if choice.tag.starts_with("protect-") {
         protect::on_file_choice(app, act, choice);
+    } else if choice.tag.starts_with("reverse-") {
+        reverse::on_file_choice(app, act, choice);
     }
 }

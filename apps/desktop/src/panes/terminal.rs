@@ -1301,19 +1301,22 @@ fn prompt_line(cx: &Cx, tab: &TerminalTab, raw: bool) -> El<App> {
                 _ => false,
             }
         });
+    // A program that has printed nothing on its line has no prompt: an empty one would still
+    // push the field in by the gap.
+    let prompt = (!prompt.trim().is_empty()).then(|| {
+        mono_line(t, prompt.clone(), t.colors.accent)
+            .weight(ui::tokens::SEMIBOLD)
+            .max_lines(1)
+            .tooltip(prompt)
+            .min_w(0.0)
+            .shrink(1.0)
+    });
     row()
         .key("terminal-prompt-bar")
         .w_full()
         .gap(space::SM)
         .align(Align::Center)
-        .child(
-            mono_line(t, prompt.clone(), t.colors.accent)
-                .weight(ui::tokens::SEMIBOLD)
-                .max_lines(1)
-                .tooltip(prompt)
-                .min_w(0.0)
-                .shrink(1.0),
-        )
+        .children(prompt)
         .child(field)
 }
 

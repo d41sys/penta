@@ -1,0 +1,67 @@
+# Target over a fresh workspace: the palette opens it, the island header holds its three
+# members, each opens in the same island, and Scope's tester names what decided a URL.
+size 1280 800
+a11y on
+settle
+key k cmd
+tick 100
+settle
+type Site map
+tick 100
+key Enter
+tick 200
+settle
+
+# The header's sub-tabs are the group's members, Site map open.
+expect sitemap-pane w > 400
+expect shell-island-target-tabs:0 label = Site Map
+expect shell-island-target-tabs:1 label = Scope
+expect shell-island-target-tabs:2 label = Issues
+expect-a11y shell-island-target-tabs:0 states contains selected
+
+# Each member opens in place of the last, under the same tabs.
+press shell-island-target-tabs:2
+tick 200
+settle
+expect issues-pane w > 400
+expect-missing sitemap-pane
+expect-a11y shell-island-target-tabs:2 states contains selected
+press shell-island-target-tabs:1
+tick 200
+settle
+expect scope-pane w > 400
+expect-missing issues-pane
+expect-a11y shell-island-target-tabs:1 states contains selected
+
+# The tester reads the draft: an allowed host is in scope, a denied one is not.
+focus scope-allow:input
+type api.example
+focus scope-deny:input
+type ads.example
+tick 100
+settle
+expect scope-dirty w > 10
+focus scope-test-url:input
+type https://api.example/v1/users
+tick 100
+settle
+expect scope-test-reason text = Allowed host api.example.
+focus scope-test-url:input
+select-all
+type https://ads.example/banner
+tick 100
+settle
+expect scope-test-reason text = Denied host ads.example.
+focus scope-test-url:input
+select-all
+type https://elsewhere.example/
+tick 100
+settle
+expect scope-test-reason text = No allowed host or include rule matches it.
+
+# Back to Site map: the island keeps the group.
+press shell-island-target-tabs:0
+tick 200
+settle
+expect sitemap-pane w > 400
+expect-missing scope-pane

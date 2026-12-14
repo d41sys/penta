@@ -141,7 +141,7 @@ expect history-response-t2 text = 00000020  65 3a 20 69 6d 61 67 65  2f 70 6e 67
 
 
 # A row's menu acts on that row (#43, the sixth row): one scope item that flips once the
-# host is added, Copy URL, Highlight, Annotate › a note, Copy as › Python.
+# host is added, Copy › URL, Highlight, Annotate › a note, Copy › Python.
 expect history-grid:r43 y = 323
 secondary-press-at 600 339
 tick 100
@@ -162,7 +162,10 @@ secondary-press-at 600 339
 tick 100
 settle
 expect history-menu:menu:2 label = Add host to scope
-press history-menu:menu:10
+expect history-menu:menu:9 label = Copy
+hover history-menu:menu:9
+tick 600
+press history-menu:menu:9:sub:0
 tick 100
 settle
 expect-clipboard https://shop.example:443/rest/basket/36
@@ -190,9 +193,9 @@ expect history-r43-note text = csrf token
 secondary-press-at 600 339
 tick 100
 settle
-hover history-menu:menu:11
+hover history-menu:menu:9
 tick 600
-press history-menu:menu:11:sub:1
+press history-menu:menu:9:sub:2
 tick 100
 settle
 expect-clipboard import requests\n\nurl = "https://shop.example:443/rest/basket/36"\nheaders = {\n    "User-Agent": "Mozilla/5.0 (Macintosh)",\n    "Accept": "*/*",\n}\nresp = requests.request("GET", url, headers=headers, timeout=15)\nprint(resp.status_code, resp.text)\n
@@ -328,7 +331,7 @@ tick 100
 settle
 expect history-count text = 37 exchanges
 
-# Send to › Generate CSRF PoC reveals the PoC tool with the row's request loaded.
+# Engagement tools › Generate CSRF PoC reveals the PoC tool with the row's request loaded.
 key Escape
 tick 100
 settle
@@ -339,8 +342,8 @@ tick 100
 settle
 hover history-menu:menu:5
 tick 600
-expect history-menu:menu:5:sub:6 label = Generate CSRF PoC
-press history-menu:menu:5:sub:6
+expect history-menu:menu:5:sub:3 label = Generate CSRF PoC
+press history-menu:menu:5:sub:3
 tick 300
 settle
 expect shell-island-poc w > 300

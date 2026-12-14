@@ -262,6 +262,7 @@ impl WizardState {
                 Vec::new()
             },
             requests: Vec::new(),
+            response: None,
             crawl,
             audit,
             use_oast: self.use_oast,

@@ -25,9 +25,9 @@ use crate::backend::workspace_catalog::{WorkspaceCatalog, desktop_config_path};
 use crate::host::Host;
 use crate::panes::{
     Pane, agent, authz, bench, blue_crypto, code_review, collaborator, comparer, dashboard,
-    decoder, dynamic_re, extensions, findings, graph, history, intercept, intruder, logger,
-    match_replace, notes, organizer, poc, policy_grc, privacy, protect, repeater, scans, sequencer,
-    sessions, settings, sitemap, terminal, tools, websockets, workflows,
+    decoder, dynamic_re, extensions, findings, graph, history, intercept, intruder, issues, logger,
+    match_replace, notes, organizer, poc, policy_grc, privacy, protect, repeater, reverse, scans,
+    scope, sequencer, sessions, settings, sitemap, terminal, tools, websockets, workflows,
 };
 use crate::shell::appearance::Appearance;
 
@@ -35,6 +35,8 @@ pub struct App {
     /// `None` only when the workspace failed to open (`open_error` says why).
     pub host: Option<Arc<Host>>,
     pub open_error: Option<String>,
+    /// Set once [`App::shutdown_for_exit`] ran, so closing then quitting waits only once.
+    exited: bool,
     /// Set in setup; background tasks change state through it.
     pub ui: Option<Proxy<App>>,
     /// Tabs, splits, the top bar's popovers, the notifications and the appearance.
@@ -51,12 +53,17 @@ pub struct App {
     pub sitemap: sitemap::State,
     pub websockets: websockets::State,
     pub match_replace: match_replace::State,
+    pub target_scope: scope::State,
+    pub issues: issues::State,
+    pub reverse: reverse::State,
     pub intruder: intruder::State,
     pub decoder: decoder::State,
     pub comparer: comparer::State,
     pub sequencer: sequencer::State,
     pub logger: logger::State,
     pub organizer: organizer::State,
+    /// The message menu's results dialog (Find comments, scripts, references).
+    pub message: panes::message::State,
     pub sessions: sessions::State,
     pub authz: authz::State,
     pub collaborator: collaborator::State,
@@ -114,6 +121,7 @@ impl App {
         App {
             host,
             open_error,
+            exited: false,
             ui: None,
             shell,
             palette: CommandModel::new(),
@@ -126,12 +134,16 @@ impl App {
             sitemap: sitemap::State::default(),
             websockets: websockets::State::default(),
             match_replace: match_replace::State::default(),
+            target_scope: scope::State::default(),
+            issues: issues::State::default(),
+            reverse: reverse::State::default(),
             intruder: intruder::State::default(),
             decoder: decoder::State::default(),
             comparer: comparer::State::default(),
             sequencer: sequencer::State::default(),
             logger: logger::State::default(),
             organizer: organizer::State::default(),
+            message: panes::message::State::default(),
             sessions: sessions::State::default(),
             authz: authz::State::default(),
             collaborator: collaborator::State::default(),
@@ -260,7 +272,24 @@ impl App {
     /// Switch the active workspace in-process: cleanly shut down services on the old host,
     /// open `folder`, record it in `~/.penta/desktop.json`, reset pane states, re-subscribe
     /// the event bus bridge, resume the REST API if enabled, and refresh visible panes.
+    /// Flush pending Repeater edits, stop the plugin jobs (waiting for their teardown) and
+    /// shut the workspace's services down, before the app exits.
+    pub fn shutdown_for_exit(&mut self) {
+        if std::mem::replace(&mut self.exited, true) {
+            return;
+        }
+        panes::repeater::flush_and_wait(self);
+        panes::extensions::stop_running_jobs(&self.extensions);
+        if let Some(old_host) = self.host.take() {
+            agent::shutdown(&mut self.agent, &old_host);
+            shutdown_host_services(old_host);
+        }
+    }
+
     pub fn switch_workspace(&mut self, act: &mut Act, folder: PathBuf) {
+        if !panes::extensions::confirm_switch(self, act, &folder) {
+            return;
+        }
         panes::repeater::flush_and_wait(self);
         let new_host = match Host::open(&folder) {
             Ok(host) => Arc::new(host),
@@ -276,9 +305,19 @@ impl App {
             }
         };
 
+        let abandoned = panes::extensions::stop_running_jobs(&self.extensions);
         if let Some(old_host) = self.host.take() {
             agent::shutdown(&mut self.agent, &old_host);
             shutdown_host_services(old_host);
+        }
+        if !abandoned.is_empty() {
+            self.toast(
+                Tone::Warning,
+                format!(
+                    "Still stopping, left behind: {}. Leftover containers are removed when Penta next starts.",
+                    abandoned.join(", ")
+                ),
+            );
         }
 
         let canonical_folder = new_host
@@ -359,12 +398,16 @@ impl App {
         self.sitemap = sitemap::State::default();
         self.websockets = websockets::State::default();
         self.match_replace = match_replace::State::default();
+        self.target_scope = scope::State::default();
+        self.issues = issues::State::default();
+        self.reverse = reverse::State::default();
         self.intruder = intruder::State::default();
         self.decoder = decoder::State::default();
         self.comparer = comparer::State::default();
         self.sequencer = sequencer::State::default();
         self.logger = logger::State::default();
         self.organizer = organizer::State::default();
+        self.message = panes::message::State::default();
         self.sessions = sessions::State::default();
         self.authz = authz::State::default();
         self.collaborator = collaborator::State::default();
@@ -475,6 +518,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
     let popups: Vec<El<App>> = shell::workspace_gate(app, cx)
         .into_iter()
         .chain(settings::overlay(app, cx))
+        .chain(panes::message::overlay(app, cx))
         .chain(shell::palette(app, cx))
         .collect();
     let toasts = toast_stack(app, cx);
@@ -683,20 +727,22 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     });
     // Flush pending Repeater edits and cleanly shut down background services (proxy, lab, PTY,
     // ACP agents, REST API) before the window exits.
-    rt.on_close_request(|app: &mut App, _| {
-        panes::repeater::flush_and_wait(app);
-        if let Some(old_host) = app.host.take() {
-            agent::shutdown(&mut app.agent, &old_host);
-            shutdown_host_services(old_host);
+    // With plugin jobs running, the operator is asked first (the jobs are stopped, waiting
+    // for their teardown, only after they agree); a system logout or shutdown is not asked.
+    rt.on_close_request(|app: &mut App, act| {
+        if !panes::extensions::confirm_exit(app, act, false) {
+            return false;
         }
+        app.shutdown_for_exit();
         true
     });
-    rt.on_quit(|app: &mut App, _, _| {
-        panes::repeater::flush_and_wait(app);
-        if let Some(old_host) = app.host.take() {
-            agent::shutdown(&mut app.agent, &old_host);
-            shutdown_host_services(old_host);
+    rt.on_quit(|app: &mut App, act, reason| {
+        if matches!(reason, weft::QuitReason::User)
+            && !panes::extensions::confirm_exit(app, act, true)
+        {
+            return false;
         }
+        app.shutdown_for_exit();
         true
     });
     let ui = rt.proxy();

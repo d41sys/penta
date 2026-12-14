@@ -1517,15 +1517,19 @@ async fn execute_agent_tool(
                             verification_note: "Verified by deterministic PoC replay.".to_string(),
                             updated_at_ms: now_ms(),
                         });
+                        // Pinned from writing the evidence until the row names it.
+                        let pin = penta_core::blobs::pin();
                         let _ = store.record_poc_replay(&PocReplayRecord {
                             id: 0,
                             finding_id,
                             timestamp_ms: now_ms(),
                             passed: true,
                             exit_code: 0,
-                            evidence_blob_hash: blobs
-                                .and_then(|b| b.put(outcome.evidence_excerpt.as_bytes()).ok()),
+                            evidence_blob_hash: blobs.and_then(|b| {
+                                b.put(outcome.evidence_excerpt.as_bytes(), &pin).ok()
+                            }),
                         });
+                        drop(pin);
                         bus.publish(Actor::Agent, EventKind::FindingVerified, &title);
                         (
                             format!(

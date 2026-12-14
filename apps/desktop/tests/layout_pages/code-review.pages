@@ -8,7 +8,7 @@ settle
 == repo-opened
 focus code-review-repo-path:input
 key a cmd
-type /Users/d41sy/.cargo/bin/git/checkouts/weft-45d62052f90b3cb8/e8e15ba/kit
+type {fixtures}/review-repo
 press code-review-open-repo
 tick 500
 settle

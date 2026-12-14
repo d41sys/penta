@@ -9,6 +9,10 @@ use penta_proxy::{ExtractRule, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS};
 use weft::kit::{Checkbox, MenuOption};
 use weft::{Builtin, Cx, El, col, el, row};
 
+use penta_proxy::payloads::MAX_ITERATOR_POSITIONS;
+use weft::kit::Tone;
+
+use super::sets::{EditablePayloadSet, EditablePosition, EditableRule, KINDS, PayloadKind, RULES};
 use super::{attack_items, parse_throttle_list, plan_summary, recompute_preview};
 use crate::App;
 use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, space, text_w};
@@ -51,6 +55,70 @@ fn edit_active(app: &mut App, f: impl FnOnce(&mut String)) {
         f(&mut set.items_text);
     }
     recompute_preview(app);
+}
+
+/// Change the payload set being edited, then the preview.
+fn edit_set(app: &mut App, f: impl FnOnce(&mut EditablePayloadSet)) {
+    let at = active_set(app);
+    if let Some(set) = app.intruder.payload_sets.get_mut(at) {
+        f(set);
+    }
+    recompute_preview(app);
+}
+
+/// Replace the set's list with a workspace file's lines, read through `WorkspaceRoot`.
+fn load_file(app: &mut App) {
+    let rel = app.intruder.file_path.trim().to_string();
+    if rel.is_empty() || app.intruder.loading_file {
+        return;
+    }
+    let Some(dir) = app.host.as_ref().map(|h| h.workspace_dir.clone()) else {
+        return;
+    };
+    let at = active_set(app);
+    app.intruder.loading_file = true;
+    let path = rel.clone();
+    let read = async move {
+        tokio::task::spawn_blocking(move || {
+            crate::panes::notes::read_confined_workspace_file(&dir, &path)
+        })
+        .await
+    };
+    app.spawn(read, move |app, _, result| {
+        app.intruder.loading_file = false;
+        match result.map_err(|e| e.to_string()).and_then(|r| r) {
+            Ok(Some(text)) => {
+                if fill_from_file(&mut app.intruder, at, &text) {
+                    app.intruder.file_path.clear();
+                    recompute_preview(app);
+                } else {
+                    app.toast(
+                        Tone::Warning,
+                        format!("'{rel}' was not loaded: another payload set is open now."),
+                    );
+                }
+            }
+            Ok(None) => app.toast(Tone::Danger, format!("No file '{rel}' in this workspace.")),
+            Err(e) => app.toast(Tone::Danger, format!("Could not read '{rel}': {e}")),
+        }
+    });
+}
+
+/// Put `text`'s lines in set `at`, the set open when the read started, if it is still the one
+/// open; `false` drops them.
+fn fill_from_file(state: &mut super::State, at: usize, text: &str) -> bool {
+    let open = state
+        .active_set
+        .min(state.payload_sets.len().saturating_sub(1));
+    let Some(set) = state.payload_sets.get_mut(at).filter(|_| open == at) else {
+        return false;
+    };
+    set.items_text = text
+        .lines()
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    true
 }
 
 fn load_preset(app: &mut App, append: bool) {
@@ -206,6 +274,35 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .on_choose(|app: &mut App, i| app.intruder.selected_preset = i)
         .max_w(TEXT_W)
         .build(cx);
+    let set = s.payload_sets.get(active);
+    let kind = set.map_or(PayloadKind::List, |x| x.kind);
+    let listed = matches!(kind, PayloadKind::List | PayloadKind::Usernames);
+    let type_select = ui::select("intruder-payload-type", "Payload type")
+        .options(
+            KINDS
+                .iter()
+                .map(|(_, l)| (*l).to_string())
+                .collect::<Vec<_>>(),
+        )
+        .selected(KINDS.iter().position(|(k, _)| *k == kind))
+        .open(s.type_open)
+        .on_open(|app: &mut App, open| app.intruder.type_open = open)
+        .on_choose(|app: &mut App, i| {
+            app.intruder.type_open = false;
+            if let Some(&(k, _)) = KINDS.get(i) {
+                edit_set(app, |set| set.kind = k);
+            }
+        })
+        .max_w(TEXT_W)
+        .build(cx);
+    let type_row = form::row(
+        cx,
+        "intruder-payload-type-row",
+        size,
+        "Payload type",
+        kind_help(kind),
+        type_select,
+    );
     let set_hint = if set_count == 1 {
         "Set 1 feeds every §position§ in this attack mode."
     } else {
@@ -216,44 +313,103 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         "intruder-payload-source",
         "Payload set",
         Some(set_hint),
-        [form::row(
-            cx,
-            "intruder-preset-row",
-            size,
-            "Built-in list",
-            "Replace the set with a preset, or add it after the payloads already there.",
-            ui::controls(
+        std::iter::once(type_row).chain(listed.then(|| {
+            form::row(
                 cx,
-                [
-                    preset_select,
-                    ui::button(cx, "intruder-preset-load", "Load", Kind::Quiet)
-                        .disabled(s.presets.is_empty())
-                        .on_press(|app: &mut App, _| load_preset(app, false))
-                        .build(cx),
-                    ui::button(cx, "intruder-preset-append", "Append", Kind::Ghost)
-                        .disabled(s.presets.is_empty())
-                        .on_press(|app: &mut App, _| load_preset(app, true))
-                        .build(cx),
-                ],
-            ),
-        )],
+                "intruder-preset-row",
+                size,
+                "Built-in list",
+                "Replace the set with a preset, or add it after the payloads already there.",
+                ui::controls(
+                    cx,
+                    [
+                        preset_select,
+                        ui::button(cx, "intruder-preset-load", "Load", Kind::Quiet)
+                            .disabled(s.presets.is_empty())
+                            .on_press(|app: &mut App, _| load_preset(app, false))
+                            .build(cx),
+                        ui::button(cx, "intruder-preset-append", "Append", Kind::Ghost)
+                            .disabled(s.presets.is_empty())
+                            .on_press(|app: &mut App, _| load_preset(app, true))
+                            .build(cx),
+                    ],
+                ),
+            )
+        })),
     );
 
-    let set = s.payload_sets.get(active);
     let items_text = set.map_or_else(String::new, |x| x.items_text.clone());
     let count = set.map_or(0, |x| x.parsed_items().len());
     let url_encode = set.map_or_else(String::new, |x| x.url_encode_chars.clone());
+    let (list_label, list_help) = if kind == PayloadKind::Usernames {
+        (
+            format!("{count} name{}", if count == 1 { "" } else { "s" }),
+            "One person per line, as a full name or an email address; each gives its likely user names.",
+        )
+    } else {
+        (
+            format!("{count} payload{}", if count == 1 { "" } else { "s" }),
+            "One per line. Paste a list straight into the field.",
+        )
+    };
+    let file_row = form::row(
+        cx,
+        "intruder-payload-file-row",
+        size,
+        "Load from workspace file",
+        "Replaces the list with the file's lines. The path is inside the workspace folder.",
+        ui::controls(
+            cx,
+            [
+                ui::field(
+                    cx,
+                    "intruder-payload-file",
+                    "Workspace file path",
+                    s.file_path.clone(),
+                )
+                .placeholder("wordlists/users.txt")
+                .disabled(app.host.is_none())
+                .on_change(|app: &mut App, _, v| app.intruder.file_path = v)
+                .on_submit(|app: &mut App, _| load_file(app))
+                .build(cx)
+                .w(TEXT_W - tk.gap - super::control_w(t, "Load", false)),
+                ui::button(cx, "intruder-payload-file-load", "Load", Kind::Quiet)
+                    .loading(s.loading_file)
+                    .disabled(s.file_path.trim().is_empty() || app.host.is_none())
+                    .on_press(|app: &mut App, _| load_file(app))
+                    .build(cx),
+            ],
+        ),
+    );
+    let keep_domain = set.is_some_and(|x| x.keep_domain);
+    let domain_row = (kind == PayloadKind::Usernames).then(|| {
+        form::row(
+            cx,
+            "intruder-usernames-domain-row",
+            size,
+            "Keep the domain",
+            "Adds each address's domain after its user names, as in jane.doe@example.com.",
+            Checkbox::new("intruder-usernames-domain", "Keep the domain")
+                .state(keep_domain)
+                .on_change(|app: &mut App, _, _| edit_set(app, |s| s.keep_domain = !s.keep_domain))
+                .build(cx),
+        )
+    });
     let list = form::section(
         cx,
         "intruder-payload-list-section",
-        "Payloads",
+        if kind == PayloadKind::Usernames {
+            "Names"
+        } else {
+            "Payloads"
+        },
         None,
         [
             form::stacked(
                 cx,
                 "intruder-payload-list-row",
-                &format!("{count} payload{}", if count == 1 { "" } else { "s" }),
-                "One per line. Paste a list straight into the field.",
+                &list_label,
+                list_help,
                 ui::text_area(
                     format!("intruder-payload-list-{active}"),
                     "Payload list",
@@ -318,15 +474,43 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                     ],
                 ),
             ),
-        ],
+            file_row,
+        ]
+        .into_iter()
+        .chain(domain_row),
     );
+    let generator = match (kind, set) {
+        (PayloadKind::List | PayloadKind::Usernames, _) | (_, None) => list,
+        (PayloadKind::RecursiveGrep, Some(set)) => grep_section(cx, size, set),
+        (PayloadKind::CopyOther, Some(set)) => copy_section(app, cx, size, set, set_count),
+        (PayloadKind::CustomIterator, Some(set)) => iterator_section(cx, size, set),
+        (PayloadKind::EcbBlockShuffler, Some(set)) => ecb_section(cx, size, set),
+    };
 
+    let rules = set.map_or(&[][..], |x| &x.rules[..]);
     let processing = form::section(
         cx,
         "intruder-payload-processing",
         "Payload processing",
-        None,
-        [form::row(
+        Some("Rules run in order on every payload, then the characters below are URL-encoded."),
+        rules
+            .iter()
+            .enumerate()
+            .map(|(i, r)| rule_row(app, cx, i, r, rules.len()))
+            .chain([form::row(
+                cx,
+                "intruder-rule-add-row",
+                size,
+                "Add a rule",
+                "Such as a hash, an encoding, or the raw payload before or after the processed one.",
+                ui::button(cx, "intruder-rule-add", "Add rule", Kind::Quiet)
+                    .icon(Builtin::Plus)
+                    .on_press(|app: &mut App, _| {
+                        edit_set(app, |s| s.rules.push(EditableRule::new(RULES[0].0)));
+                    })
+                    .build(cx),
+            )])
+            .chain([form::row(
             cx,
             "intruder-urlencode-row",
             size,
@@ -347,15 +531,434 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             })
             .build(cx)
             .w(TEXT_W),
-        )],
+        )]),
     );
 
     page(
         cx,
         "intruder-payloads",
         toolbar,
-        vec![source, list, processing],
+        vec![source, generator, processing],
     )
+}
+
+fn kind_help(kind: PayloadKind) -> &'static str {
+    match kind {
+        PayloadKind::List => "Payloads typed, pasted, loaded from a file or a built-in list.",
+        PayloadKind::Usernames => "Likely user names made from people's names and addresses.",
+        PayloadKind::RecursiveGrep => {
+            "Each payload is cut from the previous response; requests go one at a time."
+        }
+        PayloadKind::CopyOther => "The payload another set gives the same request.",
+        PayloadKind::CustomIterator => "Every combination of one item from each position.",
+        PayloadKind::EcbBlockShuffler => "A value's cipher blocks swapped or reordered.",
+    }
+}
+
+/// A text field for a settings row, editing one of the set's strings.
+fn set_field(
+    cx: &Cx,
+    key: &str,
+    label: &str,
+    value: &str,
+    placeholder: &str,
+    set: impl Fn(&mut EditablePayloadSet, String) + 'static,
+) -> El<App> {
+    ui::field(cx, key, label, value.to_string())
+        .placeholder(placeholder)
+        .on_change(move |app: &mut App, _, v| edit_set(app, |s| set(s, v)))
+        .build(cx)
+        .w(TEXT_W)
+}
+
+fn grep_section(cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<App> {
+    let g = &set.grep;
+    let row = |key: &str, label: &str, help: &str, control: El<App>| {
+        form::row(cx, key, size, label, help, control)
+    };
+    form::section(
+        cx,
+        "intruder-grep-source",
+        "Recursive grep",
+        Some("Works in Sniper with one position, Battering ram and Pitchfork."),
+        [
+            row(
+                "intruder-grep-initial-row",
+                "First payload",
+                "Sent in the first request.",
+                set_field(
+                    cx,
+                    "intruder-grep-initial",
+                    "First payload",
+                    &g.initial,
+                    "guest",
+                    |s, v| {
+                        s.grep.initial = v;
+                    },
+                ),
+            ),
+            row(
+                "intruder-grep-after-row",
+                "Take the text after",
+                "The next payload starts after this text in the response.",
+                set_field(
+                    cx,
+                    "intruder-grep-after",
+                    "Take the text after",
+                    &g.start_after,
+                    "token=",
+                    |s, v| {
+                        s.grep.start_after = v;
+                    },
+                ),
+            ),
+            row(
+                "intruder-grep-end-row",
+                "Up to",
+                "Empty takes the rest of the line.",
+                set_field(cx, "intruder-grep-end", "Up to", &g.end_at, "&", |s, v| {
+                    s.grep.end_at = v
+                }),
+            ),
+            row(
+                "intruder-grep-regex-row",
+                "Or a regular expression",
+                "Its first group is the next payload; used in place of the two fields above.",
+                set_field(
+                    cx,
+                    "intruder-grep-regex",
+                    "Regular expression",
+                    &g.regex,
+                    "next=(\\w+)",
+                    |s, v| {
+                        s.grep.regex = v;
+                    },
+                ),
+            ),
+            row(
+                "intruder-grep-options-row",
+                "Options",
+                "",
+                ui::controls(
+                    cx,
+                    [
+                        Checkbox::new("intruder-grep-stop", "Stop on a repeated payload")
+                            .state(g.stop_on_duplicate)
+                            .on_change(|app: &mut App, _, _| {
+                                edit_set(app, |s| {
+                                    s.grep.stop_on_duplicate = !s.grep.stop_on_duplicate
+                                });
+                            })
+                            .build(cx),
+                        Checkbox::new("intruder-grep-body", "Body only")
+                            .state(g.exclude_headers)
+                            .on_change(|app: &mut App, _, _| {
+                                edit_set(app, |s| s.grep.exclude_headers = !s.grep.exclude_headers);
+                            })
+                            .build(cx),
+                    ],
+                ),
+            ),
+        ],
+    )
+}
+
+fn copy_section(
+    app: &App,
+    cx: &Cx,
+    size: Size,
+    set: &EditablePayloadSet,
+    set_count: usize,
+) -> El<App> {
+    let select = ui::select("intruder-copy-from", "Copy from")
+        .options(
+            (1..=set_count.max(1))
+                .map(|n| format!("Set {n}"))
+                .collect::<Vec<_>>(),
+        )
+        .selected(Some(set.copy_from))
+        .open(app.intruder.copy_open)
+        .on_open(|app: &mut App, open| app.intruder.copy_open = open)
+        .on_choose(|app: &mut App, i| {
+            app.intruder.copy_open = false;
+            edit_set(app, |s| s.copy_from = i);
+        })
+        .max_w(TEXT_W)
+        .build(cx);
+    form::section(
+        cx,
+        "intruder-copy-source",
+        "Copy other payload",
+        Some("Needs Pitchfork or Cluster bomb, and a set other than this one."),
+        [form::row(
+            cx,
+            "intruder-copy-from-row",
+            size,
+            "Copy from",
+            "Each request gets that set's payload, put through this set's processing.",
+            select,
+        )],
+    )
+}
+
+fn iterator_section(cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let last = set.iterator.len();
+    let rows = set.iterator.iter().enumerate().map(|(i, p)| {
+        let EditablePosition {
+            items_text,
+            separator,
+        } = p;
+        let remove = ui::icon_button(
+            cx,
+            &format!("intruder-iterator-remove-{i}"),
+            "Remove position",
+            Builtin::Close,
+        )
+        .disabled(last <= 1)
+        .on_press(move |app: &mut App, _| {
+            edit_set(app, |s| {
+                if i < s.iterator.len() && s.iterator.len() > 1 {
+                    s.iterator.remove(i);
+                }
+            });
+        })
+        .build(cx)
+        .tooltip("Remove position");
+        form::stacked(
+            cx,
+            &format!("intruder-iterator-{i}-row"),
+            &format!("Position {}", i + 1),
+            "One item per line, then the separator put after each.",
+            col()
+                .w_full()
+                .gap(tk.gap)
+                .child(
+                    ui::text_area(
+                        format!("intruder-iterator-{i}"),
+                        "Position items",
+                        items_text.clone(),
+                    )
+                    .mono()
+                    .height(tk.control_h * 3.0)
+                    .on_change(move |app: &mut App, _, v| {
+                        edit_set(app, |s| {
+                            if let Some(p) = s.iterator.get_mut(i) {
+                                p.items_text = v;
+                            }
+                        });
+                    })
+                    .build(cx),
+                )
+                .child(ui::controls(
+                    cx,
+                    [
+                        ui::field(
+                            cx,
+                            &format!("intruder-iterator-sep-{i}"),
+                            "Separator",
+                            separator.clone(),
+                        )
+                        .placeholder("Separator")
+                        .on_change(move |app: &mut App, _, v| {
+                            edit_set(app, |s| {
+                                if let Some(p) = s.iterator.get_mut(i) {
+                                    p.separator = v;
+                                }
+                            });
+                        })
+                        .build(cx)
+                        .w(NUMBER_W),
+                        remove,
+                    ],
+                )),
+        )
+    });
+    let add = form::row(
+        cx,
+        "intruder-iterator-add-row",
+        size,
+        "Add a position",
+        format!("Up to {MAX_ITERATOR_POSITIONS}; the last position changes fastest."),
+        ui::button(cx, "intruder-iterator-add", "Add position", Kind::Quiet)
+            .icon(Builtin::Plus)
+            .disabled(last >= MAX_ITERATOR_POSITIONS)
+            .on_press(|app: &mut App, _| edit_set(app, EditablePayloadSet::add_position))
+            .build(cx),
+    );
+    form::section(
+        cx,
+        "intruder-iterator-source",
+        "Custom iterator",
+        None,
+        rows.chain([add]).collect::<Vec<_>>(),
+    )
+}
+
+fn ecb_section(cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<App> {
+    form::section(
+        cx,
+        "intruder-ecb-source",
+        "ECB block shuffler",
+        Some("Swaps every pair of blocks, or tries every ordering of up to 8 blocks."),
+        [
+            form::row(
+                cx,
+                "intruder-ecb-value-row",
+                size,
+                "Value",
+                "Empty takes the value the position holds in the request.",
+                set_field(
+                    cx,
+                    "intruder-ecb-value",
+                    "Value",
+                    &set.ecb_value,
+                    "The position's value",
+                    |s, v| {
+                        s.ecb_value = v;
+                    },
+                ),
+            ),
+            form::row(
+                cx,
+                "intruder-ecb-block-row",
+                size,
+                "Block size",
+                "Bytes per block: 8 for DES, 16 for AES.",
+                ui::field(
+                    cx,
+                    "intruder-ecb-block",
+                    "Block size",
+                    set.ecb_block.clone(),
+                )
+                .on_change(|app: &mut App, _, v| edit_set(app, |s| s.ecb_block = v))
+                .build(cx)
+                .w(NUMBER_W),
+            ),
+            form::row(
+                cx,
+                "intruder-ecb-options-row",
+                size,
+                "Options",
+                "",
+                ui::controls(
+                    cx,
+                    [
+                        Checkbox::new("intruder-ecb-hex", "Value is hex")
+                            .state(set.ecb_hex)
+                            .on_change(|app: &mut App, _, _| {
+                                edit_set(app, |s| s.ecb_hex = !s.ecb_hex)
+                            })
+                            .build(cx),
+                        Checkbox::new("intruder-ecb-every", "Every ordering")
+                            .state(set.ecb_every_order)
+                            .on_change(|app: &mut App, _, _| {
+                                edit_set(app, |s| s.ecb_every_order = !s.ecb_every_order);
+                            })
+                            .build(cx),
+                    ],
+                ),
+            ),
+        ],
+    )
+}
+
+/// A processing rule's row: its kind, its fields, and buttons to move or remove it.
+fn rule_row(app: &App, cx: &Cx, i: usize, rule: &EditableRule, count: usize) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let kind = ui::select(&format!("intruder-rule-kind-{i}"), "Rule")
+        .options(
+            RULES
+                .iter()
+                .map(|(_, l)| (*l).to_string())
+                .collect::<Vec<_>>(),
+        )
+        .selected(Some(rule.kind.index()))
+        .open(app.intruder.rule_open == Some(i))
+        .on_open(move |app: &mut App, open| app.intruder.rule_open = open.then_some(i))
+        .on_choose(move |app: &mut App, k| {
+            app.intruder.rule_open = None;
+            if let Some(&(kind, _)) = RULES.get(k) {
+                edit_set(app, |s| {
+                    if let Some(r) = s.rules.get_mut(i) {
+                        *r = EditableRule::new(kind);
+                    }
+                });
+            }
+        })
+        .max_w(TEXT_W)
+        .build(cx);
+    let fields = rule.kind.fields().iter().enumerate().map(|(f, label)| {
+        let value = if f == 0 { &rule.a } else { &rule.b };
+        ui::field(cx, &format!("intruder-rule-{i}-{f}"), label, value.clone())
+            .placeholder(*label)
+            .on_change(move |app: &mut App, _, v| {
+                edit_set(app, |s| {
+                    if let Some(r) = s.rules.get_mut(i) {
+                        if f == 0 { r.a = v } else { r.b = v }
+                    }
+                });
+            })
+            .build(cx)
+            .w(NUMBER_W + tk.inset)
+    });
+    let shift = |key: &str, label: &str, icon: Builtin, to: Option<usize>| {
+        ui::icon_button(cx, &format!("intruder-rule-{key}-{i}"), label, icon)
+            .disabled(to.is_none())
+            .on_press(move |app: &mut App, _| {
+                if let Some(to) = to {
+                    edit_set(app, |s| {
+                        if to < s.rules.len() && i < s.rules.len() {
+                            s.rules.swap(i, to);
+                        }
+                    });
+                }
+            })
+            .build(cx)
+            .tooltip(label)
+    };
+    let buttons = [
+        shift("up", "Move rule up", Builtin::ArrowUp, i.checked_sub(1)),
+        shift(
+            "down",
+            "Move rule down",
+            Builtin::ArrowDown,
+            (i + 1 < count).then_some(i + 1),
+        ),
+        ui::icon_button(
+            cx,
+            &format!("intruder-rule-remove-{i}"),
+            "Remove rule",
+            Builtin::Close,
+        )
+        .on_press(move |app: &mut App, _| {
+            edit_set(app, |s| {
+                if i < s.rules.len() {
+                    s.rules.remove(i);
+                }
+            });
+        })
+        .build(cx)
+        .tooltip("Remove rule"),
+    ];
+    row()
+        .key(format!("intruder-rule-{i}"))
+        .w_full()
+        .pad_xy(0.0, tk.block)
+        .gap(tk.gap)
+        .wrap(true)
+        .align(weft::Align::Center)
+        .child(
+            ui::text::figure(t, format!("{}", i + 1))
+                .w(space::LG)
+                .shrink(0.0),
+        )
+        .child(kind)
+        .children(fields)
+        .child(el().grow(1.0))
+        .children(buttons)
 }
 
 /// A number field for a settings row.
@@ -684,7 +1287,31 @@ pub fn settings_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
 
 #[cfg(test)]
 mod tests {
-    use super::appended;
+    use super::super::State;
+    use super::{EditablePayloadSet, appended, fill_from_file};
+
+    #[test]
+    fn a_file_read_lands_only_in_the_set_it_was_started_for() {
+        let mut state = State {
+            payload_sets: vec![
+                EditablePayloadSet::new(&["a"]),
+                EditablePayloadSet::new(&["b"]),
+            ],
+            active_set: 0,
+            ..State::default()
+        };
+        assert!(fill_from_file(&mut state, 0, "x\n\ny\n"));
+        assert_eq!(state.payload_sets[0].items_text, "x\ny");
+        state.active_set = 1;
+        assert!(!fill_from_file(&mut state, 0, "z"));
+        assert_eq!(state.payload_sets[0].items_text, "x\ny");
+        assert_eq!(state.payload_sets[1].items_text, "b");
+        state.payload_sets.truncate(1);
+        assert!(
+            !fill_from_file(&mut state, 1, "z"),
+            "a set that is gone takes nothing"
+        );
+    }
 
     #[test]
     fn an_added_payload_is_one_new_last_line() {

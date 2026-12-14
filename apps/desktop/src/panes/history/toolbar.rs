@@ -13,7 +13,8 @@ use weft::{
 
 use super::actions::{self as a, set_filter};
 use super::filter::{
-    FILTER_TOOLS, MIME_CLASSES, STATIC_EXTENSIONS, WRITE_METHODS, toggle_in, tool_name,
+    FILTER_TOOLS, HistoryFilter, MIME_CLASSES, STATIC_EXTENSIONS, WRITE_METHODS, mime_label,
+    toggle_in, tool_name,
 };
 use super::{Open, Panel, grid};
 use crate::App;
@@ -79,6 +80,7 @@ fn set_open(s: &mut App, which: Open, on: bool) {
 fn set_panel(s: &mut App, panel: Panel, on: bool) {
     s.history.open = None;
     s.history.panel = if on { panel } else { Panel::None };
+    s.history.filter_opened = (s.history.panel == Panel::Filter).then(|| s.history.filter.clone());
 }
 
 /// The search field, `w` wide, the long placeholder where it fits; Escape clears it.
@@ -356,6 +358,13 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         ))
         .child(panel_chip(
             cx,
+            "history-f-404",
+            "Hide 404s",
+            f.hide_not_found,
+            |s, _| set_filter(s, |f| f.hide_not_found = !f.hide_not_found),
+        ))
+        .child(panel_chip(
+            cx,
             "history-f-params",
             "Only with parameters",
             f.only_with_params,
@@ -401,9 +410,9 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         mime = mime.child(panel_chip(
             cx,
             format!("history-f-mime-{}", mime_name(m)),
-            mime_name(m),
-            f.mime_classes.contains(&m),
-            move |s, _| set_filter(s, |f| toggle_in(&mut f.mime_classes, m)),
+            mime_label(m),
+            f.mime_shown(m),
+            move |s, _| set_filter(s, |f| f.toggle_mime(m)),
         ));
     }
     let mut tools = group(cx);
@@ -539,6 +548,26 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
                 .build(cx),
         );
     let active = !f.describe().is_empty() || !h.httpql_draft.is_empty();
+    let changed = h.filter_opened.as_ref().is_some_and(|o| o != f);
+    let bulk = group(cx)
+        .child(
+            ui::button(cx, "history-f-show-all", "Show all", Kind::Quiet)
+                .disabled(!active)
+                .on_press(|s: &mut App, _| a::reset_filter(s))
+                .build(cx),
+        )
+        .child(
+            ui::button(cx, "history-f-hide-all", "Hide all", Kind::Quiet)
+                .disabled(f.hide_all_mime)
+                .on_press(|s: &mut App, _| set_filter(s, HistoryFilter::hide_all))
+                .build(cx),
+        )
+        .child(
+            ui::button(cx, "history-f-revert", "Revert changes", Kind::Ghost)
+                .disabled(!changed)
+                .on_press(|s: &mut App, _| a::revert_filter(s))
+                .build(cx),
+        );
     ui::popover_panel("history-filter-panel", FILTER_KEY, "Filter")
         .width(FILTER_W)
         .child(block(cx, "Show", show))
@@ -550,7 +579,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         .child(block(cx, "Search", search))
         .child(block(cx, "HTTPQL", httpql_block(app, cx)))
         .child(block(cx, "Saved filters", saved))
-        .on_reset(active, |s: &mut App, _| a::reset_filter(s))
+        .child(bulk)
         .on_close(|s: &mut App, _| set_panel(s, Panel::None, false))
         .build(cx)
 }
@@ -715,6 +744,26 @@ pub fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
     let mut out = Vec::new();
     if app.history.httpql_help && app.history.panel == Panel::Filter {
         out.push(httpql_help(cx));
+    }
+    if app.history.confirm_delete.len() > 1 {
+        let n = app.history.confirm_delete.len();
+        out.extend(
+            AlertDialog::new(
+                "history-delete-confirm",
+                format!("Delete {n} items?"),
+                format!(
+                    "This deletes {n} recorded exchanges from this workspace. It cannot be undone."
+                ),
+            )
+            .labels("Cancel", "Delete")
+            .destructive(true)
+            .on_cancel(|s: &mut App, _| s.history.confirm_delete.clear())
+            .on_confirm(|s: &mut App, _| {
+                let ids = std::mem::take(&mut s.history.confirm_delete);
+                a::delete(s, ids);
+            })
+            .build(cx),
+        );
     }
     if app.history.confirm_purge_all {
         out.extend(

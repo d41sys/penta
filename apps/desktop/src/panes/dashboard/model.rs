@@ -9,8 +9,12 @@ use penta_agent::lesson_gate::{
 };
 use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use penta_core::{
-    Actor, CommandAuditRecord, EventKind, FindingRecord, LlmTurnRecord, WorkspaceEvent,
+    Actor, CommandAuditRecord, EventKind, FindingRecord, LlmTurnRecord, SlaPolicy, WorkspaceEvent,
     WorkspaceStore,
+};
+
+use crate::panes::findings::{
+    IssueRow, Mttr, WeekCount, load_issue_rows, mttr_by_severity, weekly_trend,
 };
 
 /// Workspace KV key used to persist staged agent lessons and their verification receipts.
@@ -685,6 +689,43 @@ pub fn save_staged_lessons_kv(
     store
         .set_kv(STAGED_LESSONS_KV_KEY, &json, now_ms)
         .map_err(|e| format!("write staged lessons KV: {e}"))
+}
+
+/// Weeks the remediation trend covers.
+pub const TREND_WEEKS: usize = 8;
+
+/// The findings' remediation record: opened vs closed per week, MTTR per severity and the
+/// open findings past their SLA, all from stored findings and close times.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemediationMetrics {
+    /// How many findings the workspace holds; 0 means there is nothing to chart.
+    pub findings: usize,
+    pub open: usize,
+    pub overdue: usize,
+    pub weeks: Vec<WeekCount>,
+    /// Per [`crate::panes::findings`] severity bucket (critical first).
+    pub mttr: [Option<Mttr>; 5],
+    pub sla: SlaPolicy,
+}
+
+pub fn remediation_metrics(
+    store: &WorkspaceStore,
+    now_ms: i64,
+) -> Result<RemediationMetrics, String> {
+    let rows = load_issue_rows(store)?;
+    let sla = store.finding_sla_policy().map_err(|e| e.to_string())?;
+    Ok(remediation_from_rows(&rows, sla, now_ms))
+}
+
+pub fn remediation_from_rows(rows: &[IssueRow], sla: SlaPolicy, now_ms: i64) -> RemediationMetrics {
+    RemediationMetrics {
+        findings: rows.len(),
+        open: rows.iter().filter(|r| r.is_open()).count(),
+        overdue: rows.iter().filter(|r| r.is_overdue(&sla, now_ms)).count(),
+        weeks: weekly_trend(rows, now_ms, TREND_WEEKS),
+        mttr: mttr_by_severity(rows),
+        sla,
+    }
 }
 
 /// `ms` since the epoch as a UTC date and time to the minute: `2026-12-14 09:05`.

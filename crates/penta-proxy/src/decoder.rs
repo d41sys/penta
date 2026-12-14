@@ -19,6 +19,8 @@ use serde_json::Value;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
+use crate::decoder_crypto::{self, AesMode, HmacAlgorithm, Sha3Bits};
+
 const MAX_DECODER_STEPS: usize = 32;
 const MAX_DECODER_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 /// Layers smart decode peels before it stops, so a self-similar input cannot loop.
@@ -66,6 +68,38 @@ pub enum DecoderStep {
     HmacSha256 {
         secret: String,
     },
+    /// Space-separated three-digit octal bytes (`150 145`).
+    OctalEncode,
+    /// Octal bytes separated by spaces or commas, optionally written `\150` or `0o150`.
+    OctalDecode,
+    /// Space-separated eight-bit groups (`01101000 01100101`).
+    BinaryEncode,
+    /// Bit groups separated by whitespace, or one run of bits read eight at a time.
+    BinaryDecode,
+    BrotliCompress,
+    BrotliDecompress,
+    Sha384,
+    Sha3 {
+        bits: Sha3Bits,
+    },
+    Hmac {
+        algorithm: HmacAlgorithm,
+        secret: String,
+    },
+    /// AES with a hex key and IV; see [`crate::decoder_crypto::aes`].
+    Aes {
+        mode: AesMode,
+        encrypt: bool,
+        key_hex: String,
+        #[serde(default)]
+        iv_hex: String,
+        #[serde(default = "pkcs7")]
+        padding: bool,
+    },
+}
+
+fn pkcs7() -> bool {
+    true
 }
 
 impl DecoderStep {
@@ -98,6 +132,22 @@ impl DecoderStep {
             Self::Sha256 => "SHA-256",
             Self::Sha512 => "SHA-512",
             Self::HmacSha256 { .. } => "HMAC-SHA256",
+            Self::OctalEncode => "Octal encode",
+            Self::OctalDecode => "Octal decode",
+            Self::BinaryEncode => "Binary encode",
+            Self::BinaryDecode => "Binary decode",
+            Self::BrotliCompress => "Brotli compress",
+            Self::BrotliDecompress => "Brotli decompress",
+            Self::Sha384 => "SHA-384",
+            Self::Sha3 { bits } => match bits {
+                Sha3Bits::B224 => "SHA3-224",
+                Sha3Bits::B256 => "SHA3-256",
+                Sha3Bits::B384 => "SHA3-384",
+                Sha3Bits::B512 => "SHA3-512",
+            },
+            Self::Hmac { algorithm, .. } => algorithm.label(),
+            Self::Aes { encrypt: true, .. } => "AES encrypt",
+            Self::Aes { .. } => "AES decrypt",
         }
     }
 }
@@ -435,9 +485,100 @@ fn apply_step(input: &[u8], step: &DecoderStep) -> Result<Vec<u8>, String> {
         DecoderStep::Sha256 => Sha256::digest(input).to_vec(),
         DecoderStep::Sha512 => Sha512::digest(input).to_vec(),
         DecoderStep::HmacSha256 { secret } => hmac_sha256(secret.as_bytes(), input).to_vec(),
+        DecoderStep::OctalEncode => {
+            check_len(input.len().saturating_mul(4))?;
+            let words: Vec<String> = input.iter().map(|b| format!("{b:03o}")).collect();
+            words.join(" ").into_bytes()
+        }
+        DecoderStep::OctalDecode => octal_decode(input)?,
+        DecoderStep::BinaryEncode => {
+            check_len(input.len().saturating_mul(9))?;
+            let words: Vec<String> = input.iter().map(|b| format!("{b:08b}")).collect();
+            words.join(" ").into_bytes()
+        }
+        DecoderStep::BinaryDecode => binary_decode(input)?,
+        DecoderStep::BrotliCompress => {
+            let mut enc = brotli::CompressorWriter::new(Vec::new(), 4096, 9, 22);
+            enc.write_all(input)
+                .and_then(|()| enc.flush())
+                .map_err(|e| format!("Brotli compress failed: {e}"))?;
+            enc.into_inner()
+        }
+        DecoderStep::BrotliDecompress => read_bounded(
+            brotli_decompressor::Decompressor::new(input, 4096),
+            "Brotli decompress",
+        )?,
+        DecoderStep::Sha384 => decoder_crypto::sha384(input),
+        DecoderStep::Sha3 { bits } => decoder_crypto::sha3(*bits, input),
+        DecoderStep::Hmac { algorithm, secret } => {
+            decoder_crypto::hmac_digest(*algorithm, secret.as_bytes(), input)
+        }
+        DecoderStep::Aes {
+            mode,
+            encrypt,
+            key_hex,
+            iv_hex,
+            padding,
+        } => {
+            let key = hex_field(key_hex, "key")?;
+            let iv = hex_field(iv_hex, "IV")?;
+            decoder_crypto::aes(*mode, *encrypt, &key, &iv, *padding, input)
+                .map_err(|e| format!("AES: {e}"))?
+        }
     };
     check_len(out.len())?;
     Ok(out)
+}
+
+/// A key or IV typed as hex (spaces allowed).
+fn hex_field(text: &str, what: &str) -> Result<Vec<u8>, String> {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    hex::decode(compact).map_err(|_| format!("AES: the {what} is not hex"))
+}
+
+fn octal_decode(input: &[u8]) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(input).map_err(|_| "Octal decode: the input is not text")?;
+    text.split(|c: char| c.is_whitespace() || c == ',')
+        .flat_map(|word| word.split('\\'))
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let digits = word.strip_prefix("0o").unwrap_or(word);
+            u8::from_str_radix(digits, 8)
+                .map_err(|_| format!("Octal decode: `{word}` is not an octal byte (0 to 377)"))
+        })
+        .collect()
+}
+
+fn binary_decode(input: &[u8]) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(input).map_err(|_| "Binary decode: the input is not text")?;
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if let Some(bad) = words
+        .iter()
+        .find(|w| !w.bytes().all(|b| b == b'0' || b == b'1'))
+    {
+        return Err(format!("Binary decode: `{bad}` is not binary"));
+    }
+    let groups: Vec<&str> = if words.len() == 1 {
+        let run = words[0];
+        if !run.len().is_multiple_of(8) {
+            return Err(format!(
+                "Binary decode: {} bits is not a whole number of bytes",
+                run.len()
+            ));
+        }
+        (0..run.len()).step_by(8).map(|i| &run[i..i + 8]).collect()
+    } else {
+        words
+    };
+    groups
+        .into_iter()
+        .map(|g| {
+            if g.len() > 8 {
+                return Err(format!("Binary decode: `{g}` is longer than 8 bits"));
+            }
+            u8::from_str_radix(g, 2).map_err(|_| format!("Binary decode: `{g}` is not binary"))
+        })
+        .collect()
 }
 
 fn strip_ascii_whitespace(input: &[u8]) -> Vec<u8> {
@@ -948,6 +1089,24 @@ mod tests {
     }
 
     #[test]
+    fn binary_decode_refuses_anything_but_bits() {
+        assert_eq!(binary_decode(b"01000001 01000010"), Ok(b"AB".to_vec()));
+        assert_eq!(binary_decode(b"0100000101000010"), Ok(b"AB".to_vec()));
+        for bad in [
+            "0100000é01000010".as_bytes(),
+            b"+1000001",
+            b"01000001 0100002",
+            b"0100000101000x10",
+        ] {
+            assert!(
+                binary_decode(bad).is_err(),
+                "{:?} must not decode",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
     fn decoder_pipeline_and_jwt_inspector_work() -> Result<(), Box<dyn std::error::Error>> {
         let res = run(
             b"hello world",
@@ -1161,5 +1320,97 @@ mod tests {
 
         assert!(inspect_jwt(&format!("{h}.{p}.not!valid@sig")).is_err());
         Ok(())
+    }
+
+    fn failed(result: &DecoderPipelineResult) -> bool {
+        result.steps.iter().any(|s| s.error.is_some())
+    }
+
+    #[test]
+    fn octal_and_binary_round_trip_and_accept_common_spellings() {
+        let octal = run(b"hi\n", &[DecoderStep::OctalEncode]);
+        assert_eq!(octal.final_output.0, b"150 151 012");
+        for written in ["150 151 012", "\\150\\151\\12", "0o150,0o151,0o12"] {
+            let back = run(written.as_bytes(), &[DecoderStep::OctalDecode]);
+            assert_eq!(back.final_output.0, b"hi\n", "{written}");
+        }
+        assert!(failed(&run(b"400", &[DecoderStep::OctalDecode])));
+        let binary = run(b"hi", &[DecoderStep::BinaryEncode]);
+        assert_eq!(binary.final_output.0, b"01101000 01101001");
+        for written in ["01101000 01101001", "0110100001101001", "1101000\n1101001"] {
+            let back = run(written.as_bytes(), &[DecoderStep::BinaryDecode]);
+            assert_eq!(back.final_output.0, b"hi", "{written}");
+        }
+        assert!(failed(&run(b"0110", &[DecoderStep::BinaryDecode])));
+        assert!(failed(&run(b"012 1", &[DecoderStep::BinaryDecode])));
+    }
+
+    #[test]
+    fn brotli_compresses_and_decompresses_and_reads_a_reference_stream() {
+        let text = b"brotli brotli brotli brotli brotli brotli brotli";
+        let done = run(
+            text,
+            &[DecoderStep::BrotliCompress, DecoderStep::BrotliDecompress],
+        );
+        assert!(!failed(&done));
+        assert!(done.steps[0].output.0.len() < text.len());
+        assert_eq!(done.final_output.0, text);
+        // RFC 7932's empty stream (one byte, 0x06) decodes to nothing; garbage fails.
+        assert!(!failed(&run(&[0x06], &[DecoderStep::BrotliDecompress])));
+        assert!(failed(&run(
+            b"not brotli",
+            &[DecoderStep::BrotliDecompress]
+        )));
+    }
+
+    #[test]
+    fn keyed_and_sha3_steps_run_in_the_pipeline() {
+        let hmac = run(
+            b"what do ya want for nothing?",
+            &[
+                DecoderStep::Hmac {
+                    algorithm: HmacAlgorithm::Sha384,
+                    secret: "Jefe".into(),
+                },
+                DecoderStep::HexEncode,
+            ],
+        );
+        assert_eq!(
+            hmac.final_output.0,
+            b"af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"
+        );
+        let sha3 = run(
+            b"abc",
+            &[
+                DecoderStep::Sha3 {
+                    bits: Sha3Bits::B256,
+                },
+                DecoderStep::HexEncode,
+            ],
+        );
+        assert_eq!(
+            sha3.final_output.0,
+            b"3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+        let aes = |encrypt| DecoderStep::Aes {
+            mode: AesMode::Cbc,
+            encrypt,
+            key_hex: "2b7e1516 28aed2a6 abf71588 09cf4f3c".into(),
+            iv_hex: "000102030405060708090a0b0c0d0e0f".into(),
+            padding: true,
+        };
+        let round = run(b"secret message", &[aes(true), aes(false)]);
+        assert_eq!(round.final_output.0, b"secret message");
+        let bad_key = run(
+            b"x",
+            &[DecoderStep::Aes {
+                mode: AesMode::Ecb,
+                encrypt: true,
+                key_hex: "zz".into(),
+                iv_hex: String::new(),
+                padding: true,
+            }],
+        );
+        assert!(failed(&bad_key));
     }
 }

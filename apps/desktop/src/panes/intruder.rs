@@ -6,11 +6,12 @@ mod host;
 mod payloads;
 mod positions;
 mod results;
+mod sets;
 
 use std::sync::Arc;
 
 use penta_core::HeaderList;
-use penta_proxy::payloads::{DEFAULT_URL_ENCODE_CHARS, PayloadSet, PayloadSource};
+use penta_proxy::payloads::PayloadSet;
 use penta_proxy::{
     AttackControl, GrepSettings, IntruderAttack, IntruderConfig, IntruderMode, IntruderPreview,
     IntruderRow, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS, ResourcePool,
@@ -27,6 +28,7 @@ use crate::panes::message::Message;
 use crate::ui::{self, Item, Kind, Size, Tokens, grid, space, text_w};
 
 use host::ControlAction;
+pub use sets::EditablePayloadSet;
 
 pub const MODES: &[(IntruderMode, &str)] = &[
     (IntruderMode::Sniper, "Sniper"),
@@ -110,29 +112,6 @@ pub enum ResultSortKey {
     Duration,
 }
 
-#[derive(Clone, Debug)]
-pub struct EditablePayloadSet {
-    pub items_text: String,
-    pub url_encode_chars: String,
-}
-
-impl EditablePayloadSet {
-    pub fn new(items: &[&str]) -> Self {
-        Self {
-            items_text: items.join("\n"),
-            url_encode_chars: DEFAULT_URL_ENCODE_CHARS.to_string(),
-        }
-    }
-
-    pub fn parsed_items(&self) -> Vec<String> {
-        self.items_text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect()
-    }
-}
-
 pub struct State {
     pub tab: Tab,
     pub target: String,
@@ -184,6 +163,13 @@ pub struct State {
     pub detail_split: ui::SplitState,
     /// The payload the Add field holds.
     pub add_payload: String,
+    /// Which of the payload type, Copy from and processing rule (by index) selects is open.
+    pub type_open: bool,
+    pub copy_open: bool,
+    pub rule_open: Option<usize>,
+    /// The workspace file the payload list loads from, and whether it is being read.
+    pub file_path: String,
+    pub loading_file: bool,
     pub selected_row: Option<usize>,
     pub selected_detail: Option<Detail>,
     pub detail_error: Option<String>,
@@ -244,6 +230,11 @@ impl Default for State {
             results_split: ui::SplitState::new(0.55),
             detail_split: ui::SplitState::new(0.5),
             add_payload: String::new(),
+            type_open: false,
+            copy_open: false,
+            rule_open: None,
+            file_path: String::new(),
+            loading_file: false,
             selected_row: None,
             selected_detail: None,
             detail_error: None,
@@ -828,17 +819,11 @@ pub fn build_attack(state: &State) -> Result<IntruderAttack, String> {
     let request = request_config(state, &origin, false)?;
     let needed = set_count_for(state.mode, engine_positions(&request));
     let payload_sets: Vec<PayloadSet> = (0..needed)
-        .map(|i| {
-            let editable = state.payload_sets.get(i);
-            let items = editable.map_or_else(Vec::new, EditablePayloadSet::parsed_items);
-            let url_encode_chars = editable.map(|e| e.url_encode_chars.clone());
-            PayloadSet {
-                source: PayloadSource::List { items },
-                processing: Vec::new(),
-                url_encode_chars,
-            }
+        .map(|i| match state.payload_sets.get(i) {
+            Some(set) => set.to_set(i),
+            None => EditablePayloadSet::new(&[]).to_set(i),
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     let mut grep = state.grep.clone();
     grep.match_terms.retain(|t| !t.is_empty());

@@ -1,7 +1,7 @@
 //! What History's controls and row menu do: the detail read, annotations, Send to Repeater,
 //! scope, copies, Copy Code, HAR, purges, saved filters and the column choice.
 
-use penta_core::store::TrafficAnnotationPatch;
+use penta_core::store::{DeletedTraffic, TrafficAnnotationPatch};
 use weft::kit::{MenuOption, Tone};
 use weft::{Act, ContextEvent, Cx};
 
@@ -201,7 +201,172 @@ pub fn menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
         )
         .highlight(targets(app), current)
         .annotate(annotations);
+    let ids = targets(app);
+    let many = ids.len() > 1;
+    let mut extra = Vec::new();
+    if row.is_some_and(|r| r.record.status_code > 0) {
+        extra.push(
+            MenuOption::new("Copy links in response")
+                .on_press(move |s: &mut App, _| copy_links(s, id)),
+        );
+    }
+    extra.push(
+        MenuOption::new(if many {
+            "Save selected items"
+        } else {
+            "Save item"
+        })
+        .on_press(|s: &mut App, _| {
+            let ids = targets(s);
+            save_items(s, ids);
+        }),
+    );
+    let kind = kind.extra(extra).delete(
+        &if many {
+            format!("Delete {} items", ids.len())
+        } else {
+            "Delete item".to_string()
+        },
+        |s: &mut App, _| {
+            let ids = targets(s);
+            ask_delete(s, ids);
+        },
+    );
     message::menu(app, cx, &msg, kind)
+}
+
+/// Every link a response body names, as Open Suite's "Copy links in response" finds them: the
+/// `href`, `src` and `action` attribute values (without a fragment), each once, in order.
+pub fn links_in(body: &str) -> Vec<String> {
+    static LINK: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:href|src|action)\s*=\s*["']([^"'#]+)"#).ok()
+    });
+    let mut out: Vec<String> = Vec::new();
+    let Some(re) = LINK.as_ref() else { return out };
+    for cap in re.captures_iter(body) {
+        let link = cap[1].trim().to_string();
+        if !link.is_empty() && !out.contains(&link) {
+            out.push(link);
+        }
+    }
+    out
+}
+
+/// Copy the links of exchange `id`'s response, one a line.
+pub fn copy_links(app: &mut App, id: i64) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(
+        host.traffic_detail(id),
+        move |app, act, result| match result {
+            Ok(d) => {
+                let body = d
+                    .response_text
+                    .split_once("\r\n\r\n")
+                    .or_else(|| d.response_text.split_once("\n\n"))
+                    .map_or("", |(_, b)| b);
+                let links = links_in(body);
+                if links.is_empty() {
+                    app.toast(
+                        Tone::Neutral,
+                        format!("The response of #{id} has no links."),
+                    );
+                    return;
+                }
+                let n = links.len();
+                act.copy(links.join("\n"));
+                app.toast(
+                    Tone::Neutral,
+                    format!("Copied {n} link{}.", if n == 1 { "" } else { "s" }),
+                );
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Could not read #{id}: {e}")),
+        },
+    );
+}
+
+/// Save exchanges `ids` as raw request and response files in the workspace.
+pub fn save_items(app: &mut App, ids: Vec<i64>) {
+    let Some(host) = app.host.clone() else { return };
+    if ids.is_empty() {
+        return;
+    }
+    app.spawn(
+        host.save_traffic_items(ids),
+        |app, _, result| match result {
+            Ok(path) => app.toast(
+                Tone::Neutral,
+                format!("Saved to {path}, with secrets redacted."),
+            ),
+            Err(e) => app.toast(Tone::Danger, format!("Could not save: {e}")),
+        },
+    );
+}
+
+/// Delete one exchange at once; more than one waits on the confirmation.
+pub fn ask_delete(app: &mut App, ids: Vec<i64>) {
+    match ids.len() {
+        0 => {}
+        1 => delete(app, ids),
+        _ => app.history.confirm_delete = ids,
+    }
+}
+
+/// Delete exchanges `ids` from the workspace. The grid reloads whatever happened: rows may be
+/// gone even when something failed.
+pub fn delete(app: &mut App, ids: Vec<i64>) {
+    let Some(host) = app.host.clone() else { return };
+    app.history.confirm_delete.clear();
+    app.spawn(host.delete_traffic(ids), |app, _, result| {
+        match result {
+            Ok(gone) => report_deletion(app, &gone, "exchange", "exchanges"),
+            Err(e) => app.toast(Tone::Danger, format!("Could not delete: {e}")),
+        }
+        app.history.detail = None;
+        app.history.grid.clear();
+        reload(app);
+    });
+}
+
+/// Toast what a deletion did: how many rows went and which stayed, then (apart, as a danger)
+/// any body that could not be removed. History, Logger, WebSockets and the Site map share it.
+pub(crate) fn report_deletion(app: &mut App, gone: &DeletedTraffic, one: &str, many: &str) {
+    let (tone, text) = deletion_message(gone, one, many);
+    app.toast(tone, text);
+    if let Some(failure) = blob_failure_message(gone) {
+        app.toast(Tone::Danger, failure);
+    }
+}
+
+/// "Deleted 2 exchanges. 1 kept: evidence for a finding." (a warning when any stayed).
+pub(crate) fn deletion_message(gone: &DeletedTraffic, one: &str, many: &str) -> (Tone, String) {
+    let noun = if gone.deleted == 1 { one } else { many };
+    let mut text = format!("Deleted {} {noun}.", gone.deleted);
+    let tone = match gone.kept_summary() {
+        Some(kept) => {
+            text.push_str(&format!(" {kept}."));
+            Tone::Warning
+        }
+        None => Tone::Neutral,
+    };
+    match gone.kept_fresh {
+        0 => {}
+        1 => text.push_str(" 1 body stays on disk until the next storage clean-up."),
+        n => text.push_str(&format!(
+            " {n} bodies stay on disk until the next storage clean-up."
+        )),
+    }
+    (tone, text)
+}
+
+/// Why some bodies stayed on disk after their rows went, or `None`.
+pub(crate) fn blob_failure_message(gone: &DeletedTraffic) -> Option<String> {
+    let first = gone.blob_failures.first()?;
+    let n = gone.blob_failures.len();
+    Some(if n == 1 {
+        format!("1 stored body could not be removed and stays on disk: {first}")
+    } else {
+        format!("{n} stored bodies could not be removed and stay on disk: {first}")
+    })
 }
 
 pub fn bookmark(app: &mut App, on: bool) {
@@ -304,36 +469,25 @@ pub fn export_har(app: &mut App) {
     });
 }
 
-/// Purge Host (a host) or Purge All (`None`).
+/// Purge Host (a host) or Purge All (`None`): a Delete of those exchanges, reported the same
+/// way (evidence stays). The grid reloads whatever happened.
 pub fn purge(app: &mut App, host_name: Option<String>) {
     let Some(host) = app.host.clone() else { return };
-    let total = app.history.total;
     app.spawn(
         host.purge_traffic(host_name.clone()),
         move |app, _, result| {
             match (result, host_name) {
-                (Ok(n), Some(h)) => {
-                    app.toast(
-                        Tone::Neutral,
-                        format!("Purged {n} traffic exchange(s) for host \"{h}\"."),
-                    );
-                    app.history.purge_host.clear();
+                (Ok(gone), host_name) => {
+                    report_deletion(app, &gone, "exchange", "exchanges");
+                    if host_name.is_some() {
+                        app.history.purge_host.clear();
+                    }
                 }
-                (Ok(n), None) => {
-                    let n = if n == 0 { total as usize } else { n };
-                    app.toast(Tone::Neutral, format!("Purged {n} traffic exchange(s)."));
-                }
-                (Err(e), Some(h)) => {
-                    app.toast(
-                        Tone::Danger,
-                        format!("Failed to purge traffic for \"{h}\": {e}"),
-                    );
-                    return;
-                }
-                (Err(e), None) => {
-                    app.toast(Tone::Danger, format!("Failed to purge traffic: {e}"));
-                    return;
-                }
+                (Err(e), Some(h)) => app.toast(
+                    Tone::Danger,
+                    format!("Failed to purge traffic for \"{h}\": {e}"),
+                ),
+                (Err(e), None) => app.toast(Tone::Danger, format!("Failed to purge traffic: {e}")),
             }
             app.history.detail = None;
             app.history.grid.clear();
@@ -507,4 +661,64 @@ pub fn reset_filter(app: &mut App) {
     app.history.filter = filter::HistoryFilter::default();
     app.history.httpql_draft.clear();
     reload(app);
+}
+
+/// Revert changes: the filter as it was when the Filter panel opened.
+pub fn revert_filter(app: &mut App) {
+    let Some(opened) = app.history.filter_opened.clone() else {
+        return;
+    };
+    app.history.httpql_draft.clone_from(&opened.expression);
+    app.history.filter = opened;
+    reload(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use penta_core::store::{DeletedTraffic, KeptReason, KeptTraffic};
+    use weft::kit::Tone;
+
+    use super::{blob_failure_message, deletion_message};
+
+    #[test]
+    fn a_deletion_says_what_stayed_and_which_bodies_could_not_go() {
+        let gone = DeletedTraffic {
+            deleted: 1,
+            kept: vec![
+                KeptTraffic {
+                    id: 4,
+                    reason: KeptReason::FindingEvidence,
+                },
+                KeptTraffic {
+                    id: 5,
+                    reason: KeptReason::FindingEvidence,
+                },
+            ],
+            orphaned: vec!["ab".to_string(), "cd".to_string()],
+            blob_failures: vec!["ab: permission denied".to_string()],
+            kept_fresh: 1,
+        };
+        assert_eq!(
+            deletion_message(&gone, "exchange", "exchanges"),
+            (
+                Tone::Warning,
+                "Deleted 1 exchange. 2 kept: evidence for a finding. \
+                 1 body stays on disk until the next storage clean-up."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            blob_failure_message(&gone).as_deref(),
+            Some("1 stored body could not be removed and stays on disk: ab: permission denied")
+        );
+        let clean = DeletedTraffic {
+            deleted: 3,
+            ..DeletedTraffic::default()
+        };
+        assert_eq!(
+            deletion_message(&clean, "frame", "frames"),
+            (Tone::Neutral, "Deleted 3 frames.".to_string())
+        );
+        assert_eq!(blob_failure_message(&clean), None);
+    }
 }

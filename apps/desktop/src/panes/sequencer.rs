@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use penta_core::HeaderList;
 use penta_proxy::replay::{ReplayOptions, replay_with_options};
+use penta_proxy::sequencer::{AnalysisOptions, Padding, analyze_token_samples_with};
 use penta_proxy::{
     CompiledTokenLocation, EntropyReport, FipsStatus, FipsTestResult, ReplayError, ReplayRequest,
-    TokenLocation, ToolSource, analyze_token_samples,
+    TokenLocation, ToolSource,
 };
-use weft::kit::{Banner, MenuOption, Tone};
+use weft::kit::{Banner, Checkbox, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cx, El, col, el, row};
 
 use crate::App;
@@ -59,7 +60,12 @@ enum Open {
     Method,
     Location,
     ReportTab,
+    /// The analysis options popover.
+    Options,
 }
+
+const OPTIONS_KEY: &str = "sequencer-options";
+const OPTIONS_W: f32 = 320.0;
 
 #[derive(Debug, Clone)]
 pub struct CaptureProgress {
@@ -103,6 +109,14 @@ pub struct State {
     /// The samples changed after `report` was made.
     report_stale: bool,
     report_tab: ReportTab,
+    // Analysis options
+    base64_decode: bool,
+    ignore_length: bool,
+    /// How far a sample's length may be from the most common one, when `ignore_length`.
+    length_deviation: String,
+    pad: bool,
+    pad_at_start: bool,
+    pad_with: String,
 }
 
 impl Default for State {
@@ -124,7 +138,34 @@ impl Default for State {
             report: None,
             report_stale: false,
             report_tab: ReportTab::Summary,
+            base64_decode: false,
+            ignore_length: false,
+            length_deviation: "0".to_string(),
+            pad: false,
+            pad_at_start: false,
+            pad_with: "0".to_string(),
         }
+    }
+}
+
+impl State {
+    /// The options the analysis runs with; an unreadable deviation counts as 0, and an empty
+    /// padding character as `0`.
+    pub fn analysis_options(&self) -> AnalysisOptions {
+        AnalysisOptions {
+            base64_decode: self.base64_decode,
+            ignore_length_deviation: self
+                .ignore_length
+                .then(|| self.length_deviation.trim().parse().unwrap_or(0)),
+            pad: self.pad.then(|| Padding {
+                at_start: self.pad_at_start,
+                with: self.pad_with.chars().next().unwrap_or('0'),
+            }),
+        }
+    }
+
+    fn options_changed(&self) -> bool {
+        self.analysis_options() != AnalysisOptions::default()
     }
 }
 
@@ -242,7 +283,10 @@ pub fn fips_label(test: &str) -> &'static str {
         "monobit" => "Monobit",
         "poker" => "Poker",
         "runs" => "Runs",
-        "long_run" => "Long Run",
+        "long_run" => "Long run",
+        "spectral" => "Spectral",
+        "correlation" => "Correlation",
+        "compression" => "Compression",
         _ => "Unknown",
     }
 }
@@ -295,7 +339,7 @@ fn analyze(app: &mut App) {
         app.toast(Tone::Danger, "Add at least 2 tokens, one per line.");
         return;
     }
-    let report = analyze_token_samples(&list);
+    let report = analyze_token_samples_with(&list, &app.sequencer.analysis_options());
     let tone = grade_tone(&report.grade);
     let summary = format!(
         "Entropy: {} ({:.1} effective bits from {} tokens).",
@@ -510,7 +554,8 @@ fn start_capture(app: &mut App) {
             });
             let list = parse_samples(&app.sequencer.samples);
             if list.len() >= 2 {
-                app.sequencer.report = Some(analyze_token_samples(&list));
+                let options = app.sequencer.analysis_options();
+                app.sequencer.report = Some(analyze_token_samples_with(&list, &options));
                 app.sequencer.report_stale = false;
             }
         });
@@ -772,6 +817,23 @@ fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
     } else {
         Kind::Primary
     };
+    let options_open = sq.open == Some(Open::Options);
+    let options_btn = ui::icon_button(cx, OPTIONS_KEY, "Analysis options", Builtin::Settings)
+        .selected(options_open || sq.options_changed())
+        .expanded(options_open)
+        .on_press(move |s: &mut App, _| {
+            s.sequencer.open = (!options_open).then_some(Open::Options);
+        })
+        .build(cx)
+        .tooltip("Base64 decoding, length deviation and padding before the analysis")
+        .children(options_open.then(|| options_panel(app, cx)));
+    tb = tb.end(
+        Item::new(options_btn, tk.control_h).fold(
+            2,
+            MenuOption::new("Analysis options")
+                .on_press(|s: &mut App, _| s.sequencer.open = Some(Open::Options)),
+        ),
+    );
     let analyze_btn = ui::button(cx, "sequencer-analyze", "Analyze", analyze_kind)
         .icon(Builtin::TrendingUp)
         .disabled(running || count < 2)
@@ -802,6 +864,108 @@ fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
         }
     }
     tb.build(app, cx)
+}
+
+/// The analysis options: how samples are read before they are analysed. A change marks the
+/// shown analysis stale, as an edit of the samples does.
+fn options_panel(app: &App, cx: &Cx) -> El<App> {
+    let sq = &app.sequencer;
+    let tk = Tokens::of(cx.theme());
+    let small = |key: &str, label: &str, value: &str, set: fn(&mut State, String), on: bool| {
+        ui::field(cx, key, label, value.to_string())
+            .on_change(move |s: &mut App, _, v| {
+                set(&mut s.sequencer, v);
+                mark_stale(s);
+            })
+            .disabled(!on)
+            .build(cx)
+            .w(button_w(&tk, "00000", false))
+    };
+    let check = |key: &str, label: &str, on: bool, flip: fn(&mut State)| {
+        Checkbox::new(key.to_string(), label)
+            .state(on)
+            .on_change(move |s: &mut App, _, _| {
+                flip(&mut s.sequencer);
+                mark_stale(s);
+            })
+            .build(cx)
+    };
+    ui::popover_panel("sequencer-options-panel", OPTIONS_KEY, "Analysis options")
+        .width(OPTIONS_W)
+        .child(
+            check(
+                "sequencer-opt-base64",
+                "Base64-decode before analysing",
+                sq.base64_decode,
+                |s| s.base64_decode = !s.base64_decode,
+            )
+            .tooltip("Analyse the bytes each Base64 or Base64URL token holds, not its characters"),
+        )
+        .child(check(
+            "sequencer-opt-ignore-length",
+            "Leave out tokens of unusual length",
+            sq.ignore_length,
+            |s| s.ignore_length = !s.ignore_length,
+        ))
+        .child(ui::form::field(
+            cx,
+            "sequencer-opt-deviation-field",
+            "Most characters from the usual length",
+            small(
+                "sequencer-opt-deviation",
+                "Length deviation",
+                &sq.length_deviation,
+                |s, v| s.length_deviation = v,
+                sq.ignore_length,
+            ),
+        ))
+        .child(check(
+            "sequencer-opt-pad",
+            "Pad short tokens",
+            sq.pad,
+            |s| s.pad = !s.pad,
+        ))
+        .child(
+            Checkbox::new("sequencer-opt-pad-start", "Pad at the start")
+                .state(sq.pad_at_start)
+                .disabled(!sq.pad)
+                .on_change(|s: &mut App, _, _| {
+                    s.sequencer.pad_at_start = !s.sequencer.pad_at_start;
+                    mark_stale(s);
+                })
+                .build(cx),
+        )
+        .child(ui::form::field(
+            cx,
+            "sequencer-opt-pad-with-field",
+            "Padding character",
+            small(
+                "sequencer-opt-pad-with",
+                "Padding character",
+                &sq.pad_with,
+                |s, v| s.pad_with = v.chars().take(1).collect(),
+                sq.pad,
+            ),
+        ))
+        .on_reset(sq.options_changed(), |s: &mut App, _| {
+            let d = State::default();
+            let sq = &mut s.sequencer;
+            sq.base64_decode = d.base64_decode;
+            sq.ignore_length = d.ignore_length;
+            sq.length_deviation = d.length_deviation;
+            sq.pad = d.pad;
+            sq.pad_at_start = d.pad_at_start;
+            sq.pad_with = d.pad_with;
+            mark_stale(s);
+        })
+        .on_close(|s: &mut App, _| s.sequencer.open = None)
+        .build(cx)
+}
+
+fn mark_stale(app: &mut App) {
+    if app.sequencer.report.is_some() {
+        app.sequencer.report_stale = true;
+    }
 }
 
 /// The live capture's form: the request, where its token is, and how many to collect.
@@ -1048,7 +1212,7 @@ fn results_section(app: &App, report: &EntropyReport, size: Size, cx: &Cx) -> El
     let sq = &app.sequencer;
     let tone = grade_tone(&report.grade);
 
-    const TABS: [&str; 4] = ["Findings", "FIPS 140-2", "Characters", "Bits"];
+    const TABS: [&str; 4] = ["Findings", "Bit tests", "Characters", "Bits"];
     let tab_idx = match sq.report_tab {
         ReportTab::Summary => 0,
         ReportTab::Fips => 1,
@@ -1140,7 +1304,7 @@ fn results_section(app: &App, report: &EntropyReport, size: Size, cx: &Cx) -> El
 
     let detail = match sq.report_tab {
         ReportTab::Summary => summary_findings_view(report, cx),
-        ReportTab::Fips => fips_table_view(&report.fips, cx),
+        ReportTab::Fips => fips_table_view(&report.fips, &report.stream_tests, cx),
         ReportTab::Chars => char_positions_view(report, cx),
         ReportTab::Bits => bit_positions_view(report, cx),
     };
@@ -1232,9 +1396,11 @@ fn table_row(t: &weft::Theme, key: String) -> El<App> {
         .align(Align::Center)
 }
 
-fn fips_table_view(tests: &[FipsTestResult], cx: &Cx) -> El<App> {
+/// The FIPS 140-2 tests, then the spectral, correlation and compression tests.
+fn fips_table_view(fips: &[FipsTestResult], stream: &[FipsTestResult], cx: &Cx) -> El<App> {
     let t = cx.theme();
-    let rows = fips_table_rows(tests);
+    let mut rows = fips_table_rows(fips);
+    rows.extend(fips_table_rows(stream));
     const W: [f32; 4] = [88.0, 128.0, 80.0, 140.0];
     let mut out = col()
         .key("sequencer-fips-table")
@@ -1434,6 +1600,47 @@ fn meter_bar(ratio: f32, color: weft::Color, cx: &Cx) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use penta_proxy::analyze_token_samples;
+
+    #[test]
+    fn options_read_from_the_popover_fields() {
+        let mut sq = State::default();
+        assert_eq!(sq.analysis_options(), AnalysisOptions::default());
+        assert!(!sq.options_changed());
+        sq.base64_decode = true;
+        sq.ignore_length = true;
+        sq.length_deviation = " 2 ".into();
+        sq.pad = true;
+        sq.pad_at_start = true;
+        sq.pad_with = String::new();
+        assert_eq!(
+            sq.analysis_options(),
+            AnalysisOptions {
+                base64_decode: true,
+                ignore_length_deviation: Some(2),
+                pad: Some(Padding {
+                    at_start: true,
+                    with: '0'
+                }),
+            }
+        );
+        sq.length_deviation = "many".into();
+        assert_eq!(sq.analysis_options().ignore_length_deviation, Some(0));
+        assert!(sq.options_changed());
+    }
+
+    #[test]
+    fn the_bit_tests_table_lists_the_stream_tests_after_fips() {
+        let samples: Vec<String> = (0..200_u32)
+            .map(|i| format!("{:08x}", i.wrapping_mul(2_654_435_761)))
+            .collect();
+        let report = analyze_token_samples(&samples);
+        let names: Vec<&str> = fips_table_rows(&report.stream_tests)
+            .iter()
+            .map(|r| r.label)
+            .collect();
+        assert_eq!(names, ["Spectral", "Correlation", "Compression"]);
+    }
 
     #[test]
     fn reports_show_no_nan_or_negative_figures_on_edge_samples() {
@@ -1582,7 +1789,7 @@ mod tests {
 
         let rows = fips_table_rows(&report.fips);
         let labels: Vec<&str> = rows.iter().map(|r| r.label).collect();
-        assert_eq!(labels, vec!["Monobit", "Poker", "Runs", "Long Run"]);
+        assert_eq!(labels, vec!["Monobit", "Poker", "Runs", "Long run"]);
         assert!(
             rows.iter()
                 .all(|r| r.status_label == "Pass" && r.tone == Tone::Success)

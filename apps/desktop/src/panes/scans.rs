@@ -17,10 +17,12 @@ use crate::panes::Pane;
 use crate::panes::message::Message;
 use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
 
+use penta_proxy::active::AuditRequest;
+
 use model::{
-    DetailTab, ScanControlAction, ScanState, ScanTaskDetail, ScanTaskSummary, ScanUiEvent,
-    SelectedFinding, TaskFilter, filter_tasks, format_time_ms, issue_total, progress_fraction,
-    upsert_task,
+    DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSpec,
+    ScanTaskSummary, ScanUiEvent, SelectedFinding, TaskFilter, filter_tasks, format_time_ms,
+    issue_total, progress_fraction, upsert_task,
 };
 use wizard::WizardState;
 
@@ -147,6 +149,81 @@ pub fn start_from_wizard(app: &mut App) {
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, id);
             app.toast(Tone::Success, format!("Started scan #{id}."));
+        }
+        Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
+/// The task that scans one message (the message menu's Scan ›): an active audit of its request
+/// or the passive rules over its response. A recorded exchange is scanned by its History id;
+/// a held one (Repeater, Intercept) by its raw request, and its raw response for a passive
+/// scan.
+fn message_spec(msg: &Message, active: bool) -> Result<ScanTaskSpec, String> {
+    let kind = if active {
+        ScanKind::Audit
+    } else {
+        ScanKind::Passive
+    };
+    let mut spec = ScanTaskSpec::default_for(kind);
+    spec.name = format!(
+        "{} {} {}",
+        if active {
+            "Active scan"
+        } else {
+            "Passive scan"
+        },
+        msg.method,
+        msg.url
+    );
+    if let Some(id) = msg.record {
+        spec.traffic_ids = vec![id];
+        return Ok(spec);
+    }
+    if msg.request.is_empty() {
+        return Err("The message has no request to scan.".to_string());
+    }
+    if !active && msg.response.is_none() {
+        return Err(
+            "A passive scan reads the response, and this message has none yet.".to_string(),
+        );
+    }
+    let raw = crate::panes::editor::raw::Raw::parse(&msg.request);
+    let skip = ["host", "content-length", "transfer-encoding", "connection"];
+    spec.requests = vec![AuditRequest {
+        method: msg.method.clone(),
+        url: msg.url.clone(),
+        headers: raw
+            .headers()
+            .into_iter()
+            .filter(|(n, _)| !skip.iter().any(|s| n.eq_ignore_ascii_case(s)))
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+        body: raw.body,
+    }];
+    spec.response.clone_from(&msg.response);
+    Ok(spec)
+}
+
+/// Start a passive or an active scan of `msg` and show its task in Scans.
+pub fn scan_message(app: &mut App, act: &mut Act, msg: &Message, active: bool) {
+    let Some(host) = app.host.clone() else {
+        app.toast(Tone::Danger, "Workspace is not open.");
+        return;
+    };
+    let started =
+        message_spec(msg, active).and_then(|spec| host.start_scan_task(spec, app.ui.clone()));
+    match started {
+        Ok(id) => {
+            app.open_pane(act, Pane::Scans);
+            app.scans.tasks = host.list_scan_tasks();
+            select_task(app, id);
+            app.toast(
+                Tone::Success,
+                format!(
+                    "Started {} scan #{id}.",
+                    if active { "an active" } else { "a passive" }
+                ),
+            );
         }
         Err(err) => app.toast(Tone::Danger, err),
     }
@@ -970,5 +1047,76 @@ mod tests {
             !audit.presets().contains(&Preset::Passive),
             "an audit of recorded traffic has no passive variant"
         );
+    }
+
+    fn held(response: Option<&str>) -> crate::panes::message::Message {
+        crate::panes::message::Message::from_raw(
+            "https://shop.test/cart?x=1",
+            "POST /cart?x=1 HTTP/1.1\r\nHost: shop.test\r\nCookie: a=1\r\nContent-Length: 3\r\n\r\nq=1"
+                .to_string(),
+            response.map(str::to_string),
+            "Repeater",
+        )
+    }
+
+    #[test]
+    fn a_message_scan_uses_its_record_or_its_raw_request() {
+        let mut recorded = held(None);
+        recorded.record = Some(42);
+        let spec = super::message_spec(&recorded, false).unwrap();
+        assert_eq!(
+            (spec.kind, spec.traffic_ids.as_slice()),
+            (ScanKind::Passive, &[42][..])
+        );
+        assert!(validate_spec(&spec).is_ok());
+
+        let spec = super::message_spec(&held(None), true).unwrap();
+        assert_eq!(spec.kind, ScanKind::Audit);
+        let req = &spec.requests[0];
+        assert_eq!(
+            (req.method.as_str(), req.url.as_str()),
+            ("POST", "https://shop.test/cart?x=1")
+        );
+        assert_eq!(req.body, "q=1");
+        assert_eq!(req.headers.get("cookie"), Some("a=1"));
+        assert_eq!(req.headers.get("host"), None);
+        assert_eq!(req.headers.get("content-length"), None);
+        assert!(validate_spec(&spec).is_ok());
+
+        // A passive scan reads the response: a held message without one has nothing to read.
+        assert!(super::message_spec(&held(None), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_passive_scan_of_a_held_message_sends_nothing_and_stores_its_alerts() {
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], false));
+        let reg = Arc::new(ScanRegistry::new());
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nServer: Apache/2.4.1\r\nX-Powered-By: PHP/5.6\r\n\r\n<html>hi</html>";
+        let spec = super::message_spec(&held(Some(response)), false).unwrap();
+        let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+        run_task_in_registry(
+            Arc::clone(&reg),
+            None,
+            deps.clone(),
+            id,
+            spec,
+            Vec::new(),
+            control,
+        )
+        .await;
+        let detail = reg.get(id).unwrap();
+        assert_eq!(detail.summary.state, ScanState::Finished);
+        assert_eq!(detail.summary.requests_sent, 0);
+        let counted: usize = detail.summary.issue_counts.values().sum();
+        assert!(counted > 0, "{:?}", detail.log);
+        // The store keeps one alert per rule and place (it ignores repeats).
+        let stored = deps.store.list_passive_alerts(100).unwrap();
+        assert!(!stored.is_empty() && stored.len() <= counted, "{stored:?}");
+        assert!(
+            stored
+                .iter()
+                .all(|a| a.host == "shop.test" && a.path == "/cart?x=1")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

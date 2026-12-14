@@ -21,6 +21,7 @@ use weft::{
 
 use crate::App;
 use crate::panes::Pane;
+use crate::panes::history::actions as history_actions;
 use crate::panes::history::detail::{self, Mode};
 use crate::panes::history::{HistoryDetail, expression_error};
 use crate::panes::message::{self, MenuKind, Message, Part};
@@ -238,7 +239,7 @@ impl Default for State {
             response_mode: Mode::Pretty,
             open_menu: None,
             panel: Panel::None,
-            shown: [true; LOG_COLS.len()],
+            shown: default_shown(),
             menu: ContextMenuModel::new(),
             menu_row: None,
             request_menu: ContextMenuModel::new(),
@@ -746,19 +747,52 @@ fn menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
     let Some(msg) = message_of(app, id) else {
         return Vec::new();
     };
-    let current = app
-        .logger
-        .rows
-        .iter()
-        .find(|r| r.record.id == id)
-        .map(|r| r.color.as_str())
-        .unwrap_or_default();
+    let row = app.logger.rows.iter().find(|r| r.record.id == id);
+    let current = row.map(|r| r.color.as_str()).unwrap_or_default();
+    let mut extra = Vec::new();
+    if row.is_some_and(|r| r.record.status_code > 0) {
+        extra.push(
+            MenuOption::new("Copy links in response")
+                .on_press(move |app: &mut App, _| history_actions::copy_links(app, id)),
+        );
+    }
+    extra.push(
+        MenuOption::new("Save item")
+            .on_press(move |app: &mut App, _| history_actions::save_items(app, vec![id])),
+    );
     message::menu(
         app,
         cx,
         &msg,
-        MenuKind::default().highlight(vec![id], current),
+        MenuKind::default()
+            .highlight(vec![id], current)
+            .extra(extra)
+            .delete("Delete item", move |app: &mut App, _| delete(app, id)),
     )
+}
+
+/// Delete exchange `id` (the row menu shows one row at a time, so nothing to confirm). The log
+/// reloads whatever happened.
+fn delete(app: &mut App, id: i64) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(host.delete_traffic(vec![id]), move |app, _, result| {
+        match result {
+            Ok(gone) => {
+                crate::panes::history::actions::report_deletion(
+                    app,
+                    &gone,
+                    "exchange",
+                    "exchanges",
+                );
+                if gone.deleted > 0 && app.logger.selected_id == Some(id) {
+                    app.logger.selected_id = None;
+                    app.logger.detail = None;
+                }
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Could not delete #{id}: {e}")),
+        }
+        reload(app);
+    });
 }
 
 /// A secondary press on row `id`: it becomes the selection and its menu opens.
@@ -960,7 +994,7 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
             shown,
         })
         .collect();
-    let changed = app.logger.shown.iter().any(|on| !on);
+    let changed = app.logger.shown != default_shown();
     ui::popover_panel("logger-columns-panel", COLUMNS_KEY, "Table settings")
         .width(space::XXL * 7.0)
         .child(ui::table_settings(
@@ -977,28 +1011,94 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
             },
         ))
         .on_reset(changed, |app: &mut App, _| {
-            app.logger.shown = [true; LOG_COLS.len()];
+            app.logger.shown = default_shown();
         })
         .on_close(|app: &mut App, _| set_panel(app, Panel::None, false))
         .build(cx)
 }
 
-/// Export HAR: the loaded rows, which are what the filter shows.
+/// Export HAR: the loaded rows, which are what the filter shows, saved as
+/// `exports/logger-<ms>.har` in the workspace.
 fn export_har(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     let ids: Vec<i64> = app.logger.rows.iter().map(|r| r.record.id).collect();
+    let save = host.clone();
     app.spawn(
-        host.export_har(Some(ids)),
-        |app, act, result| match result {
-            Ok(har) => {
-                let bytes = har.len();
-                act.copy(har);
-                app.toast(
-                    Tone::Neutral,
-                    format!("Copied HAR 1.2 ({bytes} bytes) to clipboard."),
-                );
-            }
+        async move {
+            let har = host.export_har(Some(ids)).await?;
+            save.save_export(format!("logger-{}.har", now_ms()), har)
+                .await
+        },
+        |app, _, result| match result {
+            Ok(path) => app.toast(Tone::Neutral, format!("Saved HAR to {path}.")),
             Err(e) => app.toast(Tone::Danger, format!("HAR export failed: {e}")),
+        },
+    );
+}
+
+/// One CSV field: quoted when it holds a comma, a quote or a line break.
+fn csv_field(s: &str) -> String {
+    // A spreadsheet runs a cell that starts with one of these as a formula; the target site
+    // controls paths, queries and notes, so such a cell starts with `'` and stays text.
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{s}")
+    } else {
+        s.to_string()
+    };
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+
+/// The loaded rows as CSV, Open Suite's Logger columns: `#, Time, Tool, Method, Host, Path,
+/// Query, Param count, Status code, Length, Duration (ms), Comment`.
+pub fn rows_csv(rows: &[TrafficQueryRow]) -> String {
+    let mut out = String::from(
+        "#,Time,Tool,Method,Host,Path,Query,Param count,Status code,Length,Duration (ms),Comment\r\n",
+    );
+    for r in rows {
+        let (path, query) = r
+            .record
+            .path
+            .split_once('?')
+            .unwrap_or((r.record.path.as_str(), ""));
+        let fields = [
+            r.record.id.to_string(),
+            r.record.timestamp_ms.to_string(),
+            tool_label(r.record.tool).to_string(),
+            r.record.method.clone(),
+            r.record.host.clone(),
+            path.to_string(),
+            query.to_string(),
+            r.param_count.map_or_else(String::new, |n| n.to_string()),
+            if r.record.status_code > 0 {
+                r.record.status_code.to_string()
+            } else {
+                String::new()
+            },
+            r.response_length
+                .map_or_else(String::new, |n| n.to_string()),
+            r.duration_ms.map_or_else(String::new, |n| n.to_string()),
+            r.note.clone(),
+        ];
+        let line: Vec<String> = fields.iter().map(|f| csv_field(f)).collect();
+        out.push_str(&line.join(","));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Export CSV: the loaded rows, saved as `exports/logger-<ms>.csv` in the workspace.
+fn export_csv(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    let csv = rows_csv(&app.logger.rows);
+    app.spawn(
+        host.save_export(format!("logger-{}.csv", now_ms()), csv),
+        |app, _, result| match result {
+            Ok(path) => app.toast(Tone::Neutral, format!("Saved CSV to {path}.")),
+            Err(e) => app.toast(Tone::Danger, format!("CSV export failed: {e}")),
         },
     );
 }
@@ -1081,6 +1181,12 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
             columns,
         )
         .more(
+            MenuOption::new("Export CSV")
+                .icon(Builtin::Download)
+                .disabled(l.rows.is_empty())
+                .on_press(|app: &mut App, _| export_csv(app)),
+        )
+        .more(
             MenuOption::new("Export HAR")
                 .icon(Builtin::Download)
                 .disabled(l.rows.is_empty())
@@ -1103,9 +1209,16 @@ struct LogCol {
     sort: TrafficSortColumn,
     numeric: bool,
     keep: u8,
+    /// Shown until Table settings says otherwise.
+    default_on: bool,
 }
 
-const LOG_COLS: [LogCol; 8] = [
+/// The columns shown by default.
+fn default_shown() -> [bool; LOG_COLS.len()] {
+    LOG_COLS.map(|c| c.default_on)
+}
+
+const LOG_COLS: [LogCol; 10] = [
     LogCol {
         id: "id",
         title: "#",
@@ -1113,6 +1226,7 @@ const LOG_COLS: [LogCol; 8] = [
         sort: TrafficSortColumn::Id,
         numeric: true,
         keep: 7,
+        default_on: true,
     },
     LogCol {
         id: "tool",
@@ -1121,6 +1235,7 @@ const LOG_COLS: [LogCol; 8] = [
         sort: TrafficSortColumn::Tool,
         numeric: false,
         keep: 6,
+        default_on: true,
     },
     LogCol {
         id: "method",
@@ -1129,6 +1244,7 @@ const LOG_COLS: [LogCol; 8] = [
         sort: TrafficSortColumn::Method,
         numeric: false,
         keep: 8,
+        default_on: true,
     },
     LogCol {
         id: "host",
@@ -1137,6 +1253,7 @@ const LOG_COLS: [LogCol; 8] = [
         sort: TrafficSortColumn::Host,
         numeric: false,
         keep: 4,
+        default_on: true,
     },
     LogCol {
         id: "path",
@@ -1145,6 +1262,7 @@ const LOG_COLS: [LogCol; 8] = [
         sort: TrafficSortColumn::Url,
         numeric: false,
         keep: 9,
+        default_on: true,
     },
     LogCol {
         id: "status",
@@ -1153,6 +1271,7 @@ const LOG_COLS: [LogCol; 8] = [
         sort: TrafficSortColumn::Status,
         numeric: true,
         keep: 5,
+        default_on: true,
     },
     LogCol {
         id: "length",
@@ -1161,6 +1280,7 @@ const LOG_COLS: [LogCol; 8] = [
         sort: TrafficSortColumn::Length,
         numeric: true,
         keep: 2,
+        default_on: true,
     },
     LogCol {
         id: "duration",
@@ -1169,6 +1289,25 @@ const LOG_COLS: [LogCol; 8] = [
         sort: TrafficSortColumn::Duration,
         numeric: true,
         keep: 3,
+        default_on: true,
+    },
+    LogCol {
+        id: "query",
+        title: "Query",
+        width: 160.0,
+        sort: TrafficSortColumn::Query,
+        numeric: false,
+        keep: 1,
+        default_on: false,
+    },
+    LogCol {
+        id: "params",
+        title: "Param count",
+        width: 96.0,
+        sort: TrafficSortColumn::ParamCount,
+        numeric: true,
+        keep: 1,
+        default_on: false,
     },
 ];
 
@@ -1181,15 +1320,14 @@ fn fit_cols(room: f32, shown: &[bool; LOG_COLS.len()]) -> Vec<(usize, f32)> {
             .sum()
     };
     while cols.len() > 2 && least(&cols) > room {
-        // A column chosen in Table settings stays; only the default set gives way.
-        if shown.iter().any(|on| !on) {
+        // A column turned on in Table settings stays; only the default set gives way.
+        let Some(at) = (0..cols.len())
+            .filter(|&at| LOG_COLS[cols[at]].default_on)
+            .min_by_key(|&at| LOG_COLS[cols[at]].keep)
+        else {
             break;
-        }
-        if let Some(at) = (0..cols.len()).min_by_key(|&at| LOG_COLS[cols[at]].keep) {
-            cols.remove(at);
-        } else {
-            break;
-        }
+        };
+        cols.remove(at);
     }
     let mut widths: Vec<(usize, f32)> = cols.iter().map(|&i| (i, LOG_COLS[i].width)).collect();
     let total: f32 = widths.iter().map(|(_, w)| w).sum();
@@ -1424,6 +1562,23 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                         let s = duration_text(r);
                         Some(
                             grid::data(&ink, s.clone(), ink.muted)
+                                .text_align(TextAlign::End)
+                                .tooltip(s),
+                        )
+                    }
+                    "query" => {
+                        let q = r
+                            .record
+                            .path
+                            .split_once('?')
+                            .map_or("", |(_, q)| q)
+                            .to_string();
+                        Some(grid::data(&ink, q.clone(), ink.body).tooltip(q))
+                    }
+                    "params" => {
+                        let s = r.param_count.map_or_else(String::new, |n| n.to_string());
+                        Some(
+                            grid::data(&ink, s.clone(), ink.body)
                                 .text_align(TextAlign::End)
                                 .tooltip(s),
                         )
@@ -1754,6 +1909,47 @@ mod tests {
             note: String::new(),
             bookmarked: false,
             tags: Vec::new(),
+            edited: false,
+            remote_ip: String::new(),
+            listener_port: None,
+            param_count: None,
+        }
+    }
+
+    #[test]
+    fn csv_splits_path_and_query_and_quotes_fields() {
+        let mut r = make_row(7, TrafficTool::Proxy, 200, TrafficState::Complete);
+        r.record.path = "/search?q=a,b&x=\"1\"".to_string();
+        r.param_count = Some(2);
+        r.note = "line\nbreak".to_string();
+        let csv = rows_csv(&[r]);
+        let mut lines = csv.split("\r\n");
+        assert_eq!(
+            lines.next(),
+            Some(
+                "#,Time,Tool,Method,Host,Path,Query,Param count,Status code,Length,Duration (ms),Comment"
+            )
+        );
+        assert_eq!(
+            lines.next(),
+            Some(
+                "7,1000,Proxy,GET,api.example,/search,\"q=a,b&x=\"\"1\"\"\",2,200,512,42,\"line\nbreak\""
+            )
+        );
+    }
+
+    #[test]
+    fn csv_cells_a_spreadsheet_would_run_stay_text() {
+        assert_eq!(csv_field("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+        for (cell, safe) in [
+            ("+1", "'+1"),
+            ("-2", "'-2"),
+            ("@SUM(A1)", "'@SUM(A1)"),
+            ("\tx", "'\tx"),
+            ("\rx", "\"'\rx\""),
+            ("a=b", "a=b"),
+        ] {
+            assert_eq!(csv_field(cell), safe);
         }
     }
 

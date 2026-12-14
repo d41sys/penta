@@ -3,7 +3,7 @@ use std::path::Path;
 
 use penta_plugins::{
     CustomToolTemplate, EphemeralPluginDir, PluginManifest, RunnerError, build_remote_ssh_argv,
-    build_tier2_container_argv, dry_run_custom_tool, render_and_gate_action_args,
+    build_tier2_run_argv, container_name_for, dry_run_custom_tool, render_and_gate_action_args,
     run_tier0_http_probe,
 };
 use penta_policy::ScopePolicy;
@@ -26,6 +26,7 @@ risk: active
 runtime:
   tier: 2
   network: {network}
+  filesystem: workspace_ro
   container:
     image: "{image}"
     entrypoint: ["tool"]
@@ -161,13 +162,16 @@ fn tier2_container_enforces_oci_grammar_mount_safety_network_policy_and_hardenin
     let valid_image = format!("ghcr.io/penta-plugins/sqlmap@sha256:{VALID_DIGEST}");
     let ws = EphemeralPluginDir::create(&std::env::temp_dir(), "tier2-ws")?;
 
-    // 1. Valid proxy_required container emits full CIS hardening flags
+    // 1. A proxy_required run gets the full CIS hardening flags and no network at all: the
+    //    host-loopback proxy cannot be reached from a container.
     let manifest_proxy = tier2_manifest(&valid_image, "proxy_required")?;
-    let argv = build_tier2_container_argv(
+    let name = container_name_for("sample-container", "run-1");
+    let argv = build_tier2_run_argv(
         &manifest_proxy,
         &["--version".to_string()],
         ws.path(),
-        Some("http://127.0.0.1:8788"),
+        ws.path(),
+        &name,
     )?;
     assert!(argv.contains(&"--rm".to_string()));
     assert!(argv.contains(&"--read-only".to_string()));
@@ -182,51 +186,30 @@ fn tier2_container_enforces_oci_grammar_mount_safety_network_policy_and_hardenin
         argv.windows(2)
             .any(|w| w[0] == "--tmpfs" && w[1] == "/tmp:rw,noexec,nosuid,nodev,size=64m")
     );
-    assert!(argv.contains(&"HTTP_PROXY=http://127.0.0.1:8788".to_string()));
-    assert!(argv.contains(&"HTTPS_PROXY=http://127.0.0.1:8788".to_string()));
-    assert!(!argv.contains(&"--network=none".to_string()));
+    assert!(argv.contains(&"--network=none".to_string()));
+    assert!(!argv.iter().any(|a| a.contains("PROXY")));
+    assert!(argv.windows(2).any(|w| w[0] == "--name" && w[1] == name));
 
-    // 2. network: none emits --network=none and does NOT inject proxy env vars even if supplied
+    // 2. network: none emits --network=none.
     let manifest_none = tier2_manifest(&valid_image, "none")?;
-    let argv_none = build_tier2_container_argv(
+    let argv_none = build_tier2_run_argv(
         &manifest_none,
         &["--version".to_string()],
         ws.path(),
-        Some("http://127.0.0.1:8788"),
+        ws.path(),
+        &name,
     )?;
     assert!(argv_none.contains(&"--network=none".to_string()));
-    assert!(!argv_none.iter().any(|a| a.starts_with("HTTP_PROXY=")));
-    assert!(!argv_none.iter().any(|a| a.starts_with("HTTPS_PROXY=")));
+    assert!(!argv_none.iter().any(|a| a.contains("PROXY")));
 
-    // 3. network: proxy_required fails closed when proxy is missing or invalid
-    assert!(matches!(
-        build_tier2_container_argv(&manifest_proxy, &[], ws.path(), None),
-        Err(RunnerError::PolicyDenied(_))
-    ));
-    for bad_proxy in [
-        "gopher://127.0.0.1:8788",
-        "file:///etc/passwd",
-        "http://127.0.0.1:8788\r\nEVIL=1",
-        "http://127.0.0.1:8788\n",
-        "http://127.0.0.1:8788\0",
-        "http://127.0.0.1:8788/path",
-        "http://127.0.0.1",
-    ] {
-        assert!(
-            build_tier2_container_argv(&manifest_proxy, &[], ws.path(), Some(bad_proxy)).is_err(),
-            "expected error for bad proxy `{bad_proxy:?}`"
-        );
-    }
+    // 3. A run folder outside the workspace is refused.
+    let outside = EphemeralPluginDir::create(&std::env::temp_dir(), "runner-outside")?;
+    assert!(build_tier2_run_argv(&manifest_none, &[], ws.path(), outside.path(), &name).is_err());
 
     // 4. Unknown network policy fails closed
     let manifest_host = tier2_manifest(&valid_image, "host")?;
     assert!(matches!(
-        build_tier2_container_argv(
-            &manifest_host,
-            &[],
-            ws.path(),
-            Some("http://127.0.0.1:8788")
-        ),
+        build_tier2_run_argv(&manifest_host, &[], ws.path(), ws.path(), &name),
         Err(RunnerError::PolicyDenied(_))
     ));
 
@@ -245,7 +228,7 @@ fn tier2_container_enforces_oci_grammar_mount_safety_network_policy_and_hardenin
     ] {
         let m = tier2_manifest(bad_image, "none")?;
         assert!(
-            build_tier2_container_argv(&m, &[], ws.path(), None).is_err(),
+            build_tier2_run_argv(&m, &[], ws.path(), ws.path(), &name).is_err(),
             "expected rejection for OCI image `{bad_image:?}`"
         );
     }
@@ -260,7 +243,14 @@ fn tier2_container_enforces_oci_grammar_mount_safety_network_policy_and_hardenin
         "/nonexistent-penta-root-dir/../../etc",
     ] {
         assert!(
-            build_tier2_container_argv(&manifest_none, &[], Path::new(bad_ws), None).is_err(),
+            build_tier2_run_argv(
+                &manifest_none,
+                &[],
+                Path::new(bad_ws),
+                Path::new(bad_ws),
+                &name
+            )
+            .is_err(),
             "expected rejection for workspace path `{bad_ws:?}`"
         );
     }
@@ -268,14 +258,13 @@ fn tier2_container_enforces_oci_grammar_mount_safety_network_policy_and_hardenin
     // 7. Existing workspace path with `..` is canonicalized cleanly (no `..` left in `-v`)
     if let Some(leaf_name) = ws.path().file_name() {
         let with_dotdot = ws.path().join("..").join(leaf_name);
-        let argv_canon = build_tier2_container_argv(&manifest_none, &[], &with_dotdot, None)?;
-        let mount_idx = argv_canon
-            .iter()
-            .position(|a| a == "-v")
-            .ok_or("missing -v mount flag")?;
+        let argv_canon =
+            build_tier2_run_argv(&manifest_none, &[], &with_dotdot, &with_dotdot, &name)?;
         let mount_arg = argv_canon
-            .get(mount_idx + 1)
-            .ok_or("missing -v mount value")?;
+            .windows(2)
+            .find(|w| w[0] == "-v" && w[1].ends_with(":/workspace:ro"))
+            .map(|w| &w[1])
+            .ok_or("missing workspace mount")?;
         assert!(
             !mount_arg.contains(".."),
             "canonicalized mount path must not retain '..': {mount_arg}"

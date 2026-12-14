@@ -1383,8 +1383,13 @@ async fn organizer_stashes_a_repeater_exchange() -> TestResult {
         url: ws.url(&row.path),
         status_code: Some(row.status_code),
         response_len: Some(i64::try_from(response_raw.len())?),
-        request_blob_hash: ws.blobs.put(request_raw.as_bytes())?,
-        response_blob_hash: Some(ws.blobs.put(response_raw.as_bytes())?),
+        request_blob_hash: ws
+            .blobs
+            .put(request_raw.as_bytes(), &penta_core::blobs::pin())?,
+        response_blob_hash: Some(
+            ws.blobs
+                .put(response_raw.as_bytes(), &penta_core::blobs::pin())?,
+        ),
         source_traffic_id: Some(row.id),
     })?;
     let items = ws.store.list_organizer_items(

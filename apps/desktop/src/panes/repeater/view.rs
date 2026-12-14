@@ -14,6 +14,7 @@ use weft::{
     wrap_row,
 };
 
+use super::groups::{self, TabGroup};
 use super::message::{Run, hex_lines, message_bytes, parse_http, pretty_lines, raw_lines};
 use super::wire::{content_length_mismatch, method_of};
 use super::{
@@ -21,7 +22,7 @@ use super::{
     cancel, close_others, close_race, close_tab, commit_rename, copy_code, curl, duplicate_tab,
     flush, import_curl, move_tab, probe, race, race_count, refresh_session, run_macro, save_macro,
     select_tab, send, set_redirect, set_target, set_text, show_hop, show_send, start_rename, step,
-    toggle_auto_length, toggle_http2,
+    toggle_auto_length, toggle_http2, toggle_redirect_cookies, toggle_unpack,
 };
 use crate::App;
 use crate::http_text::response_text;
@@ -29,14 +30,31 @@ use crate::panes::Pane;
 use crate::panes::message::{self, MenuKind, Message};
 use crate::theme::{Syntax, status_color, syntax_color};
 use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, space};
+use penta_proxy::group_send::GroupSendMode;
 
 const HTTP2_TITLE: &str = "Send over HTTP/2. Over HTTPS the server picks the protocol via ALPN, so it may fall back to HTTP/1.1; plain http uses HTTP/2 prior knowledge. Not used for plain http through an HTTP upstream proxy, or with Auto Content-Length off (exact bytes go over HTTP/1).";
 const AUTO_LENGTH_TITLE: &str = "On: Content-Length follows the body as you edit, and framing headers are recomputed on send. Off: the request is sent byte for byte as typed (request line, header case and order, duplicate or conflicting Content-Length and Transfer-Encoding), with CRLF line breaks.";
 const EMPTY_TEXT: &str = "Press Send (⌘↵) to see the response here.";
-const REDIRECTS: [(RedirectMode, &str); 3] = [
+const REDIRECTS: [(RedirectMode, &str); 4] = [
     (RedirectMode::Never, "Never"),
-    (RedirectMode::SameHost, "On the same host"),
+    (RedirectMode::SameHost, "On-site only"),
+    (RedirectMode::InScope, "In-scope only"),
     (RedirectMode::Always, "Always"),
+];
+const COOKIES_TITLE: &str = "Send the cookies a redirect response sets on to the next request, while the redirect stays on the same origin (scheme, host and port). Secure cookies go only to https.";
+const REDIRECT_NOTE: &str = "Credentials stay with their origin: a redirect to another scheme, host or port takes only Accept, Content-Type, User-Agent and similar headers, never Authorization, cookies or custom headers.";
+const UNPACK_TITLE: &str = "Show gzip, deflate, Brotli and zstd response bodies unpacked. Off: the body as it came over the wire (Hex shows it either way).";
+/// A group's send modes, in its menu's order.
+const GROUP_SENDS: [(GroupSendMode, &str); 3] = [
+    (
+        GroupSendMode::SingleConnection,
+        "In sequence, one connection",
+    ),
+    (
+        GroupSendMode::SeparateConnections,
+        "In sequence, separate connections",
+    ),
+    (GroupSendMode::Parallel, "In parallel"),
 ];
 /// The settings popover's width.
 const SETTINGS_W: f32 = 320.0;
@@ -84,6 +102,7 @@ fn chain_note(sent: &Sent) -> Option<String> {
             sent.error.as_deref().unwrap_or("unknown error")
         )),
         RedirectStop::CrossHost => Some("Stopped: the next redirect leaves this host".into()),
+        RedirectStop::OutOfScope => Some("Stopped: the next redirect is out of scope".into()),
         RedirectStop::HopLimit => Some("Stopped: redirect limit reached".into()),
         RedirectStop::InvalidLocation => {
             Some("Stopped: the Location header is not an HTTP URL".into())
@@ -160,8 +179,18 @@ fn shown_response(tab: &Tab) -> Shown {
     }
 }
 
-fn response_message(hop: &Hop) -> String {
-    let body = if hop.body_text.is_empty() && !hop.body.is_empty() {
+/// The response as text. `unpack` off shows a compressed body as it came, not decoded.
+fn response_message(hop: &Hop, unpack: bool) -> String {
+    let packed = !unpack && hop.headers.get("content-encoding").is_some();
+    let body = if packed {
+        match std::str::from_utf8(&hop.body) {
+            Ok(text) => text.to_string(),
+            Err(_) => format!(
+                "Compressed body, {} bytes. Switch to Hex to see it, or turn on Unpack compressed responses.",
+                hop.body.len()
+            ),
+        }
+    } else if hop.body_text.is_empty() && !hop.body.is_empty() {
         format!(
             "Binary body, {} bytes. Switch to Hex to see it.",
             hop.body.len()
@@ -253,7 +282,21 @@ fn tab_strip(app: &App, cx: &Cx) -> El<App> {
         .shrink(0.0)
         .gap(space::XS)
         .align(Align::Center);
+    let mut last_group: Option<&str> = None;
     for (at, tab) in r.tabs.iter().enumerate() {
+        let group = tab
+            .group
+            .as_deref()
+            .and_then(|g| r.groups.iter().find(|x| x.id == g));
+        if let Some(g) = group
+            && last_group != Some(g.id.as_str())
+        {
+            tabs = tabs.child(group_chip(app, g, cx));
+        }
+        last_group = group.map(|g| g.id.as_str());
+        if group.is_some_and(|g| g.collapsed) && at != r.active {
+            continue;
+        }
         tabs = tabs.child(tab_pill_el(app, at, tab, many, cx));
     }
     row()
@@ -368,6 +411,16 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
         })
     };
     let rename_id = tab.id.clone();
+    let busy = r.busy.is_some();
+    let send_all = |label: &str, mode: GroupSendMode| {
+        MenuOption::new(label)
+            .disabled(busy || (mode == GroupSendMode::Parallel && r.tabs.len() > RACE_MAX))
+            .on_press(move |s: &mut App, _| {
+                s.repeater.tab_menu.close();
+                let ids = groups::all_tabs(&s.repeater);
+                groups::send_tabs(s, ids, mode);
+            })
+    };
     let items = vec![
         MenuOption::new("Rename").on_press(move |s: &mut App, act| {
             s.repeater.tab_menu.close();
@@ -376,15 +429,189 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
         item("Duplicate", duplicate_tab),
         item("Move left", |s, id| move_tab(s, id, -1)).disabled(at == 0),
         item("Move right", |s, id| move_tab(s, id, 1)).disabled(at == last),
+        MenuOption::new("Add to group").submenu(group_choices(app, tab)),
+        MenuOption::separator(),
+        send_all(
+            "Send all tabs in sequence",
+            GroupSendMode::SeparateConnections,
+        ),
+        send_all("Send all tabs in parallel", GroupSendMode::Parallel),
         MenuOption::separator(),
         item("Close", close_tab).disabled(!many),
+        item("Close tabs to the left", groups::close_left).disabled(at == 0),
+        item("Close tabs to the right", groups::close_right).disabled(at == last),
         item("Close others", close_others)
             .disabled(!many)
             .danger(true),
+        MenuOption::new("Close all")
+            .danger(true)
+            .on_press(|s: &mut App, _| {
+                s.repeater.tab_menu.close();
+                groups::close_all(s);
+            }),
+        MenuOption::new("Reopen closed tab")
+            .disabled(r.closed.is_empty())
+            .on_press(|s: &mut App, _| {
+                s.repeater.tab_menu.close();
+                groups::reopen_closed(s);
+            }),
     ];
     ContextMenu::new("repeater-tab-menu", pill)
         .items(items)
         .bind(&r.tab_menu, |s: &mut App| &mut s.repeater.tab_menu)
+        .build(cx)
+}
+
+/// Add to group › New group, then each other group, then Remove from group.
+fn group_choices(app: &App, tab: &Tab) -> Vec<MenuOption<App>> {
+    let new_id = tab.id.clone();
+    let mut items = vec![
+        MenuOption::new("New group").on_press(move |s: &mut App, _| {
+            s.repeater.tab_menu.close();
+            groups::new_group(s, &new_id);
+        }),
+    ];
+    for g in &app.repeater.groups {
+        let (id, gid) = (tab.id.clone(), g.id.clone());
+        items.push(
+            MenuOption::new(g.name.clone())
+                .checked(tab.group.as_deref() == Some(g.id.as_str()))
+                .on_press(move |s: &mut App, _| {
+                    s.repeater.tab_menu.close();
+                    groups::set_group(s, &id, Some(gid.clone()));
+                }),
+        );
+    }
+    let id = tab.id.clone();
+    items.push(MenuOption::separator());
+    items.push(
+        MenuOption::new("Remove from group")
+            .disabled(tab.group.is_none())
+            .on_press(move |s: &mut App, _| {
+                s.repeater.tab_menu.close();
+                groups::set_group(s, &id, None);
+            }),
+    );
+    items
+}
+
+/// A group's head in the strip: its colour, its name (and how many tabs it folds), pressed
+/// to fold or unfold, double-clicked to rename, right-clicked for the group menu.
+fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let r = &app.repeater;
+    let key = format!("repeater-group-{}", g.id);
+    let color = crate::theme::highlight_color(t, &g.color).unwrap_or(t.colors.text_faint);
+    let count = groups::group_tabs(r, &g.id).len();
+    let dot = tk.icon / 2.0;
+    let mut chip = row()
+        .key(key.clone())
+        .role(weft::Role::Button)
+        .label(format!(
+            "{} group, {count} tabs, {}",
+            g.name,
+            if g.collapsed { "collapsed" } else { "expanded" }
+        ))
+        .h(tk.control_h)
+        .shrink(0.0)
+        .gap(space::SM)
+        .align(Align::Center)
+        .pad_xy(space::SM, 0.0)
+        .radius(tk.radius.control)
+        .hover_fill(ui::color::hover(t))
+        .child(el().w(dot).h(dot).radius(dot / 2.0).fill(color));
+    let renaming = r
+        .renaming_group
+        .as_ref()
+        .filter(|(id, _)| *id == g.id)
+        .map(|(_, name)| name.clone());
+    chip = match renaming {
+        Some(name) => chip.child(
+            ui::field(cx, "repeater-group-rename", "Group name", name)
+                .on_change(|s: &mut App, _, v| {
+                    if let Some((_, name)) = s.repeater.renaming_group.as_mut() {
+                        *name = v;
+                    }
+                })
+                .on_submit(|s: &mut App, _| groups::commit_rename(s))
+                .build(cx)
+                .w(ui::text_w(tk.text.label.size, "Group name here"))
+                .on_focus_change(|s: &mut App, inside| {
+                    if !inside {
+                        groups::commit_rename(s);
+                    }
+                }),
+        ),
+        None => chip.child(ui::text::label(t, g.name.clone()).color(color)),
+    };
+    if g.collapsed {
+        chip = chip.child(ui::text::caption(t, count.to_string()).color(t.colors.text_muted));
+    }
+    let (fold_id, rename_id, menu_id) = (g.id.clone(), g.id.clone(), g.id.clone());
+    chip = chip
+        .tooltip("Press to fold or unfold; double-click to rename; right-click for group actions")
+        .on_press(move |s: &mut App| groups::toggle_collapsed(s, &fold_id))
+        .on_double_click_with(move |s: &mut App, act| groups::start_rename(s, act, &rename_id))
+        .on_context_menu(move |s: &mut App, ev: ContextEvent| {
+            s.repeater.menu_group = Some(menu_id.clone());
+            s.repeater.group_menu.open_at(ev.at);
+        });
+    if r.menu_group.as_deref() != Some(g.id.as_str()) {
+        return chip;
+    }
+    let busy = r.busy.is_some();
+    let sends = GROUP_SENDS
+        .iter()
+        .map(|&(mode, label)| {
+            let gid = g.id.clone();
+            MenuOption::new(label)
+                .disabled(busy || (mode == GroupSendMode::Parallel && count > RACE_MAX))
+                .on_press(move |s: &mut App, _| {
+                    s.repeater.group_menu.close();
+                    let ids = groups::group_tabs(&s.repeater, &gid);
+                    groups::send_tabs(s, ids, mode);
+                })
+        })
+        .collect();
+    let colors = crate::theme::HIGHLIGHTS
+        .iter()
+        .map(|&name| {
+            let gid = g.id.clone();
+            let mut title = name.to_string();
+            title[..1].make_ascii_uppercase();
+            MenuOption::new(title)
+                .checked(g.color == name)
+                .on_press(move |s: &mut App, _| {
+                    s.repeater.group_menu.close();
+                    groups::set_color(s, &gid, name);
+                })
+        })
+        .collect();
+    let (rename, fold, ungroup) = (g.id.clone(), g.id.clone(), g.id.clone());
+    let items = vec![
+        MenuOption::new("Send group").submenu(sends),
+        MenuOption::separator(),
+        MenuOption::new("Rename").on_press(move |s: &mut App, act| {
+            s.repeater.group_menu.close();
+            groups::start_rename(s, act, &rename);
+        }),
+        MenuOption::new("Colour").submenu(colors),
+        MenuOption::new(if g.collapsed { "Expand" } else { "Collapse" }).on_press(
+            move |s: &mut App, _| {
+                s.repeater.group_menu.close();
+                groups::toggle_collapsed(s, &fold);
+            },
+        ),
+        MenuOption::separator(),
+        MenuOption::new("Ungroup").on_press(move |s: &mut App, _| {
+            s.repeater.group_menu.close();
+            groups::ungroup(s, &ungroup);
+        }),
+    ];
+    ContextMenu::new("repeater-group-menu", chip)
+        .items(items)
+        .bind(&r.group_menu, |s: &mut App| &mut s.repeater.group_menu)
         .build(cx)
 }
 
@@ -411,7 +638,11 @@ fn settings_panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
             s.repeater.open = Some(Open::Settings);
         })
         .build(cx);
-    let changed = tab.redirect != RedirectMode::Never || tab.http2 || !tab.auto_length;
+    let changed = tab.redirect != RedirectMode::Never
+        || tab.http2
+        || !tab.auto_length
+        || !tab.redirect_cookies
+        || !tab.unpack;
     ui::popover_panel("repeater-settings-panel", SETTINGS_KEY, "Request settings")
         .width(SETTINGS_W)
         .child(ui::form::field(
@@ -420,6 +651,26 @@ fn settings_panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
             "Follow redirects",
             redirect,
         ))
+        .child(
+            ui::text::caption(cx.theme(), REDIRECT_NOTE)
+                .key("repeater-redirect-note")
+                .max_lines(4),
+        )
+        .child(
+            Checkbox::new("repeater-redirect-cookies", "Process cookies in redirects")
+                .state(tab.redirect_cookies)
+                .disabled(tab.redirect == RedirectMode::Never)
+                .on_change(|s: &mut App, _, _| toggle_redirect_cookies(s))
+                .build(cx)
+                .tooltip(COOKIES_TITLE),
+        )
+        .child(
+            Checkbox::new("repeater-unpack", "Unpack compressed responses")
+                .state(tab.unpack)
+                .on_change(|s: &mut App, _, _| toggle_unpack(s))
+                .build(cx)
+                .tooltip(UNPACK_TITLE),
+        )
         .child(
             Checkbox::new("repeater-http2", "Send over HTTP/2")
                 .state(tab.http2)
@@ -469,6 +720,12 @@ fn settings_panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
             }
             if s.repeater.tab().is_some_and(|t| !t.auto_length) {
                 toggle_auto_length(s);
+            }
+            if s.repeater.tab().is_some_and(|t| !t.redirect_cookies) {
+                toggle_redirect_cookies(s);
+            }
+            if s.repeater.tab().is_some_and(|t| !t.unpack) {
+                toggle_unpack(s);
             }
         })
         .on_close(|s: &mut App, _| s.repeater.open = None)
@@ -575,7 +832,7 @@ fn action_bar(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
             s.repeater.open = (!settings_open).then_some(Open::Settings);
         })
         .build(cx)
-        .tooltip("Redirects, HTTP/2, Content-Length, race size, probe")
+        .tooltip("Redirects, cookies, unpacking, HTTP/2, Content-Length, race size, probe")
         .children(settings_open.then(|| settings_panel(app, tab, cx)));
     bar.start(Item::new(
         ui::button(cx, "repeater-send", "Send", Kind::Primary)
@@ -1048,7 +1305,7 @@ fn response_side(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
     let mut msg = Message::from_raw(
         &hop.url,
         sent.raw.clone(),
-        Some(response_message(hop)),
+        Some(response_message(hop, tab.unpack)),
         "Repeater",
     );
     msg.method = hop.method.clone();
@@ -1275,8 +1532,10 @@ fn response_body(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
     let mode = app.repeater.response_view;
     let tk = Tokens::of(t);
     let (pad_x, pad_y) = (tk.inset, tk.block);
+    let unpack = tab.unpack;
     let mut h = DefaultHasher::new();
     mode.hash(&mut h);
+    unpack.hash(&mut h);
     pal.version(&mut h);
     match &shown {
         Shown::Empty(words) => {
@@ -1311,7 +1570,7 @@ fn response_body(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
                 format!("HTTP {status}: this response is no longer in History (item #{id})."),
                 &[],
             ),
-            Shown::Live(hop) => (response_message(hop), &hop.body),
+            Shown::Live(hop) => (response_message(hop, unpack), &hop.body),
             Shown::Empty(_) => (String::new(), &[]),
         };
         let content = match (&shown, mode) {
@@ -1588,7 +1847,7 @@ pub(crate) fn find_response(app: &App) -> Option<impl Fn() -> String + '_> {
 }
 
 fn find_response_text(app: &App, hop: &Hop) -> String {
-    let raw = response_message(hop);
+    let raw = response_message(hop, app.repeater.tab().is_none_or(|t| t.unpack));
     let join = |lines: Vec<Vec<Run>>| {
         lines
             .iter()

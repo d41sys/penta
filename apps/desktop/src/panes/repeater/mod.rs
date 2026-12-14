@@ -6,7 +6,8 @@
 //! are saved to the workspace in React's format, so both apps open the same ones.
 
 mod curl;
-mod host;
+mod groups;
+pub(crate) mod host;
 pub(crate) mod message;
 mod saved;
 pub(crate) mod view;
@@ -23,7 +24,7 @@ use weft::Act;
 use weft::kit::{ContextMenuModel, Tone};
 
 use crate::App;
-use crate::host::Detail;
+use crate::host::{Detail, SendSettings};
 use crate::http_text::{parse_request, request_text};
 use crate::panes::Pane;
 use crate::ui;
@@ -126,8 +127,14 @@ pub struct Tab {
     pub text: String,
     pub held: Option<HeldBody>,
     pub redirect: RedirectMode,
+    /// Cookies a redirect response sets go on to the next hop.
+    pub redirect_cookies: bool,
+    /// The response view shows compressed bodies unpacked.
+    pub unpack: bool,
     pub http2: bool,
     pub auto_length: bool,
+    /// The [`groups::TabGroup`] this tab is in.
+    pub group: Option<String>,
     pub sends: Vec<Sent>,
     /// The shown send.
     pub cursor: Option<usize>,
@@ -145,8 +152,11 @@ impl Tab {
             text: String::new(),
             held: None,
             redirect: RedirectMode::Never,
+            redirect_cookies: true,
+            unpack: true,
             http2: false,
             auto_length: true,
+            group: None,
             sends: Vec::new(),
             cursor: None,
             hop: None,
@@ -202,6 +212,8 @@ pub enum Busy {
     Send,
     Probe,
     Race,
+    /// Several tabs going out together ([`groups::send_tabs`]).
+    Group,
 }
 
 /// The select that is open.
@@ -241,6 +253,15 @@ pub struct Session {
 pub struct State {
     tabs: Vec<Tab>,
     active: usize,
+    /// Tab groups in the order made; a group's tabs sit next to each other in `tabs`.
+    groups: Vec<groups::TabGroup>,
+    /// Closed tabs, the newest last, for Reopen closed tab.
+    closed: Vec<Tab>,
+    /// The group whose menu is open, and the menu.
+    group_menu: ContextMenuModel,
+    menu_group: Option<String>,
+    /// The group being renamed and its name so far.
+    renaming_group: Option<(String, String)>,
     default_target: String,
     load: Load,
     seeds: Vec<Seed>,
@@ -283,6 +304,11 @@ impl Default for State {
         State {
             tabs: vec![Tab::blank(1, FALLBACK_TARGET)],
             active: 0,
+            groups: Vec::new(),
+            closed: Vec::new(),
+            group_menu: ContextMenuModel::default(),
+            menu_group: None,
+            renaming_group: None,
             default_target: FALLBACK_TARGET.to_string(),
             load: Load::Idle,
             seeds: Vec::new(),
@@ -401,10 +427,13 @@ pub fn opened(app: &mut App, _act: &mut Act) {
             match tabs {
                 Ok(json) => {
                     if let Some(json) = json {
-                        let (saved, active) = saved::deserialize(&json);
-                        if !saved.is_empty() {
-                            r.tabs = saved.into_iter().map(tab_of_saved).collect();
-                            r.active = active
+                        let saved = saved::deserialize(&json);
+                        if !saved.tabs.is_empty() {
+                            r.tabs = saved.tabs.into_iter().map(tab_of_saved).collect();
+                            r.groups = saved.groups;
+                            groups::normalize(r);
+                            r.active = saved
+                                .active
                                 .and_then(|id| r.tabs.iter().position(|t| t.id == id))
                                 .unwrap_or(0);
                         }
@@ -435,6 +464,9 @@ fn tab_of_saved(s: saved::SavedTab) -> Tab {
     Tab {
         held: s.held,
         redirect: s.redirect,
+        redirect_cookies: s.redirect_cookies,
+        unpack: s.unpack,
+        group: s.group,
         auto_length: s.auto_length,
         http2: s.http2,
         sends: s.sends,
@@ -554,7 +586,7 @@ fn start_save(
     let host = app.host.clone()?;
     let r = &mut app.repeater;
     let active = r.tab().map(|t| t.id.as_str());
-    let json = saved::serialize(&r.tabs, active);
+    let json = saved::serialize(&r.tabs, &r.groups, active);
     if !force && r.saved.as_deref() == Some(json.as_str()) {
         return None;
     }
@@ -619,6 +651,7 @@ fn restore_shown(app: &mut App) {
                     Some(stored) => {
                         h.status = stored.status;
                         h.headers = stored.headers;
+                        h.body_len = stored.body.len();
                         h.body = stored.body;
                         h.body_text = stored.body_text;
                         h.restored = Restored::Live;
@@ -648,26 +681,13 @@ fn select_tab(app: &mut App, at: usize) {
 }
 
 fn close_tab(app: &mut App, id: &str) {
-    let r = &mut app.repeater;
-    if r.tabs.len() <= 1 {
-        return;
+    if app.repeater.tabs.len() > 1 {
+        groups::close_tabs(app, |t| t.id == id);
     }
-    let Some(at) = r.tabs.iter().position(|t| t.id == id) else {
-        return;
-    };
-    let active_id = r.tab().map(|t| t.id.clone());
-    r.tabs.remove(at);
-    r.active = active_id
-        .and_then(|a| r.tabs.iter().position(|t| t.id == a))
-        .unwrap_or_else(|| at.min(r.tabs.len() - 1));
-    flush(app);
 }
 
 fn close_others(app: &mut App, id: &str) {
-    let r = &mut app.repeater;
-    r.tabs.retain(|t| t.id == id);
-    r.active = 0;
-    flush(app);
+    groups::close_tabs(app, |t| t.id != id);
 }
 
 fn duplicate_tab(app: &mut App, id: &str) {
@@ -682,8 +702,11 @@ fn duplicate_tab(app: &mut App, id: &str) {
         text: src.text.clone(),
         held: src.held.clone(),
         redirect: src.redirect,
+        redirect_cookies: src.redirect_cookies,
+        unpack: src.unpack,
         http2: src.http2,
         auto_length: src.auto_length,
+        group: src.group.clone(),
         ..Tab::new(format!("rep-{n}"), format!("{} copy", src.name))
     };
     r.tabs.insert(at + 1, copy);
@@ -701,6 +724,7 @@ fn move_tab(app: &mut App, id: &str, delta: isize) {
     };
     let active_id = r.tab().map(|t| t.id.clone());
     r.tabs.swap(at, to);
+    groups::normalize(r);
     r.active = active_id
         .and_then(|a| r.tabs.iter().position(|t| t.id == a))
         .unwrap_or(0);
@@ -764,6 +788,20 @@ fn toggle_http2(app: &mut App) {
     changed(app);
 }
 
+fn toggle_redirect_cookies(app: &mut App) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.redirect_cookies = !tab.redirect_cookies;
+    }
+    changed(app);
+}
+
+fn toggle_unpack(app: &mut App) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.unpack = !tab.unpack;
+    }
+    changed(app);
+}
+
 /// Turning updates back on fixes the Content-Length the text has.
 fn toggle_auto_length(app: &mut App) {
     if let Some(tab) = app.repeater.tab_mut() {
@@ -810,7 +848,12 @@ fn send(app: &mut App) {
         tab.text = text;
     }
     let raw = tab.text.clone();
-    let replay = host.replay(prepared.request, prepared.raw, tab.redirect, tab.http2);
+    let settings = SendSettings {
+        redirect: tab.redirect,
+        redirect_cookies: tab.redirect_cookies,
+        http2: tab.http2,
+    };
+    let replay = host.replay(prepared.request, prepared.raw, settings);
     let (cancel, cancelled) = oneshot::channel::<()>();
     app.repeater.cancel = Some(cancel);
     app.repeater.busy = Some(Busy::Send);
@@ -1236,7 +1279,7 @@ mod tests {
         // A send landed: its result was numbered and handed to a write that has not run yet
         // when the window closes.
         app.repeater.tabs[0].text = "GET /sent HTTP/1.1\nHost: a\n\n".to_string();
-        let json = saved::serialize(&app.repeater.tabs, Some("rep-1"));
+        let json = saved::serialize(&app.repeater.tabs, &[], Some("rep-1"));
         app.repeater.saved = Some(json.clone());
         app.repeater.save_generation = 1;
         flush_and_wait(&mut app);

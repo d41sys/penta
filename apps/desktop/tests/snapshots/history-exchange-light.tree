@@ -215,7 +215,7 @@ generic #shell @0,0,1512,949 hov
             cell @857,259,80,32
              text #history-r45-length @865,267,64,16 t="4" tip="4"
             cell @937,259,80,32
-             text #history-r45-mime @945,267,64,16 t="other" tip="other"
+             text #history-r45-mime @945,267,64,16 t="text" tip="text"
             cell @1017,259,140,32
              text #history-r45-title @1025,267,124,16 t="" tip=""
             cell @1157,259,96,32
@@ -477,7 +477,7 @@ generic #shell @0,0,1512,949 hov
             cell @857,579,80,32
              text #history-r35-length @865,587,64,16 t="4" tip="4"
             cell @937,579,80,32
-             text #history-r35-mime @945,587,64,16 t="other" tip="other"
+             text #history-r35-mime @945,587,64,16 t="text" tip="text"
             cell @1017,579,140,32
              text #history-r35-title @1025,587,124,16 t="" tip=""
             cell @1157,579,96,32
@@ -639,11 +639,11 @@ generic #shell @0,0,1512,949 hov
             generic #history-request-view @9,523,742,393 hov
              generic #history-request-view-scroll @9,523,742,393 hov sc=0,0,0,0 end
               list #history-request-view-lines @9,531,742,100 hov ls=5,0,4
-               generic #history-request-view-l0 @9,531,742,20 i=0
+               generic #history-request-view-l0 @9,531,742,20 i=0 hov
                 text #history-request-t0 @25,533,192.87,16 t="GET /rest/basket/36 HTTP/2"
                generic #history-request-view-l1 @9,551,742,20 i=1
                 text #history-request-t1 @25,553,133.52,16 t="Host: shop.example"
-               generic #history-request-view-l2 @9,571,742,20 i=2 hov
+               generic #history-request-view-l2 @9,571,742,20 i=2
                 text #history-request-t2 @25,573,259.63,16 t="User-Agent: Mozilla/5.0 (Macintosh)"
                generic #history-request-view-l3 @9,591,742,20 i=3
                 text #history-request-t3 @25,593,81.6,16 t="Accept: */*"

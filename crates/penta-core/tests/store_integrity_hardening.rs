@@ -235,6 +235,7 @@ fn atomic_transactions_clean_and_rollback_multi_statement_mutations()
     let dir = unique_tmp_dir("atomic-tx");
     let db_path = dir.join("workspace.sqlite");
     let store = WorkspaceStore::open(&db_path)?;
+    let blobs = BlobStore::open(dir.join("blobs"))?;
 
     // 1. purge_traffic_by_host atomically cleans traffic_annotations, traffic_fts, and traffic_exchanges
     let tid_a = store.record_traffic_with_fts(
@@ -264,8 +265,8 @@ fn atomic_transactions_clean_and_rollback_multi_statement_mutations()
         updated_at_ms: 1000,
     })?;
 
-    let deleted = store.purge_traffic_by_host("victim.local")?;
-    assert_eq!(deleted, 1);
+    let deleted = store.purge_traffic_by_host("victim.local", &blobs)?;
+    assert_eq!(deleted.deleted, 1);
     assert!(store.get_traffic_by_id(tid_a)?.is_none());
     assert!(store.get_traffic_by_id(tid_b)?.is_some());
     assert!(store.search_traffic_fts("alpha_resp_token", 10)?.is_empty());
@@ -286,7 +287,7 @@ fn atomic_transactions_clean_and_rollback_multi_statement_mutations()
         )?;
     }
     assert!(matches!(
-        store.purge_traffic_by_host("keep.local"),
+        store.purge_traffic_by_host("keep.local", &blobs),
         Err(StoreError::Sqlite(_))
     ));
     // Because purge_traffic_by_host is transactional, annotations and FTS must still exist!
@@ -295,7 +296,7 @@ fn atomic_transactions_clean_and_rollback_multi_statement_mutations()
 
     // Rollback proof for purge_all_traffic under the same abort trigger
     assert!(matches!(
-        store.purge_all_traffic(),
+        store.purge_all_traffic(&blobs),
         Err(StoreError::Sqlite(_))
     ));
     assert!(store.list_traffic_annotations()?.contains_key(&tid_b));
@@ -377,11 +378,11 @@ fn verify_workspace_integrity_checks_all_four_evidence_tables_and_pragmas()
     let blobs = BlobStore::open(dir.join("blobs"))?;
     let store = WorkspaceStore::open(&db_path)?;
 
-    let req_hash = blobs.put(b"request-evidence")?;
-    let resp_hash = blobs.put(b"response-evidence")?;
-    let poc_hash = blobs.put(b"poc-replay-evidence")?;
-    let ws_hash = blobs.put(b"ws-frame-evidence")?;
-    let retest_hash = blobs.put(b"retest-evidence")?;
+    let req_hash = blobs.put(b"request-evidence", &penta_core::blobs::pin())?;
+    let resp_hash = blobs.put(b"response-evidence", &penta_core::blobs::pin())?;
+    let poc_hash = blobs.put(b"poc-replay-evidence", &penta_core::blobs::pin())?;
+    let ws_hash = blobs.put(b"ws-frame-evidence", &penta_core::blobs::pin())?;
+    let retest_hash = blobs.put(b"retest-evidence", &penta_core::blobs::pin())?;
 
     let tid = store.record_traffic(&sample_traffic(
         "app.local",

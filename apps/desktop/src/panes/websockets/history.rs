@@ -2,20 +2,29 @@
 //! (searched and filtered), and the selected frame's detail: its payload as text or hex, Resend
 //! (the WS Repeater) and the connection's passive security findings.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use penta_core::store::WsFrameAnnotation;
 use penta_core::{TrafficTool, WebSocketFrameRecord, WsConnectionRecord};
 use penta_proxy::{WsSecurityFinding, WsSecuritySeverity};
-use weft::kit::{CodeEditor, Tone};
-use weft::{Align, Cx, El, Role, col, el, list, row};
+use weft::kit::{CodeEditor, ContextMenu, ContextMenuModel, Dialog, MenuOption, Tone};
+use weft::{Act, Align, ContextEvent, Cx, El, Role, col, el, list, row};
 
 use super::host::{WsFrameDetail, WsPayload};
 use super::{
     direction_arrow, direction_label, format_bytes, format_clock, format_frame_preview, repeater,
+    search_matcher,
 };
 use crate::App;
+use crate::panes::Pane;
 use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, num, row_of, words};
+use crate::panes::message::{self, Message, Part};
+use crate::theme;
 use crate::ui::{self, FadeScroll, Kind, Size, Tokens, grid, space, text as role};
+
+/// The tool frames sent elsewhere come from.
+const SOURCE: &str = "WebSockets";
 
 /// What the detail area shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +58,17 @@ pub struct State {
     pub view: DetailView,
     pub view_open: bool,
     pub findings: Vec<WsSecurityFinding>,
+    /// The "No connection" entry is chosen: the frames that belong to no connection.
+    pub no_connection: bool,
+    /// How many frames belong to no connection.
+    pub unowned: u64,
+    /// The shown frames' notes and highlights, by frame id.
+    pub notes: HashMap<i64, WsFrameAnnotation>,
+    /// The frame row menu and the frame it was opened on.
+    pub menu: ContextMenuModel,
+    menu_frame: Option<i64>,
+    /// The note being written: the frame and the text so far.
+    note_edit: Option<(i64, String)>,
     reading_conns: bool,
     again_conns: bool,
     reading_frames: bool,
@@ -64,6 +84,11 @@ pub fn refresh_connections(app: &mut App) {
         return;
     }
     s.reading_conns = true;
+    app.spawn(host.ws_unowned_count(), |app, _, res| {
+        if let Ok(n) = res {
+            app.websockets.history.unowned = n;
+        }
+    });
     app.spawn(host.ws_connections(), |app, _, res| {
         app.websockets.history.reading_conns = false;
         match res {
@@ -93,8 +118,20 @@ pub fn refresh_connections(app: &mut App) {
 }
 
 pub fn select_connection(app: &mut App, conn_id: i64) {
+    select_entry(app, Some(conn_id));
+    refresh_security(app, conn_id);
+}
+
+/// The "No connection" entry: frames captured without a connection.
+fn select_unowned(app: &mut App) {
+    select_entry(app, None);
+}
+
+fn select_entry(app: &mut App, conn: Option<i64>) {
     let s = &mut app.websockets.history;
-    s.selected_connection = Some(conn_id);
+    s.selected_connection = conn;
+    s.no_connection = conn.is_none();
+    s.notes.clear();
     s.selected_frame = None;
     s.detail = None;
     s.detail_error = None;
@@ -102,28 +139,31 @@ pub fn select_connection(app: &mut App, conn_id: i64) {
     s.findings.clear();
     s.frame_gen = s.frame_gen.wrapping_add(1);
     refresh_frames(app);
-    refresh_security(app, conn_id);
 }
 
 pub fn refresh_frames(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
-    let Some(conn_id) = app.websockets.history.selected_connection else {
-        return;
-    };
     let s = &mut app.websockets.history;
+    let conn_id = s.selected_connection;
+    if conn_id.is_none() && !s.no_connection {
+        return;
+    }
     if s.reading_frames {
         s.again_frames = true;
         return;
     }
     s.reading_frames = true;
     let generation = s.frame_gen;
-    app.spawn(host.ws_connection_frames(conn_id), move |app, _, res| {
+    app.spawn(host.ws_frames(conn_id), move |app, _, res| {
         app.websockets.history.reading_frames = false;
-        if app.websockets.history.selected_connection == Some(conn_id)
+        if app.websockets.history.selected_connection == conn_id
             && app.websockets.history.frame_gen == generation
         {
             match res {
-                Ok(frames) => app.websockets.history.frames = frames,
+                Ok((frames, notes)) => {
+                    app.websockets.history.frames = frames;
+                    app.websockets.history.notes = notes;
+                }
                 Err(e) => app.toast(Tone::Danger, e),
             }
         }
@@ -183,6 +223,261 @@ fn resend(app: &mut App, conn_id: i64, frame: Option<(String, Arc<WsPayload>)>) 
     repeater::seed_from_connection(app, conn_id, frame);
 }
 
+/// The connection frame `f` belongs to, when it is listed.
+fn connection_of<'a>(app: &'a App, f: &WebSocketFrameRecord) -> Option<&'a WsConnectionRecord> {
+    let id = f.connection_id?;
+    app.websockets
+        .history
+        .connections
+        .iter()
+        .find(|c| c.id == id)
+}
+
+/// `host[:port]` of a `ws://` or `wss://` URL, as scope rules name hosts.
+fn url_authority(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..end]
+        .rsplit_once('@')
+        .map_or(&rest[..end], |(_, h)| h)
+}
+
+/// Whether connection URL `url` is in the workspace scope (`true` when the scope cannot be
+/// read, so nothing hides by accident).
+fn url_in_scope(app: &App, url: &str) -> bool {
+    let Some(host) = app.host.as_ref() else {
+        return true;
+    };
+    host.scope
+        .try_lock()
+        .map_or(true, |policy| policy.url_in_scope(url))
+}
+
+/// Read frame `id` in full, then act on it.
+fn with_frame(
+    app: &mut App,
+    id: i64,
+    then: impl FnOnce(&mut App, &mut Act, WsFrameDetail) + Send + 'static,
+) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(host.ws_frame_detail(id), move |app, act, res| match res {
+        Ok(d) => then(app, act, d),
+        Err(e) => app.toast(Tone::Danger, e),
+    });
+}
+
+/// A frame's payload as text: its UTF-8, or its hex dump.
+fn payload_text(d: &WsFrameDetail) -> String {
+    d.payload
+        .as_ref()
+        .map(|p| p.text.clone().unwrap_or_else(|| p.dump.clone()))
+        .unwrap_or_default()
+}
+
+/// Send frame `id`'s payload to Comparer or Decoder.
+fn send_payload(app: &mut App, id: i64, to: Pane) {
+    let url = app
+        .websockets
+        .history
+        .frames
+        .iter()
+        .find(|f| f.id == id)
+        .and_then(|f| connection_of(app, f))
+        .map(|c| c.url.clone())
+        .unwrap_or_default();
+    with_frame(app, id, move |app, act, d| {
+        let msg = Message::from_raw(&url, payload_text(&d), None, SOURCE);
+        message::send(app, act, to, &msg, Part::Request);
+    });
+}
+
+fn patch(app: &mut App, id: i64, note: Option<String>, color: Option<String>) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(
+        host.patch_ws_frames(vec![id], note, color),
+        |app, _, res| {
+            if let Err(e) = res {
+                app.toast(
+                    Tone::Danger,
+                    format!("Could not save the frame's note: {e}"),
+                );
+            }
+            refresh_frames(app);
+        },
+    );
+}
+
+fn delete_frame(app: &mut App, id: i64) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(host.delete_ws_frames(vec![id]), move |app, _, res| {
+        match res {
+            Ok(gone) => {
+                crate::panes::history::actions::report_deletion(app, &gone, "frame", "frames");
+                let s = &mut app.websockets.history;
+                if gone.deleted > 0 && s.selected_frame == Some(id) {
+                    s.selected_frame = None;
+                    s.detail = None;
+                }
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Could not delete frame #{id}: {e}")),
+        }
+        refresh_connections(app);
+        refresh_frames(app);
+    });
+}
+
+fn save_frame(app: &mut App, id: i64) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(host.save_ws_frame(id), |app, _, res| match res {
+        Ok(path) => app.toast(
+            Tone::Neutral,
+            format!("Saved to {path}, with secrets redacted."),
+        ),
+        Err(e) => app.toast(Tone::Danger, format!("Could not save: {e}")),
+    });
+}
+
+/// The menu of the frame row it was opened on.
+fn frame_menu(app: &App) -> Vec<MenuOption<App>> {
+    let s = &app.websockets.history;
+    let Some(f) = s
+        .menu_frame
+        .and_then(|id| s.frames.iter().find(|f| f.id == id))
+    else {
+        return Vec::new();
+    };
+    let id = f.id;
+    let conn = connection_of(app, f);
+    let conn_id = f.connection_id;
+    let url = conn.map(|c| c.url.clone());
+    let note = s.notes.get(&id);
+    let current = note.map(|n| n.color.clone()).unwrap_or_default();
+    let has_note = note.is_some_and(|n| !n.note.is_empty());
+    let mut colors = vec![
+        MenuOption::new("None")
+            .checked(current.is_empty())
+            .on_press(move |s: &mut App, _| patch(s, id, None, Some(String::new()))),
+    ];
+    for name in theme::HIGHLIGHTS {
+        let mut title = name.to_string();
+        if let Some(first) = title.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        colors.push(
+            MenuOption::new(title)
+                .checked(current == name)
+                .on_press(move |s: &mut App, _| patch(s, id, None, Some(name.to_string()))),
+        );
+    }
+    let mut items = vec![
+        MenuOption::heading(format!("Frame #{id}")),
+        MenuOption::new("Send to WS Repeater")
+            .disabled(conn_id.is_none())
+            .on_press(move |s: &mut App, _| {
+                let Some(conn_id) = conn_id else { return };
+                with_frame(s, id, move |s, _, d| {
+                    let frame = d.payload.map(|p| (d.frame.opcode.clone(), p));
+                    resend(s, conn_id, frame);
+                });
+            }),
+        MenuOption::new("Send to Comparer")
+            .on_press(move |s: &mut App, _| send_payload(s, id, Pane::Comparer)),
+        MenuOption::new("Send to Decoder")
+            .on_press(move |s: &mut App, _| send_payload(s, id, Pane::Decoder)),
+        MenuOption::separator(),
+        MenuOption::new(if has_note {
+            "Edit note…"
+        } else {
+            "Add note…"
+        })
+        .on_press(move |s: &mut App, a| {
+            let text = s
+                .websockets
+                .history
+                .notes
+                .get(&id)
+                .map(|n| n.note.clone())
+                .unwrap_or_default();
+            s.websockets.history.note_edit = Some((id, text));
+            a.focus("websockets-note-input:input");
+        }),
+        MenuOption::new("Highlight").submenu(colors),
+        MenuOption::separator(),
+        MenuOption::new("Copy").on_press(move |s: &mut App, _| {
+            with_frame(s, id, |_, act, d| act.copy(payload_text(&d)));
+        }),
+        MenuOption::new("Copy URL")
+            .disabled(url.is_none())
+            .on_press(move |_: &mut App, act| {
+                if let Some(url) = &url {
+                    act.copy(url.clone());
+                }
+            }),
+        MenuOption::new("Save").on_press(move |s: &mut App, _| save_frame(s, id)),
+    ];
+    if let Some(scope) = conn.and_then(|c| message::scope_option(app, url_authority(&c.url))) {
+        items.push(scope);
+    }
+    items.push(MenuOption::separator());
+    items.push(
+        MenuOption::new("Delete")
+            .danger(true)
+            .on_press(move |s: &mut App, _| delete_frame(s, id)),
+    );
+    items
+}
+
+/// The note dialog, while a note is being written.
+pub fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let Some((id, text)) = &app.websockets.history.note_edit else {
+        return Vec::new();
+    };
+    let id = *id;
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let field = ui::field(cx, "websockets-note-input", "Note", text.clone())
+        .placeholder("A note on this frame")
+        .on_change(|s: &mut App, _, v| {
+            if let Some((_, text)) = &mut s.websockets.history.note_edit {
+                *text = v;
+            }
+        })
+        .on_submit(move |s: &mut App, _| save_note(s, id))
+        .build(cx)
+        .w_full();
+    let buttons = row()
+        .w_full()
+        .gap(tk.gap)
+        .child(el().grow(1.0))
+        .child(
+            ui::button(cx, "websockets-note-cancel", "Cancel", Kind::Ghost)
+                .on_press(|s: &mut App, _| s.websockets.history.note_edit = None)
+                .build(cx),
+        )
+        .child(
+            ui::button(cx, "websockets-note-save", "Save note", Kind::Primary)
+                .on_press(move |s: &mut App, _| save_note(s, id))
+                .build(cx),
+        );
+    Dialog::new("websockets-note-dialog", format!("Note on frame #{id}"))
+        .size(NOTE_W)
+        .close_label("Close the note")
+        .child(col().w_full().gap(tk.block).child(field).child(buttons))
+        .on_dismiss(|s: &mut App, _| s.websockets.history.note_edit = None)
+        .build(cx)
+        .into()
+}
+
+/// The note dialog's width.
+const NOTE_W: f32 = 420.0;
+
+fn save_note(app: &mut App, id: i64) {
+    let Some((_, text)) = app.websockets.history.note_edit.take() else {
+        return;
+    };
+    patch(app, id, Some(text.trim().to_string()), None);
+}
+
 fn severity_tone(sev: WsSecuritySeverity) -> Tone {
     match sev {
         WsSecuritySeverity::Critical | WsSecuritySeverity::High => Tone::Danger,
@@ -201,8 +496,9 @@ fn severity_word(sev: WsSecuritySeverity) -> &'static str {
     }
 }
 
+/// Every column only while the pane is wide: the connections take two fifths of it.
 fn conn_cols(ink: &grid::Ink, size: Size) -> Vec<(&'static str, W)> {
-    if size == Size::Compact {
+    if size != Size::Wide {
         return vec![
             ("#", fit(ink, 0, "999")),
             ("URL", W::Share(1.0)),
@@ -220,21 +516,32 @@ fn conn_cols(ink: &grid::Ink, size: Size) -> Vec<(&'static str, W)> {
     ]
 }
 
-/// The frame columns: Length and Time when Table settings shows them and the pane is wide.
+/// The frame columns: those Table settings shows, then the payload. Length and Time need a
+/// pane wider than compact, the rest a wide one, so the payload keeps its room.
 fn frame_cols(app: &App, ink: &grid::Ink, size: Size) -> Vec<(&'static str, W)> {
     let c = app.websockets.columns;
-    let mut out = vec![
-        ("Dir", fit(ink, 0, "Dir")),
-        ("Type", fit(ink, 1, "continuation")),
-    ];
+    let mut out = Vec::new();
+    let mut push = |title: &'static str, widest: &str| {
+        let n = out.len();
+        out.push((title, fit(ink, n, widest)));
+    };
+    if c.direction {
+        push("Dir", "Dir");
+    }
+    push("Type", "continuation");
+    let wide = size == Size::Wide;
     if size != Size::Compact {
-        if c.length {
-            let n = out.len();
-            out.push(("Length", fit(ink, n, "999.9 KB")));
-        }
-        if c.time {
-            let n = out.len();
-            out.push(("Time", fit(ink, n, "00:00:00.000")));
+        for (on, title, widest) in [
+            (c.connection && wide, "Conn", "Conn"),
+            (c.length, "Length", "999.9 KB"),
+            (c.time, "Time", "00:00:00.000"),
+            (c.edited && wide, "Edited", "Edited"),
+            (c.tls && wide, "TLS", "TLS"),
+            (c.notes && wide, "Notes", "A short note here"),
+        ] {
+            if on {
+                push(title, widest);
+            }
         }
     }
     out.push(("Payload", W::Share(1.0)));
@@ -250,7 +557,7 @@ fn connection_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
     let id = c.id;
     let selected = app.websockets.history.selected_connection == Some(id);
     let cols = conn_cols(&ink, size);
-    let cells = if size == Size::Compact {
+    let cells = if size != Size::Wide {
         vec![
             cell(&ink, 0, cols[0].1, num(&ink, id.to_string(), ink.muted)),
             cell(&ink, 1, cols[1].1, data(&ink, c.url.clone(), ink.body)),
@@ -314,6 +621,8 @@ fn frame_row(app: &App, cx: &Cx, f: &WebSocketFrameRecord, size: Size) -> El<App
     } else {
         f.opcode.clone()
     };
+    let annotation = app.websockets.history.notes.get(&id);
+    let tls = connection_of(app, f).is_some_and(|c| c.url.starts_with("wss:"));
     let cells = frame_cols(app, &ink, size)
         .into_iter()
         .enumerate()
@@ -322,8 +631,20 @@ fn frame_row(app: &App, cx: &Cx, f: &WebSocketFrameRecord, size: Size) -> El<App
                 "Dir" => data(&ink, direction_arrow(&f.direction), ink.strong)
                     .tooltip(direction_label(&f.direction)),
                 "Type" => data(&ink, type_label.clone(), ink.body),
+                "Conn" => num(
+                    &ink,
+                    f.connection_id.map_or_else(String::new, |c| c.to_string()),
+                    ink.muted,
+                ),
                 "Length" => num(&ink, format_bytes(f.payload_len), ink.muted),
                 "Time" => data(&ink, format_clock(f.timestamp_ms), ink.muted),
+                "Edited" => words(&ink, if f.edited { "yes" } else { "" }, ink.body),
+                "TLS" => words(&ink, if tls { "yes" } else { "" }, ink.body),
+                "Notes" => words(
+                    &ink,
+                    annotation.map(|n| n.note.clone()).unwrap_or_default(),
+                    ink.body,
+                ),
                 _ => data(
                     &ink,
                     format_frame_preview(&f.payload_preview, 120),
@@ -333,27 +654,82 @@ fn frame_row(app: &App, cx: &Cx, f: &WebSocketFrameRecord, size: Size) -> El<App
             cell(&ink, i, w, inner)
         })
         .collect::<Vec<_>>();
-    row_of(format!("websockets-frame-{id}"), &ink, selected, cells)
-        .on_press(move |s: &mut App| select_frame(s, id))
+    let mut out = row_of(format!("websockets-frame-{id}"), &ink, selected, cells);
+    if let Some(c) = annotation.and_then(|n| theme::highlight_color(t, &n.color)) {
+        out = out.fill(theme::highlight_tint(c, selected));
+    }
+    out.on_press(move |s: &mut App| select_frame(s, id))
+        .on_context_menu_with(move |s: &mut App, _, ev: ContextEvent| {
+            select_frame(s, id);
+            s.websockets.history.menu_frame = Some(id);
+            s.websockets.history.menu.open_at(ev.at);
+        })
 }
 
-/// The frames that pass the search and the Filter panel, in the order they were captured.
-fn shown_frames(app: &App) -> Vec<&WebSocketFrameRecord> {
+/// The frames that pass the search and the Filter panel, in the order they were captured, or
+/// why the search expression does not compile.
+fn shown_frames(app: &App) -> Result<Vec<&WebSocketFrameRecord>, String> {
     let ws = &app.websockets;
-    let q = ws.search.trim().to_lowercase();
-    ws.history
+    let f = ws.filter;
+    let matches = search_matcher(&ws.search, f.regex, f.case_sensitive)?;
+    let notes = &ws.history.notes;
+    Ok(ws
+        .history
         .frames
         .iter()
-        .filter(|f| ws.filter.passes(&f.direction, &f.opcode))
-        .filter(|f| q.is_empty() || f.payload_preview.to_lowercase().contains(&q))
+        .filter(|fr| f.passes(&fr.direction, &fr.opcode))
+        .filter(|fr| !f.with_notes || notes.get(&fr.id).is_some_and(|n| !n.note.is_empty()))
+        .filter(|fr| !f.highlighted || notes.get(&fr.id).is_some_and(|n| !n.color.is_empty()))
+        .filter(|fr| {
+            !f.in_scope_only || connection_of(app, fr).is_some_and(|c| url_in_scope(app, &c.url))
+        })
+        .filter(|fr| matches(&fr.payload_preview))
+        .collect())
+}
+
+/// The connections the list shows: in scope only when the filter asks.
+fn shown_connections(app: &App) -> Vec<i64> {
+    let s = &app.websockets.history;
+    s.connections
+        .iter()
+        .filter(|c| !app.websockets.filter.in_scope_only || url_in_scope(app, &c.url))
+        .map(|c| c.id)
         .collect()
+}
+
+/// The "No connection" row under the connections.
+fn unowned_row(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let s = &app.websockets.history;
+    let cols = conn_cols(&ink, size);
+    let mut cells = vec![
+        cell(&ink, 0, cols[0].1, num(&ink, "", ink.muted)),
+        cell(&ink, 1, cols[1].1, words(&ink, "No connection", ink.body)),
+    ];
+    let count = format!("{} frames", s.unowned);
+    if size != Size::Wide {
+        cells.push(cell(&ink, 2, cols[2].1, data(&ink, count, ink.muted)));
+    } else {
+        cells.push(cell(&ink, 2, cols[2].1, words(&ink, "Proxy", ink.muted)));
+        for (i, w) in cols.iter().enumerate().skip(3) {
+            let inner = if i == 5 {
+                data(&ink, count.clone(), ink.muted)
+            } else {
+                data(&ink, "", ink.muted)
+            };
+            cells.push(cell(&ink, i, w.1, inner));
+        }
+    }
+    row_of("websockets-conn-none", &ink, s.no_connection, cells)
+        .tooltip("Frames captured without a stored connection")
+        .on_press(select_unowned)
 }
 
 fn connections(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
     let s = &app.websockets.history;
-    if s.connections.is_empty() {
+    if s.connections.is_empty() && s.unowned == 0 {
         if s.reading_conns {
             return empty(
                 "websockets-conns-loading",
@@ -371,7 +747,18 @@ fn connections(app: &App, cx: &Cx, size: Size) -> El<App> {
             None,
         );
     }
-    let ids: Vec<i64> = s.connections.iter().map(|c| c.id).collect();
+    let ids = shown_connections(app);
+    if ids.is_empty() && s.unowned == 0 {
+        return empty(
+            "websockets-conns-hidden",
+            "No connection in scope",
+            "Turn off In scope only in the Filter panel to see every connection.",
+            cx,
+            None,
+        );
+    }
+    let unowned = s.unowned > 0;
+    let rows = ids.len() + usize::from(unowned);
     col()
         .key("websockets-conns-table")
         .w_full()
@@ -391,9 +778,30 @@ fn connections(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .child(
                     list(
                         "websockets-conns-rows",
-                        ids.len(),
-                        move |i| ids.get(i).copied().unwrap_or_default(),
-                        move |a, c, i| connection_row(a, c, i, size),
+                        rows,
+                        {
+                            let ids = ids.clone();
+                            move |i| {
+                                ids.get(i).map_or_else(
+                                    || "ws-conn-none".to_string(),
+                                    |id| format!("ws-conn-{id}"),
+                                )
+                            }
+                        },
+                        move |a: &App, c: &Cx, i: usize| match ids.get(i) {
+                            Some(&id) => match a
+                                .websockets
+                                .history
+                                .connections
+                                .iter()
+                                .position(|conn| conn.id == id)
+                            {
+                                Some(at) => connection_row(a, c, at, size),
+                                None => el(),
+                            },
+                            None if unowned => unowned_row(a, c, size),
+                            None => el(),
+                        },
                     )
                     .w_full(),
                 ),
@@ -404,7 +812,7 @@ fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
     let s = &app.websockets.history;
-    if s.selected_connection.is_none() {
+    if s.selected_connection.is_none() && !s.no_connection {
         return empty(
             "websockets-frames-none",
             "No connection selected",
@@ -431,7 +839,18 @@ fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
             None,
         );
     }
-    let shown = shown_frames(app);
+    let shown = match shown_frames(app) {
+        Ok(shown) => shown,
+        Err(e) => {
+            return empty(
+                "websockets-frames-bad-search",
+                "The search is not a valid regex",
+                &e,
+                cx,
+                None,
+            );
+        }
+    };
     if shown.is_empty() {
         return empty(
             "websockets-frames-hidden",
@@ -443,7 +862,7 @@ fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
     }
     let ids: Vec<i64> = shown.iter().map(|f| f.id).collect();
     let rows_ids = ids.clone();
-    col()
+    let table = col()
         .key("websockets-frames-table")
         .w_full()
         .h_full()
@@ -463,7 +882,7 @@ fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
                     list(
                         "websockets-frames-rows",
                         ids.len(),
-                        move |i| ids.get(i).copied().unwrap_or_default(),
+                        move |i| format!("ws-frame-{}", ids.get(i).copied().unwrap_or_default()),
                         move |a: &App, c: &Cx, i: usize| {
                             let id = rows_ids.get(i).copied();
                             match a
@@ -480,7 +899,13 @@ fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
                     )
                     .w_full(),
                 ),
-        )
+        );
+    ContextMenu::new("websockets-frame-menu", table)
+        .items(frame_menu(app))
+        .bind(&app.websockets.history.menu, |s: &mut App| {
+            &mut s.websockets.history.menu
+        })
+        .build(cx)
 }
 
 /// The connections beside the chosen connection's frames.

@@ -11,7 +11,7 @@ use penta_core::store::{
     NewOrganizerItem, ORGANIZER_DEFAULT_COLLECTION_ID, OrganizerCollection, OrganizerFilter,
     OrganizerItem, OrganizerStatus,
 };
-use penta_core::{BlobStore, TrafficTool, WorkspaceStore};
+use penta_core::{BlobStore, HeaderList, TrafficTool, WorkspaceStore};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
     Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, SortOrder, TextAlign, Theme, col, el,
@@ -22,7 +22,7 @@ use crate::App;
 use crate::host::Host;
 use crate::http_text::parse_request;
 use crate::panes::message::{self, MenuKind, Message};
-use crate::panes::{Pane, repeater};
+use crate::panes::{Pane, editor, repeater};
 use crate::theme;
 use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
 
@@ -109,7 +109,39 @@ pub struct OrganizerItemDetail {
     pub item: OrganizerItem,
     pub request_raw: String,
     pub response_raw: Option<String>,
+    /// The content type and bytes of the source exchange's response when it is a picture:
+    /// the stashed response is text, so Render reads the picture from History.
+    pub picture_source: Option<(String, Vec<u8>)>,
 }
+
+/// The content type and body bytes (decoded of any content encoding) of exchange `id`'s
+/// response, when it is an `image/` one that is still stored.
+fn source_picture(store: &WorkspaceStore, blobs: &BlobStore, id: i64) -> Option<(String, Vec<u8>)> {
+    let record = store.get_traffic_by_id(id).ok()??;
+    let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
+    let content_type = headers.get_joined("content-type")?;
+    if !content_type
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("image/")
+    {
+        return None;
+    }
+    let raw = blobs.get(record.response_blob_hash.as_deref()?).ok()?;
+    let body = match headers.get_joined("content-encoding") {
+        Some(enc) => {
+            penta_proxy::encoding::decode_http_body(Some(&enc), &raw, MAX_PICTURE_BYTES)
+                .ok()?
+                .bytes
+        }
+        None if raw.len() <= MAX_PICTURE_BYTES => raw,
+        None => return None,
+    };
+    Some((content_type, body))
+}
+
+/// The largest picture Render shows.
+const MAX_PICTURE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Status code from a raw response's status line (`HTTP/1.1 404 Not Found`).
 pub fn response_status(raw: &str) -> Option<u16> {
@@ -257,13 +289,15 @@ pub fn stash_into_store(
     blobs: &BlobStore,
     input: StashInput,
 ) -> Result<OrganizerItem, String> {
+    // Pinned from writing the bodies until the item names them (see `penta_core::blobs::pin`).
+    let pin = penta_core::blobs::pin();
     let request_blob_hash = blobs
-        .put(input.request_raw.as_bytes())
+        .put(input.request_raw.as_bytes(), &pin)
         .map_err(|e| e.to_string())?;
     let response_blob_hash = input
         .response_raw
         .as_deref()
-        .map(|raw| blobs.put(raw.as_bytes()))
+        .map(|raw| blobs.put(raw.as_bytes(), &pin))
         .transpose()
         .map_err(|e| e.to_string())?;
     let response = input.response_raw.as_deref();
@@ -304,10 +338,14 @@ pub fn load_item_detail(
         .as_deref()
         .map(read_blob)
         .transpose()?;
+    let picture_source = item
+        .source_traffic_id
+        .and_then(|traffic| source_picture(store, blobs, traffic));
     Ok(OrganizerItemDetail {
         item,
         request_raw,
         response_raw,
+        picture_source,
     })
 }
 
@@ -543,6 +581,20 @@ impl Host {
         }
     }
 
+    pub fn organizer_set_highlight(
+        &self,
+        ids: Vec<i64>,
+        color: &'static str,
+    ) -> impl Future<Output = Result<usize, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || store.set_organizer_highlight(&ids, color))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        }
+    }
+
     pub fn organizer_delete_items(
         &self,
         ids: Vec<i64>,
@@ -618,6 +670,20 @@ pub struct State {
     /// Bumped by each item listing; a listing that answers after a newer one was asked for
     /// (a search typed on) is dropped.
     items_query: u64,
+    /// The shown item's request as edited in the request view (the Inspector, Convert
+    /// selection, the request edits), by item id. Not saved: a stashed item stays the evidence
+    /// it was; Send to Repeater and the message menu take the edited request.
+    request_draft: Option<(i64, String)>,
+    /// The Inspector shows in place of the response.
+    inspector: bool,
+    /// The response shows rendered (a picture, an HTML outline) instead of raw.
+    render: bool,
+    /// The shown item's Render, worked out once per item (`editor::Rendered::of`).
+    rendered: Option<(i64, editor::Rendered)>,
+    /// The scheme of the URL pasted as request, which the edited request goes to.
+    paste_scheme: Option<String>,
+    /// Paste URL as request: the URL field's text while it is open.
+    paste_url: Option<String>,
 }
 
 impl Default for State {
@@ -647,6 +713,12 @@ impl Default for State {
             manual_response: String::new(),
             loaded: false,
             items_query: 0,
+            request_draft: None,
+            inspector: false,
+            render: false,
+            rendered: None,
+            paste_scheme: None,
+            paste_url: None,
         }
     }
 }
@@ -744,7 +816,7 @@ fn load_detail(app: &mut App, id: i64) {
 
 /// Show a freshly loaded item. The notes field takes the stored notes, unless this reloads the
 /// shown item (after a status change or a move) and the field holds unsaved edits to it.
-fn apply_detail(o: &mut State, detail: OrganizerItemDetail) {
+fn apply_detail(o: &mut State, mut detail: OrganizerItemDetail) {
     let unsaved = o
         .detail
         .as_ref()
@@ -752,7 +824,93 @@ fn apply_detail(o: &mut State, detail: OrganizerItemDetail) {
     if !unsaved {
         o.notes_draft.clone_from(&detail.item.notes);
     }
+    let id = detail.item.id;
+    if o.request_draft.as_ref().is_some_and(|(d, _)| *d != id) {
+        o.request_draft = None;
+        o.paste_scheme = None;
+        o.paste_url = None;
+    }
+    let source = detail.picture_source.take();
+    if o.rendered.as_ref().is_none_or(|(r, _)| *r != id) {
+        o.rendered = detail.response_raw.as_deref().map(|resp| {
+            let raw = editor::raw::Raw::parse(resp);
+            let content_type = raw.header("content-type").unwrap_or_default();
+            (
+                id,
+                editor::Rendered::of(content_type, raw.body.as_bytes(), source),
+            )
+        });
+    }
     o.detail = Some(detail);
+}
+
+/// The shown item's request: the edited one when there is one, else the stashed one.
+fn shown_request(o: &State) -> Option<&str> {
+    let d = o.detail.as_ref()?;
+    Some(match &o.request_draft {
+        Some((id, text)) if *id == d.item.id => text.as_str(),
+        _ => d.request_raw.as_str(),
+    })
+}
+
+/// The URL the shown request goes to: the stashed item's, unless the request was edited.
+fn shown_url(o: &State) -> Option<String> {
+    let d = o.detail.as_ref()?;
+    let req = shown_request(o)?;
+    if o.request_draft.is_none() {
+        return Some(d.item.url.clone());
+    }
+    Some(draft_url(&d.item.url, req, o.paste_scheme.as_deref()))
+}
+
+/// The URL an edited request goes to: the scheme of the URL pasted as request (`pasted`), else
+/// the item's; the Host header's host, else the item's; the request line's target.
+fn draft_url(item_url: &str, request: &str, pasted: Option<&str>) -> String {
+    let raw = editor::raw::Raw::parse(request);
+    let (_, target, _) = raw.request_line();
+    let scheme = pasted.unwrap_or_else(|| item_url.split_once("://").map_or("https", |(s, _)| s));
+    let host = raw
+        .header("host")
+        .map(str::to_string)
+        .unwrap_or_else(|| split_item_url(item_url).0);
+    format!("{scheme}://{host}{target}")
+}
+
+fn set_request_draft(app: &mut App, text: String) {
+    if let Some(d) = &app.organizer.detail {
+        let id = d.item.id;
+        app.organizer.request_draft = (text != d.request_raw).then_some((id, text));
+        if app.organizer.request_draft.is_none() {
+            app.organizer.paste_scheme = None;
+        }
+    }
+}
+
+/// Paste URL as request: the typed URL becomes a GET in the request view.
+fn paste_url_as_request(app: &mut App) {
+    let Some(typed) = app.organizer.paste_url.clone() else {
+        return;
+    };
+    let current = shown_request(&app.organizer).map(editor::raw::Raw::parse);
+    match editor::raw::request_for_url(&typed, current.as_ref()) {
+        Some((url, text)) => {
+            set_request_draft(app, text);
+            app.organizer.paste_scheme = url.split_once("://").map(|(s, _)| s.to_string());
+            app.organizer.paste_url = None;
+        }
+        None => app.toast(Tone::Warning, "Enter an http(s) URL or a host name."),
+    }
+}
+
+fn set_highlight(app: &mut App, id: i64, color: &'static str) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(
+        host.organizer_set_highlight(vec![id], color),
+        |app, _, result| match result {
+            Ok(_) => reload_items(app),
+            Err(e) => app.toast(Tone::Danger, format!("Highlight not saved: {e}")),
+        },
+    );
 }
 
 fn select_collection(app: &mut App, id: i64) {
@@ -993,13 +1151,14 @@ fn delete_item(app: &mut App, id: i64) {
 }
 
 fn send_to_repeater(app: &mut App, act: &mut Act) {
-    let Some(detail) = app.organizer.detail.clone() else {
+    let o = &app.organizer;
+    let (Some(request), Some(url)) = (shown_request(o).map(str::to_string), shown_url(o)) else {
         return;
     };
-    let body = parse_request(&detail.request_raw)
+    let body = parse_request(&request)
         .map(|r| r.body.into_bytes())
         .unwrap_or_default();
-    repeater::load_request(app, act, &detail.item.url, detail.request_raw, body);
+    repeater::load_request(app, act, &url, request, body);
 }
 
 /// What stashing `msg` into the shown collection stores.
@@ -1063,7 +1222,14 @@ fn toggle_status(app: &mut App, st: OrganizerStatus) {
 /// (the menu reads a recorded exchange's request when it needs it).
 fn item_message(o: &State, id: i64) -> Option<Message> {
     if let Some(d) = o.detail.as_ref().filter(|d| d.item.id == id) {
-        return Some(Message::from_organizer(d));
+        let mut msg = Message::from_organizer(d);
+        if let (Some(request), Some(url)) = (shown_request(o), shown_url(o))
+            && o.request_draft.is_some()
+        {
+            // The edited request is not the recorded exchange any more.
+            msg = Message::from_raw(&url, request.to_string(), msg.response, "Organizer");
+        }
+        return Some(msg);
     }
     let item = o.items.iter().find(|i| i.id == id)?;
     let (host, _) = split_item_url(&item.url);
@@ -1093,12 +1259,13 @@ fn message_menu(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
     let Some(msg) = item_message(o, id) else {
         return Vec::new();
     };
-    let has_notes = o
-        .items
-        .iter()
-        .find(|i| i.id == id)
-        .is_some_and(|i| !i.notes.is_empty());
+    let row = o.items.iter().find(|i| i.id == id);
+    let has_notes = row.is_some_and(|i| !i.notes.is_empty());
+    let current = row.map_or("", |i| i.highlight.as_str());
     let kind = MenuKind::default()
+        .highlight_with(current, move |s: &mut App, color| {
+            set_highlight(s, id, color)
+        })
         .note(
             if has_notes {
                 "Edit note…"
@@ -1628,7 +1795,7 @@ const ORG_COLS: [OrgCol; 9] = [
     OrgCol {
         id: "time",
         title: "Time",
-        width: 76.0,
+        width: 84.0,
         sort: SortColumn::Time,
         numeric: false,
         keep: 2,
@@ -1858,7 +2025,9 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
                 };
                 grid::cell(&ink, d, w, inner)
             });
-            grid::row_of(&ink, chosen, None, min_w, cells)
+            let tint = theme::highlight_color(t, &item.highlight)
+                .map(|c| theme::highlight_tint(c, chosen));
+            grid::row_of(&ink, chosen, tint, min_w, cells)
                 .key(format!("organizer-item-{id}"))
                 .cursor(Cursor::Pointer)
                 .on_press(move |app: &mut App| select_item(app, id))
@@ -1938,6 +2107,173 @@ fn raw_message_well(
         .on_context_menu_with(|app: &mut App, _, ev: ContextEvent| {
             open_menu(app, MenuTarget::Detail, ev.at);
         })
+}
+
+/// The request view's text area key (its field is `<key>:area`).
+const REQ_AREA: &str = "organizer-req-edit";
+const REQ_MENU: &str = "organizer-req-edit-menu";
+
+/// The request view: the raw request, editable (not saved: see `State::request_draft`), its
+/// Edit menu (Convert selection, Change request method, Change body encoding, Paste URL as
+/// request, Revert), the Inspector toggle and Copy.
+fn request_well(app: &App, cx: &Cx) -> El<App> {
+    let o = &app.organizer;
+    let text = shown_request(o).unwrap_or_default().to_string();
+    let edited = o.request_draft.is_some();
+    let apply: editor::OnText = std::sync::Arc::new(|s: &mut App, _, t| set_request_draft(s, t));
+    let items = editor::edit_menu(cx, &text, REQ_AREA, &apply, |s: &mut App, _| {
+        s.organizer.paste_url = Some(String::new());
+    });
+    let revert = edited.then(|| {
+        ui::button(cx, "organizer-req-revert", "Revert", Kind::Ghost)
+            .on_press(|s: &mut App, _| {
+                s.organizer.request_draft = None;
+                s.organizer.paste_scheme = None;
+                s.organizer.paste_url = None;
+            })
+            .build(cx)
+            .tooltip("Back to the stashed request")
+    });
+    let copy = {
+        let content = text.clone();
+        ui::icon_button(cx, "organizer-req-copy", "Copy request", Builtin::Copy)
+            .on_press(move |app: &mut App, act| {
+                act.copy(content.clone());
+                app.toast(Tone::Neutral, "Request copied.");
+            })
+            .build(cx)
+            .tooltip("Copy request")
+    };
+    let inspector = ui::chip_toggle(cx, "organizer-inspector", "Inspector", o.inspector)
+        .on_change(|s: &mut App, _, on| s.organizer.inspector = on)
+        .build(cx);
+    let title = if edited { "Request, edited" } else { "Request" };
+    let head = ui::section_header(
+        cx,
+        "organizer-req-head",
+        title,
+        revert.into_iter().chain([
+            editor::edit_dropdown(app, cx, REQ_MENU, items),
+            inspector,
+            copy,
+        ]),
+    );
+    let area = ui::text_area(REQ_AREA, "Request", text)
+        .mono()
+        .fill()
+        .on_change(|s: &mut App, _, t| set_request_draft(s, t))
+        .build(cx)
+        .grow(1.0);
+    let paste = o.paste_url.as_ref().map(|typed| {
+        ui::popover_panel("organizer-paste-url", REQ_MENU, "Paste URL as request")
+            .width(320.0)
+            .child(
+                ui::field(cx, "organizer-paste-url-input", "URL", typed.clone())
+                    .placeholder("https://host/path?query")
+                    .on_change(|s: &mut App, _, v| s.organizer.paste_url = Some(v))
+                    .on_submit(|s: &mut App, _| paste_url_as_request(s))
+                    .build(cx),
+            )
+            .child(
+                ui::button(
+                    cx,
+                    "organizer-paste-url-use",
+                    "Use as request",
+                    Kind::Primary,
+                )
+                .disabled(typed.trim().is_empty())
+                .on_press(|s: &mut App, _| paste_url_as_request(s))
+                .build(cx),
+            )
+            .on_close(|s: &mut App, _| s.organizer.paste_url = None)
+            .build(cx)
+    });
+    col()
+        .key("organizer-req")
+        .w_full()
+        .h_full()
+        .child(head)
+        .child(col().w_full().grow(1.0).h(0.0).child(area))
+        .children(paste)
+        .on_context_menu_with(|app: &mut App, _, ev: ContextEvent| {
+            open_menu(app, MenuTarget::Detail, ev.at);
+        })
+}
+
+/// The Inspector over the shown request (edits go to the request view) and the stashed
+/// response's headers (read-only: the response is evidence).
+fn inspector_well(app: &App, cx: &Cx, detail: &OrganizerItemDetail) -> El<App> {
+    let o = &app.organizer;
+    let request = shown_request(o).unwrap_or_default();
+    let msg = Message {
+        request: request.to_string(),
+        response: detail.response_raw.clone(),
+        ..Message::default()
+    };
+    let selected = editor::selected_text(cx, REQ_AREA, request);
+    let edits = editor::Edits::default().on_request(|s: &mut App, _, t| set_request_draft(s, t));
+    col()
+        .key("organizer-inspector-well")
+        .w_full()
+        .h_full()
+        .child(ui::section_header(
+            cx,
+            "organizer-inspector-head",
+            "Inspector",
+            [],
+        ))
+        .child(editor::inspector(
+            cx,
+            "organizer-inspector-body",
+            &msg,
+            selected,
+            edits,
+        ))
+}
+
+/// The response view: raw, or rendered (a picture, an HTML outline).
+fn response_well(app: &App, cx: &Cx, detail: &OrganizerItemDetail) -> El<App> {
+    let o = &app.organizer;
+    let Some(resp) = detail.response_raw.as_deref().filter(|r| !r.is_empty()) else {
+        return raw_message_well(
+            cx,
+            "organizer-res",
+            "Response",
+            None,
+            "No response was stashed with this item.",
+        );
+    };
+    if !o.render {
+        return raw_message_well(cx, "organizer-res", "Response", Some(resp), "")
+            .child(render_switch(cx, o.render));
+    }
+    let body = match o.rendered.as_ref().filter(|(id, _)| *id == detail.item.id) {
+        Some((_, rendered)) => editor::render_view(cx, "organizer-res-render", rendered),
+        None => ui::loading_state(cx, "organizer-res-render", "Reading the response"),
+    };
+    col()
+        .key("organizer-res")
+        .w_full()
+        .h_full()
+        .child(ui::section_header(cx, "organizer-res-head", "Response", []))
+        .child(body)
+        .child(render_switch(cx, o.render))
+}
+
+/// Raw or Render, under the response.
+fn render_switch(cx: &Cx, render: bool) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    row()
+        .key("organizer-res-mode-row")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::XS)
+        .child(
+            ui::segmented("organizer-res-mode", "Response view", ["Raw", "Render"])
+                .selected(Some(usize::from(render)))
+                .on_select(|s: &mut App, _, i| s.organizer.render = i == 1)
+                .build(cx),
+        )
 }
 
 fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
@@ -2036,20 +2372,12 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(status_sel.shrink(0.0))
         .child(move_sel.shrink(0.0));
 
-    let req_well = raw_message_well(
-        cx,
-        "organizer-req",
-        "Request",
-        Some(detail.request_raw.as_str()),
-        "No request stored.",
-    );
-    let res_well = raw_message_well(
-        cx,
-        "organizer-res",
-        "Response",
-        detail.response_raw.as_deref(),
-        "No response was stashed with this item.",
-    );
+    let req_well = request_well(app, cx);
+    let res_well = if o.inspector {
+        inspector_well(app, cx, detail)
+    } else {
+        response_well(app, cx, detail)
+    };
 
     let messages = if compact {
         col()
@@ -2178,6 +2506,41 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pasted_url_keeps_its_scheme_and_a_bare_host_is_http() {
+        let item = "http://old.test/a";
+        let req = |host: &str| format!("GET /x?y=1 HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let (url, text) = editor::raw::request_for_url("https://a.test/x?y=1", None).unwrap();
+        let pasted = url.split_once("://").map(|(s, _)| s);
+        assert_eq!(draft_url(item, &text, pasted), "https://a.test/x?y=1");
+        let (url, text) = editor::raw::request_for_url("shop.test/x?y=1", None).unwrap();
+        let pasted = url.split_once("://").map(|(s, _)| s);
+        assert_eq!(
+            draft_url("https://old.test/", &text, pasted),
+            "http://shop.test/x?y=1"
+        );
+        // An edit with nothing pasted goes to the item's scheme.
+        assert_eq!(
+            draft_url("https://old.test/", &req("b.test"), None),
+            "https://b.test/x?y=1"
+        );
+    }
+
+    #[test]
+    fn render_works_once_and_needs_the_real_bytes_for_a_picture() {
+        let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
+        let shown = editor::Rendered::of("image/png", b"[Binary body, 12 bytes]", None);
+        assert!(matches!(shown, editor::Rendered::PictureMissing));
+        let shown = editor::Rendered::of(
+            "image/png",
+            b"[Binary body, 12 bytes]",
+            Some(("image/png".to_string(), png)),
+        );
+        assert!(matches!(shown, editor::Rendered::Picture(_)));
+        let page = editor::Rendered::of("text/html", b"<title>Shop</title><p>Hi</p>", None);
+        assert!(matches!(&page, editor::Rendered::Outline(text, _) if text.contains("Hi")));
+    }
 
     #[test]
     fn reloading_the_shown_item_keeps_unsaved_notes() {
