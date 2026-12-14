@@ -1223,3 +1223,29 @@ fn a_shell_without_the_hook_is_not_sent_input_for_a_line_mode_program() {
         "{notes:?}"
     );
 }
+
+#[test]
+fn ctrl_c_still_stops_a_line_mode_program_in_a_shell_without_the_hook() {
+    let (_guard, folder) = workspace("/bin/sh");
+    let mut rt = runtime(&folder);
+    step(&mut rt, &folder, OPEN_TERMINAL);
+    shell_ready(&mut rt);
+    let ran = folder.join("ran");
+    command(&mut rt, &folder, "sleep 600");
+    until(&mut rt, "sleep in the foreground", |app| {
+        app.terminal.active_tab().unwrap().shell_in_foreground == Some(false)
+    });
+    step(
+        &mut rt,
+        &folder,
+        &format!("focus {INPUT_KEY}\ntype touch {}\nkey Enter", ran.display()),
+    );
+    let sid = rt.state().terminal.active_tab().unwrap().id.clone();
+    rt.update(|app, _| super::write_bytes_to_pty(app, &sid, vec![3], super::Input::Raw));
+    until(&mut rt, "sleep to be interrupted", |app| {
+        app.terminal.active_tab().unwrap().shell_in_foreground == Some(true)
+    });
+    let screen = probe_prompt(&mut rt, &folder);
+    assert!(!ran.exists(), "typed-ahead input ran after the interrupt");
+    assert!(!screen.contains("not found"), "{screen}");
+}

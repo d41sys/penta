@@ -6,8 +6,6 @@
 (( ${+_penta_integrated} )) && builtin return 0
 typeset -g _penta_integrated=1
 builtin zmodload zsh/datetime 2>/dev/null
-# The drain secret stays in this shell: programs it starts must not be able to read it.
-builtin typeset +x PENTA_DRAIN 2>/dev/null
 
 typeset -g _penta_dir=${${(%):-%x}:A:h}
 typeset -g _penta_started= _penta_status=0 _penta_duration=0

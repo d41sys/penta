@@ -63,6 +63,12 @@ pub fn install_shell_integration(app_root: &Path) -> Result<PathBuf, PtyError> {
     let fail =
         |what: &str, e: &dyn std::fmt::Display| PtyError::Integration(format!("{what}: {e}"));
     let dir = app_root.join(DIR);
+    if std::fs::symlink_metadata(app_root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(PtyError::Integration(format!(
+            "{} is a link; the shell's hooks are not installed through links",
+            app_root.display()
+        )));
+    }
     std::fs::create_dir_all(app_root).map_err(|e| fail("creating the app folder", &e))?;
     let mut folders: Vec<PathBuf> = vec![dir.clone()];
     folders.extend(
@@ -267,6 +273,12 @@ mod tests {
         std::fs::remove_dir_all(dir.join("zsh"))?;
         symlink(&outside, dir.join("zsh"))?;
         assert!(install_shell_integration(&root).is_err());
+        assert_eq!(std::fs::read_dir(&outside)?.count(), 0);
+
+        // The same for the app folder itself.
+        let linked = scratch.join("linked-root");
+        symlink(&outside, &linked)?;
+        assert!(install_shell_integration(&linked).is_err());
         assert_eq!(std::fs::read_dir(&outside)?.count(), 0);
         std::fs::remove_dir_all(&scratch)?;
         Ok(())

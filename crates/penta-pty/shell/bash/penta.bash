@@ -3,6 +3,9 @@
 # Penta would otherwise start (login or not) reads them, then adds the hooks. Every prompt reports
 # OSC 133;D;<exit> (after a command), OSC 6973;prompt;<json>, OSC 7 and, inside PS1, OSC 133;A /
 # 133;B around the prompt; each command reports OSC 133;C as it starts. Works with bash 3.2+.
+# The drain secret stays in this shell, from before any user file runs: nothing they or the
+# shell start (a tmux server, a direnv hook) may inherit it.
+builtin export -n PENTA_DRAIN 2>/dev/null
 if [ -n "${PENTA_BASH_INJECT-}" ]; then
   _penta_login=${PENTA_BASH_LOGIN-}
   builtin unset PENTA_BASH_INJECT PENTA_BASH_LOGIN
@@ -24,8 +27,6 @@ fi
 
 if [[ $- == *i* && -z ${_penta_integrated-} ]]; then
 _penta_integrated=1
-# The drain secret stays in this shell: programs it starts must not be able to read it.
-builtin export -n PENTA_DRAIN 2>/dev/null
 _penta_dir=${BASH_SOURCE[0]%/*}
 _penta_status=0
 _penta_duration=0

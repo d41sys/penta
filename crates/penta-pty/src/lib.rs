@@ -1453,6 +1453,73 @@ mod tests {
         Ok(())
     }
 
+    /// The user's startup files, and what they start, must not inherit the drain secret, while
+    /// the hook keeps it for itself.
+    #[cfg(unix)]
+    async fn user_files_never_see_the_drain_token(
+        label: &str,
+        shell: &str,
+        rc_files: &[&str],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let home =
+            std::env::temp_dir().join(format!("penta-pty-token-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&home)?;
+        let rc = "env | grep PENTA_DRAIN > \"$HOME/rc-env.txt\"\n\
+                  ( env > \"$HOME/child-env.txt\" ) &\n\
+                  wait\n";
+        for name in rc_files {
+            std::fs::write(home.join(name), rc)?;
+        }
+        let out = integrated_output(
+            label,
+            shell,
+            Some(&home),
+            b"echo S_${PENTA_DRAIN:+yes}_E C$(env | grep -c '^PENTA_DRAIN=')C\n",
+            |out| out.contains("C0C") || out.contains("C1C"),
+        )
+        .await?;
+        let seen = std::fs::read_to_string(home.join("rc-env.txt"))?;
+        let child = std::fs::read_to_string(home.join("child-env.txt"))?;
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(
+            seen.is_empty(),
+            "a user startup file saw the token: {seen:?}"
+        );
+        assert!(
+            !child.contains("PENTA_DRAIN"),
+            "a process started by a user startup file inherited the token"
+        );
+        assert!(out.contains("S_yes_E"), "the hook lost the token: {out:?}");
+        assert!(
+            out.contains("C0C"),
+            "the session still exports the token: {out:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zsh_user_files_never_see_the_drain_token() -> Result<(), Box<dyn std::error::Error>> {
+        if !Path::new("/bin/zsh").exists() {
+            return Ok(());
+        }
+        user_files_never_see_the_drain_token("zsh-token", "/bin/zsh", &[".zshenv", ".zshrc"]).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_user_files_never_see_the_drain_token() -> Result<(), Box<dyn std::error::Error>> {
+        if !Path::new("/bin/bash").exists() {
+            return Ok(());
+        }
+        user_files_never_see_the_drain_token(
+            "bash-token",
+            "/bin/bash",
+            &[".bashrc", ".bash_profile"],
+        )
+        .await
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn the_bash_hook_drops_typeahead() -> Result<(), Box<dyn std::error::Error>> {

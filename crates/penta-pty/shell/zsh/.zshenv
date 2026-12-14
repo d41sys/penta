@@ -2,6 +2,9 @@
 # here sources the user's own one (from their ZDOTDIR, else HOME) at top level, as zsh would, and
 # the hooks are added after the user's .zshrc. ZDOTDIR goes back to the user's value before the
 # first prompt.
+# The drain secret stays in this shell, from before any user file runs: nothing they or the
+# shell start (a tmux server, a direnv hook) may inherit it.
+builtin typeset +x PENTA_DRAIN 2>/dev/null
 _penta_zdotdir=$ZDOTDIR
 # The user's .zshenv sees ZDOTDIR as the shell would have: their value, or unset.
 if [[ -n ${PENTA_USER_ZDOTDIR+x} ]]; then

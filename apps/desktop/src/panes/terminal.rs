@@ -682,6 +682,11 @@ async fn spawn_pty_session_on_host(
                 && !writer.has_prompt_hook()
                 && writer.foreground_in_line_mode() == Some(true)
             {
+                // The interrupt key still works: the job gets the signal the terminal would
+                // have raised. (Ctrl+Z and Ctrl+\ are held back with the rest.)
+                if kind == Input::Raw && bytes.contains(&3) {
+                    writer.interrupt_foreground();
+                }
                 if kind == Input::Raw && !std::mem::replace(&mut told_held, true) {
                     let sid = writer_sid.clone();
                     writer_ui.send(move |app: &mut App, _| {
