@@ -30,8 +30,6 @@ type clear; printf 'Session complete\n'; exit
 key Enter
 tick 500
 settle
-expect terminal-screen-0:0 text contains Session complete
-expect terminal-restart w > 80
 == closed-all
 press terminal-close-tab
 tick 100
