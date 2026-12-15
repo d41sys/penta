@@ -572,6 +572,8 @@ pub struct State {
     file_loading: bool,
     /// The line to bring into view once the file being read arrives.
     pending_line: Option<u32>,
+    /// A file to show once the repository being opened has been read (Files' "Send to Code review").
+    pending_file: Option<String>,
     repo_error: Option<String>,
     repo_busy: bool,
 
@@ -692,6 +694,7 @@ impl Default for State {
             selected_file_error: None,
             file_loading: false,
             pending_line: None,
+            pending_file: None,
             repo_error: None,
             repo_busy: false,
 
@@ -874,6 +877,9 @@ fn open_repo_action(app: &mut App) {
                         Tone::Success,
                         format!("Opened confined repository ({count} files indexed)."),
                     );
+                    if let Some(path) = app.code_review.pending_file.take() {
+                        select_repo_file(app, path);
+                    }
                 }
                 Err(err) => {
                     app.code_review.repo_error = Some(err.clone());
@@ -924,6 +930,24 @@ fn select_repo_file(app: &mut App, rel_path: String) {
             }
         },
     );
+}
+
+/// Files' "Send to Code review": shows `rel`, a file under `root`, in the viewer, opening
+/// `root` as the repository first when another one is open.
+pub(crate) fn review_file(app: &mut App, act: &mut Act, root: PathBuf, rel: String) {
+    app.open_pane(act, Pane::CodeReview);
+    let open = app
+        .code_review
+        .opened_repo_root
+        .as_deref()
+        .is_some_and(|r| r == root.as_path() || root.canonicalize().is_ok_and(|c| c == r));
+    if open {
+        select_repo_file(app, rel);
+    } else {
+        app.code_review.repo_path = root.display().to_string();
+        app.code_review.pending_file = Some(rel);
+        open_repo_action(app);
+    }
 }
 
 /// The key of 1-based `line` in the file editor (the kit numbers its lines from 0).

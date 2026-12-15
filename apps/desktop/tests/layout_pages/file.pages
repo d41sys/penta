@@ -1,0 +1,65 @@
+== empty
+tick 200
+settle
+
+== panel-open
+key b cmd
+tick 300
+settle
+
+== new-file
+press files-options
+tick 100
+press files-new
+tick 100
+focus files-new-name:input
+type reports/summary.md
+tick 100
+settle
+
+== file-tab
+press files-new-dialog-primary
+tick 500
+settle
+
+== edit
+press files-edit
+tick 100
+focus files-code:input
+type # Summary
+key Enter
+type Reflected XSS on /search, parameter q.
+tick 100
+settle
+
+== saved
+press files-save
+tick 500
+settle
+
+== preview-card
+press files-close
+tick 200
+press files-row-reports/summary.md
+tick 300
+settle
+
+== filtered
+focus files-filter:input
+type summary
+tick 200
+settle
+
+== filter-empty
+key a cmd
+type no-such-file-zz
+tick 200
+settle
+
+== options
+key a cmd
+key Backspace
+tick 100
+press files-options
+tick 100
+settle

@@ -14,7 +14,7 @@ use super::Size;
 use super::layout::divider;
 use super::part::frame;
 use super::text;
-use super::tokens::{Tokens, space};
+use super::tokens::{Parts, Tokens, space};
 use crate::App;
 
 /// The least width a row keeps for its words beside its control.
@@ -153,15 +153,16 @@ pub fn section_notes<'a>(
     if let Some(d) = description {
         head = head.child(text::body(t, d).color(t.colors.text_muted));
     }
-    let group = frame(
-        col()
-            .key(format!("{key}-group"))
-            .w_full()
-            .pad_xy(tk.inset, 0.0)
-            .child(rows(cx, &format!("{key}-rows"), body)),
-        t,
-        None,
-    );
+    let group = col()
+        .key(format!("{key}-group"))
+        .w_full()
+        .pad_xy(tk.inset, 0.0)
+        .child(rows(cx, &format!("{key}-rows"), body));
+    // Lines: rows under a hairline, no box. Surfaces: a card.
+    let group = match tk.parts {
+        Parts::Lines => col().w_full().child(divider(t)).child(group),
+        Parts::Surfaces => frame(group, t, None),
+    };
     let mut notes = notes.into_iter().peekable();
     let notes = notes.peek().is_some().then(|| {
         col()

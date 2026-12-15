@@ -283,7 +283,13 @@ fn select_section(app: &mut App, section: Section) {
 pub fn terminal_launch(store: &WorkspaceStore, cfg: &mut PtyConfig) -> Result<(), String> {
     let saved = prefs::load_terminal_prefs(store)?;
     cfg.shell = penta_pty::resolve_shell_setting(&saved.shell).map_err(|e| e.to_string())?;
+    cfg.native_prompt = saved.native_prompt;
     Ok(())
+}
+
+/// Whether selecting text in a terminal copies it. An unreadable setting is off.
+pub fn terminal_copy_on_select(store: &WorkspaceStore) -> bool {
+    prefs::load_terminal_prefs(store).is_ok_and(|p| p.copy_on_select)
 }
 
 /// The Terminal section's scrollback: the rows a new terminal keeps. An unreadable setting
@@ -635,7 +641,7 @@ mod tests {
     use crate::backend::approval_gate;
     use crate::backend::workspace_catalog::create_workspace_dir;
     use crate::host::Host;
-    use crate::shell::appearance::{Appearance, Layout, TabsPlace, ThemePref};
+    use crate::shell::appearance::{Appearance, TabsPlace, ThemePref};
     use crate::theme::Accent;
 
     // ---- A headless window ----------------------------------------------------------------
@@ -659,6 +665,11 @@ mod tests {
         for _ in 0..20 {
             rt.advance(0.1);
         }
+    }
+
+    /// The Surfaces look: panes as islands with gaps, rounded corners and a focus edge.
+    fn surfaces(rt: &mut Runtime<App>) {
+        appearance(rt, |a| a.look.parts = crate::ui::Parts::Surfaces);
     }
 
     fn open_on(rt: &mut Runtime<App>, section: Section) {
@@ -837,6 +848,7 @@ mod tests {
     #[test]
     fn corners_change_islands_controls_and_tags() {
         let (_dir, mut rt) = window((1280.0, 800.0));
+        surfaces(&mut rt);
         let mut seen = Vec::new();
         for corners in [CornerStyle::Sharp, CornerStyle::Soft, CornerStyle::Round] {
             appearance(&mut rt, |a| a.look.corners = corners);
@@ -896,6 +908,7 @@ mod tests {
     #[test]
     fn the_accent_colours_the_focused_island() {
         let (_dir, mut rt) = window((1280.0, 800.0));
+        surfaces(&mut rt);
         // Only the focused island of a tab with several panes has an edge: split one in.
         rt.update(|app, act| {
             app.split(act, crate::shell::Axis::Right, crate::panes::Pane::Repeater)
@@ -918,8 +931,6 @@ mod tests {
     fn choosing_surfaces_applies_at_once_and_the_row_is_in_appearance() {
         let (_dir, mut rt) = window((1280.0, 800.0));
         open_on(&mut rt, Section::Appearance);
-        let group = "settings-appearance-1-group";
-        let lines = drawn(&mut rt, group, "Border");
         assert!(rt.press_key("settings-parts:1"));
         for _ in 0..20 {
             rt.advance(0.1);
@@ -927,24 +938,27 @@ mod tests {
         let mut chosen = None;
         rt.update(|app, _| chosen = Some(app.shell.appearance.look.parts));
         assert_eq!(chosen, Some(crate::ui::Parts::Surfaces));
-        let r = rt.rect_of(group).unwrap();
-        let head = format!("Border {{ rect: {r:?}");
         assert!(
-            !rt.frame()
-                .cmds
-                .iter()
-                .any(|c| format!("{c:?}").starts_with(&head)),
-            "the group's line is gone in Surfaces, it was {lines}"
+            rt.rect_of(ISLAND).unwrap().x > 1.0,
+            "Surfaces: panes are tiles"
+        );
+        assert!(rt.press_key("settings-parts:0"));
+        for _ in 0..20 {
+            rt.advance(0.1);
+        }
+        assert!(
+            rt.rect_of(ISLAND).unwrap().x < 1.0,
+            "Lines: panes meet the edge"
         );
     }
 
     #[test]
-    fn flush_layout_takes_the_gaps_and_corners_away() {
+    fn the_lines_look_takes_the_gaps_and_corners_away() {
         let (_dir, mut rt) = window((1280.0, 800.0));
-        appearance(&mut rt, |a| a.layout = Layout::Islands);
+        appearance(&mut rt, |a| a.look.parts = crate::ui::Parts::Surfaces);
         let islands = rt.rect_of(ISLAND).unwrap();
         assert!(radius(&mut rt, ISLAND) > 0.0);
-        appearance(&mut rt, |a| a.layout = Layout::Flush);
+        appearance(&mut rt, |a| a.look.parts = crate::ui::Parts::Lines);
         let flush = rt.rect_of(ISLAND).unwrap();
         assert!(flush.x < islands.x && flush.w > islands.w);
         assert_eq!(radius(&mut rt, ISLAND), 0.0);
@@ -1006,6 +1020,7 @@ mod tests {
     #[test]
     fn the_gaps_set_the_room_between_panes_and_round_the_window() {
         let (_dir, mut rt) = window((1280.0, 800.0));
+        surfaces(&mut rt);
         split_in(&mut rt, crate::panes::Pane::Repeater);
         for (pane_gap, edge_gap) in [(4u8, 0u8), (16, 12)] {
             appearance(&mut rt, |a| {
@@ -1022,6 +1037,7 @@ mod tests {
     #[test]
     fn the_pane_gap_row_moves_the_panes() {
         let (_dir, mut rt) = window((1280.0, 800.0));
+        surfaces(&mut rt);
         split_in(&mut rt, crate::panes::Pane::Repeater);
         let gap = |rt: &mut Runtime<App>| {
             let a = rt.rect_of(ISLAND).unwrap();
@@ -1181,7 +1197,7 @@ mod tests {
             ChatWidth::Full,
         ] {
             appearance(&mut rt, |a| a.chat_width = w);
-            seen.push(rt.rect_of("agent-auto-empty-prompts").unwrap().w);
+            seen.push(rt.rect_of("agent-empty-prompts").unwrap().w);
         }
         assert!(seen.windows(2).all(|p| p[0] < p[1]), "{seen:?}");
         assert!(seen[0] <= 600.0 && seen[2] <= 960.0);
@@ -1334,6 +1350,32 @@ mod tests {
             super::terminal_scrollback(&store),
             super::prefs::SCROLLBACK_RANGE.0
         );
+    }
+
+    #[test]
+    fn the_prompt_and_copy_switches_are_read_back() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let mut cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
+        assert!(!super::terminal_copy_on_select(&store), "off until chosen");
+        terminal_launch(&store, &mut cfg).unwrap();
+        assert!(cfg.native_prompt, "on until turned off");
+
+        // A blob from before these switches keeps both defaults.
+        store
+            .set_kv(TERMINAL_PREFS_KV, r#"{"shell":""}"#, 1)
+            .unwrap();
+        terminal_launch(&store, &mut cfg).unwrap();
+        assert!(cfg.native_prompt && !super::terminal_copy_on_select(&store));
+
+        let flipped = TerminalPrefs {
+            native_prompt: false,
+            copy_on_select: true,
+            ..TerminalPrefs::default()
+        };
+        save_kv_json(&store, TERMINAL_PREFS_KV, &flipped).unwrap();
+        terminal_launch(&store, &mut cfg).unwrap();
+        assert!(!cfg.native_prompt);
+        assert!(super::terminal_copy_on_select(&store));
     }
 
     #[test]

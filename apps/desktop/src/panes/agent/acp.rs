@@ -1,9 +1,11 @@
-//! ACP Bridge mode: manages one live external ACP agent session (`omp`, Claude Code, Codex,
-//! Copilot, Gemini, or custom adapters) over stdio JSON-RPC via `penta_agent::acp_client::AcpClient`,
-//! with live transcript streaming and an interactive scope + approval-rule Permission Gate.
+//! ACP as a backend of the chat: one live external agent session (`omp`, Claude Code, Codex,
+//! Copilot, Gemini, or a custom adapter) over stdio JSON-RPC via
+//! `penta_agent::acp_client::AcpClient`. A chat whose backend is an ACP agent is an ordinary
+//! chat of the registry: the agent's updates become its entries, and what the agent asks to
+//! run is gated by scope and the saved approval rules before the operator is asked, inline in
+//! that chat.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -17,20 +19,21 @@ use penta_core::WorkspaceStore;
 use penta_policy::PolicyDecision;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use weft::Proxy;
 use weft::kit::Tone;
-use weft::{Align, Builtin, Cx, El, Justify, Proxy, col, el, row, wrap_row};
 
-use super::chat;
+use super::autonomous::{client_proxy_addr, persist, set_backend, sync};
+use super::backend::Linked;
+use super::chats::TaskRecord;
+use super::model::{AgentEntry, Backend, ChatId, ChatMode, FinishReason, PlanStep, ToolStatus};
 use super::settings::{
-    AcpAgentConfig, DetectedAgent, agent_env, load_settings, remember_agent_model,
-    resolve_agent_command, save_settings,
+    AcpAgentConfig, agent_env, load_settings, remember_agent_model, resolve_agent_command,
+    save_settings,
 };
 use crate::App;
 use crate::backend::approval_gate::{audit, gate_agent_command, gate_tool_call, tool_call_subject};
-use crate::host::Host;
-use crate::ui::{self, FadeScroll, Kind, Tokens, space, text};
+use crate::host::{Host, now_ms};
 
-const MAX_ACP_ITEMS: usize = 400;
 const MAX_ACP_TEXT: usize = 64 * 1024;
 
 type PendingPermissions = Arc<StdMutex<BTreeMap<String, AcpPermissionRequest>>>;
@@ -177,43 +180,6 @@ pub struct PendingPermissionView {
     pub options: Vec<AcpPermissionOption>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AcpPlanEntry {
-    pub content: String,
-    pub status: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AcpItem {
-    User {
-        id: String,
-        text: String,
-    },
-    Agent {
-        id: String,
-        text: String,
-    },
-    Thought {
-        id: String,
-        text: String,
-    },
-    Tool {
-        id: String,
-        title: String,
-        tool_kind: String,
-        status: String,
-    },
-    Plan {
-        id: String,
-        entries: Vec<AcpPlanEntry>,
-    },
-    Notice {
-        id: String,
-        text: String,
-        is_error: bool,
-    },
-}
-
 pub enum AcpUiEvent {
     Update {
         generation: u64,
@@ -234,98 +200,152 @@ pub enum AcpUiEvent {
 
 pub struct AcpState {
     pub runtime: Arc<AcpBridgeRuntime>,
-    pub(crate) agents: Vec<AcpAgentConfig>,
-    pub(crate) detected: Vec<DetectedAgent>,
-    pub selected_agent_id: String,
-    pub agent_select_open: bool,
-    pub model_select_open: bool,
     pub session: Option<AcpSessionView>,
     pub status: BridgeStatus,
-    pub items: Vec<AcpItem>,
     pub permissions: Vec<PendingPermissionView>,
-    pub prompt_text: String,
-    pub probing: bool,
-    pub probe_result: Option<String>,
     pub generation: u64,
-    pub next_item_id: u64,
-    pub md: chat::MdCache,
-    /// A message to send as soon as the session being started is ready (Retry with no session).
+    /// The chat the live (or starting) session belongs to.
+    pub chat_id: Option<ChatId>,
+    /// A message to send as soon as the session being started is ready.
     pub queued: Option<String>,
+    pub probing: bool,
 }
 
 impl Default for AcpState {
     fn default() -> Self {
         Self {
             runtime: Arc::new(AcpBridgeRuntime::default()),
-            agents: Vec::new(),
-            detected: Vec::new(),
-            selected_agent_id: String::new(),
-            agent_select_open: false,
-            model_select_open: false,
             session: None,
             status: BridgeStatus::Idle,
-            items: Vec::new(),
             permissions: Vec::new(),
-            prompt_text: String::new(),
-            probing: false,
-            probe_result: None,
             generation: 0,
-            next_item_id: 1,
-            md: chat::MdCache::default(),
+            chat_id: None,
             queued: None,
+            probing: false,
         }
     }
 }
 
 impl AcpState {
-    fn next_id(&mut self) -> String {
-        let id = self.next_item_id;
-        self.next_item_id += 1;
-        format!("acp-{id}")
+    /// Whether an event of `generation` is from the session now live, or from one starting
+    /// (a retired session's last words are not).
+    fn is_current(&self, generation: u64) -> bool {
+        generation > self.generation || (generation == self.generation && self.session.is_some())
     }
+}
 
-    fn push_notice(&mut self, text: String, is_error: bool) {
-        let id = self.next_id();
-        self.items.push(AcpItem::Notice { id, text, is_error });
-        trim_items(&mut self.items);
+/// Runs `change` on the chat `id` of the registry, if it still exists.
+fn with_chat<R>(app: &App, id: ChatId, change: impl FnOnce(&mut TaskRecord) -> R) -> Option<R> {
+    app.agent
+        .autonomous
+        .registry
+        .lock()
+        .get_mut(&id)
+        .map(change)
+}
+
+fn note(app: &mut App, id: ChatId, text: String, error: bool) {
+    with_chat(app, id, |t| {
+        t.push(AgentEntry::Notice {
+            at_ms: now_ms(),
+            text,
+            error,
+        });
+    });
+    sync(app);
+}
+
+/// Ends the running turn of chat `id`, with how it ended.
+fn end_turn(app: &mut App, id: ChatId, reason: FinishReason, detail: String) {
+    with_chat(app, id, |t| {
+        t.running = false;
+        t.push(AgentEntry::Finished {
+            at_ms: now_ms(),
+            reason,
+            detail,
+        });
+    });
+    sync(app);
+    persist(app, id);
+}
+
+/// Outside Act mode an agent's request to run something is declined without asking.
+fn declines_permissions(mode: ChatMode) -> bool {
+    mode != ChatMode::Act
+}
+
+fn apply_event(app: &mut App, event: AcpUiEvent) {
+    let (generation, chat) = match &event {
+        AcpUiEvent::Update { generation, .. }
+        | AcpUiEvent::AutoDecision { generation, .. }
+        | AcpUiEvent::Closed { generation, .. } => (*generation, app.agent.acp.chat_id),
+        AcpUiEvent::Permission(p) => (p.generation, app.agent.acp.chat_id),
+    };
+    if !app.agent.acp.is_current(generation) {
+        return;
     }
-
-    pub fn apply_event(&mut self, event: AcpUiEvent) {
-        match event {
-            AcpUiEvent::Update { generation, update } => {
-                if generation < self.generation {
-                    return;
-                }
-                let next_id = self.next_id();
-                reduce_acp_update(&mut self.items, &update, next_id);
+    match event {
+        AcpUiEvent::Update { update, .. } => {
+            if let Some(id) = chat {
+                let at_ms = now_ms();
+                with_chat(app, id, |t| {
+                    reduce_acp_update(&mut t.entries, &update, at_ms);
+                    t.touch();
+                });
+                sync(app);
             }
-            AcpUiEvent::Permission(perm) => {
-                if perm.generation < self.generation {
-                    return;
+        }
+        AcpUiEvent::Permission(perm) => {
+            let mode = chat.and_then(|id| with_chat(app, id, |t| t.setup.mode));
+            if mode.is_some_and(declines_permissions) {
+                if let Some(id) = chat {
+                    note(
+                        app,
+                        id,
+                        format!("Declined {}: this chat is not in Act mode", perm.title),
+                        true,
+                    );
                 }
-                self.permissions.push(perm);
+                respond_permission(app, perm.key, None);
+            } else {
+                app.agent.acp.permissions.push(perm);
+                sync(app);
             }
-            AcpUiEvent::AutoDecision {
-                generation,
-                title,
-                allowed,
-                reason,
-            } => {
-                if generation < self.generation {
-                    return;
-                }
+        }
+        AcpUiEvent::AutoDecision {
+            title,
+            allowed,
+            reason,
+            ..
+        } => {
+            if let Some(id) = chat {
                 let verb = if allowed { "Allowed" } else { "Blocked" };
-                self.push_notice(format!("{verb} {title}: {reason}"), !allowed);
+                note(app, id, format!("{verb} {title}: {reason}"), !allowed);
             }
-            AcpUiEvent::Closed { generation, reason } => {
-                if generation < self.generation {
-                    return;
-                }
-                self.session = None;
-                self.status = BridgeStatus::Idle;
-                self.permissions.clear();
-                if !reason.trim().is_empty() {
-                    self.push_notice(format!("Agent stopped: {reason}"), true);
+        }
+        AcpUiEvent::Closed { reason, .. } => {
+            let acp = &mut app.agent.acp;
+            acp.session = None;
+            acp.status = BridgeStatus::Idle;
+            acp.permissions.clear();
+            acp.chat_id = None;
+            if let Some(id) = chat {
+                let had_turn = with_chat(app, id, |t| std::mem::replace(&mut t.running, false))
+                    .unwrap_or(false);
+                if had_turn || !reason.trim().is_empty() {
+                    end_turn(
+                        app,
+                        id,
+                        FinishReason::Error,
+                        format!(
+                            "The agent stopped{}. Send the message again to start a new session.",
+                            if reason.trim().is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {}", reason.trim())
+                            }
+                        ),
+                    );
                 }
             }
         }
@@ -440,13 +460,6 @@ pub fn answer(gate: AcpGate, request: &AcpPermissionRequest) -> AcpAnswer<'_> {
     }
 }
 
-fn trim_items(items: &mut Vec<AcpItem>) {
-    if items.len() > MAX_ACP_ITEMS {
-        let excess = items.len() - MAX_ACP_ITEMS;
-        items.drain(..excess);
-    }
-}
-
 fn append_bounded_text(target: &mut String, delta: &str) {
     target.push_str(delta);
     if target.len() > MAX_ACP_TEXT {
@@ -469,9 +482,14 @@ fn chunk_text(update: &Value) -> &str {
     }
 }
 
-/// Fold a redacted ACP `session/update` payload into the transcript item list.
-pub fn reduce_acp_update(items: &mut Vec<AcpItem>, update: &Value, fallback_id: String) {
-    let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+/// Folds a redacted ACP `session/update` payload into the chat's entries: a tool call shows
+/// as its kind and what it is titled, its status follows the agent's.
+pub fn reduce_acp_update(entries: &mut Vec<AgentEntry>, update: &Value, at_ms: i64) {
+    let Some(kind) = str_of(update, "sessionUpdate") else {
         return;
     };
     match kind {
@@ -480,14 +498,13 @@ pub fn reduce_acp_update(items: &mut Vec<AcpItem>, update: &Value, fallback_id: 
             if delta.is_empty() {
                 return;
             }
-            if let Some(AcpItem::Agent { text, .. }) = items.last_mut() {
+            if let Some(AgentEntry::Assistant { text, .. }) = entries.last_mut() {
                 append_bounded_text(text, delta);
             } else {
-                items.push(AcpItem::Agent {
-                    id: fallback_id,
+                entries.push(AgentEntry::Assistant {
+                    at_ms,
                     text: delta.to_string(),
                 });
-                trim_items(items);
             }
         }
         "agent_thought_chunk" => {
@@ -495,117 +512,79 @@ pub fn reduce_acp_update(items: &mut Vec<AcpItem>, update: &Value, fallback_id: 
             if delta.is_empty() {
                 return;
             }
-            if let Some(AcpItem::Thought { text, .. }) = items.last_mut() {
+            if let Some(AgentEntry::Thought { text, .. }) = entries.last_mut() {
                 append_bounded_text(text, delta);
             } else {
-                items.push(AcpItem::Thought {
-                    id: fallback_id,
+                entries.push(AgentEntry::Thought {
+                    at_ms,
                     text: delta.to_string(),
                 });
-                trim_items(items);
             }
         }
         "tool_call" => {
-            let id = update
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or(fallback_id);
-            let title = update
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("Tool call")
-                .to_string();
-            let tool_kind = update
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("other")
-                .to_string();
-            let status = update
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("pending")
-                .to_string();
-            let item = AcpItem::Tool {
-                id: id.clone(),
-                title,
-                tool_kind,
-                status,
+            let id =
+                str_of(update, "toolCallId").map_or_else(|| format!("acp-{at_ms}"), str::to_string);
+            let entry = AgentEntry::Tool {
+                at_ms,
+                call_id: id.clone(),
+                name: str_of(update, "kind").unwrap_or("tool").to_string(),
+                target: str_of(update, "title").unwrap_or("Tool call").to_string(),
+                arguments: Value::Null,
+                status: ToolStatus::from_acp(str_of(update, "status").unwrap_or("in_progress")),
+                result: None,
             };
-            if let Some(slot) = items
+            let slot = entries
                 .iter_mut()
-                .find(|existing| matches!(existing, AcpItem::Tool { id: eid, .. } if eid == &id))
-            {
-                *slot = item;
-            } else {
-                items.push(item);
-                trim_items(items);
+                .find(|e| matches!(e, AgentEntry::Tool { call_id, .. } if *call_id == id));
+            match slot {
+                Some(slot) => *slot = entry,
+                None => entries.push(entry),
             }
         }
         "tool_call_update" => {
-            let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
+            let Some(id) = str_of(update, "toolCallId") else {
                 return;
             };
-            if let Some(AcpItem::Tool { title, status, .. }) = items
+            if let Some(AgentEntry::Tool { target, status, .. }) = entries
                 .iter_mut()
-                .find(|existing| matches!(existing, AcpItem::Tool { id: eid, .. } if eid == id))
+                .find(|e| matches!(e, AgentEntry::Tool { call_id, .. } if call_id == id))
             {
-                if let Some(next_title) = update.get("title").and_then(Value::as_str) {
-                    *title = next_title.to_string();
+                if let Some(title) = str_of(update, "title") {
+                    *target = title.to_string();
                 }
-                if let Some(next_status) = update.get("status").and_then(Value::as_str) {
-                    *status = next_status.to_string();
+                if let Some(next) = str_of(update, "status") {
+                    *status = ToolStatus::from_acp(next);
                 }
             }
         }
         "plan" => {
-            let entries: Vec<AcpPlanEntry> = update
+            let steps: Vec<PlanStep> = update
                 .get("entries")
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
-                        .map(|e| AcpPlanEntry {
-                            content: e
-                                .get("content")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            status: e
-                                .get("status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("pending")
-                                .to_string(),
+                        .map(|e| PlanStep {
+                            content: str_of(e, "content").unwrap_or_default().to_string(),
+                            done: str_of(e, "status") == Some("completed"),
                         })
                         .collect()
                 })
                 .unwrap_or_default();
-            if let Some(AcpItem::Plan {
-                entries: current, ..
-            }) = items.last_mut()
-            {
-                *current = entries;
+            if let Some(AgentEntry::Plan { steps: current, .. }) = entries.last_mut() {
+                *current = steps;
             } else {
-                items.push(AcpItem::Plan {
-                    id: fallback_id,
-                    entries,
-                });
-                trim_items(items);
+                entries.push(AgentEntry::Plan { at_ms, steps });
             }
         }
         _ => {}
     }
+    if entries.len() > super::chats::MAX_ENTRIES {
+        let excess = entries.len() - super::chats::MAX_ENTRIES;
+        entries.drain(..excess);
+    }
 }
 
 // ---- Host Actions -------------------------------------------------------------------------
-
-fn client_proxy_addr(addr: SocketAddr) -> String {
-    let ip = match addr.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
-    SocketAddr::new(ip, addr.port()).to_string()
-}
 
 fn proxy_ca_cert_path(workspace_dir: &Path) -> Option<PathBuf> {
     let home_ca = std::env::var_os("HOME")
@@ -647,7 +626,7 @@ async fn agent_launch(host: &Host, agent: &AcpAgentConfig) -> Result<AcpLaunch, 
 
 fn emit_acp(ui: &Option<Proxy<App>>, event: AcpUiEvent) {
     if let Some(proxy) = ui {
-        proxy.send(move |app: &mut App, _| app.agent.acp.apply_event(event));
+        proxy.send(move |app: &mut App, _| apply_event(app, event));
     }
 }
 
@@ -733,13 +712,14 @@ async fn forward_events(
     }
 }
 
+/// Adds the detected agent `preset` to the linked ones and picks it for the open chat.
 pub fn add_detected_agent(app: &mut App, preset: &'static str) {
     let Some(host) = app.host.clone() else {
         return;
     };
     let Some(found) = app
         .agent
-        .acp
+        .linked
         .detected
         .iter()
         .find(|d| d.preset == preset)
@@ -774,9 +754,8 @@ pub fn add_detected_agent(app: &mut App, preset: &'static str) {
         },
         move |app, _, result| match result {
             Ok(view) => {
-                app.agent.acp.agents = view.settings.acp_agents;
-                app.agent.acp.detected = view.detected;
-                app.agent.acp.selected_agent_id = preset.to_string();
+                app.agent.linked = Linked::from_view(&view);
+                set_backend(app, Backend::Acp(preset.to_string()));
                 app.toast(Tone::Success, format!("Added ACP agent '{preset}'."));
             }
             Err(err) => app.toast(Tone::Danger, err),
@@ -784,20 +763,20 @@ pub fn add_detected_agent(app: &mut App, preset: &'static str) {
     );
 }
 
-pub fn start_session(app: &mut App) {
+/// Starts a session of `agent_id` for chat `chat_id`; what `queued` holds is sent when it is
+/// ready. Starting retires the session that ran before.
+pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
     let Some(host) = app.host.clone() else {
         app.toast(Tone::Danger, "Workspace is not open.");
         return;
     };
-    let agent_id = app.agent.acp.selected_agent_id.clone();
-    if agent_id.is_empty() {
-        app.toast(Tone::Warning, "Select or add an ACP agent first.");
-        return;
-    }
     let runtime = Arc::clone(&app.agent.acp.runtime);
     let ui = app.ui.clone();
-    app.agent.acp.status = BridgeStatus::Starting;
-    app.agent.acp.permissions.clear();
+    let acp = &mut app.agent.acp;
+    acp.status = BridgeStatus::Starting;
+    acp.session = None;
+    acp.permissions.clear();
+    acp.chat_id = Some(chat_id);
 
     app.spawn(
         async move {
@@ -810,7 +789,7 @@ pub fn start_session(app: &mut App) {
             let agent = settings
                 .acp_agent(&agent_id)
                 .cloned()
-                .ok_or_else(|| format!("No ACP agent '{agent_id}' is configured."))?;
+                .ok_or_else(|| format!("No ACP agent '{agent_id}' is linked. Add it in Settings > Agents."))?;
             let launch = agent_launch(&host, &agent).await?;
             let proxy_url = launch.proxy_url.clone();
 
@@ -885,48 +864,63 @@ pub fn start_session(app: &mut App) {
             }
             Ok(view)
         },
-        |app, _, result| match result {
+        move |app, _, result| match result {
             Ok(view) => {
+                if app.agent.acp.chat_id != Some(chat_id) {
+                    return;
+                }
                 app.agent.acp.generation = view.generation;
-                if view.proxy_url.is_none() {
-                    app.agent.acp.push_notice(
-                        "Penta's proxy is off: this agent's web traffic will not be recorded. Start the proxy, then restart the session.".to_string(),
+                let proxy_off = view.proxy_url.is_none();
+                app.agent.acp.session = Some(view);
+                app.agent.acp.status = BridgeStatus::Ready;
+                if proxy_off {
+                    note(
+                        app,
+                        chat_id,
+                        "Penta's proxy is off: this agent's web traffic will not be recorded. Start the proxy, then send again.".to_string(),
                         false,
                     );
                 }
-                let label = view.agent_name.clone();
-                app.agent.acp.session = Some(view);
-                app.agent.acp.status = BridgeStatus::Ready;
-                app.toast(Tone::Success, format!("ACP session started ({label})."));
                 if let Some(words) = app.agent.acp.queued.take() {
-                    send_text(app, words);
+                    send_text(app, chat_id, words);
                 }
             }
             Err(err) => {
-                app.agent.acp.status = BridgeStatus::Idle;
-                app.agent.acp.queued = None;
-                app.toast(Tone::Danger, err);
+                let acp = &mut app.agent.acp;
+                if acp.chat_id == Some(chat_id) {
+                    acp.status = BridgeStatus::Idle;
+                    acp.chat_id = None;
+                }
+                acp.queued = None;
+                end_turn(app, chat_id, FinishReason::Error, err);
             }
         },
     );
 }
 
+/// Stops the session, if there is one, and ends what it was doing.
 pub fn stop_session(app: &mut App) {
     let runtime = Arc::clone(&app.agent.acp.runtime);
-    app.agent.acp.session = None;
-    app.agent.acp.status = BridgeStatus::Idle;
-    app.agent.acp.permissions.clear();
+    let acp = &mut app.agent.acp;
+    acp.session = None;
+    acp.status = BridgeStatus::Idle;
+    acp.permissions.clear();
+    acp.queued = None;
+    let chat = acp.chat_id.take();
+    if let Some(id) = chat {
+        with_chat(app, id, |t| t.running = false);
+        sync(app);
+    }
     app.spawn(
         async move {
             runtime.retire_all().await;
         },
-        |app, _, _| {
-            app.toast(Tone::Neutral, "ACP session stopped.");
-        },
+        |_, _, ()| {},
     );
 }
 
-pub fn probe_agent(app: &mut App) {
+/// Checks that the ACP agent `agent_id` starts and answers.
+pub fn probe_agent(app: &mut App, agent_id: String) {
     if app.agent.acp.probing {
         return;
     }
@@ -934,13 +928,7 @@ pub fn probe_agent(app: &mut App) {
         app.toast(Tone::Danger, "Workspace is not open.");
         return;
     };
-    let agent_id = app.agent.acp.selected_agent_id.clone();
-    if agent_id.is_empty() {
-        app.toast(Tone::Warning, "Select an ACP agent to probe.");
-        return;
-    }
     app.agent.acp.probing = true;
-    app.agent.acp.probe_result = None;
     app.spawn(
         async move {
             let settings = tokio::task::spawn_blocking({
@@ -952,7 +940,7 @@ pub fn probe_agent(app: &mut App) {
             let agent = settings
                 .acp_agent(&agent_id)
                 .cloned()
-                .ok_or_else(|| format!("No ACP agent '{agent_id}' is configured."))?;
+                .ok_or_else(|| format!("No ACP agent '{agent_id}' is linked."))?;
             let (tx, _rx) = mpsc::unbounded_channel();
             let launch = agent_launch(&host, &agent).await?;
             let client = AcpClient::spawn(launch, tx).map_err(|e| e.to_string())?;
@@ -982,53 +970,46 @@ pub fn probe_agent(app: &mut App) {
         |app, _, result| {
             app.agent.acp.probing = false;
             match result {
-                Ok(msg) => {
-                    app.agent.acp.probe_result = Some(msg.clone());
-                    app.toast(Tone::Success, msg);
-                }
-                Err(err) => {
-                    app.agent.acp.probe_result = Some(format!("Probe failed: {err}"));
-                    app.toast(Tone::Danger, err);
-                }
+                Ok(msg) => app.toast(Tone::Success, msg),
+                Err(err) => app.toast(Tone::Danger, err),
             }
         },
     );
 }
 
-pub fn send_prompt(app: &mut App) {
-    let prompt = app.agent.acp.prompt_text.clone();
-    if send_text(app, prompt) {
-        app.agent.acp.prompt_text.clear();
+/// Sends `words` to ACP agent `agent_id` as the next message of chat `chat_id`: in the live
+/// session when it is this chat's, in a new one otherwise. The turn is marked running by the
+/// caller and ends here.
+pub fn send_chat_message(app: &mut App, chat_id: ChatId, agent_id: String, words: String) {
+    let acp = &app.agent.acp;
+    let live = acp.chat_id == Some(chat_id)
+        && acp.session.as_ref().is_some_and(|s| s.agent_id == agent_id);
+    if live {
+        send_text(app, chat_id, words);
+        return;
     }
+    let earlier = with_chat(app, chat_id, |t| {
+        t.entries
+            .iter()
+            .filter(|e| matches!(e, AgentEntry::User { .. }))
+            .count()
+    })
+    .unwrap_or(0);
+    if earlier > 1 {
+        note(
+            app,
+            chat_id,
+            "A new session starts for this chat: the agent does not remember the earlier messages."
+                .to_string(),
+            false,
+        );
+    }
+    app.agent.acp.queued = Some(words);
+    start_session(app, agent_id, chat_id);
 }
 
-/// Sends `prompt` in the running session, whatever the composer holds. False when nothing
-/// was sent.
-fn send_text(app: &mut App, prompt: String) -> bool {
-    let prompt = prompt.trim().to_string();
-    if prompt.is_empty()
-        || matches!(
-            app.agent.acp.status,
-            BridgeStatus::Starting | BridgeStatus::Running
-        )
-    {
-        return false;
-    }
-    if app.agent.acp.session.is_none() {
-        app.toast(
-            Tone::Warning,
-            "Start an ACP session before sending a prompt.",
-        );
-        return false;
-    }
-    let id = app.agent.acp.next_id();
-    app.agent.acp.items.push(AcpItem::User {
-        id,
-        text: prompt.clone(),
-    });
-    trim_items(&mut app.agent.acp.items);
+fn send_text(app: &mut App, chat_id: ChatId, prompt: String) {
     app.agent.acp.status = BridgeStatus::Running;
-
     let runtime = Arc::clone(&app.agent.acp.runtime);
     app.spawn(
         async move {
@@ -1038,7 +1019,7 @@ fn send_text(app: &mut App, prompt: String) -> bool {
                 .await
                 .map_err(|e| e.to_string())
         },
-        |app, _, result| {
+        move |app, _, result| {
             if app.agent.acp.status == BridgeStatus::Running {
                 app.agent.acp.status = if app.agent.acp.session.is_some() {
                     BridgeStatus::Ready
@@ -1046,23 +1027,27 @@ fn send_text(app: &mut App, prompt: String) -> bool {
                     BridgeStatus::Idle
                 };
             }
-            match result {
-                Ok(stop_reason) if stop_reason != "end_turn" => {
-                    let msg = if stop_reason == "cancelled" {
-                        "Turn cancelled.".to_string()
-                    } else {
-                        format!("Turn ended: {stop_reason}.")
-                    };
-                    app.agent.acp.push_notice(msg, false);
-                }
-                Ok(_) => {}
-                Err(err) => app.agent.acp.push_notice(err, true),
-            }
+            let (reason, detail) = match result {
+                Ok(stop) => match stop.as_str() {
+                    "end_turn" => (FinishReason::Answered, String::new()),
+                    "cancelled" => (FinishReason::Cancelled, String::new()),
+                    "max_tokens" | "max_turn_requests" => (
+                        FinishReason::TurnLimit,
+                        format!("The agent stopped: {stop}."),
+                    ),
+                    other => (
+                        FinishReason::Error,
+                        format!("The agent ended the turn: {other}."),
+                    ),
+                },
+                Err(err) => (FinishReason::Error, err),
+            };
+            end_turn(app, chat_id, reason, detail);
         },
     );
-    true
 }
 
+/// Cancels the turn the agent is working on, and answers what it was waiting on with nothing.
 pub fn cancel_turn(app: &mut App) {
     let runtime = Arc::clone(&app.agent.acp.runtime);
     app.agent.acp.permissions.clear();
@@ -1085,6 +1070,7 @@ pub fn cancel_turn(app: &mut App) {
     );
 }
 
+/// Switches the live session's model to `model` and remembers it for the agent.
 pub fn set_model(app: &mut App, model: String) {
     let Some(host) = app.host.clone() else {
         return;
@@ -1132,8 +1118,10 @@ pub fn set_model(app: &mut App, model: String) {
     );
 }
 
+/// Answers the permission `key` the agent asked the operator with `option_id` (`None` denies).
 pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>) {
     app.agent.acp.permissions.retain(|p| p.key != key);
+    sync(app);
     let runtime = Arc::clone(&app.agent.acp.runtime);
     app.spawn(
         async move {
@@ -1165,502 +1153,6 @@ pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>)
     );
 }
 
-// ---- View ---------------------------------------------------------------------------------
-
-/// Example prompts the empty chat offers.
-const EXAMPLE_PROMPTS: [&str; 3] = [
-    "List the in-scope hosts and the endpoints History has seen for each.",
-    "Search History for requests that carry an object id and check them for IDOR between the two roles.",
-    "Review the open findings and propose a proof-of-concept request for each.",
-];
-
-fn fill_prompt(app: &mut App, words: String) {
-    app.agent.acp.prompt_text = words;
-}
-
-/// After an error: send the last message again, starting the session first when it is gone
-/// (the message goes once it is ready). The composer is left as it is.
-fn retry(app: &mut App) {
-    let Some(words) = last_user_text(&app.agent.acp.items) else {
-        if app.agent.acp.session.is_none() {
-            start_session(app);
-        }
-        return;
-    };
-    if app.agent.acp.session.is_none() {
-        app.agent.acp.queued = Some(words);
-        start_session(app);
-    } else {
-        send_text(app, words);
-    }
-}
-
-/// The newest message the operator sent: what Retry sends again.
-fn last_user_text(items: &[AcpItem]) -> Option<String> {
-    items.iter().rev().find_map(|i| match i {
-        AcpItem::User { text, .. } => Some(text.clone()),
-        _ => None,
-    })
-}
-
-/// A new conversation: the transcript is cleared and, when a session runs, it is replaced by
-/// a fresh one (starting a session retires the old agent process), so nothing said before
-/// is remembered.
-fn new_chat(app: &mut App) {
-    let acp = &mut app.agent.acp;
-    acp.items.clear();
-    acp.permissions.clear();
-    acp.queued = None;
-    if acp.session.is_none() {
-        return;
-    }
-    if acp.selected_agent_id.is_empty() {
-        stop_session(app);
-    } else {
-        acp.session = None;
-        start_session(app);
-    }
-}
-
-/// The header actions: start or stop the session, clear the transcript, probe the agent.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    let acp = &app.agent.acp;
-    let busy = matches!(acp.status, BridgeStatus::Starting | BridgeStatus::Running);
-    let session = if acp.session.is_some() {
-        ui::chrome_button("agent-acp-stop", "Stop session", Builtin::Stop)
-            .on_press(|app: &mut App, _| stop_session(app))
-            .build(cx)
-            .tooltip("Stop session")
-    } else {
-        ui::chrome_button("agent-acp-start", "Start session", Builtin::Play)
-            .disabled(acp.selected_agent_id.is_empty() || busy)
-            .on_press(|app: &mut App, _| start_session(app))
-            .build(cx)
-            .tooltip("Start session")
-    };
-    vec![
-        session,
-        ui::chrome_button("agent-acp-clear", "New chat", Builtin::SquarePen)
-            .disabled(acp.items.is_empty() || busy)
-            .on_press(|app: &mut App, _| new_chat(app))
-            .build(cx)
-            .tooltip("New chat: a fresh session that remembers nothing from this one"),
-        ui::chrome_button("agent-acp-probe", "Probe agent", Builtin::Zap)
-            .disabled(acp.selected_agent_id.is_empty() || acp.probing || busy)
-            .on_press(|app: &mut App, _| probe_agent(app))
-            .build(cx)
-            .tooltip("Check the agent starts and answers"),
-    ]
-}
-
-fn tool_status(status: &str) -> (&'static str, Tone) {
-    match status {
-        "completed" => ("Done", Tone::Success),
-        "failed" => ("Failed", Tone::Danger),
-        "in_progress" => ("Running", Tone::Accent),
-        _ => ("Pending", Tone::Neutral),
-    }
-}
-
-pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let acp = &app.agent.acp;
-    let busy = matches!(acp.status, BridgeStatus::Starting | BridgeStatus::Running);
-    let connected = acp.session.is_some();
-
-    let body = if acp.agents.is_empty() {
-        detected_agents(cx, width, acp)
-    } else if acp.items.is_empty() && !busy && acp.permissions.is_empty() {
-        chat::empty_chat(
-            cx,
-            "agent-acp-empty",
-            width,
-            if connected {
-                "What should the agent look at?"
-            } else {
-                "Start a session, then ask the agent to test something."
-            },
-            &EXAMPLE_PROMPTS,
-            fill_prompt,
-        )
-    } else {
-        chat::transcript(cx, "agent-acp-transcript", width, turns(app, cx, width))
-    };
-
-    let agent_names: Vec<String> = acp.agents.iter().map(|a| a.name.clone()).collect();
-    let agent_ids: Vec<String> = acp.agents.iter().map(|a| a.id.clone()).collect();
-    let selected_idx = agent_ids.iter().position(|id| id == &acp.selected_agent_id);
-    let mut controls = Vec::new();
-    if !agent_names.is_empty() {
-        controls.push(
-            ui::select("agent-acp-agent-select", "Agent")
-                .options(agent_names)
-                .selected(selected_idx)
-                .open(acp.agent_select_open)
-                .on_open(|app, open| app.agent.acp.agent_select_open = open)
-                .on_choose(move |app, i| {
-                    if let Some(id) = agent_ids.get(i).cloned() {
-                        app.agent.acp.selected_agent_id = id;
-                        if app.agent.acp.session.is_some() {
-                            stop_session(app);
-                        }
-                    }
-                })
-                .build(cx),
-        );
-    }
-    if let Some(sess) = &acp.session
-        && !sess.models.is_empty()
-    {
-        let model_labels: Vec<String> = sess.models.iter().map(|m| m.name.clone()).collect();
-        let model_ids: Vec<String> = sess.models.iter().map(|m| m.id.clone()).collect();
-        let model_idx = sess
-            .current_model
-            .as_deref()
-            .and_then(|cur| model_ids.iter().position(|id| id == cur));
-        controls.push(
-            ui::select("agent-acp-model-select", "Model")
-                .options(model_labels)
-                .selected(model_idx)
-                .open(acp.model_select_open)
-                .on_open(|app, open| app.agent.acp.model_select_open = open)
-                .on_choose(move |app, i| {
-                    if let Some(model) = model_ids.get(i).cloned() {
-                        set_model(app, model);
-                    }
-                })
-                .build(cx),
-        );
-    }
-    let state = match (&acp.probe_result, acp.status) {
-        (Some(probe), BridgeStatus::Idle) => probe.clone(),
-        _ => acp.status.label().to_string(),
-    };
-    controls.push(
-        text::caption(cx.theme(), state.clone())
-            .max_lines(1)
-            .tooltip(state)
-            .min_w(0.0)
-            .shrink(1.0),
-    );
-
-    let action = if acp.status == BridgeStatus::Running {
-        chat::stop_button(cx, "agent-acp-cancel", cancel_turn)
-    } else if !connected && !acp.agents.is_empty() {
-        ui::button(
-            cx,
-            "agent-acp-composer-start",
-            "Start session",
-            Kind::Primary,
-        )
-        .icon(Builtin::Play)
-        .disabled(acp.selected_agent_id.is_empty() || busy)
-        .on_press(|app: &mut App, _| start_session(app))
-        .build(cx)
-    } else {
-        chat::send_button(
-            cx,
-            "agent-acp-send",
-            connected && !busy && !acp.prompt_text.trim().is_empty(),
-            send_prompt,
-        )
-    };
-
-    let composer = chat::composer(
-        cx,
-        width,
-        chat::Composer {
-            key: "agent-acp-prompt",
-            label: "Message the ACP agent",
-            value: acp.prompt_text.clone(),
-            placeholder: "Ask the agent to run scoped checks. Every tool call is gated by scope and approval rules.",
-            on_change: |app, v| app.agent.acp.prompt_text = v,
-            on_send: send_prompt,
-            controls,
-            action,
-            chips: None,
-        },
-    );
-
-    let out = col()
-        .key("agent-acp-root")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(body)
-        .child(composer);
-    acp.md.sweep();
-    out
-}
-
-/// No agent is set up: the agents found on this machine, each with Add.
-fn detected_agents(cx: &Cx, width: f32, acp: &AcpState) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let mut rows = col().key("agent-acp-detected").w_full().gap(space::SM);
-    for d in &acp.detected {
-        let preset = d.preset;
-        let status = match (&d.command, &d.path) {
-            (Some(cmd), Some(path)) => format!("{cmd} ({path})"),
-            (Some(cmd), None) => cmd.clone(),
-            (None, _) => d.install_hint.to_string(),
-        };
-        rows = rows.child(
-            row()
-                .key(format!("agent-acp-detected-{preset}"))
-                .w_full()
-                .min_h(tk.row_h)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(space::XXS)
-                        .child(text::body_strong(t, d.name))
-                        .child(
-                            text::caption(t, status.clone())
-                                .max_lines(1)
-                                .tooltip(status)
-                                .min_w(0.0),
-                        ),
-                )
-                .child(
-                    ui::button(
-                        cx,
-                        &format!("agent-acp-add-{preset}"),
-                        if d.command.is_some() {
-                            "Add"
-                        } else {
-                            "How to install"
-                        },
-                        Kind::Quiet,
-                    )
-                    .on_press(move |app: &mut App, _| add_detected_agent(app, preset))
-                    .build(cx),
-                ),
-        );
-    }
-    col()
-        .key("agent-acp-setup")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .fade_scroll_y(cx, "agent-acp-setup-scroll", ui::Surface::Island)
-        .pad_xy(chat::side_pad(cx, width), tk.block)
-        .justify(Justify::Center)
-        .gap(tk.block)
-        .child(text::title(t, "Add an ACP agent to talk to"))
-        .child(
-            text::body(
-                t,
-                "These agents were looked for on this machine. Add one here or in Settings.",
-            )
-            .color(t.colors.text_muted),
-        )
-        .child(rows)
-}
-
-fn turns(app: &App, cx: &Cx, width: f32) -> Vec<El<App>> {
-    let acp = &app.agent.acp;
-    let busy = matches!(acp.status, BridgeStatus::Starting | BridgeStatus::Running);
-    let last = acp.items.len().saturating_sub(1);
-    let mut out = Vec::new();
-    for (idx, item) in acp.items.iter().enumerate() {
-        match item {
-            AcpItem::User { id, text: words } => out.push(chat::user_turn(
-                cx,
-                &format!("agent-acp-item-{id}"),
-                width,
-                words,
-                Vec::new(),
-            )),
-            AcpItem::Agent { id, text: words } => {
-                out.push(chat::assistant_turn(
-                    cx,
-                    &acp.md,
-                    &format!("agent-acp-item-{id}"),
-                    words,
-                ));
-                let reply_ends = !matches!(acp.items.get(idx + 1), Some(AcpItem::Agent { .. }));
-                if reply_ends && (!busy || idx < last) {
-                    out.push(chat::copy_reply(cx, &format!("agent-acp-copy-{id}"), words));
-                }
-            }
-            AcpItem::Thought { id, text: words } => out.push(chat::tool_row(
-                app,
-                cx,
-                chat::ToolRow {
-                    key: format!("agent-acp-item-{id}"),
-                    name: "Thinking",
-                    target: words.lines().next().unwrap_or_default().to_string(),
-                    status: "",
-                    tone: Tone::Neutral,
-                    details: vec![("Thought", words.clone())],
-                },
-            )),
-            AcpItem::Tool {
-                id,
-                title,
-                tool_kind,
-                status,
-            } => {
-                let (words, tone) = tool_status(status);
-                out.push(chat::tool_row(
-                    app,
-                    cx,
-                    chat::ToolRow {
-                        key: format!("agent-acp-item-{id}"),
-                        name: tool_kind,
-                        target: title.clone(),
-                        status: words,
-                        tone,
-                        details: Vec::new(),
-                    },
-                ));
-            }
-            AcpItem::Plan { id, entries } => out.push(plan_view(cx, id, entries)),
-            AcpItem::Notice {
-                id,
-                text: msg,
-                is_error,
-            } => {
-                let key = format!("agent-acp-item-{id}");
-                if *is_error {
-                    let retry = (idx == last && !busy)
-                        .then(|| chat::retry_button(cx, "agent-acp-retry", retry));
-                    out.push(chat::error_turn(cx, &key, msg, retry));
-                } else {
-                    out.push(chat::notice(cx, &key, msg));
-                }
-            }
-        }
-    }
-    for perm in &acp.permissions {
-        out.push(permission_view(cx, perm));
-    }
-    if busy && acp.permissions.is_empty() {
-        let words = if acp.status == BridgeStatus::Starting {
-            "Starting the agent…"
-        } else {
-            "Working…"
-        };
-        out.push(chat::status_line(cx, "agent-acp-busy", words));
-    }
-    out
-}
-
-/// The agent's plan: each step, ticked when done.
-fn plan_view(cx: &Cx, id: &str, entries: &[AcpPlanEntry]) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let mut list = col()
-        .key(format!("agent-acp-item-{id}"))
-        .w_full()
-        .gap(space::XS)
-        .child(text::caption(t, "Plan"));
-    for entry in entries {
-        let done = entry.status == "completed";
-        list = list.child(
-            row()
-                .w_full()
-                .gap(space::SM)
-                .align(Align::Start)
-                .child(
-                    weft::icon(if done {
-                        Builtin::CircleCheck
-                    } else {
-                        Builtin::Circle
-                    })
-                    .size(tk.icon)
-                    .color(if done {
-                        t.colors.success
-                    } else {
-                        t.colors.text_muted
-                    })
-                    .el()
-                    .shrink(0.0),
-                )
-                .child(text::body(t, entry.content.clone()).grow(1.0).min_w(0.0)),
-        );
-    }
-    list
-}
-
-/// A tool call the agent asks to run, inline in the transcript: what it is, why it was held,
-/// and the agent's own options, with Deny.
-fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let mut actions = wrap_row().w_full().gap(tk.gap).align(Align::Center);
-    for (idx, opt) in perm.options.iter().enumerate() {
-        let key = perm.key.clone();
-        let opt_id = Some(opt.option_id.clone());
-        let kind = match opt.kind.as_str() {
-            "allow_once" => Kind::Primary,
-            "reject_once" | "reject_always" => Kind::Danger,
-            _ => Kind::Quiet,
-        };
-        actions = actions.child(
-            ui::button(cx, &format!("agent-acp-perm-opt-{idx}"), &opt.name, kind)
-                .on_press(move |app: &mut App, _| {
-                    respond_permission(app, key.clone(), opt_id.clone())
-                })
-                .build(cx),
-        );
-    }
-    let cancel_key = perm.key.clone();
-    actions = actions.child(
-        ui::button(cx, "agent-acp-perm-cancel", "Deny", Kind::Ghost)
-            .on_press(move |app: &mut App, _| respond_permission(app, cancel_key.clone(), None))
-            .build(cx),
-    );
-    let mut block = col()
-        .key("agent-acp-permission-gate")
-        .w_full()
-        .gap(space::SM)
-        .child(
-            row()
-                .w_full()
-                .h(tk.control_h)
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(
-                    weft::icon(Builtin::Shield)
-                        .size(tk.icon)
-                        .color(t.colors.warning)
-                        .el()
-                        .shrink(0.0),
-                )
-                .child(text::data(t, perm.tool_kind.clone()).shrink(0.0))
-                .child(
-                    text::caption(t, perm.title.clone())
-                        .max_lines(1)
-                        .tooltip(perm.title.clone())
-                        .min_w(0.0)
-                        .shrink(1.0),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    text::caption(t, "Needs approval")
-                        .color(t.colors.warning)
-                        .shrink(0.0),
-                ),
-        )
-        .child(text::body(t, perm.reason.clone()));
-    if let Some(cmd) = &perm.command {
-        block = block.child(
-            ui::code_view(
-                format!("agent-acp-perm-cmd-{}", perm.key),
-                cmd.clone(),
-                ui::text_version(cmd),
-            )
-            .max_height(160.0)
-            .build(cx),
-        );
-    }
-    block.child(actions)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1668,31 +1160,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-
-    #[test]
-    fn retry_sends_the_newest_user_message_not_the_composer() {
-        let items = vec![
-            AcpItem::User {
-                id: "1".into(),
-                text: "first".into(),
-            },
-            AcpItem::Agent {
-                id: "2".into(),
-                text: "reply".into(),
-            },
-            AcpItem::User {
-                id: "3".into(),
-                text: "second".into(),
-            },
-            AcpItem::Notice {
-                id: "4".into(),
-                text: "connection lost".into(),
-                is_error: true,
-            },
-        ];
-        assert_eq!(last_user_text(&items).as_deref(), Some("second"));
-        assert_eq!(last_user_text(&items[1..2]), None);
-    }
 
     fn save_rule(store: &WorkspaceStore, id: &str, kind: &str, pattern: &str, action: &str) {
         store
@@ -1775,62 +1242,80 @@ mod tests {
     }
 
     #[test]
-    fn reduces_acp_updates_into_transcript_items() {
-        let mut items = Vec::new();
-        reduce_acp_update(
-            &mut items,
-            &json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "Hello " }
-            }),
-            "1".into(),
-        );
-        reduce_acp_update(
-            &mut items,
-            &json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "world" }
-            }),
-            "2".into(),
-        );
-        assert_eq!(items.len(), 1);
+    fn acp_updates_become_the_entries_of_a_chat() {
+        let mut entries = Vec::new();
+        for chunk in ["Hello ", "world"] {
+            reduce_acp_update(
+                &mut entries,
+                &json!({"sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": chunk}}),
+                1,
+            );
+        }
         assert_eq!(
-            items[0],
-            AcpItem::Agent {
-                id: "1".into(),
+            entries,
+            [AgentEntry::Assistant {
+                at_ms: 1,
                 text: "Hello world".into()
-            }
+            }]
         );
+        reduce_acp_update(
+            &mut entries,
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "tc-1",
+                    "title": "Run curl", "kind": "execute", "status": "in_progress"}),
+            2,
+        );
+        reduce_acp_update(
+            &mut entries,
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "tc-1",
+                    "status": "completed"}),
+            3,
+        );
+        assert!(matches!(
+            &entries[1],
+            AgentEntry::Tool { call_id, name, target, status: ToolStatus::Done, .. }
+                if call_id == "tc-1" && name == "execute" && target == "Run curl"
+        ));
+        reduce_acp_update(
+            &mut entries,
+            &json!({"sessionUpdate": "plan", "entries": [
+                {"content": "Map the API", "status": "completed"},
+                {"content": "Try IDOR", "status": "pending"}]}),
+            4,
+        );
+        assert!(matches!(
+            &entries[2],
+            AgentEntry::Plan { steps, .. } if steps.len() == 2 && steps[0].done && !steps[1].done
+        ));
+    }
 
-        reduce_acp_update(
-            &mut items,
-            &json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "tc-1",
-                "title": "Run curl",
-                "kind": "execute",
-                "status": "in_progress"
+    #[test]
+    fn a_retired_sessions_last_words_are_not_the_live_chats() {
+        let mut acp = AcpState {
+            generation: 3,
+            session: Some(AcpSessionView {
+                generation: 3,
+                agent_id: "a".into(),
+                agent_name: "A".into(),
+                session_id: "s".into(),
+                models: Vec::new(),
+                current_model: None,
+                proxy_url: None,
             }),
-            "3".into(),
-        );
-        reduce_acp_update(
-            &mut items,
-            &json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "tc-1",
-                "status": "completed"
-            }),
-            "4".into(),
-        );
-        assert_eq!(items.len(), 2);
-        assert_eq!(
-            items[1],
-            AcpItem::Tool {
-                id: "tc-1".into(),
-                title: "Run curl".into(),
-                tool_kind: "execute".into(),
-                status: "completed".into()
-            }
-        );
+            ..AcpState::default()
+        };
+        assert!(acp.is_current(3) && acp.is_current(4));
+        assert!(!acp.is_current(2));
+        // While the next session starts there is none live: the old one's events are stale.
+        acp.session = None;
+        assert!(!acp.is_current(3) && acp.is_current(4));
+    }
+
+    #[test]
+    fn a_permission_request_outside_act_mode_is_declined() {
+        assert!(!declines_permissions(ChatMode::Act));
+        for mode in [ChatMode::Ask, ChatMode::Plan, ChatMode::Mentor] {
+            assert!(declines_permissions(mode));
+        }
     }
 }

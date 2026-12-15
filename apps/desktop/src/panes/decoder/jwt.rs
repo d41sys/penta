@@ -608,6 +608,7 @@ fn parts_ink(t: &weft::Theme) -> [weft::Color; 3] {
 /// The header and the claims as JSON to edit, side by side where there is room.
 fn decoded_parts(w: &Workbench, size: Size, width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
+    let tk = Tokens::of(t);
     let editable = w.result.is_ok() || w.is_empty();
     let side = |key: &str, title: &str, text: &str, error: &Option<String>, side: Side| {
         let body = if editable {
@@ -624,13 +625,13 @@ fn decoded_parts(w: &Workbench, size: Size, width: f32, cx: &Cx) -> El<App> {
                     ui::text::label(t, err.clone())
                         .key(format!("{key}-error"))
                         .color(t.colors.danger)
-                        .pad_xy(space::MD, space::SM)
+                        .pad_xy(tk.inset, space::SM)
                         .max_lines(3),
                 );
             }
             c
         } else {
-            col().w_full().grow(1.0).pad_xy(space::MD, space::MD).child(
+            col().w_full().grow(1.0).pad_xy(tk.inset, space::MD).child(
                 muted_label(
                     t,
                     "The token does not decode, so there is nothing to edit yet.",

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use weft::kit::{Dropdown, DropdownModel};
-use weft::{Align, Cx, El, Role, col, el, icon, row};
+use weft::{Act, Align, Builtin, Cx, El, Role, col, el, icon, row};
 
 use super::{Axis, icons};
 use crate::App;
@@ -105,9 +105,13 @@ fn pane_category(pane: Pane) -> Category {
         | Pane::Privacy
         | Pane::PolicyGrc
         | Pane::Reverse => Category::Analysis,
-        Pane::Agent | Pane::Tools | Pane::Extensions | Pane::Notes | Pane::Terminal => {
-            Category::Workbench
-        }
+        Pane::Agent
+        | Pane::Tools
+        | Pane::Extensions
+        | Pane::Notes
+        | Pane::Terminal
+        | Pane::File
+        | Pane::Note => Category::Workbench,
     }
 }
 
@@ -192,6 +196,10 @@ impl Tool {
 pub fn catalog() -> Vec<(Category, Vec<Tool>)> {
     let mut tools: Vec<Tool> = Vec::new();
     for pane in Pane::ALL {
+        // The File and Note panes open from the files panel and the note actions.
+        if matches!(pane, Pane::File | Pane::Note) {
+            continue;
+        }
         let tool = pane.group().map_or(Tool::Pane(pane), Tool::Group);
         if !tools.contains(&tool) {
             tools.push(tool);
@@ -209,6 +217,48 @@ pub fn catalog() -> Vec<(Category, Vec<Tool>)> {
                     .collect(),
             )
         })
+        .collect()
+}
+
+/// A command the + menu lists beside the tools of its category: it opens something that is
+/// no pane of its own.
+struct Action {
+    id: &'static str,
+    title: &'static str,
+    words: &'static [&'static str],
+    run: fn(&mut App, &mut Act),
+}
+
+impl Action {
+    fn matches(&self, needle: &str) -> bool {
+        self.title.to_lowercase().contains(needle) || self.words.iter().any(|w| w.contains(needle))
+    }
+}
+
+/// The actions of the Workbench category.
+const ACTIONS: [Action; 2] = [
+    Action {
+        id: "new-note",
+        title: "New note",
+        words: &["note", "notes", "write", "markdown"],
+        run: crate::panes::note::new_note,
+    },
+    Action {
+        id: "workspace-note",
+        title: "Workspace note",
+        words: &["note", "notes", "scratch"],
+        run: crate::panes::note::open_workspace_note,
+    },
+];
+
+/// The actions `category` lists that match `filter` (all, when it is empty).
+fn actions(category: Category, filter: &str) -> Vec<&'static Action> {
+    if category != Category::Workbench {
+        return Vec::new();
+    }
+    ACTIONS
+        .iter()
+        .filter(|a| filter.is_empty() || a.matches(filter))
         .collect()
 }
 
@@ -274,20 +324,20 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let (w, h) = cx.size();
     let filter = app.shell.chrome.add_filter.trim().to_lowercase();
-    let shown: Vec<(Category, Vec<Tool>)> = catalog()
+    let shown: Vec<(Category, Vec<Tool>, Vec<&'static Action>)> = catalog()
         .into_iter()
         .map(|(c, tools)| {
             let tools = tools
                 .into_iter()
                 .filter(|tool| filter.is_empty() || tool.matches(&filter))
                 .collect::<Vec<_>>();
-            (c, tools)
+            (c, tools, actions(c, &filter))
         })
-        .filter(|(_, tools)| !tools.is_empty())
+        .filter(|(_, tools, acts)| !tools.is_empty() || !acts.is_empty())
         .collect();
     let first = shown
         .first()
-        .and_then(|(_, tools)| tools.first())
+        .and_then(|(_, tools, _)| tools.first())
         .map(|tool| tool.pane(&app.shell.chrome.last_member));
     let search = ui::field(
         cx,
@@ -310,7 +360,12 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
     let n = columns(w, cell);
     let parts: Vec<(usize, El<App>)> = shown
         .iter()
-        .map(|(c, tools)| (tools.len() + 1, category(app, cx, *c, tools)))
+        .map(|(c, tools, acts)| {
+            (
+                tools.len() + acts.len() + 1,
+                category(app, cx, *c, tools, acts),
+            )
+        })
         .collect();
     let mut body = row()
         .key("shell-add-body")
@@ -344,7 +399,13 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// One category: its heading over its tools.
-fn category(app: &App, cx: &Cx, category: Category, tools: &[Tool]) -> El<App> {
+fn category(
+    app: &App,
+    cx: &Cx,
+    category: Category,
+    tools: &[Tool],
+    acts: &[&'static Action],
+) -> El<App> {
     let t = cx.theme();
     col()
         .key(format!("shell-add-group-{}", category.id()))
@@ -363,6 +424,57 @@ fn category(app: &App, cx: &Cx, category: Category, tools: &[Tool]) -> El<App> {
                 .iter()
                 .map(|tool| cell(app, cx, *tool))
                 .collect::<Vec<_>>(),
+        )
+        .children(
+            acts.iter()
+                .map(|action| action_cell(cx, action))
+                .collect::<Vec<_>>(),
+        )
+}
+
+/// One action: its icon and title; no split buttons.
+fn action_cell(cx: &Cx, action: &'static Action) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let run = action.run;
+    row()
+        .key(format!("shell-add-cell-{}", action.id))
+        .w_full()
+        .h(CELL_H)
+        .shrink(0.0)
+        .radius(tk.radius.control)
+        .hover_fill(ui::color::hover(t))
+        .child(
+            row()
+                .key(format!("shell-add:open-{}", action.id))
+                .role(Role::MenuItem)
+                .label(action.title)
+                .focusable()
+                .focus_ring(t.colors.focus_ring)
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .pad_xy(space::SM, 0.0)
+                .gap(space::SM)
+                .align(Align::Center)
+                .on_press_with(move |s: &mut App, a| {
+                    set_open(s, false);
+                    run(s, a);
+                })
+                .child(
+                    icon(Builtin::PenLine.icon())
+                        .size(tk.icon)
+                        .color(t.colors.text_muted)
+                        .el(),
+                )
+                .child(
+                    text::body(t, action.title)
+                        .key(format!("shell-add:name-{}", action.id))
+                        .color(t.colors.text_strong)
+                        .max_lines(1)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
         )
 }
 
@@ -485,7 +597,10 @@ mod tests {
     #[test]
     fn every_pane_is_reached_by_exactly_one_tool() {
         let tools: Vec<Tool> = catalog().into_iter().flat_map(|(_, t)| t).collect();
-        for pane in Pane::ALL {
+        for pane in Pane::ALL
+            .into_iter()
+            .filter(|p| !matches!(p, Pane::File | Pane::Note))
+        {
             let owners = tools
                 .iter()
                 .filter(|t| match t {
@@ -523,6 +638,18 @@ mod tests {
     fn categories_are_dealt_to_the_shortest_column() {
         let cols = deal(vec![(6, 'a'), (10, 'b'), (5, 'c'), (9, 'd'), (6, 'e')], 4);
         assert_eq!(cols, vec![vec!['a'], vec!['b'], vec!['c', 'e'], vec!['d']]);
+    }
+
+    #[test]
+    fn the_note_actions_are_listed_for_workbench_and_for_a_note_filter() {
+        assert_eq!(actions(Category::Workbench, "").len(), 2);
+        assert!(actions(Category::Traffic, "").is_empty());
+        assert_eq!(actions(Category::Workbench, "note").len(), 2);
+        assert_eq!(actions(Category::Workbench, "scratch").len(), 1);
+        assert!(actions(Category::Workbench, "zzz").is_empty());
+        assert!(Tool::Pane(Pane::Notes).matches("kb"));
+        assert!(Tool::Pane(Pane::Notes).matches("playbooks"));
+        assert!(Tool::Pane(Pane::Agent).matches("btw"));
     }
 
     #[test]

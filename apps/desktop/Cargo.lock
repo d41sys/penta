@@ -3990,6 +3990,7 @@ dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
  "blake3",
+ "flate2",
  "hex",
  "penta-core",
  "penta-plugins",
@@ -4002,10 +4003,12 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shell-words",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "url",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

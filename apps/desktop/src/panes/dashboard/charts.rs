@@ -178,20 +178,7 @@ pub fn view(cx: &Cx, size: Size, s: &TrafficStats) -> El<App> {
         ),
     ];
     let per_line = if size == Size::Compact { 1 } else { 2 };
-    let mut out = col().key("dashboard-charts").w_full().gap(tk.gap);
-    let mut cards = cards.into_iter().peekable();
-    while cards.peek().is_some() {
-        let mut line = row().w_full().gap(tk.gap);
-        for _ in 0..per_line {
-            line = line.child(
-                cards
-                    .next()
-                    .map_or_else(|| weft::el().w(0.0).grow(1.0), |c| c.w(0.0).grow(1.0)),
-            );
-        }
-        out = out.child(line);
-    }
-    out
+    chart::tiles(cx, "dashboard-charts", cards, per_line)
 }
 
 #[cfg(test)]

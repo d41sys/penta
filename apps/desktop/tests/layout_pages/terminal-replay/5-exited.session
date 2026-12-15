@@ -1,0 +1,23 @@
+# The shell ended after a clear.
+tab exited
+prompt /Users/dev/acme-shop | 0 | 0 | main
+native /Users/dev
+promptstart
+text \r\n  
+promptend
+text echo hello
+start echo hello
+text \r\n
+output
+text hello\r\n
+end 0 0
+prompt /Users/dev/acme-shop | 0 | 0 | main
+native /Users/dev
+promptstart
+text \r\n  
+promptend
+text clear; printf 'Session complete\\n'; exit
+start clear; printf 'Session complete\n'; exit
+text \r\n
+output
+text \e[3J\e[H\e[2JSession complete\r\n

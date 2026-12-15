@@ -1,27 +1,5 @@
-== split
-press notes-mode:1
-tick 100
-settle
-== preview
-press notes-mode:2
-tick 100
-settle
-== edit
-press notes-mode:0
-tick 100
-settle
-== dirty
-focus notes-markdown-input:area
-key End cmd
-type more text
-tick 100
-settle
-== files
-press notes-tabs:1
-tick 300
-settle
 == kb
-press notes-tabs:2
+press notes-tabs:0
 tick 300
 settle
 == kb-empty
@@ -30,7 +8,7 @@ type zz-no-such-entry-zz
 tick 300
 settle
 == skills
-press notes-tabs:3
+press notes-tabs:1
 tick 300
 settle
 == skills-split
@@ -38,17 +16,51 @@ press notes-skill-mode:1
 tick 100
 settle
 == kb-framework
-press notes-tabs:2
+press notes-tabs:0
 tick 300
 press notes-kb-framework
 tick 100
 settle
-== files-new
+== package-import-dialog
 key Escape
 tick 100
 press notes-tabs:1
 tick 300
-focus notes-new-file-input:input
-type reports/summary.md
+press notes-package-import-open
 tick 100
+focus notes-package-path:input
+type {fixtures}/playbook-package-broken
+tick 100
+settle
+
+== package-import-error
+press notes-package-import-primary
+tick 300
+expect notes-package-error x > -1
+settle
+
+== package-group
+key a cmd
+type {fixtures}/playbook-package
+tick 100
+press notes-package-import-primary
+tick 500
+expect notes-package-web-kit w > 0
+settle
+
+== package-skill
+press notes-skill-item-xss-sweep
+tick 100
+settle
+
+== package-off
+press notes-package-enable-web-kit
+tick 500
+expect notes-package-skill-off-xss-sweep w > 0
+settle
+
+== package-remove-confirm
+press notes-package-remove-web-kit
+tick 100
+expect notes-package-remove-primary x > -1
 settle

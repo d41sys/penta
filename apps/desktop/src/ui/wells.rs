@@ -159,7 +159,12 @@ impl TextArea {
             Height::Text => area.shrink(0.0).min_h(self.min_h),
             Height::Fixed(h) => area.shrink(0.0).h(h),
             // An editor region: the region is the well, edge to edge, with no line around it.
-            Height::Fill => area.grow(1.0).h(0.0).min_h(self.min_h),
+            // Its words sit on the pane inset, as a strip's title does.
+            Height::Fill => area
+                .grow(1.0)
+                .h(0.0)
+                .min_h(self.min_h)
+                .pad(tk.inset - FIELD_TEXT_INSET),
         };
         if self.height != Height::Fill {
             area = super::part::frame(area, t, line);

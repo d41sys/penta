@@ -1,37 +1,148 @@
-== acp
-press agent-mode:1
+== empty
 tick 300
 settle
-== mentor
-press agent-mode:2
+expect agent-composer x > -1
+expect agent-send x > -1
+== example-prompt
+key Escape
+tick 50
+press agent-empty-prompt-1
+tick 100
+settle
+== mode-open
+key Escape
+tick 50
+press agent-mode
+tick 100
+settle
+== model-open
+key Escape
+tick 50
+press agent-model
+tick 100
+settle
+== effort-open
+key Escape
+tick 50
+press agent-effort
+tick 100
+settle
+== approval-open
+key Escape
+tick 50
+press agent-approval
+tick 100
+settle
+== attach-open
+key Escape
+tick 50
+press agent-add
+tick 100
+settle
+== playbook-chips
+key Escape
+tick 50
+press agent-add
+press agent-add:menu:0
+tick 100
+press agent-attach-opt-0
+press agent-attach-opt-1
+tick 100
+settle
+== chips
+press agent-panel-done
+tick 100
+settle
+expect agent-chips x > -1
+== files-open
+key Escape
+tick 50
+press agent-add
+press agent-add:menu:1
 tick 300
+settle
+== requests-open
+key Escape
+tick 50
+press agent-add
+press agent-add:menu:2
+tick 300
+settle
+== findings-open
+key Escape
+tick 50
+press agent-add
+press agent-add:menu:3
+tick 300
+settle
+== meter-open
+key Escape
+tick 50
+tick 600
+press agent-meter
+tick 100
+settle
+== mentor-mode
+key Escape
+tick 50
+press agent-mode
+press agent-mode:menu:3
+tick 300
+settle
+== sent
+key Escape
+tick 50
+press agent-mode
+press agent-mode:menu:2
+tick 50
+focus agent-prompt:area
+type Check the invoice endpoints for IDOR
+key Enter
+tick 50
+settle
+expect agent-composer x > -1
+== conversations
+key Escape
+tick 100
+settle
+expect agent-chat-row-1 x > -1
+== conversation-menu
+key Escape
+tick 50
+press agent-chat-menu-1
+tick 100
+settle
+== conversation-delete
+key Escape
+tick 50
+press agent-chat-menu-1
+press agent-chat-menu-1:menu:3
+tick 100
+settle
+expect agent-delete-primary x > -1
+== conversation-rename
+press agent-delete-dismiss
+tick 50
+press agent-chat-menu-1
+press agent-chat-menu-1:menu:0
+tick 100
+settle
+expect agent-rename-primary x > -1
+== conversations-hidden
+press agent-rename-dismiss
+press agent-chats-toggle
+tick 100
 settle
 == btw
-press agent-mode:3
-tick 100
-settle
-== btw-prompt
-press agent-btw-empty-prompt-0
-tick 100
-settle
-== autonomous
-press agent-mode:0
-tick 100
-settle
-== auto-mode-open
-press agent-auto-task-mode
-tick 100
-settle
-== auto-prompt
-press agent-auto-empty-prompt-1
-tick 100
-settle
-== auto-sent
-focus agent-auto-prompt:area
+key Escape
+tick 50
+focus agent-prompt:area
+type /btw Which findings are still unverified?
 key Enter
 tick 1500
 settle
-== auto-chats-hidden
-press agent-auto-chats
+expect agent-side x > -1
+== btw-closed
+press agent-side-close
 tick 100
 settle

@@ -409,6 +409,11 @@ impl State {
             .filter(|p| p.format == self.export_format)
     }
 
+    /// The id of the finding chosen in the list (Notes attach to it).
+    pub(crate) fn selected_finding(&self) -> Option<&str> {
+        self.selected_id.as_deref()
+    }
+
     fn selected_issue(&self) -> Option<&IssueRow> {
         let id = self.selected_id.as_deref()?;
         self.issues.iter().find(|i| i.finding.id == id)

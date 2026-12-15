@@ -1,6 +1,7 @@
 //! The agent chat drawn over seeded conversations (no model is reachable in a test): a tool
-//! call stays folded until pressed, a failed turn offers Retry, New chat shows the example
-//! prompts and a prompt fills the composer. With `PENTA_AGENT_SHOTS=<dir>` each state is
+//! call stays folded until pressed, an approval waits inline, a reply streams with Stop in the
+//! composer, a failed turn offers Retry, New chat shows the example prompts and a prompt fills
+//! the composer. With `PENTA_AGENT_SHOTS=<dir>` each state is
 //! also pictured (and its tree written) at 1512x949, 1280x800 and 900x600, light and dark.
 
 use std::path::{Path, PathBuf};
@@ -10,7 +11,8 @@ use serde_json::json;
 use weft::Runtime;
 use weft::script::{Options, run};
 
-use super::autonomous::{AgentEntry, FinishReason, ToolStatus, seed_chat};
+use super::autonomous::sync;
+use super::model::{AgentEntry, Backend, FinishReason, Setup, ToolStatus};
 use crate::App;
 
 const REPLY: &str = "Two endpoints take an object id the second role can change:\n\n\
@@ -60,29 +62,37 @@ fn pictures(rt: &mut Runtime<App>, state: &str) {
     step(rt, &dir, &s);
 }
 
+/// Opens a chat titled `title` with `entries`, running (a reply streaming in `stream`) or not.
+fn seed_chat(app: &mut App, title: &str, entries: Vec<AgentEntry>, running: bool, stream: &str) {
+    let a = &mut app.agent.autonomous;
+    let id = a.registry.create(title, Setup::default()).unwrap();
+    {
+        let mut tasks = a.registry.lock();
+        let task = tasks.get_mut(&id).unwrap();
+        task.entries = entries;
+        task.running = running;
+        task.stream_text = stream.to_string();
+    }
+    a.selected_id = Some(id);
+    sync(app);
+}
+
 fn conversation() -> Vec<AgentEntry> {
     vec![
         AgentEntry::User {
             at_ms: 1,
             text: "Check the invoice endpoints for IDOR between alice and bob.".into(),
-            skills: vec!["owasp-api".into()],
+            attached: vec!["API Surface & Endpoint Review".into()],
             goal: None,
         },
         AgentEntry::Tool {
             at_ms: 2,
             call_id: "c1".into(),
             name: "search_traffic".into(),
+            target: String::new(),
             arguments: json!({"query": "/api/invoices", "limit": 20}),
             status: ToolStatus::Done,
             result: Some("3 exchanges: GET /api/invoices/101, /102, /103".into()),
-        },
-        AgentEntry::Tool {
-            at_ms: 3,
-            call_id: "c2".into(),
-            name: "diff_auth_roles".into(),
-            arguments: json!({"url": "https://shop.lab/api/invoices/101"}),
-            status: ToolStatus::Done,
-            result: Some("bob gets 200 with alice's invoice body".into()),
         },
         AgentEntry::Assistant {
             at_ms: 4,
@@ -91,13 +101,14 @@ fn conversation() -> Vec<AgentEntry> {
         AgentEntry::User {
             at_ms: 5,
             text: "Send the PATCH as bob to confirm.".into(),
-            skills: Vec::new(),
+            attached: Vec::new(),
             goal: None,
         },
         AgentEntry::Tool {
             at_ms: 6,
             call_id: "c3".into(),
             name: "http_request".into(),
+            target: String::new(),
             arguments: json!({"url": "https://shop.lab/api/users/7", "method": "PATCH"}),
             status: ToolStatus::PendingApproval,
             result: None,
@@ -106,7 +117,7 @@ fn conversation() -> Vec<AgentEntry> {
 }
 
 #[test]
-fn the_chat_folds_tool_calls_retries_failures_and_offers_prompts() {
+fn the_chat_folds_tool_calls_waits_for_approval_streams_and_retries_failures() {
     let (_dir, folder) = workspace();
     let shots = folder.join("script");
     std::fs::create_dir_all(&shots).unwrap();
@@ -121,15 +132,13 @@ fn the_chat_folds_tool_calls_retries_failures_and_offers_prompts() {
     step(
         &mut rt,
         &shots,
-        "size 1512 949\nkey k cmd\ntick 100\nsettle\ntype Agent & Mentor\ntick 100\n\
+        "size 1512 949\nkey k cmd\ntick 100\nsettle\ntype Agent\ntick 100\n\
          key Enter\ntick 300\nsettle\n",
     );
 
     // The empty chat: one line and example prompts; a prompt fills the composer.
     pictures(&mut rt, "empty");
-    let prompt = rt
-        .rect_of("agent-auto-empty-prompt-0")
-        .expect("example prompt");
+    let prompt = rt.rect_of("agent-empty-prompt-0").expect("example prompt");
     rt.press_at(prompt.x + prompt.w / 2.0, prompt.y + prompt.h / 2.0);
     assert!(
         rt.state()
@@ -140,24 +149,21 @@ fn the_chat_folds_tool_calls_retries_failures_and_offers_prompts() {
         "a prompt fills the composer"
     );
 
-    // A long conversation: tool calls are one line each until pressed.
+    // A conversation: tool calls are one line each until pressed; an approval waits inline.
     rt.update(|app, _| {
         app.agent.autonomous.prompt_text.clear();
         seed_chat(app, "Invoice IDOR", conversation(), true, "");
     });
     step(&mut rt, &shots, "tick 300\nsettle\n");
-    assert!(rt.rect_of("agent-auto-tool-1-2-row").is_some());
-    assert!(rt.rect_of("agent-auto-tool-1-2-detail-0").is_none());
-    assert!(
-        rt.rect_of("agent-auto-approve-5").is_some(),
-        "approval inline"
-    );
-    pictures(&mut rt, "conversation");
-    let tool = rt.rect_of("agent-auto-tool-1-2-row").unwrap();
+    assert!(rt.rect_of("agent-tool-1-2-row").is_some());
+    assert!(rt.rect_of("agent-tool-1-2-detail-0").is_none());
+    assert!(rt.rect_of("agent-approve-4").is_some(), "approval inline");
+    pictures(&mut rt, "approval");
+    let tool = rt.rect_of("agent-tool-1-2-row").unwrap();
     rt.press_at(tool.x + tool.w / 2.0, tool.y + tool.h / 2.0);
     step(&mut rt, &shots, "tick 300\nsettle\n");
     assert!(
-        rt.rect_of("agent-auto-tool-1-2-detail-0").is_some(),
+        rt.rect_of("agent-tool-1-2-detail-0").is_some(),
         "pressing a tool call shows its input"
     );
     pictures(&mut rt, "tool-open");
@@ -165,14 +171,12 @@ fn the_chat_folds_tool_calls_retries_failures_and_offers_prompts() {
     // A reply streaming in.
     rt.update(|app, _| {
         let mut entries = conversation();
-        entries.truncate(3);
+        entries.truncate(2);
         seed_chat(app, "Streaming", entries, true, &REPLY[..120]);
     });
     step(&mut rt, &shots, "tick 300\nsettle\n");
-    assert!(
-        rt.rect_of("agent-auto-composer-cancel").is_some(),
-        "Stop while running"
-    );
+    assert!(rt.rect_of("agent-stop").is_some(), "Stop while running");
+    assert!(rt.rect_of("agent-send").is_none());
     pictures(&mut rt, "streaming");
 
     // A failed turn: the error and Retry.
@@ -182,23 +186,45 @@ fn the_chat_folds_tool_calls_retries_failures_and_offers_prompts() {
         entries.push(AgentEntry::Finished {
             at_ms: 9,
             reason: FinishReason::Error,
-            detail: "the model at http://127.0.0.1:11434 refused the connection".into(),
+            detail: "Ollama is not running at 127.0.0.1:11434. Start it or pick another provider."
+                .into(),
         });
         seed_chat(app, "Failed", entries, false, "");
     });
     step(&mut rt, &shots, "tick 300\nsettle\n");
     assert!(
-        rt.rect_of("agent-auto-retry").is_some(),
+        rt.rect_of("agent-retry").is_some(),
         "a failed turn offers Retry"
     );
     pictures(&mut rt, "error");
 
-    // New chat goes back to the example prompts.
+    // An ACP chat: the mode is Act and disabled, and says why.
+    rt.update(|app, _| {
+        let mut entries = conversation();
+        entries.truncate(1);
+        seed_chat(app, "On an agent", entries, false, "");
+        let id = app.agent.autonomous.selected_id.unwrap();
+        app.agent
+            .autonomous
+            .registry
+            .lock()
+            .get_mut(&id)
+            .unwrap()
+            .setup
+            .backend = Some(Backend::Acp("omp".into()));
+        sync(app);
+    });
     step(
         &mut rt,
         &shots,
-        "press agent-auto-new-btn\ntick 100\nsettle\n",
+        "a11y on\ntick 300\nsettle\nexpect agent-mode disabled = true\n\
+         expect agent-mode tooltip = This agent runs its own tools: only Act mode is available.\n\
+         expect agent-effort disabled = true\nexpect agent-add disabled = true\n",
     );
+    pictures(&mut rt, "acp-chat");
+
+    // New chat goes back to the example prompts.
+    step(&mut rt, &shots, "press agent-new-chat\ntick 100\nsettle\n");
     assert_eq!(rt.state().agent.autonomous.selected_id, None);
-    assert!(rt.rect_of("agent-auto-empty-prompt-0").is_some());
+    assert!(rt.rect_of("agent-empty-prompt-0").is_some());
 }

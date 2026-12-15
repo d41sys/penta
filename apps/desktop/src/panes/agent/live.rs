@@ -1,0 +1,552 @@
+//! The chat against a model that answers: a fake OpenAI-compatible server on a free loopback
+//! port that keeps every request body it gets, and a fake ACP agent (a `/bin/sh` script), with
+//! the app driven by script steps between them. A `.weft` file run by the binary cannot wait
+//! for a reply that arrives on the wall clock, so the steps live here.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use penta_core::{WorkspaceStore, init_workspace};
+use serde_json::Value;
+use weft::Runtime;
+use weft::script::{Options, run};
+
+use super::model::{AgentEntry, AgentTaskState, FinishReason};
+use super::settings::{AcpAgentConfig, AgentSettings, LlmKind, LlmProvider, save_settings_in};
+use crate::App;
+
+type Bodies = Arc<Mutex<Vec<String>>>;
+
+const REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
+
+/// A server that answers every POST with one assistant message and keeps each request's body.
+fn provider() -> (SocketAddr, Bodies) {
+    provider_with(false)
+}
+
+/// With `reject_effort`, a request that names `reasoning_effort` gets a 400, as a model without
+/// reasoning answers it.
+fn provider_with(reject_effort: bool) -> (SocketAddr, Bodies) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Bodies = Arc::default();
+    let log = Arc::clone(&seen);
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let log = Arc::clone(&log);
+            thread::spawn(move || {
+                let mut raw = Vec::new();
+                let mut chunk = [0_u8; 8192];
+                let (head_end, length) = loop {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..i]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (i + 4, length);
+                    }
+                };
+                while raw.len() < head_end + length {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body = String::from_utf8_lossy(&raw[head_end..]).into_owned();
+                let refuse = reject_effort && body.contains("reasoning_effort");
+                log.lock().unwrap().push(body);
+                if refuse {
+                    let msg = r#"{"error":{"message":"Unrecognized request argument: reasoning_effort"}}"#;
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                        msg.len()
+                    );
+                    return;
+                }
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REPLY}",
+                    REPLY.len()
+                );
+            });
+        }
+    });
+    (addr, seen)
+}
+
+fn provider_entry(id: &str, model: &str, addr: SocketAddr) -> LlmProvider {
+    LlmProvider {
+        id: id.to_string(),
+        name: format!("Fake {id}"),
+        kind: LlmKind::Openai,
+        base_url: format!("http://{addr}/v1/chat/completions"),
+        model: model.to_string(),
+        fallback: false,
+    }
+}
+
+/// A fake ACP agent: answers initialize, session/new and a prompt with one chunk. Every line it
+/// receives is appended to `LOGFILE`. Two seconds after a session opens it asks, on its own,
+/// for permission to write a file.
+const FAKE_ACP: &str = r#"
+id_of() { printf '%s' "$1" | sed -n 's/^{"id":\([0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> LOGFILE
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id"
+      (sleep 2; printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"write the file","kind":"edit"},"options":[{"optionId":"yes","name":"Allow once","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}\n') & ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp-agent-answer"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"#;
+
+/// A workspace whose only ACP agent is the fake one, and the file it logs to.
+fn acp_workspace(name: &str, addr: SocketAddr) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join("penta-weft-agent-live");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join(format!("{name}.log"));
+    let _ = std::fs::remove_file(&log);
+    let script = dir.join(format!("{name}.sh"));
+    std::fs::write(
+        &script,
+        FAKE_ACP.replace("LOGFILE", &log.display().to_string()),
+    )
+    .unwrap();
+    let settings = AgentSettings {
+        providers: vec![provider_entry("p-a", "model-a", addr)],
+        default_provider: "p-a".to_string(),
+        acp_agents: vec![AcpAgentConfig {
+            id: "fake-acp".to_string(),
+            name: "Fake ACP".to_string(),
+            command: format!("/bin/sh {}", script.display()),
+            env_names: Vec::new(),
+            model: String::new(),
+        }],
+        ..AgentSettings::default()
+    };
+    (workspace(name, settings), log)
+}
+
+/// A fresh workspace with `settings` saved the way Settings > Agents saves them.
+fn workspace(name: &str, settings: AgentSettings) -> PathBuf {
+    let folder = std::env::temp_dir()
+        .join("penta-weft-agent-live")
+        .join(name);
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    let dir = folder.join(".penta/workspace");
+    let layout = init_workspace(&dir, "lab", &[]).unwrap();
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    save_settings_in(&dir, &store, settings, BTreeMap::new()).unwrap();
+    folder
+}
+
+fn until(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rt.run_proxied();
+        if done(rt.state()) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn step(rt: &mut Runtime<App>, shots: &Path, source: &str) {
+    let mut opts = Options::new("agent-live", shots);
+    opts.pictures = false;
+    if let Err(e) = run(rt, source, &opts) {
+        panic!("{e}\nin:\n{source}");
+    }
+}
+
+/// The app on the Agent pane of `folder`, its linked models read.
+fn open(folder: &Path) -> (Runtime<App>, PathBuf) {
+    let shots = folder.parent().unwrap().join(format!(
+        "shots-{}",
+        folder.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::create_dir_all(&shots).unwrap();
+    let mut rt = Runtime::new(
+        App::new(folder, true),
+        crate::view,
+        (1512.0, 949.0),
+        1.0,
+        false,
+    );
+    crate::setup(&mut rt, true);
+    step(
+        &mut rt,
+        &shots,
+        "size 1512 949\nkey k cmd\ntick 100\nsettle\ntype Agent\ntick 100\nkey Enter\ntick 200\nsettle",
+    );
+    until(&mut rt, "the linked models", |a| a.agent.linked.loaded);
+    (rt, shots)
+}
+
+fn send(rt: &mut Runtime<App>, shots: &Path, words: &str) {
+    step(
+        rt,
+        shots,
+        &format!("focus agent-prompt:area\ntype {words}\nkey Enter\ntick 100"),
+    );
+}
+
+fn chat_is_over(app: &App) -> bool {
+    app.agent.autonomous.open.as_ref().is_some_and(|c| {
+        c.state == AgentTaskState::Idle
+            && c.entries.iter().any(|e| {
+                matches!(
+                    e,
+                    AgentEntry::Finished { .. } | AgentEntry::Assistant { .. }
+                )
+            })
+    })
+}
+
+fn bodies(seen: &Bodies) -> Vec<Value> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str(b).unwrap())
+        .collect()
+}
+
+fn two_providers(addr: SocketAddr) -> AgentSettings {
+    AgentSettings {
+        providers: vec![
+            provider_entry("p-a", "model-a", addr),
+            provider_entry("p-b", "model-b", addr),
+        ],
+        default_provider: "p-a".to_string(),
+        ..AgentSettings::default()
+    }
+}
+
+#[test]
+fn switching_the_model_changes_the_model_the_request_names() {
+    let (addr, seen) = provider();
+    let folder = workspace("model", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    send(&mut rt, &shots, "first question");
+    until(&mut rt, "the first reply", chat_is_over);
+    // The menu: Models heading, model-a, model-b.
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:2\ntick 100",
+    );
+    send(&mut rt, &shots, "second question");
+    until(&mut rt, "the second reply", |_| {
+        seen.lock().unwrap().len() >= 2
+    });
+    let models: Vec<String> = bodies(&seen)
+        .iter()
+        .map(|b| b["model"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(models, ["model-a", "model-b"]);
+}
+
+#[test]
+fn the_context_meter_is_the_token_count_of_the_request_that_is_sent() {
+    let (addr, seen) = provider();
+    let folder = workspace("meter", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    step(
+        &mut rt,
+        &shots,
+        "focus agent-prompt:area\ntype Check the invoice endpoints for IDOR\ntick 100",
+    );
+    until(&mut rt, "the count", |a| {
+        a.agent.autonomous.meter.used.is_some()
+            && a.agent.autonomous.prompt_text.contains("IDOR")
+            && a.agent
+                .autonomous
+                .meter
+                .parts
+                .iter()
+                .any(|(n, t)| *n == "Conversation" && *t > 0)
+    });
+    let counted = rt.state().agent.autonomous.meter.used.unwrap();
+    step(&mut rt, &shots, "key Enter\ntick 100");
+    until(&mut rt, "the request", |_| !seen.lock().unwrap().is_empty());
+    let sent = seen.lock().unwrap()[0].clone();
+    assert_eq!(counted, sent.len().div_ceil(4) as u64);
+}
+
+#[test]
+fn mentor_mode_sends_no_tool_definitions_and_act_mode_does() {
+    let (addr, seen) = provider();
+    let folder = workspace("mentor", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    send(&mut rt, &shots, "act on this");
+    until(&mut rt, "the act reply", chat_is_over);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-new-chat\ntick 100\npress agent-mode\ntick 100\npress agent-mode:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "teach me about IDOR");
+    until(&mut rt, "the mentor request", |_| {
+        seen.lock().unwrap().len() >= 2
+    });
+    let all = bodies(&seen);
+    assert!(all[0]["tools"].as_array().is_some_and(|t| !t.is_empty()));
+    assert!(
+        all[1]
+            .get("tools")
+            .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty))
+    );
+    assert!(all[1].to_string().contains("teach me about IDOR"));
+}
+
+#[test]
+fn a_side_question_opens_the_panel_and_leaves_the_chat_as_it_was() {
+    let (addr, seen) = provider();
+    let folder = workspace("btw", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    send(&mut rt, &shots, "main thread message");
+    until(&mut rt, "the main reply", chat_is_over);
+    let id = rt.state().agent.autonomous.selected_id.unwrap();
+    let key = format!("agent_chat_v1_{id}");
+    let stored = |app: &App| {
+        app.host
+            .as_ref()
+            .and_then(|h| h.store.get_kv(&key).ok().flatten())
+            .unwrap_or_default()
+    };
+    until(&mut rt, "the chat saved", |a| stored(a).contains("Done."));
+    let entries = rt.state().agent.autonomous.open.clone().unwrap().entries;
+    let saved = stored(rt.state());
+    let before = seen.lock().unwrap().len();
+
+    send(&mut rt, &shots, "/btw which findings are unverified?");
+    until(&mut rt, "the side answer", |a| {
+        a.agent.side.open && !a.agent.side.busy && !a.agent.side.turns.is_empty()
+    });
+    step(
+        &mut rt,
+        &shots,
+        "tick 100\nsettle\nexpect agent-side x > -1",
+    );
+    let state = rt.state();
+    assert_eq!(
+        state.agent.autonomous.open.clone().unwrap().entries,
+        entries
+    );
+    assert_eq!(stored(state), saved);
+    assert_eq!(state.agent.autonomous.registry.rows().len(), 1);
+    let asked = seen.lock().unwrap()[before..].join("\n");
+    assert!(asked.contains("which findings are unverified?"));
+    assert!(
+        !asked.contains("main thread message"),
+        "the side question carries the chat"
+    );
+}
+
+#[test]
+fn an_acp_agent_chosen_in_the_picker_runs_a_turn() {
+    let (addr, _seen) = provider();
+    let (folder, _log) = acp_workspace("acp", addr);
+    let (mut rt, shots) = open(&folder);
+
+    // The menu: Models, model-a, ACP agents, Fake ACP.
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "hello agent");
+    until(&mut rt, "the agent's answer", |a| {
+        a.agent.autonomous.open.as_ref().is_some_and(|c| {
+            c.state == AgentTaskState::Idle
+                && c.entries.iter().any(
+                    |e| matches!(e, AgentEntry::Assistant { text, .. } if text == "acp-agent-answer"),
+                )
+                && c.entries.iter().any(|e| {
+                    matches!(e, AgentEntry::Finished { reason: FinishReason::Answered, .. })
+                })
+        })
+    });
+}
+
+#[test]
+fn a_provider_that_is_down_says_what_to_do() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut down = provider_entry("p-down", "llama3.1", addr);
+    down.kind = LlmKind::Ollama;
+    let folder = workspace(
+        "down",
+        AgentSettings {
+            providers: vec![down],
+            default_provider: "p-down".to_string(),
+            ..AgentSettings::default()
+        },
+    );
+    let (mut rt, shots) = open(&folder);
+    send(&mut rt, &shots, "anyone there?");
+    until(&mut rt, "the error", chat_is_over);
+    let entries = rt.state().agent.autonomous.open.clone().unwrap().entries;
+    let detail = entries
+        .iter()
+        .find_map(|e| match e {
+            AgentEntry::Finished {
+                reason: FinishReason::Error,
+                detail,
+                ..
+            } => Some(detail.clone()),
+            _ => None,
+        })
+        .expect("the turn ended in an error");
+    assert!(
+        detail.starts_with(&format!(
+            "Ollama is not running at 127.0.0.1:{port}. Start it or pick another provider"
+        )),
+        "{detail}"
+    );
+    step(
+        &mut rt,
+        &shots,
+        "tick 100\nsettle\nexpect agent-retry x > -1",
+    );
+}
+
+#[test]
+fn a_provider_that_rejects_the_effort_field_is_asked_again_without_it() {
+    let (addr, seen) = provider_with(true);
+    let folder = workspace("effort", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    // The menu: Effort heading or levels; the last entry is the highest level.
+    step(
+        &mut rt,
+        &shots,
+        "press agent-effort\ntick 100\npress agent-effort:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "think hard");
+    until(&mut rt, "the answer", chat_is_over);
+    let all = bodies(&seen);
+    assert_eq!(all.len(), 2, "one refused request and one repeat");
+    assert!(all[0].get("reasoning_effort").is_some());
+    assert!(all[1].get("reasoning_effort").is_none());
+    let entries = rt.state().agent.autonomous.open.clone().unwrap().entries;
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e, AgentEntry::Finished { detail, .. }
+        if detail.contains("repeated without it")))
+    );
+}
+
+/// The chat open on the fake ACP agent after one answered turn in Act mode.
+fn acp_chat(name: &str) -> (Runtime<App>, PathBuf, PathBuf) {
+    let (addr, _seen) = provider();
+    let (folder, log) = acp_workspace(name, addr);
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "hello agent");
+    until(&mut rt, "the first answer", chat_is_over);
+    (rt, shots, log)
+}
+
+/// What an old or hostile saved chat could hold: an ACP chat in a mode that never acts.
+fn set_mode_behind_the_picker(rt: &mut Runtime<App>, mode: super::model::ChatMode) {
+    rt.update(|app, _| {
+        let id = app.agent.autonomous.selected_id.unwrap();
+        app.agent
+            .autonomous
+            .registry
+            .lock()
+            .get_mut(&id)
+            .unwrap()
+            .setup
+            .mode = mode;
+        super::autonomous::sync(app);
+    });
+}
+
+#[test]
+fn mentor_on_an_acp_chat_sends_nothing_to_the_agent() {
+    let (mut rt, shots, log) = acp_chat("acp-mentor");
+    let prompts = |log: &Path| {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .matches("session/prompt")
+            .count()
+    };
+    assert_eq!(prompts(&log), 1);
+    let entries = rt.state().agent.autonomous.open.clone().unwrap().entries;
+    set_mode_behind_the_picker(&mut rt, super::model::ChatMode::Mentor);
+
+    send(&mut rt, &shots, "do it anyway");
+    let until_quiet = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < until_quiet {
+        rt.run_proxied();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(prompts(&log), 1, "the agent was sent a turn in Mentor mode");
+    assert_eq!(
+        rt.state().agent.autonomous.open.clone().unwrap().entries,
+        entries
+    );
+}
+
+#[test]
+fn an_acp_permission_request_in_a_chat_that_is_not_in_act_mode_is_declined() {
+    let (mut rt, _shots, log) = acp_chat("acp-permission");
+    // The chat is switched behind the picker before the agent asks, two seconds after the
+    // session opened.
+    set_mode_behind_the_picker(&mut rt, super::model::ChatMode::Plan);
+    let answered = |_: &App| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.contains("\"id\":900") && l.contains("result"))
+    };
+    until(&mut rt, "the agent to be answered", answered);
+    let line = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .find(|l| l.contains("\"id\":900") && l.contains("result"))
+        .unwrap()
+        .to_string();
+    assert!(line.contains("cancelled"), "{line}");
+    assert!(
+        rt.state().agent.acp.permissions.is_empty(),
+        "nothing was left to ask the user"
+    );
+}

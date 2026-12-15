@@ -42,68 +42,69 @@ generic #shell @0,0,1280,800
    button #shell-settings @1240,6,28,28 lb="Settings (⌘,)" tab tip="Settings (⌘,)"
     image @1246,12,16,16 deco
  generic #shell-stage @0,40,1280,738
-  generic @8,40,1264,730
-   tabpanel #shell-tab-panel @8,40,1264,730 lb="Proxy"
-    group #shell-island-intercept @8,40,1264,730 lb="Proxy"
-     generic #shell-island-intercept-bar @9,41,1262,40
-      image @25,53,16,16 deco
-      text @49,52,35.76,18 t="Proxy" tip="Proxy"
-      generic @92.76,53,1,16
-      generic #shell-island-intercept-subtabs @101.76,41,392,40 sc=0,0,0,0 end
-       tablist @101.76,47,392,28 lb="Intercept sections"
-        tab #shell-island-proxy-tabs:0 @101.76,47,70,28 lb="Intercept" tab
-         generic @109.84,53,53.85,16
-          text @109.84,53,53.85,16 t="Intercept"
-        tab #shell-island-proxy-tabs:1 @175.76,47,95,28 lb="HTTP History"
-         generic @185.41,53,75.71,16
-          text @185.41,53,75.71,16 t="HTTP History"
-        tab #shell-island-proxy-tabs:2 @274.76,47,90,28 lb="WebSockets"
-         generic @284.61,53,70.31,16
-          text @284.61,53,70.31,16 t="WebSockets"
-        tab #shell-island-proxy-tabs:3 @368.76,47,125,28 lb="Match and replace"
-         generic @378.91,53,104.7,16
-          text @378.91,53,104.7,16 t="Match and replace"
-      generic @501.76,61,725.24,0
-      button #intercept-repeater @1235,47,28,28 lb="Send to Repeater" dis tip="Send to Repeater, with your edits"
-       image @1242,54,14,14 deco dis
-     generic @9,81,1262,1
-     generic #shell-island-intercept-body @9,82,1262,687
-      generic #intercept-pane @9,82,1262,687
-       toolbar #intercept-toolbar @9,82,1262,48
-        generic @25,96,114.14,20
-         switch #intercept-enabled @25,96,36,20 lb="Intercept" ck=false tab
-          generic @25,96,36,20
-           generic #intercept-enabled:pre @28,106,0,0
-           generic #intercept-enabled:knob @28,99,14,14
-           generic #intercept-enabled:post @42,106,16,0
-         text #intercept-enabled-label @69,98,70.14,16 t="Intercept off"
-        button #intercept-forward @147.14,90,93.33,32 lb="Forward" dis tip="Forward (⌘⇧F), with your edits"
-         image @159.14,99,14,14 deco dis
-         text @179.14,98,49.33,16 t="Forward" dis
-        button #intercept-drop @248.47,90,73.52,32 lb="Drop" dis tip="Drop (⌘⇧X): the client gets a 502 page from Penta Intercept"
-         image @260.47,99,14,14 deco dis
-         text @280.47,98,29.52,16 t="Drop" dis
-        button #intercept-forward-all @329.99,90,90.43,32 lb="Forward all" dis
-         text @341.99,98,66.43,16 t="Forward all" dis
-        generic @428.42,106,594.58,0
-        radiogroup #intercept-mode @1031,90,144,32 lb="Queue view"
-         radio #intercept-mode:0 @1035,94,56,24 lb="Held" ck tab
-          generic #intercept-mode:pill:0 @1035,94,56,24
-          text @1048.36,98,29.28,16 t="Held"
-         radio #intercept-mode:1 @1092,94,79,24 lb="Handled" ck=false tab
-          text @1106.22,98,50.56,16 t="Handled"
-        button #intercept-rules-open @1183,90,32,32 lb="Intercept rules" ck=false tab tip="Intercept rules"
-         image @1192,99,14,14 deco
-        generic @1223,90,32,32
-         button #intercept-toolbar-more @1223,90,32,32 lb="More" tab tip="More"
-          image @1232,99,14,14 deco
-       region #intercept-body-queue @9,130,1262,639
-        status #intercept-empty @9,130,1262,639 lb="The proxy is not running"
-         generic @481.68,406.5,316.65,86
-          text @553.72,406.5,172.56,20 t="The proxy is not running"
-          text @481.68,434.5,316.65,18 t="Start it, then turn Intercept on to hold requests here."
-          button #intercept-start-proxy @594.63,460.5,90.73,32 lb="Start proxy" tab
-           text @606.63,468.5,66.73,16 t="Start proxy"
+  generic @0,40,1280,1
+  generic @0,41,1280,737
+   tabpanel #shell-tab-panel @0,41,1280,737 lb="Proxy"
+    group #shell-island-intercept @0,41,1280,737 lb="Proxy"
+     generic #shell-island-intercept-bar @0,41,1280,40
+      image @16,53,16,16 deco
+      text @40,52,35.76,18 t="Proxy" tip="Proxy"
+      generic @83.76,53,1,16
+      generic #shell-island-intercept-subtabs @92.76,41,392,40 sc=0,0,0,0 end
+       tablist @92.76,47,392,28 lb="Intercept sections"
+        tab #shell-island-proxy-tabs:0 @92.76,47,70,28 lb="Intercept" tab
+         generic @100.84,53,53.85,16
+          text @100.84,53,53.85,16 t="Intercept"
+        tab #shell-island-proxy-tabs:1 @166.76,47,95,28 lb="HTTP History"
+         generic @176.41,53,75.71,16
+          text @176.41,53,75.71,16 t="HTTP History"
+        tab #shell-island-proxy-tabs:2 @265.76,47,90,28 lb="WebSockets"
+         generic @275.61,53,70.31,16
+          text @275.61,53,70.31,16 t="WebSockets"
+        tab #shell-island-proxy-tabs:3 @359.76,47,125,28 lb="Match and replace"
+         generic @369.91,53,104.7,16
+          text @369.91,53,104.7,16 t="Match and replace"
+      generic @492.76,61,743.24,0
+      button #intercept-repeater @1244,47,28,28 lb="Send to Repeater" dis tip="Send to Repeater, with your edits"
+       image @1251,54,14,14 deco dis
+     generic @0,81,1280,1
+     generic #shell-island-intercept-body @0,82,1280,696
+      generic #intercept-pane @0,82,1280,696
+       toolbar #intercept-toolbar @0,82,1280,48
+        generic @16,96,114.14,20
+         switch #intercept-enabled @16,96,36,20 lb="Intercept" ck=false tab
+          generic @16,96,36,20
+           generic #intercept-enabled:pre @19,106,0,0
+           generic #intercept-enabled:knob @19,99,14,14
+           generic #intercept-enabled:post @33,106,16,0
+         text #intercept-enabled-label @60,98,70.14,16 t="Intercept off"
+        button #intercept-forward @138.14,90,93.33,32 lb="Forward" dis tip="Forward (⌘⇧F), with your edits"
+         image @150.14,99,14,14 deco dis
+         text @170.14,98,49.33,16 t="Forward" dis
+        button #intercept-drop @239.47,90,73.52,32 lb="Drop" dis tip="Drop (⌘⇧X): the client gets a 502 page from Penta Intercept"
+         image @251.47,99,14,14 deco dis
+         text @271.47,98,29.52,16 t="Drop" dis
+        button #intercept-forward-all @320.99,90,90.43,32 lb="Forward all" dis
+         text @332.99,98,66.43,16 t="Forward all" dis
+        generic @419.42,106,612.58,0
+        radiogroup #intercept-mode @1040,90,144,32 lb="Queue view"
+         radio #intercept-mode:0 @1044,94,56,24 lb="Held" ck tab
+          generic #intercept-mode:pill:0 @1044,94,56,24
+          text @1057.36,98,29.28,16 t="Held"
+         radio #intercept-mode:1 @1101,94,79,24 lb="Handled" ck=false tab
+          text @1115.22,98,50.56,16 t="Handled"
+        button #intercept-rules-open @1192,90,32,32 lb="Intercept rules" ck=false tab tip="Intercept rules"
+         image @1201,99,14,14 deco
+        generic @1232,90,32,32
+         button #intercept-toolbar-more @1232,90,32,32 lb="More" tab tip="More"
+          image @1241,99,14,14 deco
+       region #intercept-body-queue @0,130,1280,648
+        status #intercept-empty @0,130,1280,648 lb="The proxy is not running"
+         generic @481.68,411,316.65,86
+          text @553.72,411,172.56,20 t="The proxy is not running"
+          text @481.68,439,316.65,18 t="Start it, then turn Intercept on to hold requests here."
+          button #intercept-start-proxy @594.63,465,90.73,32 lb="Start proxy" tab
+           text @606.63,473,66.73,16 t="Start proxy"
  status #shell-footer @0,778,1280,22 lb="Status bar"
   generic #shell-footer-path @16,782,90.05,14
    image @16,782,14,14 deco

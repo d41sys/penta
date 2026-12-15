@@ -95,6 +95,29 @@ fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::
     (runtime, lab, port, folder)
 }
 
+/// The box `(x, y, w, h)` of the element with `key` in a tree the script wrote (`tree <file>`).
+fn bounds(folder: &std::path::Path, tree: &str, key: &str) -> (f64, f64, f64, f64) {
+    fn find<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if v.get("key").and_then(|k| k.as_str()) == Some(key) {
+            return Some(v);
+        }
+        v.get("children")?
+            .as_array()?
+            .iter()
+            .find_map(|c| find(c, key))
+    }
+    let raw = std::fs::read_to_string(folder.join(tree)).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let node = find(&json, key).unwrap_or_else(|| panic!("{key} is in {tree}"));
+    let n = |k: &str| node["bounds"][k].as_f64().unwrap();
+    (n("x"), n("y"), n("w"), n("h"))
+}
+
+/// Within half a pixel.
+fn same(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.5
+}
+
 #[test]
 fn two_identities_one_bypassed_and_one_enforced() {
     let (runtime, _lab, port, folder) = prepare("authz_live");
@@ -179,25 +202,19 @@ fn the_tenth_identity_column_can_be_scrolled_to_and_chosen() {
             "press authz-add-identity\nfocus authz-id-{i}-name:input\ntype User {i}\nfocus authz-id-{i}-token:input\ntype Bearer t{i}\n"
         ));
     }
-    script.push_str(
+    let dir = folder.display();
+    script.push_str(&format!(
         "tick 100\npress authz-save-settings\ntick 200\nsettle\npress authz-run-batch\ntick 2000\nsettle\npress authz-tab:0\ntick 200\nsettle\n\
-         expect authz-head-0 y = 202\n\
-         expect authz-matrix-row-5 x < 400\n\
-         expect authz-cell-5-0 x < 900\n\
-         expect authz-cell-5-9 x > 900\n\
+         tree {dir}/rest.json\n\
          scroll authz-matrix-rows 100000\ntick 200\nsettle\n\
-         expect authz-head-0 y = 202\n\
-         expect authz-cell-5-9 x = 1629.8\n\
-         expect authz-head-9 x = 1621.8\n\
+         tree {dir}/down.json\n\
          scroll authz-matrix-cols 0 4000\ntick 200\nsettle\n\
-         expect authz-matrix-row-5 x < 400\n\
-         expect authz-head-9 x = 751\n\
-         expect authz-cell-5-9 x = 759\n\
+         tree {dir}/right.json\n\
          scroll authz-matrix-rows -100000\ntick 200\nsettle\n\
          press authz-cell-5-9\ntick 300\nsettle\n\
          expect authz-chosen w > 100\n\
-         expect authz-request-t2 text = Authorization: Bearer t9\n",
-    );
+         expect authz-request-t2 text = Authorization: Bearer t9\n"
+    ));
     let file = folder.join("wide.weft");
     std::fs::write(&file, script).unwrap();
     let out = app(&folder)
@@ -210,6 +227,44 @@ fn the_tenth_identity_column_can_be_scrolled_to_and_chosen() {
         "wide.weft failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // At rest the tenth identity is beyond the scroll area, the first inside it.
+    let cols = bounds(&folder, "rest.json", "authz-matrix-cols");
+    let first = bounds(&folder, "rest.json", "authz-cell-5-0");
+    let tenth = bounds(&folder, "rest.json", "authz-cell-5-9");
+    assert!(
+        first.0 + first.2 <= cols.0 + cols.2 + 0.5,
+        "the first cell is in view"
+    );
+    assert!(
+        tenth.0 >= cols.0 + cols.2 - 0.5,
+        "the tenth cell is out of view"
+    );
+    // Scrolling down moves the rows, not the header, and not the columns.
+    let head = bounds(&folder, "rest.json", "authz-head-0");
+    let down = bounds(&folder, "down.json", "authz-head-0");
+    assert!(same(head.1, down.1), "the header stays: {head:?} {down:?}");
+    assert!(same(
+        tenth.0,
+        bounds(&folder, "down.json", "authz-cell-5-9").0
+    ));
+    // Scrolling sideways: the request stays, header and body share a column's x, and the tenth
+    // cell lies inside the scroll area.
+    let right_cols = bounds(&folder, "right.json", "authz-matrix-cols");
+    let request = bounds(&folder, "right.json", "authz-matrix-row-5");
+    let rest_request = bounds(&folder, "rest.json", "authz-matrix-row-5");
+    assert!(same(request.0, rest_request.0) && same(request.2, rest_request.2));
+    let name = bounds(&folder, "right.json", "authz-head-9");
+    let cell = bounds(&folder, "right.json", "authz-cell-5-9");
+    let at_rest = (bounds(&folder, "rest.json", "authz-head-9").0, tenth.0);
+    assert!(
+        same(cell.0 - name.0, at_rest.1 - at_rest.0),
+        "a cell sits where its header's column does: {name:?} {cell:?}"
+    );
+    assert!(
+        cell.0 >= right_cols.0 - 0.5 && cell.0 + cell.2 <= right_cols.0 + right_cols.2 + 0.5,
+        "the tenth cell is in view: {cell:?} in {right_cols:?}"
+    );
     drop(runtime);
 }
 
@@ -218,13 +273,13 @@ fn the_tenth_identity_column_can_be_scrolled_to_and_chosen() {
 #[test]
 fn with_one_identity_the_url_column_takes_the_free_width() {
     let (runtime, _lab, _port, folder) = prepare("authz_one");
-    let script = "size 1280 800\na11y on\nsettle\nkey k cmd\ntick 100\nsettle\ntype Authorization\ntick 100\nkey Enter\ntick 200\nsettle\n\
+    let dir = folder.display();
+    let script = format!(
+        "size 1280 800\na11y on\nsettle\nkey k cmd\ntick 100\nsettle\ntype Authorization\ntick 100\nkey Enter\ntick 200\nsettle\n\
         press authz-add-identity\nfocus authz-id-0-name:input\ntype Bob\nfocus authz-id-0-token:input\ntype Bearer demo-token-bob\n\
         tick 100\npress authz-save-settings\ntick 200\nsettle\npress authz-run-batch\ntick 1000\nsettle\npress authz-tab:0\ntick 200\nsettle\n\
-        expect authz-matrix-row-5 w = 1122\n\
-        expect authz-head-0 x = 1131\n\
-        expect authz-head-0 w = 140\n\
-        expect authz-matrix-row-5 x = 9\n";
+        tree {dir}/one.json\n"
+    );
     let file = folder.join("one.weft");
     std::fs::write(&file, script).unwrap();
     let out = app(&folder)
@@ -236,6 +291,17 @@ fn with_one_identity_the_url_column_takes_the_free_width() {
         out.status.success(),
         "one.weft failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The request takes all that the identity column leaves: its right edge meets that column,
+    // and the column ends at the table's right edge.
+    let request = bounds(&folder, "one.json", "authz-matrix-row-5");
+    let head = bounds(&folder, "one.json", "authz-head-0");
+    let table = bounds(&folder, "one.json", "authz-matrix-table");
+    assert!(same(request.0 + request.2, head.0), "{request:?} {head:?}");
+    assert!(
+        same(head.0 + head.2, table.0 + table.2),
+        "{head:?} {table:?}"
     );
     drop(runtime);
 }

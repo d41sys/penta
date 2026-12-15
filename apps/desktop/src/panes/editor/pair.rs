@@ -30,7 +30,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption};
-use weft::{Act, Align, Builtin, Color, Cx, El, Theme, col, row};
+use weft::{Act, Align, Builtin, Color, Cx, El, Theme, col, el, row};
 
 use crate::ui::FadeScroll;
 
@@ -452,9 +452,12 @@ impl<'a> Pair<'a> {
             .into_iter()
             .flatten()
             .any(|h| !h.actions.is_empty());
-        // The pair's well keeps the inset (and its line) from the pane's edges.
-        let width = self.width - 2.0 * Tokens::of(t).inset - 2.0;
-        let side_by_side = (width - 1.0) / count.max(1) as f32;
+        let lines = Tokens::of(t).parts == ui::Parts::Lines;
+        // What parts the halves apart: a hairline in Lines, the kit's gap between tiles in
+        // Surfaces.
+        let sep = if lines { 1.0 } else { ui::DIVIDER };
+        let width = self.width;
+        let side_by_side = (width - sep) / count.max(1) as f32;
         let stacked = count > 1
             && (ui::Size::of(self.width) == Size::Compact
                 || side_by_side < if own { SIDE_MIN_OWN } else { SIDE_MIN });
@@ -483,14 +486,13 @@ impl<'a> Pair<'a> {
         let mut inner = if stacked { col() } else { row() }.key(format!("{key}-halves"));
         for (i, half) in halves.into_iter().enumerate() {
             if i > 0 {
-                inner = inner.child(
-                    if stacked {
-                        ui::divider(t)
-                    } else {
-                        ui::vdivider(t)
-                    }
-                    .key(format!("{key}-rule")),
-                );
+                let rule = match (lines, stacked) {
+                    (true, true) => ui::divider(t),
+                    (true, false) => ui::vdivider(t),
+                    (false, true) => el().h(ui::DIVIDER),
+                    (false, false) => el().w(ui::DIVIDER),
+                };
+                inner = inner.child(rule.shrink(0.0).key(format!("{key}-rule")));
             }
             inner = inner.child(if stacked {
                 half.w_full().h(stacked_h(t)).shrink(0.0)
@@ -507,9 +509,16 @@ impl<'a> Pair<'a> {
         } else {
             inner.w_full().h_full()
         };
-        // One well for the pair: it carries the radius and the line, and the halves share its
-        // fill, told apart by a single divider.
-        ui::part(format!("{key}-pair")).well(body).build(t)
+        // Flush with its region: the halves are parts (tinted strip, body; tiles in Surfaces)
+        // and this holds them as one part for the split.
+        col().key(format!("{key}-pair")).w_full().h_full().child(
+            col()
+                .key(format!("{key}-pair-body"))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(body),
+        )
     }
 }
 
@@ -535,6 +544,8 @@ struct Head {
     copy: Option<Copy>,
     actions: Vec<El<App>>,
     render: bool,
+    /// Whether the half has a Wrap choice in the view it shows.
+    wraps: bool,
 }
 
 /// A half's strip actions: the status line (it takes the room left), the views, the tool's own
@@ -549,6 +560,7 @@ fn header(
         copy,
         actions,
         render,
+        wraps,
     }: Head,
     width: f32,
     hide: Option<super::headers::Submit>,
@@ -624,13 +636,15 @@ fn header(
         .shrink(0.0),
     );
     head.extend(actions);
-    head.push(
-        ui::chip_toggle(cx, &format!("{base}-wrap"), "Wrap", state.wrap)
-            .on_change(move |s: &mut App, _, on| set_wrap(s, get, on))
-            .build(cx)
-            .shrink(0.0)
-            .tooltip("Wrap long lines"),
-    );
+    if wraps {
+        head.push(
+            ui::chip_toggle(cx, &format!("{base}-wrap"), "Wrap", state.wrap)
+                .on_change(move |s: &mut App, _, on| set_wrap(s, get, on))
+                .build(cx)
+                .shrink(0.0)
+                .tooltip("Wrap long lines"),
+        );
+    }
     if let Some(copy) = copy {
         head.push(
             ui::icon_button(
@@ -684,16 +698,20 @@ fn side(
         render,
     } = half;
     let title = title.unwrap_or_else(|| which.title().to_string());
+    let mode = state.mode(which);
+    // An edited Raw text and the Inspector are fields the engine always wraps; only the
+    // read-only views have a Wrap choice.
+    let wraps = !matches!(body, Body::Edit { .. }) || matches!(mode, Mode::Pretty | Mode::Hex);
     let head = Head {
         title,
         status,
         copy,
         actions,
         render: render.is_some(),
+        wraps,
     };
     let head = header(cx, (key, state, get), which, head, width, hide);
     let base = format!("{key}-{}", which.id());
-    let mode = state.mode(which);
     let body = match (render, state.render) {
         (Some(rendered), true) => rendered,
         _ => match body {
@@ -726,10 +744,17 @@ fn side(
             .build(cx),
         None => body,
     };
-    col()
-        .key(base)
-        .child(head)
-        .child(body.w_full().grow(1.0).min_h(0.0))
+    let lines = Tokens::of(cx.theme()).parts == ui::Parts::Lines;
+    // A hairline under the strip in Lines; the tile's fill is the strip's neighbour in Surfaces.
+    ui::part(base)
+        .bar(head)
+        .body(
+            lines
+                .then(|| ui::divider(cx.theme()).shrink(0.0))
+                .into_iter()
+                .chain([body.w_full().grow(1.0).min_h(0.0)]),
+        )
+        .build(cx.theme())
         .children(overlays)
 }
 
@@ -901,6 +926,7 @@ mod tests {
     thread_local! {
         static EDITED: RefCell<Option<String>> = const { RefCell::new(None) };
         static EDITING: RefCell<bool> = const { RefCell::new(false) };
+        static WIDTH: std::cell::Cell<f32> = const { std::cell::Cell::new(1200.0) };
     }
 
     fn view(app: &App, cx: &Cx) -> El<App> {
@@ -917,20 +943,25 @@ mod tests {
             Half::text(long, |_| String::new())
         };
         Pair::new("t", &app.history.pair, |s| &mut s.history.pair)
-            .width(1200.0)
+            .width(WIDTH.get())
             .request(request)
             .response(Half::text(RESPONSE, |_| String::new()))
             .build(cx)
     }
 
     fn window(editing: bool) -> (tempfile::TempDir, Runtime<App>) {
+        window_at(editing, 1200.0)
+    }
+
+    fn window_at(editing: bool, width: f32) -> (tempfile::TempDir, Runtime<App>) {
+        WIDTH.set(width);
         EDITING.with(|e| *e.borrow_mut() = editing);
         EDITED.with(|e| *e.borrow_mut() = None);
         let temp = tempfile::tempdir().unwrap();
         let dir =
             crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
                 .unwrap();
-        let rt = Runtime::new(App::new(&dir, true), view, (1200.0, 700.0), 1.0, false);
+        let rt = Runtime::new(App::new(&dir, true), view, (width, 700.0), 1.0, false);
         (temp, rt)
     }
 
@@ -946,6 +977,106 @@ mod tests {
             widths.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01),
             "{widths:?}"
         );
+    }
+
+    /// Every row of the request's lines starts at or below the bottom of the one above, and
+    /// holds its whole text.
+    fn rows_do_not_overlap(rt: &mut Runtime<App>, rows: usize, mode: usize, what: &str) {
+        let mut bottom = f32::MIN;
+        for _ in 0..4 {
+            rt.frame();
+        }
+        for i in 0..rows {
+            let row = rt.rect_of(&format!("t-request-view-l{i}")).unwrap();
+            let words = rt
+                .rect_of(&if mode == 1 {
+                    format!("t-request-t{i}-v")
+                } else {
+                    format!("t-request-t{i}")
+                })
+                .unwrap();
+            assert!(
+                row.y >= bottom - 0.5,
+                "{what}: row {i} starts at {} over {bottom}",
+                row.y
+            );
+            assert!(
+                words.bottom() <= row.bottom() + 0.5,
+                "{what}: row {i} ends at {} under its words at {}",
+                row.bottom(),
+                words.bottom()
+            );
+            bottom = row.bottom();
+        }
+    }
+
+    #[test]
+    fn wrapped_rows_are_as_tall_as_their_words_at_every_width() {
+        for width in [500.0, 900.0, 1433.0] {
+            for mode in [0, 1, 2] {
+                let (_temp, mut rt) = window_at(false, width);
+                if !rt.press_key(&format!("t-request-mode:{mode}")) {
+                    // Folded to its menu at the narrow width.
+                    assert!(rt.press_key("t-request-mode"));
+                    assert!(rt.press_key(&format!("t-request-mode:menu:{mode}")));
+                }
+                assert!(rt.press_key("t-request-wrap"));
+                rows_do_not_overlap(&mut rt, 4, mode, &format!("{width} px, mode {mode}"));
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_off_runs_lines_sideways_and_wrap_on_keeps_them_all_in_view() {
+        let (_temp, mut rt) = window_at(false, 900.0);
+        assert!(rt.press_key("t-request-mode:2"));
+        for _ in 0..3 {
+            rt.frame();
+        }
+        let sideways = rt.scroll_extent("t-request-view-scroll").unwrap().0;
+        assert!(sideways > 0.0, "an unwrapped long line scrolls sideways");
+        assert!(rt.press_key("t-request-wrap"));
+        for _ in 0..3 {
+            rt.frame();
+        }
+        assert_eq!(rt.scroll_extent("t-request-view-scroll").unwrap().0, 0.0);
+        assert!(rt.tree().to_string().contains(&"x".repeat(400)));
+        assert!(rt.press_key("t-request-wrap"));
+        for _ in 0..3 {
+            rt.frame();
+        }
+        let row = rt.rect_of("t-request-view-l2").unwrap();
+        assert!(row.h < 24.0, "one line again: {}", row.h);
+        assert!(rt.scroll_extent("t-request-view-scroll").unwrap().0 > 0.0);
+    }
+
+    #[test]
+    fn an_edited_text_always_wraps_so_it_offers_no_wrap_choice() {
+        for width in [500.0, 900.0, 1433.0] {
+            let (_temp, mut rt) = window_at(true, width);
+            assert!(
+                rt.rect_of("t-request-wrap").is_some(),
+                "{width}: Pretty wraps by choice"
+            );
+            if !rt.press_key("t-request-mode:2") {
+                assert!(rt.press_key("t-request-mode"));
+                assert!(rt.press_key("t-request-mode:menu:2"));
+            }
+            assert!(
+                rt.rect_of("t-request-wrap").is_none(),
+                "{width}: the field always wraps"
+            );
+            let field = rt.rect_of("t-request-edit:area").unwrap();
+            assert!(field.right() <= width + 0.5, "{width}: no sideways growth");
+            // Typing at the end of the long line goes in at that line.
+            rt.focus("t-request-edit:area");
+            rt.type_text("!");
+            for _ in 0..3 {
+                rt.frame();
+            }
+            let after = rt.rect_of("t-request-edit:area").unwrap();
+            assert!(after.right() <= width + 0.5);
+        }
     }
 
     #[test]

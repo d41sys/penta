@@ -1,0 +1,23 @@
+# A nested shell is running.
+tab nested
+prompt /Users/dev/acme-shop | 0 | 0 | main
+native /Users/dev
+promptstart
+text \r\n  
+promptend
+text echo hello
+start echo hello
+text \r\n
+output
+text hello\r\n
+end 0 0
+prompt /Users/dev/acme-shop | 0 | 0 | main
+native /Users/dev
+promptstart
+text \r\n  
+promptend
+text sh
+start sh
+text \r\n
+output
+text sh-3.2$ 

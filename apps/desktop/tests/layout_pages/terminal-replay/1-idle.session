@@ -1,0 +1,7 @@
+# One prompt, nothing run yet.
+tab checked
+prompt /Users/dev/acme-shop | 0 | 0 | main
+native /Users/dev
+promptstart
+text \r\n  
+promptend
