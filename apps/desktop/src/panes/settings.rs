@@ -1197,10 +1197,14 @@ mod tests {
             ChatWidth::Full,
         ] {
             appearance(&mut rt, |a| a.chat_width = w);
-            seen.push(rt.rect_of("agent-empty-prompts").unwrap().w);
+            let r = rt.rect_of("agent-empty-prompts").unwrap();
+            seen.push(r.w);
         }
         assert!(seen.windows(2).all(|p| p[0] < p[1]), "{seen:?}");
-        assert!(seen[0] <= 600.0 && seen[2] <= 960.0);
+        assert!(
+            seen[0] <= 600.0 && seen[2] <= 960.0,
+            "the column passed its width: {seen:?}"
+        );
     }
 
     #[test]

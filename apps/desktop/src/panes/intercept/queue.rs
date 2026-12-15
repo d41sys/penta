@@ -267,6 +267,22 @@ pub fn resolution_for(
     }
 }
 
+/// Whether Forward puts held line ends back into a body the text `draft` edits: the body itself
+/// is edited and what follows the edit has CRs the editor could not carry. A header-only edit
+/// has the held body but for the editor's LF, and changes none.
+fn line_ends_kept(item: &PendingIntercept, draft: &str) -> bool {
+    let Some(held) = item.body_text.as_deref() else {
+        return false;
+    };
+    let body = match item.phase {
+        InterceptPhase::Request => parse_request(draft).map(|e| e.body),
+        InterceptPhase::Response => parse_response(draft).map(|e| e.body),
+    };
+    let Ok(body) = body else { return false };
+    let lf = held.replace("\r\n", "\n").replace('\r', "\n");
+    body != lf && keep_line_ends(held, &body) != body.as_bytes()
+}
+
 /// The bytes of an edited text `body` of the held `held`: the editor hands every line end back as
 /// LF and never shows the tail of a long body, so what the edit left as it was (the common end of
 /// the two) goes out as the held bytes, CRs and all; only the part the edit touched is the new text.
@@ -974,16 +990,11 @@ fn editor_notes(cx: &Cx, held: &Held, draft: Option<&String>) -> Option<El<App>>
     if let Some(e) = draft.and_then(|d| target_error(&held.item, d)) {
         notes.push(note(cx, "intercept-target-error", e, c.danger).role(Role::Alert));
     }
-    let crs = held
-        .item
-        .body_text
-        .as_deref()
-        .is_some_and(|b| b.contains('\r'));
-    if crs && draft.is_some_and(|d| *d != held.text) {
+    if draft.is_some_and(|d| line_ends_kept(&held.item, d)) {
         notes.push(note(
             cx,
             "intercept-eol-note",
-            "Line-ending changes are not applied here. Use Repeater to send exact bytes."
+            "The line ends after your edit are sent as held. Use Repeater to change them."
                 .to_string(),
             c.text_muted,
         ));
@@ -1190,6 +1201,20 @@ mod tests {
         assert_eq!(keep_line_ends(held, "a\nb\nc\n"), held.as_bytes());
         assert_eq!(keep_line_ends(held, "X\nb\nc\n"), b"X\r\nb\rc\r\n");
         assert_eq!(keep_line_ends(held, "a\nb\nY\n"), b"a\nb\nY\r\n");
+    }
+    #[test]
+    fn the_line_end_note_is_for_edits_that_put_held_line_ends_back() {
+        let item = held(
+            InterceptPhase::Request,
+            &[("Host", "shop.example")],
+            Some(b"a\r\nb\r\nc"),
+        );
+        let lf = |t: String| t.replace("\r\n", "\n").replace('\r', "\n");
+        let text = lf(message_text(&item));
+        let header_only = text.replace("Host: shop.example", "Host: shop.example\nX-A: 1");
+        assert!(!line_ends_kept(&item, &header_only));
+        assert!(line_ends_kept(&item, &text.replace("a\nb", "X\nb")));
+        assert!(!line_ends_kept(&item, &text.replace("\nc", "\nY")));
     }
     #[test]
     fn unedited_text_forwards_unchanged() {

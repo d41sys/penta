@@ -48,7 +48,7 @@ generic #shell @0,0,1280,800
     group #shell-island-history @0,41,1280,737 lb="Proxy"
      generic #shell-island-history-bar @0,41,1280,40
       image @16,53,16,16 deco
-      text @40,52,35.76,18 t="Proxy" tip="Proxy"
+      text #shell-island-history-name @40,52,35.76,18 t="Proxy" tip="Proxy"
       generic @83.76,53,1,16
       generic #shell-island-history-subtabs @92.76,41,392,40 sc=0,0,0,0 end
        tablist @92.76,47,392,28 lb="HTTP History sections"

@@ -13,8 +13,24 @@ use super::Size;
 use super::tokens::{Parts, Tokens, color};
 use crate::App;
 
-/// How thick the divider is: the two sides share what it leaves.
+/// How thick the divider is in Surfaces, the gap between two surfaces.
 pub const DIVIDER: f32 = 10.0;
+
+/// How thick the divider is where it is laid out, in the look of the theme the view is built
+/// with: the hairline alone in Lines, the gap in Surfaces. The two sides share what it leaves.
+fn gutter() -> f32 {
+    match Tokens::look() {
+        Parts::Lines => RULE,
+        Parts::Surfaces => DIVIDER,
+    }
+}
+
+/// How thick the divider is in Lines: the hairline alone. The pointer takes hold of it
+/// [`GRAB`] px either side, over the neighbours.
+const RULE: f32 = 1.0;
+
+/// How far from the hairline a pointer takes hold of the divider in Lines.
+const GRAB: f32 = 4.0;
 
 /// The ratio a split may move in unless [`Split::bounds`] says otherwise.
 const BOUNDS: (f32, f32) = (0.15, 0.85);
@@ -100,8 +116,9 @@ pub struct Split {
     bounds: (f32, f32),
     initial: Initial,
     stack: bool,
-    /// The room beyond the two least widths a side-by-side split needs, or it stacks.
-    slack: f32,
+    /// The room beyond the two least widths a side-by-side split needs, or it stacks (the
+    /// gutter unless set).
+    slack: Option<f32>,
 }
 
 /// Where an unmoved divider sits.
@@ -138,7 +155,7 @@ pub fn split(key: impl Into<String>, label: &str, state: &SplitState, span: (f32
         bounds: BOUNDS,
         initial: Initial::Ratio(0.5),
         stack: false,
-        slack: DIVIDER,
+        slack: None,
     }
 }
 
@@ -202,7 +219,7 @@ impl Split {
     /// spare.
     pub fn list_detail(mut self, min_list: f32, min_detail: f32) -> Split {
         let start = (self.span.0 * 0.42).clamp(340.0, 480.0).max(min_list);
-        self.slack = 48.0;
+        self.slack = Some(48.0);
         self.min(min_list, min_detail.max(MIN_DETAIL))
             .initial_px(start)
             .bounds(0.2, 0.8)
@@ -227,10 +244,12 @@ impl Split {
 
     fn resolve(&self) -> Resolved {
         let along = self.axis == Axis::Horizontal;
-        let folded = along && (self.stack || self.span.0 < self.min.0 + self.min.1 + self.slack);
+        let folded = along
+            && (self.stack
+                || self.span.0 < self.min.0 + self.min.1 + self.slack.unwrap_or_else(gutter));
         let stacked = !along || folded;
         let span = if stacked { self.span.1 } else { self.span.0 };
-        let free = (span - DIVIDER).max(0.0);
+        let free = (span - gutter()).max(0.0);
         let (mut lo, mut hi) = self.bounds;
         if !folded && free > 0.0 {
             lo = lo.max(self.min.0 / free).min(0.95);
@@ -289,6 +308,7 @@ impl Split {
         get: impl Fn(&mut App) -> &mut SplitState + 'static,
     ) -> El<App> {
         let t = cx.theme();
+        let lines = Tokens::of(t).parts == Parts::Lines;
         let Resolved {
             stacked,
             free,
@@ -319,6 +339,20 @@ impl Split {
         };
         let first = side(first, ga);
         let second = side(second, gb);
+        // Lines: the divider is the hairline alone, so the second side takes the rest of the
+        // span (the first keeps its share's size), directly under the rule.
+        let (first, second) = if lines {
+            let fixed = |s: El<App>| {
+                if stacked {
+                    s.h(a).grow(0.0)
+                } else {
+                    s.w(a).grow(0.0)
+                }
+            };
+            (fixed(first), second.grow(1.0))
+        } else {
+            (first, second)
+        };
 
         let set = {
             let get = Rc::clone(&get);
@@ -365,10 +399,13 @@ impl Split {
             } else {
                 Cursor::ResizeX
             });
-        let bar = if stacked {
-            bar.h(DIVIDER)
+        // Lines: the bar is the hairline itself; Surfaces: the gap between two surfaces.
+        let thick = gutter();
+        let bar = if stacked { bar.h(thick) } else { bar.w(thick) };
+        let bar = if lines {
+            bar.fill(color::hairline(t))
         } else {
-            bar.w(DIVIDER)
+            bar
         };
         let drag = {
             let get = Rc::clone(&get);
@@ -431,25 +468,40 @@ impl Split {
             Adjust::Set(v) if v.is_finite() => set(s, v as f32),
             Adjust::Set(_) => {}
         };
-        let rule = (Tokens::of(t).parts == Parts::Lines).then(|| {
-            let line = el()
-                .key(format!("{}:rule", self.key))
+        let drag = Rc::new(drag);
+        let reset = Rc::new(reset);
+        // Lines: the hit area over the neighbours, on top of them and taking no room; a press
+        // on it is the bar's.
+        let grab = lines.then(|| {
+            let (drag, reset) = (Rc::clone(&drag), Rc::clone(&reset));
+            let zone = el()
+                .key(format!("{}:grab", self.key))
                 .absolute()
-                .fill(color::hairline(t))
-                .a11y_hidden(true);
-            let mid = (DIVIDER / 2.0).floor();
+                .a11y_hidden(true)
+                .cursor(if stacked {
+                    Cursor::ResizeY
+                } else {
+                    Cursor::ResizeX
+                })
+                .on_drag_with(move |s: &mut App, a: &mut Act, ev: weft::DragEvent| drag(s, a, ev))
+                .on_double_click_with(move |s: &mut App, a: &mut Act| reset(s, a));
             if stacked {
-                line.left(0.0).right(0.0).top(mid).h(1.0)
+                zone.left(0.0).right(0.0).top(a - GRAB).h(RULE + 2.0 * GRAB)
             } else {
-                line.top(0.0).bottom(0.0).left(mid).w(1.0)
+                zone.top(0.0)
+                    .bottom(0.0)
+                    .left(a - GRAB)
+                    .w(RULE + 2.0 * GRAB)
             }
         });
         let bar = bar
-            .on_drag_with(drag)
-            .on_double_click_with(reset)
+            .on_drag_with({
+                let drag = Rc::clone(&drag);
+                move |s: &mut App, a: &mut Act, ev: weft::DragEvent| drag(s, a, ev)
+            })
+            .on_double_click_with(move |s: &mut App, a: &mut Act| reset(s, a))
             .on_key_with(keys)
             .on_adjust_with(adjust)
-            .children(rule)
             .child(grip);
 
         if stacked { col() } else { row() }
@@ -459,6 +511,7 @@ impl Split {
             .child(first)
             .child(bar)
             .child(second)
+            .children(grab)
     }
 }
 
@@ -478,7 +531,7 @@ mod tests {
             (300.0, 400.0),
             "the first side keeps its least width"
         );
-        assert_eq!(l.second, (700.0, 400.0));
+        assert_eq!(l.second, (710.0 - gutter(), 400.0));
     }
 
     #[test]
@@ -488,8 +541,9 @@ mod tests {
             .min(300.0, 300.0)
             .layout();
         assert!(l.stacked, "300 + 300 + the divider is more than 500");
-        assert_eq!(l.first, (500.0, 200.0));
-        assert_eq!(l.second, (500.0, 200.0));
+        let first = ((410.0 - gutter()) / 2.0).floor();
+        assert_eq!(l.first, (500.0, first));
+        assert_eq!(l.second, (500.0, 410.0 - gutter() - first));
         let l = split("s", "Resize", &st, (2000.0, 410.0))
             .stack(true)
             .layout();
@@ -499,13 +553,13 @@ mod tests {
     #[test]
     fn an_unmoved_split_takes_its_initial_share() {
         let st = SplitState::default();
-        let l = split("s", "Resize", &st, (110.0, 50.0))
+        let l = split("s", "Resize", &st, (100.0 + gutter(), 50.0))
             .initial(0.3)
             .layout();
         assert_eq!(l.first.0, 30.0);
         let mut st = st;
         st.set_ratio(0.6);
-        let l = split("s", "Resize", &st, (110.0, 50.0))
+        let l = split("s", "Resize", &st, (100.0 + gutter(), 50.0))
             .initial(0.3)
             .layout();
         assert_eq!(l.first.0, 60.0);

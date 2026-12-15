@@ -26,8 +26,6 @@ const DIMMED_OPACITY: f32 = 0.6;
 const CLOSE_GLYPH: f32 = 12.0;
 /// The grip's width (`.tn-grip`); it is chrome high, like the close button.
 const GRIP_W: f32 = 34.0;
-/// The island width from which its header shows the grip.
-const GRIP_FROM: f32 = 360.0;
 /// What a pane's grip carries: this and the pane's id.
 const PANE_PAYLOAD: &str = "pane:";
 /// The share of an island's width or height each edge drop target takes.
@@ -428,9 +426,7 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
         .pad_end(tk.inset - (tk.chrome_h - CLOSE_GLYPH) / 2.0)
         .gap(tk.gap)
         .align(Align::Center);
-    // A narrow island keeps its sections and controls and leaves out the name and the handle.
-    let narrow = size.0 < GRIP_FROM;
-    if header == Header::Full && !narrow {
+    if header == Header::Full {
         bar = bar
             .child(
                 icon(head_icon)
@@ -441,6 +437,7 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
             )
             .child(
                 text::body_strong(t, head_title)
+                    .key(format!("shell-island-{id}-name"))
                     .max_lines(1)
                     .tooltip(head_title)
                     .min_w(0.0)
@@ -448,7 +445,7 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
             );
     }
     if let Some(strip) = subtab_strip(app, cx, pane) {
-        if header == Header::Full && !narrow {
+        if header == Header::Full {
             bar = bar.child(
                 el().w(1.0)
                     .h(space::LG)
@@ -456,7 +453,8 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
                     .fill(ui::color::hairline(t)),
             );
         }
-        bar = bar.child(strip);
+        // The sections scroll sideways when the island is narrow.
+        bar = bar.child(strip.shrink(1.0).min_w(0.0));
     }
     bar = bar.child(el().grow(1.0).min_w(0.0));
     bar = bar.children(
@@ -465,10 +463,7 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
             .map(|a| a.shrink(0.0)),
     );
     if many && header == Header::Full {
-        // Alt with the arrows moves a pane that has no handle.
-        if !narrow {
-            bar = bar.child(grip(cx, pane));
-        }
+        bar = bar.child(grip(cx, pane));
         bar = bar.child(
             ui::pill_close_button(
                 cx,
@@ -826,6 +821,40 @@ mod tests {
             rt.rect_of("shell-island-history-focus").is_none(),
             "alone: no rule"
         );
+    }
+
+    /// A split of two panes in a window `w` wide, in Lines.
+    fn narrow_window(w: f32) -> (tempfile::TempDir, Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(App::new(&dir, true), crate::view, (w, 800.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| {
+            app.split(act, crate::shell::Axis::Right, crate::panes::Pane::Repeater);
+        });
+        for _ in 0..10 {
+            rt.advance(0.1);
+        }
+        (temp, rt)
+    }
+
+    /// A pane 300 px wide keeps its name, cut, and its handle and close button, all inside it.
+    #[test]
+    fn a_narrow_pane_keeps_a_cut_name_and_its_handle() {
+        let (_t, mut rt) = narrow_window(600.0);
+        for pane in ["history", "repeater"] {
+            let island = rt.rect_of(&format!("shell-island-{pane}")).unwrap();
+            assert!(island.w <= 300.0, "{island:?}");
+            let name = rt.rect_of(&format!("shell-island-{pane}-name")).unwrap();
+            assert!(name.w > 0.0, "{pane}: a name remains");
+            for part in ["grip", "close"] {
+                let r = rt.rect_of(&format!("shell-island-{pane}-{part}")).unwrap();
+                assert!(
+                    r.x >= island.x && r.x + r.w <= island.x + island.w + 0.5,
+                    "{pane} {part} {r:?} inside {island:?}"
+                );
+            }
+        }
     }
 
     /// A context menu that has opened stays where it is when the view runs again (a new
