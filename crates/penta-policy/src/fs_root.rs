@@ -85,6 +85,25 @@ impl WorkspaceRoot {
         read_capped(file, rel, max_bytes)
     }
 
+    /// Reads the first `max_bytes` bytes of the file `rel`, however long it is. The same
+    /// confinement as [`Self::read_bytes`]; a longer file is not an error, only cut.
+    pub fn read_head(
+        &self,
+        rel_path: impl AsRef<Path>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, FsConfinementError> {
+        let rel = rel_path.as_ref();
+        validate_relative(rel)?;
+        let file = self
+            .dir
+            .open_with(rel, &read_options(false))
+            .map_err(|e| map_escape(rel, e))?;
+        require_regular(&file, rel)?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// Reads the regular file `rel` like [`Self::read_bytes`], but follows no symlink at all:
     /// every folder on the way is opened one component at a time without following links, the
     /// file itself is opened with `O_NOFOLLOW`, and a file with more than one hard link is
@@ -555,6 +574,21 @@ mod tests {
             .unwrap_or(0);
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("penta-fsroot-{label}-{nanos}-{seq}"))
+    }
+
+    #[test]
+    fn read_head_cuts_a_long_file_and_keeps_the_confinement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("head");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("long.txt"), "0123456789")?;
+        let root = WorkspaceRoot::open(&dir)?;
+        assert_eq!(root.read_head("long.txt", 4)?, b"0123");
+        assert_eq!(root.read_head("long.txt", 99)?, b"0123456789");
+        assert!(root.read_head("../long.txt", 4).is_err());
+        assert!(root.read_head("/etc/hosts", 4).is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[cfg(unix)]

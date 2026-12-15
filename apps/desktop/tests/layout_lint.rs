@@ -51,7 +51,7 @@
 //! § 6's rule 7 (copy: middle dots, eyebrows) is waived: the owner keeps React's words.
 //!
 //! Rules 1 to 7 are 0 for every pane. Rules 8 to 11 are 0 too, except what `tests/layout_lint.allow`
-//! lists for a pane still waiting for its restyle: `<pane> <lines|surfaces|source> <8-11>
+//! lists for a pane still waiting for its restyle: `<pane> <lines|surfaces|source> <8-12>
 //! <count>`, the findings it has in that look today (`source` is the scan of its source). The
 //! found count must equal the listed one, so a count goes down and never up: more fails, fewer
 //! fails with the line to write, and a clean one fails until its line is deleted. A run of one
@@ -372,8 +372,19 @@ fn run(
     }
     let path = dir.join(format!("{case}.weft"));
     std::fs::write(&path, script).unwrap();
-    let out = app(&folder)
-        .env("HOME", &home)
+    let mut command = app(&folder);
+    command.env("HOME", &home);
+    if slot.starts_with("pane-terminal") {
+        // The terminal's pages replay recorded sessions: a shell's speed is no part of a layout.
+        command.env(
+            "PENTA_TERMINAL_REPLAY",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/layout_pages/terminal-replay"
+            ),
+        );
+    }
+    let out = command
         .args(["--script", &path.display().to_string()])
         .output()
         .expect("the app starts");
@@ -867,10 +878,11 @@ enum Rule {
     Fill,
     Segment,
     Alone,
+    Card,
 }
 
 impl Rule {
-    const ALL: [Rule; 11] = [
+    const ALL: [Rule; 12] = [
         Rule::ControlSize,
         Rule::Type,
         Rule::Spacing,
@@ -882,6 +894,7 @@ impl Rule {
         Rule::Fill,
         Rule::Segment,
         Rule::Alone,
+        Rule::Card,
     ];
 
     fn name(self) -> &'static str {
@@ -897,6 +910,7 @@ impl Rule {
             Rule::Fill => "9 fill",
             Rule::Segment => "10 segment",
             Rule::Alone => "11 alone",
+            Rule::Card => "12 card",
         }
     }
 
@@ -907,7 +921,7 @@ impl Rule {
             .map_or(0, |i| i as u8 + 1)
     }
 
-    /// Rules 8 to 11 have a baseline; rules 1 to 7 are 0 for every pane, always.
+    /// Rules 8 to 12 have a baseline; rules 1 to 7 are 0 for every pane, always.
     fn baselined(self) -> bool {
         self.number() >= 8
     }
@@ -1638,9 +1652,14 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
     };
     let mut centred = Vec::new();
     collect_centred(body, &mut centred);
+    let mut continued = Vec::new();
+    collect_continued(body, &mut continued);
     for (shown, leaf, _) in leaves {
-        // What is centred lands where its width puts it, not on the inset.
-        if centred.iter().any(|c| std::ptr::eq(*c, leaf)) {
+        // What is centred lands where its width puts it, not on the inset; a run that starts
+        // where the one before it ends is the same line of text going on.
+        if centred.iter().any(|c| std::ptr::eq(*c, leaf))
+            || continued.iter().any(|c| std::ptr::eq(*c, leaf))
+        {
             continue;
         }
         let b = leaf.b;
@@ -1650,7 +1669,12 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
                 continue;
             }
             let off = b.x - edge;
-            if !(-EPS..28.0).contains(&off) {
+            // Up to 28: a region's words 12 in a well that is itself 16 in are double padding.
+            if !(-EPS..29.0).contains(&off) {
+                continue;
+            }
+            // An icon 28 in is an indent among rows, not words in a padded well.
+            if leaf.role == "image" && off >= 28.0 - EPS {
                 continue;
             }
             // A well and a pan-and-zoom canvas may fill their region edge to edge.
@@ -1670,6 +1694,25 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
                 );
             }
         }
+    }
+}
+
+/// The text runs of a row that start where the run before them ends, on its line: one line of
+/// text in several colours (a terminal row).
+fn collect_continued<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+    if !n.vertical_kids() {
+        let kids: Vec<&Node> = n.kids.iter().filter(|k| !k.b.empty()).collect();
+        for p in kids.windows(2) {
+            if p[1].kids.is_empty()
+                && (p[0].b.right() - p[1].b.x).abs() <= EPS
+                && (p[0].b.y - p[1].b.y).abs() <= EPS
+            {
+                out.push(p[1]);
+            }
+        }
+    }
+    for k in &n.kids {
+        collect_continued(k, out);
     }
 }
 
@@ -1819,6 +1862,9 @@ fn lint_shot(typer: &mut Typer, shot: &Shot) -> Vec<Finding> {
     for (scope, owner) in scopes {
         rules(&mut lint, scope, &owner);
         part_rules(&mut lint, scope, &owner);
+        if shot.look == Look::Lines {
+            cards(&mut lint, scope, &owner);
+        }
     }
     lint.out
 }
@@ -2138,6 +2184,259 @@ fn unrounded_fills(src: &str) -> Vec<usize> {
     out
 }
 
+/// Where the source draws a filled or bordered box with a radius that has a key: the file and
+/// line, the key's literal start, and whether the key goes on past it (a `format!` key).
+struct CardKey {
+    place: String,
+    key: String,
+    prefix: bool,
+}
+
+/// Every keyed box the panes, the shell and the kit draw with a fill or a border and a radius
+/// (in either look: which look draws it is not told by the source).
+static CARD_KEYS: LazyLock<Vec<CardKey>> = LazyLock::new(|| {
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    for dir in ["src/panes", "src/shell", "src/ui"] {
+        files(Path::new(dir), &mut all);
+    }
+    let mut out = Vec::new();
+    for path in all {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let live = src.split("#[cfg(test)]").next().unwrap_or("");
+        for (line, key, prefix) in card_chains(live) {
+            out.push(CardKey {
+                place: format!("{}:{line}", path.display()),
+                key,
+                prefix,
+            });
+        }
+    }
+    out
+});
+
+/// The keyed builder chains of `src` that give a fill or a border and a radius above 0: the
+/// line of the radius, the key's literal start and whether it goes on (`format!("{k}-x")` is
+/// the empty start, so it is no key). A chain is the same parenthesis group and the same
+/// statement, as in [`unrounded_fills`], with the same limits: a key or a radius given by a
+/// helper the chain is passed to, or by the caller it is returned to, is not seen.
+fn card_chains(src: &str) -> Vec<(usize, String, bool)> {
+    let orig: Vec<char> = src.chars().collect();
+    let mut c = orig.clone();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '/' && c.get(i + 1) == Some(&'/') {
+            while i < c.len() && c[i] != '\n' {
+                c[i] = ' ';
+                i += 1;
+            }
+        } else if c[i] == '"' {
+            i += 1;
+            while i < c.len() && c[i] != '"' {
+                if c[i] == '\\' && i + 1 < c.len() {
+                    c[i] = ' ';
+                    i += 1;
+                }
+                if c[i] != '\n' {
+                    c[i] = ' ';
+                }
+                i += 1;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    let starts = |at: usize, pat: &str| {
+        pat.chars()
+            .enumerate()
+            .all(|(k, ch)| c.get(at + k) == Some(&ch))
+    };
+    #[derive(Default)]
+    struct Chain {
+        key: Option<usize>,
+        fill: bool,
+        radius: Option<usize>,
+    }
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    let mut groups = 0;
+    let mut chains: HashMap<(usize, usize), Chain> = HashMap::new();
+    for (at, &ch) in c.iter().enumerate() {
+        let top = stack.last().copied().unwrap_or((0, 0));
+        match ch {
+            '(' | '[' | '{' => {
+                groups += 1;
+                stack.push((groups, 0));
+            }
+            ')' | ']' | '}' => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            ';' => {
+                if let Some(t) = stack.last_mut() {
+                    t.1 += 1;
+                }
+            }
+            '.' if starts(at, ".key(") => chains.entry(top).or_default().key = Some(at + 5),
+            '.' if starts(at, ".fill(") || starts(at, ".border(") => {
+                chains.entry(top).or_default().fill = true
+            }
+            '.' if starts(at, ".radius(") && !starts(at, ".radius(0.0)") => {
+                chains.entry(top).or_default().radius = Some(at)
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for chain in chains.into_values() {
+        let (Some(key), true, Some(radius)) = (chain.key, chain.fill, chain.radius) else {
+            continue;
+        };
+        // The key's words: `"abc"`, `&format!("abc{x}")`, `format!("abc")`.
+        let mut at = key;
+        while orig
+            .get(at)
+            .is_some_and(|ch| ch.is_whitespace() || *ch == '&')
+        {
+            at += 1;
+        }
+        let rest: String = orig[at..orig.len().min(at + 8)].iter().collect();
+        if rest.starts_with("format!(") {
+            at += "format!(".len();
+        }
+        if orig.get(at) != Some(&'"') {
+            continue;
+        }
+        let mut word = String::new();
+        let mut prefix = false;
+        for ch in &orig[at + 1..] {
+            match ch {
+                '"' => break,
+                '{' => {
+                    prefix = true;
+                    break;
+                }
+                _ => word.push(*ch),
+            }
+        }
+        if word.is_empty() {
+            continue;
+        }
+        let line = orig[..radius].iter().filter(|ch| **ch == '\n').count() + 1;
+        out.push((line, word, prefix));
+    }
+    out.sort();
+    out
+}
+
+/// The room a box has inside its region on each side (left, top, right, bottom), and on how
+/// many sides it is more than a hairline's.
+fn room_round(b: &Rect, region: &Rect) -> ([f32; 4], usize) {
+    let gaps = [
+        b.x - region.x,
+        b.y - region.y,
+        region.right() - b.right(),
+        region.bottom() - b.bottom(),
+    ];
+    (gaps, gaps.iter().filter(|g| **g > 1.5).count())
+}
+
+/// What the kit calls what it frames as a box: a part's well, a group of settings rows, a card.
+const CARD_SUFFIXES: [&str; 3] = ["-well", "-group", "-card"];
+
+/// The least a box is to be a card: wider than 160 px and taller than 96.
+const CARD_MIN: (f32, f32) = (160.0, 96.0);
+
+/// Rule 12, Lines only: a keyed box the source fills or outlines with a radius, large, with room
+/// round it on two sides or more inside its region, is a card; Lines has parts flush to their
+/// region and told apart by a hairline. A control (a field, a button, a chip), a floating
+/// thing (a popover, a menu, a dialog) and what is in one are not looked at.
+fn cards(lint: &mut Lint, scope: &Node, owner: &str) {
+    if scope.overlay {
+        return;
+    }
+    fn walk<'a>(lint: &mut Lint, n: &'a Node, up: &mut Vec<&'a Node>, ctx: &Ctx) {
+        if n.leaving || n.overlay || n.b.empty() {
+            return;
+        }
+        if n.b.w > CARD_MIN.0 && n.b.h > CARD_MIN.1 && !n.control() && !n.multiline {
+            let hit = CARD_KEYS
+                .iter()
+                .find(|k| {
+                    if k.prefix {
+                        n.key.starts_with(&k.key)
+                    } else {
+                        n.key == k.key
+                    }
+                })
+                .map(|k| k.place.as_str())
+                .or_else(|| {
+                    // The kit keys what it frames: a well, a settings group, a card.
+                    CARD_SUFFIXES
+                        .iter()
+                        .any(|s| n.key.ends_with(s))
+                        .then_some("the kit")
+                });
+            // The region: the nearest box that is bigger than this one.
+            let region = up.iter().rev().find(|a| {
+                a.b.x < n.b.x - EPS
+                    || a.b.y < n.b.y - EPS
+                    || a.b.right() > n.b.right() + EPS
+                    || a.b.bottom() > n.b.bottom() + EPS
+            });
+            if let (Some(hit), Some(region)) = (hit, region) {
+                let (gaps, room) = room_round(&n.b, &region.b);
+                if room >= 2 {
+                    lint.report(
+                        ctx,
+                        Rule::Card,
+                        n,
+                        format!(
+                            "{} draws a filled, rounded box {:.0}x{:.0} inset in `{}` (room {:.0}/{:.0}/{:.0}/{:.0}): a part is flush in Lines",
+                            hit, n.b.w, n.b.h, region.key, gaps[0], gaps[1], gaps[2], gaps[3]
+                        ),
+                    );
+                }
+            }
+        }
+        up.push(n);
+        for k in &n.kids {
+            walk(lint, k, up, ctx);
+        }
+        up.pop();
+    }
+    let ctx = Ctx {
+        owner: owner.to_string(),
+        zone: Zone::Body,
+        clip: scope.b,
+        clip_by: String::new(),
+        in_control: None,
+        tip: false,
+        tip_dist: None,
+        overlay: false,
+        in_cell: false,
+        cell: None,
+        in_kit: false,
+        in_select: false,
+        frame: None,
+    };
+    walk(lint, scope, &mut Vec::new(), &ctx);
+}
+
 /// A rule: a box with nothing in it, at most 1.5 px high and 24 px wide.
 fn hline(n: &Node) -> bool {
     n.kids.is_empty()
@@ -2418,7 +2717,7 @@ struct Entry {
     count: usize,
 }
 
-/// The baseline. It holds counts for rules 8 to 11 only: rules 1 to 7 are 0 for every pane,
+/// The baseline. It holds counts for rules 8 to 12 only: rules 1 to 7 are 0 for every pane,
 /// with no baseline. A line that is not four words, names an unknown look or rule, has a count
 /// that is not a number above 0, or repeats another, is an error.
 fn parse_baseline(text: &str) -> Result<Vec<Entry>, String> {
@@ -2430,7 +2729,7 @@ fn parse_baseline(text: &str) -> Result<Vec<Entry>, String> {
         let bad = |why: &str| format!("tests/layout_lint.allow: `{line}`: {why}");
         let words: Vec<&str> = line.split_whitespace().collect();
         let [pane, look, rule, count] = words[..] else {
-            return Err(bad("want `<pane> <lines|surfaces|source> <8-11> <count>`"));
+            return Err(bad("want `<pane> <lines|surfaces|source> <8-12> <count>`"));
         };
         let scope = match look {
             "lines" => Scope::Look(Look::Lines),
@@ -2443,7 +2742,7 @@ fn parse_baseline(text: &str) -> Result<Vec<Entry>, String> {
             .ok()
             .and_then(|n| Rule::ALL.into_iter().find(|r| r.number() == n))
             .filter(|r| r.baselined())
-            .ok_or_else(|| bad("only rules 8 to 11 have a baseline"))?;
+            .ok_or_else(|| bad("only rules 8 to 12 have a baseline"))?;
         let count: usize = count
             .parse()
             .ok()
@@ -2466,7 +2765,7 @@ fn parse_baseline(text: &str) -> Result<Vec<Entry>, String> {
 }
 
 /// What is wrong with `owner`'s `found` against the baseline `allow`, run in `looks`: any
-/// finding of rule 1 to 7; and for each pane, look and rule from 8 to 11, a count that is not
+/// finding of rule 1 to 7; and for each pane, look and rule from 8 to 12, a count that is not
 /// the listed one (an unlisted one is 0). It must match both ways, so the baseline goes down
 /// when a pane does and never up. A run of one look compares only that look's lines (and the
 /// source's). A run of a few of a pane's cases (`exact` false) sees only part of what the full
@@ -2737,6 +3036,43 @@ fn trees() {
 mod baseline {
     use super::*;
 
+    #[test]
+    fn a_box_inset_on_two_sides_is_room_and_a_flush_one_is_not() {
+        let region = Rect {
+            x: 0.0,
+            y: 40.0,
+            w: 800.0,
+            h: 500.0,
+        };
+        let inset = Rect {
+            x: 16.0,
+            y: 56.0,
+            w: 768.0,
+            h: 400.0,
+        };
+        let flush = Rect {
+            x: 0.0,
+            y: 40.0,
+            w: 800.0,
+            h: 400.0,
+        };
+        assert_eq!(room_round(&inset, &region).1, 4);
+        // Flush on the left, top and right, with the foot of the region below it: one side.
+        assert_eq!(room_round(&flush, &region).1, 1);
+    }
+
+    #[test]
+    fn a_keyed_chain_with_a_fill_and_a_radius_is_a_card_and_the_rest_is_not() {
+        let src = "fn a() {\n    col().key(\"card-a\").fill(color::well(t)).radius(8.0);\n    col().key(format!(\"card-{i}-x\")).border(1.0, c).radius(r);\n    col().key(\"square\").fill(c).radius(0.0);\n    col().key(\"bare\").radius(8.0);\n    col().fill(c).radius(8.0);\n    col().key(format!(\"{k}-w\")).fill(c).radius(8.0);\n    // col().key(\"gone\").fill(c).radius(8.0);\n}\n";
+        assert_eq!(
+            card_chains(src),
+            vec![
+                (2, "card-a".to_string(), false),
+                (3, "card-".to_string(), true)
+            ]
+        );
+    }
+
     fn found(rule: Rule, look: Option<Look>, n: usize) -> Vec<Finding> {
         (0..n)
             .map(|i| Finding {
@@ -2811,13 +3147,13 @@ mod baseline {
             "p lines x 3",
             "p sideways 8 3",
             "p lines 8 3 extra",
-            "p lines 12 3",
+            "p lines 13 3",
             "p lines 8 3\np lines 8 4",
         ] {
             assert!(parse_baseline(bad).is_err(), "{bad}");
             assert_eq!(judge("p", &[], &BOTH, bad, true).len(), 1, "{bad}");
         }
-        assert!(parse_baseline("# a note\n\np source 9 2\n").is_ok());
+        assert!(parse_baseline("# a note\n\np source 9 2\np lines 12 1\n").is_ok());
     }
 
     #[test]

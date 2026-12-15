@@ -211,19 +211,37 @@ pub(super) fn terminal_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                     "How many lines of output a terminal keeps above the screen.",
                     scrollback,
                 ),
+                page::switch(
+                    cx,
+                    "terminal-native-prompt",
+                    "Draw the prompt in Penta",
+                    "Penta draws the directory, branch and last status above the prompt when the shell has Penta's hooks (zsh, bash). Applies to terminals you open after saving.",
+                    wb.terminal.native_prompt,
+                    |s, _, on| s.scope.workbench.terminal.native_prompt = on,
+                ),
             ],
         )
         .notes(["The shell and the scrollback apply to terminals you open after saving."]),
         Group::new(
             "Display",
-            vec![Row::auto(
+            vec![
+                page::switch(
+                    cx,
+                    "terminal-copy-on-select",
+                    "Copy on select",
+                    "Selecting text in a terminal copies it to the clipboard.",
+                    wb.terminal.copy_on_select,
+                    |s, _, on| s.scope.workbench.terminal.copy_on_select = on,
+                ),
+                Row::auto(
                 cx,
                 size,
                 "settings-row-terminal-text",
                 "Text size",
                 "The size of the terminal's text. The interface's own size is under Appearance.",
                 text_size,
-            )],
+            ),
+            ],
         ),
     ]
 }

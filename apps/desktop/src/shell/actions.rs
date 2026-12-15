@@ -35,6 +35,31 @@ impl App {
         }
     }
 
+    /// Show or hide the files panel, and keep the choice for the workspace.
+    pub fn toggle_files_panel(&mut self, act: &mut Act) {
+        crate::panes::files::toggle_panel(self, act);
+        self.save_files_panel();
+    }
+
+    /// Show the files panel with the cursor in its filter.
+    pub fn focus_files_filter(&mut self, act: &mut Act) {
+        crate::panes::files::focus_filter(self, act);
+        self.save_files_panel();
+    }
+
+    /// Keep whether the files panel is open, and how wide, with the workspace.
+    pub(crate) fn save_files_panel(&mut self) {
+        let (open, w) = (self.files.panel_open, self.files.panel_w);
+        if let Some(host) = &self.host
+            && let Err(e) = host.save_files_panel(open, w)
+        {
+            self.toast(
+                weft::kit::Tone::Danger,
+                format!("Files panel not saved: {e}"),
+            );
+        }
+    }
+
     /// The tabs of the workspace just opened: the ones it saved, else one HTTP History tab.
     pub(crate) fn enter_workspace_tabs(&mut self, act: &mut Act) {
         if !self.shell.appearance.restore_tabs || !self.restore_tabs() {
@@ -88,12 +113,23 @@ impl App {
 
     pub fn close_tab(&mut self, act: &mut Act, at: usize) {
         crate::panes::organizer::flush_pending(self);
+        if self
+            .shell
+            .tabs
+            .get(at)
+            .is_some_and(|t| t.panes().contains(&Pane::Note))
+        {
+            crate::panes::note::flush_pending(self);
+        }
         self.shell.close_tab(at);
         self.opened_active(act);
     }
 
     pub fn close_pane(&mut self, act: &mut Act, pane: Pane) {
         crate::panes::organizer::flush_pending(self);
+        if pane == Pane::Note {
+            crate::panes::note::flush_pending(self);
+        }
         let before = self.shell.active_tab().map(|t| t.id);
         self.shell.close_pane(pane);
         if self.shell.active_tab().map(|t| t.id) != before {

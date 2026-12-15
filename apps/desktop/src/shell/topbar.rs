@@ -264,7 +264,7 @@ pub(super) fn tab_button(app: &App, cx: &Cx, at: usize, side: bool) -> El<App> {
         return el();
     };
     let active = at == app.shell.active;
-    let title = tab.title();
+    let title = tab.title_in(app);
     let key = format!("shell-tab-{}", tab.id);
     let closable = app.shell.tabs.len() > 1;
     let mark = (tab.color != TabColor::Grey).then(|| tab.color.ink(t));

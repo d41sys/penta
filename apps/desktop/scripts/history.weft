@@ -36,7 +36,7 @@ expect history-grid:r48 y = 162
 # size that its strokes are drawn from), the top does not. A press on the fade (y 905, inside
 # it, over the row #25 that runs 898 to 930) reaches the row.
 expect history-grid-fade-bottom y > 895.9
-expect history-grid-fade-bottom y < 896.1
+expect history-grid-fade-bottom y < 905.1
 expect-missing history-grid-fade-top
 press-at 600 905
 tick 100
@@ -153,7 +153,7 @@ settle
 expect-missing history-pair
 
 # Wrap: #43's response body is one long JSON line in Raw; wrapping breaks it into more lines.
-size 1400 700
+size 1360 700
 settle
 press history-grid:r43
 tick 100

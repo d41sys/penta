@@ -56,6 +56,7 @@ macro_rules! scripts {
 
 scripts!(
     shell,
+    files,
     shell_menu,
     wave1,
     wave2,

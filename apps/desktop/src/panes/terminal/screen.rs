@@ -5,6 +5,8 @@
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
 
+use super::blocks::{Blocks, Mark, Placed};
+
 /// Rows of scrollback a session keeps unless Settings › Terminal says otherwise.
 pub(crate) const SCROLLBACK_ROWS: usize = 2_000;
 /// Answers given at most per `Screen::feed`: a stream of questions gets this many.
@@ -75,6 +77,13 @@ pub(super) struct Run {
 /// One row of the screen or the scrollback.
 pub(super) type Line = Vec<Run>;
 
+/// A scrollback row, and whether the text goes on in the next row (the terminal wrapped it).
+#[derive(Clone, Debug)]
+struct HRow {
+    line: Line,
+    wrapped: bool,
+}
+
 /// The plain text of `line`, without the blanks at its end.
 pub(super) fn line_text(line: &[Run]) -> String {
     let mut s: String = line.iter().map(|r| r.text.as_str()).collect();
@@ -92,6 +101,16 @@ struct Hooks {
     replies: Vec<u8>,
     /// How many answers `replies` holds.
     answered: usize,
+    /// `Screen::gone` as of the last sync: with the rows the emulator holds and the ones it let
+    /// go of since, it gives the absolute number of the screen's first row.
+    gone: u64,
+}
+
+impl Hooks {
+    /// The absolute number of the emulator's row `row` right now.
+    fn absolute(&self, screen: &vt100::Screen, row: u16) -> u64 {
+        self.gone + screen.scrollback_len() as u64 + self.dropped as u64 + u64::from(row)
+    }
 }
 
 impl vt100::Callbacks for Hooks {
@@ -151,14 +170,43 @@ fn reply_to(screen: &vt100::Screen, i1: Option<u8>, params: &[&[u16]], c: char) 
 
 pub(super) struct Screen {
     parser: vt100::Parser<Hooks>,
+    /// The scrollback the emulator keeps, in rows.
+    cap: usize,
+    /// What the shell's hooks said: one block per command.
+    blocks: Blocks,
     /// The main screen's scrollback, oldest first, mirrored from the emulator's.
-    history: VecDeque<Line>,
+    history: VecDeque<HRow>,
     /// How many rows have left the front of `history`: the absolute number of `history[0]`.
     gone: u64,
     /// The emulator's main scrollback length when `history` was last brought in line with it.
     /// While the alternate screen is up the emulator reports that screen's (none), so the main
     /// screen's is caught up with when it comes back.
     main_len: usize,
+    /// The end of the last chunk, kept back because it may be the start of `CSI 3 J` (see
+    /// [`Screen::process`]); it is put in front of the next chunk.
+    held: Vec<u8>,
+}
+
+/// Where the first `CSI 3 J` in `bytes` starts.
+fn find_erase_saved(bytes: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    while let Some(p) = bytes[from..].iter().position(|&b| b == 0x1b) {
+        let i = from + p;
+        if bytes[i..].starts_with(b"\x1b[3J") {
+            return Some(i);
+        }
+        from = i + 1;
+    }
+    None
+}
+
+/// How many bytes at the end of `bytes` are the start of a `CSI 3 J` that the next chunk may
+/// finish.
+fn erase_saved_prefix_len(bytes: &[u8]) -> usize {
+    (1..=3.min(bytes.len()))
+        .rev()
+        .find(|&k| b"\x1b[3J".starts_with(&bytes[bytes.len() - k..]))
+        .unwrap_or(0)
 }
 
 fn dim(v: u16) -> NonZeroU16 {
@@ -175,22 +223,110 @@ impl Screen {
                 scrollback,
                 Hooks::default(),
             ),
+            cap: scrollback,
+            blocks: Blocks::default(),
             history: VecDeque::new(),
             gone: 0,
             main_len: 0,
+            held: Vec::new(),
         }
+    }
+
+    pub fn blocks(&self) -> &Blocks {
+        &self.blocks
+    }
+
+    pub fn blocks_mut(&mut self) -> &mut Blocks {
+        &mut self.blocks
+    }
+
+    /// The absolute number of the screen's first row.
+    pub fn first_screen_row(&self) -> u64 {
+        self.gone + self.history_len() as u64
+    }
+
+    /// The absolute number of the oldest row kept.
+    pub fn first_row(&self) -> u64 {
+        self.gone
+    }
+
+    /// The absolute number of the row the cursor is on.
+    pub fn cursor_row(&self) -> u64 {
+        self.first_screen_row() + u64::from(self.cursor_position().0)
     }
 
     /// Runs the PTY's `bytes` through the emulator. Escape sequences and UTF-8 characters split
     /// across calls are carried over. Returns the answers to the questions the bytes asked
     /// (cursor position, device status, device attributes), to be written back to the PTY.
     /// At most `MAX_REPLIES` answers per call.
+    #[cfg(test)]
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.parser.process(bytes);
+        self.feed_marked(bytes, Vec::new())
+    }
+
+    /// [`feed`](Screen::feed) with the marks the shell's hooks made, each at the byte offset
+    /// in `bytes` where it was printed (ascending): it lands on the row the cursor is on there.
+    pub fn feed_marked(&mut self, bytes: &[u8], marks: Vec<(usize, Mark)>) -> Vec<u8> {
+        // What a sequence split across two chunks left at the end of the last one goes first.
+        let joined;
+        let (bytes, shift) = if self.held.is_empty() {
+            (bytes, 0)
+        } else {
+            let shift = self.held.len();
+            joined = [self.held.as_slice(), bytes].concat();
+            (joined.as_slice(), shift)
+        };
+        let end = bytes.len() - erase_saved_prefix_len(bytes);
+        let held = bytes[end..].to_vec();
+        let bytes = &bytes[..end];
+        let mut at = 0;
+        for (offset, mark) in marks {
+            let offset = (offset + shift).clamp(at, bytes.len());
+            self.process(&bytes[at..offset]);
+            at = offset;
+            // A full-screen program is not at a prompt.
+            if !self.alternate() {
+                let (row, col) = cursor_on_grid(self.parser.screen());
+                let row = self.parser.callbacks().absolute(self.parser.screen(), row);
+                self.blocks.apply(Placed { mark, row, col });
+            }
+        }
+        self.process(&bytes[at..]);
+        self.held = held;
         self.sync();
+        self.blocks.forget_before(self.gone);
         let hooks = self.parser.callbacks_mut();
         hooks.answered = 0;
         std::mem::take(&mut hooks.replies)
+    }
+
+    /// Runs `bytes` through the emulator, except that the scrollback is the user's record, not
+    /// the program's: `CSI 3 J` (what `clear` sends first, to erase it) does not erase it but
+    /// moves what the screen holds up into it, so the blocks before a `clear` stay reachable by
+    /// scrolling up while the `CSI 2 J` after it empties the screen. The toolbar's Clear erases
+    /// the scrollback.
+    fn process(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while let Some(i) = find_erase_saved(rest) {
+            self.parser.process(&rest[..i]);
+            rest = &rest[i + 4..];
+            if !self.alternate() {
+                self.push_screen_up();
+            }
+        }
+        self.parser.process(rest);
+    }
+
+    /// Scrolls every row of the screen down to the last one with text, and the cursor's, up into
+    /// the scrollback and puts the cursor back where it was on the blank screen.
+    fn push_screen_up(&mut self) {
+        let rows = self.size().1;
+        let (row, col) = cursor_on_grid(self.parser.screen());
+        let used = self.used_rows().max(row + 1);
+        self.parser
+            .process(format!("\x1b[{rows};1H{}", "\n".repeat(usize::from(used))).as_bytes());
+        self.parser
+            .process(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
     }
 
     /// Takes back the modes a program sets up for itself while it holds the terminal: the
@@ -229,8 +365,117 @@ impl Screen {
     /// the new size. A shorter grid pushes the top rows into the scrollback; a taller one takes
     /// them back. The cursor stays inside the grid.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.parser.set_size(dim(rows), dim(cols));
+        if cols != self.size().0 && !self.alternate() {
+            self.reflow(cols, rows);
+        } else {
+            self.parser.set_size(dim(rows), dim(cols));
+            self.sync();
+        }
+    }
+
+    /// A new grid of another width: every logical line (rows the terminal wrapped, joined) is
+    /// put out again at the new width, so wrapped text flows to the new edge and nothing
+    /// above the prompt is cut. The marks follow their rows. The cursor keeps its place in its
+    /// line. What a program turned on (cursor keys, paste and mouse modes) is kept.
+    fn reflow(&mut self, cols: u16, rows: u16) {
+        let (old_cols, old_rows) = self.size();
+        let (cur_row, cur_col) = cursor_on_grid(self.parser.screen());
+        let used = self.used_rows().max(cur_row + 1).min(old_rows);
+        // Every row from the oldest kept, with the absolute number of the first.
+        let first = self.gone;
+        let mut phys: Vec<HRow> = std::mem::take(&mut self.history).into_iter().collect();
+        let screen = self.parser.screen();
+        for r in 0..used {
+            let wrapped = screen.row_wrapped(r);
+            phys.push(HRow {
+                line: line_of(screen, r, None, wrapped),
+                wrapped,
+            });
+        }
+        let cursor_abs = first + (phys.len() - usize::from(used - cur_row)) as u64;
+        let modes = screen.input_mode_formatted();
+        let hide = screen.hide_cursor();
+
+        let mut parser = vt100::Parser::new_with_callbacks(
+            dim(rows),
+            dim(cols),
+            self.cap,
+            Hooks {
+                gone: self.gone,
+                ..Hooks::default()
+            },
+        );
+        parser.process(modes.as_bytes());
+        // Old logical line start -> where it starts now.
+        let mut starts: Vec<(u64, u64)> = Vec::new();
+        let mut at = 0;
+        let mut cursor_line: Option<(u64, u64, usize)> = None;
+        while at < phys.len() {
+            let mut end = at;
+            while phys[end].wrapped && end + 1 < phys.len() {
+                end += 1;
+            }
+            let old_start = first + at as u64;
+            let hooks = parser.callbacks();
+            let new_start = hooks.absolute(parser.screen(), parser.screen().cursor_position().0);
+            starts.push((old_start, new_start));
+            let mut bytes = String::new();
+            let mut cells = 0usize;
+            for row in &phys[at..=end] {
+                for run in &row.line {
+                    bytes.push_str(&sgr(run.style));
+                    bytes.push_str(&run.text);
+                    cells += usize::from(run.cells);
+                }
+            }
+            bytes.push_str("\x1b[0m");
+            parser.process(bytes.as_bytes());
+            if (old_start..=first + end as u64).contains(&cursor_abs) {
+                // Where the line starts in the new grid, from where its text ended.
+                let spans = cells.max(1).div_ceil(usize::from(cols)) as u64;
+                let (r, _) = parser.screen().cursor_position();
+                let r = r.min(rows.saturating_sub(1));
+                let hooks = parser.callbacks();
+                let last = hooks.absolute(parser.screen(), r);
+                let offset = (cursor_abs - old_start) as usize * usize::from(old_cols)
+                    + usize::from(cur_col);
+                cursor_line = Some((last + 1 - spans.min(last + 1), old_start, offset));
+            }
+            if end + 1 < phys.len() {
+                parser.process(b"\r\n");
+            }
+            at = end + 1;
+        }
+        if let Some((start, _, offset)) = cursor_line {
+            let first_screen = parser.callbacks().absolute(parser.screen(), 0);
+            let row = (start + (offset / usize::from(cols)) as u64)
+                .saturating_sub(first_screen)
+                .min(u64::from(rows) - 1);
+            let col = (offset % usize::from(cols)).min(usize::from(cols) - 1);
+            parser.process(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        }
+        if hide {
+            parser.process(b"\x1b[?25l");
+        }
+        self.parser = parser;
+        self.history.clear();
+        self.main_len = 0;
         self.sync();
+        self.blocks.remap(|abs, col| {
+            let Some(i) = starts
+                .partition_point(|(old, _)| *old <= abs)
+                .checked_sub(1)
+            else {
+                return (0, col);
+            };
+            let (old, new) = starts[i];
+            let offset = (abs - old) as usize * usize::from(old_cols) + usize::from(col);
+            (
+                new + (offset / usize::from(cols)) as u64,
+                (offset % usize::from(cols)) as u16,
+            )
+        });
+        self.blocks.forget_before(self.gone);
     }
 
     /// (columns, rows).
@@ -247,8 +492,10 @@ impl Screen {
         self.parser.screen_mut().clear_scrollback();
         self.parser.callbacks_mut().dropped = 0;
         self.gone += self.history.len() as u64;
+        self.parser.callbacks_mut().gone = self.gone;
         self.history.clear();
         self.main_len = 0;
+        self.blocks.forget_before(self.gone);
     }
 
     /// Brings `history` in line with the emulator's main scrollback.
@@ -273,11 +520,12 @@ impl Screen {
             self.history.extend(rows);
         }
         self.main_len = len;
+        self.parser.callbacks_mut().gone = self.gone;
     }
 
     /// The emulator's scrollback rows `from..len` (`len` is its length), read by scrolling its
     /// view back over them a screenful at a time.
-    fn scrollback_rows(&mut self, from: usize, len: usize) -> Vec<Line> {
+    fn scrollback_rows(&mut self, from: usize, len: usize) -> Vec<HRow> {
         if from >= len {
             return Vec::new();
         }
@@ -289,7 +537,13 @@ impl Screen {
             self.parser.screen_mut().set_scrollback(len - at);
             let take = (len - at).min(height);
             let screen = self.parser.screen();
-            out.extend((0..take).map(|r| line_of(screen, r as u16, None)));
+            out.extend((0..take).map(|r| {
+                let wrapped = screen.row_wrapped(r as u16);
+                HRow {
+                    line: line_of(screen, r as u16, None, wrapped),
+                    wrapped,
+                }
+            }));
             at += take;
         }
         self.parser.screen_mut().set_scrollback(0);
@@ -338,12 +592,25 @@ impl Screen {
     }
 
     /// The absolute number of scrollback row `i`, stable while the row is kept.
+    #[cfg(test)]
     pub fn history_id(&self, i: usize) -> u64 {
         self.gone + i as u64
     }
 
     pub fn history_line(&self, i: usize) -> Option<&Line> {
-        self.history.get(i)
+        self.history.get(i).map(|h| &h.line)
+    }
+
+    /// The text of the row with absolute number `abs`, as the screen or the scrollback holds it.
+    pub fn row_text(&self, abs: u64) -> Option<String> {
+        let at = abs.checked_sub(self.gone)? as usize;
+        let hist = self.history_len();
+        if at < hist {
+            self.history.get(at).map(|h| line_text(&h.line))
+        } else {
+            let r = at - hist;
+            (r < usize::from(self.size().1)).then(|| line_text(&self.line(r as u16, None)))
+        }
     }
 
     /// The screen's rows down to the last one with something on it (at least one): what is
@@ -352,13 +619,13 @@ impl Screen {
         let screen = self.parser.screen();
         (0..self.size().1)
             .rev()
-            .find(|r| !line_of(screen, *r, None).is_empty())
+            .find(|r| !line_of(screen, *r, None, false).is_empty())
             .map_or(1, |r| r + 1)
     }
 
     /// Screen row `row`, with the cell at `cursor` (a column) as a run of its own.
     pub fn line(&self, row: u16, cursor: Option<u16>) -> Line {
-        line_of(self.parser.screen(), row, cursor)
+        line_of(self.parser.screen(), row, cursor, false)
     }
 
     /// Everything the view draws, as plain text: the scrollback, then the screen down to its
@@ -367,7 +634,7 @@ impl Screen {
         let rows = self.size().1;
         let mut lines: Vec<String> = (0..self.history_len())
             .filter_map(|i| self.history.get(i))
-            .map(|l| line_text(l))
+            .map(|h| line_text(&h.line))
             .chain((0..rows).map(|r| line_text(&self.line(r, None))))
             .collect();
         while lines.last().is_some_and(String::is_empty) {
@@ -415,7 +682,7 @@ fn visible(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// The runs of `screen`'s visible row `row`. Blank cells at its end are left out, except up to
 /// `cursor`, whose cell is a run of its own.
-fn line_of(screen: &vt100::Screen, row: u16, cursor: Option<u16>) -> Line {
+fn line_of(screen: &vt100::Screen, row: u16, cursor: Option<u16>, wrapped: bool) -> Line {
     let cols = screen.size().1.get();
     let mut end = 0;
     for c in 0..cols {
@@ -424,6 +691,10 @@ fn line_of(screen: &vt100::Screen, row: u16, cursor: Option<u16>) -> Line {
         {
             end = c + if cell.is_wide() { 2 } else { 1 };
         }
+    }
+    // A row the terminal wrapped is full: its blanks at the end are part of the text.
+    if wrapped {
+        end = cols;
     }
     if let Some(at) = cursor {
         end = end.max(at + 1);
@@ -459,4 +730,164 @@ fn line_of(screen: &vt100::Screen, row: u16, cursor: Option<u16>) -> Line {
         c += width;
     }
     runs
+}
+
+/// The escape sequence that sets `style` from the default one.
+fn sgr(style: Style) -> String {
+    let mut p: Vec<String> = vec!["0".into()];
+    for (on, code) in [
+        (style.bold, "1"),
+        (style.dim, "2"),
+        (style.italic, "3"),
+        (style.underline, "4"),
+        (style.inverse, "7"),
+    ] {
+        if on {
+            p.push(code.into());
+        }
+    }
+    for (ink, base, bright, extended) in [(style.fg, 30, 90, 38), (style.bg, 40, 100, 48)] {
+        match ink {
+            Ink::Default => {}
+            Ink::Index(i) if i < 8 => p.push((base + u16::from(i)).to_string()),
+            Ink::Index(i) if i < 16 => p.push((bright + u16::from(i) - 8).to_string()),
+            Ink::Index(i) => p.push(format!("{extended};5;{i}")),
+            Ink::Rgb(r, g, b) => p.push(format!("{extended};2;{r};{g};{b}")),
+        }
+    }
+    format!("\x1b[{}m", p.join(";"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn text_rows(s: &Screen) -> Vec<String> {
+        s.text().lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_resize_reflows_wrapped_text_and_keeps_the_prompt_and_cursor() {
+        let mut s = Screen::new(10, 4, 100);
+        s.feed(b"aaaa bbbb cccc dddd\r\n$ ls");
+        assert_eq!(text_rows(&s), ["aaaa bbbb", "cccc dddd", "$ ls"]);
+        s.resize(20, 4);
+        assert_eq!(text_rows(&s), ["aaaa bbbb cccc dddd", "$ ls"]);
+        assert_eq!(
+            s.cursor_position(),
+            (1, 4),
+            "the cursor stays after the typed text"
+        );
+        s.resize(6, 4);
+        // Narrower: the line flows over more rows, the prompt line is still the last.
+        let narrow = text_rows(&s);
+        assert!(narrow.len() > 3, "{narrow:?}");
+        assert_eq!(narrow.last().unwrap(), "$ ls");
+        s.resize(30, 4);
+        assert_eq!(text_rows(&s), ["aaaa bbbb cccc dddd", "$ ls"]);
+        assert_eq!(s.cursor_position(), (1, 4));
+    }
+
+    #[test]
+    fn scrollback_rows_flow_too_and_styles_survive() {
+        let mut s = Screen::new(10, 3, 100);
+        s.feed(b"\x1b[31mred red red red\x1b[0m\r\n1\r\n2\r\n3\r\n$ ");
+        assert!(s.history_len() > 0);
+        s.resize(30, 3);
+        assert_eq!(text_rows(&s)[0], "red red red red");
+        let first = s.history_line(0).unwrap();
+        assert_eq!(first[0].style.fg, Ink::Index(1));
+    }
+
+    #[test]
+    fn marks_land_on_the_cursor_row_and_follow_a_reflow() {
+        let mut s = Screen::new(10, 6, 100);
+        s.feed_marked(
+            b"\r\nhello world!\r\n$ ",
+            vec![
+                (0, Mark::PromptStart),
+                (2, Mark::CommandStart { line: "x".into() }),
+                (2, Mark::OutputStart),
+                (
+                    16,
+                    Mark::CommandEnd {
+                        status: Some(0),
+                        duration_ms: Some(3),
+                    },
+                ),
+            ],
+        );
+        let b = &s.blocks().list()[0];
+        assert_eq!((b.start, b.out_start, b.end), (0, Some(1), Some(3)));
+        // `hello world!` wrapped over two rows; widened it takes one, so the end moves up.
+        s.resize(30, 6);
+        let b = &s.blocks().list()[0];
+        assert_eq!((b.start, b.out_start, b.end), (0, Some(1), Some(2)));
+    }
+
+    #[test]
+    fn marks_keep_their_absolute_row_while_the_screen_scrolls() {
+        let mut s = Screen::new(10, 3, 100);
+        s.feed_marked(
+            b"$ x\r\n",
+            vec![
+                (0, Mark::PromptStart),
+                (3, Mark::CommandStart { line: "x".into() }),
+            ],
+        );
+        s.feed_marked(b"", vec![(0, Mark::OutputStart)]);
+        for _ in 0..9 {
+            s.feed(b"line\r\n");
+        }
+        let ended = Mark::CommandEnd {
+            status: Some(0),
+            duration_ms: None,
+        };
+        s.feed_marked(b"$ ", vec![(0, ended), (0, Mark::PromptStart)]);
+        let rows: Vec<u64> = s.blocks().list().iter().map(|b| b.start).collect();
+        assert_eq!(rows, [0, 10]);
+        assert_eq!(s.row_text(10).as_deref(), Some("$"));
+    }
+
+    #[test]
+    fn clear_empties_the_screen_and_keeps_what_was_on_it_in_the_scrollback() {
+        // What `clear` sends: erase the scrollback, home, erase the screen.
+        let mut s = Screen::new(10, 4, 100);
+        s.feed(b"one\r\ntwo\r\n$ clear");
+        s.feed(b"\x1b[3J\x1b[H\x1b[2J");
+        s.feed(b"$ ");
+        assert_eq!(s.text().trim_end(), "one\ntwo\n$ clear\n$");
+        assert_eq!(s.history_len(), 3);
+        assert_eq!(s.cursor_position(), (0, 2));
+        assert_eq!(line_text(&s.line(0, None)), "$");
+        assert_eq!(s.row_text(0).as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn a_clear_split_between_two_reads_is_kept_the_same() {
+        let mut whole = Screen::new(10, 4, 100);
+        whole.feed(b"one\r\n$ clear\x1b[3J\x1b[H\x1b[2J$ ");
+        for cut in 1..8 {
+            let bytes = b"one\r\n$ clear\x1b[3J\x1b[H\x1b[2J$ ";
+            let at = 14 + cut;
+            let mut s = Screen::new(10, 4, 100);
+            s.feed(&bytes[..at]);
+            s.feed(&bytes[at..]);
+            assert_eq!(s.text(), whole.text(), "cut {cut}");
+            assert_eq!(s.history_len(), whole.history_len(), "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn a_program_cannot_erase_the_scrollback_but_the_user_can() {
+        let mut s = Screen::new(10, 2, 100);
+        s.feed(b"a\r\nb\r\nc\r\nd");
+        assert!(s.history_len() > 0);
+        let kept = s.history_len();
+        s.feed(b"\x1b[3J");
+        assert!(s.history_len() >= kept);
+        s.clear_history();
+        assert_eq!(s.history_len(), 0);
+    }
 }

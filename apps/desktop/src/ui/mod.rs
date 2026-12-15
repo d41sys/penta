@@ -175,7 +175,7 @@ pub use options::option_list;
 pub use part::part;
 pub use popover::{Column, popover_panel, table_settings};
 pub use scroll::{FadeScroll, Surface, fades_over, overflows_y, track, wheel};
-pub use split::{Axis, Split, SplitState, Splits, split};
+pub use split::{Axis, DIVIDER, Split, SplitState, Splits, split};
 pub use tabs::subtab_bar;
 pub use tokens::{Parts, Tokens, color, space};
 pub use wells::{

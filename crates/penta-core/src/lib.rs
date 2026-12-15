@@ -13,6 +13,7 @@ pub mod events;
 pub mod export;
 pub mod fingerprint;
 pub mod forensics;
+mod git_marks;
 pub mod graph;
 pub mod grc;
 pub mod har;

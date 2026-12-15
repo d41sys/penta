@@ -186,8 +186,8 @@ fn scopes(app: &App, pane: Pane) -> &'static [&'static str] {
         Pane::Comparer => &["A", "B"],
         Pane::Intercept if app.intercept.tab == intercept::Tab::Queue => &["Message"],
         Pane::Decoder => &["Input"],
-        // Engagement notes, workspace files, playbook skills; not the Knowledge Base.
-        Pane::Notes if section(app, pane) != 2 => &["Note"],
+        // Playbook skills; not the Knowledge Base.
+        Pane::Notes if section(app, pane) != 0 => &["Note"],
         Pane::Intruder => match app.intruder.tab {
             intruder::Tab::Positions => &["Template"],
             intruder::Tab::Results => &["Request", "Response"],
@@ -278,7 +278,7 @@ fn target(app: &App, pane: Pane, scope: usize) -> Option<Target<'_>> {
             shown(b, Some(reveal))
         }),
         // The transcript's lines have no keys and it scrolls by itself: nothing to reveal.
-        Pane::Terminal => terminal::find_output(app).map(|b| shown(b, None)),
+        Pane::Terminal => terminal::find_output(app).map(|b| shown(b, Some(terminal::reveal_row))),
         _ => None,
     }
 }

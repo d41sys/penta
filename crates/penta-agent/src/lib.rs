@@ -15,6 +15,7 @@ pub mod mentor;
 pub mod planner;
 pub mod pool;
 pub mod side_question;
+pub mod skill_packages;
 pub mod skills;
 pub mod tabletop;
 pub mod vault;
@@ -34,13 +35,14 @@ pub use autonomous::{
     AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
     CANONICAL_COVERAGE_OUTCOMES, ContextDocument, CoverageOutcome, DEFAULT_REMOTE_MCP_TIMEOUT_SECS,
-    FINISH_GOAL_TOOL, HttpLlmBackend, LlmBackend, LlmTurnResponse, MAX_REMOTE_MCP_ARGS_BYTES,
-    MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS, RemoteMcpEndpointConfig, RemoteMcpError,
-    RemoteMcpInvocationResult, RemoteMcpRegistry, RemoteMcpToolPin, ReplayLlmBackend, StopReason,
-    TokenUsage, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
-    compute_remote_mcp_tool_pin_sha256, frame_untrusted_mcp_output, qualified_remote_mcp_tool_name,
-    run_autonomous_loop, run_autonomous_loop_with_options, run_autonomous_loop_with_vault,
-    tool_reaches_target,
+    FINISH_GOAL_TOOL, HttpLlmBackend, LlmBackend, LlmTurnResponse, MAX_COMPLETION_TOKENS,
+    MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
+    RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
+    RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
+    ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
+    compute_remote_mcp_tool_pin_sha256, estimate_request_tokens, frame_untrusted_mcp_output,
+    preview_request, qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
+    run_autonomous_loop_with_options, run_autonomous_loop_with_vault, tool_reaches_target,
 };
 pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
@@ -60,7 +62,7 @@ pub use lesson_gate::{
     PromotionVerifier, StagedLesson, compute_lesson_receipt_blake3, promote_staged_lesson,
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
-pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, TaskTier};
+pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, ReasoningEffort, TaskTier};
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
 pub use planner::{AssessmentReport, run_two_phase_assessment};
 pub use pool::{
@@ -70,6 +72,10 @@ pub use pool::{
 pub use side_question::{
     PooledSideQuestionResponse, SideQuestionExchange, SideQuestionResponse, answer_side_question,
     answer_side_question_with_pool, build_side_question_snapshot,
+};
+pub use skill_packages::{
+    ImportedSkillPackage, PackageStatus, SkillPackage, import_skill_package, list_skill_packages,
+    remove_skill_package, set_skill_package_enabled,
 };
 pub use skills::{
     InstalledSkillFolder, PlaybookSkill, install_skill_folder, is_builtin_skill_id,

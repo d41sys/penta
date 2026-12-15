@@ -101,7 +101,9 @@ fn frame(look: &Look, name_w: f32, height: Height, name: El<App>, value: El<App>
         Height::Fixed => row().h(look.row_h),
         Height::Wrapped | Height::Grown => row().min_h(look.row_h),
     };
+    // No shrink: a list squeezes its rows to the heights it last measured.
     base.w_full()
+        .shrink(0.0)
         .align(if height == Height::Wrapped {
             Align::Start
         } else {

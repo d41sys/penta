@@ -397,6 +397,16 @@ impl Tab {
         out
     }
 
+    /// What the tab strip calls the tab: the open file's or note's name for a File or Note
+    /// pane, else [`Tab::title`].
+    pub fn title_in(&self, app: &crate::App) -> String {
+        match self.focus {
+            Pane::File => crate::panes::files::tab_title(app),
+            Pane::Note => crate::panes::note::tab_title(app),
+            _ => self.title(),
+        }
+    }
+
     /// The focused pane's tool: its group's title (Proxy, Target) or its own, never the title
     /// of a sub-tab of the group, whatever else the tab holds.
     pub fn title(&self) -> String {
@@ -445,6 +455,8 @@ pub struct State {
     saved_layout: String,
     /// A write of the layout is running, and the newest layout that waits for it.
     saving: bool,
+    /// The files panel's width when its divider was taken hold of.
+    files_drag_w: f32,
     pending_layout: Option<String>,
     pub appearance: Appearance,
     pub notes: Vec<Note>,

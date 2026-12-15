@@ -1,0 +1,73 @@
+# Files panel and File tab: toggle, filter, preview, open, edit, save, reopen.
+size 1280 800
+a11y on
+settle
+
+# The panel shows and hides with its shortcut
+key b cmd
+tick 200
+settle
+expect files-panel w > 100
+key b cmd
+tick 200
+settle
+expect-missing files-panel
+key b cmd
+tick 200
+settle
+expect files-panel w > 100
+
+# A new file opens in a File tab, read-only until Edit is on
+press files-options
+tick 100
+press files-new
+tick 100
+focus files-new-name:input
+type field-notes.md
+press files-new-dialog-primary
+tick 500
+settle
+expect files-row-field-notes.md w > 0
+expect files-pane w > 100
+expect files-doc w > 100
+expect files-edit w > 0
+
+# Edit and save
+press files-edit
+tick 100
+focus files-code:input
+type saved from the files tab
+press files-save
+tick 500
+settle
+
+# The filter keeps the matching names only
+focus files-filter:input
+type field-notes
+tick 200
+settle
+expect files-row-field-notes.md w > 0
+key a cmd
+type no-such-file-zz
+tick 200
+settle
+expect-missing files-row-field-notes.md
+key a cmd
+key Backspace
+tick 200
+settle
+
+# A click previews, Open in a tab reads the saved text again
+press files-close
+tick 200
+press files-row-field-notes.md
+tick 300
+settle
+expect files-preview w > 100
+expect files-preview-text-t0 text contains saved from the files tab
+press files-preview-open
+tick 500
+settle
+press files-code:copy
+tick 100
+expect-clipboard saved from the files tab

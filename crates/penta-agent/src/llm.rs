@@ -68,6 +68,39 @@ pub enum LlmProviderKind {
     Ollama,
 }
 
+/// How hard a reasoning model is asked to think. Sent as `reasoning_effort` to OpenAI-compatible
+/// and Ollama endpoints; Anthropic's extended thinking is not used, so it is left out there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Puts the effort on a request body for `provider`, where the provider has the field.
+    pub(crate) fn apply(effort: Option<Self>, provider: LlmProviderKind, body: &mut Value) {
+        if let (Some(effort), Some(obj)) = (effort, body.as_object_mut())
+            && matches!(
+                provider,
+                LlmProviderKind::OpenAiCompatible | LlmProviderKind::Ollama
+            )
+        {
+            obj.insert("reasoning_effort".to_string(), json!(effort.as_str()));
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelProfile {
     pub id: String,

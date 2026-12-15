@@ -90,6 +90,11 @@ enum Run {
     Pane(Pane),
     /// Analytics & Logs with its Logger sub-tab chosen.
     Logger,
+    Files,
+    NewNote,
+    RequestNote,
+    FindingNote,
+    WorkspaceNote,
     Tool(Tool),
     /// A row that is already what is open: it only closes the palette.
     Stay,
@@ -231,6 +236,14 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             );
         }
     }
+    // The File and Note panes have no cell in the + menu; the palette opens them.
+    for p in [Pane::File, Pane::Note] {
+        out.push(
+            Entry::new(Scope::Panes, p.id(), p.title(), p.icon(), Run::Pane(p))
+                .category(super::launcher::Category::Workbench)
+                .keywords(pane_keywords(p)),
+        );
+    }
     // A search also reaches a merged tool's sub-tabs, which the list itself folds away.
     if query {
         for p in Pane::ALL {
@@ -295,6 +308,57 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
     } else {
         "Switch to dark theme"
     };
+    out.push(
+        Entry::new(
+            Scope::Commands,
+            "files-toggle",
+            "Show or hide files",
+            Builtin::Folder.icon(),
+            Run::Files,
+        )
+        .keys(keys_of("shell-files-toggle"))
+        .keywords(["files", "tree", "explorer", "sidebar"]),
+    );
+    out.push(
+        Entry::new(
+            Scope::Commands,
+            "note-new",
+            "New note",
+            Builtin::PenLine.icon(),
+            Run::NewNote,
+        )
+        .keywords(["note", "write", "markdown"]),
+    );
+    out.push(
+        Entry::new(
+            Scope::Commands,
+            "note-request",
+            "Note for selected request",
+            Builtin::PenLine.icon(),
+            Run::RequestNote,
+        )
+        .keywords(["note", "request", "history"]),
+    );
+    out.push(
+        Entry::new(
+            Scope::Commands,
+            "note-finding",
+            "Note for selected finding",
+            Builtin::PenLine.icon(),
+            Run::FindingNote,
+        )
+        .keywords(["note", "finding"]),
+    );
+    out.push(
+        Entry::new(
+            Scope::Commands,
+            "note-workspace",
+            "Workspace note",
+            Builtin::PenLine.icon(),
+            Run::WorkspaceNote,
+        )
+        .keywords(["note", "notes", "scratch"]),
+    );
     out.push(
         Entry::new(
             Scope::Commands,
@@ -528,6 +592,21 @@ impl App {
         self.palette.close();
         match run {
             Run::Pane(p) => self.open_pane(act, p),
+            Run::Files => self.toggle_files_panel(act),
+            Run::RequestNote => match self.history.selected() {
+                Some(id) => {
+                    crate::panes::note::open_for(self, act, crate::panes::note::Attach::Request(id))
+                }
+                None => self.toast(weft::kit::Tone::Warning, "Select a request first"),
+            },
+            Run::FindingNote => match self.findings.selected_finding().map(str::to_string) {
+                Some(id) => {
+                    crate::panes::note::open_for(self, act, crate::panes::note::Attach::Finding(id))
+                }
+                None => self.toast(weft::kit::Tone::Warning, "Select a finding first"),
+            },
+            Run::NewNote => crate::panes::note::new_note(self, act),
+            Run::WorkspaceNote => crate::panes::note::open_workspace_note(self, act),
             Run::Logger => {
                 crate::panes::dashboard::show_logger(self);
                 self.open_pane(act, Pane::Dashboard);
@@ -614,10 +693,20 @@ pub(super) fn pane_keywords(p: Pane) -> &'static [&'static str] {
             "posture",
             "static re",
         ],
-        Pane::Agent => &["mentor", "acp", "autonomous", "ai", "approvals"],
+        Pane::Agent => &[
+            "mentor",
+            "acp",
+            "btw",
+            "side question",
+            "autonomous",
+            "ai",
+            "approvals",
+        ],
         Pane::Tools => &["plugins", "mcp", "labs", "guides"],
         Pane::Extensions => &["luau", "yaml", "custom checks"],
-        Pane::Notes => &["docs", "markdown", "files", "playbooks"],
+        Pane::Notes => &["notes", "kb", "docs", "knowledge", "playbooks", "skills"],
+        Pane::File => &["files", "editor", "viewer"],
+        Pane::Note => &["notes", "markdown", "memo"],
         Pane::Terminal => &["pty", "shell", "cli"],
         Pane::CodeReview => &["w13", "w14", "variant", "opengrep", "stride", "atlas"],
         Pane::Bench => &["w20", "eval", "asr", "inspect", "garak", "pyrit", "gate"],
@@ -1188,7 +1277,19 @@ fn bindings() -> Vec<(&'static str, String, &'static str, Action)> {
             Box::new(move |s: &mut App, a: &mut Act| s.move_focused_pane(a, dir)),
         ));
     }
-    let fixed: [(&'static str, &'static str, &'static str, Action); 9] = [
+    let fixed: [(&'static str, &'static str, &'static str, Action); 11] = [
+        (
+            "mod+b",
+            "shell-files-toggle",
+            "Show or hide files",
+            Box::new(|s: &mut App, a: &mut Act| s.toggle_files_panel(a)),
+        ),
+        (
+            "mod+shift+e",
+            "shell-files-filter",
+            "Filter files",
+            Box::new(|s: &mut App, a: &mut Act| s.focus_files_filter(a)),
+        ),
         (
             "mod+,",
             "shell-settings",

@@ -43,175 +43,176 @@ generic #shell @0,0,900,600
    button #shell-settings @860,6,28,28 lb="Settings (⌘,)" tab tip="Settings (⌘,)"
     image @866,12,16,16 deco
  generic #shell-stage @0,40,900,538
-  generic @8,40,884,530
-   tabpanel #shell-tab-panel @8,40,884,530 lb="Proxy"
-    group #shell-island-history @8,40,884,530 lb="Proxy"
-     generic #shell-island-history-bar @9,41,882,40
-      image @25,53,16,16 deco
-      text @49,52,35.76,18 t="Proxy" tip="Proxy"
-      generic @92.76,53,1,16
-      generic #shell-island-history-subtabs @101.76,41,392,40 sc=0,0,0,0 end
-       tablist @101.76,47,392,28 lb="HTTP History sections"
-        tab #shell-island-proxy-tabs:0 @101.76,47,70,28 lb="Intercept"
-         generic @111.27,53,50.99,16
-          text @111.27,53,50.99,16 t="Intercept"
-        tab #shell-island-proxy-tabs:1 @175.76,47,95,28 lb="HTTP History" tab
-         generic @183.77,53,78.98,16
-          text @183.77,53,78.98,16 t="HTTP History"
-        tab #shell-island-proxy-tabs:2 @274.76,47,90,28 lb="WebSockets"
-         generic @284.61,53,70.31,16
-          text @284.61,53,70.31,16 t="WebSockets"
-        tab #shell-island-proxy-tabs:3 @368.76,47,125,28 lb="Match and replace"
-         generic @378.91,53,104.7,16
-          text @378.91,53,104.7,16 t="Match and replace"
-      generic @501.76,61,345.24,0
-      button #history-to-repeater @855,47,28,28 lb="Send to Repeater" dis tip="Send to Repeater"
-       image @862,54,14,14 deco dis
-     generic @9,81,882,1
-     generic #shell-island-history-body @9,82,882,487
-      generic #history-pane @9,82,882,487
-       generic #history-toolbar @9,82,882,48
-        toolbar #history-search-row @9,82,882,48
-         generic @25,90,254,32
-          generic #history-search @25,90,254,32
-           generic #history-search:leading @29,94,24,24
-            image @34,99,14,14 deco
-           generic #history-search:body @55,91,214,30
-            textbox #history-search:input @55,91,214,30 lb="Search traffic text" v="" ph="Search URL, headers and bodies" tab sc=0,0,0,0 end
-         generic @287,106,378.4,0
-         text #history-count @673.4,98,81.6,16 t="6 exchanges"
-         button #history-chip-filter @763,90,32,32 lb="Filter" ck=false tab tip="Filter"
-          image @772,99,14,14 deco
-         button #history-chip-columns @803,90,32,32 lb="Table settings" ck=false tab tip="Table settings"
-          image @812,99,14,14 deco
-         generic @843,90,32,32
-          button #history-search-row-more @843,90,32,32 lb="More" tab tip="More"
-           image @852,99,14,14 deco
-       generic @9,130,882,439
-        grid #history-grid @9,130,882,439 lb="HTTP traffic exchanges" tab sc=0,0,0,0 end ls=7,0,6
-         row #history-grid:head @9,130,882,32 i=0
-          columnheader #history-grid:h:id @9,130,72,32 lb="#"
-           text @25,138,32,16 t="#"
-           image @61,140,12,12 deco
-          columnheader #history-grid:h:tool @81,130,90,32 lb="Tool"
-           text @89,138,74,16 t="Tool"
-          columnheader #history-grid:h:host @171,130,168,32 lb="Host"
-           text @179,138,152,16 t="Host"
-          columnheader #history-grid:h:method @339,130,80,32 lb="Method"
-           text @347,138,64,16 t="Method"
-          columnheader #history-grid:h:url @419,130,212,32 lb="URL"
-           text @427,138,196,16 t="URL"
-          columnheader #history-grid:h:status @631,130,90,32 lb="Status"
-           text @639,138,74,16 t="Status"
-          columnheader #history-grid:h:length @721,130,80,32 lb="Length"
-           text @729,138,64,16 t="Length"
-          columnheader #history-grid:h:duration @801,130,90,32 lb="Duration"
-           text @809,138,74,16 t="Duration"
-          generic @9,161,882,1
-         row #history-grid:r6 @9,162,882,32 i=1
-          cell @9,162,72,32
-           text #history-r6-id @25,170,48,16 t="#6" tip="#6"
-          cell @81,162,90,32
-           text #history-r6-tool @89,170,74,16 t="Proxy" tip="Proxy"
-          cell @171,162,168,32
-           text #history-r6-host @179,170,152,16 t="api.example:8080" tip="api.example:8080"
-          cell @339,162,80,32
-           text #history-r6-method @347,170,64,16 t="DELETE" tip="DELETE"
-          cell @419,162,212,32
-           text #history-r6-url @427,170,196,16 t="http://api.example:8080/v1/sessions/42" tip="http://api.example:8080/v1/sessions/42"
-          cell @631,162,90,32
-           text #history-r6-status @639,170,74,16 t="204" tip="204"
-          cell @721,162,80,32
-           text #history-r6-length @729,170,64,16 t="0" tip="0"
-          cell @801,162,90,32
-           text #history-r6-duration @809,170,74,16 t="12 ms" tip="12 ms"
-         row #history-grid:r5 @9,194,882,32 i=2
-          generic @9,194,882,32
-          cell @9,194,72,32
-           text #history-r5-id @25,202,48,16 t="#5" tip="#5"
-          cell @81,194,90,32
-           text #history-r5-tool @89,202,74,16 t="Proxy" tip="Proxy"
-          cell @171,194,168,32
-           text #history-r5-host @179,202,152,16 t="shop.example:443" tip="shop.example:443"
-          cell @339,194,80,32
-           text #history-r5-method @347,202,64,16 t="GET" tip="GET"
-          cell @419,194,212,32
-           text #history-r5-url @427,202,196,16 t="https://shop.example:443/api/basket/7" tip="https://shop.example:443/api/basket/7"
-          cell @631,194,90,32
-           text #history-r5-status @639,202,74,16 t="500" tip="500"
-          cell @721,194,80,32
-           text #history-r5-length @729,202,64,16 t="24" tip="24"
-          cell @801,194,90,32
-           text #history-r5-duration @809,202,74,16 t="12 ms" tip="12 ms"
-         row #history-grid:r4 @9,226,882,32 i=3
-          cell @9,226,72,32
-           text #history-r4-id @25,234,48,16 t="#4" tip="#4"
-          cell @81,226,90,32
-           text #history-r4-tool @89,234,74,16 t="Proxy" tip="Proxy"
-          cell @171,226,168,32
-           text #history-r4-host @179,234,152,16 t="cdn.example:443" tip="cdn.example:443"
-          cell @339,226,80,32
-           text #history-r4-method @347,234,64,16 t="GET" tip="GET"
-          cell @419,226,212,32
-           text #history-r4-url @427,234,196,16 t="https://cdn.example:443/assets/app.js" tip="https://cdn.example:443/assets/app.js"
-          cell @631,226,90,32
-           text #history-r4-status @639,234,74,16 t="200" tip="200"
-          cell @721,226,80,32
-           text #history-r4-length @729,234,64,16 t="20" tip="20"
-          cell @801,226,90,32
-           text #history-r4-duration @809,234,74,16 t="12 ms" tip="12 ms"
-         row #history-grid:r3 @9,258,882,32 i=4
-          generic @9,258,882,32
-          cell @9,258,72,32
-           text #history-r3-id @25,266,48,16 t="#3" tip="#3"
-          cell @81,258,90,32
-           text #history-r3-tool @89,266,74,16 t="Proxy" tip="Proxy"
-          cell @171,258,168,32
-           text #history-r3-host @179,266,152,16 t="shop.example:443" tip="shop.example:443"
-          cell @339,258,80,32
-           text #history-r3-method @347,266,64,16 t="POST" tip="POST"
-          cell @419,258,212,32
-           text #history-r3-url @427,266,196,16 t="https://shop.example:443/rest/user/login" tip="https://shop.example:443/rest/user/login"
-          cell @631,258,90,32
-           text #history-r3-status @639,266,74,16 t="401" tip="401"
-          cell @721,258,80,32
-           text #history-r3-length @729,266,64,16 t="38" tip="38"
-          cell @801,258,90,32
-           text #history-r3-duration @809,266,74,16 t="12 ms" tip="12 ms"
-         row #history-grid:r2 @9,290,882,32 i=5
-          cell @9,290,72,32
-           text #history-r2-id @25,298,48,16 t="#2" tip="#2"
-          cell @81,290,90,32
-           text #history-r2-tool @89,298,74,16 t="Proxy" tip="Proxy"
-          cell @171,290,168,32
-           text #history-r2-host @179,298,152,16 t="shop.example:443" tip="shop.example:443"
-          cell @339,290,80,32
-           text #history-r2-method @347,298,64,16 t="GET" tip="GET"
-          cell @419,290,212,32
-           text #history-r2-url @427,298,196,16 t="https://shop.example:443/api/products?q=apple" tip="https://shop.example:443/api/products?q=apple"
-          cell @631,290,90,32
-           text #history-r2-status @639,298,74,16 t="200" tip="200"
-          cell @721,290,80,32
-           text #history-r2-length @729,298,64,16 t="35" tip="35"
-          cell @801,290,90,32
-           text #history-r2-duration @809,298,74,16 t="12 ms" tip="12 ms"
-         row #history-grid:r1 @9,322,882,32 i=6
-          cell @9,322,72,32
-           text #history-r1-id @25,330,48,16 t="#1" tip="#1"
-          cell @81,322,90,32
-           text #history-r1-tool @89,330,74,16 t="Proxy" tip="Proxy"
-          cell @171,322,168,32
-           text #history-r1-host @179,330,152,16 t="shop.example:443" tip="shop.example:443"
-          cell @339,322,80,32
-           text #history-r1-method @347,330,64,16 t="GET" tip="GET"
-          cell @419,322,212,32
-           text #history-r1-url @427,330,196,16 t="https://shop.example:443/" tip="https://shop.example:443/"
-          cell @631,322,90,32
-           text #history-r1-status @639,330,74,16 t="200" tip="200"
-          cell @721,322,80,32
-           text #history-r1-length @729,330,64,16 t="32" tip="32"
-          cell @801,322,90,32
-           text #history-r1-duration @809,330,74,16 t="12 ms" tip="12 ms"
+  generic @0,40,900,1
+  generic @0,41,900,537
+   tabpanel #shell-tab-panel @0,41,900,537 lb="Proxy"
+    group #shell-island-history @0,41,900,537 lb="Proxy"
+     generic #shell-island-history-bar @0,41,900,40
+      image @16,53,16,16 deco
+      text @40,52,35.76,18 t="Proxy" tip="Proxy"
+      generic @83.76,53,1,16
+      generic #shell-island-history-subtabs @92.76,41,392,40 sc=0,0,0,0 end
+       tablist @92.76,47,392,28 lb="HTTP History sections"
+        tab #shell-island-proxy-tabs:0 @92.76,47,70,28 lb="Intercept"
+         generic @102.27,53,50.99,16
+          text @102.27,53,50.99,16 t="Intercept"
+        tab #shell-island-proxy-tabs:1 @166.76,47,95,28 lb="HTTP History" tab
+         generic @174.77,53,78.98,16
+          text @174.77,53,78.98,16 t="HTTP History"
+        tab #shell-island-proxy-tabs:2 @265.76,47,90,28 lb="WebSockets"
+         generic @275.61,53,70.31,16
+          text @275.61,53,70.31,16 t="WebSockets"
+        tab #shell-island-proxy-tabs:3 @359.76,47,125,28 lb="Match and replace"
+         generic @369.91,53,104.7,16
+          text @369.91,53,104.7,16 t="Match and replace"
+      generic @492.76,61,363.24,0
+      button #history-to-repeater @864,47,28,28 lb="Send to Repeater" dis tip="Send to Repeater"
+       image @871,54,14,14 deco dis
+     generic @0,81,900,1
+     generic #shell-island-history-body @0,82,900,496
+      generic #history-pane @0,82,900,496
+       generic #history-toolbar @0,82,900,48
+        toolbar #history-search-row @0,82,900,48
+         generic @16,90,254,32
+          generic #history-search @16,90,254,32
+           generic #history-search:leading @20,94,24,24
+            image @25,99,14,14 deco
+           generic #history-search:body @46,91,214,30
+            textbox #history-search:input @46,91,214,30 lb="Search traffic text" v="" ph="Search URL, headers and bodies" tab sc=0,0,0,0 end
+         generic @278,106,396.4,0
+         text #history-count @682.4,98,81.6,16 t="6 exchanges"
+         button #history-chip-filter @772,90,32,32 lb="Filter" ck=false tab tip="Filter"
+          image @781,99,14,14 deco
+         button #history-chip-columns @812,90,32,32 lb="Table settings" ck=false tab tip="Table settings"
+          image @821,99,14,14 deco
+         generic @852,90,32,32
+          button #history-search-row-more @852,90,32,32 lb="More" tab tip="More"
+           image @861,99,14,14 deco
+       generic @0,130,900,448
+        grid #history-grid @0,130,900,448 lb="HTTP traffic exchanges" tab sc=0,0,0,0 end ls=7,0,6
+         row #history-grid:head @0,130,900,32 i=0
+          columnheader #history-grid:h:id @0,130,72,32 lb="#"
+           text @16,138,32,16 t="#"
+           image @52,140,12,12 deco
+          columnheader #history-grid:h:tool @72,130,90,32 lb="Tool"
+           text @80,138,74,16 t="Tool"
+          columnheader #history-grid:h:host @162,130,168,32 lb="Host"
+           text @170,138,152,16 t="Host"
+          columnheader #history-grid:h:method @330,130,80,32 lb="Method"
+           text @338,138,64,16 t="Method"
+          columnheader #history-grid:h:url @410,130,230,32 lb="URL"
+           text @418,138,214,16 t="URL"
+          columnheader #history-grid:h:status @640,130,90,32 lb="Status"
+           text @648,138,74,16 t="Status"
+          columnheader #history-grid:h:length @730,130,80,32 lb="Length"
+           text @738,138,64,16 t="Length"
+          columnheader #history-grid:h:duration @810,130,90,32 lb="Duration"
+           text @818,138,74,16 t="Duration"
+          generic @0,161,900,1
+         row #history-grid:r6 @0,162,900,32 i=1
+          cell @0,162,72,32
+           text #history-r6-id @16,170,48,16 t="#6" tip="#6"
+          cell @72,162,90,32
+           text #history-r6-tool @80,170,74,16 t="Proxy" tip="Proxy"
+          cell @162,162,168,32
+           text #history-r6-host @170,170,152,16 t="api.example:8080" tip="api.example:8080"
+          cell @330,162,80,32
+           text #history-r6-method @338,170,64,16 t="DELETE" tip="DELETE"
+          cell @410,162,230,32
+           text #history-r6-url @418,170,214,16 t="http://api.example:8080/v1/sessions/42" tip="http://api.example:8080/v1/sessions/42"
+          cell @640,162,90,32
+           text #history-r6-status @648,170,74,16 t="204" tip="204"
+          cell @730,162,80,32
+           text #history-r6-length @738,170,64,16 t="0" tip="0"
+          cell @810,162,90,32
+           text #history-r6-duration @818,170,74,16 t="12 ms" tip="12 ms"
+         row #history-grid:r5 @0,194,900,32 i=2
+          generic @0,194,900,32
+          cell @0,194,72,32
+           text #history-r5-id @16,202,48,16 t="#5" tip="#5"
+          cell @72,194,90,32
+           text #history-r5-tool @80,202,74,16 t="Proxy" tip="Proxy"
+          cell @162,194,168,32
+           text #history-r5-host @170,202,152,16 t="shop.example:443" tip="shop.example:443"
+          cell @330,194,80,32
+           text #history-r5-method @338,202,64,16 t="GET" tip="GET"
+          cell @410,194,230,32
+           text #history-r5-url @418,202,214,16 t="https://shop.example:443/api/basket/7" tip="https://shop.example:443/api/basket/7"
+          cell @640,194,90,32
+           text #history-r5-status @648,202,74,16 t="500" tip="500"
+          cell @730,194,80,32
+           text #history-r5-length @738,202,64,16 t="24" tip="24"
+          cell @810,194,90,32
+           text #history-r5-duration @818,202,74,16 t="12 ms" tip="12 ms"
+         row #history-grid:r4 @0,226,900,32 i=3
+          cell @0,226,72,32
+           text #history-r4-id @16,234,48,16 t="#4" tip="#4"
+          cell @72,226,90,32
+           text #history-r4-tool @80,234,74,16 t="Proxy" tip="Proxy"
+          cell @162,226,168,32
+           text #history-r4-host @170,234,152,16 t="cdn.example:443" tip="cdn.example:443"
+          cell @330,226,80,32
+           text #history-r4-method @338,234,64,16 t="GET" tip="GET"
+          cell @410,226,230,32
+           text #history-r4-url @418,234,214,16 t="https://cdn.example:443/assets/app.js" tip="https://cdn.example:443/assets/app.js"
+          cell @640,226,90,32
+           text #history-r4-status @648,234,74,16 t="200" tip="200"
+          cell @730,226,80,32
+           text #history-r4-length @738,234,64,16 t="20" tip="20"
+          cell @810,226,90,32
+           text #history-r4-duration @818,234,74,16 t="12 ms" tip="12 ms"
+         row #history-grid:r3 @0,258,900,32 i=4
+          generic @0,258,900,32
+          cell @0,258,72,32
+           text #history-r3-id @16,266,48,16 t="#3" tip="#3"
+          cell @72,258,90,32
+           text #history-r3-tool @80,266,74,16 t="Proxy" tip="Proxy"
+          cell @162,258,168,32
+           text #history-r3-host @170,266,152,16 t="shop.example:443" tip="shop.example:443"
+          cell @330,258,80,32
+           text #history-r3-method @338,266,64,16 t="POST" tip="POST"
+          cell @410,258,230,32
+           text #history-r3-url @418,266,214,16 t="https://shop.example:443/rest/user/login" tip="https://shop.example:443/rest/user/login"
+          cell @640,258,90,32
+           text #history-r3-status @648,266,74,16 t="401" tip="401"
+          cell @730,258,80,32
+           text #history-r3-length @738,266,64,16 t="38" tip="38"
+          cell @810,258,90,32
+           text #history-r3-duration @818,266,74,16 t="12 ms" tip="12 ms"
+         row #history-grid:r2 @0,290,900,32 i=5
+          cell @0,290,72,32
+           text #history-r2-id @16,298,48,16 t="#2" tip="#2"
+          cell @72,290,90,32
+           text #history-r2-tool @80,298,74,16 t="Proxy" tip="Proxy"
+          cell @162,290,168,32
+           text #history-r2-host @170,298,152,16 t="shop.example:443" tip="shop.example:443"
+          cell @330,290,80,32
+           text #history-r2-method @338,298,64,16 t="GET" tip="GET"
+          cell @410,290,230,32
+           text #history-r2-url @418,298,214,16 t="https://shop.example:443/api/products?q=apple" tip="https://shop.example:443/api/products?q=apple"
+          cell @640,290,90,32
+           text #history-r2-status @648,298,74,16 t="200" tip="200"
+          cell @730,290,80,32
+           text #history-r2-length @738,298,64,16 t="35" tip="35"
+          cell @810,290,90,32
+           text #history-r2-duration @818,298,74,16 t="12 ms" tip="12 ms"
+         row #history-grid:r1 @0,322,900,32 i=6
+          cell @0,322,72,32
+           text #history-r1-id @16,330,48,16 t="#1" tip="#1"
+          cell @72,322,90,32
+           text #history-r1-tool @80,330,74,16 t="Proxy" tip="Proxy"
+          cell @162,322,168,32
+           text #history-r1-host @170,330,152,16 t="shop.example:443" tip="shop.example:443"
+          cell @330,322,80,32
+           text #history-r1-method @338,330,64,16 t="GET" tip="GET"
+          cell @410,322,230,32
+           text #history-r1-url @418,330,214,16 t="https://shop.example:443/" tip="https://shop.example:443/"
+          cell @640,322,90,32
+           text #history-r1-status @648,330,74,16 t="200" tip="200"
+          cell @730,322,80,32
+           text #history-r1-length @738,330,64,16 t="32" tip="32"
+          cell @810,322,90,32
+           text #history-r1-duration @818,330,74,16 t="12 ms" tip="12 ms"
  status #shell-footer @0,578,900,22 lb="Status bar"
   generic #shell-footer-path @16,582,90.05,14
    image @16,582,14,14 deco
@@ -284,7 +285,7 @@ generic #shell @0,0,900,600
      generic @371.2,54,452.8,0
      button #settings-close @832,40,28,28 lb="Close settings" tab tip="Close settings"
       image @839,47,14,14 deco
-    generic #settings-scroll @244,84,632,428 sc=0,0,0,333
+    generic #settings-scroll @244,84,632,428 sc=0,0,0,330
      generic #settings-scroll-fades @244,84,0,0
       generic #settings-scroll-fade-bottom @244,490,0,0
        image @244,490.5,632,0 deco trim_end=1 trim_start=0
@@ -309,89 +310,95 @@ generic #shell @0,0,900,600
        image @244,509.5,632,0 deco trim_end=1 trim_start=0
        image @244,510.5,632,0 deco trim_end=1 trim_start=0
        image @244,511.5,632,0 deco trim_end=1 trim_start=0
-     generic #settings-scope @260,84,600,745
-      generic #settings-scope-0 @260,84,600,316
+     generic #settings-scope @260,84,600,742
+      generic #settings-scope-0 @260,84,600,315
        generic @260,84,600,20
         text @260,84,600,20 t="Hosts"
-       generic #settings-scope-0-group @260,112,600,288
-        generic #settings-scope-0-rows @277,113,566,286
-         generic #settings-scope-lock @277,113,566,76
-          generic @277,125,494.24,52
-           text @277,125,110.31,18 t="Passive-only lock"
-           text @277,145,474.38,32 t="penta.yaml locks this workspace to passive actions. Saving here keeps the lock. The lock checks the commands as written, not the files they run."
-          generic @787.24,141,55.76,20
-           generic @787.24,141,55.76,20
-            text @796.24,144.5,37.76,13 t="Locked"
-         generic @277,189,566,1
-         generic #settings-row-allow @277,190,566,104
-          generic @277,202,566,36
-           text @277,202,88.22,18 t="Allowed hosts"
-           text @277,222,418.35,16 t="Comma-separated hosts, ports, or wildcards authorized for active testing."
-          generic @277,250,566,32
-           generic #settings-scope-allow @277,250,566,32
-            textbox #settings-scope-allow:input @287,251,546,30 lb="Allowed hosts" v="api.example, new.example" ph="127.0.0.1:3000, *.target.local" sel=[24,24] caret=24 tab sc=0,0,0,0 end
-         generic @277,294,566,1
-         generic #settings-row-deny @277,295,566,104
-          generic @277,307,566,36
-           text @277,307,82.52,18 t="Denied hosts"
-           text @277,327,379.18,16 t="Never contacted, even from your browser. Overrides allowlist rules."
-          generic @277,355,566,32
-           generic #settings-scope-deny @277,355,566,32
-            textbox #settings-scope-deny:input @287,356,546,30 lb="Denied hosts" v="ads.example, tracker.example, cdn.example" ph="prod.example.com, billing.target.local" sel=[41,41] caret=41 tab sc=0,0,0,0 end
-      generic #settings-scope-1 @260,424,600,167
-       generic @260,424,600,20
-        text @260,424,600,20 t="Requests"
-       generic #settings-scope-1-group @260,452,600,139
-        generic #settings-scope-1-rows @277,453,566,137
-         generic #settings-row-loopback @277,453,566,60
-          generic @277,465,514,36
-           text @277,465,137.53,18 t="Allow loopback target"
-           text @277,485,448.44,16 t="Permit automated tools to reach 127.0.0.1 for local targets and the Practice Lab."
-          generic @807,473,36,20
-           switch #settings-scope-loopback @807,473,36,20 lb="Allow loopback target" ck tab
-            generic @807,473,36,20
-             generic #settings-scope-loopback:pre @810,483,16,0
-             generic #settings-scope-loopback:knob @826,476,14,14
-             generic #settings-scope-loopback:post @840,483,0,0
-         generic @277,513,566,1
-         generic #settings-row-record @277,514,566,76
-          generic @277,526,514,52
-           text @277,526,173.84,18 t="Record out-of-scope traffic"
-           text @277,546,506.99,32 t="Off: once scope is set, the proxy passes out-of-scope traffic through without recording it. On: History records everything; scope still decides what automated tools may touch."
-          generic @807,542,36,20
-           switch #settings-record-out-of-scope @807,542,36,20 lb="Record out-of-scope traffic" ck tab
-            generic @807,542,36,20
-             generic #settings-record-out-of-scope:pre @810,552,16,0
-             generic #settings-record-out-of-scope:knob @826,545,14,14
-             generic #settings-record-out-of-scope:post @840,552,0,0
-      generic #settings-scope-2 @260,615,600,214
-       generic @260,615,600,20
-        text @260,615,600,20 t="Rules"
-       generic #settings-scope-2-group @260,643,600,162
-        generic #settings-scope-2-rows @277,644,566,160
-         generic #settings-row-rules @277,644,566,160
-          generic @277,656,566,36
-           text @277,656,97.4,18 t="Advanced rules"
-           text @277,676,329.81,16 t="Include and exclude rules by protocol, host, port and path."
-          generic @277,704,566,88
-           generic @277,704,566,88
-            generic @277,704,566,48
-             generic #settings-scope-rule-0 @277,704,566,20
-              generic @277,704,72,20
-               generic @283.55,704,58.9,20
-                text @292.55,707.5,40.9,13 t="Exclude"
-              text @361,706,424.6,16 t="shop.example/admin" tip="shop.example/admin"
-              text @797.6,706,45.4,16 t="Enabled"
-             generic #settings-scope-rule-1 @277,732,566,20
-              generic @277,732,72,20
-               generic @284.9,732,56.21,20
-                text @293.9,735.5,38.21,13 t="Include"
-              text @361,734,420.78,16 t="https://*.lab.example:8443" tip="https://*.lab.example:8443"
-              text @793.78,734,49.22,16 t="Disabled"
-            button #settings-scope-rules-open @277,760,566,32 lb="Edit rules in Scope" tab
-             text @503.68,768,112.64,16 t="Edit rules in Scope"
-       generic #settings-scope-2-notes @260,813,600,16
-        text @276,813,568,16 t="Saving here keeps the rules. Edit them in the Scope pane."
+       generic @260,112,600,287
+        generic @260,112,600,1
+        generic #settings-scope-0-group @260,113,600,286
+         generic #settings-scope-0-rows @276,113,568,286
+          generic #settings-scope-lock @276,113,568,76
+           generic @276,125,496.24,52
+            text @276,125,110.31,18 t="Passive-only lock"
+            text @276,145,474.38,32 t="penta.yaml locks this workspace to passive actions. Saving here keeps the lock. The lock checks the commands as written, not the files they run."
+           generic @788.24,141,55.76,20
+            generic @788.24,141,55.76,20
+             text @797.24,144.5,37.76,13 t="Locked"
+          generic @276,189,568,1
+          generic #settings-row-allow @276,190,568,104
+           generic @276,202,568,36
+            text @276,202,88.22,18 t="Allowed hosts"
+            text @276,222,418.35,16 t="Comma-separated hosts, ports, or wildcards authorized for active testing."
+           generic @276,250,568,32
+            generic #settings-scope-allow @276,250,568,32
+             textbox #settings-scope-allow:input @286,251,548,30 lb="Allowed hosts" v="api.example, new.example" ph="127.0.0.1:3000, *.target.local" sel=[24,24] caret=24 tab sc=0,0,0,0 end
+          generic @276,294,568,1
+          generic #settings-row-deny @276,295,568,104
+           generic @276,307,568,36
+            text @276,307,82.52,18 t="Denied hosts"
+            text @276,327,379.18,16 t="Never contacted, even from your browser. Overrides allowlist rules."
+           generic @276,355,568,32
+            generic #settings-scope-deny @276,355,568,32
+             textbox #settings-scope-deny:input @286,356,548,30 lb="Denied hosts" v="ads.example, tracker.example, cdn.example" ph="prod.example.com, billing.target.local" sel=[41,41] caret=41 tab sc=0,0,0,0 end
+      generic #settings-scope-1 @260,423,600,166
+       generic @260,423,600,20
+        text @260,423,600,20 t="Requests"
+       generic @260,451,600,138
+        generic @260,451,600,1
+        generic #settings-scope-1-group @260,452,600,137
+         generic #settings-scope-1-rows @276,452,568,137
+          generic #settings-row-loopback @276,452,568,60
+           generic @276,464,516,36
+            text @276,464,137.53,18 t="Allow loopback target"
+            text @276,484,448.44,16 t="Permit automated tools to reach 127.0.0.1 for local targets and the Practice Lab."
+           generic @808,472,36,20
+            switch #settings-scope-loopback @808,472,36,20 lb="Allow loopback target" ck tab
+             generic @808,472,36,20
+              generic #settings-scope-loopback:pre @811,482,16,0
+              generic #settings-scope-loopback:knob @827,475,14,14
+              generic #settings-scope-loopback:post @841,482,0,0
+          generic @276,512,568,1
+          generic #settings-row-record @276,513,568,76
+           generic @276,525,516,52
+            text @276,525,173.84,18 t="Record out-of-scope traffic"
+            text @276,545,506.99,32 t="Off: once scope is set, the proxy passes out-of-scope traffic through without recording it. On: History records everything; scope still decides what automated tools may touch."
+           generic @808,541,36,20
+            switch #settings-record-out-of-scope @808,541,36,20 lb="Record out-of-scope traffic" ck tab
+             generic @808,541,36,20
+              generic #settings-record-out-of-scope:pre @811,551,16,0
+              generic #settings-record-out-of-scope:knob @827,544,14,14
+              generic #settings-record-out-of-scope:post @841,551,0,0
+      generic #settings-scope-2 @260,613,600,213
+       generic @260,613,600,20
+        text @260,613,600,20 t="Rules"
+       generic @260,641,600,161
+        generic @260,641,600,1
+        generic #settings-scope-2-group @260,642,600,160
+         generic #settings-scope-2-rows @276,642,568,160
+          generic #settings-row-rules @276,642,568,160
+           generic @276,654,568,36
+            text @276,654,97.4,18 t="Advanced rules"
+            text @276,674,329.81,16 t="Include and exclude rules by protocol, host, port and path."
+           generic @276,702,568,88
+            generic @276,702,568,88
+             generic @276,702,568,48
+              generic #settings-scope-rule-0 @276,702,568,20
+               generic @276,702,72,20
+                generic @282.55,702,58.9,20
+                 text @291.55,705.5,40.9,13 t="Exclude"
+               text @360,704,426.6,16 t="shop.example/admin" tip="shop.example/admin"
+               text @798.6,704,45.4,16 t="Enabled"
+              generic #settings-scope-rule-1 @276,730,568,20
+               generic @276,730,72,20
+                generic @283.9,730,56.21,20
+                 text @292.9,733.5,38.21,13 t="Include"
+               text @360,732,422.78,16 t="https://*.lab.example:8443" tip="https://*.lab.example:8443"
+               text @794.78,732,49.22,16 t="Disabled"
+             button #settings-scope-rules-open @276,758,568,32 lb="Edit rules in Scope" tab
+              text @503.68,766,112.64,16 t="Edit rules in Scope"
+       generic #settings-scope-2-notes @260,810,600,16
+        text @276,810,568,16 t="Saving here keeps the rules. Edit them in the Scope pane."
     generic #settings-actions @244,512,632,64
      generic @260,536,164.94,16
       image @260,536,16,16 deco

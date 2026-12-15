@@ -453,7 +453,9 @@ fn the_keys_of_history_keep_the_chosen_row_in_sight_under_the_header() {
     let first = b.rt.state().history.rows[0].data.record.id;
     b.press(&format!("history-grid:r{first}"));
     let grid = b.rt.rect_of("history-grid").unwrap();
-    let head = 32.0;
+    // The header is a row of the table: the page is the rows its view shows under it, less one.
+    let row_h = b.rt.rect_of(&format!("history-grid:r{first}")).unwrap().h;
+    let head = row_h;
     let chosen = |b: &Bench| {
         format!(
             "history-grid:r{}",
@@ -481,7 +483,7 @@ fn the_keys_of_history_keep_the_chosen_row_in_sight_under_the_header() {
     let before = b.rt.state().history.selected().unwrap();
     key(&mut b, "PageDown");
     let after = b.rt.state().history.selected().unwrap();
-    let rows = (grid.h / 28.0) as i64 - 3;
+    let rows = ((grid.h - head) / row_h) as i64 - 1;
     assert!(
         before - after >= rows,
         "a page moved {} rows",
@@ -508,7 +510,11 @@ fn the_keys_of_the_logger_keep_the_chosen_row_in_sight_under_the_header() {
     let second = b.rt.state().logger.rows[1].data.record.id;
     b.press(&format!("dashboard-logger-grid:r{second}"));
     let grid = b.rt.rect_of("dashboard-logger-grid").unwrap();
-    let head = 32.0;
+    let row_h =
+        b.rt.rect_of(&format!("dashboard-logger-grid:r{second}"))
+            .unwrap()
+            .h;
+    let head = row_h;
     let chosen = |b: &Bench| {
         format!(
             "dashboard-logger-grid:r{}",
@@ -535,7 +541,7 @@ fn the_keys_of_the_logger_keep_the_chosen_row_in_sight_under_the_header() {
     let before = b.rt.state().logger.selected().unwrap();
     key(&mut b, "PageDown");
     let after = b.rt.state().logger.selected().unwrap();
-    let rows = (grid.h / 28.0) as i64 - 3;
+    let rows = ((grid.h - head) / row_h) as i64 - 1;
     assert!(
         before - after >= rows,
         "a page moved {} rows",

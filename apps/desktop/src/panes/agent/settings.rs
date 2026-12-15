@@ -123,6 +123,8 @@ pub(crate) struct AgentSettingsView {
 /// The default LLM provider resolved with its API key for autonomous runs and `/btw`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LlmConfigPayload {
+    pub id: String,
+    pub name: String,
     pub provider: LlmKind,
     pub base_url: String,
     pub model: String,
@@ -461,7 +463,7 @@ fn merge_secrets(
     secrets
 }
 
-fn save_settings_in(
+pub(super) fn save_settings_in(
     dir: &Path,
     store: &WorkspaceStore,
     settings: AgentSettings,
@@ -493,18 +495,27 @@ pub(crate) fn save_settings(
     save_settings_in(&config_dir(host), &host.store, settings, secret_updates)
 }
 
-/// Resolve the default LLM provider and its secret API key.
-pub(crate) fn default_llm_config(host: &Host) -> Result<Option<LlmConfigPayload>, String> {
+/// Resolve the provider `id` (the default one for `None`) and its secret API key.
+pub(crate) fn llm_config(
+    host: &Host,
+    id: Option<&str>,
+) -> Result<Option<LlmConfigPayload>, String> {
     let dir = config_dir(host);
     let _files = lock_settings_files();
     let settings = load_settings_locked(&dir, &host.store)?;
-    let Some(provider) = settings.default_llm() else {
+    let provider = match id {
+        Some(id) => settings.providers.iter().find(|p| p.id == id),
+        None => settings.default_llm(),
+    };
+    let Some(provider) = provider else {
         return Ok(None);
     };
     let api_key = load_secrets_in(&dir)?
         .remove(&provider_key_slot(&provider.id))
         .unwrap_or_default();
     Ok(Some(LlmConfigPayload {
+        id: provider.id.clone(),
+        name: provider.name.clone(),
         provider: provider.kind,
         base_url: provider.base_url.clone(),
         model: provider.model.clone(),

@@ -945,20 +945,9 @@ fn log_view(cx: &Cx, detail: Option<&ScanTaskDetail>) -> El<App> {
         .collect::<Vec<_>>()
         .join("\n");
     let version = ui::text_version(&text);
-    let tk = Tokens::of(cx.theme());
-    col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .pad_edges(weft::Edges {
-            top: 0.0,
-            right: tk.inset,
-            bottom: tk.inset,
-            left: tk.inset,
-        })
-        .child(ui::part::well(
-            cx.theme(),
-            "scans-log-well",
-            [ui::code_view("scans-live-log", text, version).build(cx)],
-        ))
+    ui::part::well(
+        cx.theme(),
+        "scans-log-well",
+        [ui::code_view("scans-live-log", text, version).build(cx)],
+    )
 }

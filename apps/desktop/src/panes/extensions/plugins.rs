@@ -2606,7 +2606,7 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
                 | OutputFormat::Csv
                 | OutputFormat::Sarif
         ))
-        .on_press(move |app: &mut App, act| crate::panes::notes::open_file(app, act, &rel))
+        .on_press(move |app: &mut App, act| crate::panes::files::open_file(app, act, &rel))
         .build(cx);
         facts.push(form::row(
             cx,

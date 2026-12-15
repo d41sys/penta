@@ -5,11 +5,11 @@
 //! Two looks ([`Parts`], Settings › Appearance › Parts) come from the theme, so a part needs no
 //! argument for them:
 //!
-//! - **Lines** (the default): one canvas. A part has a tinted title strip; what a part holds in
-//!   an editor, a viewer or a list is a well on the grey fill with the control radius and a
-//!   1 px line; adjacent parts are told apart by a hairline (a split's bar).
-//! - **Surfaces**: each part is a filled, radiused surface. Adjacent parts have a gap between
-//!   them and nothing is outlined.
+//! - **Lines** (the default): one canvas, no cards. A part has a tinted title strip; what a part
+//!   holds in an editor, a viewer or a list is a well: the grey fill, flush with the part, no
+//!   radius, no line; adjacent parts are told apart by a hairline (a split's bar).
+//! - **Surfaces** (bento): each part is a filled, radiused surface and its well a radiused
+//!   inset in it. Adjacent parts have a gap between them and nothing is outlined.
 //!
 //! Every part is keyed `<key>`, its strip `<key>-strip`, its body `<key>-body` and a well in it
 //! `<key>-well`; a split's bar is `<key>:divider` and holds `<key>:rule` in Lines.
@@ -78,8 +78,9 @@ impl Part {
         self
     }
 
-    /// The part's content as a well: grey fill, the control radius and a 1 px line (none in
-    /// Surfaces), held in by the inset. `content` fills it; it clips to the corners.
+    /// The part's content as a well: the grey fill. In Lines it runs edge to edge under the
+    /// strip; in Surfaces it has the control radius and is held in by the inset. `content`
+    /// fills it; it clips to the corners.
     pub fn well(mut self, content: El<App>) -> Self {
         self.body.push(content);
         self.well = true;
@@ -108,8 +109,19 @@ impl Part {
             )),
             None => None,
         };
-        // A well under a strip keeps a gap from it; one at the top of a part, the inset.
+        // A well in Surfaces under a strip keeps a gap from it; one at the top of a part, the
+        // inset. In Lines it is flush.
         let top = if bar.is_some() { tk.gap } else { tk.inset };
+        let held = if tk.parts == Parts::Surfaces {
+            Edges {
+                top,
+                right: tk.inset,
+                bottom: tk.inset,
+                left: tk.inset,
+            }
+        } else {
+            Edges::default()
+        };
         root = root.children(bar);
         let body = if self.well {
             let key = format!("{}-well", self.key);
@@ -117,12 +129,7 @@ impl Part {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .pad_edges(Edges {
-                    top,
-                    right: tk.inset,
-                    bottom: tk.inset,
-                    left: tk.inset,
-                })
+                .pad_edges(held)
                 .child(well(t, &key, self.body))
         } else {
             col().w_full().grow(1.0).min_h(0.0).children(self.body)
@@ -179,21 +186,23 @@ pub fn title_strip(
     bar.child(el().grow(1.0)).children(actions)
 }
 
-/// A well keyed `key` holding `content`: the grey fill, the control radius, a 1 px line in
-/// Lines. The one place a well is framed.
+/// A well keyed `key` holding `content`: the grey fill. Flush in Lines (no radius, no line);
+/// the control radius in Surfaces. The one place a region's well is made; a field or a block
+/// in a page is framed by [`frame`].
 pub fn well(t: &Theme, key: &str, content: impl IntoIterator<Item = El<App>>) -> El<App> {
-    frame(
-        col()
-            .key(key)
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .min_w(0.0)
-            .clip()
-            .children(content),
-        t,
-        None,
-    )
+    let well = col()
+        .key(key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .clip()
+        .fill(color::well(t))
+        .children(content);
+    match Tokens::of(t).parts {
+        Parts::Lines => well,
+        Parts::Surfaces => well.radius(Tokens::of(t).radius.control),
+    }
 }
 
 /// The width of the line a frame draws, which the words inside give up of their inset.
@@ -310,12 +319,25 @@ mod tests {
     }
 
     #[test]
-    fn a_well_has_the_control_radius_in_both_looks_and_a_line_only_in_lines() {
+    fn a_well_is_flush_and_square_in_lines_and_an_inset_radiused_card_in_surfaces() {
         for parts in Parts::ALL {
             let (_dir, mut rt) = window(parts);
             let (radius, border) = drawn(&mut rt, "pb-well");
-            assert!(radius > 0.0, "{parts:?}: a well with square corners");
-            assert_eq!(border, parts == Parts::Lines, "{parts:?}: the 1 px line");
+            assert!(!border, "{parts:?}: a line round a well");
+            let (body, well) = (
+                rt.rect_of("pb-body").unwrap(),
+                rt.rect_of("pb-well").unwrap(),
+            );
+            match parts {
+                Parts::Lines => {
+                    assert_eq!(radius, 0.0, "a card corner in Lines");
+                    assert_eq!((well.x, well.w), (body.x, body.w), "a well inset in Lines");
+                }
+                Parts::Surfaces => {
+                    assert!(radius > 0.0, "square corners in Surfaces");
+                    assert!(well.x > body.x, "no room round a well in Surfaces");
+                }
+            }
         }
     }
 
