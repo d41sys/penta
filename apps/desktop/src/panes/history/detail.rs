@@ -7,15 +7,15 @@ use penta_core::store::TrafficQueryRow;
 use weft::kit::ContextMenuModel;
 use weft::{Cx, El};
 
+use super::Log;
 use super::grid::{format_bytes, format_duration};
 use super::host::HistoryDetail;
 use crate::App;
-use crate::panes::Pane;
 use crate::panes::editor::pair::{Half, Pair, Status, Which};
 
 /// The detail just read becomes the shown one.
-pub fn show(app: &mut App, d: HistoryDetail) {
-    let h = &mut app.history;
+pub fn show(app: &mut App, log: Log, d: HistoryDetail) {
+    let h = log.of_mut(app);
     h.detail_rev = h.detail_rev.wrapping_add(1);
     h.detail = Some(d);
 }
@@ -64,8 +64,8 @@ pub(crate) fn status_of(row: &TrafficQueryRow, request_body: usize, which: Which
     }
 }
 
-fn status(app: &App, which: Which) -> Status {
-    let h = &app.history;
+fn status(app: &App, log: Log, which: Which) -> Status {
+    let h = log.of(app);
     let Some(row) = h.selected_row() else {
         return Status::default();
     };
@@ -74,24 +74,28 @@ fn status(app: &App, which: Which) -> Status {
 }
 
 /// Hide: the pair goes and the row is no longer chosen.
-pub fn hide(app: &mut App, act: &mut weft::Act) {
-    app.history.grid.clear();
-    super::actions::on_selection(app, act, true);
+pub fn hide(app: &mut App, act: &mut weft::Act, log: Log) {
+    log.of_mut(app).grid.clear();
+    super::actions::on_selection(app, act, log, true);
 }
 
 /// The pair of the selected exchange, `width` wide.
-pub fn pair(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let h = &app.history;
+pub fn pair(app: &App, cx: &Cx, width: f32, log: Log) -> El<App> {
+    let h = log.of(app);
     let shown = h.detail.as_ref().filter(|_| h.selected().is_some());
     let id = shown.map(|d| d.detail.record.id);
     let half = |which: Which| {
         let (words, model, get): (_, _, fn(&mut App) -> &mut ContextMenuModel) = match which {
-            Which::Request => ("Reading the request…", &h.request_menu, |s| {
-                &mut s.history.request_menu
-            }),
-            Which::Response => ("Reading the response…", &h.response_menu, |s| {
-                &mut s.history.response_menu
-            }),
+            Which::Request => (
+                "Reading the request…",
+                &h.request_menu,
+                log.request_menu_get(),
+            ),
+            Which::Response => (
+                "Reading the response…",
+                &h.response_menu,
+                log.response_menu_get(),
+            ),
         };
         let words = match (which, shown) {
             (Which::Response, Some(_)) => "This exchange has no response.",
@@ -101,22 +105,22 @@ pub fn pair(app: &App, cx: &Cx, width: f32) -> El<App> {
             Some(d) => Half::read(&d.view, which, h.detail_rev, words),
             None => Half::empty(words),
         }
-        .status(status(app, which))
+        .status(status(app, log, which))
         .marks(crate::shell::find::marks(
             app,
-            Pane::History,
+            log.pane(),
             usize::from(which == Which::Response),
         ));
         // The message's menu is built only while it is open.
         match id.filter(|_| model.is_open()) {
-            Some(id) => half.menu(model, get, super::actions::menu(app, cx, id)),
+            Some(id) => half.menu(model, get, super::actions::menu(app, cx, log, id)),
             None if shown.is_some() => half.menu(model, get, Vec::new()),
             None => half,
         }
     };
-    Pair::new("history", &h.pair, |s| &mut s.history.pair)
+    Pair::new(log.prefix(), &h.pair, log.pair_get())
         .width(width)
-        .hide(hide)
+        .hide(move |s, a| hide(s, a, log))
         .request(half(Which::Request))
         .response(half(Which::Response))
         .build(cx)
@@ -124,8 +128,8 @@ pub fn pair(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 /// The shown request or response as find reads it, built when called; `None` while there is
 /// none.
-pub(crate) fn find_text(app: &App, request: bool) -> Option<impl Fn() -> String + '_> {
-    let h = &app.history;
+pub(crate) fn find_text(app: &App, log: Log, request: bool) -> Option<impl Fn() -> String + '_> {
+    let h = log.of(app);
     let d = h.detail.as_ref().filter(|_| h.selected().is_some())?;
     let (side, mode) = if request {
         (&d.view.request, h.pair.request)

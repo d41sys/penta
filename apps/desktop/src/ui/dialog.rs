@@ -26,6 +26,8 @@ pub struct SmallDialog {
     fields: Vec<El<App>>,
     focus: Option<String>,
     primary: Option<(String, Press)>,
+    primary_enabled: bool,
+    danger: bool,
     dismiss: Option<Press>,
 }
 
@@ -39,6 +41,8 @@ pub fn dialog(key: impl Into<String>, title: impl Into<String>) -> SmallDialog {
         fields: Vec::new(),
         focus: None,
         primary: None,
+        primary_enabled: true,
+        danger: false,
         dismiss: None,
     }
 }
@@ -72,6 +76,19 @@ impl SmallDialog {
         self
     }
 
+    /// Whether the primary action can be pressed (true by default): off, it is drawn disabled
+    /// until what the dialog asks for (a parsed cURL, a name) is there.
+    pub fn primary_enabled(mut self, on: bool) -> Self {
+        self.primary_enabled = on;
+        self
+    }
+
+    /// The primary action deletes or clears: it is drawn as a danger button (same key).
+    pub fn danger(mut self, on: bool) -> Self {
+        self.danger = on;
+        self
+    }
+
     /// What Cancel, Escape and a press outside do.
     pub fn on_dismiss(mut self, f: impl Fn(&mut App, &mut Act) + 'static) -> Self {
         self.dismiss = Some(Rc::new(f));
@@ -90,9 +107,15 @@ impl SmallDialog {
                 })
                 .build(cx),
         ];
+        let kind = if self.danger {
+            Kind::Danger
+        } else {
+            Kind::Primary
+        };
         if let Some((label, press)) = self.primary {
             actions.push(
-                button(cx, &format!("{}-primary", self.key), &label, Kind::Primary)
+                button(cx, &format!("{}-primary", self.key), &label, kind)
+                    .disabled(!self.primary_enabled)
                     .on_press(move |s: &mut App, a| press(s, a))
                     .build(cx),
             );

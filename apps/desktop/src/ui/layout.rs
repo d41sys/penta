@@ -17,6 +17,8 @@ use crate::App;
 pub struct Item {
     el: El<App>,
     width: f32,
+    /// Takes the room the other items leave ([`Item::fill`]).
+    grows: bool,
     /// `None`: always shown. Otherwise the lowest number leaves first, into "More".
     fold: Option<(u8, MenuOption<App>)>,
 }
@@ -27,6 +29,18 @@ impl Item {
         Item {
             el,
             width,
+            grows: false,
+            fold: None,
+        }
+    }
+
+    /// A thing that takes the room the others leave (a URL field beside a select and a button),
+    /// at least `min_w` wide. A start cluster with one has no spacer after it.
+    pub fn fill(el: El<App>, min_w: f32) -> Item {
+        Item {
+            el: el.w(0.0).grow(1.0).min_w(min_w),
+            width: min_w,
+            grows: true,
             fold: None,
         }
     }
@@ -291,6 +305,7 @@ impl Toolbar {
             .gap(gap)
             .align(Align::Center)
             .h(tk.control_h + 2.0 * space::SM);
+        let filled = items.iter().any(|(first, i)| *first && i.grows);
         let mut ends = Vec::new();
         for (first, item) in items {
             let el = item.el.shrink(0.0);
@@ -300,7 +315,9 @@ impl Toolbar {
                 ends.push(el);
             }
         }
-        bar = bar.child(el().grow(1.0));
+        if !filled {
+            bar = bar.child(el().grow(1.0));
+        }
         bar = bar.children(ends);
         if !folded.is_empty() || !more.is_empty() {
             let mut entries: Vec<MenuOption<App>> =

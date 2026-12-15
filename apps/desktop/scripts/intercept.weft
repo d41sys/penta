@@ -45,7 +45,7 @@ expect intercept-empty-enable checked = false
 press intercept-rules-open
 tick 100
 settle
-expect intercept-rules-dialog w > 100
+expect intercept-rules-panel w > 100
 expect intercept-requests checked = true
 expect intercept-responses checked = false
 expect intercept-in-scope checked = true
@@ -94,7 +94,7 @@ expect-missing intercept-rule-2
 key Escape
 tick 100
 settle
-expect-missing intercept-rules-dialog
+expect-missing intercept-rules-panel
 
 # The switch in the empty state turns Intercept on.
 press intercept-empty-enable

@@ -1,7 +1,12 @@
 //! Session rules pane: ordered, workspace-persisted session handling rules applied to
 //! Scanner, Intruder, Repeater and Sequencer requests, persisted through
-//! `penta_proxy::session_rules::{load_session_rules, save_session_rules}`. One toolbar row, the
-//! rule table, then the chosen rule's editor.
+//! `penta_proxy::session_rules::{load_session_rules, save_session_rules}`. One toolbar row, then
+//! two parts: the rule list (`rules`) and the chosen rule's editor (`editor`), whose login
+//! macro steps are a list of their own (`steps`) with a panel per step.
+
+mod editor;
+mod rules;
+mod steps;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -12,13 +17,13 @@ use penta_proxy::session_rules::{
     save_session_rules,
 };
 use penta_proxy::{MAX_AUTH_MACRO_STEPS, TokenExtractor};
-use weft::kit::{MenuOption, SwitchSize, Tone};
-use weft::{Act, Align, Builtin, Cx, El, col, el, row, wrap_row};
+use weft::kit::{MenuOption, Tone};
+use weft::{Act, Builtin, Cx, El, col, row};
 
 use crate::App;
 use crate::host::Host;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
+use crate::ui::{self, Item, Kind, Size, Tokens, space};
 
 static NEXT_RULE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -50,11 +55,6 @@ const ALL_ACTION_KINDS: [ActionKind; 4] = [
     ActionKind::LoginMacro,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Open {
-    Extractor(usize, usize),
-}
-
 /// Session Rules pane state.
 pub struct State {
     rules: Vec<SessionRule>,
@@ -63,7 +63,10 @@ pub struct State {
     loaded: bool,
     busy: bool,
     last_error: Option<String>,
-    open: Option<Open>,
+    /// The login step whose panel is open: the action and the step in it.
+    step: Option<(usize, usize)>,
+    /// The step panel's token-source select is open.
+    extractor_open: bool,
     /// The table's search text.
     search: String,
     /// The rule table's share of the body beside (or over) the editor.
@@ -84,7 +87,8 @@ impl Default for State {
             loaded: false,
             busy: false,
             last_error: None,
-            open: None,
+            step: None,
+            extractor_open: false,
             search: String::new(),
             split: ui::SplitState::new(0.4),
             statuses_draft: HashMap::new(),
@@ -94,6 +98,12 @@ impl Default for State {
 }
 
 impl State {
+    /// Closes the step panel (and its select): what its indices pointed at has changed.
+    fn close_step(&mut self) {
+        self.step = None;
+        self.extractor_open = false;
+    }
+
     fn clear_drafts(&mut self) {
         self.statuses_draft.clear();
         self.headers_draft.clear();
@@ -394,11 +404,27 @@ fn reload_rules(app: &mut App) {
                 app.sessions.dirty = false;
                 app.sessions.last_error = None;
                 app.sessions.clear_drafts();
-                app.sessions.open = None;
+                app.sessions.close_step();
             }
             Err(err) => app.sessions.last_error = Some(err),
         }
     });
+}
+
+/// What the store answered to a save of `sent`: the rules in the editor become the saved ones
+/// only while they still are what was sent. Edits made while the save ran stay, and the pane
+/// stays unsaved; says whether the editor now matches the store.
+fn adopt_saved(
+    sent: &[SessionRule],
+    current: &mut Vec<SessionRule>,
+    saved: Vec<SessionRule>,
+) -> bool {
+    if current.as_slice() == sent {
+        *current = saved;
+        true
+    } else {
+        false
+    }
 }
 
 fn save_rules(app: &mut App) {
@@ -412,9 +438,10 @@ fn save_rules(app: &mut App) {
         return;
     }
     let rules = app.sessions.rules.clone();
+    let sent = rules.clone();
     app.sessions.busy = true;
     app.sessions.last_error = None;
-    app.spawn(host.save_session_rules(rules), |app, _, result| {
+    app.spawn(host.save_session_rules(rules), move |app, _, result| {
         app.sessions.busy = false;
         match result {
             Ok(saved) => {
@@ -426,10 +453,11 @@ fn save_rules(app: &mut App) {
                     .filter(|id| saved.iter().any(|r| &r.id == *id))
                     .cloned();
                 app.sessions.selected_id = keep.or_else(|| saved.first().map(|r| r.id.clone()));
-                app.sessions.rules = saved;
-                app.sessions.dirty = false;
+                if adopt_saved(&sent, &mut app.sessions.rules, saved) {
+                    app.sessions.dirty = false;
+                    app.sessions.clear_drafts();
+                }
                 app.sessions.last_error = None;
-                app.sessions.clear_drafts();
                 app.toast(
                     Tone::Success,
                     format!(
@@ -454,18 +482,18 @@ fn add_rule(app: &mut App) {
     app.sessions.selected_id = Some(id);
     app.sessions.dirty = true;
     app.sessions.last_error = None;
-    app.sessions.open = None;
+    app.sessions.close_step();
 }
 
 fn select_rule(app: &mut App, id: String) {
     app.sessions.selected_id = Some(id);
-    app.sessions.open = None;
+    app.sessions.close_step();
 }
 
 fn move_rule(app: &mut App, idx: usize, delta: isize) {
     if move_item(&mut app.sessions.rules, idx, delta).is_some() {
         app.sessions.dirty = true;
-        app.sessions.open = None;
+        app.sessions.close_step();
     }
 }
 
@@ -480,7 +508,7 @@ fn duplicate_rule_at(app: &mut App, idx: usize) {
     app.sessions.selected_id = Some(id);
     app.sessions.dirty = true;
     app.sessions.last_error = None;
-    app.sessions.open = None;
+    app.sessions.close_step();
 }
 
 fn delete_rule_at(app: &mut App, idx: usize) {
@@ -500,7 +528,7 @@ fn delete_rule_at(app: &mut App, idx: usize) {
     app.sessions.dirty = true;
     app.sessions.last_error = None;
     app.sessions.clear_drafts();
-    app.sessions.open = None;
+    app.sessions.close_step();
 }
 
 fn set_rule_enabled(app: &mut App, idx: usize, enabled: bool) {
@@ -515,6 +543,92 @@ fn edit_selected(app: &mut App, f: impl FnOnce(&mut SessionRule)) {
         f(rule);
         app.sessions.dirty = true;
         app.sessions.last_error = None;
+    }
+}
+
+/// Edits action `action` of the chosen rule.
+fn edit_action(app: &mut App, action: usize, f: impl FnOnce(&mut SessionAction)) {
+    edit_selected(app, |r| {
+        if let Some(a) = r.actions.get_mut(action) {
+            f(a);
+        }
+    });
+}
+
+/// Edits the steps and the session check of login macro `action` of the chosen rule.
+fn edit_macro(
+    app: &mut App,
+    action: usize,
+    f: impl FnOnce(&mut Vec<LoginStep>, &mut SessionCheck),
+) {
+    edit_action(app, action, |a| {
+        if let SessionAction::LoginMacro { steps, check } = a {
+            f(steps, check);
+        }
+    });
+}
+
+/// Edits step `step` of login macro `action` of the chosen rule.
+fn edit_step(app: &mut App, action: usize, step: usize, f: impl FnOnce(&mut LoginStep)) {
+    edit_macro(app, action, |steps, _| {
+        if let Some(s) = steps.get_mut(step) {
+            f(s);
+        }
+    });
+}
+
+/// Moves action `idx` of the chosen rule by `delta`.
+fn move_action(app: &mut App, idx: usize, delta: isize) {
+    edit_selected(app, |r| {
+        move_item(&mut r.actions, idx, delta);
+    });
+    app.sessions.clear_drafts();
+    app.sessions.close_step();
+}
+
+/// Removes action `idx` of the chosen rule.
+fn remove_action(app: &mut App, idx: usize) {
+    edit_selected(app, |r| {
+        if idx < r.actions.len() {
+            r.actions.remove(idx);
+        }
+    });
+    app.sessions.clear_drafts();
+    app.sessions.close_step();
+}
+
+/// Moves step `step` of login macro `action` by `delta`.
+fn move_step(app: &mut App, action: usize, step: usize, delta: isize) {
+    edit_macro(app, action, |steps, _| {
+        move_item(steps, step, delta);
+    });
+    app.sessions.clear_drafts();
+    app.sessions.close_step();
+}
+
+/// Removes step `step` of login macro `action`; a macro keeps at least one step.
+fn remove_step(app: &mut App, action: usize, step: usize) {
+    edit_macro(app, action, |steps, _| {
+        if steps.len() > 1 && step < steps.len() {
+            steps.remove(step);
+        }
+    });
+    app.sessions.clear_drafts();
+    app.sessions.close_step();
+}
+
+/// Adds a login step at the end of macro `action`, up to the most a macro holds.
+fn add_step(app: &mut App, action: usize) {
+    let mut added = None;
+    edit_macro(app, action, |steps, _| {
+        if steps.len() < MAX_AUTH_MACRO_STEPS {
+            steps.push(new_login_step());
+            added = Some(steps.len() - 1);
+        }
+    });
+    if let Some(step) = added {
+        app.sessions.step = Some((action, step));
+        app.sessions.extractor_open = false;
     }
 }
 
@@ -549,13 +663,11 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
         ui::chrome_button("sessions-add", "Add rule", Builtin::Plus)
             .disabled(!s.loaded)
             .on_press(|app: &mut App, _| add_rule(app))
-            .build(cx)
-            .tooltip("Add rule"),
+            .build(cx),
         ui::chrome_button("sessions-reload", "Reload rules", Builtin::Refresh)
             .disabled(s.busy)
             .on_press(|app: &mut App, _| reload_rules(app))
-            .build(cx)
-            .tooltip("Reload rules"),
+            .build(cx),
     ]
 }
 
@@ -620,7 +732,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         );
     }
 
-    // Side by side when wide, the table over the editor otherwise; the divider resizes.
+    // Side by side when wide, the list over the editor otherwise; the divider resizes.
     // Less the error strip, when one shows.
     let error_h = if s.last_error.is_some() {
         tk.row_h
@@ -629,21 +741,24 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     };
     let split = ui::split(
         "sessions-split",
-        "Resize the rule table and the editor",
+        "Resize the rule list and the editor",
         &s.split,
         (width, app.below_toolbar(cx, Pane::Sessions) - error_h),
     )
     .stack(size != Size::Wide)
     .bounds(0.2, 0.8);
-    let list_w = split.layout().first.0;
-    let body = col().w_full().grow(1.0).h(0.0).child(split.build(
+    let layout = split.layout();
+    let body = split.build(
         cx,
-        rules_table(app, cx, list_w),
-        rule_editor(app, size, cx),
+        rules::list(app, cx, layout.first.0),
+        editor::editor(app, cx, layout.second.0),
         |s| &mut s.sessions.split,
-    ));
-
-    root.child(body)
+    );
+    root = root.child(body.w_full().grow(1.0).h(0.0));
+    if let Some(panel) = steps::panel(app, cx) {
+        root = root.child(panel);
+    }
+    root
 }
 
 fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
@@ -710,1132 +825,6 @@ fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
                 .danger(true),
         )
         .build(app, cx)
-}
-
-const NUM_W: f32 = 48.0;
-const ON_W: f32 = 64.0;
-const SCOPE_W: f32 = 200.0;
-const TOOLS_W: f32 = 200.0;
-const ACTIONS_W: f32 = 88.0;
-const NAME_MIN_W: f32 = 160.0;
-
-fn rules_table(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let ink = grid::Ink::of(t);
-    let s = &app.sessions;
-    let fixed = NUM_W + ON_W + ACTIONS_W;
-    let show_scope = width - fixed - SCOPE_W >= NAME_MIN_W;
-    let show_tools = show_scope && width - fixed - SCOPE_W - TOOLS_W >= NAME_MIN_W;
-    let name_w = (width
-        - fixed
-        - if show_scope { SCOPE_W } else { 0.0 }
-        - if show_tools { TOOLS_W } else { 0.0 })
-    .max(NAME_MIN_W);
-    let mut heads: Vec<(&str, f32, bool)> = vec![
-        ("#", NUM_W, true),
-        ("On", ON_W, false),
-        ("Name", name_w, false),
-    ];
-    if show_scope {
-        heads.push(("Scope", SCOPE_W, false));
-    }
-    if show_tools {
-        heads.push(("Tools", TOOLS_W, false));
-    }
-    heads.push(("Actions", ACTIONS_W, true));
-
-    let mut head = row()
-        .role(weft::Role::Row)
-        .w_full()
-        .h(ink.row_h)
-        .shrink(0.0)
-        .align(Align::Center);
-    for (d, (label, w, numeric)) in heads.iter().enumerate() {
-        head = head.child(grid::header_cell(&ink, d, *w, label, *numeric));
-    }
-    let head = head.child(
-        el().absolute()
-            .left(0.0)
-            .right(0.0)
-            .bottom(0.0)
-            .h(1.0)
-            .fill(ink.line),
-    );
-
-    let mut body = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
-        cx,
-        "sessions-rules-scroll",
-        ui::Surface::Island,
-    );
-    let visible = visible_rules(&s.rules, &s.search);
-    if visible.is_empty() {
-        body = body.child(ui::empty_state(
-            cx,
-            "sessions-filtered-empty",
-            "No rules match",
-            Some("Clear the search to see every rule."),
-            None,
-        ));
-    }
-    for (idx, rule) in visible {
-        let chosen = s.selected_id.as_deref() == Some(rule.id.as_str());
-        let name = if rule.name.trim().is_empty() {
-            "Untitled rule".to_string()
-        } else {
-            rule.name.clone()
-        };
-        let toggle = ui::switch(format!("sessions-rule-{idx}-on"), format!("Enable {name}"))
-            .size(SwitchSize::Small)
-            .hide_label()
-            .on(rule.enabled)
-            .on_change(move |app: &mut App, _, on| set_rule_enabled(app, idx, on))
-            .build(cx);
-        let mut cells = vec![
-            grid::data(&ink, (idx + 1).to_string(), ink.muted).text_align(weft::TextAlign::End),
-            toggle,
-            ui::text::label(t, name.clone())
-                .color(t.colors.text_body)
-                .tooltip(name)
-                .w(0.0)
-                .grow(1.0),
-        ];
-        if show_scope {
-            let scope = if rule.url_scope.trim().is_empty() {
-                "All URLs".to_string()
-            } else {
-                rule.url_scope.clone()
-            };
-            cells.push(grid::data(&ink, scope.clone(), ink.body).tooltip(scope));
-        }
-        if show_tools {
-            let tools = if rule.tools.is_empty() {
-                "None".to_string()
-            } else {
-                rule.tools
-                    .iter()
-                    .map(|&tool| tool_label(tool))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            cells.push(
-                ui::text::label(t, tools.clone())
-                    .color(t.colors.text_body)
-                    .tooltip(tools)
-                    .w(0.0)
-                    .grow(1.0),
-            );
-        }
-        cells.push(
-            grid::data(&ink, rule.actions.len().to_string(), ink.body)
-                .text_align(weft::TextAlign::End),
-        );
-        let id = rule.id.clone();
-        body = body.child(
-            grid::row_of(
-                &ink,
-                chosen,
-                None,
-                0.0,
-                cells
-                    .into_iter()
-                    .zip(&heads)
-                    .enumerate()
-                    .map(|(d, (inner, (_, w, _)))| grid::cell(&ink, d, *w, Some(inner))),
-            )
-            .key(format!("sessions-rule-row-{idx}"))
-            .cursor(weft::Cursor::Pointer)
-            .on_press(move |app: &mut App| select_rule(app, id.clone())),
-        );
-    }
-
-    col()
-        .key("sessions-rules-table")
-        .role(weft::Role::Grid)
-        .w_full()
-        .h_full()
-        .child(head)
-        .child(body)
-}
-
-fn rule_editor(app: &App, size: Size, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.sessions;
-
-    let (Some(rule_idx), Some(rule)) = (s.selected_index(), s.selected_rule()) else {
-        return ui::empty_state(
-            cx,
-            "sessions-editor-empty",
-            "Choose a rule",
-            Some("Its scope, tools and actions show here."),
-            None,
-        );
-    };
-
-    let title = if rule.name.trim().is_empty() {
-        "Untitled rule".to_string()
-    } else {
-        rule.name.clone()
-    };
-    let head = row()
-        .key("sessions-editor-head")
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::text::title(t, title.clone())
-                .role(weft::Role::Heading)
-                .tooltip(title)
-                .min_w(0.0)
-                .grow(1.0),
-        )
-        .child(
-            ui::button(cx, "sessions-edit-dup", "Duplicate", Kind::Ghost)
-                .icon(Builtin::Copy)
-                .on_press(move |app: &mut App, _| duplicate_rule_at(app, rule_idx))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "sessions-edit-del", "Delete", Kind::Ghost)
-                .icon(Builtin::Trash)
-                .on_press(move |app: &mut App, _| delete_rule_at(app, rule_idx))
-                .build(cx),
-        );
-
-    let field_w = match size {
-        Size::Compact => 0.0,
-        Size::Regular => 280.0,
-        Size::Wide => 320.0,
-    };
-    let sized = |el: El<App>| {
-        if size == Size::Compact {
-            el.w_full()
-        } else {
-            el.w(field_w)
-        }
-    };
-    let mut tool_chips = wrap_row().gap(space::SM);
-    for tool in ALL_TOOLS {
-        let on = rule.tools.contains(&tool);
-        let label = tool_label(tool);
-        tool_chips = tool_chips.child(
-            ui::chip_toggle(cx, &format!("sessions-tool-{label}"), label, on)
-                .on_change(move |app: &mut App, _, _| {
-                    edit_selected(app, |r| toggle_tool(&mut r.tools, tool));
-                })
-                .build(cx),
-        );
-    }
-    let general = form::section(
-        cx,
-        "sessions-general",
-        "Rule",
-        Some("Rules apply in the table's order."),
-        rule.validate()
-            .err()
-            .map(|err| {
-                row()
-                    .key("sessions-rule-validation")
-                    .w_full()
-                    .pad_xy(0.0, tk.block)
-                    .child(
-                        ui::text::label(t, format!("Cannot be saved yet: {err}"))
-                            .color(t.colors.warning)
-                            .max_lines(2)
-                            .min_w(0.0),
-                    )
-            })
-            .into_iter()
-            .chain([
-                form::row(
-                    cx,
-                    "sessions-edit-name-field",
-                    size,
-                    "Name",
-                    "",
-                    sized(
-                        ui::field(cx, "sessions-edit-name", "Rule name", &rule.name)
-                            .placeholder("Authenticated API session")
-                            .on_change(|app: &mut App, _, val| edit_selected(app, |r| r.name = val))
-                            .build(cx),
-                    ),
-                ),
-                form::row(
-                    cx,
-                    "sessions-edit-enabled-row",
-                    size,
-                    "Enabled",
-                    "A disabled rule is kept but not applied.",
-                    ui::switch("sessions-edit-enabled", "Enabled")
-                        .hide_label()
-                        .on(rule.enabled)
-                        .on_change(|app: &mut App, _, on| edit_selected(app, |r| r.enabled = on))
-                        .build(cx),
-                ),
-                form::row(
-                    cx,
-                    "sessions-edit-scope-field",
-                    size,
-                    "URL scope",
-                    "A regular expression; empty matches every URL.",
-                    sized(
-                        ui::field(
-                            cx,
-                            "sessions-edit-scope",
-                            "URL scope regex",
-                            &rule.url_scope,
-                        )
-                        .placeholder("^https://app\\.example/")
-                        .on_change(|app: &mut App, _, val| {
-                            edit_selected(app, |r| r.url_scope = val)
-                        })
-                        .build(cx),
-                    ),
-                ),
-                form::stacked(
-                    cx,
-                    "sessions-edit-tools",
-                    "Tools",
-                    "The rule applies to requests these tools send.",
-                    tool_chips,
-                ),
-            ]),
-    );
-
-    let action_count = rule.actions.len();
-    let mut add_action_row = wrap_row().gap(space::SM);
-    for kind in ALL_ACTION_KINDS {
-        let label = action_kind_label(kind);
-        add_action_row = add_action_row.child(
-            ui::button(
-                cx,
-                &format!(
-                    "sessions-add-action-{}",
-                    label.to_ascii_lowercase().replace(' ', "-")
-                ),
-                label,
-                Kind::Quiet,
-            )
-            .icon(Builtin::Plus)
-            .on_press(move |app: &mut App, _| {
-                edit_selected(app, |r| r.actions.push(new_action(kind)));
-                app.sessions.open = None;
-            })
-            .build(cx),
-        );
-    }
-    let mut action_rows = Vec::with_capacity(action_count + 1);
-    if rule.actions.is_empty() {
-        action_rows.push(
-            row().w_full().pad_xy(0.0, tk.block).child(
-                ui::text::body(
-                    t,
-                    "No actions yet. Add one below; a rule needs at least one.",
-                )
-                .color(t.colors.text_muted),
-            ),
-        );
-    }
-    for (action_idx, action) in rule.actions.iter().enumerate() {
-        action_rows.push(action_block(
-            app,
-            rule,
-            action_idx,
-            action,
-            action_count,
-            size,
-            cx,
-        ));
-    }
-    action_rows.push(
-        col()
-            .key("sessions-add-actions")
-            .w_full()
-            .pad_xy(0.0, tk.block)
-            .child(add_action_row),
-    );
-    let actions_note = format!(
-        "{}, run in order.",
-        ui::count_label(action_count, "action", "actions")
-    );
-    let actions = form::section(
-        cx,
-        "sessions-actions",
-        "Actions",
-        Some(actions_note.as_str()),
-        action_rows,
-    );
-
-    col().w_full().h_full().child(head).child(
-        col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, "sessions-editor-scroll", ui::Surface::Island)
-            .child(
-                col()
-                    .w_full()
-                    .pad_xy(tk.inset, space::XL)
-                    .child(form::sections("sessions-editor", [general, actions])),
-            ),
-    )
-}
-
-fn action_block(
-    app: &App,
-    rule: &SessionRule,
-    action_idx: usize,
-    action: &SessionAction,
-    total_actions: usize,
-    size: Size,
-    cx: &Cx,
-) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-
-    let up_btn = ui::icon_button(
-        cx,
-        &format!("sessions-act-{action_idx}-up"),
-        "Move action up",
-        Builtin::ArrowUp,
-    )
-    .disabled(action_idx == 0)
-    .on_press(move |app: &mut App, _| {
-        edit_selected(app, |r| {
-            move_item(&mut r.actions, action_idx, -1);
-        });
-        app.sessions.clear_drafts();
-        app.sessions.open = None;
-    })
-    .build(cx);
-
-    let down_btn = ui::icon_button(
-        cx,
-        &format!("sessions-act-{action_idx}-down"),
-        "Move action down",
-        Builtin::ArrowDown,
-    )
-    .disabled(action_idx + 1 >= total_actions)
-    .on_press(move |app: &mut App, _| {
-        edit_selected(app, |r| {
-            move_item(&mut r.actions, action_idx, 1);
-        });
-        app.sessions.clear_drafts();
-        app.sessions.open = None;
-    })
-    .build(cx);
-
-    let remove_btn = ui::icon_button(
-        cx,
-        &format!("sessions-act-{action_idx}-remove"),
-        "Remove action",
-        Builtin::Trash,
-    )
-    .on_press(move |app: &mut App, _| {
-        edit_selected(app, |r| {
-            if action_idx < r.actions.len() {
-                r.actions.remove(action_idx);
-            }
-        });
-        app.sessions.clear_drafts();
-        app.sessions.open = None;
-    })
-    .build(cx);
-
-    let head = row()
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(ui::text::data_muted(t, format!("#{}", action_idx + 1)))
-        .child(ui::tag(cx, action_label(action), Tone::Neutral))
-        .child(el().grow(1.0))
-        .child(up_btn)
-        .child(down_btn)
-        .child(remove_btn);
-
-    let mut block = col()
-        .key(format!("sessions-action-{action_idx}"))
-        .w_full()
-        .pad_xy(0.0, tk.block)
-        .gap(space::SM)
-        .child(head);
-
-    match action {
-        SessionAction::UseCookieJar => {
-            block = block.child(
-                ui::text::body(
-                    t,
-                    "Adds the latest cookies set by recorded responses from the request's host.",
-                )
-                .color(t.colors.text_muted),
-            );
-        }
-        SessionAction::SetHeader { name, value } => {
-            let name_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-hdr-name-field"),
-                "Header name",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-hdr-name"),
-                    "Header name",
-                    name,
-                )
-                .placeholder("Authorization")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::SetHeader { name, .. }) =
-                            r.actions.get_mut(action_idx)
-                        {
-                            *name = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-            let val_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-hdr-val-field"),
-                "Header value",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-hdr-val"),
-                    "Header value",
-                    value,
-                )
-                .placeholder("Bearer token")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::SetHeader { value, .. }) =
-                            r.actions.get_mut(action_idx)
-                        {
-                            *value = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-            block = block.child(pair_layout(size, name_el, val_el));
-        }
-        SessionAction::SetCookie { name, value } => {
-            let name_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-ck-name-field"),
-                "Cookie name",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-ck-name"),
-                    "Cookie name",
-                    name,
-                )
-                .placeholder("session_id")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::SetCookie { name, .. }) =
-                            r.actions.get_mut(action_idx)
-                        {
-                            *name = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-            let val_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-ck-val-field"),
-                "Cookie value",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-ck-val"),
-                    "Cookie value",
-                    value,
-                )
-                .placeholder("value")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::SetCookie { value, .. }) =
-                            r.actions.get_mut(action_idx)
-                        {
-                            *value = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-            block = block.child(pair_layout(size, name_el, val_el));
-        }
-        SessionAction::LoginMacro { steps, check } => {
-            let status_key = (rule.id.clone(), action_idx);
-            let status_text = app
-                .sessions
-                .statuses_draft
-                .get(&status_key)
-                .cloned()
-                .unwrap_or_else(|| format_status_codes(&check.invalid_statuses));
-
-            let rule_id_for_status = rule.id.clone();
-            let statuses_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-statuses-field"),
-                "Session lost on status codes (comma-separated)",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-statuses"),
-                    "Invalid status codes",
-                    status_text,
-                )
-                .placeholder("401, 403")
-                .on_change(move |app: &mut App, _, val| {
-                    let parsed = parse_status_codes(&val);
-                    app.sessions
-                        .statuses_draft
-                        .insert((rule_id_for_status.clone(), action_idx), val);
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::LoginMacro { check, .. }) =
-                            r.actions.get_mut(action_idx)
-                        {
-                            check.invalid_statuses = parsed;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-
-            let regex_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-body-regex-field"),
-                "Or response body matches regex",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-body-regex"),
-                    "Invalid body regex",
-                    &check.invalid_body_regex,
-                )
-                .placeholder("Please log in|session expired")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::LoginMacro { check, .. }) =
-                            r.actions.get_mut(action_idx)
-                        {
-                            check.invalid_body_regex = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-
-            block = block.child(pair_layout(size, statuses_el, regex_el));
-
-            let step_count = steps.len();
-            for (step_idx, step) in steps.iter().enumerate() {
-                let step_ctx = StepViewCtx {
-                    rule_id: &rule.id,
-                    action_idx,
-                    step_idx,
-                    step_count,
-                    size,
-                };
-                block = block.child(login_step_block(app, step_ctx, step, cx));
-            }
-
-            let add_step_btn = ui::button(
-                cx,
-                &format!("sessions-act-{action_idx}-add-step"),
-                "Add login step",
-                Kind::Quiet,
-            )
-            .icon(Builtin::Plus)
-            .disabled(step_count >= MAX_AUTH_MACRO_STEPS)
-            .on_press(move |app: &mut App, _| {
-                edit_selected(app, |r| {
-                    if let Some(SessionAction::LoginMacro { steps, .. }) =
-                        r.actions.get_mut(action_idx)
-                        && steps.len() < MAX_AUTH_MACRO_STEPS
-                    {
-                        steps.push(new_login_step());
-                    }
-                });
-            })
-            .build(cx);
-
-            block = block.child(row().child(add_step_btn));
-        }
-    }
-
-    block
-}
-
-#[derive(Clone, Copy)]
-struct StepViewCtx<'a> {
-    rule_id: &'a str,
-    action_idx: usize,
-    step_idx: usize,
-    step_count: usize,
-    size: Size,
-}
-
-fn login_step_block(app: &App, ctx: StepViewCtx<'_>, step: &LoginStep, cx: &Cx) -> El<App> {
-    let StepViewCtx {
-        rule_id,
-        action_idx,
-        step_idx,
-        step_count,
-        size,
-    } = ctx;
-    let t = cx.theme();
-
-    let step_up = ui::icon_button(
-        cx,
-        &format!("sessions-act-{action_idx}-step-{step_idx}-up"),
-        "Move step up",
-        Builtin::ArrowUp,
-    )
-    .disabled(step_idx == 0)
-    .on_press(move |app: &mut App, _| {
-        edit_selected(app, |r| {
-            if let Some(SessionAction::LoginMacro { steps, .. }) = r.actions.get_mut(action_idx) {
-                move_item(steps, step_idx, -1);
-            }
-        });
-        app.sessions.clear_drafts();
-        app.sessions.open = None;
-    })
-    .build(cx);
-
-    let step_down = ui::icon_button(
-        cx,
-        &format!("sessions-act-{action_idx}-step-{step_idx}-down"),
-        "Move step down",
-        Builtin::ArrowDown,
-    )
-    .disabled(step_idx + 1 >= step_count)
-    .on_press(move |app: &mut App, _| {
-        edit_selected(app, |r| {
-            if let Some(SessionAction::LoginMacro { steps, .. }) = r.actions.get_mut(action_idx) {
-                move_item(steps, step_idx, 1);
-            }
-        });
-        app.sessions.clear_drafts();
-        app.sessions.open = None;
-    })
-    .build(cx);
-
-    let step_del = ui::icon_button(
-        cx,
-        &format!("sessions-act-{action_idx}-step-{step_idx}-del"),
-        "Remove step",
-        Builtin::Trash,
-    )
-    .disabled(step_count <= 1)
-    .on_press(move |app: &mut App, _| {
-        edit_selected(app, |r| {
-            if let Some(SessionAction::LoginMacro { steps, .. }) = r.actions.get_mut(action_idx)
-                && steps.len() > 1
-                && step_idx < steps.len()
-            {
-                steps.remove(step_idx);
-            }
-        });
-        app.sessions.clear_drafts();
-        app.sessions.open = None;
-    })
-    .build(cx);
-
-    let step_head = row()
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(ui::text::body_strong(t, format!("Step {}", step_idx + 1)))
-        .child(el().grow(1.0))
-        .child(step_up)
-        .child(step_down)
-        .child(step_del);
-
-    let method_el = ui::form::field(
-        cx,
-        &format!("sessions-act-{action_idx}-step-{step_idx}-method-field"),
-        "Method",
-        ui::field(
-            cx,
-            &format!("sessions-act-{action_idx}-step-{step_idx}-method"),
-            "HTTP method",
-            &step.method,
-        )
-        .placeholder("POST")
-        .on_change(move |app: &mut App, _, val| {
-            edit_selected(app, |r| {
-                if let Some(SessionAction::LoginMacro { steps, .. }) = r.actions.get_mut(action_idx)
-                    && let Some(step) = steps.get_mut(step_idx)
-                {
-                    step.method = val;
-                }
-            });
-        })
-        .build(cx),
-    );
-
-    let url_el = ui::form::field(
-        cx,
-        &format!("sessions-act-{action_idx}-step-{step_idx}-url-field"),
-        "URL",
-        ui::field(
-            cx,
-            &format!("sessions-act-{action_idx}-step-{step_idx}-url"),
-            "Login step URL",
-            &step.url,
-        )
-        .placeholder("https://app.example/login")
-        .on_change(move |app: &mut App, _, val| {
-            edit_selected(app, |r| {
-                if let Some(SessionAction::LoginMacro { steps, .. }) = r.actions.get_mut(action_idx)
-                    && let Some(step) = steps.get_mut(step_idx)
-                {
-                    step.url = val;
-                }
-            });
-        })
-        .build(cx),
-    );
-
-    let req_line = if size == Size::Compact {
-        col().gap(space::SM).child(method_el).child(url_el)
-    } else {
-        row()
-            .gap(space::SM)
-            .align(Align::End)
-            .child(method_el.w(96.0).shrink(0.0))
-            .child(url_el.grow(1.0).min_w(0.0))
-    };
-
-    let hdr_key = (rule_id.to_string(), action_idx, step_idx);
-    let headers_text = app
-        .sessions
-        .headers_draft
-        .get(&hdr_key)
-        .cloned()
-        .unwrap_or_else(|| format_step_headers(&step.headers));
-
-    let rule_id_for_hdr = rule_id.to_string();
-    let headers_el = ui::form::field(
-        cx,
-        &format!("sessions-act-{action_idx}-step-{step_idx}-headers-field"),
-        "Headers (one \"Name: value\" per line)",
-        ui::text_area(
-            format!("sessions-act-{action_idx}-step-{step_idx}-headers"),
-            "Login step headers",
-            headers_text,
-        )
-        .placeholder("Content-Type: application/json")
-        .min_height(72.0)
-        .on_change(move |app: &mut App, _, val| {
-            let parsed = parse_step_headers(&val);
-            app.sessions
-                .headers_draft
-                .insert((rule_id_for_hdr.clone(), action_idx, step_idx), val);
-            edit_selected(app, |r| {
-                if let Some(SessionAction::LoginMacro { steps, .. }) = r.actions.get_mut(action_idx)
-                    && let Some(step) = steps.get_mut(step_idx)
-                {
-                    step.headers = parsed;
-                }
-            });
-        })
-        .build(cx),
-    );
-
-    let body_el = ui::form::field(
-        cx,
-        &format!("sessions-act-{action_idx}-step-{step_idx}-body-field"),
-        "Body",
-        ui::text_area(
-            format!("sessions-act-{action_idx}-step-{step_idx}-body"),
-            "Login step body",
-            &step.body,
-        )
-        .placeholder("{\"username\":\"admin\",\"password\":\"secret\"}")
-        .min_height(72.0)
-        .on_change(move |app: &mut App, _, val| {
-            edit_selected(app, |r| {
-                if let Some(SessionAction::LoginMacro { steps, .. }) = r.actions.get_mut(action_idx)
-                    && let Some(step) = steps.get_mut(step_idx)
-                {
-                    step.body = val;
-                }
-            });
-        })
-        .build(cx),
-    );
-
-    let payload_row = if size == Size::Wide {
-        row()
-            .gap(space::SM)
-            .child(headers_el.grow(1.0).min_w(0.0))
-            .child(body_el.grow(1.0).min_w(0.0))
-    } else {
-        col().gap(space::SM).child(headers_el).child(body_el)
-    };
-
-    let extractor_ui = extractor_editor(app, action_idx, step_idx, &step.extractor, size, cx);
-
-    col()
-        .key(format!("sessions-act-{action_idx}-step-{step_idx}"))
-        .gap(space::SM)
-        .child(step_head)
-        .child(req_line)
-        .child(payload_row)
-        .child(extractor_ui)
-}
-
-fn extractor_editor(
-    app: &App,
-    action_idx: usize,
-    step_idx: usize,
-    extractor: &TokenExtractor,
-    size: Size,
-    cx: &Cx,
-) -> El<App> {
-    let open_key = Open::Extractor(action_idx, step_idx);
-    let is_open = app.sessions.open == Some(open_key);
-    let selected = extractor_index(extractor);
-
-    // The select keeps its own width (its longest option) instead of the column's.
-    let selector = ui::form::field(
-        cx,
-        &format!("sessions-act-{action_idx}-step-{step_idx}-ext-field"),
-        "Token from response",
-        row().child(
-            ui::select(
-                &format!("sessions-act-{action_idx}-step-{step_idx}-ext"),
-                "Token from response",
-            )
-            .options(EXTRACTOR_LABELS)
-            .selected(Some(selected))
-            .open(is_open)
-            .on_open(move |app: &mut App, open| {
-                app.sessions.open = open.then_some(open_key);
-            })
-            .on_choose(move |app: &mut App, chosen| {
-                app.sessions.open = None;
-                edit_selected(app, |r| {
-                    if let Some(SessionAction::LoginMacro { steps, .. }) =
-                        r.actions.get_mut(action_idx)
-                        && let Some(step) = steps.get_mut(step_idx)
-                    {
-                        step.extractor = switch_extractor(&step.extractor, chosen);
-                    }
-                });
-            })
-            .max_w(260.0)
-            .build(cx),
-        ),
-    );
-
-    let mut out = col().gap(space::SM).child(selector);
-
-    match extractor {
-        TokenExtractor::SetCookieOnly => {}
-        TokenExtractor::JsonPointer {
-            pointer,
-            header_name,
-            value_prefix,
-        } => {
-            let ptr_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-step-{step_idx}-ptr-field"),
-                "JSON pointer",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-step-{step_idx}-ptr"),
-                    "JSON pointer",
-                    pointer,
-                )
-                .placeholder("/access_token")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::LoginMacro { steps, .. }) =
-                            r.actions.get_mut(action_idx)
-                            && let Some(step) = steps.get_mut(step_idx)
-                            && let TokenExtractor::JsonPointer { pointer, .. } = &mut step.extractor
-                        {
-                            *pointer = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-            let hdr_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-step-{step_idx}-ext-hdr-field"),
-                "Send in header",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-step-{step_idx}-ext-hdr"),
-                    "Send in header",
-                    header_name,
-                )
-                .placeholder("Authorization")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::LoginMacro { steps, .. }) =
-                            r.actions.get_mut(action_idx)
-                            && let Some(step) = steps.get_mut(step_idx)
-                            && let TokenExtractor::JsonPointer { header_name, .. } =
-                                &mut step.extractor
-                        {
-                            *header_name = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-            let pref_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-step-{step_idx}-ext-pref-field"),
-                "Value prefix",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-step-{step_idx}-ext-pref"),
-                    "Value prefix",
-                    value_prefix,
-                )
-                .placeholder("Bearer ")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::LoginMacro { steps, .. }) =
-                            r.actions.get_mut(action_idx)
-                            && let Some(step) = steps.get_mut(step_idx)
-                            && let TokenExtractor::JsonPointer { value_prefix, .. } =
-                                &mut step.extractor
-                        {
-                            *value_prefix = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-            out = out.child(ptr_el).child(pair_layout(size, hdr_el, pref_el));
-        }
-        TokenExtractor::PrefixSuffix {
-            prefix,
-            suffix,
-            header_name,
-            value_prefix,
-        } => {
-            let start_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-step-{step_idx}-ps-pre-field"),
-                "Starts after",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-step-{step_idx}-ps-pre"),
-                    "Starts after",
-                    prefix,
-                )
-                .placeholder("token\":\"")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::LoginMacro { steps, .. }) =
-                            r.actions.get_mut(action_idx)
-                            && let Some(step) = steps.get_mut(step_idx)
-                            && let TokenExtractor::PrefixSuffix { prefix, .. } = &mut step.extractor
-                        {
-                            *prefix = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-            let end_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-step-{step_idx}-ps-suf-field"),
-                "Ends before",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-step-{step_idx}-ps-suf"),
-                    "Ends before",
-                    suffix,
-                )
-                .placeholder("\"")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::LoginMacro { steps, .. }) =
-                            r.actions.get_mut(action_idx)
-                            && let Some(step) = steps.get_mut(step_idx)
-                            && let TokenExtractor::PrefixSuffix { suffix, .. } = &mut step.extractor
-                        {
-                            *suffix = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-            let hdr_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-step-{step_idx}-ext-hdr-field"),
-                "Send in header",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-step-{step_idx}-ext-hdr"),
-                    "Send in header",
-                    header_name,
-                )
-                .placeholder("Authorization")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::LoginMacro { steps, .. }) =
-                            r.actions.get_mut(action_idx)
-                            && let Some(step) = steps.get_mut(step_idx)
-                            && let TokenExtractor::PrefixSuffix { header_name, .. } =
-                                &mut step.extractor
-                        {
-                            *header_name = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-            let pref_el = ui::form::field(
-                cx,
-                &format!("sessions-act-{action_idx}-step-{step_idx}-ext-pref-field"),
-                "Value prefix",
-                ui::field(
-                    cx,
-                    &format!("sessions-act-{action_idx}-step-{step_idx}-ext-pref"),
-                    "Value prefix",
-                    value_prefix,
-                )
-                .placeholder("Bearer ")
-                .on_change(move |app: &mut App, _, val| {
-                    edit_selected(app, |r| {
-                        if let Some(SessionAction::LoginMacro { steps, .. }) =
-                            r.actions.get_mut(action_idx)
-                            && let Some(step) = steps.get_mut(step_idx)
-                            && let TokenExtractor::PrefixSuffix { value_prefix, .. } =
-                                &mut step.extractor
-                        {
-                            *value_prefix = val;
-                        }
-                    });
-                })
-                .build(cx),
-            );
-            out = out
-                .child(pair_layout(size, start_el, end_el))
-                .child(pair_layout(size, hdr_el, pref_el));
-        }
-    }
-
-    out
-}
-
-fn pair_layout(size: Size, left: El<App>, right: El<App>) -> El<App> {
-    if size == Size::Compact {
-        col().gap(space::SM).child(left).child(right)
-    } else {
-        row()
-            .gap(space::SM)
-            .child(left.grow(1.0).min_w(0.0))
-            .child(right.grow(1.0).min_w(0.0))
-    }
 }
 
 #[cfg(test)]
@@ -2031,5 +1020,23 @@ mod tests {
             }
         );
         assert_eq!(switch_extractor(&ps, 0), TokenExtractor::SetCookieOnly);
+    }
+
+    #[test]
+    fn edits_made_while_a_save_runs_are_kept_and_stay_unsaved() {
+        let sent = vec![new_rule(1, "a".to_string())];
+        let mut saved = sent.clone();
+        saved[0].name = "As the store wrote it".to_string();
+
+        // Nothing changed meanwhile: the editor takes what the store holds.
+        let mut current = sent.clone();
+        assert!(adopt_saved(&sent, &mut current, saved.clone()));
+        assert_eq!(current, saved);
+
+        // A name typed while the save was held is not replaced.
+        let mut current = sent.clone();
+        current[0].name = "Typed during the save".to_string();
+        assert!(!adopt_saved(&sent, &mut current, saved));
+        assert_eq!(current[0].name, "Typed during the save");
     }
 }

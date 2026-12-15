@@ -4,6 +4,9 @@
 //!
 //! Workspace collections, notes, status triage, and BlobStore-backed item persistence.
 
+mod dialogs;
+mod notes;
+
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -29,7 +32,6 @@ use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
 /// Most items one listing returns (`organizer_cmds.rs`).
 const ORGANIZER_LIST_LIMIT: usize = 5_000;
 const SIDEBAR_W: f32 = 224.0;
-const COLLECTION_PANEL_W: f32 = 320.0;
 const MANUAL_PANEL_W: f32 = 520.0;
 const TOOLBAR: &str = "organizer-toolbar";
 const NEW_BTN: &str = "organizer-new-collection-btn";
@@ -567,6 +569,40 @@ impl Host {
         }
     }
 
+    /// Writes `text` as the note of item `id` unless a write numbered `seq` or later was
+    /// stored for it already (`gate` holds the numbers, and is held while a write runs).
+    /// Whether it was written: false too when the item is gone (it was deleted or cleared
+    /// since the edit), which is nothing to report.
+    pub fn organizer_write_notes(
+        &self,
+        id: i64,
+        text: String,
+        seq: u64,
+        gate: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<i64, u64>>>,
+    ) -> impl Future<Output = Result<bool, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let mut last = gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if last.get(&id).is_some_and(|l| *l >= seq) {
+                    return Ok(false);
+                }
+                let found = store
+                    .update_organizer_item(id, None, Some(&text))
+                    .map_err(|e| e.to_string())?
+                    .is_some();
+                if found {
+                    last.insert(id, seq);
+                }
+                Ok(found)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
     pub fn organizer_move_items(
         &self,
         ids: Vec<i64>,
@@ -650,7 +686,12 @@ pub struct State {
     sort: OrganizerSort,
     selected_id: Option<i64>,
     detail: Option<OrganizerItemDetail>,
-    notes_draft: String,
+    /// The note area and its writes.
+    notes: notes::Notes,
+    /// The last listing of the shown collection failed: what the table says instead of rows.
+    list_error: Option<String>,
+    /// Item `id` could not be read.
+    detail_error: Option<(i64, String)>,
     new_collection_name: String,
     renaming: Option<String>,
     confirming: Option<ConfirmAction>,
@@ -695,7 +736,9 @@ impl Default for State {
             sort: OrganizerSort::default(),
             selected_id: None,
             detail: None,
-            notes_draft: String::new(),
+            notes: notes::Notes::default(),
+            list_error: None,
+            detail_error: None,
             new_collection_name: String::new(),
             renaming: None,
             confirming: None,
@@ -739,9 +782,13 @@ impl State {
 
 pub fn opened(app: &mut App, _act: &mut Act) {
     editor::pair::load_wrap(app, |s| &mut s.organizer.pair);
-    if !app.organizer.loaded {
-        reload_all(app);
-    }
+    reload_all(app);
+}
+
+/// Writes the note edits still inside their pause, now (`notes::flush_pending`): for a tab
+/// closing, the app quitting and a workspace being left.
+pub fn flush_pending(app: &mut App) {
+    notes::flush_pending(app);
 }
 
 fn reload_all(app: &mut App) {
@@ -755,6 +802,7 @@ fn reload_collections(app: &mut App) {
         app.organizer.loaded = true;
         match result {
             Ok(cols) => {
+                app.organizer.list_error = None;
                 let active = app.organizer.collection_id;
                 if !cols.is_empty() && !cols.iter().any(|c| c.id == active) {
                     app.organizer.collection_id = ORGANIZER_DEFAULT_COLLECTION_ID;
@@ -762,7 +810,9 @@ fn reload_collections(app: &mut App) {
                 }
                 app.organizer.collections = cols;
             }
-            Err(e) => app.toast(Tone::Danger, format!("Failed to load collections: {e}")),
+            Err(e) => {
+                app.organizer.list_error = Some(format!("The collections could not be read: {e}"))
+            }
         }
     });
 }
@@ -779,6 +829,7 @@ fn reload_items(app: &mut App) {
         app.organizer.loaded = true;
         match result {
             Ok(items) => {
+                app.organizer.list_error = None;
                 let sel = app.organizer.selected_id;
                 app.organizer.items = items;
                 if let Some(id) = sel {
@@ -787,11 +838,11 @@ fn reload_items(app: &mut App) {
                     } else {
                         app.organizer.selected_id = None;
                         app.organizer.detail = None;
-                        app.organizer.notes_draft.clear();
+                        app.organizer.notes.draft.clear();
                     }
                 }
             }
-            Err(e) => app.toast(Tone::Danger, format!("Failed to load items: {e}")),
+            Err(e) => app.organizer.list_error = Some(format!("The items could not be read: {e}")),
         }
     });
 }
@@ -803,25 +854,24 @@ fn load_detail(app: &mut App, id: i64) {
             return;
         }
         match result {
-            Ok(detail) => apply_detail(&mut app.organizer, detail),
+            Ok(detail) => {
+                apply_detail(&mut app.organizer, detail);
+                // Edits to the item left behind are on their way to the store.
+                notes::pump(app);
+            }
             Err(e) => {
                 app.organizer.detail = None;
-                app.toast(Tone::Danger, e);
+                app.organizer.detail_error = Some((id, e));
             }
         }
     });
 }
 
-/// Show a freshly loaded item. The notes field takes the stored notes, unless this reloads the
-/// shown item (after a status change or a move) and the field holds unsaved edits to it.
+/// Show a freshly loaded item. The notes field takes its note (`notes::show`), unless this
+/// reloads the shown item (after a status change or a move) and the field holds unsaved edits.
 fn apply_detail(o: &mut State, mut detail: OrganizerItemDetail) {
-    let unsaved = o
-        .detail
-        .as_ref()
-        .is_some_and(|d| d.item.id == detail.item.id && d.item.notes != o.notes_draft);
-    if !unsaved {
-        o.notes_draft.clone_from(&detail.item.notes);
-    }
+    notes::show(o, &detail.item);
+    o.detail_error = None;
     let id = detail.item.id;
     if o.request_draft.as_ref().is_some_and(|(d, _)| *d != id) {
         o.request_draft = None;
@@ -912,11 +962,12 @@ fn set_highlight(app: &mut App, id: i64, color: &'static str) {
 }
 
 fn select_collection(app: &mut App, id: i64) {
+    notes::flush(app);
     let o = &mut app.organizer;
     o.collection_id = id;
     o.selected_id = None;
     o.detail = None;
-    o.notes_draft.clear();
+    o.notes.draft.clear();
     o.renaming = None;
     o.confirming = None;
     o.open_select = None;
@@ -924,6 +975,7 @@ fn select_collection(app: &mut App, id: i64) {
 }
 
 fn select_item(app: &mut App, id: i64) {
+    notes::flush(app);
     app.organizer.selected_id = Some(id);
     app.organizer.open_select = None;
     load_detail(app, id);
@@ -940,6 +992,7 @@ fn create_collection(app: &mut App) {
         |app, _, result| match result {
             Ok(created) => {
                 app.organizer.new_collection_name.clear();
+                app.organizer.panel = None;
                 app.toast(
                     Tone::Success,
                     format!("Created collection \"{}\".", created.name),
@@ -965,6 +1018,7 @@ fn save_rename(app: &mut App) {
     let id = app.organizer.collection_id;
     let Some(host) = app.host.clone() else { return };
     app.organizer.renaming = None;
+    app.organizer.panel = None;
     app.spawn(
         host.organizer_rename_collection(id, name),
         |app, _, result| match result {
@@ -986,8 +1040,10 @@ fn clear_collection(app: &mut App) {
         .unwrap_or_else(|| "collection".to_string());
     let Some(host) = app.host.clone() else { return };
     app.organizer.confirming = None;
+    app.organizer.panel = None;
     app.organizer.selected_id = None;
     app.organizer.detail = None;
+    app.organizer.notes.draft.clear();
     app.spawn(
         host.organizer_clear_collection(id),
         move |app, _, result| match result {
@@ -1010,8 +1066,10 @@ fn delete_collection(app: &mut App) {
         .current_collection()
         .map(|c| c.name.clone())
         .unwrap_or_else(|| "collection".to_string());
+    notes::flush(app);
     let Some(host) = app.host.clone() else { return };
     app.organizer.confirming = None;
+    app.organizer.panel = None;
     app.organizer.collection_id = ORGANIZER_DEFAULT_COLLECTION_ID;
     app.organizer.selected_id = None;
     app.organizer.detail = None;
@@ -1095,21 +1153,6 @@ fn update_item_status(app: &mut App, id: i64, status: OrganizerStatus) {
     );
 }
 
-fn save_item_notes(app: &mut App, id: i64) {
-    let Some(host) = app.host.clone() else { return };
-    let notes = app.organizer.notes_draft.clone();
-    app.spawn(
-        host.organizer_update_item(id, None, Some(notes)),
-        |app, _, result| match result {
-            Ok(_) => {
-                app.toast(Tone::Success, "Notes saved.");
-                reload_items(app);
-            }
-            Err(e) => app.toast(Tone::Danger, format!("Notes save failed: {e}")),
-        },
-    );
-}
-
 fn move_item(app: &mut App, id: i64, target_col_id: i64) {
     let Some(host) = app.host.clone() else { return };
     let target_name = app
@@ -1135,7 +1178,7 @@ fn delete_item(app: &mut App, id: i64) {
     let Some(host) = app.host.clone() else { return };
     app.organizer.selected_id = None;
     app.organizer.detail = None;
-    app.organizer.notes_draft.clear();
+    app.organizer.notes.draft.clear();
     app.spawn(
         host.organizer_delete_items(vec![id]),
         |app, _, result| match result {
@@ -1274,7 +1317,7 @@ fn message_menu(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
                 if s.organizer.selected_id != Some(id) {
                     select_item(s, id);
                 }
-                act.focus("organizer-notes-input:input");
+                act.focus("organizer-notes-input:area");
             },
         )
         .delete("Delete item", move |s: &mut App, _| delete_item(s, id));
@@ -1307,21 +1350,13 @@ fn sidebar_view(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let o = &app.organizer;
 
-    let new_open = o.panel == Some(Panel::NewCollection);
-    let edit_open = o.panel == Some(Panel::EditCollection);
     let new_btn = ui::icon_button(cx, NEW_BTN, "New collection", Builtin::Plus)
-        .selected(new_open)
-        .on_press(move |s: &mut App, _| set_panel(s, Panel::NewCollection, !new_open))
-        .build(cx)
-        .tooltip("New collection")
-        .children(new_open.then(|| new_collection_panel(app, cx, NEW_BTN)));
+        .on_press(|s: &mut App, _| set_panel(s, Panel::NewCollection, true))
+        .build(cx);
     let edit_btn = ui::icon_button(cx, EDIT_BTN, "Edit collection", Builtin::Sliders)
-        .selected(edit_open)
         .disabled(o.current_collection().is_none())
-        .on_press(move |s: &mut App, _| set_panel(s, Panel::EditCollection, !edit_open))
-        .build(cx)
-        .tooltip("Edit collection")
-        .children(edit_open.then(|| edit_collection_panel(app, cx, EDIT_BTN)));
+        .on_press(|s: &mut App, _| set_panel(s, Panel::EditCollection, true))
+        .build(cx);
 
     let mut list_col = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
         cx,
@@ -1336,6 +1371,15 @@ fn sidebar_view(app: &App, cx: &Cx) -> El<App> {
                 .pad_xy(tk.inset, 0.0)
                 .align(Align::Center)
                 .child(ui::text::label(t, "Loading collections…").color(t.colors.text_muted)),
+        );
+    } else if o.collections.is_empty() && o.list_error.is_some() {
+        list_col = list_col.child(
+            row()
+                .w_full()
+                .h(tk.row_h)
+                .pad_xy(tk.inset, 0.0)
+                .align(Align::Center)
+                .child(ui::text::label(t, "Collections could not be read.").color(t.colors.danger)),
         );
     }
     for c in &o.collections {
@@ -1393,124 +1437,6 @@ fn sidebar_view(app: &App, cx: &Cx) -> El<App> {
         .w(SIDEBAR_W)
         .shrink(0.0)
         .h_full()
-}
-
-fn new_collection_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
-    let o = &app.organizer;
-    let can_add = !o.new_collection_name.trim().is_empty();
-    ui::popover_panel("organizer-new-panel", anchor, "New collection")
-        .width(COLLECTION_PANEL_W)
-        .child(form::field(
-            cx,
-            "organizer-new-collection-field",
-            "Name",
-            ui::field(
-                cx,
-                "organizer-new-collection",
-                "New collection name",
-                o.new_collection_name.clone(),
-            )
-            .placeholder("IDOR triage")
-            .on_change(|app: &mut App, _, v| app.organizer.new_collection_name = v)
-            .on_submit(|app: &mut App, _| create_collection(app))
-            .build(cx)
-            .w_full(),
-        ))
-        .child(
-            row().w_full().child(el().grow(1.0)).child(
-                ui::button(cx, "organizer-add-collection", "Create", Kind::Primary)
-                    .disabled(!can_add)
-                    .on_press(|app: &mut App, _| create_collection(app))
-                    .build(cx),
-            ),
-        )
-        .on_close(|s: &mut App, _| s.organizer.panel = None)
-        .build(cx)
-}
-
-fn edit_collection_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
-    let t = cx.theme();
-    let o = &app.organizer;
-    let mut panel = ui::popover_panel("organizer-edit-panel", anchor, "Collection")
-        .width(COLLECTION_PANEL_W)
-        .on_close(|s: &mut App, _| {
-            s.organizer.panel = None;
-            s.organizer.renaming = None;
-            s.organizer.confirming = None;
-        });
-    let Some(cur) = o.current_collection() else {
-        return panel.build(cx);
-    };
-    let draft = o.renaming.clone().unwrap_or_else(|| cur.name.clone());
-    panel = panel
-        .child(form::field(
-            cx,
-            "organizer-rename-field",
-            "Name",
-            ui::field(
-                cx,
-                "organizer-rename-input",
-                "Collection name",
-                draft.clone(),
-            )
-            .placeholder("Name")
-            .on_change(|app: &mut App, _, v| app.organizer.renaming = Some(v))
-            .on_submit(|app: &mut App, _| save_rename(app))
-            .build(cx)
-            .w_full(),
-        ))
-        .child(
-            row().w_full().child(el().grow(1.0)).child(
-                ui::button(cx, "organizer-rename-save", "Rename", Kind::Quiet)
-                    .disabled(draft.trim().is_empty() || draft == cur.name)
-                    .on_press(|app: &mut App, _| save_rename(app))
-                    .build(cx),
-            ),
-        );
-
-    let confirm_clear = o.confirming == Some(ConfirmAction::Clear);
-    let clear_label = if confirm_clear {
-        format!("Delete all {} items?", cur.item_count)
-    } else {
-        "Clear collection".to_string()
-    };
-    let mut danger = vec![
-        ui::button(cx, "organizer-clear-col", &clear_label, Kind::Danger)
-            .disabled(cur.item_count == 0)
-            .on_press(|app: &mut App, _| {
-                if app.organizer.confirming == Some(ConfirmAction::Clear) {
-                    clear_collection(app);
-                } else {
-                    app.organizer.confirming = Some(ConfirmAction::Clear);
-                }
-            })
-            .build(cx),
-    ];
-    if o.collection_id != ORGANIZER_DEFAULT_COLLECTION_ID {
-        let del_label = if o.confirming == Some(ConfirmAction::Delete) {
-            "Confirm delete"
-        } else {
-            "Delete collection"
-        };
-        danger.push(
-            ui::button(cx, "organizer-delete-col", del_label, Kind::Danger)
-                .on_press(|app: &mut App, _| {
-                    if app.organizer.confirming == Some(ConfirmAction::Delete) {
-                        delete_collection(app);
-                    } else {
-                        app.organizer.confirming = Some(ConfirmAction::Delete);
-                    }
-                })
-                .build(cx),
-        );
-    }
-    panel
-        .child(
-            ui::text::label(t, "Deleting a collection moves its items to Default.")
-                .color(t.colors.text_muted),
-        )
-        .child(ui::controls(cx, danger))
-        .build(cx)
 }
 
 // ---- Toolbar & panels --------------------------------------------------------------------
@@ -1684,15 +1610,8 @@ fn main_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let mut out = bar.build(app, cx);
     // Panels opened from More hang under its button.
     let more = format!("{TOOLBAR}-more");
-    match o.panel {
-        Some(Panel::Manual) => out = out.child(manual_stash_panel(app, cx, &more)),
-        Some(Panel::NewCollection) if compact => {
-            out = out.child(new_collection_panel(app, cx, &more));
-        }
-        Some(Panel::EditCollection) if compact => {
-            out = out.child(edit_collection_panel(app, cx, &more));
-        }
-        _ => {}
+    if o.panel == Some(Panel::Manual) {
+        out = out.child(manual_stash_panel(app, cx, &more));
     }
     out
 }
@@ -1910,6 +1829,16 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
             )])
             .build(t);
     }
+    if let Some(message) = &o.list_error {
+        return ui::part("organizer-table-region")
+            .body([ui::error_state(
+                cx,
+                "organizer-items-error",
+                message,
+                |s: &mut App, _| reload_all(s),
+            )])
+            .build(t);
+    }
     if sorted.is_empty() {
         let filtering = !o.search.trim().is_empty() || !o.statuses.is_empty();
         let (title, msg) = if filtering {
@@ -1920,7 +1849,7 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
         } else {
             (
                 "No items in this collection",
-                "Send a message here from any message's menu, or use Stash latest in the header.",
+                "In History or Repeater, open a message's menu and choose Send to, then Organizer. Stash latest exchange in the header takes the newest one.",
             )
         };
         return ui::part("organizer-table-region")
@@ -2161,7 +2090,6 @@ fn response_half<'a>(
 
 fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let o = &app.organizer;
 
     let Some(detail) = o
@@ -2169,18 +2097,25 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .as_ref()
         .filter(|d| Some(d.item.id) == o.selected_id)
     else {
-        let (key, title, msg) = if o.selected_id.is_some() {
-            ("organizer-detail-loading", "Loading item…", None)
-        } else {
-            (
+        let body = match (o.selected_id, &o.detail_error) {
+            (Some(id), Some((failed, message))) if id == *failed => ui::error_state(
+                cx,
+                "organizer-detail-error",
+                message,
+                move |s: &mut App, _| load_detail(s, id),
+            ),
+            (Some(_), _) => {
+                ui::empty_state(cx, "organizer-detail-loading", "Loading item…", None, None)
+            }
+            (None, _) => ui::empty_state(
+                cx,
                 "organizer-detail-empty",
                 "Select an item",
                 Some("Its request and response, notes and status show here."),
-            )
+                None,
+            ),
         };
-        return ui::part("organizer-detail")
-            .body([ui::empty_state(cx, key, title, msg, None)])
-            .build(t);
+        return ui::part("organizer-detail").body([body]).build(t);
     };
 
     let item = &detail.item;
@@ -2222,39 +2157,8 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .max_w(160.0)
         .build(cx);
 
-    let notes_dirty = o.notes_draft != item.notes;
-    let notes_row = row()
-        .key("organizer-notes-row")
-        .w_full()
-        .shrink(0.0)
-        .h(tk.control_h + 2.0 * space::SM)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::field(
-                cx,
-                "organizer-notes-input",
-                "Item notes",
-                o.notes_draft.clone(),
-            )
-            .placeholder("Notes")
-            .on_change(|app: &mut App, _, v| app.organizer.notes_draft = v)
-            .on_submit(move |app: &mut App, _| save_item_notes(app, id))
-            .build(cx)
-            .w(0.0)
-            .grow(1.0)
-            .min_w(120.0),
-        )
-        .child(
-            ui::button(cx, "organizer-notes-save", "Save notes", Kind::Quiet)
-                .disabled(!notes_dirty)
-                .on_press(move |app: &mut App, _| save_item_notes(app, id))
-                .build(cx)
-                .shrink(0.0),
-        )
-        .child(status_sel.shrink(0.0))
-        .child(move_sel.shrink(0.0));
+    let (host, path) = split_item_url(&item.url);
+    let title = format!("{} {host}{path}", item.method);
 
     let text = shown_request(o).unwrap_or_default();
     let scope = id.to_string();
@@ -2270,7 +2174,9 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         });
 
     ui::part("organizer-detail")
-        .body([notes_row, messages])
+        .title(title)
+        .actions([status_sel, move_sel])
+        .body([messages, notes::area(app, cx, item)])
         .build(t)
 }
 
@@ -2351,7 +2257,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .child(main_toolbar(app, cx, main_w))
         .child(split);
 
-    if compact {
+    let pane = if compact {
         col()
             .key("organizer-pane")
             .w_full()
@@ -2364,7 +2270,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .h_full()
             .child(sidebar_view(app, cx))
             .child(main_col)
-    }
+    };
+    pane.children(dialogs::open(&app.organizer, cx))
 }
 
 #[cfg(test)]
@@ -2443,32 +2350,32 @@ mod tests {
 
         let mut o = State::default();
         apply_detail(&mut o, load_item_detail(&store, &blobs, a.id).unwrap());
-        assert_eq!(o.notes_draft, "stored");
+        assert_eq!(o.notes.draft, "stored");
 
         // Typing, then a status change reloads the same item: the typing stays.
-        o.notes_draft = "unsaved".to_string();
+        o.notes.draft = "unsaved".to_string();
         store
             .update_organizer_item(a.id, Some(OrganizerStatus::Done), None)
             .unwrap();
         apply_detail(&mut o, load_item_detail(&store, &blobs, a.id).unwrap());
-        assert_eq!(o.notes_draft, "unsaved");
+        assert_eq!(o.notes.draft, "unsaved");
         assert_eq!(
             o.detail.as_ref().unwrap().item.status,
             OrganizerStatus::Done
         );
 
         // Notes changed in the store while the field was untouched: the stored notes show.
-        o.notes_draft = "stored".to_string();
+        o.notes.draft = "stored".to_string();
         apply_detail(&mut o, load_item_detail(&store, &blobs, a.id).unwrap());
         store
             .update_organizer_item(a.id, None, Some("changed elsewhere"))
             .unwrap();
         apply_detail(&mut o, load_item_detail(&store, &blobs, a.id).unwrap());
-        assert_eq!(o.notes_draft, "changed elsewhere");
+        assert_eq!(o.notes.draft, "changed elsewhere");
 
         // Another item shows its own notes.
         apply_detail(&mut o, load_item_detail(&store, &blobs, b.id).unwrap());
-        assert_eq!(o.notes_draft, "");
+        assert_eq!(o.notes.draft, "");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

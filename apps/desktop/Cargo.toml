@@ -11,7 +11,7 @@ name = "penta-weft"
 path = "src/main.rs"
 
 [dependencies]
-weft = { git = "https://github.com/d41sys/weft.git", rev = "e8e15ba45afd9d9d29154abdb067efccf9344e13", features = ["kit", "md"] }
+weft = { git = "https://github.com/d41sys/weft.git", rev = "7da572caa10c1e543e61ea5939ff968b798851c4", features = ["kit", "md"] }
 penta-core = { path = "../../crates/penta-core" }
 penta-proxy = { path = "../../crates/penta-proxy" }
 penta-policy = { path = "../../crates/penta-policy" }
@@ -31,7 +31,7 @@ vt100 = "0.18"
 # The status bar's memory in use and the avatar menu's machine name.
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 # Toolbars measure their words with the fonts Weft draws them with.
-weft-text = { git = "https://github.com/d41sys/weft.git", rev = "e8e15ba45afd9d9d29154abdb067efccf9344e13" }
+weft-text = { git = "https://github.com/d41sys/weft.git", rev = "7da572caa10c1e543e61ea5939ff968b798851c4" }
 
 [lints.rust]
 unsafe_code = "forbid"

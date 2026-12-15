@@ -1,43 +1,67 @@
-== identities-empty
-press authz-tab:1
+== identity-added
+press authz-add-identity
+focus authz-id-0-name:input
+type Low-privilege user with a name long enough to be cut in the list
+focus authz-id-0-token:input
+type Bearer abc
+focus authz-id-0-cookie:input
+type sid=user_b_session; role=viewer
+focus authz-id-0-headers:area
+type X-Tenant-Id: 42
+key Enter
+type not a header
+press authz-id-color-green
+tick 100
+settle
+== two-identities
+press authz-add-identity
+focus authz-id-1-name:input
+type Admin
+focus authz-id-1-token:input
+type Bearer admin
+tick 100
+settle
+== identity-errors
+press authz-save-settings
+tick 100
+settle
+== identities-saved
+press authz-id-row-0
+focus authz-id-0-headers:area
+key a cmd
+type X-Tenant-Id: 42
+press authz-save-settings
+tick 200
+settle
+== identity-removed
+press authz-id-row-1
+press authz-id-1-remove
+tick 100
+settle
+== options
+press authz-tab:2
 tick 100
 settle
 == vault-role-open
 press authz-vault-store-role
 tick 100
 settle
-== identity
-press authz-vault-store-role:list:2
-press authz-add-identity
-focus authz-id-0-name:input
-type Low-privilege user with a name long enough to be cut in the matrix
-focus authz-id-0-cookie:input
-type sid=user_b_session; role=viewer
-focus authz-id-0-headers:area
-type Authorization: Bearer abc
-key Enter
-type not a header
-press authz-opt-unsafe
-tick 100
-settle
-== form-errors
+== options-errors
+key Escape
 focus authz-similarity:input
 key a cmd
 type 2
+press authz-opt-unauth
+press authz-opt-unsafe
 press authz-save-settings
 tick 100
 settle
 scroll-to-end authz-settings-scroll
 settle
-== saved
+== options-saved
 focus authz-similarity:input
 key a cmd
 type 0.9
-scroll authz-settings-scroll -5000
-focus authz-id-0-headers:area
-key a cmd
-type Authorization: Bearer abc
-press authz-opt-unauth
 press authz-save-settings
 tick 200
 settle
@@ -77,12 +101,16 @@ settle
 press authz-run-batch
 tick 500
 settle
-== row-selected
-press authz-matrix-row-1
+== cell-chosen
+press authz-cell-0-failed
 tick 300
 settle
-== request-side
-press authz-inspector-side:1
+== original-shown
+press authz-show-original
+tick 300
+settle
+== pair-hidden
+press authz-hide
 tick 100
 settle
 == filter-open

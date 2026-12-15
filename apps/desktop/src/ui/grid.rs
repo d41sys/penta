@@ -68,26 +68,35 @@ fn frame<S>(ink: &Ink, column: usize, width: f32) -> El<S> {
         .clip()
 }
 
-/// A head cell: sans label, sentence case, muted; `numeric` heads align with their figures.
+/// Whether a head `label` is cut with "…" in a `column` of `width`: wider than the room the
+/// cell leaves it.
+fn label_is_cut(ink: &Ink, column: usize, width: f32, label: &str) -> bool {
+    let start = if column == 0 { ink.inset } else { ink.pad };
+    super::text_w(ink.size, label) > width - start - ink.pad
+}
+
+/// A head cell: sans label, sentence case, muted; `numeric` heads align with their figures. A
+/// label the column cuts has its full words as a tooltip; one that fits has none.
 pub fn header_cell<S>(ink: &Ink, column: usize, width: f32, label: &str, numeric: bool) -> El<S> {
+    let head = text(label)
+        .font_size(ink.size)
+        .line_height(ink.line_h)
+        .weight(REGULAR)
+        .color(ink.muted)
+        .max_lines(1);
+    let head = if label_is_cut(ink, column, width, label) {
+        head.tooltip(label)
+    } else {
+        head
+    };
     frame(ink, column, width)
         .role(Role::ColumnHeader)
         .a11y_column_index(column)
-        .child(
-            text(label)
-                .font_size(ink.size)
-                .line_height(ink.line_h)
-                .weight(REGULAR)
-                .color(ink.muted)
-                .max_lines(1)
-                .w(0.0)
-                .grow(1.0)
-                .text_align(if numeric {
-                    TextAlign::End
-                } else {
-                    TextAlign::Start
-                }),
-        )
+        .child(head.w(0.0).grow(1.0).text_align(if numeric {
+            TextAlign::End
+        } else {
+            TextAlign::Start
+        }))
 }
 
 /// A body cell holding `inner` (a text takes the cell's width and ends in "…").
@@ -415,4 +424,34 @@ pub fn row_of<S: 'static>(
         );
     }
     line.children(cells)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ink() -> Ink {
+        Ink::of(&crate::shell::appearance::Appearance::default().themes().1)
+    }
+
+    #[test]
+    fn a_head_has_a_tooltip_only_when_its_column_cuts_it() {
+        let ink = ink();
+        let label = "Authorization";
+        let full = super::super::text_w(ink.size, label);
+        let wide = full + ink.inset + ink.pad + 8.0;
+        assert!(
+            !label_is_cut(&ink, 0, wide, label),
+            "a wide column shows it whole"
+        );
+        assert!(
+            !label_is_cut(&ink, 1, full + 2.0 * ink.pad, label),
+            "an exact fit is not cut"
+        );
+        assert!(
+            label_is_cut(&ink, 1, full, label),
+            "a narrowed column cuts it"
+        );
+        assert!(label_is_cut(&ink, 0, 40.0, label));
+    }
 }

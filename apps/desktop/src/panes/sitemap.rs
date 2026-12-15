@@ -19,7 +19,9 @@ use weft::{
 };
 
 use crate::App;
-use crate::host::{Detail, Host};
+use crate::host::Host;
+use crate::panes::editor::pair::{self, Half, Pair, Status, Which};
+use crate::panes::history::HistoryDetail;
 use crate::panes::message::{self, MenuKind, Message};
 use crate::panes::refresh::{Due, Refresh};
 use crate::panes::{Pane, history, issues, repeater, scope};
@@ -41,6 +43,8 @@ const COUNT_W: f32 = 40.0;
 /// The tree's starting width beside the requests, and height above them when narrow.
 const TREE_W: f32 = 320.0;
 const TREE_H: f32 = 200.0;
+/// The tree's title strip, which the delete panel hangs from.
+const TREE_STRIP: &str = "sitemap-tree-strip";
 
 fn record_scheme(record: &TrafficRecord) -> &'static str {
     match record.scheme {
@@ -783,21 +787,20 @@ enum Panel {
 enum MenuTarget {
     Node(String),
     Request(i64),
-    Detail,
 }
 
 /// The chosen exchange's request and response, as read.
 enum Exchange {
     Loading(i64),
     Failed(i64, String),
-    Read(Box<Detail>),
+    Read(Box<HistoryDetail>),
 }
 
 impl Exchange {
     fn id(&self) -> i64 {
         match self {
             Exchange::Loading(id) | Exchange::Failed(id, _) => *id,
-            Exchange::Read(d) => d.record.id,
+            Exchange::Read(d) => d.detail.record.id,
         }
     }
 }
@@ -822,6 +825,12 @@ pub struct State {
     pending_reload: bool,
     pub(crate) refresh: Refresh,
     exchange: Option<Exchange>,
+    /// Moves whenever `exchange` is replaced, for the pair's memoised lines.
+    exchange_rev: u64,
+    /// The shared message pair under the requests, shown while a request is chosen.
+    pub pair: pair::State,
+    request_menu: ContextMenuModel,
+    response_menu: ContextMenuModel,
     /// The tree's share of the body (beside the rest, over it when the pane is narrow), and
     /// the share of the rest the requests take.
     tree_split: ui::SplitState,
@@ -854,6 +863,10 @@ impl Default for State {
             pending_reload: false,
             refresh: Refresh::default(),
             exchange: None,
+            exchange_rev: 0,
+            pair: pair::State::default(),
+            request_menu: ContextMenuModel::new(),
+            response_menu: ContextMenuModel::new(),
             tree_split: ui::SplitState::default(),
             requests_ratio: ui::SplitState::new(0.45),
             menu: ContextMenuModel::new(),
@@ -964,13 +977,13 @@ impl State {
             .collect()
     }
 
-    /// The exchange the right side shows: the one picked, else the node's newest.
+    /// The request the operator picked in the chosen branch; the pair shows it. None until a
+    /// row is chosen.
     fn chosen_exchange(&self) -> Option<i64> {
-        let node = self.selected_node()?;
-        let ids = subtree_ids(node);
-        self.selected_exchange
-            .filter(|id| ids.contains(id))
-            .or_else(|| ids.first().copied())
+        let id = self.selected_exchange?;
+        subtree_ids(self.selected_node()?)
+            .contains(&id)
+            .then_some(id)
     }
 }
 
@@ -978,6 +991,7 @@ impl State {
 
 pub fn opened(app: &mut App, _act: &mut Act) {
     if !app.sitemap.loaded && !app.sitemap.loading {
+        pair::load_wrap(app, |s| &mut s.sitemap.pair);
         reload(app);
     } else if app.sitemap.refresh.opened() {
         read_again(app);
@@ -1224,6 +1238,12 @@ fn select_exchange(app: &mut App, id: i64) {
     load_chosen(app);
 }
 
+/// Hide: the pair goes and no request is chosen.
+fn hide_exchange(app: &mut App, _act: &mut Act) {
+    app.sitemap.selected_exchange = None;
+    load_chosen(app);
+}
+
 /// Read the chosen exchange's request and response, unless they are read or being read.
 fn load_chosen(app: &mut App) {
     let Some(id) = app.sitemap.chosen_exchange() else {
@@ -1236,14 +1256,15 @@ fn load_chosen(app: &mut App) {
     }
     let Some(host) = app.host.clone() else { return };
     app.sitemap.exchange = Some(Exchange::Loading(id));
-    app.spawn(host.traffic_detail(id), move |app, _, result| {
+    app.spawn(host.history_detail(id), move |app, _, result| {
         // A later choice wins over this read.
         if app.sitemap.exchange.as_ref().map(Exchange::id) != Some(id) {
             return;
         }
+        app.sitemap.exchange_rev = app.sitemap.exchange_rev.wrapping_add(1);
         app.sitemap.exchange = Some(match result {
             Ok(d) => Exchange::Read(Box::new(d)),
-            Err(e) => Exchange::Failed(id, e.to_string()),
+            Err(e) => Exchange::Failed(id, e),
         });
     });
 }
@@ -1376,7 +1397,7 @@ fn delete_panel(app: &App, cx: &Cx, key: &str) -> Option<El<App>> {
         )
     };
     Some(
-        ui::popover_panel("sitemap-delete-panel", "sitemap-tree-head", title)
+        ui::popover_panel("sitemap-delete-panel", TREE_STRIP, title)
             .child(
                 col()
                     .w_full()
@@ -1505,14 +1526,13 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
     let s = &app.sitemap;
 
     let count = s.visible.len();
-    let head = ui::section_header(
-        cx,
-        "sitemap-tree-head",
-        "Site map",
-        [ui::text::figure(t, s.rows.len().to_string())
-            .color(t.colors.text_muted)
-            .tooltip(format!("{} recorded requests", s.rows.len()))
-            .shrink(0.0)],
+    let strip = ui::part::title_strip(
+        t,
+        TREE_STRIP,
+        Some("Site map"),
+        Some(&s.rows.len().to_string()),
+        None,
+        [],
     );
 
     let state = if !s.loaded && (s.loading || app.host.is_some()) {
@@ -1555,13 +1575,7 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
         None
     };
     if let Some(state) = state {
-        return col()
-            .key("sitemap-tree-region")
-            .w_full()
-            .h_full()
-            .fill(ui::color::well(t))
-            .child(head)
-            .child(state);
+        return ui::part("sitemap-tree").bar(strip).body([state]).build(t);
     }
 
     let visible = Rc::clone(&s.visible);
@@ -1702,13 +1716,9 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
         },
     );
 
-    col()
-        .key("sitemap-tree-region")
-        .w_full()
-        .h_full()
-        .fill(ui::color::well(t))
-        .child(head)
-        .child(
+    ui::part("sitemap-tree")
+        .bar(strip)
+        .well(
             col()
                 .w_full()
                 .grow(1.0)
@@ -1716,135 +1726,47 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
                 .fade_scroll_y(cx, "sitemap-tree-scroll", ui::Surface::Well)
                 .child(tree_list.w_full()),
         )
+        .build(t)
 }
 
 // ---- Requests table ----------------------------------------------------------------------
 
-struct InspCol {
-    id: &'static str,
-    title: &'static str,
-    width: f32,
-    numeric: bool,
-    keep: u8,
-}
-
-const INSP_COLS: [InspCol; 6] = [
-    InspCol {
-        id: "id",
-        title: "#",
-        width: 64.0,
-        numeric: true,
-        keep: 5,
-    },
-    InspCol {
-        id: "method",
-        title: "Method",
-        width: 72.0,
-        numeric: false,
-        keep: 6,
-    },
-    InspCol {
-        id: "path",
-        title: "Path",
-        width: 180.0,
-        numeric: false,
-        keep: 7,
-    },
-    InspCol {
-        id: "status",
-        title: "Status",
-        width: 68.0,
-        numeric: true,
-        keep: 4,
-    },
-    InspCol {
-        id: "tool",
-        title: "Tool",
-        width: 84.0,
-        numeric: false,
-        keep: 2,
-    },
-    InspCol {
-        id: "issues",
-        title: "Issues",
-        width: 60.0,
-        numeric: true,
-        keep: 1,
-    },
+const REQUEST_COLS: [grid::Col<'static>; 6] = [
+    grid::Col::num("#", 64.0).drops(3),
+    grid::Col::text("Method", 72.0).drops(2),
+    grid::Col::fill("Path", 120.0),
+    grid::Col::num("Status", 68.0).drops(4),
+    grid::Col::text("Tool", 84.0).drops(5),
+    grid::Col::num("Issues", 60.0).drops(6),
 ];
 
-fn fit_inspector_cols(room: f32) -> Vec<(usize, f32)> {
-    let mut cols: Vec<usize> = (0..INSP_COLS.len()).collect();
-    let path_min = 120.0;
-    let least = |cols: &[usize]| -> f32 {
-        cols.iter()
-            .map(|&i| if i == 2 { path_min } else { INSP_COLS[i].width })
-            .sum()
-    };
-    while cols.len() > 2 && least(&cols) > room {
-        if let Some(at) = (0..cols.len()).min_by_key(|&at| INSP_COLS[cols[at]].keep) {
-            cols.remove(at);
-        } else {
-            break;
-        }
-    }
-    let mut widths: Vec<(usize, f32)> = cols.iter().map(|&i| (i, INSP_COLS[i].width)).collect();
-    let total: f32 = widths.iter().map(|(_, w)| w).sum();
-    if let Some(at) = cols
-        .iter()
-        .position(|&i| i == 2)
-        .or(cols.len().checked_sub(1))
-    {
-        let (_, w) = &mut widths[at];
-        *w = (*w + room - total).max(path_min);
-    }
-    widths
-}
-
-fn requests_region(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The requests of the chosen branch, newest first, in a part of their own.
+fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let s = &app.sitemap;
 
     if s.selected_node().is_none() {
-        return ui::empty_state(
-            cx,
-            "sitemap-inspector-empty",
-            "Select a host or folder",
-            Some("Its requests list here, newest first."),
-            None,
-        );
+        return ui::part("sitemap-requests")
+            .title("Requests")
+            .body([ui::empty_state(
+                cx,
+                "sitemap-inspector-empty",
+                "Select a host or folder",
+                Some("Its requests list here, newest first."),
+                None,
+            )])
+            .build(t);
     }
     let requests: Rc<[SiteMapRow]> = Rc::from(s.selected_requests());
+    let total = requests.len();
     let chosen_id = s.chosen_exchange();
-
-    let cols: Rc<[(usize, f32)]> = Rc::from(fit_inspector_cols(width.max(240.0)));
-    let min_w: f32 = cols.iter().map(|(_, w)| *w).sum();
+    let room = width.max(240.0);
     let ink = grid::Ink::of(t);
+    let head = grid::Table::new(&ink, &REQUEST_COLS).fit(room).head();
 
-    let mut head_row = row()
-        .role(Role::Row)
-        .w_full()
-        .min_w(min_w)
-        .h(ink.row_h)
-        .fill(ui::color::island(t))
-        .align(Align::Center);
-    for (d, &(ci, w)) in cols.iter().enumerate() {
-        let c = &INSP_COLS[ci];
-        head_row = head_row.child(grid::header_cell(&ink, d, w, c.title, c.numeric));
-    }
-    head_row = head_row.child(
-        el().absolute()
-            .left(0.0)
-            .right(0.0)
-            .bottom(0.0)
-            .h(1.0)
-            .fill(ink.line),
-    );
-
-    let row_count = requests.len();
     let req_list = list(
         "sitemap-inspector-grid",
-        row_count,
+        total,
         {
             let requests = Rc::clone(&requests);
             move |i| format!("sitemap-req-{}", requests[i].id)
@@ -1852,42 +1774,36 @@ fn requests_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         move |_app: &App, cx: &Cx, i| {
             let t = cx.theme();
             let ink = grid::Ink::of(t);
+            let table = grid::Table::new(&ink, &REQUEST_COLS).fit(room);
             let r = &requests[i];
-            let selected = chosen_id == Some(r.id);
             let id = r.id;
-            let cells = cols.iter().enumerate().map(|(d, &(ci, w))| {
-                let inner = match INSP_COLS[ci].id {
-                    "id" => Some(
-                        grid::data(&ink, r.id.to_string(), ink.muted).text_align(TextAlign::End),
-                    ),
-                    "method" => Some(grid::data(
-                        &ink,
-                        r.method.clone(),
-                        theme::method_color(t, &r.method),
-                    )),
-                    "path" => {
-                        Some(grid::data(&ink, r.path.clone(), ink.body).tooltip(r.path.clone()))
-                    }
-                    "status" => {
-                        let s = if r.status_code > 0 {
-                            r.status_code.to_string()
-                        } else {
-                            "—".to_string()
-                        };
-                        let c =
-                            theme::status_color(t, (r.status_code > 0).then_some(r.status_code));
-                        Some(grid::data(&ink, s, c).text_align(TextAlign::End))
-                    }
-                    "tool" => Some(grid::data(&ink, tool_label(r.tool), ink.muted)),
-                    "issues" => (r.findings > 0).then(|| {
-                        grid::data(&ink, r.findings.to_string(), t.colors.danger)
-                            .text_align(TextAlign::End)
-                    }),
-                    _ => None,
-                };
-                grid::cell(&ink, d, w, inner)
-            });
-            grid::row_of(&ink, selected, None, min_w, cells)
+            let status = if r.status_code > 0 {
+                r.status_code.to_string()
+            } else {
+                "—".to_string()
+            };
+            let status_ink = theme::status_color(t, (r.status_code > 0).then_some(r.status_code));
+            table
+                .row(
+                    chosen_id == Some(id),
+                    [
+                        Some(
+                            grid::data(&ink, id.to_string(), ink.muted).text_align(TextAlign::End),
+                        ),
+                        Some(grid::data(
+                            &ink,
+                            r.method.clone(),
+                            theme::method_color(t, &r.method),
+                        )),
+                        Some(grid::mono(&ink, r.path.clone(), ink.body)),
+                        Some(grid::data(&ink, status, status_ink).text_align(TextAlign::End)),
+                        Some(grid::data(&ink, tool_label(r.tool), ink.muted)),
+                        (r.findings > 0).then(|| {
+                            grid::data(&ink, r.findings.to_string(), t.colors.danger)
+                                .text_align(TextAlign::End)
+                        }),
+                    ],
+                )
                 .key(format!("sitemap-req-{id}"))
                 .cursor(Cursor::Pointer)
                 .on_press(move |app: &mut App| select_exchange(app, id))
@@ -1900,132 +1816,111 @@ fn requests_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         },
     );
 
-    col()
-        .key("sitemap-inspector-region")
-        .w_full()
-        .h_full()
-        .child(head_row.shrink(0.0))
-        .child(
+    let strip = ui::part::title_strip(
+        t,
+        "sitemap-requests-strip",
+        Some("Requests"),
+        Some(&ui::count_label(total, "request", "requests")),
+        None,
+        [],
+    );
+    ui::part("sitemap-requests")
+        .bar(strip)
+        .body([
+            head,
             col()
                 .w_full()
                 .grow(1.0)
                 .h(0.0)
                 .fade_scroll_y(cx, "sitemap-inspector-scroll", ui::Surface::Island)
                 .child(req_list.w_full()),
-        )
+        ])
+        .build(t)
 }
 
 // ---- Request and response ----------------------------------------------------------------
 
-fn message_well(cx: &Cx, key: &str, title: &str, text: &str, empty: &str) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let copy = (!text.is_empty()).then(|| {
-        let content = text.to_string();
-        let label = format!("Copy {}", title.to_ascii_lowercase());
-        ui::icon_button(cx, &format!("{key}-copy"), &label, Builtin::Copy)
-            .on_press(move |app: &mut App, act| {
-                act.copy(content.clone());
-                app.toast(Tone::Neutral, "Copied.");
-            })
-            .build(cx)
-            .tooltip(label)
-    });
-    let body = if text.is_empty() {
-        col()
-            .key(format!("{key}-empty"))
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .pad(tk.inset)
-            .fill(ui::color::well(t))
-            .center()
-            .child(ui::text::body(t, empty).color(t.colors.text_muted))
-    } else {
-        ui::code_view(
-            format!("{key}-view"),
-            text.to_string(),
-            ui::text_version(text),
-        )
-        .build(cx)
+/// The status line of one half: the response's status, then its protocol and, when the
+/// exchange has no status to show (pending, failed, dropped), why.
+fn status_of(d: &HistoryDetail, which: Which) -> Status {
+    let r = &d.detail.record;
+    let mut facts = vec![r.http_version.clone()];
+    if which == Which::Request {
+        facts.insert(0, r.host.clone());
+        facts.retain(|f| !f.is_empty());
+        return Status {
+            code: None,
+            facts,
+            note: None,
+        };
+    }
+    facts.retain(|f| !f.is_empty());
+    let note = match r.state {
+        penta_core::TrafficState::Pending => Some("pending: waiting for the response".to_string()),
+        penta_core::TrafficState::Complete if r.status_code == 0 => Some("no response".to_string()),
+        penta_core::TrafficState::Complete => None,
+        s if r.state_reason.is_empty() => Some(s.as_db_str().to_string()),
+        s => Some(format!("{}: {}", s.as_db_str(), r.state_reason)),
     };
-    col()
-        .key(key)
-        .w_full()
-        .h_full()
-        .child(ui::section_header(cx, &format!("{key}-head"), title, copy))
-        .child(body)
+    Status {
+        code: Some(r.status_code),
+        facts,
+        note,
+    }
 }
 
-fn exchange_region(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let detail = match &app.sitemap.exchange {
-        None => {
-            return ui::empty_state(
-                cx,
-                "sitemap-exchange-empty",
-                "No request chosen",
-                Some("Choose a request above to read it and its response."),
-                None,
-            );
-        }
-        Some(Exchange::Loading(_)) => {
-            return ui::empty_state(
-                cx,
-                "sitemap-exchange-loading",
-                "Loading request…",
-                None,
-                None,
-            );
-        }
-        Some(Exchange::Failed(id, e)) => {
-            return ui::empty_state(
-                cx,
-                "sitemap-exchange-error",
-                &format!("Request {id} could not be read"),
-                Some(e),
-                Some(
-                    ui::button(cx, "sitemap-exchange-retry", "Retry", Kind::Quiet)
-                        .on_press(|app: &mut App, _| load_chosen(app))
-                        .build(cx),
-                ),
-            );
-        }
-        Some(Exchange::Read(d)) => d,
+/// The shared pair of the chosen request: both halves with Pretty, Headers, Raw and Hex, Wrap,
+/// Copy and Hide.
+fn exchange_pair(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let s = &app.sitemap;
+    let read = match &s.exchange {
+        Some(Exchange::Read(d)) => Some(d),
+        _ => None,
     };
-    let request = message_well(
-        cx,
-        "sitemap-request",
-        "Request",
-        &detail.request_text,
-        "No request stored.",
-    );
-    let response = message_well(
-        cx,
-        "sitemap-response",
-        "Response",
-        &detail.response_text,
-        "No response was received.",
-    );
-    let sides = if Size::of(width) == Size::Compact {
-        col()
-            .child(request.h(0.0).grow(1.0))
-            .child(ui::divider(t))
-            .child(response.h(0.0).grow(1.0))
-    } else {
-        row()
-            .child(request.w(0.0).grow(1.0))
-            .child(ui::vdivider(t))
-            .child(response.w(0.0).grow(1.0))
+    let failed = match &s.exchange {
+        Some(Exchange::Failed(id, e)) => Some(format!(
+            "Request {id} could not be read: {e}. Choose it again to retry."
+        )),
+        _ => None,
     };
-    sides
-        .key("sitemap-exchange")
-        .w_full()
-        .h_full()
-        .on_context_menu_with(|app: &mut App, _, ev: ContextEvent| {
-            app.sitemap.menu_target = Some(MenuTarget::Detail);
-            app.sitemap.menu.open_at(ev.at);
-        })
+    let id = s.chosen_exchange();
+    let half = |which: Which| {
+        let (words, model, get): (
+            &str,
+            &ContextMenuModel,
+            fn(&mut App) -> &mut ContextMenuModel,
+        ) = match which {
+            Which::Request => ("Reading the request…", &s.request_menu, |s| {
+                &mut s.sitemap.request_menu
+            }),
+            Which::Response => ("Reading the response…", &s.response_menu, |s| {
+                &mut s.sitemap.response_menu
+            }),
+        };
+        let words = match (&failed, read, which) {
+            (Some(f), _, _) => f.as_str(),
+            (None, Some(_), Which::Request) => "No request stored.",
+            (None, Some(_), Which::Response) => "This exchange has no response.",
+            _ => words,
+        };
+        let half = match read {
+            Some(d) => {
+                Half::read(&d.view, which, s.exchange_rev, words).status(status_of(d, which))
+            }
+            None => Half::empty(words),
+        };
+        match id.filter(|_| model.is_open() && read.is_some()) {
+            Some(id) => half.menu(model, get, request_menu(app, cx, id)),
+            None if read.is_some() => half.menu(model, get, Vec::new()),
+            None => half,
+        }
+    };
+    Pair::new("sitemap", &s.pair, |s| &mut s.sitemap.pair)
+        .width(width)
+        .hide(hide_exchange)
+        .request(half(Which::Request))
+        .response(half(Which::Response))
+        .build(cx)
 }
 
 // ---- Message menu ------------------------------------------------------------------------
@@ -2033,7 +1928,7 @@ fn exchange_region(app: &App, cx: &Cx, width: f32) -> El<App> {
 /// The message of row `id`, read in full when it is the one shown.
 fn row_message(s: &State, id: i64) -> Option<Message> {
     if let Some(Exchange::Read(d)) = s.exchange.as_ref().filter(|x| x.id() == id) {
-        return Some(Message::from_detail(d, SOURCE));
+        return Some(Message::from_detail(&d.detail, SOURCE));
     }
     let r = s.rows_by_id.get(&id).and_then(|&i| s.rows.get(i))?;
     Some(Message {
@@ -2134,10 +2029,6 @@ fn message_menu(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
             message::menu(app, cx, &msg, kind)
         }
         Some(MenuTarget::Request(id)) => request_menu(app, cx, *id),
-        Some(MenuTarget::Detail) => match &s.exchange {
-            Some(Exchange::Read(d)) => request_menu(app, cx, d.record.id),
-            _ => Vec::new(),
-        },
         None => Vec::new(),
     }
 }
@@ -2177,7 +2068,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let s = &app.sitemap;
     let width = app.pane_width(cx, Pane::SiteMap);
     let compact = Size::of(width) == Size::Compact;
-    // The tree beside the requests over the request view; over them when the pane is narrow.
+    // The tree beside the requests; the pair joins under the requests once one is chosen. Over
+    // them when the pane is narrow.
     let split = ui::split(
         "sitemap-split",
         "Resize the tree",
@@ -2194,21 +2086,25 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         split.initial_px(TREE_W).min(200.0, 360.0).max_first(560.0)
     }
     .bounds(0.05, 0.95);
-    let right = ui::split(
-        "sitemap-right-split",
-        "Resize requests and the request view",
-        &s.requests_ratio,
-        split.layout().second,
-    )
-    .axis(ui::Axis::Vertical)
-    .bounds(0.2, 0.8);
     let right_w = split.layout().second.0;
-    let right = right.build(
-        cx,
-        requests_region(app, cx, right_w),
-        exchange_region(app, cx, right_w),
-        |app| &mut app.sitemap.requests_ratio,
-    );
+    let right = if s.chosen_exchange().is_some() {
+        ui::split(
+            "sitemap-right-split",
+            "Resize requests and the request view",
+            &s.requests_ratio,
+            split.layout().second,
+        )
+        .axis(ui::Axis::Vertical)
+        .bounds(0.2, 0.8)
+        .build(
+            cx,
+            requests_part(app, cx, right_w),
+            exchange_pair(app, cx, right_w),
+            |app| &mut app.sitemap.requests_ratio,
+        )
+    } else {
+        requests_part(app, cx, right_w).w_full().h_full()
+    };
     let split = split.build(cx, tree_region(app, cx), right, |app| {
         &mut app.sitemap.tree_split
     });
@@ -2301,6 +2197,38 @@ mod tests {
             findings,
             mime: Mime::Html,
         }
+    }
+
+    #[test]
+    fn a_branch_shows_no_message_until_one_of_its_requests_is_chosen() {
+        let mut s = State::default();
+        s.apply_rows(mixed(6));
+        let node = s
+            .visible
+            .iter()
+            .find(|v| v.host_port == "b.test:443" && v.path == "/")
+            .map(|v| v.key.clone())
+            .unwrap();
+        s.selected_key = Some(node);
+        let held = subtree_ids(s.selected_node().unwrap());
+        let inside = held[0];
+        let outside = s
+            .rows
+            .iter()
+            .map(|r| r.id)
+            .find(|id| !held.contains(id))
+            .unwrap();
+
+        assert_eq!(
+            s.chosen_exchange(),
+            None,
+            "choosing a branch picks no request"
+        );
+        s.selected_exchange = Some(inside);
+        assert_eq!(s.chosen_exchange(), Some(inside));
+        // A request of another branch is not this branch's choice.
+        s.selected_exchange = Some(outside);
+        assert_eq!(s.chosen_exchange(), None);
     }
 
     #[test]

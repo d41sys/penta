@@ -6,10 +6,14 @@
 //! are saved to the workspace in React's format, so both apps open the same ones.
 
 mod curl;
+mod dialog;
 mod groups;
 pub(crate) mod host;
-pub(crate) mod message;
+mod race;
 mod saved;
+mod settings;
+mod strip;
+mod toolbar;
 pub(crate) mod view;
 pub(crate) mod wire;
 
@@ -27,6 +31,8 @@ use crate::App;
 use crate::host::{Detail, SendSettings};
 use crate::http_text::{parse_request, request_text};
 use crate::panes::Pane;
+use crate::panes::editor::pair;
+use crate::panes::editor::view::{DetailView, Mode};
 use crate::ui;
 
 pub use view::view;
@@ -232,10 +238,8 @@ pub enum Busy {
 pub enum Open {
     History,
     Redirect,
-    /// The request or response view switch, folded into a menu in a narrow region.
-    RequestView,
-    ResponseView,
-    /// The request settings popover (redirects, HTTP version, Content-Length, race, probe).
+    /// The request settings popover (redirects, HTTP version, Content-Length, race, probe,
+    /// and the session cookie jar and auth macros).
     Settings,
 }
 
@@ -291,23 +295,34 @@ pub struct State {
     busy: Option<Busy>,
     cancel: Option<oneshot::Sender<()>>,
     open: Option<Open>,
-    /// Request side: Raw HTTP (false) or Session & Macros (true).
-    session_view: bool,
-    /// Response view: Pretty, Headers, Raw, Hex.
-    response_view: usize,
+    /// The shared message pair's state: each half's view, wrap, the Inspector.
+    pub(crate) pair: pair::State,
+    /// The tab strip's scroll, as it last said so, and where a wheel turn is taking it.
+    strip: strip::Scroll,
+    /// The tab the strip last brought into view.
+    revealed: Option<String>,
+    /// The shown response laid out for the pair's views, with what it was laid out from.
+    shown: std::cell::RefCell<Option<(u64, Arc<DetailView>)>>,
     race_count: String,
     snippet: usize,
     tab_menu: ContextMenuModel,
     menu_tab: Option<String>,
     /// The response's message menu.
     response_menu: ContextMenuModel,
-    /// The request's share of the split, beside (or over) the response.
-    split: ui::SplitState,
+    /// The race results' share of the pane while they are shown.
+    race_split: ui::SplitState,
     /// The tab being renamed and its name so far.
     renaming: Option<(String, String)>,
     /// The From cURL dialog's command, while it is open.
     curl: Option<String>,
     session: Session,
+}
+
+/// The pair's state with the request in Raw: that is where the editor is.
+fn raw_request() -> pair::State {
+    let mut state = pair::State::default();
+    state.request = Mode::Raw;
+    state
 }
 
 impl Default for State {
@@ -332,14 +347,16 @@ impl Default for State {
             busy: None,
             cancel: None,
             open: None,
-            session_view: false,
-            response_view: 0,
+            pair: raw_request(),
+            strip: strip::Scroll::default(),
+            revealed: None,
+            shown: std::cell::RefCell::new(None),
             race_count: RACE_DEFAULT.to_string(),
             snippet: 0,
             tab_menu: ContextMenuModel::default(),
             menu_tab: None,
             response_menu: ContextMenuModel::default(),
-            split: ui::SplitState::new(0.5),
+            race_split: ui::SplitState::new(0.7),
             renaming: None,
             curl: None,
             session: Session::default(),
@@ -420,6 +437,7 @@ pub fn opened(app: &mut App, _act: &mut Act) {
         return;
     };
     app.repeater.load = Load::Loading;
+    pair::load_wrap(app, |s| &mut s.repeater.pair);
     let tabs = host.load_repeater_tabs();
     let scope = host.scope_snapshot();
     app.spawn(
@@ -490,7 +508,6 @@ fn tab_of_saved(s: saved::SavedTab) -> Tab {
 }
 
 fn seed(app: &mut App, act: &mut Act, seed: Seed) {
-    app.repeater.session_view = false;
     if app.repeater.load == Load::Loading || app.repeater.load == Load::Idle {
         app.repeater.seeds.push(seed);
     } else {
@@ -680,7 +697,6 @@ fn new_tab(app: &mut App) {
     let r = &mut app.repeater;
     let tab = Tab::blank(r.next_n(), &r.default_target);
     r.push_tab(tab);
-    r.session_view = false;
     changed(app);
 }
 
@@ -1071,7 +1087,6 @@ fn import_curl(app: &mut App) {
     // A new tab updates Content-Length, so the text has the one its body needs.
     tab.text = sync_content_length(&text).unwrap_or(text);
     r.push_tab(tab);
-    r.session_view = false;
     changed(app);
 }
 
@@ -1202,12 +1217,8 @@ fn with_header(raw: &str, target: &str, name: &str, value: &str) -> Result<Strin
     Ok(request_text(&parsed))
 }
 
-/// The active tab's raw request while its editor is shown (not Session & Macros), for find
-/// and replace.
+/// The active tab's raw request, for find and replace.
 pub(crate) fn find_request(app: &App) -> Option<&str> {
-    if app.repeater.session_view {
-        return None;
-    }
     app.repeater.tab().map(|t| t.text.as_str())
 }
 

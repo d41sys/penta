@@ -67,7 +67,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             cx,
             size,
             "settings-scope-lock",
-            "Passive-only lock",
+            scope::LOCK_LABEL,
             scope::LOCK_HELP,
             ui::tag(cx, "Locked", Tone::Warning),
         ));
@@ -75,14 +75,14 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     hosts.push(Row::stacked(
         cx,
         "settings-row-allow",
-        "Allowed hosts",
+        scope::ALLOW_LABEL,
         scope::ALLOW_HELP,
         scope::hosts_field(app, cx, "settings-scope-allow", false),
     ));
     hosts.push(Row::stacked(
         cx,
         "settings-row-deny",
-        "Denied hosts",
+        scope::DENY_LABEL,
         scope::DENY_HELP,
         scope::hosts_field(app, cx, "settings-scope-deny", true),
     ));
@@ -90,14 +90,14 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
         Row::inline(
             cx,
             "settings-row-loopback",
-            "Allow loopback target",
+            scope::LOOPBACK_LABEL,
             scope::LOOPBACK_HELP,
             scope::loopback_switch(app, cx, "settings-scope-loopback"),
         ),
         Row::inline(
             cx,
             "settings-row-record",
-            "Record out-of-scope traffic",
+            scope::RECORD_LABEL,
             scope::RECORD_HELP,
             scope::record_switch(app, cx, "settings-record-out-of-scope"),
         ),
@@ -126,8 +126,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     let rules = vec![Row::stacked(
         cx,
         "settings-row-rules",
-        "Advanced rules",
-        "Include and exclude rules by protocol, host, port and path.",
+        scope::RULES_LABEL,
+        scope::RULES_HELP,
         rules_control,
     )];
     vec![

@@ -87,11 +87,13 @@ impl App {
     }
 
     pub fn close_tab(&mut self, act: &mut Act, at: usize) {
+        crate::panes::organizer::flush_pending(self);
         self.shell.close_tab(at);
         self.opened_active(act);
     }
 
     pub fn close_pane(&mut self, act: &mut Act, pane: Pane) {
+        crate::panes::organizer::flush_pending(self);
         let before = self.shell.active_tab().map(|t| t.id);
         self.shell.close_pane(pane);
         if self.shell.active_tab().map(|t| t.id) != before {

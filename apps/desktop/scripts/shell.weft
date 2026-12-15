@@ -266,7 +266,6 @@ expect shell-add-menu max_y = 0
 expect shell-add:open-proxy w > 20
 expect shell-add:open-repeater w > 20
 expect shell-add:open-intruder w > 20
-expect shell-add:open-logger w > 20
 expect shell-add:open-organizer w > 20
 expect shell-add:open-target w > 20
 expect shell-add:open-decoder w > 20
@@ -294,6 +293,13 @@ expect shell-add:open-tools w > 20
 expect shell-add:open-extensions w > 20
 expect shell-add:open-notes w > 20
 expect shell-add:open-terminal w > 20
+# The Logger is a sub-tab of Analytics & Logs now: its name still finds that tool.
+focus shell-add-filter:input
+type logger
+tick 100
+settle
+expect shell-add:open-dashboard w > 20
+expect-missing shell-add:open-proxy
 key Escape
 tick 100
 settle
@@ -570,17 +576,17 @@ move -1 -1
 tick 100
 settle
 expect shell-tab-1 label = Repeater
-down 656 106
-up 656 106
+down 679 106
+up 679 106
 move -1 -1
 tick 100
 settle
 expect shell-tab-1 label = Proxy
-expect intercept-rules-dialog w > 100
+expect intercept-rules-panel w > 100
 key Escape
 tick 100
 settle
-expect-missing intercept-rules-dialog
+expect-missing intercept-rules-panel
 down 939 147
 up 939 147
 move -1 -1

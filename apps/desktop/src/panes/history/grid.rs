@@ -23,18 +23,15 @@ use weft::{
 };
 
 use super::filter::tool_name;
-use super::{NoteEdit, State, actions};
+use super::{Log, NoteEdit, State, actions};
 use crate::App;
 use crate::host::record_url;
-use crate::panes::{Pane, message};
+use crate::panes::message;
 use crate::theme;
 use crate::ui::{self, Tokens, grid, grid::Ink};
 
 /// Load the next page when the grid is this close to its end, px.
 const NEAR_END: f32 = 600.0;
-
-/// The grid's key: the list, `:r{id}` its rows, `:h:{column}` its header cells.
-pub const KEY: &str = "history-grid";
 
 /// A column of React's catalog (`HISTORY_COLUMNS`), its width, its store sort, whether it
 /// shows by default (`DEFAULT_HISTORY_COLUMNS`) and how long it stays as the pane narrows (the
@@ -426,6 +423,7 @@ fn cell_inner(label_key: String, what: Content, ink: &Ink) -> Option<El<App>> {
 /// One body row: its cells at their widths, the highlight tint, the choice, the line under
 /// it and what a press, a double press and a secondary press do.
 fn build_row(
+    log: Log,
     id: i64,
     cells: Vec<(f32, Option<El<App>>)>,
     tint: Option<Color>,
@@ -438,14 +436,14 @@ fn build_row(
         .enumerate()
         .map(|(d, (width, inner))| grid::cell(ink, d, width, inner));
     grid::row_of(ink, chosen, tint, min_w, cells)
-        .on_press_with(move |s: &mut App, a| click(s, a, id))
-        .on_double_click_with(move |s: &mut App, a| actions::send_to_repeater(s, a, Some(id)))
+        .on_press_with(move |s: &mut App, a| click(s, a, log, id))
+        .on_double_click_with(move |s: &mut App, a| actions::send_to_repeater(s, a, log, Some(id)))
         .on_context_menu_with(move |s: &mut App, a, ev: ContextEvent| {
-            actions::open_menu(s, a, id, ev)
+            actions::open_menu(s, a, log, id, ev)
         })
 }
 
-fn note_editor(cx: &Cx, edit: &NoteEdit) -> El<App> {
+fn note_editor(cx: &Cx, log: Log, edit: &NoteEdit) -> El<App> {
     let (label, placeholder) = if edit.tags {
         (
             format!("Tags for exchange #{}", edit.id),
@@ -460,22 +458,22 @@ fn note_editor(cx: &Cx, edit: &NoteEdit) -> El<App> {
     row()
         .w_full()
         .align(Align::Center)
-        .on_key_with(|s: &mut App, a, ev| {
+        .on_key_with(move |s: &mut App, a, ev| {
             if ev.key == "Escape" {
-                actions::close_note(s, a, false);
+                actions::close_note(s, a, log, false);
                 return true;
             }
             false
         })
         .child(
-            ui::field(cx, "history-note-input", &label, edit.text.clone())
+            ui::field(cx, &log.key("note-input"), &label, edit.text.clone())
                 .placeholder(placeholder)
-                .on_change(|s: &mut App, _, v| {
-                    if let Some(e) = s.history.note_edit.as_mut() {
+                .on_change(move |s: &mut App, _, v| {
+                    if let Some(e) = log.of_mut(s).note_edit.as_mut() {
                         e.text = v;
                     }
                 })
-                .on_submit(|s: &mut App, a| actions::close_note(s, a, true))
+                .on_submit(move |s: &mut App, a| actions::close_note(s, a, log, true))
                 .build(cx)
                 .w_full(),
         )
@@ -550,8 +548,8 @@ fn version(parts: &[u64]) -> u64 {
 
 /// Body row `pos`: kept as it was unless its row, its choice, the columns or the appearance
 /// changed. The row whose note is being written is built each time, with its field.
-fn body_row(app: &App, cx: &Cx, fit: &Fit, pos: usize) -> El<App> {
-    let h = &app.history;
+fn body_row(app: &App, cx: &Cx, log: Log, fit: &Fit, pos: usize) -> El<App> {
+    let h = log.of(app);
     let Some(gr) = h.rows.get(pos) else {
         return el();
     };
@@ -567,10 +565,10 @@ fn body_row(app: &App, cx: &Cx, fit: &Fit, pos: usize) -> El<App> {
             .iter()
             .map(|&(c, w)| {
                 let inner = if c == NOTE {
-                    Some(note_editor(cx, edit))
+                    Some(note_editor(cx, log, edit))
                 } else {
                     cell_inner(
-                        format!("history-r{id}-{}", COLS[c].id),
+                        log.key(&format!("r{id}-{}", COLS[c].id)),
                         content(t, &gr.data, c),
                         &ink,
                     )
@@ -578,34 +576,34 @@ fn body_row(app: &App, cx: &Cx, fit: &Fit, pos: usize) -> El<App> {
                 (w, inner)
             })
             .collect();
-        return build_row(id, cells, tint, chosen, min_w, &ink);
+        return build_row(log, id, cells, tint, chosen, min_w, &ink);
     }
     let dark = t.scheme == weft::Scheme::Dark;
     let version = version(&[gr.rev, fit.stamp, u64::from(chosen), u64::from(dark)]);
     let gr = Rc::clone(gr);
     let cols = Rc::clone(&fit.cols);
     let theme = t.clone();
-    memo(format!("{KEY}:r{id}"), version, move || {
+    memo(format!("{}:r{id}", log.key("grid")), version, move || {
         let cells = cols
             .iter()
             .map(|&(c, w)| {
                 (
                     w,
                     cell_inner(
-                        format!("history-r{id}-{}", COLS[c].id),
+                        log.key(&format!("r{id}-{}", COLS[c].id)),
                         content(&theme, &gr.data, c),
                         &ink,
                     ),
                 )
             })
             .collect();
-        build_row(id, cells, tint, chosen, min_w, &ink)
+        build_row(log, id, cells, tint, chosen, min_w, &ink)
     })
 }
 
 /// The header: a title per shown column, pressed to sort (React's `nextSort`).
-fn header(app: &App, cx: &Cx, fit: &Fit) -> El<App> {
-    let h = &app.history;
+fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
+    let h = log.of(app);
     let t = cx.theme();
     let cols = fit.cols.clone();
     let min_w = fit.min_w;
@@ -621,7 +619,7 @@ fn header(app: &App, cx: &Cx, fit: &Fit) -> El<App> {
     let ink = Ink::of(t);
     // Sticky over the rows it scrolls past: the island's own surface.
     let (fill, strong) = (ui::color::island(t), t.colors.text_strong);
-    memo(format!("{KEY}:head"), version, move || {
+    memo(format!("{}:head", log.key("grid")), version, move || {
         let mut head = row()
             .role(Role::Row)
             .w_full()
@@ -633,12 +631,12 @@ fn header(app: &App, cx: &Cx, fit: &Fit) -> El<App> {
             let k = &COLS[ci];
             let on = sorted == Some(ci);
             let mut cell = grid::header_cell(&ink, d, w, k.title, false)
-                .key(format!("{KEY}:h:{}", k.id))
+                .key(format!("{}:h:{}", log.key("grid"), k.id))
                 .label(k.title)
                 .gap(ui::space::XS)
                 .hover_fill(ink.hover)
                 .cursor(Cursor::Pointer)
-                .on_press_with(move |s: &mut App, _| sort_by(s, ci));
+                .on_press_with(move |s: &mut App, _| sort_by(s, log, ci));
             if on {
                 let order = if descending {
                     SortOrder::Descending
@@ -670,21 +668,21 @@ fn header(app: &App, cx: &Cx, fit: &Fit) -> El<App> {
     })
 }
 
-fn sort_by(app: &mut App, col: usize) {
-    let Some((col, descending)) = next_sort(&app.history, col) else {
+fn sort_by(app: &mut App, log: Log, col: usize) {
+    let Some((col, descending)) = next_sort(log.of_mut(app), col) else {
         return;
     };
-    app.history.sort.column = COLS[col].sort;
-    app.history.sort.descending = descending;
-    super::reload(app);
+    log.of_mut(app).sort.column = COLS[col].sort;
+    log.of_mut(app).sort.descending = descending;
+    super::reload(app, log);
 }
 
 /// A press on row `id`: with Shift the range from the anchor, with the shortcut key one more
 /// or one less, else only it.
-fn click(app: &mut App, act: &mut Act, id: i64) {
-    act.focus(KEY);
+fn click(app: &mut App, act: &mut Act, log: Log, id: i64) {
+    act.focus(log.key("grid"));
     let m = act.mods();
-    let h = &mut app.history;
+    let h = log.of_mut(app);
     if m.shift {
         let ids: Vec<i64> = h.rows.iter().map(|r| r.data.record.id).collect();
         if let Some(to) = ids.iter().position(|&i| i == id) {
@@ -698,16 +696,16 @@ fn click(app: &mut App, act: &mut Act, id: i64) {
     } else {
         h.grid.select_only(id);
     }
-    actions::on_selection(app, act, true);
+    actions::on_selection(app, act, log, true);
 }
 
 /// The keys of the grid: the arrows, Page Up and Down, Home and End move the choice (Shift
 /// grows it from the anchor), Space and the shortcut key with Space choose, the shortcut key
 /// with A chooses all, Enter sends the row to Repeater. A key that changes nothing says so,
 /// so the view does not run for it.
-fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, row_h: f32) -> bool {
+fn on_key(app: &mut App, act: &mut Act, log: Log, ev: &KeyEvent, row_h: f32) -> bool {
     let m = ev.mods;
-    let h = &mut app.history;
+    let h = log.of_mut(app);
     let n = h.rows.len();
     if n == 0 || m.alt {
         act.view_unchanged();
@@ -718,14 +716,14 @@ fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, row_h: f32) -> bool {
             act.view_unchanged();
             return false;
         };
-        actions::send_to(app, act, to, id);
+        actions::send_to(app, act, log, to, id);
         return true;
     }
     let at = h
         .grid
         .active
         .and_then(|a| h.rows.iter().position(|r| r.data.record.id == a));
-    let page = grid::page_rows(KEY, row_h, row_h);
+    let page = grid::page_rows(&log.key("grid"), row_h, row_h);
     let target = grid::nav_target(ev, at, n, page);
     if let Some(to) = target {
         let id = h.rows[to].data.record.id;
@@ -740,18 +738,18 @@ fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, row_h: f32) -> bool {
             h.grid.select_only(id);
         }
         // The header is the list's first row.
-        act.scroll_to_row(KEY, to + 1, Align::Stretch);
-        actions::on_selection(app, act, false);
+        act.scroll_to_row(log.key("grid"), to + 1, Align::Stretch);
+        actions::on_selection(app, act, log, false);
         return true;
     }
     match ev.key.as_str() {
         "Delete" | "Backspace" if !m.cmd && !m.shift => {
-            let ids = app.history.chosen();
+            let ids = log.of_mut(app).chosen();
             if ids.is_empty() {
                 act.view_unchanged();
                 return false;
             }
-            actions::ask_delete(app, ids);
+            actions::ask_delete(app, log, ids);
             true
         }
         "Space" | " " => {
@@ -764,13 +762,13 @@ fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, row_h: f32) -> bool {
             } else {
                 h.grid.select_only(id);
             }
-            actions::on_selection(app, act, true);
+            actions::on_selection(app, act, log, true);
             true
         }
         "a" | "A" if m.cmd && !m.shift => {
             let ids: Vec<i64> = h.rows.iter().map(|r| r.data.record.id).collect();
             h.grid.all(&ids);
-            actions::on_selection(app, act, true);
+            actions::on_selection(app, act, log, true);
             true
         }
         "Enter" if !m.shift && !m.cmd => {
@@ -779,7 +777,7 @@ fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, row_h: f32) -> bool {
                 act.view_unchanged();
                 return false;
             }
-            actions::send_to_repeater(app, act, id);
+            actions::send_to_repeater(app, act, log, id);
             true
         }
         _ => {
@@ -801,25 +799,27 @@ fn next_sort(h: &State, col: usize) -> Option<(usize, bool)> {
     Some((col, descending))
 }
 
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let h = &app.history;
+pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
+    let h = log.of(app);
     let t = cx.theme();
     let ids: Rc<[i64]> = h.rows.iter().map(|r| r.data.record.id).collect();
     let count = ids.len();
     let keep = h.note_edit.as_ref().map(|_| NOTE);
-    let fit = Rc::new(fit(&h.shown, app.pane_width(cx, Pane::History), keep));
+    let fit = Rc::new(fit(&h.shown, app.pane_width(cx, log.pane()), keep));
     let ncols = fit.cols.len();
     let row_h = Ink::of(t).row_h;
+    let gk = log.key("grid");
+    let (row_key, scroll_key) = (gk.clone(), gk.clone());
     let mut grid = list(
-        KEY,
+        &gk,
         count + 1,
         move |i| match i.checked_sub(1).and_then(|p| ids.get(p)) {
-            Some(id) => format!("{KEY}:r{id}"),
-            None => format!("{KEY}:head"),
+            Some(id) => format!("{row_key}:r{id}"),
+            None => format!("{row_key}:head"),
         },
         move |s: &App, cx: &Cx, i| match i.checked_sub(1) {
-            Some(pos) => body_row(s, cx, &fit, pos),
-            None => header(s, cx, &fit),
+            Some(pos) => body_row(s, cx, log, &fit, pos),
+            None => header(s, cx, log, &fit),
         },
     )
     .role(Role::Grid)
@@ -835,32 +835,32 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     .hide_bar_y()
     .focusable()
     .focus_ring(t.colors.focus_ring)
-    .on_key_with(move |s: &mut App, a: &mut Act, ev: &KeyEvent| on_key(s, a, ev, row_h))
-    .on_scroll_with(|s: &mut App, a: &mut Act, st: ScrollState| {
+    .on_key_with(move |s: &mut App, a: &mut Act, ev: &KeyEvent| on_key(s, a, log, ev, row_h))
+    .on_scroll_with(move |s: &mut App, a: &mut Act, st: ScrollState| {
         // Scrolling moves what is drawn, not what the view reads, unless a page is read or an
         // edge's fade comes or goes.
         let near_end = st.content.h - (st.offset.y + st.viewport.h) < NEAR_END;
-        let faded = ui::track(KEY, &st);
-        if !(near_end && super::load_more(s)) && !faded {
+        let faded = ui::track(&scroll_key, &st);
+        if !(near_end && super::load_more(s, log)) && !faded {
             a.view_unchanged();
         }
     });
     if let Some(id) = h.grid.active.filter(|id| h.grid.contains(*id)) {
-        grid = grid.active_descendant(format!("{KEY}:r{id}"));
+        grid = grid.active_descendant(format!("{gk}:r{id}"));
     }
     // The items are built only while the menu is open, on the row it was opened on.
-    let items = match actions::menu_target(app).filter(|_| h.menu.is_open()) {
-        Some(id) => actions::menu(app, cx, id),
+    let items = match actions::menu_target(app, log).filter(|_| h.menu.is_open()) {
+        Some(id) => actions::menu(app, cx, log, id),
         None => Vec::new(),
     };
-    let grid = ContextMenu::new("history-menu", grid)
+    let grid = ContextMenu::new(log.key("menu"), grid)
         .items(items)
-        .bind(&app.history.menu, |s: &mut App| &mut s.history.menu)
+        .bind(&log.of(app).menu, log.menu_get())
         .build(cx);
     // The fades lie over the grid, the top one under its sticky header row.
     col().w_full().h_full().child(grid).children(ui::fades_over(
         cx,
-        KEY,
+        &gk,
         ui::Surface::Island,
         row_h,
     ))
@@ -868,21 +868,21 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 
 /// The grid, or what stands in its place when there are no rows: loading, a failed query
 /// with Retry, nothing captured, nothing matching.
-pub fn region(app: &App, cx: &Cx) -> El<App> {
-    let h = &app.history;
+pub fn region(app: &App, cx: &Cx, log: Log) -> El<App> {
+    let h = log.of(app);
     if !h.rows.is_empty() {
-        return view(app, cx);
+        return view(app, cx, log);
     }
     if !h.loaded {
-        return ui::empty_state(cx, "history-loading", "Loading traffic", None, None);
+        return ui::empty_state(cx, &log.key("loading"), "Loading traffic", None, None);
     }
     if let Some(err) = &h.error {
-        let retry = ui::button(cx, "history-retry", "Retry", ui::Kind::Quiet)
-            .on_press(|s: &mut App, _| super::reload(s))
+        let retry = ui::button(cx, &log.key("retry"), "Retry", ui::Kind::Quiet)
+            .on_press(move |s: &mut App, _| super::reload(s, log))
             .build(cx);
         return ui::empty_state(
             cx,
-            "history-error",
+            &log.key("error"),
             "Traffic could not be read",
             Some(err),
             Some(retry),
@@ -891,18 +891,23 @@ pub fn region(app: &App, cx: &Cx) -> El<App> {
     if h.total == 0 && h.filter.describe().is_empty() && h.filter.expression.is_empty() {
         return ui::empty_state(
             cx,
-            "history-empty",
+            &log.key("empty"),
             "No HTTP traffic captured yet",
             Some("Open a testing browser from Intercept, or send a request from Repeater."),
             None,
         );
     }
-    let clear = ui::button(cx, "history-empty-clear", "Clear filters", ui::Kind::Quiet)
-        .on_press(|s: &mut App, _| actions::reset_filter(s))
-        .build(cx);
+    let clear = ui::button(
+        cx,
+        &log.key("empty-clear"),
+        "Clear filters",
+        ui::Kind::Quiet,
+    )
+    .on_press(move |s: &mut App, _| actions::reset_filter(s, log))
+    .build(cx);
     ui::empty_state(
         cx,
-        "history-empty",
+        &log.key("empty"),
         "No exchanges match this filter",
         None,
         Some(clear),

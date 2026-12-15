@@ -1,11 +1,14 @@
 //! Bundled 1-click legal practice labs locked strictly to `127.0.0.1` loopback (zero Docker required).
 //!
-//! Ships 5 deliberately vulnerable local HTTP targets for beginners to practice legally:
+//! Ships 6 deliberately vulnerable local HTTP targets for beginners to practice legally:
 //! 1. `lab-01-idor`         — `/api/invoices/{id}` missing object ownership checks
 //! 2. `lab-02-sqli`         — `/api/products/search?q=` injectable in-memory SQLite query
 //! 3. `lab-03-jwt`          — `/api/admin/flag` accepting forged `alg: "none"` JWTs
 //! 4. `lab-04-xss`          — `/search?q=` unescaped HTML reflection
 //! 5. `lab-05-privacy-dsar` — `/dsar/erase/{subject}` leaves residual PII in `/dsar/cache/{subject}` unless purged
+//! 6. `lab-06-websockets`   — `/ws-lab`: a live order ticker and a chat echo over WebSocket, no `Origin` check and a chat that trusts the client's `user_id`
+
+mod ws;
 
 use std::collections::HashMap;
 use std::ffi::c_int;
@@ -105,6 +108,14 @@ pub const STARTER_LABS: &[LabScenario] = &[
         difficulty: "Beginner",
         goal: "Inspect /dsar/profile/alice-dsar and /dsar/cache/alice-dsar, send DELETE /dsar/erase/alice-dsar to catch retained PII in cache, then purge cache.",
         starter_endpoint: "/dsar/profile/alice-dsar",
+    },
+    LabScenario {
+        id: "lab-06-websockets",
+        title: "Lab 6: WebSockets (order ticker and chat)",
+        vuln_class: "CWE-1385 / CWE-639",
+        difficulty: "Beginner",
+        goal: "1. Start the proxy and open /ws-lab in a browser that uses it. 2. In WebSockets, pick the connection to /ws/orders: the server pushes an order every second. Pick /ws/chat: send a message on the page and watch the frame go out and the echo come back; Send bytes shows a binary frame. 3. Hold the chat frame in Intercept, change \"text\" and forward it: the echo shows your edit. 4. Weakness one: the handshake accepts any Origin, so a page on another site can open these sockets. 5. Weakness two: the chat believes the user_id in your message. Hold a frame, set user_id to 1 and text to /flag, then forward it to read the flag.",
+        starter_endpoint: "/ws-lab",
     },
 ];
 
@@ -214,8 +225,10 @@ async fn loopback_host_origin_guard(req: Request, next: Next) -> Response {
         return forbidden_response("missing or non-loopback Host header rejected");
     }
 
+    // Deliberately vulnerable (Lab 6): the WebSocket handshake never checks `Origin`.
+    let check_origin = !req.uri().path().starts_with("/ws/");
     let mut origins = req.headers().get_all(header::ORIGIN).iter();
-    if let Some(origin) = origins.next() {
+    if let Some(origin) = origins.next().filter(|_| check_origin) {
         let origin_ok =
             origins.next().is_none() && origin.to_str().ok().is_some_and(is_loopback_origin);
         if !origin_ok {
@@ -320,6 +333,15 @@ pub async fn start_practice_lab(port: u16) -> Result<RunningLab, LabError> {
         .route("/dsar/cache/{subject}", get(lab_dsar_cache))
         .route("/dsar/erase/{subject}", delete(lab_dsar_erase))
         .route("/dsar/cache/purge/{subject}", post(lab_dsar_cache_purge))
+        .route("/ws-lab", get(ws::page))
+        .route(
+            "/ws/orders",
+            get(|req: Request| ws::upgrade(ws::Feature::Orders, req)),
+        )
+        .route(
+            "/ws/chat",
+            get(|req: Request| ws::upgrade(ws::Feature::Chat, req)),
+        )
         .with_state(state)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(loopback_host_origin_guard));
@@ -1070,7 +1092,8 @@ mod tests {
 
     #[test]
     fn starter_labs_are_discoverable_by_id() {
-        assert_eq!(STARTER_LABS.len(), 5);
+        assert_eq!(STARTER_LABS.len(), 6);
+        assert!(find_lab("lab-06-websockets").is_some());
         assert!(find_lab("lab-01-idor").is_some());
         assert!(find_lab("lab-05-privacy-dsar").is_some());
         assert!(find_lab("nonexistent").is_none());
@@ -1217,6 +1240,45 @@ mod tests {
         let overflow_resp = raw_request(addr, &overflow_req).await?;
         assert!(overflow_resp.starts_with("HTTP/1.1 429"));
 
+        lab.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn websocket_handshake_accepts_any_origin_while_http_still_checks_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lab = start_practice_lab(0).await?;
+        let handshake = |path: &str| {
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\nOrigin: https://evil.example\r\n\
+                 Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                lab.addr
+            )
+        };
+        let mut s = TcpStream::connect(lab.addr).await?;
+        s.write_all(handshake("/ws/chat").as_bytes()).await?;
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut byte).await?;
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        assert!(head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+        // The same foreign Origin is still refused everywhere else.
+        let other = raw_request(
+            lab.addr,
+            &handshake("/api/auth/token").replace("Upgrade: websocket", "Connection: close"),
+        )
+        .await?;
+        assert!(other.starts_with("HTTP/1.1 403"), "{other}");
+
+        // A plain GET to a socket route is not a handshake.
+        let plain = raw_get(lab.addr, "/ws/orders", None).await?;
+        assert!(plain.starts_with("HTTP/1.1 400"), "{plain}");
         lab.shutdown();
         Ok(())
     }

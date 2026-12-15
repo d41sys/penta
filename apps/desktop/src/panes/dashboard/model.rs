@@ -1,13 +1,13 @@
 //! Pure data model, analytics aggregation, LLM cost estimation, and log filtering for the
 //! Dashboard (Analytics & Logs) pane.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use penta_agent::lesson_gate::{
     LessonGateError, LessonStage, PromotionVerifier, StagedLesson, promote_staged_lesson,
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
-use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficQueryRow, TrafficSort};
 use penta_core::{
     Actor, CommandAuditRecord, EventKind, FindingRecord, LlmTurnRecord, SlaPolicy, WorkspaceEvent,
     WorkspaceStore,
@@ -25,13 +25,15 @@ pub const STAGED_LESSONS_KV_KEY: &str = "agent_staged_lessons_v1";
 pub enum DashboardTab {
     #[default]
     Overview,
+    Logger,
     Logs,
     Goals,
 }
 
 impl DashboardTab {
-    pub const ALL: [DashboardTab; 3] = [
+    pub const ALL: [DashboardTab; 4] = [
         DashboardTab::Overview,
+        DashboardTab::Logger,
         DashboardTab::Logs,
         DashboardTab::Goals,
     ];
@@ -39,6 +41,7 @@ impl DashboardTab {
     pub const fn label(self) -> &'static str {
         match self {
             DashboardTab::Overview => "Overview",
+            DashboardTab::Logger => "Logger",
             DashboardTab::Logs => "Logs",
             DashboardTab::Goals => "Goals and lessons",
         }
@@ -301,6 +304,7 @@ pub struct WorkspaceAnalytics {
     pub llm_estimated_cost_usd: f64,
     pub command_audits_count: usize,
     pub provider_usage: Vec<ProviderUsageRow>,
+    pub traffic: TrafficStats,
 }
 
 impl WorkspaceAnalytics {
@@ -308,6 +312,171 @@ impl WorkspaceAnalytics {
         self.llm_prompt_tokens
             .saturating_add(self.llm_completion_tokens)
     }
+}
+
+/// Response-time bins of the distribution chart: each holds exchanges that took under its bound
+/// (ms); the last has no bound.
+pub const DURATION_BOUNDS_MS: [u64; 6] = [50, 100, 250, 500, 1000, 2500];
+/// Status classes counted: 1xx to 5xx, then exchanges with no response.
+pub const STATUS_CLASSES: usize = 6;
+/// Buckets of the requests-over-time series.
+pub const TIME_BUCKETS: usize = 24;
+/// Hosts the chart lists.
+pub const TOP_HOSTS: usize = 8;
+
+/// What the traffic charts draw, counted from the stored exchanges.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrafficStats {
+    pub total: u64,
+    /// `(bucket start in ms, exchanges)`, equal-width buckets from the first exchange to the last.
+    pub over_time: Vec<(i64, u64)>,
+    /// How long one bucket of `over_time` is, in ms; 0 when all traffic is at one instant.
+    pub bin_ms: i64,
+    /// 1xx..5xx at 0..=4, no response at 5.
+    pub status_classes: [u64; STATUS_CLASSES],
+    /// Busiest first, then by name.
+    pub methods: Vec<(String, u64)>,
+    pub hosts: Vec<(String, u64)>,
+    /// One more than [`DURATION_BOUNDS_MS`]; counts only exchanges with a recorded time.
+    pub durations: [u64; DURATION_BOUNDS_MS.len() + 1],
+    pub tools: Vec<(penta_core::TrafficTool, u64)>,
+}
+
+/// Counts exchanges one by one so a workspace is never held in memory whole.
+#[derive(Default)]
+pub struct TrafficTally {
+    stamps: Vec<i64>,
+    classes: [u64; STATUS_CLASSES],
+    methods: HashMap<String, u64>,
+    hosts: HashMap<String, u64>,
+    durations: [u64; DURATION_BOUNDS_MS.len() + 1],
+    tools: Vec<(penta_core::TrafficTool, u64)>,
+}
+
+impl TrafficTally {
+    pub fn add(&mut self, row: &TrafficQueryRow) {
+        let r = &row.record;
+        self.stamps.push(r.timestamp_ms);
+        let class = match r.status_code {
+            100..=599 => usize::from(r.status_code / 100 - 1),
+            _ => STATUS_CLASSES - 1,
+        };
+        self.classes[class] += 1;
+        *self
+            .methods
+            .entry(r.method.to_ascii_uppercase())
+            .or_default() += 1;
+        *self.hosts.entry(r.host.clone()).or_default() += 1;
+        if let Some(ms) = row.duration_ms {
+            let bin = DURATION_BOUNDS_MS
+                .iter()
+                .position(|&b| ms < b)
+                .unwrap_or(DURATION_BOUNDS_MS.len());
+            self.durations[bin] += 1;
+        }
+        match self.tools.iter_mut().find(|(t, _)| *t == r.tool) {
+            Some((_, n)) => *n += 1,
+            None => self.tools.push((r.tool, 1)),
+        }
+    }
+
+    pub fn finish(self) -> TrafficStats {
+        fn ranked(m: HashMap<String, u64>) -> Vec<(String, u64)> {
+            let mut v: Vec<_> = m.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            v
+        }
+        let total = self.stamps.len() as u64;
+        let mut over_time = Vec::new();
+        let mut bin_ms = 0;
+        if let (Some(&first), Some(&last)) = (self.stamps.iter().min(), self.stamps.iter().max()) {
+            if first == last {
+                over_time.push((first, total));
+            } else {
+                let n = TIME_BUCKETS as i64;
+                bin_ms = ((last - first) / n + 1).max(1);
+                over_time = (0..n).map(|i| (first + i * bin_ms, 0)).collect();
+                for ts in &self.stamps {
+                    let i = usize::try_from((ts - first) / bin_ms).unwrap_or(0);
+                    if let Some(b) = over_time.get_mut(i) {
+                        b.1 += 1;
+                    }
+                }
+            }
+        }
+        let mut hosts = ranked(self.hosts);
+        hosts.truncate(TOP_HOSTS);
+        let mut tools = self.tools;
+        tools.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        TrafficStats {
+            total,
+            over_time,
+            bin_ms,
+            status_classes: self.classes,
+            methods: ranked(self.methods),
+            hosts,
+            durations: self.durations,
+            tools,
+        }
+    }
+}
+
+/// Count every stored exchange as it was when the count began.
+pub fn compute_traffic_stats(store: &WorkspaceStore) -> Result<TrafficStats, String> {
+    traffic_stats_paged(store, 5000, || {})
+}
+
+/// [`compute_traffic_stats`] in pages of `page`, calling `between` after each. The newest id is
+/// read first and the pages follow by id up to it, so an exchange stored during the scan is
+/// neither counted nor does it shift a page: the totals are the store's at that instant.
+pub(super) fn traffic_stats_paged(
+    store: &WorkspaceStore,
+    page: usize,
+    mut between: impl FnMut(),
+) -> Result<TrafficStats, String> {
+    let read = |filter: &TrafficQueryFilter, sort: TrafficSort, limit: usize| {
+        store
+            .query_traffic(filter, sort, TrafficPage { offset: 0, limit })
+            .map_err(|e| format!("read traffic: {e}"))
+    };
+    let newest = read(
+        &TrafficQueryFilter::default(),
+        TrafficSort {
+            descending: true,
+            ..TrafficSort::default()
+        },
+        1,
+    )?;
+    let mut tally = TrafficTally::default();
+    let Some(bound) = newest.rows.first().map(|r| r.record.id) else {
+        return Ok(tally.finish());
+    };
+    let mut after = None;
+    loop {
+        let filter = TrafficQueryFilter {
+            after_id: after,
+            up_to_id: Some(bound),
+            ..TrafficQueryFilter::default()
+        };
+        let rows = read(
+            &filter,
+            TrafficSort {
+                descending: false,
+                ..TrafficSort::default()
+            },
+            page,
+        )?
+        .rows;
+        for row in &rows {
+            tally.add(row);
+        }
+        between();
+        match rows.last() {
+            Some(last) if rows.len() == page => after = Some(last.record.id),
+            _ => break,
+        }
+    }
+    Ok(tally.finish())
 }
 
 /// Estimate USD cost for a single LLM turn using standard per-1M-token rates (0 for local Ollama).
@@ -440,6 +609,7 @@ pub fn compute_workspace_analytics(store: &WorkspaceStore) -> Result<WorkspaceAn
         llm_estimated_cost_usd,
         command_audits_count: audits.len(),
         provider_usage,
+        traffic: compute_traffic_stats(store)?,
     })
 }
 

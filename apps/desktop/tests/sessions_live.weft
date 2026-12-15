@@ -1,0 +1,59 @@
+# Session rules, edited through the pane and saved: one rule with a header, and a login macro of
+# two steps that change places. tests/sessions_live.rs reads the saved rule back.
+size 1280 800
+a11y on
+settle
+key k cmd
+tick 100
+settle
+type Session Rules
+tick 100
+key Enter
+tick 200
+settle
+expect sessions-empty w > 100
+
+press sessions-empty-add
+tick 100
+settle
+focus sessions-edit-name:input
+key a cmd
+type Refresh the token
+press sessions-add-action-set-header
+press sessions-add-action-login-macro
+tick 100
+settle
+focus sessions-act-1-hdr-name:input
+type X-Api-Version
+focus sessions-act-1-hdr-val:input
+type 2
+
+focus sessions-act-2-statuses:input
+key a cmd
+type 401, 403
+
+# Step 1 is there already; step 2 is added and opens its panel.
+press sessions-act-2-step-0
+tick 100
+settle
+focus sessions-act-2-step-0-url:input
+type http://127.0.0.1:9/first
+key Escape
+tick 100
+press sessions-act-2-add-step
+tick 100
+settle
+focus sessions-act-2-step-1-url:input
+type http://127.0.0.1:9/second
+key Escape
+tick 100
+settle
+
+# Move step 2 above step 1.
+press sessions-act-2-step-1-up
+tick 100
+settle
+press sessions-save
+tick 300
+settle
+expect-a11y sessions-save states contains disabled

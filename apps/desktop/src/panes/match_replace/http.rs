@@ -9,11 +9,13 @@ use penta_proxy::{
     RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, validate_rewrite_rule,
 };
 use weft::kit::{AlertDialog, Dialog, SwitchSize, Tone};
-use weft::{Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
+use weft::{Align, Builtin, Cx, El, Role, col, el, row};
 
 use crate::App;
+use crate::panes::Pane;
+use crate::panes::filter_form as ff;
 use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, row_of, words};
-use crate::ui::{self, FadeScroll, Kind as Button, Size, Tokens, form, grid, space, text as role};
+use crate::ui::{self, FadeScroll, Kind as Button, Size, Tokens, grid, space, text as role};
 
 /// Placeholders the proxy fills itself (`BUILTIN_VARIABLES` in penta-proxy).
 const BUILTIN_VARIABLES: [&str; 4] = ["timestamp", "timestamp_ms", "uuid", "random"];
@@ -1156,11 +1158,13 @@ fn with_draft(app: &mut App, change: impl FnOnce(&mut Draft)) {
     }
 }
 
-/// The narrowest an editor field is drawn.
-const FIELD_W: f32 = 200.0;
+/// The widest the editor's form is drawn: a rule's fields read better in a column of their own
+/// than across a wide pane.
+pub(super) const FORM_W: f32 = 720.0;
 
 fn draft_input(
     cx: &Cx,
+    fm: ff::Form,
     key: &str,
     label: &str,
     value: &str,
@@ -1168,46 +1172,48 @@ fn draft_input(
     set: fn(&mut Draft, String),
 ) -> El<App> {
     let key = format!("intercept-rewrite-{key}");
-    form::field(
+    ff::line(
         cx,
-        &format!("{key}-field"),
+        fm,
+        &format!("{key}-row"),
         label,
         ui::field(cx, &key, label, value.to_string())
             .placeholder(placeholder.to_string())
             .on_change(move |s: &mut App, _, v| with_draft(s, |d| set(d, v)))
             .on_submit(|s: &mut App, _| save_editor(s))
             .build(cx)
-            .w(FIELD_W),
+            .w_full(),
     )
-    .w(FIELD_W)
 }
 
 fn draft_select<T: Copy + PartialEq + 'static>(
     app: &App,
     cx: &Cx,
+    fm: ff::Form,
     key: &'static str,
     label: &str,
-    options: &'static [(T, &'static str)],
-    value: T,
+    (options, value): (&'static [(T, &'static str)], T),
     set: fn(&mut Draft, T),
 ) -> El<App> {
-    form::field(
+    ff::line(
         cx,
-        &format!("{key}-field"),
+        fm,
+        &format!("{key}-row"),
         label,
-        ui::select(key, label)
-            .options(options.iter().map(|(_, words)| *words))
-            .selected(options.iter().position(|(v, _)| *v == value))
-            .open(app.match_replace.http.open == Some(key))
-            .on_open(move |s: &mut App, open| s.match_replace.http.open = open.then_some(key))
-            .on_choose(move |s: &mut App, i| {
-                if let Some((v, _)) = options.get(i) {
-                    with_draft(s, |d| set(d, *v));
-                }
-            })
-            .build(cx),
+        row().child(
+            ui::select(key, label)
+                .options(options.iter().map(|(_, words)| *words))
+                .selected(options.iter().position(|(v, _)| *v == value))
+                .open(app.match_replace.http.open == Some(key))
+                .on_open(move |s: &mut App, open| s.match_replace.http.open = open.then_some(key))
+                .on_choose(move |s: &mut App, i| {
+                    if let Some((v, _)) = options.get(i) {
+                        with_draft(s, |d| set(d, *v));
+                    }
+                })
+                .build(cx),
+        ),
     )
-    .w(FIELD_W)
 }
 
 /// What "Only in-scope items" means, on the HTTP and WebSocket rule forms.
@@ -1216,29 +1222,33 @@ pub(super) const IN_SCOPE_HINT: &str =
 
 fn check(
     cx: &Cx,
+    fm: ff::Form,
     key: &str,
     label: &str,
     words: &str,
     on: bool,
     set: fn(&mut Draft, bool),
 ) -> El<App> {
-    let tk = Tokens::of(cx.theme());
-    form::field(
+    ff::line(
         cx,
-        &format!("{key}-field"),
+        fm,
+        &format!("{key}-row"),
         label,
-        row().h(tk.control_h).align(Align::Center).child(
-            ui::checkbox(key.to_string(), words.to_string())
-                .state(on)
-                .on_change(move |s: &mut App, _, c| with_draft(s, |d| set(d, c.is_on())))
-                .build(cx),
-        ),
+        ff::check(cx, key, words, on, move |s| with_draft(s, |d| set(d, !on))),
     )
-    .w(FIELD_W)
 }
 
-/// The selected rule's editor: its fields in a wrapping grid, the placeholders it may use,
-/// the save error, then Move up, Move down, Delete, Cancel and Save.
+/// The editor's title: a new rule or the saved one being changed.
+pub fn editor_title(app: &App) -> &'static str {
+    match &app.match_replace.http.editor {
+        Some(d) if d.id.is_some() => "Edit rule",
+        Some(_) => "New rule",
+        None => "Rule",
+    }
+}
+
+/// The selected rule's editor: one line per field on the shared rows, the placeholders it may
+/// use, the save error, then Move up, Move down, Delete, Cancel and Save.
 pub fn editor(app: &App, cx: &Cx) -> El<App> {
     let s = &app.match_replace.http;
     let Some(d) = &s.editor else {
@@ -1261,6 +1271,7 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
     };
     let t = cx.theme();
     let tk = Tokens::of(t);
+    let fm = ff::Form::of(cx, app.pane_width(cx, Pane::MatchReplace).min(FORM_W));
     let pattern = d.kind.is_pattern();
     let target_label = match (pattern, d.literal) {
         (true, true) => "Match text",
@@ -1273,22 +1284,23 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
         _ => "Header value",
     };
     let mut fields = vec![
-        draft_input(cx, "name", "Name", &d.name, "Strip tracking", |d, v| {
+        draft_input(cx, fm, "name", "Name", &d.name, "Strip tracking", |d, v| {
             d.name = v;
         }),
         draft_select(
             app,
             cx,
+            fm,
             "intercept-rewrite-kind",
             "Action",
-            KINDS,
-            d.kind,
+            (KINDS, d.kind),
             |d, v| d.kind = v,
         ),
     ];
     if d.kind != Kind::SetStatus {
         fields.push(draft_input(
             cx,
+            fm,
             "target",
             target_label,
             &d.target,
@@ -1301,6 +1313,7 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
     if d.kind != Kind::RemoveHeader {
         fields.push(draft_input(
             cx,
+            fm,
             "value",
             value_label,
             &d.value,
@@ -1313,6 +1326,7 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
     if pattern {
         fields.push(check(
             cx,
+            fm,
             "intercept-rewrite-literal",
             "Match mode",
             "Literal text",
@@ -1324,14 +1338,15 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
         draft_select(
             app,
             cx,
+            fm,
             "intercept-rewrite-phase",
             "Scope",
-            PHASES,
-            d.phase,
+            (PHASES, d.phase),
             |d, v| d.phase = v,
         ),
         draft_input(
             cx,
+            fm,
             "host",
             "Host regex",
             &d.host_regex,
@@ -1340,11 +1355,20 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
                 d.host_regex = v;
             },
         ),
-        draft_input(cx, "method", "Method", &d.method, "any method", |d, v| {
-            d.method = v;
-        }),
         draft_input(
             cx,
+            fm,
+            "method",
+            "Method",
+            &d.method,
+            "any method",
+            |d, v| {
+                d.method = v;
+            },
+        ),
+        draft_input(
+            cx,
+            fm,
             "path",
             "Path regex",
             &d.path_regex,
@@ -1355,6 +1379,7 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
         ),
         draft_input(
             cx,
+            fm,
             "status",
             "Response status",
             &d.status_code,
@@ -1363,6 +1388,7 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
         ),
         check(
             cx,
+            fm,
             "intercept-rewrite-in-scope",
             "Items",
             "Only in-scope items",
@@ -1391,18 +1417,14 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
     let mut body = col()
         .key("intercept-rewrite-form")
         .w_full()
+        .max_w(FORM_W)
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
-        .child(
-            wrap_row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::End)
-                .children(fields),
-        )
+        .child(col().w_full().gap(tk.gap).children(fields))
         .child(
             role::label(t, hint_words.trim_start().to_string())
                 .key("intercept-rewrite-placeholders")
+                .tooltip(hint_words.trim_start().to_string())
                 .color(t.colors.text_muted),
         );
     if let Some(e) = &s.editor_error {
@@ -1459,7 +1481,8 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
     col()
         .key("intercept-rewrite-editor")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .h(0.0)
         .fade_scroll_y(cx, "intercept-rewrite-editor-scroll", ui::Surface::Island)
         .child(body.child(tools))
 }

@@ -668,13 +668,16 @@ fn found(app: &App, cx: &Cx) -> El<App> {
         ),
         ui::count_label(groups.len(), "issue", "issues")
     );
-    let list = table.list(
-        cx,
-        "issues-groups",
-        "issues-groups-scroll",
-        rows,
-        Some(note),
-    );
+    let list = ui::part("issues-found-list")
+        .title("Issues")
+        .body([table.list(
+            cx,
+            "issues-groups",
+            "issues-groups-scroll",
+            rows,
+            Some(note),
+        )])
+        .build(t);
     let detail = group_detail(cx, chosen, layout.second.0);
     split
         .build(cx, list, detail, |app| app.issues.splits.at(FOUND_SPLIT))
@@ -694,20 +697,21 @@ fn group_detail(cx: &Cx, g: &IssueGroup<'_>, width: f32) -> El<App> {
     if let Some(def) = g.def {
         lead.insert(1, ui::text::label(t, def.kind.label()));
     }
-    let actions = g
+    let actions: Vec<El<App>> = g
         .def
         .map(|def| {
             let id = def.id;
-            ui::button(cx, "issues-group-definition", "Definition", Kind::Quiet)
-                .icon(Builtin::ExternalLink)
-                .on_press(move |app: &mut App, _| show_definition(app, id))
-                .build(cx)
+            ui::chrome_button(
+                "issues-group-definition",
+                "Open definition",
+                Builtin::ExternalLink,
+            )
+            .on_press(move |app: &mut App, _| show_definition(app, id))
+            .build(cx)
         })
         .into_iter()
         .collect();
-    let head = ui::strip(cx, "issues-group-head")
-        .child(ui::text::heading(t, g.name.clone()).max_lines(2))
-        .child(ui::strip_head(cx, lead, actions));
+    let head = ui::strip(cx, "issues-group-head").child(ui::strip_head(cx, lead, Vec::new()));
     let table = grid::Table::new(&ink, &INSTANCE_COLS).fit(width);
     let rows = g
         .instances
@@ -752,18 +756,20 @@ fn group_detail(cx: &Cx, g: &IssueGroup<'_>, width: f32) -> El<App> {
                 .on_press_with(move |app: &mut App, act| open_instance(app, act, &source))
         })
         .collect();
-    col()
-        .key("issues-group-detail")
-        .w_full()
-        .h_full()
-        .child(head)
-        .child(table.list(
-            cx,
-            "issues-instances",
-            "issues-instances-scroll",
-            rows,
-            None,
-        ))
+    ui::part("issues-found-detail")
+        .title(g.name.clone())
+        .actions(actions)
+        .body([
+            head,
+            table.list(
+                cx,
+                "issues-instances",
+                "issues-instances-scroll",
+                rows,
+                None,
+            ),
+        ])
+        .build(t)
 }
 
 fn definitions_view(app: &App, cx: &Cx) -> El<App> {
@@ -812,7 +818,10 @@ fn definitions_view(app: &App, cx: &Cx) -> El<App> {
         })
         .collect();
     let note = ui::count_label(defs.len(), "definition", "definitions");
-    let list = table.list(cx, "issues-defs", "issues-defs-scroll", rows, Some(note));
+    let list = ui::part("issues-defs-list")
+        .title("Definitions")
+        .body([table.list(cx, "issues-defs", "issues-defs-scroll", rows, Some(note))])
+        .build(t);
     let detail = definition_detail(cx, chosen, typical(chosen, &highest));
     split
         .build(cx, list, detail, |app| app.issues.splits.at(DEFS_SPLIT))
@@ -844,7 +853,6 @@ fn definition_detail(cx: &Cx, def: &'static IssueDef, typical: (Severity, bool))
     let mut body = col()
         .w_full()
         .gap(tk.block)
-        .child(ui::text::heading(t, def.name).max_lines(3))
         .child(fact(
             "issues-def-severity",
             "Typical severity",
@@ -906,13 +914,16 @@ fn definition_detail(cx: &Cx, def: &'static IssueDef, typical: (Severity, bool))
         }
         body = body.child(refs);
     }
-    col()
-        .key("issues-def-detail")
-        .w_full()
-        .h_full()
-        .fade_scroll_y(cx, "issues-def-scroll", ui::Surface::Island)
-        .pad_xy(tk.inset, space::LG)
-        .child(body)
+    ui::part("issues-def-detail")
+        .title(def.name)
+        .body([col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "issues-def-scroll", ui::Surface::Island)
+            .pad_xy(tk.inset, space::LG)
+            .child(body)])
+        .build(t)
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {

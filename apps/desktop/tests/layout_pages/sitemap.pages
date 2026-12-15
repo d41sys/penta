@@ -2,6 +2,18 @@
 press sitemap-node-https://shop.example:443/
 tick 300
 settle
+== request-chosen
+press sitemap-req-3
+tick 300
+settle
+== request-headers
+press sitemap-request-mode:1
+tick 100
+settle
+== request-hidden
+press sitemap-hide
+tick 100
+settle
 == row-menu
 secondary-press-at 150 284
 tick 100

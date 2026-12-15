@@ -1,6 +1,7 @@
-//! The WebSockets tables and detail: captured connections, the chosen connection's frames
-//! (searched and filtered), and the selected frame's detail: its payload as text or hex, Resend
-//! (the WS Repeater) and the connection's passive security findings.
+//! The WebSockets parts: captured connections and the chosen connection's frames (searched and
+//! filtered) side by side, and under them the detail, hidden until a frame is chosen: its
+//! payload as text or hex in the message viewer, Resend (the WS Repeater) and the connection's
+//! passive security findings.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,8 +9,8 @@ use std::sync::Arc;
 use penta_core::store::WsFrameAnnotation;
 use penta_core::{TrafficTool, WebSocketFrameRecord, WsConnectionRecord};
 use penta_proxy::{WsSecurityFinding, WsSecuritySeverity};
-use weft::kit::{CodeEditor, ContextMenu, ContextMenuModel, MenuOption, Tone};
-use weft::{Act, Align, ContextEvent, Cx, El, Role, col, el, list, row};
+use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
+use weft::{Act, Align, Builtin, ContextEvent, Cx, El, Role, TextAlign, col, el, list, row};
 
 use super::host::{WsFrameDetail, WsPayload};
 use super::{
@@ -17,11 +18,16 @@ use super::{
     search_matcher,
 };
 use crate::App;
+use crate::host::Host;
 use crate::panes::Pane;
-use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, num, row_of, words};
+use crate::panes::editor::view::{self as message_view, DetailView as PayloadView, Keys, Mode};
 use crate::panes::message::{self, Message, Part};
 use crate::theme;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, grid, space, text as role};
+use crate::ui::grid::{self, Col, Table};
+use crate::ui::{self, FadeScroll, Kind, Size, Tokens, space, text as role};
+
+/// The setting that holds whether messages wrap: the message viewer's, shared by every tool.
+const WRAP_KEY: &str = "message.wrap";
 
 /// The tool frames sent elsewhere come from.
 const SOURCE: &str = "WebSockets";
@@ -57,6 +63,15 @@ pub struct State {
     pub detail_error: Option<String>,
     pub view: DetailView,
     pub view_open: bool,
+    /// The detail shows: a frame was chosen (or Resend or Security was asked for). Hide closes it.
+    pub open: bool,
+    /// The chosen frame's payload laid out for the viewer, with the frame it belongs to.
+    payload_view: Option<(i64, Arc<PayloadView>)>,
+    /// The payload wraps its lines (the setting every message viewer shares).
+    pub wrap: bool,
+    /// Why the connections or the frames could not be read.
+    conns_error: Option<String>,
+    frames_error: Option<String>,
     pub findings: Vec<WsSecurityFinding>,
     /// The "No connection" entry is chosen: the frames that belong to no connection.
     pub no_connection: bool,
@@ -93,6 +108,7 @@ pub fn refresh_connections(app: &mut App) {
         app.websockets.history.reading_conns = false;
         match res {
             Ok(conns) => {
+                app.websockets.history.conns_error = None;
                 app.websockets.history.connections = conns;
                 if let Some(sel) = app.websockets.history.selected_connection
                     && !app
@@ -106,10 +122,11 @@ pub fn refresh_connections(app: &mut App) {
                     app.websockets.history.frames.clear();
                     app.websockets.history.selected_frame = None;
                     app.websockets.history.detail = None;
+                    app.websockets.history.open = false;
                     app.websockets.history.findings.clear();
                 }
             }
-            Err(e) => app.toast(Tone::Danger, e),
+            Err(e) => app.websockets.history.conns_error = Some(e),
         }
         if std::mem::take(&mut app.websockets.history.again_conns) {
             refresh_connections(app);
@@ -135,6 +152,8 @@ fn select_entry(app: &mut App, conn: Option<i64>) {
     s.selected_frame = None;
     s.detail = None;
     s.detail_error = None;
+    s.open = false;
+    s.frames_error = None;
     s.frames.clear();
     s.findings.clear();
     s.frame_gen = s.frame_gen.wrapping_add(1);
@@ -161,10 +180,11 @@ pub fn refresh_frames(app: &mut App) {
         {
             match res {
                 Ok((frames, notes)) => {
+                    app.websockets.history.frames_error = None;
                     app.websockets.history.frames = frames;
                     app.websockets.history.notes = notes;
                 }
-                Err(e) => app.toast(Tone::Danger, e),
+                Err(e) => app.websockets.history.frames_error = Some(e),
             }
         }
         if std::mem::take(&mut app.websockets.history.again_frames) {
@@ -189,6 +209,10 @@ pub fn select_frame(app: &mut App, frame_id: i64) {
     let Some(host) = app.host.clone() else { return };
     let s = &mut app.websockets.history;
     s.selected_frame = Some(frame_id);
+    s.open = true;
+    if matches!(s.view, DetailView::Resend | DetailView::Security) {
+        s.view = DetailView::Text;
+    }
     s.detail = None;
     s.detail_error = None;
     app.spawn(host.ws_frame_detail(frame_id), move |app, _, res| {
@@ -203,11 +227,92 @@ pub fn select_frame(app: &mut App, frame_id: i64) {
                 } else {
                     DetailView::Text
                 };
+                app.websockets.history.payload_view = detail
+                    .payload
+                    .as_deref()
+                    .map(|p| (frame_id, Arc::new(payload_view(p))));
                 app.websockets.history.detail = Some(detail);
             }
             Err(e) => app.websockets.history.detail_error = Some(e),
         }
     });
+}
+
+/// Open the detail on the chosen connection's security findings.
+pub fn show_security(app: &mut App) {
+    let s = &mut app.websockets.history;
+    s.view = DetailView::Security;
+    s.open = true;
+}
+
+/// Hide the detail and clear the chosen frame.
+fn hide_detail(app: &mut App) {
+    let s = &mut app.websockets.history;
+    s.open = false;
+    s.selected_frame = None;
+    s.detail = None;
+    s.detail_error = None;
+    s.payload_view = None;
+    s.view_open = false;
+}
+
+/// Read the saved wrap setting: call when the pane opens.
+pub fn load_wrap(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(
+        Host::history_setting(&host, WRAP_KEY.to_string()),
+        |app, _, saved| {
+            if let Ok(Some(raw)) = saved {
+                app.websockets.history.wrap = raw == "true";
+            }
+        },
+    );
+}
+
+fn set_wrap(app: &mut App, on: bool) {
+    app.websockets.history.wrap = on;
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(
+        Host::save_history_setting(&host, WRAP_KEY.to_string(), on.to_string()),
+        |app, _, res| {
+            if let Err(e) = res {
+                app.toast(Tone::Danger, format!("Wrap setting not saved: {e}"));
+            }
+        },
+    );
+}
+
+/// A payload laid out as the message viewer's one side: Raw is its text, Hex its dump.
+fn payload_view(p: &WsPayload) -> PayloadView {
+    let raw: Vec<String> = p
+        .text
+        .as_deref()
+        .map(|t| t.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let hex: Vec<String> = p.dump.lines().map(str::to_string).collect();
+    let longest = |lines: &[String]| {
+        lines
+            .iter()
+            .max_by_key(|l| l.chars().count())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let note = match &p.text {
+        None => Some("Binary payload. Switch to Hex to read it.".to_string()),
+        Some(t) if t.is_empty() => Some("The payload is empty.".to_string()),
+        Some(_) => None,
+    };
+    PayloadView {
+        request: message_view::SideView {
+            empty: false,
+            widest: [String::new(), longest(&raw), longest(&hex)],
+            raw,
+            hex,
+            binary_note: note,
+            ..message_view::SideView::default()
+        },
+        response: message_view::SideView::default(),
+    }
 }
 
 /// Show frame `frame_id` of connection `conn_id` in the tables and the detail (a Resend log
@@ -317,6 +422,7 @@ fn delete_frame(app: &mut App, id: i64) {
                 if gone.deleted > 0 && s.selected_frame == Some(id) {
                     s.selected_frame = None;
                     s.detail = None;
+                    s.open = false;
                 }
             }
             Err(e) => app.toast(Tone::Danger, format!("Could not delete frame #{id}: {e}")),
@@ -480,122 +586,106 @@ fn severity_word(sev: WsSecuritySeverity) -> &'static str {
     }
 }
 
-/// Every column only while the pane is wide: the connections take two fifths of it.
-fn conn_cols(ink: &grid::Ink, size: Size) -> Vec<(&'static str, W)> {
-    if size != Size::Wide {
-        return vec![
-            ("#", fit(ink, 0, "999")),
-            ("URL", W::Share(1.0)),
-            ("Frames", fit(ink, 2, "999/999")),
-        ];
-    }
-    vec![
-        ("#", fit(ink, 0, "999")),
-        ("URL", W::Share(1.0)),
-        ("Source", fit(ink, 2, "Repeater")),
-        ("Opened", fit(ink, 3, "00:00:00.000")),
-        ("Closed", fit(ink, 4, "00:00:00.000")),
-        ("Sent", fit(ink, 5, "9999")),
-        ("Received", fit(ink, 6, "Received")),
+/// An empty region: what belongs here and what to do next.
+fn empty(key: &str, title: &str, words: &str, cx: &Cx) -> El<App> {
+    ui::empty_state(cx, key, title, Some(words), None)
+        .role(Role::Status)
+        .label(title.to_string())
+}
+
+/// The width of a column whose widest words are `widest`.
+fn col_w(ink: &grid::Ink, widest: &str) -> f32 {
+    ui::data_w(ink.size, widest) + ink.inset + ink.pad + space::XS
+}
+
+/// The connection columns; the narrower the part, the more leave (Opened, Source, Closed).
+fn conn_cols(ink: &grid::Ink) -> [Col<'static>; 6] {
+    [
+        Col::num("#", col_w(ink, "999")),
+        Col::fill("URL", 160.0),
+        Col::text("Frames", col_w(ink, "999/999")),
+        Col::text("Source", col_w(ink, "Repeater")).drops(2),
+        Col::text("Opened", col_w(ink, "00:00:00.000")).drops(3),
+        Col::text("Closed", col_w(ink, "00:00:00.000")).drops(1),
     ]
 }
 
-/// The frame columns: those Table settings shows, then the payload. Length and Time need a
-/// pane wider than compact, the rest a wide one, so the payload keeps its room.
-fn frame_cols(app: &App, ink: &grid::Ink, size: Size) -> Vec<(&'static str, W)> {
+/// The frame columns: those Table settings shows, then the payload. A narrow part drops the
+/// optional ones, the last of the settings' list first, so the payload keeps its room.
+fn frame_cols(app: &App, ink: &grid::Ink) -> Vec<Col<'static>> {
     let c = app.websockets.columns;
     let mut out = Vec::new();
-    let mut push = |title: &'static str, widest: &str| {
-        let n = out.len();
-        out.push((title, fit(ink, n, widest)));
-    };
     if c.direction {
-        push("Dir", "Dir");
+        out.push(Col::text("Dir", col_w(ink, "Dir")));
     }
-    push("Type", "continuation");
-    let wide = size == Size::Wide;
-    if size != Size::Compact {
-        for (on, title, widest) in [
-            (c.connection && wide, "Conn", "Conn"),
-            (c.length, "Length", "999.9 KB"),
-            (c.time, "Time", "00:00:00.000"),
-            (c.edited && wide, "Edited", "Edited"),
-            (c.tls && wide, "TLS", "TLS"),
-            (c.notes && wide, "Notes", "A short note here"),
-        ] {
-            if on {
-                push(title, widest);
-            }
+    out.push(Col::text("Type", col_w(ink, "continuation")));
+    for (on, title, widest, drop) in [
+        (c.connection, "Conn", "Conn", 4),
+        (c.length, "Length", "999.9 KB", 2),
+        (c.time, "Time", "00:00:00.000", 3),
+        (c.edited, "Edited", "Edited", 5),
+        (c.tls, "TLS", "TLS", 6),
+        (c.notes, "Notes", "A short note here", 7),
+    ] {
+        if on {
+            let col = if title == "Length" || title == "Conn" {
+                Col::num(title, col_w(ink, widest))
+            } else {
+                Col::text(title, col_w(ink, widest))
+            };
+            out.push(col.drops(drop));
         }
     }
-    out.push(("Payload", W::Share(1.0)));
+    out.push(Col::fill("Payload", 160.0));
     out
 }
 
-fn connection_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
-    let t = cx.theme();
-    let ink = grid::Ink::of(t);
+fn number(ink: &grid::Ink, s: impl Into<String>, color: weft::Color) -> El<App> {
+    grid::mono(ink, s, color).text_align(TextAlign::End)
+}
+
+fn connection_row(app: &App, cx: &Cx, i: usize, width: f32) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
     let Some(c) = app.websockets.history.connections.get(i) else {
         return el();
     };
     let id = c.id;
     let selected = app.websockets.history.selected_connection == Some(id);
-    let cols = conn_cols(&ink, size);
-    let cells = if size != Size::Wide {
-        vec![
-            cell(&ink, 0, cols[0].1, num(&ink, id.to_string(), ink.muted)),
-            cell(&ink, 1, cols[1].1, data(&ink, c.url.clone(), ink.body)),
-            cell(
-                &ink,
-                2,
-                cols[2].1,
-                data(
-                    &ink,
-                    format!("{}/{}", c.frames_to_server, c.frames_to_client),
-                    ink.muted,
-                ),
-            ),
-        ]
+    let source = if c.tool == TrafficTool::Repeater {
+        "Repeater"
     } else {
-        let source = if c.tool == TrafficTool::Repeater {
-            "Repeater"
-        } else {
-            "Proxy"
-        };
-        let closed = match c.closed_ms {
-            None => words(&ink, "Open", ink.body),
-            Some(ms) => data(&ink, format_clock(ms), ink.muted),
-        };
-        vec![
-            cell(&ink, 0, cols[0].1, num(&ink, id.to_string(), ink.muted)),
-            cell(&ink, 1, cols[1].1, data(&ink, c.url.clone(), ink.body)),
-            cell(&ink, 2, cols[2].1, words(&ink, source, ink.muted)),
-            cell(
-                &ink,
-                3,
-                cols[3].1,
-                data(&ink, format_clock(c.opened_ms), ink.muted),
-            ),
-            cell(&ink, 4, cols[4].1, closed),
-            cell(
-                &ink,
-                5,
-                cols[5].1,
-                num(&ink, c.frames_to_server.to_string(), ink.body),
-            ),
-            cell(
-                &ink,
-                6,
-                cols[6].1,
-                num(&ink, c.frames_to_client.to_string(), ink.body),
-            ),
-        ]
+        "Proxy"
     };
-    row_of(format!("websockets-conn-{id}"), &ink, selected, cells)
+    let closed = match c.closed_ms {
+        None => grid::words(&ink, "Open", ink.body),
+        Some(ms) => grid::mono(&ink, format_clock(ms), ink.muted),
+    };
+    let cols = conn_cols(&ink);
+    Table::new(&ink, &cols)
+        .fit(width)
+        .row(
+            selected,
+            [
+                Some(number(&ink, id.to_string(), ink.muted)),
+                Some(grid::mono(&ink, c.url.clone(), ink.body)),
+                Some(
+                    grid::mono(
+                        &ink,
+                        format!("{}/{}", c.frames_to_server, c.frames_to_client),
+                        ink.muted,
+                    )
+                    .tooltip("Sent to the server / received from it"),
+                ),
+                Some(grid::words(&ink, source, ink.muted)),
+                Some(grid::mono(&ink, format_clock(c.opened_ms), ink.muted)),
+                Some(closed),
+            ],
+        )
+        .key(format!("websockets-conn-{id}"))
         .on_press(move |s: &mut App| select_connection(s, id))
 }
 
-fn frame_row(app: &App, cx: &Cx, f: &WebSocketFrameRecord, size: Size) -> El<App> {
+fn frame_row(app: &App, cx: &Cx, f: &WebSocketFrameRecord, width: f32) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
     let id = f.id;
@@ -607,38 +697,40 @@ fn frame_row(app: &App, cx: &Cx, f: &WebSocketFrameRecord, size: Size) -> El<App
     };
     let annotation = app.websockets.history.notes.get(&id);
     let tls = connection_of(app, f).is_some_and(|c| c.url.starts_with("wss:"));
-    let cells = frame_cols(app, &ink, size)
-        .into_iter()
-        .enumerate()
-        .map(|(i, (title, w))| {
-            let inner = match title {
-                "Dir" => data(&ink, direction_arrow(&f.direction), ink.strong)
+    let cols = frame_cols(app, &ink);
+    let cells: Vec<Option<El<App>>> = cols
+        .iter()
+        .map(|c| {
+            Some(match c.title {
+                "Dir" => grid::mono(&ink, direction_arrow(&f.direction), ink.strong)
                     .tooltip(direction_label(&f.direction)),
-                "Type" => data(&ink, type_label.clone(), ink.body),
-                "Conn" => num(
+                "Type" => grid::mono(&ink, type_label.clone(), ink.body),
+                "Conn" => number(
                     &ink,
                     f.connection_id.map_or_else(String::new, |c| c.to_string()),
                     ink.muted,
                 ),
-                "Length" => num(&ink, format_bytes(f.payload_len), ink.muted),
-                "Time" => data(&ink, format_clock(f.timestamp_ms), ink.muted),
-                "Edited" => words(&ink, if f.edited { "yes" } else { "" }, ink.body),
-                "TLS" => words(&ink, if tls { "yes" } else { "" }, ink.body),
-                "Notes" => words(
+                "Length" => number(&ink, format_bytes(f.payload_len), ink.muted),
+                "Time" => grid::mono(&ink, format_clock(f.timestamp_ms), ink.muted),
+                "Edited" => grid::words(&ink, if f.edited { "yes" } else { "" }, ink.body),
+                "TLS" => grid::words(&ink, if tls { "yes" } else { "" }, ink.body),
+                "Notes" => grid::words(
                     &ink,
                     annotation.map(|n| n.note.clone()).unwrap_or_default(),
                     ink.body,
                 ),
-                _ => data(
+                _ => grid::mono(
                     &ink,
                     format_frame_preview(&f.payload_preview, 120),
                     ink.body,
                 ),
-            };
-            cell(&ink, i, w, inner)
+            })
         })
-        .collect::<Vec<_>>();
-    let mut out = row_of(format!("websockets-frame-{id}"), &ink, selected, cells);
+        .collect();
+    let mut out = Table::new(&ink, &cols)
+        .fit(width)
+        .row(selected, cells)
+        .key(format!("websockets-frame-{id}"));
     if let Some(c) = annotation.and_then(|n| theme::highlight_color(t, &n.color)) {
         out = out.fill(theme::highlight_tint(c, selected));
     }
@@ -682,37 +774,63 @@ fn shown_connections(app: &App) -> Vec<i64> {
 }
 
 /// The "No connection" row under the connections.
-fn unowned_row(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn unowned_row(app: &App, cx: &Cx, width: f32) -> El<App> {
     let ink = grid::Ink::of(cx.theme());
     let s = &app.websockets.history;
-    let cols = conn_cols(&ink, size);
-    let mut cells = vec![
-        cell(&ink, 0, cols[0].1, num(&ink, "", ink.muted)),
-        cell(&ink, 1, cols[1].1, words(&ink, "No connection", ink.body)),
-    ];
-    let count = format!("{} frames", s.unowned);
-    if size != Size::Wide {
-        cells.push(cell(&ink, 2, cols[2].1, data(&ink, count, ink.muted)));
-    } else {
-        cells.push(cell(&ink, 2, cols[2].1, words(&ink, "Proxy", ink.muted)));
-        for (i, w) in cols.iter().enumerate().skip(3) {
-            let inner = if i == 5 {
-                data(&ink, count.clone(), ink.muted)
-            } else {
-                data(&ink, "", ink.muted)
-            };
-            cells.push(cell(&ink, i, w.1, inner));
-        }
-    }
-    row_of("websockets-conn-none", &ink, s.no_connection, cells)
-        .tooltip("Frames captured without a stored connection")
+    let cols = conn_cols(&ink);
+    Table::new(&ink, &cols)
+        .fit(width)
+        .row(
+            s.no_connection,
+            [
+                Some(number(&ink, "", ink.muted)),
+                Some(grid::words(&ink, "No connection", ink.body)),
+                Some(
+                    grid::mono(&ink, s.unowned.to_string(), ink.muted)
+                        .tooltip("Frames captured without a stored connection"),
+                ),
+                Some(grid::words(&ink, "Proxy", ink.muted)),
+            ],
+        )
+        .key("websockets-conn-none")
         .on_press(select_unowned)
 }
 
-fn connections(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let ink = grid::Ink::of(t);
+/// The head over the rows, which scroll under it.
+fn table_list(
+    cx: &Cx,
+    key: &str,
+    head: El<App>,
+    rows: usize,
+    key_of: impl Fn(usize) -> String + 'static,
+    row_of: impl Fn(&App, &Cx, usize) -> El<App> + 'static,
+) -> El<App> {
+    col()
+        .key(format!("{key}-table"))
+        .w_full()
+        .h_full()
+        .child(head)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(cx, &format!("{key}-scroll"), ui::Surface::Island)
+                .child(list(format!("{key}-rows"), rows, key_of, row_of).w_full()),
+        )
+}
+
+fn connections(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
     let s = &app.websockets.history;
+    if let Some(e) = &s.conns_error {
+        return empty(
+            "websockets-conns-error",
+            "The connections could not be read",
+            e,
+            cx,
+        );
+    }
     if s.connections.is_empty() && s.unowned == 0 {
         if s.reading_conns {
             return empty(
@@ -720,15 +838,13 @@ fn connections(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "Loading connections",
                 "Reading the captured WebSocket connections.",
                 cx,
-                None,
             );
         }
         return empty(
             "websockets-conns-empty",
             "No WebSocket connections yet",
-            "Browse a site that uses WebSockets through the proxy, or connect one from Resend.",
+            "Start the proxy, then open a page that uses WebSockets, such as the practice lab's /ws-lab page.",
             cx,
-            None,
         );
     }
     let ids = shown_connections(app);
@@ -738,63 +854,42 @@ fn connections(app: &App, cx: &Cx, size: Size) -> El<App> {
             "No connection in scope",
             "Turn off In scope only in the Filter panel to see every connection.",
             cx,
-            None,
         );
     }
     let unowned = s.unowned > 0;
     let rows = ids.len() + usize::from(unowned);
-    col()
-        .key("websockets-conns-table")
-        .w_full()
-        .h_full()
-        .child(head(
-            "websockets-conns-head",
-            cx,
-            &ink,
-            &conn_cols(&ink, size),
-        ))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "websockets-conns-scroll", ui::Surface::Island)
-                .child(
-                    list(
-                        "websockets-conns-rows",
-                        rows,
-                        {
-                            let ids = ids.clone();
-                            move |i| {
-                                ids.get(i).map_or_else(
-                                    || "ws-conn-none".to_string(),
-                                    |id| format!("ws-conn-{id}"),
-                                )
-                            }
-                        },
-                        move |a: &App, c: &Cx, i: usize| match ids.get(i) {
-                            Some(&id) => match a
-                                .websockets
-                                .history
-                                .connections
-                                .iter()
-                                .position(|conn| conn.id == id)
-                            {
-                                Some(at) => connection_row(a, c, at, size),
-                                None => el(),
-                            },
-                            None if unowned => unowned_row(a, c, size),
-                            None => el(),
-                        },
-                    )
-                    .w_full(),
-                ),
-        )
+    let cols = conn_cols(&ink);
+    let head = Table::new(&ink, &cols).fit(width).head();
+    let key_ids = ids.clone();
+    table_list(
+        cx,
+        "websockets-conns",
+        head,
+        rows,
+        move |i| {
+            key_ids
+                .get(i)
+                .map_or_else(|| "ws-conn-none".to_string(), |id| format!("ws-conn-{id}"))
+        },
+        move |a, c, i| match ids.get(i) {
+            Some(&id) => match a
+                .websockets
+                .history
+                .connections
+                .iter()
+                .position(|conn| conn.id == id)
+            {
+                Some(at) => connection_row(a, c, at, width),
+                None => el(),
+            },
+            None if unowned => unowned_row(a, c, width),
+            None => el(),
+        },
+    )
 }
 
-fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let ink = grid::Ink::of(t);
+fn frames(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
     let s = &app.websockets.history;
     if s.selected_connection.is_none() && !s.no_connection {
         return empty(
@@ -802,7 +897,14 @@ fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
             "No connection selected",
             "Select a connection to list its frames.",
             cx,
-            None,
+        );
+    }
+    if let Some(e) = &s.frames_error {
+        return empty(
+            "websockets-frames-error",
+            "The frames could not be read",
+            e,
+            cx,
         );
     }
     if s.frames.is_empty() {
@@ -812,7 +914,6 @@ fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "Loading frames",
                 "Reading the frames of this connection.",
                 cx,
-                None,
             );
         }
         return empty(
@@ -820,7 +921,6 @@ fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
             "No frames recorded",
             "Frames exchanged on this connection appear here live.",
             cx,
-            None,
         );
     }
     let shown = match shown_frames(app) {
@@ -831,7 +931,6 @@ fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "The search is not a valid regex",
                 &e,
                 cx,
-                None,
             );
         }
     };
@@ -841,49 +940,32 @@ fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
             "No frame matches",
             "Clear the search or reset the Filter panel to see every frame.",
             cx,
-            None,
         );
     }
     let ids: Vec<i64> = shown.iter().map(|f| f.id).collect();
     let rows_ids = ids.clone();
-    let table = col()
-        .key("websockets-frames-table")
-        .w_full()
-        .h_full()
-        .child(head(
-            "websockets-frames-head",
-            cx,
-            &ink,
-            &frame_cols(app, &ink, size),
-        ))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "websockets-frames-scroll", ui::Surface::Island)
-                .child(
-                    list(
-                        "websockets-frames-rows",
-                        ids.len(),
-                        move |i| format!("ws-frame-{}", ids.get(i).copied().unwrap_or_default()),
-                        move |a: &App, c: &Cx, i: usize| {
-                            let id = rows_ids.get(i).copied();
-                            match a
-                                .websockets
-                                .history
-                                .frames
-                                .iter()
-                                .find(|f| Some(f.id) == id)
-                            {
-                                Some(f) => frame_row(a, c, f, size),
-                                None => el(),
-                            }
-                        },
-                    )
-                    .w_full(),
-                ),
-        );
+    let cols = frame_cols(app, &ink);
+    let head = Table::new(&ink, &cols).fit(width).head();
+    let table = table_list(
+        cx,
+        "websockets-frames",
+        head,
+        ids.len(),
+        move |i| format!("ws-frame-{}", ids.get(i).copied().unwrap_or_default()),
+        move |a, c, i| {
+            let id = rows_ids.get(i).copied();
+            match a
+                .websockets
+                .history
+                .frames
+                .iter()
+                .find(|f| Some(f.id) == id)
+            {
+                Some(f) => frame_row(a, c, f, width),
+                None => el(),
+            }
+        },
+    );
     ContextMenu::new("websockets-frame-menu", table)
         .items(frame_menu(app))
         .bind(&app.websockets.history.menu, |s: &mut App| {
@@ -892,43 +974,55 @@ fn frames(app: &App, cx: &Cx, size: Size) -> El<App> {
         .build(cx)
 }
 
-/// The connections beside the chosen connection's frames.
-pub fn tables(app: &App, cx: &Cx, size: Size) -> El<App> {
+/// The connections beside the chosen connection's frames, each a part.
+pub fn tables(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
     let t = cx.theme();
-    let (conns, frames_share) = if size == Size::Compact {
-        (0.45, 0.55)
+    let s = &app.websockets;
+    let split = ui::split(
+        "websockets-tables",
+        "Resize connections and frames",
+        &s.tables_split,
+        span,
+    )
+    .initial(0.42)
+    .bounds(0.2, 0.8)
+    .stack(size == Size::Compact);
+    let layout = split.layout();
+    let shown = shown_connections(app).len() + usize::from(s.history.unowned > 0);
+    let frames_count = if s.history.selected_connection.is_some() || s.history.no_connection {
+        shown_frames(app)
+            .ok()
+            .map(|f| format!("{} of {}", f.len(), s.history.frames.len()))
     } else {
-        (0.42, 0.58)
+        None
     };
-    row()
-        .key("websockets-tables")
-        .w_full()
-        .h_full()
-        .child(
-            col()
-                .key("websockets-conns")
-                .role(Role::Region)
-                .label("Connections")
-                .w(0.0)
-                .grow(conns)
-                .h_full()
-                .child(connections(app, cx, size)),
-        )
-        .child(ui::vdivider(t))
-        .child(
-            col()
-                .key("websockets-frames")
-                .role(Role::Region)
-                .label("Frames")
-                .w(0.0)
-                .grow(frames_share)
-                .h_full()
-                .child(frames(app, cx, size)),
-        )
+    let conns = ui::part("websockets-conns")
+        .bar(ui::part::title_strip(
+            t,
+            "websockets-conns-strip",
+            Some("Connections"),
+            Some(&shown.to_string()),
+            None,
+            [],
+        ))
+        .body([connections(app, cx, layout.first.0)])
+        .build(t);
+    let frames = ui::part("websockets-frames")
+        .bar(ui::part::title_strip(
+            t,
+            "websockets-frames-strip",
+            Some("Frames"),
+            frames_count.as_deref(),
+            None,
+            [],
+        ))
+        .body([frames(app, cx, layout.second.0)])
+        .build(t);
+    split.build(cx, conns, frames, |s| &mut s.websockets.tables_split)
 }
 
+/// The chosen frame's payload in the message viewer: Text is its raw lines, Hex its dump.
 fn payload(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let s = &app.websockets.history;
     let Some(frame_id) = s.selected_frame else {
         return empty(
@@ -936,7 +1030,6 @@ fn payload(app: &App, cx: &Cx) -> El<App> {
             "No frame selected",
             "Select a frame to read its payload.",
             cx,
-            None,
         );
     };
     if let Some(err) = &s.detail_error {
@@ -945,7 +1038,6 @@ fn payload(app: &App, cx: &Cx) -> El<App> {
             "The frame could not be read",
             err,
             cx,
-            None,
         );
     }
     let Some(detail) = &s.detail else {
@@ -954,66 +1046,41 @@ fn payload(app: &App, cx: &Cx) -> El<App> {
             "Loading frame",
             "Reading the payload of this frame.",
             cx,
-            None,
         );
     };
-    let meta = format!(
-        "{}, {}, {}",
-        direction_label(&detail.frame.direction),
-        detail.frame.opcode,
-        format_bytes(detail.frame.payload_len)
-    );
-    let body = match &detail.payload {
-        None => empty(
+    let Some((_, view)) = s.payload_view.as_ref().filter(|(id, _)| *id == frame_id) else {
+        return empty(
             "websockets-detail-missing",
             "Payload not stored",
             "The payload of this frame is no longer stored.",
             cx,
-            None,
-        ),
-        Some(payload) => {
-            let (source, lang) = match s.view {
-                DetailView::Hex => (payload.dump.clone(), "text"),
-                _ => match &payload.text {
-                    Some(text) => {
-                        let trimmed = text.trim_start();
-                        let lang = if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                            "json"
-                        } else {
-                            "text"
-                        };
-                        (text.clone(), lang)
-                    }
-                    None => (
-                        "Binary payload: switch to Hex to read it.".to_string(),
-                        "text",
-                    ),
-                },
-            };
-            ui::code_editor(
-                cx,
-                &format!("websockets-frame-editor-{frame_id}"),
-                CodeEditor::new(
-                    format!("websockets-frame-code-{frame_id}"),
-                    "Frame payload",
-                    source,
-                )
-                .language(lang)
-                .read_only(true),
-            )
-        }
+        );
     };
-    col()
-        .key("websockets-frame-detail")
-        .w_full()
-        .h_full()
-        .child(note(
-            cx,
-            "websockets-detail-meta",
-            meta,
-            t.colors.text_muted,
-        ))
-        .child(body)
+    let mode = if s.view == DetailView::Hex {
+        Mode::Hex
+    } else {
+        Mode::Raw
+    };
+    let well = "websockets-frame-view".to_string();
+    let keys = Keys {
+        scroll: format!("{well}-scroll"),
+        list: format!("{well}-lines"),
+        row: format!("{well}-l"),
+        text: "websockets-frame-t".to_string(),
+        memo: "websockets-frame-m".to_string(),
+        well,
+    };
+    let rev = u64::try_from(detail.frame.id).unwrap_or_default();
+    let version = message_view::version(rev, mode, s.wrap, cx.theme());
+    message_view::message(
+        cx,
+        keys,
+        Arc::clone(view),
+        true,
+        (mode, s.wrap),
+        version,
+        None,
+    )
 }
 
 fn security(app: &App, cx: &Cx) -> El<App> {
@@ -1026,7 +1093,6 @@ fn security(app: &App, cx: &Cx) -> El<App> {
             "No connection selected",
             "Select a connection to read its passive security audit.",
             cx,
-            None,
         );
     }
     if s.findings.is_empty() {
@@ -1035,7 +1101,6 @@ fn security(app: &App, cx: &Cx) -> El<App> {
             "No security findings",
             "The passive audit of the handshake and frames found nothing.",
             cx,
-            None,
         );
     }
     let mut list = col()
@@ -1077,8 +1142,9 @@ fn security(app: &App, cx: &Cx) -> El<App> {
         .child(list)
 }
 
-/// The detail area: its header (the view, and Resend for the shown frame), then the view.
+/// The detail part: the view, Resend, Wrap, Copy and Hide in its strip, then the view.
 pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
+    let t = cx.theme();
     let s = &app.websockets.history;
     let labels = DetailView::ALL.map(|v| match v {
         DetailView::Text => "Text".to_string(),
@@ -1103,8 +1169,9 @@ pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             s.websockets.history.view_open = open;
         })
         .build(cx);
-    let mut trailing = vec![views];
-    if matches!(s.view, DetailView::Text | DetailView::Hex)
+    let reading = matches!(s.view, DetailView::Text | DetailView::Hex);
+    let mut actions = vec![views];
+    if reading
         && let Some(detail) = &s.detail
         && let Some(conn_id) = detail.frame.connection_id.or(s.selected_connection)
     {
@@ -1112,33 +1179,76 @@ pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             .payload
             .clone()
             .map(|p| (detail.frame.opcode.clone(), p));
-        trailing.push(
-            ui::button(cx, "websockets-detail-to-repeater", "Resend", Kind::Quiet)
-                .on_press(move |app: &mut App, _| resend(app, conn_id, frame.clone()))
-                .build(cx)
-                .tooltip("Open this frame in Resend, on a copy of its connection"),
+        actions.push(
+            ui::button(
+                cx,
+                "websockets-detail-to-repeater",
+                "Resend frame",
+                Kind::Quiet,
+            )
+            .on_press(move |app: &mut App, _| resend(app, conn_id, frame.clone()))
+            .build(cx)
+            .tooltip("Open this frame in Resend, on a copy of its connection"),
         );
     }
+    if reading {
+        actions.push(
+            ui::chip_toggle(cx, "websockets-frame-wrap", "Wrap", s.wrap)
+                .on_change(|s: &mut App, _, on| set_wrap(s, on))
+                .build(cx)
+                .shrink(0.0)
+                .tooltip("Wrap long lines"),
+        );
+        if let Some(detail) = &s.detail {
+            let text = payload_text(detail);
+            actions.push(
+                ui::icon_button(cx, "websockets-frame-copy", "Copy payload", Builtin::Copy)
+                    .on_press(move |s: &mut App, act| {
+                        act.copy(text.clone());
+                        s.toast(Tone::Neutral, "Copied.");
+                    })
+                    .build(cx)
+                    .shrink(0.0),
+            );
+        }
+    }
+    actions.push(
+        ui::icon_button(
+            cx,
+            "websockets-detail-hide",
+            "Hide the detail",
+            Builtin::Close,
+        )
+        .on_press(|s: &mut App, _| hide_detail(s))
+        .build(cx)
+        .shrink(0.0),
+    );
     let title = match s.view {
         DetailView::Text | DetailView::Hex => "Frame",
         DetailView::Resend => "Resend",
         DetailView::Security => "Security",
     };
-    let body = match s.view {
-        DetailView::Text | DetailView::Hex => payload(app, cx),
-        DetailView::Resend => repeater::view(app, cx, size, width),
-        DetailView::Security => security(app, cx),
-    };
-    col()
-        .key("websockets-detail")
-        .role(Role::Region)
-        .w_full()
-        .h_full()
-        .child(ui::section_header(
-            cx,
-            "websockets-detail-head",
-            title,
-            trailing,
-        ))
-        .child(col().w_full().grow(1.0).h(0.0).child(body))
+    let meta = s.detail.as_ref().filter(|_| reading).map(|d| {
+        format!(
+            "{}, {}, {}",
+            direction_label(&d.frame.direction),
+            d.frame.opcode,
+            format_bytes(d.frame.payload_len)
+        )
+    });
+    let bar = ui::part::title_strip(
+        t,
+        "websockets-detail-strip",
+        Some(title),
+        meta.as_deref(),
+        None,
+        actions,
+    );
+    let part = ui::part("websockets-detail").bar(bar);
+    match s.view {
+        DetailView::Text | DetailView::Hex => part.well(payload(app, cx)),
+        DetailView::Resend => part.body([repeater::view(app, cx, size, width)]),
+        DetailView::Security => part.body([security(app, cx)]),
+    }
+    .build(t)
 }

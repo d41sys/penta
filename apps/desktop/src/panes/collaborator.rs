@@ -27,7 +27,7 @@ use weft::{Act, Align, Builtin, ContextEvent, Cx, El, col, row};
 use crate::App;
 use crate::host::Host;
 use crate::panes::Pane;
-use crate::panes::scans::table::{self, W};
+use crate::panes::editor::pair::{self, Half, Pair};
 use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role};
 
 const SETTINGS_KV: &str = "collaborator_settings";
@@ -955,7 +955,6 @@ impl Host {
 
 // ---- Pane UI state & actions --------------------------------------------------------------
 
-#[derive(Debug)]
 pub struct State {
     loaded: bool,
     busy: bool,
@@ -996,9 +995,13 @@ pub struct State {
     /// The payload the toolbar's Copy and the row menu act on.
     selected_payload: Option<String>,
     menu: ContextMenuModel,
-    /// The interactions table's share over the detail, and the facts' beside the request.
+    /// The payload over the rest, the interactions table over the chosen one, and its facts
+    /// beside its request.
+    split_top: ui::SplitState,
     split_list: ui::SplitState,
     split_detail: ui::SplitState,
+    /// The shared pair of the chosen interaction's request or conversation.
+    pair: pair::State,
     /// Why the last poll failed; cleared by the next good one.
     poll_error: Option<String>,
 }
@@ -1053,8 +1056,10 @@ impl Default for State {
             comment_draft: None,
             selected_payload: None,
             menu: ContextMenuModel::new(),
+            split_top: ui::SplitState::default(),
             split_list: ui::SplitState::default(),
-            split_detail: ui::SplitState::new(0.35),
+            split_detail: ui::SplitState::default(),
+            pair: pair::State::default(),
             poll_error: None,
         }
     }
@@ -1077,12 +1082,11 @@ impl State {
         if sync_form {
             self.apply_settings(&snap.status.settings);
         }
+        // A chosen interaction that is gone (Clear view) closes its detail; none opens by itself.
         if let Some(sel_id) = self.selected_interaction_id
             && !snap.interactions.iter().any(|i| i.record.id == sel_id)
         {
-            self.selected_interaction_id = snap.interactions.first().map(|i| i.record.id);
-        } else if self.selected_interaction_id.is_none() {
-            self.selected_interaction_id = snap.interactions.first().map(|i| i.record.id);
+            self.selected_interaction_id = None;
         }
         self.snapshot = Some(snap);
         self.loaded = true;
@@ -1090,6 +1094,7 @@ impl State {
 }
 
 pub fn opened(app: &mut App, _act: &mut Act) {
+    pair::load_wrap(app, |app| &mut app.collaborator.pair);
     let sync = !app.collaborator.loaded;
     poll(app, sync, false);
 }
@@ -1514,13 +1519,6 @@ fn copy_text(app: &mut App, act: &mut Act, text: String, label: &str) {
 
 // ---- View rendering -----------------------------------------------------------------------
 
-fn btn_w(cx: &Cx, label: &str, with_icon: bool) -> f32 {
-    let tk = Tokens::of(cx.theme());
-    ui::text_w(tk.text.label.size, label)
-        + space::XL
-        + if with_icon { tk.icon + space::XS } else { 0.0 }
-}
-
 /// The header's sub-tabs (`panes::subtabs`): what called back, and the payloads handed out.
 pub fn subtabs(app: &App) -> Vec<super::SubTab> {
     super::sections(
@@ -1545,41 +1543,48 @@ pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
     Vec::new()
 }
 
+/// What the payload part's strip and its one row of controls need.
+fn payload_h(tk: &Tokens) -> f32 {
+    2.0 * tk.control_h + 2.0 * space::XS + 2.0 * space::SM
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::Collaborator);
+    let tk = Tokens::of(cx.theme());
+    let (width, height) =
+        crate::shell::pane_body_size(app, cx, Pane::Collaborator).unwrap_or((0.0, 0.0));
     let size = Size::of(width);
     let s = &app.collaborator;
     let body = if !s.loaded {
         match &s.poll_error {
-            Some(err) => error_state(cx, err),
-            None => ui::empty_state(cx, "collaborator-loading", "Loading…", None, None),
+            Some(err) => ui::error_state(cx, "collaborator-error", err, |app: &mut App, _| {
+                poll(app, true, false);
+            }),
+            None => ui::loading_state(cx, "collaborator-loading", "Reading the listeners…"),
         }
     } else {
-        match s.tab {
-            Tab::Interactions => interactions_view(app, cx, size),
-            Tab::Payloads => payloads_view(app, cx, size),
-        }
+        // The payload and its controls over what called back or what was handed out; the first
+        // keeps exactly its height, the divider only names the two.
+        let top = payload_h(&tk);
+        let split = ui::split(
+            "collaborator-top-split",
+            "The payload and the rest",
+            &s.split_top,
+            (width, height),
+        )
+        .axis(ui::Axis::Vertical)
+        .initial_px(top)
+        .min(top, 120.0)
+        .max_first(top);
+        let rest = split.layout().second;
+        let lower = match s.tab {
+            Tab::Interactions => interactions_view(app, cx, size, rest),
+            Tab::Payloads => payloads_view(app, cx, rest),
+        };
+        split.build(cx, payload_part(app, cx), lower, |app| {
+            &mut app.collaborator.split_top
+        })
     };
-    col()
-        .key("collaborator-pane")
-        .w_full()
-        .h_full()
-        .child(toolbar(app, cx, width))
-        .child(body)
-}
-
-fn error_state(cx: &Cx, err: &str) -> El<App> {
-    ui::empty_state(
-        cx,
-        "collaborator-error",
-        "Collaborator could not be read",
-        Some(err),
-        Some(
-            ui::button(cx, "collaborator-retry", "Try again", Kind::Quiet)
-                .on_press(|app: &mut App, _| poll(app, true, false))
-                .build(cx),
-        ),
-    )
+    col().key("collaborator-pane").w_full().h_full().child(body)
 }
 
 /// The toolbar's word on which listeners run, like "HTTP and SMTP listening".
@@ -1609,51 +1614,115 @@ fn copy_target(s: &State) -> Option<String> {
         .map(|r| r.url.clone())
 }
 
-fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The payload part: the payload to copy and a button for a new one in its body, which
+/// listeners run and the poll and settings controls in its strip.
+fn payload_part(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.collaborator;
     let status = s.snapshot.as_ref().map(|sn| &sn.status);
     let listening = listening_label(status);
-    let listening = listening.as_str();
-    let listening_w = ui::text_w(tk.text.label.size, listening) + space::XS;
-    let gen_w = btn_w(cx, "Generate payload", true);
-    let copy_w = btn_w(cx, "Copy", true);
+    let on = status.is_some_and(|st| st.running || st.dns.is_some() || st.smtp.is_some());
+
+    let poll_btn = ui::icon_button(cx, "collaborator-poll", "Poll now", Builtin::Refresh)
+        .disabled(s.busy)
+        .on_press(|app: &mut App, _| poll(app, false, true))
+        .build(cx);
+    let settings_open = s.panel == Panel::Settings;
+    let settings = ui::icon_button(
+        cx,
+        "collaborator-settings",
+        "Listener settings",
+        Builtin::Settings,
+    )
+    .selected(settings_open)
+    .expanded(settings_open)
+    .on_press(move |app: &mut App, _| {
+        app.collaborator.panel = if settings_open {
+            Panel::None
+        } else {
+            Panel::Settings
+        };
+    })
+    .build(cx)
+    .shrink(0.0)
+    .children(settings_open.then(|| settings_panel(app, cx)));
+    let strip = ui::part::title_strip(
+        t,
+        "collaborator-payload-strip",
+        Some("Payload"),
+        None,
+        Some((listening, if on { Tone::Success } else { Tone::Neutral })),
+        [poll_btn, settings],
+    );
+
+    let target = copy_target(s);
+    let url = match &target {
+        Some(url) => role::data(t, url.clone())
+            .key("collaborator-payload-url")
+            .tooltip(url.clone()),
+        None => role::body(t, "No payload yet. Generate one to put in a request.")
+            .key("collaborator-payload-url")
+            .color(t.colors.text_muted),
+    };
+    let copy_url = target.clone();
+    let controls = row()
+        .key("collaborator-payload-row")
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::Center)
+        .pad_xy(tk.inset, space::SM)
+        .child(url.w(0.0).grow(1.0).min_w(0.0))
+        .child(
+            ui::button(cx, "collaborator-copy", "Copy", Kind::Quiet)
+                .icon(Builtin::Copy)
+                .disabled(target.is_none())
+                .on_press(move |app: &mut App, act| {
+                    if let Some(url) = copy_url.clone() {
+                        copy_text(app, act, url, "payload URL");
+                    }
+                })
+                .build(cx)
+                .shrink(0.0),
+        )
+        .child(
+            ui::button(
+                cx,
+                "collaborator-gen-btn",
+                "Generate payload",
+                Kind::Primary,
+            )
+            .icon(Builtin::Plus)
+            .disabled(s.busy)
+            .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
+            .build(cx)
+            .shrink(0.0),
+        );
+    ui::part("collaborator-payload")
+        .bar(strip)
+        .body([controls])
+        .build(t)
+}
+
+/// The interactions' toolbar: search, the count, the type filter and Clear view.
+fn toolbar(app: &App, cx: &Cx, width: f32, shown: usize, total: usize) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.collaborator;
+    let count = if shown == total {
+        ui::count_label(total, "interaction", "interactions")
+    } else {
+        format!("{shown} of {total}")
+    };
+    let count_w = ui::text_w(tk.text.label.size, &count) + space::XS;
     let search_w =
-        (width - 2.0 * tk.inset - gen_w - copy_w - listening_w - 4.0 * tk.control_h - 7.0 * tk.gap)
-            .clamp(140.0, 280.0);
+        (width - 2.0 * tk.inset - count_w - 2.0 * tk.control_h - 4.0 * tk.gap).clamp(140.0, 320.0);
 
     let search = ui::field(cx, "collaborator-filter", "Search interactions", &s.filter)
         .placeholder("Search payload, path, address…")
         .on_change(|app: &mut App, _, v: String| app.collaborator.filter = v)
         .build(cx)
         .w(search_w);
-    let generate = ui::button(
-        cx,
-        "collaborator-gen-btn",
-        "Generate payload",
-        Kind::Primary,
-    )
-    .icon(Builtin::Plus)
-    .disabled(s.busy)
-    .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
-    .build(cx);
-    let target = copy_target(s);
-    let copy_menu = target.clone();
-    let copy = ui::button(cx, "collaborator-copy", "Copy", Kind::Quiet)
-        .icon(Builtin::Copy)
-        .disabled(target.is_none())
-        .on_press(move |app: &mut App, act| {
-            if let Some(url) = target.clone() {
-                copy_text(app, act, url, "payload URL");
-            }
-        })
-        .build(cx);
-    let poll_btn = ui::icon_button(cx, "collaborator-poll", "Poll now", Builtin::Refresh)
-        .disabled(s.busy)
-        .on_press(|app: &mut App, _| poll(app, false, true))
-        .build(cx)
-        .tooltip("Poll now");
 
     let filter_panel = (s.panel == Panel::Filter).then(|| {
         ui::popover_panel(
@@ -1687,51 +1756,11 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         .build(cx)
     });
 
-    let settings_open = s.panel == Panel::Settings;
-    let settings = ui::icon_button(
-        cx,
-        "collaborator-settings",
-        "Listener settings",
-        Builtin::Settings,
-    )
-    .selected(settings_open)
-    .expanded(settings_open)
-    .on_press(move |app: &mut App, _| {
-        app.collaborator.panel = if settings_open {
-            Panel::None
-        } else {
-            Panel::Settings
-        };
-    })
-    .build(cx)
-    .shrink(0.0)
-    .children(settings_open.then(|| settings_panel(app, cx)));
-
     ui::toolbar("collaborator-toolbar", width)
         .start(Item::new(search, search_w))
-        .start(Item::new(generate, gen_w))
-        .start(
-            Item::new(copy, copy_w).fold(
-                2,
-                MenuOption::new("Copy payload URL")
-                    .disabled(copy_menu.is_none())
-                    .on_press(move |app: &mut App, act| {
-                        if let Some(url) = copy_menu.clone() {
-                            copy_text(app, act, url, "payload URL");
-                        }
-                    }),
-            ),
-        )
-        .end(
-            Item::new(
-                role::label(t, listening).color(t.colors.text_muted),
-                listening_w,
-            )
-            .fold(1, MenuOption::new(listening).disabled(true)),
-        )
-        .end(Item::new(poll_btn, tk.control_h).fold(
-            3,
-            MenuOption::new("Poll now").on_press(|app: &mut App, _| poll(app, false, true)),
+        .end(Item::new(
+            role::label(t, count.clone()).color(t.colors.text_muted),
+            count_w,
         ))
         .filter(
             cx,
@@ -1742,7 +1771,6 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
             },
             filter_panel,
         )
-        .end(Item::new(settings, tk.control_h))
         .more(
             MenuOption::new("Clear view")
                 .disabled(s.busy)
@@ -2361,156 +2389,6 @@ fn confirm(
         ))
 }
 
-fn interactions_view(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let s = &app.collaborator;
-    let all = s
-        .snapshot
-        .as_ref()
-        .map_or(&[][..], |sn| sn.interactions.as_slice());
-    let visible = filter_interactions(all, &s.filter, s.kind_filter);
-    let selected = s
-        .selected_interaction_id
-        .and_then(|id| visible.iter().copied().find(|i| i.record.id == id))
-        .or_else(|| visible.first().copied());
-
-    if visible.is_empty() {
-        if !all.is_empty() {
-            return ui::empty_state(
-                cx,
-                "collaborator-interactions-empty",
-                "No matching interactions",
-                Some("Clear the search or turn the hidden types back on in Filter."),
-                None,
-            );
-        }
-        let running = s.snapshot.as_ref().is_some_and(|sn| {
-            sn.status.running || sn.status.dns.is_some() || sn.status.smtp.is_some()
-        });
-        let action = if running {
-            ui::button(
-                cx,
-                "collaborator-empty-generate",
-                "Generate payload",
-                Kind::Primary,
-            )
-            .icon(Builtin::Plus)
-            .disabled(s.busy)
-            .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
-            .build(cx)
-        } else {
-            ui::button(
-                cx,
-                "collaborator-empty-start",
-                "Start the HTTP listener",
-                Kind::Primary,
-            )
-            .disabled(s.busy)
-            .on_press(|app: &mut App, _| start_http(app, false))
-            .build(cx)
-        };
-        return ui::empty_state(
-            cx,
-            "collaborator-interactions-empty",
-            "No interactions yet",
-            Some(if running {
-                "An interaction is a request, DNS lookup or mail that reaches one of your payloads: proof the target called out. Put a payload in a request and anything that calls it appears here."
-            } else {
-                "An interaction is a request, DNS lookup or mail that reaches one of your payloads: proof the target called out. Start a listener, then put a payload in a request."
-            }),
-            Some(action),
-        );
-    }
-
-    let ink = grid::Ink::of(t);
-    let wide = size != Size::Compact;
-    let mut cols: Vec<table::Col> = vec![
-        ("Time", table::fit(&ink, "00:00:00"), false),
-        ("Type", table::fit(&ink, "SMTP"), false),
-        ("Payload", W::Grow(1.2), false),
-        ("Request", W::Grow(2.2), false),
-    ];
-    if wide {
-        cols.push(("From", table::fit(&ink, "255.255.255.255:65535"), false));
-    }
-    cols.push(("Comment", W::Grow(1.0), false));
-    let comments = s.snapshot.as_ref().map(|sn| &sn.comments);
-    let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
-        cx,
-        "collaborator-hit-rows",
-        ui::Surface::Island,
-    );
-    for hit in &visible {
-        let id = hit.record.id;
-        let payload = hit
-            .matched_identifier
-            .clone()
-            .unwrap_or_else(|| shown(&hit.record.token));
-        let mut cells = vec![
-            table::data(&ink, format_time(hit.record.timestamp_ms), ink.muted),
-            table::words(&ink, Proto::of(hit).name(), ink.body),
-            table::data(
-                &ink,
-                payload,
-                if hit.matched_identifier.is_some() {
-                    ink.body
-                } else {
-                    ink.muted
-                },
-            ),
-            table::data(&ink, request_line(hit), ink.body),
-        ];
-        if wide {
-            cells.push(table::data(&ink, hit.record.remote_addr.clone(), ink.muted));
-        }
-        let comment = comments
-            .and_then(|c| c.get(&id))
-            .cloned()
-            .unwrap_or_default();
-        cells.push(table::words(&ink, comment, ink.body));
-        rows = rows.child(
-            table::row_of(
-                &ink,
-                format!("collaborator-hit-row-{id}"),
-                selected.is_some_and(|sel| sel.record.id == id),
-                &cols,
-                cells,
-            )
-            .on_press(move |app: &mut App| app.collaborator.selected_interaction_id = Some(id)),
-        );
-    }
-
-    let table_region = col()
-        .w_full()
-        .h_full()
-        .child(table::head(cx, &ink, "collaborator-hit-head", &cols))
-        .child(rows);
-    let out = col()
-        .key("collaborator-interactions")
-        .w_full()
-        .grow(1.0)
-        .h(0.0);
-    match selected {
-        Some(hit) => {
-            let split = ui::split(
-                "collaborator-split",
-                "Resize the interactions and the selected one",
-                &s.split_list,
-                (
-                    app.pane_width(cx, Pane::Collaborator),
-                    app.below_toolbar(cx, Pane::Collaborator),
-                ),
-            )
-            .axis(ui::Axis::Vertical);
-            let detail = interaction_detail(app, cx, hit, size, split.layout().second);
-            out.child(split.build(cx, table_region, col().child(detail), |app| {
-                &mut app.collaborator.split_list
-            }))
-        }
-        None => out.child(table_region),
-    }
-}
-
 /// What the interaction asked for, in one line: the request, the lookup or the mail, with
 /// what came off the wire escaped ([`shown`]).
 fn request_line(hit: &CollaboratorInteraction) -> String {
@@ -2708,6 +2586,134 @@ pub fn payload(app: &mut App, then: impl FnOnce(&mut App, &mut Act, String) + Se
     );
 }
 
+/// What the interactions part shows: the table and, once a row is chosen, its detail under it.
+fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
+    let t = cx.theme();
+    let s = &app.collaborator;
+    let all = s
+        .snapshot
+        .as_ref()
+        .map_or(&[][..], |sn| sn.interactions.as_slice());
+    let visible = filter_interactions(all, &s.filter, s.kind_filter);
+    let selected = s
+        .selected_interaction_id
+        .and_then(|id| visible.iter().copied().find(|i| i.record.id == id));
+    let bar = toolbar(app, cx, span.0, visible.len(), all.len());
+    let region = |body: El<App>| ui::tool::region("collaborator-interactions", t, bar, [body]);
+
+    if visible.is_empty() {
+        if !all.is_empty() {
+            return region(ui::empty_state(
+                cx,
+                "collaborator-interactions-empty",
+                "No matching interactions",
+                Some("Clear the search or turn the hidden types back on in Filter."),
+                None,
+            ));
+        }
+        let running = s.snapshot.as_ref().is_some_and(|sn| {
+            sn.status.running || sn.status.dns.is_some() || sn.status.smtp.is_some()
+        });
+        let action = if running {
+            ui::button(
+                cx,
+                "collaborator-empty-generate",
+                "Generate payload",
+                Kind::Primary,
+            )
+            .icon(Builtin::Plus)
+            .disabled(s.busy)
+            .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
+            .build(cx)
+        } else {
+            ui::button(
+                cx,
+                "collaborator-empty-start",
+                "Start the HTTP listener",
+                Kind::Primary,
+            )
+            .disabled(s.busy)
+            .on_press(|app: &mut App, _| start_http(app, false))
+            .build(cx)
+        };
+        return region(ui::empty_state(
+            cx,
+            "collaborator-interactions-empty",
+            "No interactions yet",
+            Some(if running {
+                "An interaction is a request, DNS lookup or mail that reaches one of your payloads: proof the target called out. Put a payload in a request and anything that calls it appears here."
+            } else {
+                "An interaction is a request, DNS lookup or mail that reaches one of your payloads: proof the target called out. Start a listener, then put a payload in a request."
+            }),
+            Some(action),
+        ));
+    }
+
+    let ink = grid::Ink::of(t);
+    let cols = [
+        grid::Col::text("Time", 88.0),
+        grid::Col::text("Type", 72.0),
+        grid::Col::fill("Payload", 160.0),
+        grid::Col::fill("Request", 240.0),
+        grid::Col::text("From", 190.0).drops(2),
+        grid::Col::fill("Comment", 140.0).drops(1),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(span.0);
+    let comments = s.snapshot.as_ref().map(|sn| &sn.comments);
+    let rows: Vec<El<App>> = visible
+        .iter()
+        .map(|hit| {
+            let id = hit.record.id;
+            let payload = hit
+                .matched_identifier
+                .clone()
+                .unwrap_or_else(|| shown(&hit.record.token));
+            let comment = comments
+                .and_then(|c| c.get(&id))
+                .cloned()
+                .unwrap_or_default();
+            let cells = [
+                grid::mono(&ink, format_time(hit.record.timestamp_ms), ink.muted),
+                grid::words(&ink, Proto::of(hit).name(), ink.body),
+                grid::mono(
+                    &ink,
+                    payload,
+                    if hit.matched_identifier.is_some() {
+                        ink.body
+                    } else {
+                        ink.muted
+                    },
+                ),
+                grid::mono(&ink, request_line(hit), ink.body),
+                grid::mono(&ink, hit.record.remote_addr.clone(), ink.muted),
+                grid::words(&ink, comment, ink.body),
+            ];
+            table
+                .row(
+                    selected.is_some_and(|sel| sel.record.id == id),
+                    cells.into_iter().map(Some),
+                )
+                .key(format!("collaborator-hit-row-{id}"))
+                .on_press(move |app: &mut App| app.collaborator.selected_interaction_id = Some(id))
+        })
+        .collect();
+    let list = region(table.list(cx, "collaborator-hits", "collaborator-hit-rows", rows, None));
+    let Some(hit) = selected else {
+        return list;
+    };
+    let split = ui::split(
+        "collaborator-split",
+        "Resize the interactions and the chosen one",
+        &s.split_list,
+        span,
+    )
+    .over(0.5);
+    let detail = interaction_detail(app, cx, hit, size, split.layout().second);
+    split.build(cx, list, detail, |app| &mut app.collaborator.split_list)
+}
+
+/// The chosen interaction: its facts and its comment as a part, and beside it the request or
+/// the mail conversation on the shared pair (a DNS lookup has only the facts).
 fn interaction_detail(
     app: &App,
     cx: &Cx,
@@ -2718,7 +2724,6 @@ fn interaction_detail(
     let t = cx.theme();
     let tk = Tokens::of(t);
     let proto = Proto::of(hit);
-    let dns = proto == Proto::Dns;
     let mut facts = col()
         .key("collaborator-detail-facts")
         .w_full()
@@ -2766,7 +2771,7 @@ fn interaction_detail(
                 &hit.record.path,
             ))
             .child(fact(cx, "collaborator-smtp-d-helo", "Greeting", &conv.helo));
-    } else if dns {
+    } else if proto == Proto::Dns {
         facts = facts
             .child(fact(
                 cx,
@@ -2788,164 +2793,163 @@ fn interaction_detail(
             &hit.record.label,
         ));
     }
-    let head = ui::section_header(
+    let title = match proto {
+        Proto::Dns => format!("DNS {}", shown(&hit.record.path)),
+        Proto::Smtp => format!("SMTP {}", request_line(hit)),
+        Proto::Http => request_line(hit),
+    };
+    let hide = ui::icon_button(
         cx,
-        "collaborator-detail-head",
-        &match proto {
-            Proto::Dns => format!("DNS {}", shown(&hit.record.path)),
-            Proto::Smtp => format!("SMTP {}", request_line(hit)),
-            Proto::Http => request_line(hit),
-        },
-        [],
-    );
-    if dns {
-        return col()
-            .key("collaborator-detail")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(head)
-            .child(facts.fade_scroll_y(cx, "collaborator-dns-detail", ui::Surface::Island));
+        "collaborator-detail-hide",
+        "Hide the interaction",
+        Builtin::Close,
+    )
+    .on_press(|app: &mut App, _| app.collaborator.selected_interaction_id = None)
+    .build(cx);
+    let facts_part = ui::part("collaborator-detail")
+        .title(title)
+        .actions([hide])
+        .body([facts.fade_scroll_y(cx, "collaborator-facts-scroll", ui::Surface::Island)])
+        .build(t);
+    if proto == Proto::Dns {
+        return facts_part;
     }
 
-    let text = match conv {
-        Some(conv) => smtp_transcript(conv, &hit.record.body_preview),
+    let (name, text) = match conv {
+        Some(conv) => (
+            "Conversation",
+            smtp_transcript(conv, &hit.record.body_preview),
+        ),
         None => {
-            let mut text = callback_headers(&hit.record.headers_json)
-                .iter()
-                .map(|(k, v)| format!("{}: {}", shown(k), shown(v)))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let mut text = format!("{} {}", hit.record.method, shown(&hit.record.path));
+            for (k, v) in callback_headers(&hit.record.headers_json) {
+                text.push_str(&format!("\n{}: {}", shown(&k), shown(&v)));
+            }
             text.push_str("\n\n");
             text.push_str(&shown_lines(&hit.record.body_preview));
-            text
+            ("Request", text)
         }
     };
-    let version = ui::text_version(&text);
-    let request = ui::code_view(
-        format!("collaborator-body-{}", hit.record.id),
-        text,
-        version,
+    let split = ui::split(
+        "collaborator-detail-split",
+        if conv.is_some() {
+            "Resize the facts and the conversation"
+        } else {
+            "Resize the facts and the request"
+        },
+        &app.collaborator.split_detail,
+        span,
     )
+    .stack(size == Size::Compact)
+    .initial(0.35)
+    .min(280.0, 320.0);
+    let pair_w = split.layout().second.0;
+    let copied = text.clone();
+    let pair = Pair::new("collaborator", &app.collaborator.pair, |app| {
+        &mut app.collaborator.pair
+    })
+    .width(pair_w)
+    .request(Half::text(&text, move |_| copied.clone()).title(name))
     .build(cx);
-
-    let body = col().w_full().grow(1.0).h(0.0).child(
-        ui::split(
-            "collaborator-detail-split",
-            if conv.is_some() {
-                "Resize the facts and the conversation"
-            } else {
-                "Resize the facts and the request"
-            },
-            &app.collaborator.split_detail,
-            span,
-        )
-        .stack(size == Size::Compact)
-        .build(
-            cx,
-            col().child(facts.fade_scroll_y(cx, "collaborator-facts-scroll", ui::Surface::Island)),
-            request,
-            |app| &mut app.collaborator.split_detail,
-        ),
-    );
-    col()
-        .key("collaborator-detail")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(head)
-        .child(body)
+    split.build(cx, facts_part, pair, |app| {
+        &mut app.collaborator.split_detail
+    })
 }
 
-fn payloads_view(app: &App, cx: &Cx, size: Size) -> El<App> {
+/// The Payloads tab: the payloads handed out, with how often each was hit.
+fn payloads_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     let t = cx.theme();
     let s = &app.collaborator;
     let ids = s
         .snapshot
         .as_ref()
         .map_or(&[][..], |sn| sn.identifiers.as_slice());
+    let strip = |count: Option<&str>, actions: Vec<El<App>>| {
+        ui::part::title_strip(
+            t,
+            "collaborator-payloads-strip",
+            Some("Payloads"),
+            count,
+            None,
+            actions,
+        )
+    };
     if ids.is_empty() {
-        return ui::empty_state(
-            cx,
-            "collaborator-payloads-empty",
-            "No payloads yet",
-            Some(
-                "A payload is a unique URL, host name or mail address. Put it in a request; whatever calls it back is matched to it here.",
-            ),
-            Some(
-                ui::button(
-                    cx,
-                    "collaborator-payloads-generate",
-                    "Generate payload",
-                    Kind::Primary,
-                )
-                .icon(Builtin::Plus)
-                .disabled(s.busy)
-                .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
-                .build(cx),
-            ),
-        );
+        return ui::part("collaborator-payloads")
+            .bar(strip(None, Vec::new()))
+            .body([ui::empty_state(
+                cx,
+                "collaborator-payloads-empty",
+                "No payloads yet",
+                Some(
+                    "A payload is a unique URL, host name or mail address. Put it in a request; whatever calls it back is matched to it here.",
+                ),
+                Some(
+                    ui::button(
+                        cx,
+                        "collaborator-payloads-generate",
+                        "Generate payload",
+                        Kind::Primary,
+                    )
+                    .icon(Builtin::Plus)
+                    .disabled(s.busy)
+                    .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
+                    .build(cx),
+                ),
+            )])
+            .build(t);
     }
     let ink = grid::Ink::of(t);
-    let wide = size != Size::Compact;
-    let mut cols: Vec<table::Col> = vec![("URL", W::Grow(2.0), false)];
-    if wide {
-        cols.push(("DNS host", W::Grow(1.6), false));
-    }
     // Mail addresses exist only while the SMTP listener runs.
-    let mail = wide && ids.iter().any(|r| r.mail.is_some());
+    let mail = ids.iter().any(|r| r.mail.is_some());
+    let mut cols = vec![
+        grid::Col::fill("URL", 240.0),
+        grid::Col::fill("DNS host", 160.0).drops(2),
+    ];
     if mail {
-        cols.push(("Mail address", W::Grow(1.8), false));
+        cols.push(grid::Col::fill("Mail address", 180.0).drops(3));
     }
-    cols.push(("Hits", table::fit(&ink, "Hits"), true));
-    cols.push(("Last hit", table::fit(&ink, "00:00:00"), false));
+    cols.push(grid::Col::num("Hits", 72.0));
+    cols.push(grid::Col::num("Last hit", 96.0));
+    let table = grid::Table::new(&ink, &cols).fit(span.0);
 
-    let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
-        cx,
-        "collaborator-id-rows",
-        ui::Surface::Island,
-    );
-    for (idx, item) in ids.iter().enumerate() {
-        let identifier = item.identifier.clone();
-        let mut cells = vec![table::data(&ink, item.url.clone(), ink.body)];
-        if wide {
-            cells.push(table::data(
+    let rows: Vec<El<App>> = ids
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let identifier = item.identifier.clone();
+            let menu_id = identifier.clone();
+            let mut cells = vec![
+                grid::mono(&ink, item.url.clone(), ink.body),
+                grid::mono(&ink, item.dns_host.clone().unwrap_or_default(), ink.muted),
+            ];
+            if mail {
+                cells.push(grid::mono(
+                    &ink,
+                    item.mail.clone().unwrap_or_default(),
+                    ink.muted,
+                ));
+            }
+            cells.push(grid::figure(&ink, item.hits.to_string()));
+            cells.push(grid::figure(
                 &ink,
-                item.dns_host.clone().unwrap_or_default(),
-                ink.muted,
+                item.last_hit_ms.map(format_time).unwrap_or_default(),
             ));
-        }
-        if mail {
-            cells.push(table::data(
-                &ink,
-                item.mail.clone().unwrap_or_default(),
-                ink.muted,
-            ));
-        }
-        cells.push(table::figure(&ink, item.hits.to_string()));
-        cells.push(table::data(
-            &ink,
-            item.last_hit_ms.map(format_time).unwrap_or_default(),
-            ink.muted,
-        ));
-        let menu_id = identifier.clone();
-        rows = rows.child(
-            table::row_of(
-                &ink,
-                format!("collaborator-id-row-{idx}"),
-                s.selected_payload.as_deref() == Some(identifier.as_str()),
-                &cols,
-                cells,
-            )
-            .on_press(move |app: &mut App| {
-                app.collaborator.selected_payload = Some(identifier.clone());
-            })
-            .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
-                app.collaborator.selected_payload = Some(menu_id.clone());
-                app.collaborator.menu.open_at(ev.at);
-            }),
-        );
-    }
+            table
+                .row(
+                    s.selected_payload.as_deref() == Some(identifier.as_str()),
+                    cells.into_iter().map(Some),
+                )
+                .key(format!("collaborator-id-row-{idx}"))
+                .on_press(move |app: &mut App| {
+                    app.collaborator.selected_payload = Some(identifier.clone());
+                })
+                .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
+                    app.collaborator.selected_payload = Some(menu_id.clone());
+                    app.collaborator.menu.open_at(ev.at);
+                })
+        })
+        .collect();
 
     let chosen = s
         .selected_payload
@@ -2989,54 +2993,41 @@ fn payloads_view(app: &App, cx: &Cx, size: Size) -> El<App> {
             }),
         );
     }
-    let tk = Tokens::of(t);
-    let footer = row()
-        .key("collaborator-payloads-footer")
-        .w_full()
-        .shrink(0.0)
-        .h(tk.control_h + 2.0 * space::SM)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            role::label(
-                t,
-                format!(
-                    "{} {}, kept in this workspace",
-                    ids.len(),
-                    if ids.len() == 1 {
-                        "payload"
-                    } else {
-                        "payloads"
-                    }
-                ),
-            )
-            .color(t.colors.text_muted)
-            .w(0.0)
-            .grow(1.0),
-        )
-        .child(
-            ui::button(cx, "collaborator-forget", "Forget all", Kind::Ghost)
-                .icon(Builtin::Trash)
-                .disabled(s.busy)
-                .on_press(|app: &mut App, _| forget_identifiers(app))
-                .build(cx),
-        );
-    ContextMenu::new(
+    let count = format!(
+        "{}, kept in this workspace",
+        ui::count_label(ids.len(), "payload", "payloads")
+    );
+    let forget = ui::icon_button(
+        cx,
+        "collaborator-forget",
+        "Forget all payloads",
+        Builtin::Trash,
+    )
+    .disabled(s.busy)
+    .on_press(|app: &mut App, _| forget_identifiers(app))
+    .build(cx);
+    let list = ContextMenu::new(
         "collaborator-payload-menu",
         col()
-            .key("collaborator-payloads")
+            .key("collaborator-payloads-list")
             .w_full()
             .grow(1.0)
             .h(0.0)
-            .child(table::head(cx, &ink, "collaborator-id-head", &cols))
-            .child(rows)
-            .child(ui::divider(t))
-            .child(footer),
+            .child(table.list(
+                cx,
+                "collaborator-payloads",
+                "collaborator-id-rows",
+                rows,
+                None,
+            )),
     )
     .items(items)
     .bind(&s.menu, |app: &mut App| &mut app.collaborator.menu)
-    .build(cx)
+    .build(cx);
+    ui::part("collaborator-payloads")
+        .bar(strip(Some(&count), vec![forget]))
+        .body([list.grow(1.0).h(0.0)])
+        .build(t)
 }
 
 #[cfg(test)]

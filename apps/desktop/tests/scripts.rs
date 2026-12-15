@@ -58,8 +58,10 @@ scripts!(
     privacy,
     policy_grc,
     find,
+    decoder,
     settings,
-    target
+    target,
+    organizer
 );
 
 #[test]
@@ -110,6 +112,7 @@ const TESTED_WITH_SETUP: &[&str] = &[
     "shell_tabs_a",
     "shell_tabs_b",
     "workspaces",
+    "intruder",
 ];
 
 /// The tab strip is saved: `shell_tabs_a` drags tabs about, then `shell_tabs_b` opens the same
@@ -233,6 +236,49 @@ fn repeater() {
             .unwrap()
             .contains("blocked.example")
     );
+}
+
+/// Intruder against the practice lab: Auto marks a request's values, a Pitchfork attack sends two
+/// payload sets, and each result's request and response show in the shared pair (asserted by
+/// `scripts/intruder.weft`). Afterwards History holds one exchange per payload pair.
+#[test]
+fn intruder() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let lab = runtime
+        .block_on(penta_lab::start_practice_lab(0))
+        .expect("the practice lab starts");
+    let folder = seed("intruder");
+    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let scope = r#"{"allow":[],"deny":[],"allow_loopback_lab":true,"rules":[]}"#;
+    store.set_kv("desktop_scope", scope, T0).unwrap();
+    drop(store);
+    let script = std::fs::read_to_string("scripts/intruder.weft")
+        .unwrap()
+        .replace("{lab}", &lab.addr.port().to_string());
+    let path = folder.parent().unwrap().join("intruder.weft");
+    std::fs::write(&path, script).unwrap();
+    let out = app(&folder)
+        .args(["--script", path.to_str().unwrap()])
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "scripts/intruder.weft failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let seen: Vec<String> = store
+        .list_traffic(200)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.path)
+        .filter(|p| p.starts_with("/search"))
+        .collect();
+    for want in ["/search?q=alpha&x=one", "/search?q=beta&x=two"] {
+        assert!(seen.iter().any(|p| p == want), "{want} in {seen:?}");
+    }
+    drop(runtime);
 }
 
 /// Settings over the seeded workspace plus penta.yaml's passive-only lock, a saved scope with two

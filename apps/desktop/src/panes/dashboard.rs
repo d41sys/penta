@@ -4,6 +4,7 @@
 //! stream (with the chosen line's detail), and task goals, the staged lesson promotion gate and
 //! RSI engagement lessons.
 
+mod charts;
 mod host;
 mod model;
 
@@ -19,6 +20,7 @@ use weft::{Act, Align, Builtin, Color, Cursor, Cx, El, Family, Role, TextAlign, 
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
+use crate::panes::history::{self, Log};
 use crate::panes::refresh::{Due, Refresh};
 use crate::ui::{
     self, FadeScroll, Item, Kind, Size, Tokens, color, form, grid, space, text as role, text_w,
@@ -146,7 +148,10 @@ impl State {
 
 // ---- Lifecycle & live events -------------------------------------------------------------
 
-pub fn opened(app: &mut App, _act: &mut Act) {
+pub fn opened(app: &mut App, act: &mut Act) {
+    if app.dashboard.tab == DashboardTab::Logger {
+        history::opened(app, act, Log::Logger);
+    }
     if !app.dashboard.loaded && !app.dashboard.loading {
         refresh(app);
     } else if app.dashboard.refresh.opened() {
@@ -624,11 +629,41 @@ pub fn select_section(app: &mut App, index: usize) {
     app.dashboard.panel = None;
     if let Some(&tab) = DashboardTab::ALL.get(index) {
         app.dashboard.tab = tab;
+        if tab == DashboardTab::Logger {
+            history::show(app, Log::Logger);
+        }
     }
+}
+
+/// Whether the Logger sub-tab is the chosen one.
+pub fn logger_chosen(app: &App) -> bool {
+    app.dashboard.tab == DashboardTab::Logger
+}
+
+/// Choose the Logger sub-tab (a saved layout that held the Logger tool comes back to it).
+pub fn show_logger(app: &mut App) {
+    select_section(
+        app,
+        DashboardTab::ALL
+            .iter()
+            .position(|&t| t == DashboardTab::Logger)
+            .unwrap_or(0),
+    );
+}
+
+/// The Logger's chosen request or response as find reads it; `None` unless its sub-tab is
+/// chosen and an exchange is shown.
+pub(crate) fn find_text(app: &App, request: bool) -> Option<impl Fn() -> String + '_> {
+    logger_chosen(app)
+        .then(|| history::detail::find_text(app, Log::Logger, request))
+        .flatten()
 }
 
 /// The island header's actions (`panes::header_actions`): Refresh.
 pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    if logger_chosen(app) {
+        return history::header_actions(app, cx, Log::Logger);
+    }
     vec![
         ui::chrome_button("dashboard-refresh", "Refresh", Builtin::Refresh)
             .disabled(app.dashboard.loading)
@@ -643,6 +678,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let size = Size::of(width);
     let body = match app.dashboard.tab {
         DashboardTab::Overview => overview_view(app, cx, size, width),
+        DashboardTab::Logger => history::view(app, cx, Log::Logger),
         DashboardTab::Logs => logs_view(app, cx, size, width),
         DashboardTab::Goals => goals_view(app, cx, size),
     };
@@ -998,6 +1034,7 @@ fn overview_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .fade_scroll_y(cx, "dashboard-overview-scroll", ui::Surface::Island)
         .gap(space::LG)
         .child(stat_rows)
+        .child(charts::view(cx, size, &a.traffic))
         .child(severity)
         .child(remediation)
         .child(llm)

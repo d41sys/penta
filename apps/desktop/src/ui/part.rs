@@ -199,12 +199,16 @@ pub fn well(t: &Theme, key: &str, content: impl IntoIterator<Item = El<App>>) ->
 /// The width of the line a frame draws, which the words inside give up of their inset.
 pub(super) const LINE: f32 = 1.0;
 
-/// `el` as a well: the grey fill, the control radius and the well's 1 px line, or `line` (a
-/// field's focus line) when it has one.
+/// `el` as a well: the grey fill, the control radius and the well's 1 px line (none in Surfaces,
+/// which takes no room for it), or `line` (a field's focus line) when it has one.
 pub(super) fn frame<S>(el: El<S>, t: &Theme, line: Option<Color>) -> El<S> {
+    let framed = line.is_some() || Tokens::of(t).parts == Parts::Lines;
     el.fill(color::well(t))
         .radius(Tokens::of(t).radius.control)
-        .border(LINE, line.unwrap_or_else(|| color::well_line(t)))
+        .border(
+            if framed { LINE } else { 0.0 },
+            line.unwrap_or_else(|| color::well_line(t)),
+        )
 }
 
 #[cfg(test)]

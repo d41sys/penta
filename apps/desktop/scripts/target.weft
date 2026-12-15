@@ -19,6 +19,25 @@ expect shell-island-target-tabs:1 label = Scope
 expect shell-island-target-tabs:2 label = Issues
 expect-a11y shell-island-target-tabs:0 states contains selected
 
+# A branch lists its requests and shows no message. A chosen request opens the shared pair
+# under them, Hide takes it away, and the chosen request stays out of it.
+expect-missing sitemap-pair
+press sitemap-node-https://shop.example:443/
+tick 300
+settle
+expect sitemap-requests w > 300
+expect-missing sitemap-pair
+press sitemap-req-3
+tick 300
+settle
+expect sitemap-pair w > 300
+expect sitemap-hide w > 10
+press sitemap-hide
+tick 300
+settle
+expect-missing sitemap-pair
+expect sitemap-requests w > 300
+
 # Each member opens in place of the last, under the same tabs.
 press shell-island-target-tabs:2
 tick 200
@@ -32,6 +51,30 @@ settle
 expect scope-pane w > 400
 expect-missing issues-pane
 expect-a11y shell-island-target-tabs:1 states contains selected
+
+# A rule is a row of the table; its panel hangs under the row and Done closes it.
+press scope-rule-add
+tick 100
+settle
+expect scope-rule w > 300
+focus scope-rule-host:input
+type shop.example
+press scope-rule-protocol:2
+press scope-rule-done
+tick 100
+settle
+expect-missing scope-rule
+expect scope-rule-0 w > 100
+expect scope-dirty w > 10
+press scope-rule-0
+tick 100
+settle
+expect scope-rule w > 300
+press scope-rule-delete
+tick 100
+settle
+expect-missing scope-rule
+expect-missing scope-rule-0
 
 # The tester reads the draft: an allowed host is in scope, a denied one is not.
 focus scope-allow:input

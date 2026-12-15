@@ -151,3 +151,12 @@ focus scans-filter-query:input
 type zzz
 tick 100
 settle
+== new-with-results
+focus scans-filter-query:input
+key a cmd
+key Backspace
+press scans-new
+tick 100
+settle
+scroll-to-end scans-wizard-scroll
+settle

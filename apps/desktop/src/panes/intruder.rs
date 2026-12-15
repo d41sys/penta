@@ -15,20 +15,22 @@ use std::sync::Arc;
 
 use penta_core::HeaderList;
 use penta_proxy::payloads::PayloadSet;
+use penta_proxy::replay::RedirectMode;
 use penta_proxy::{
     AttackControl, GrepSettings, IntruderAttack, IntruderConfig, IntruderMode, IntruderPreview,
     IntruderRow, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS, ResourcePool,
     builtin_intruder_presets, preview_intruder_attack,
 };
 use weft::kit::{ContextMenuModel, Tone};
-use weft::{Act, Align, Builtin, Cx, El, Family, Theme, col, row};
+use weft::{Act, Builtin, Cx, El, Theme, col};
 
 use crate::App;
-use crate::host::Detail;
 use crate::http_text::parse_request;
 use crate::panes::Pane;
+use crate::panes::editor::pair;
+use crate::panes::history::HistoryDetail;
 use crate::panes::message::Message;
-use crate::ui::{self, Item, Kind, Size, Tokens, grid, space, text_w};
+use crate::ui::{self, Item, Kind, Size, Tokens, space, text_w};
 
 use host::ControlAction;
 pub use sets::EditablePayloadSet;
@@ -285,20 +287,28 @@ pub struct State {
     pub shown_columns: [bool; 4],
     /// The table's share of the Results body over the selected result.
     pub results_split: ui::SplitState,
-    /// The request's share of the selected result, beside (or over) the response.
-    pub detail_split: ui::SplitState,
+    /// The payload sets' share of the Payloads page beside the chosen set's settings.
+    pub sets_split: ui::SplitState,
+    /// What Auto § did last, as words under the marker buttons.
+    pub marker_note: Option<String>,
+    /// The first payloads of each set as the attack would send them, or why it cannot say.
+    pub samples: Result<Vec<Vec<String>>, String>,
     /// The payload the Add field holds.
     pub add_payload: String,
     /// Which of the payload type, Copy from and processing rule (by index) selects is open.
     pub type_open: bool,
     pub copy_open: bool,
     pub rule_open: Option<usize>,
+    pub redirect_open: bool,
     /// The workspace file the payload list loads from, and whether it is being read.
     pub file_path: String,
     pub loading_file: bool,
     pub selected_row: Option<usize>,
-    pub selected_detail: Option<Detail>,
+    /// The chosen result's exchange as History reads it, laid out for the shared pair.
+    pub detail: Option<HistoryDetail>,
+    pub detail_rev: u64,
     pub detail_error: Option<String>,
+    pub pair: pair::State,
 }
 
 impl Default for State {
@@ -326,6 +336,7 @@ impl Default for State {
                 jitter_ms: 0,
                 retries: 0,
                 throttle_statuses: vec![429, 503],
+                redirects: RedirectMode::Never,
             },
             max_requests: 500,
             send_baseline: true,
@@ -353,17 +364,22 @@ impl Default for State {
             menu_row: None,
             row_menu: ContextMenuModel::default(),
             shown_columns: [true; 4],
-            results_split: ui::SplitState::new(0.55),
-            detail_split: ui::SplitState::new(0.5),
+            results_split: ui::SplitState::new(0.5),
+            sets_split: ui::SplitState::default(),
+            marker_note: None,
+            samples: Ok(Vec::new()),
             add_payload: String::new(),
             type_open: false,
             copy_open: false,
             rule_open: None,
+            redirect_open: false,
             file_path: String::new(),
             loading_file: false,
             selected_row: None,
-            selected_detail: None,
+            detail: None,
+            detail_rev: 0,
             detail_error: None,
+            pair: pair::State::default(),
         };
         s.refresh_preview();
         s
@@ -403,9 +419,17 @@ impl State {
         match build_attack(self) {
             Ok(attack) => {
                 self.build_error = None;
-                self.preview = Some(preview_intruder_attack(&attack));
+                let preview = preview_intruder_attack(&attack);
+                self.samples = penta_proxy::payloads::build_payload_lists(
+                    &attack.payload_sets,
+                    &preview.positions,
+                    SAMPLE_PAYLOADS,
+                )
+                .map_err(|e| e.to_string());
+                self.preview = Some(preview);
             }
             Err(err) => {
+                self.samples = Err(err.clone());
                 self.build_error = Some(err);
                 self.preview = None;
             }
@@ -413,12 +437,16 @@ impl State {
     }
 }
 
+/// How many payloads of a set the Payloads page previews.
+pub const SAMPLE_PAYLOADS: usize = 8;
+
 pub fn recompute_preview(app: &mut App) {
     app.intruder.refresh_preview();
 }
 
 pub fn opened(app: &mut App, _act: &mut Act) {
     app.intruder.refresh_preview();
+    pair::load_wrap(app, |s| &mut s.intruder.pair);
 }
 
 /// The header's sub-tabs (`panes::subtabs`); Results counts its rows.
@@ -525,7 +553,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         Tab::Positions => positions::view(app, cx, size, width),
         Tab::Payloads => payloads::view(app, cx, size, width),
         Tab::Settings => payloads::settings_view(app, cx, size, width),
-        Tab::Results => results::view(app, cx, size, width),
+        Tab::Results => results::view(app, cx, width),
     };
     col().key("intruder-pane").w_full().h_full().child(
         col()
@@ -535,6 +563,23 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .h(0.0)
             .child(body),
     )
+}
+
+/// The chosen result's request or response as find reads it, built when called; `None` while
+/// no result is shown.
+pub(crate) fn find_text(app: &App, request: bool) -> Option<impl Fn() -> String + '_> {
+    let s = &app.intruder;
+    let d = s.detail.as_ref().filter(|d| {
+        s.rows
+            .row(s.selected_row.unwrap_or(usize::MAX))
+            .is_some_and(|r| r.traffic_id == Some(d.detail.record.id))
+    })?;
+    let (side, mode) = if request {
+        (&d.view.request, s.pair.request)
+    } else {
+        (&d.view.response, s.pair.response)
+    };
+    (!side.empty).then_some(move || side.find_text(mode))
 }
 
 /// Whether the attack as configured can start.
@@ -571,7 +616,7 @@ pub(super) fn attack_items(app: &App, cx: &Cx) -> (Vec<Item>, f32) {
             .on_press(|app: &mut App, _| results::start_attack(app))
             .build(cx)
             .tooltip("Run the attack; its rows appear in Results");
-        let w = control_w(t, "Start attack", true);
+        let w = ui::control_w(t, "Start attack", true);
         return (vec![Item::new(start, w)], w);
     }
     let (sent, planned, _) = results::run_progress(s);
@@ -597,7 +642,10 @@ pub(super) fn attack_items(app: &App, cx: &Cx) -> (Vec<Item>, f32) {
         .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Cancel))
         .build(cx)
         .tooltip("Stop the attack; the rows sent so far stay");
-    let (toggle_w, stop_w) = (control_w(t, "Resume", true), control_w(t, "Stop", true));
+    let (toggle_w, stop_w) = (
+        ui::control_w(t, "Resume", true),
+        ui::control_w(t, "Stop", true),
+    );
     (
         vec![
             Item::new(
@@ -738,13 +786,17 @@ pub fn auto_markers(raw: &str) -> String {
         && !trimmed_body.contains('\n')
         && !trimmed_body.contains(' ')
     {
-        body.split('&')
+        // The body's closing line break stays outside the last marker.
+        let form = body.trim_end_matches(['\r', '\n']);
+        let marked = form
+            .split('&')
             .map(|pair| match pair.split_once('=') {
                 Some((k, v)) => format!("{k}=§{v}§"),
                 None => pair.to_string(),
             })
             .collect::<Vec<_>>()
-            .join("&")
+            .join("&");
+        format!("{marked}{}", &body[form.len()..])
     } else {
         body.to_string()
     };
@@ -1033,78 +1085,6 @@ pub fn filter_and_sort_rows(
         if descending { ord.reverse() } else { ord }
     });
     out
-}
-
-// ---- Shared grid helpers -----------------------------------------------------------------
-
-pub(super) fn control_w(t: &Theme, label: &str, icon: bool) -> f32 {
-    let tk = Tokens::of(t);
-    let glyph = if icon { tk.icon + space::SM } else { 0.0 };
-    text_w(tk.text.body.size, label) + 2.0 * space::MD + glyph
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum W {
-    Px(f32),
-    Share(f32),
-}
-
-pub(super) fn fit(ink: &grid::Ink, column: usize, widest: &str) -> W {
-    let before = if column == 0 { ink.inset } else { ink.pad };
-    W::Px(ui::data_w(ink.size, widest) + before + ink.pad + space::XS)
-}
-
-fn sized(el: El<App>, w: W) -> El<App> {
-    match w {
-        W::Px(px) => el.w(px).shrink(0.0),
-        W::Share(share) => el.w(0.0).grow(share).min_w(0.0),
-    }
-}
-
-fn px(w: W) -> f32 {
-    match w {
-        W::Px(px) => px,
-        W::Share(_) => 0.0,
-    }
-}
-
-/// The table's head: each column's title, width and whether it holds figures.
-pub(super) fn table_head(key: &str, cx: &Cx, ink: &grid::Ink, cols: &[(&str, W, bool)]) -> El<App> {
-    col()
-        .key(key.to_string())
-        .w_full()
-        .shrink(0.0)
-        .child(row().w_full().h(ink.row_h).align(Align::Center).children(
-            cols.iter().enumerate().map(|(i, (label, w, numeric))| {
-                sized(grid::header_cell(ink, i, px(*w), label, *numeric), *w)
-            }),
-        ))
-        .child(ui::divider(cx.theme()))
-}
-
-pub(super) fn cell(ink: &grid::Ink, column: usize, w: W, inner: El<App>) -> El<App> {
-    sized(grid::cell(ink, column, px(w), Some(inner)), w)
-}
-
-pub(super) fn table_row(
-    key: impl Into<String>,
-    ink: &grid::Ink,
-    selected: bool,
-    cells: impl IntoIterator<Item = El<App>>,
-) -> El<App> {
-    grid::row_of(ink, selected, None, 0.0, cells).key(key.into())
-}
-
-pub(super) fn words(ink: &grid::Ink, s: impl Into<String>, color: weft::Color) -> El<App> {
-    let s = s.into();
-    grid::data(ink, s.clone(), color)
-        .family(Family::Text)
-        .tooltip(s)
-}
-
-pub(super) fn data(ink: &grid::Ink, s: impl Into<String>, color: weft::Color) -> El<App> {
-    let s = s.into();
-    grid::data(ink, s.clone(), color).tooltip(s)
 }
 
 #[cfg(test)]
@@ -1534,5 +1514,72 @@ mod tests {
             0
         );
         assert_eq!(results.sent(), 0);
+    }
+
+    fn app_in(temp: &tempfile::TempDir) -> App {
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        App::new(&dir, true)
+    }
+
+    #[test]
+    fn auto_marks_every_query_cookie_and_body_value_through_the_pane() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app_in(&temp);
+        // The form body ends in a line break, as a request copied from History does.
+        app.intruder.raw = "POST /login?next=home&lang=en HTTP/1.1\nHost: 127.0.0.1:3000\nCookie: sid=abc; theme=dark\nContent-Type: application/x-www-form-urlencoded\n\nuser=alice&pass=pw\n".to_string();
+        app.intruder.refresh_preview();
+        assert_eq!(app.intruder.position_count(), 0);
+
+        positions::auto_mark(&mut app);
+
+        let s = &app.intruder;
+        assert_eq!(
+            s.raw,
+            "POST /login?next=§home§&lang=§en§ HTTP/1.1\nHost: 127.0.0.1:3000\nCookie: sid=§abc§; theme=§dark§\nContent-Type: application/x-www-form-urlencoded\n\nuser=§alice§&pass=§pw§\n"
+        );
+        assert_eq!(s.position_count(), 6);
+        assert_eq!(s.preview.as_ref().unwrap().positions.len(), 6);
+        assert_eq!(s.marker_note.as_deref(), Some("6 values marked"));
+    }
+
+    #[test]
+    fn auto_leaves_a_request_with_nothing_to_mark_as_it_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app_in(&temp);
+        let before = app.intruder.raw.clone();
+        assert_eq!(
+            app.intruder.position_count(),
+            1,
+            "the template's own § stays"
+        );
+
+        positions::auto_mark(&mut app);
+
+        assert_eq!(app.intruder.raw, before);
+        assert_eq!(app.intruder.position_count(), 1);
+        assert!(
+            app.intruder
+                .marker_note
+                .as_deref()
+                .is_some_and(|n| n.starts_with("No query, cookie or body values"))
+        );
+    }
+
+    #[test]
+    fn the_first_payloads_of_a_set_follow_its_processing() {
+        let mut s = state_with(
+            "GET /a/§1§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
+            IntruderMode::Sniper,
+        );
+        s.payload_sets = vec![EditablePayloadSet::new(&["a", "bc"])];
+        s.payload_sets[0]
+            .rules
+            .push(sets::EditableRule::new(sets::RuleKind::Case(
+                penta_proxy::payloads::CaseRule::Upper,
+            )));
+        s.refresh_preview();
+        assert_eq!(s.samples, Ok(vec![vec!["A".to_string(), "BC".to_string()]]));
     }
 }

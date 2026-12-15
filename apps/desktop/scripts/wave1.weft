@@ -79,7 +79,8 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-logger w > 300
+expect shell-island-dashboard w > 300
+expect dashboard-logger-grid w > 0
 
 # 8. Organizer
 key k cmd
