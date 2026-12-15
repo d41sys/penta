@@ -516,6 +516,7 @@ fn workspace(app: &App) -> String {
 pub fn load_settings(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.history.settings_loaded = true;
+    crate::panes::editor::pair::load_wrap(app, |s| &mut s.history.pair);
     let ws = workspace(app);
     let columns = host.history_setting(filter::COLUMNS_KEY.to_string());
     let presets = host.history_setting(filter::presets_key(&ws));

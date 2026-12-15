@@ -162,7 +162,7 @@ settle
 press shell-add
 tick 100
 settle
-press shell-add:right-history
+press shell-add:right-proxy
 tick 100
 settle
 size 900 600

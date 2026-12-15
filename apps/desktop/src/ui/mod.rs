@@ -14,9 +14,14 @@
 //! - **Controls** ([`controls`]): one height in a pane body (`control_h`, 32), 28 in the top
 //!   bar and an island's header, tags 20, icons 16. One [`Kind::Primary`] per pane: Send,
 //!   Forward, Save. Everything else is `Quiet` or `Ghost`.
-//! - **Surfaces** ([`color`]): page → island (1 px line, radius 10) → hairline → tinted
-//!   [`color::well`] for editors. No border or box inside an island, no card in a card, no
-//!   outer border round a grid.
+//! - **Parts** ([`part`]): a pane is made of parts. Each has a tinted title strip, a body, and
+//!   its content on a [`color::well`] with the control radius and a 1 px line. Adjacent parts
+//!   are told apart by a hairline (Lines, the default) or by a gap between filled, radiused
+//!   surfaces (Surfaces): Settings › Appearance › Parts, read from the theme as
+//!   [`Tokens::parts`]. A pane never draws a strip, a grey fill, a radius or a split line
+//!   itself.
+//! - **Surfaces** ([`color`]): page → island (1 px line, radius 10) → part → well. No box
+//!   inside a well, no card in a card, no outer border round a grid.
 //! - **Accent**: the primary action, the selection ([`color::selection`]: the active tab, a
 //!   selected row, the page in a nav) and focus. Nothing else.
 //! - **Copy**: plain sentence case, a real "…"; no middle dots, decorative dots or emoji.
@@ -135,16 +140,19 @@
 pub mod bounded;
 mod checks;
 mod controls;
+mod dialog;
 pub mod form;
 pub mod grid;
 mod held;
 mod layout;
 mod options;
+pub mod part;
 #[cfg(test)]
 mod perf;
 mod popover;
 mod scroll;
 mod split;
+mod tabs;
 pub mod text;
 pub mod tokens;
 pub mod tool;
@@ -152,9 +160,10 @@ mod wells;
 
 pub use checks::{checkbox, radio_group, switch};
 pub use controls::{
-    Kind, button, chip_toggle, chrome_button, controls, field, icon_button, key_hint,
+    IconBtn, Kind, button, chip_toggle, chrome_button, controls, field, icon_button, key_hint,
     pill_close_button, segmented, select, tag,
 };
+pub use dialog::dialog;
 pub use held::{Held, memo_block};
 pub use layout::{
     Item, MIN_WINDOW, code_editor, control_w, count_label, data_w, dialog_footer, divider,
@@ -162,10 +171,12 @@ pub use layout::{
     strip_head, text_w, toolbar, vdivider,
 };
 pub use options::option_list;
+pub use part::part;
 pub use popover::{Column, popover_panel, table_settings};
 pub use scroll::{FadeScroll, Surface, fades_over, overflows_y, track, wheel};
 pub use split::{Axis, Split, SplitState, Splits, split};
-pub use tokens::{Tokens, color, space};
+pub use tabs::subtab_bar;
+pub use tokens::{Parts, Tokens, color, space};
 pub use wells::{
     Marks, bounded_text_area, code_view, line_ranges, marked_spans, marks_version, text_area,
     text_version,

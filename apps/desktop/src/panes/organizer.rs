@@ -674,12 +674,8 @@ pub struct State {
     /// selection, the request edits), by item id. Not saved: a stashed item stays the evidence
     /// it was; Send to Repeater and the message menu take the edited request.
     request_draft: Option<(i64, String)>,
-    /// The Inspector shows in place of the response.
-    inspector: bool,
-    /// The Inspector's new rows and last refused edit.
-    pub(crate) inspector_state: editor::InspectorState,
-    /// The response shows rendered (a picture, an HTML outline) instead of raw.
-    render: bool,
+    /// The message pair's views, wrap and Inspectors.
+    pub(crate) pair: editor::pair::State,
     /// The shown item's Render, worked out once per item (`editor::Rendered::of`).
     rendered: Option<(i64, editor::Rendered)>,
     /// The scheme of the URL pasted as request, which the edited request goes to.
@@ -716,9 +712,7 @@ impl Default for State {
             loaded: false,
             items_query: 0,
             request_draft: None,
-            inspector: false,
-            inspector_state: editor::InspectorState::default(),
-            render: false,
+            pair: editor::pair::State::default(),
             rendered: None,
             paste_scheme: None,
             paste_url: None,
@@ -744,6 +738,7 @@ impl State {
 // ---- Lifecycle & actions -----------------------------------------------------------------
 
 pub fn opened(app: &mut App, _act: &mut Act) {
+    editor::pair::load_wrap(app, |s| &mut s.organizer.pair);
     if !app.organizer.loaded {
         reload_all(app);
     }
@@ -1386,19 +1381,18 @@ fn sidebar_view(app: &App, cx: &Cx) -> El<App> {
         list_col = list_col.child(item);
     }
 
-    col()
-        .key("organizer-sidebar")
-        .w(SIDEBAR_W)
-        .shrink(0.0)
-        .h_full()
-        .fill(ui::color::well(t))
-        .child(ui::section_header(
+    ui::part("organizer-sidebar")
+        .bar(ui::section_header(
             cx,
             "organizer-collections-head",
             "Collections",
             [new_btn, edit_btn],
         ))
-        .child(list_col)
+        .body([list_col])
+        .build(t)
+        .w(SIDEBAR_W)
+        .shrink(0.0)
+        .h_full()
 }
 
 fn new_collection_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
@@ -1906,7 +1900,15 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
     let sorted: Rc<[OrganizerItem]> = Rc::from(sort_items(&o.items, o.sort));
 
     if !o.loaded && app.host.is_some() {
-        return ui::empty_state(cx, "organizer-items-loading", "Loading items…", None, None);
+        return ui::part("organizer-table-region")
+            .body([ui::empty_state(
+                cx,
+                "organizer-items-loading",
+                "Loading items…",
+                None,
+                None,
+            )])
+            .build(t);
     }
     if sorted.is_empty() {
         let filtering = !o.search.trim().is_empty() || !o.statuses.is_empty();
@@ -1921,7 +1923,15 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
                 "Send a message here from any message's menu, or use Stash latest in the header.",
             )
         };
-        return ui::empty_state(cx, "organizer-items-empty", title, Some(msg), None);
+        return ui::part("organizer-table-region")
+            .body([ui::empty_state(
+                cx,
+                "organizer-items-empty",
+                title,
+                Some(msg),
+                None,
+            )])
+            .build(t);
     }
 
     let cols: Rc<[(usize, f32)]> = Rc::from(fit_cols(width.max(260.0), &o.hidden_cols));
@@ -2040,91 +2050,34 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
         },
     );
 
-    col()
-        .key("organizer-table-region")
-        .w_full()
-        .h_full()
-        .child(head.shrink(0.0))
-        .child(
+    ui::part("organizer-table-region")
+        .body([
+            head.shrink(0.0),
             col()
                 .w_full()
                 .grow(1.0)
                 .h(0.0)
                 .fade_scroll_y(cx, "organizer-table-scroll", ui::Surface::Island)
                 .child(rows_list.w_full()),
-        )
+        ])
+        .build(cx.theme())
 }
 
 // ---- Detail view -------------------------------------------------------------------------
 
-fn raw_message_well(
-    cx: &Cx,
-    key: &str,
-    title: &str,
-    text_opt: Option<&str>,
-    empty_msg: &str,
-) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let copy_btn = text_opt.filter(|s| !s.is_empty()).map(|s| {
-        let content = s.to_string();
-        let label = format!("Copy {}", title.to_ascii_lowercase());
-        let copied_msg = format!("{title} copied.");
-        ui::icon_button(cx, &format!("{key}-copy"), &label, Builtin::Copy)
-            .on_press(move |app: &mut App, act| {
-                act.copy(content.clone());
-                app.toast(Tone::Neutral, copied_msg.clone());
-            })
-            .build(cx)
-            .tooltip(label)
-    });
-
-    let head = ui::section_header(cx, &format!("{key}-head"), title, copy_btn);
-
-    let body = match text_opt.filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let version = ui::text_version(raw);
-            ui::code_view(format!("{key}-view"), raw.to_string(), version).build(cx)
-        }
-        None => col()
-            .key(format!("{key}-empty"))
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .pad(tk.inset)
-            .fill(ui::color::well(t))
-            .center()
-            .child(
-                ui::text::body(t, empty_msg)
-                    .color(t.colors.text_muted)
-                    .text_align(TextAlign::Center),
-            ),
-    };
-
-    col()
-        .key(key)
-        .w_full()
-        .h_full()
-        .child(head)
-        .child(body)
-        .on_context_menu_with(|app: &mut App, _, ev: ContextEvent| {
-            open_menu(app, MenuTarget::Detail, ev.at);
-        })
-}
-
 /// The request view's text area key (its field is `<key>:area`).
-const REQ_AREA: &str = "organizer-req-edit";
+const REQ_AREA: &str = "organizer-request-edit";
 const REQ_MENU: &str = "organizer-req-edit-menu";
 
-/// The request view: the raw request, editable (not saved: see `State::request_draft`), its
+/// The request half: the raw request, editable (not saved: see `State::request_draft`), its
 /// Edit menu (Convert selection, Change request method, Change body encoding, Paste URL as
-/// request, Revert), the Inspector toggle and Copy.
-fn request_well(app: &App, cx: &Cx) -> El<App> {
+/// request) and Revert in the header, and the paste popover over it. Its Headers view is the
+/// Inspector, editing the same request.
+fn request_half<'a>(app: &App, cx: &Cx, text: &'a str, scope: &'a str) -> editor::pair::Half<'a> {
     let o = &app.organizer;
-    let text = shown_request(o).unwrap_or_default().to_string();
     let edited = o.request_draft.is_some();
     let apply: editor::OnText = std::sync::Arc::new(|s: &mut App, _, t| set_request_draft(s, t));
-    let items = editor::edit_menu(cx, &text, REQ_AREA, &apply, |s: &mut App, _| {
+    let items = editor::edit_menu(cx, text, REQ_AREA, &apply, |s: &mut App, _| {
         s.organizer.paste_url = Some(String::new());
     });
     let revert = edited.then(|| {
@@ -2137,41 +2090,6 @@ fn request_well(app: &App, cx: &Cx) -> El<App> {
             .build(cx)
             .tooltip("Back to the stashed request")
     });
-    let copy = {
-        let content = text.clone();
-        ui::icon_button(cx, "organizer-req-copy", "Copy request", Builtin::Copy)
-            .on_press(move |app: &mut App, act| {
-                act.copy(content.clone());
-                app.toast(Tone::Neutral, "Request copied.");
-            })
-            .build(cx)
-            .tooltip("Copy request")
-    };
-    let inspector = ui::chip_toggle(cx, "organizer-inspector", "Inspector", o.inspector)
-        .on_change(|s: &mut App, _, on| s.organizer.inspector = on)
-        .build(cx);
-    let title = if edited { "Request, edited" } else { "Request" };
-    let head = ui::section_header(
-        cx,
-        "organizer-req-head",
-        title,
-        revert.into_iter().chain([
-            editor::edit_dropdown(app, cx, REQ_MENU, items),
-            inspector,
-            copy,
-        ]),
-    );
-    let scope = o
-        .detail
-        .as_ref()
-        .map(|d| d.item.id.to_string())
-        .unwrap_or_default();
-    let area = ui::bounded_text_area(REQ_AREA, "Request", scope, &text)
-        .mono()
-        .fill()
-        .on_change(|s: &mut App, _, t| set_request_draft(s, t))
-        .build(cx)
-        .grow(1.0);
     let paste = o.paste_url.as_ref().map(|typed| {
         ui::popover_panel("organizer-paste-url", REQ_MENU, "Paste URL as request")
             .width(320.0)
@@ -2196,95 +2114,49 @@ fn request_well(app: &App, cx: &Cx) -> El<App> {
             .on_close(|s: &mut App, _| s.organizer.paste_url = None)
             .build(cx)
     });
-    col()
-        .key("organizer-req")
-        .w_full()
-        .h_full()
-        .child(head)
-        .child(col().w_full().grow(1.0).h(0.0).child(area))
-        .children(paste)
-        .on_context_menu_with(|app: &mut App, _, ev: ContextEvent| {
-            open_menu(app, MenuTarget::Detail, ev.at);
-        })
+    editor::pair::Half::edit(
+        text,
+        scope,
+        |s: &mut App, _, t| set_request_draft(s, t),
+        |app: &App| {
+            shown_request(&app.organizer)
+                .unwrap_or_default()
+                .to_string()
+        },
+    )
+    .title(if edited { "Request, edited" } else { "Request" })
+    .actions(
+        revert
+            .into_iter()
+            .chain([editor::edit_dropdown(app, cx, REQ_MENU, items)]),
+    )
+    .overlay(paste)
 }
 
-/// The Inspector over the shown request (edits go to the request view) and the stashed
-/// response's headers (read-only: the response is evidence).
-fn inspector_well(app: &App, cx: &Cx, detail: &OrganizerItemDetail) -> El<App> {
-    let o = &app.organizer;
-    let request = shown_request(o).unwrap_or_default();
-    let msg = Message {
-        request: request.to_string(),
-        response: detail.response_raw.clone(),
-        ..Message::default()
-    };
-    let selected = editor::selected_text(cx, REQ_AREA, request);
-    let edits = editor::Edits::new(&o.inspector_state, |s: &mut App| {
-        &mut s.organizer.inspector_state
-    })
-    .on_request(|s: &mut App, _, t| set_request_draft(s, t));
-    col()
-        .key("organizer-inspector-well")
-        .w_full()
-        .h_full()
-        .child(ui::section_header(
-            cx,
-            "organizer-inspector-head",
-            "Inspector",
-            [],
-        ))
-        .child(editor::inspector(
-            cx,
-            "organizer-inspector-body",
-            &msg,
-            selected,
-            Some(edits),
-        ))
-}
-
-/// The response view: raw, or rendered (a picture, an HTML outline).
-fn response_well(app: &App, cx: &Cx, detail: &OrganizerItemDetail) -> El<App> {
-    let o = &app.organizer;
+/// The response half: the stashed response, read-only (it is evidence), with its rendered view
+/// (a picture, an HTML outline) as the fifth segment.
+fn response_half<'a>(
+    app: &App,
+    cx: &Cx,
+    detail: &'a OrganizerItemDetail,
+) -> editor::pair::Half<'a> {
     let Some(resp) = detail.response_raw.as_deref().filter(|r| !r.is_empty()) else {
-        return raw_message_well(
-            cx,
-            "organizer-res",
-            "Response",
-            None,
-            "No response was stashed with this item.",
-        );
+        return editor::pair::Half::empty("No response was stashed with this item.");
     };
-    if !o.render {
-        return raw_message_well(cx, "organizer-res", "Response", Some(resp), "")
-            .child(render_switch(cx, o.render));
-    }
-    let body = match o.rendered.as_ref().filter(|(id, _)| *id == detail.item.id) {
+    let id = detail.item.id;
+    let half = editor::pair::Half::text(resp, move |app: &App| {
+        app.organizer
+            .detail
+            .as_ref()
+            .filter(|d| d.item.id == id)
+            .and_then(|d| d.response_raw.clone())
+            .unwrap_or_default()
+    });
+    let o = &app.organizer;
+    half.render(match o.rendered.as_ref().filter(|(rid, _)| *rid == id) {
         Some((_, rendered)) => editor::render_view(cx, "organizer-res-render", rendered),
         None => ui::loading_state(cx, "organizer-res-render", "Reading the response"),
-    };
-    col()
-        .key("organizer-res")
-        .w_full()
-        .h_full()
-        .child(ui::section_header(cx, "organizer-res-head", "Response", []))
-        .child(body)
-        .child(render_switch(cx, o.render))
-}
-
-/// Raw or Render, under the response.
-fn render_switch(cx: &Cx, render: bool) -> El<App> {
-    let tk = Tokens::of(cx.theme());
-    row()
-        .key("organizer-res-mode-row")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::XS)
-        .child(
-            ui::segmented("organizer-res-mode", "Response view", ["Raw", "Render"])
-                .selected(Some(usize::from(render)))
-                .on_select(|s: &mut App, _, i| s.organizer.render = i == 1)
-                .build(cx),
-        )
+    })
 }
 
 fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
@@ -2306,12 +2178,13 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                 Some("Its request and response, notes and status show here."),
             )
         };
-        return ui::empty_state(cx, key, title, msg, None);
+        return ui::part("organizer-detail")
+            .body([ui::empty_state(cx, key, title, msg, None)])
+            .build(t);
     };
 
     let item = &detail.item;
     let id = item.id;
-    let compact = Size::of(width) == Size::Compact;
 
     let status_idx = ALL_STATUSES.iter().position(|(s, _)| *s == item.status);
     let status_sel = ui::select("organizer-detail-status", "Item status")
@@ -2383,37 +2256,22 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(status_sel.shrink(0.0))
         .child(move_sel.shrink(0.0));
 
-    let req_well = request_well(app, cx);
-    let res_well = if o.inspector {
-        inspector_well(app, cx, detail)
-    } else {
-        response_well(app, cx, detail)
-    };
+    let text = shown_request(o).unwrap_or_default();
+    let scope = id.to_string();
+    let messages = editor::pair::Pair::new("organizer", &o.pair, |s| &mut s.organizer.pair)
+        .width(width)
+        .request(request_half(app, cx, text, &scope))
+        .response(response_half(app, cx, detail))
+        .build(cx)
+        .grow(1.0)
+        .h(0.0)
+        .on_context_menu_with(|app: &mut App, _, ev: ContextEvent| {
+            open_menu(app, MenuTarget::Detail, ev.at);
+        });
 
-    let messages = if compact {
-        col()
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .child(req_well.h(0.0).grow(1.0))
-            .child(ui::divider(t))
-            .child(res_well.h(0.0).grow(1.0))
-    } else {
-        row()
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .gap(tk.block)
-            .child(req_well.w(0.0).grow(1.0).h_full())
-            .child(res_well.w(0.0).grow(1.0).h_full())
-    };
-
-    col()
-        .key("organizer-detail")
-        .w_full()
-        .h_full()
-        .child(notes_row)
-        .child(messages)
+    ui::part("organizer-detail")
+        .body([notes_row, messages])
+        .build(t)
 }
 
 // ---- Root view ---------------------------------------------------------------------------

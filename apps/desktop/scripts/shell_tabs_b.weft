@@ -1,0 +1,14 @@
+# The second run over the workspace `shell_tabs_a` left: the tab strip is as it was saved. The
+# group, the order (tab 3 in its group, then tab 1) and the active tab (Decoder) are back.
+size 1512 949
+a11y on
+settle
+expect shell-group-1 label contains Group 1
+expect shell-group-1 label contains 1 tab
+expect shell-tab-3 x > 300
+expect shell-tab-3 x < 345
+expect shell-tab-1 x > 440
+expect-missing shell-tab-2
+expect-a11y shell-tab-3 states contains selected
+expect shell-island-decoder w > 300
+expect-missing shell-island-history

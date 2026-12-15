@@ -5,8 +5,8 @@
 use penta_core::store::DeletedTraffic;
 use penta_core::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore, export_traffic_har};
 
-use super::detail::DetailView;
 use crate::host::{Detail, Host};
+use crate::panes::editor::view::DetailView;
 
 /// The workspace folder exports and saved items are written to.
 pub const EXPORT_DIR: &str = "exports";

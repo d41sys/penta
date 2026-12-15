@@ -1254,7 +1254,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     let action = |key: &str, label: &'static str, glyph: Builtin| {
         (ui::chrome_button(key, label, glyph), label)
     };
-    let done = |(b, label): (weft::kit::IconButton<App>, &'static str)| b.build(cx).tooltip(label);
+    let done = |(b, _): (ui::IconBtn, &'static str)| b.build(cx);
     match st.tab {
         ProtectTab::Secrets | ProtectTab::Posture => Vec::new(),
         ProtectTab::Honeytokens => {

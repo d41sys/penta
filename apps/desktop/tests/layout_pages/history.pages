@@ -1,3 +1,5 @@
+== nothing-chosen
+settle
 == selected
 press history-grid:r45
 tick 100
@@ -264,33 +266,6 @@ tick 200
 settle
 expect shell-island-history w > 100
 expect shell-island-proxy-tabs:1 focused = true
-== proxy-pair
-press shell-add
-tick 100
-settle
-press shell-add:right-websockets
-tick 200
-settle
-expect shell-island-proxy-tabs:1 x < 700
-expect shell-island-proxy-2-tabs:2 x > 700
-focus shell-island-proxy-tabs:1
-key ArrowRight
-tick 200
-settle
-expect shell-island-websockets x < 100
-expect shell-island-history x > 700
-expect shell-island-proxy-tabs:2 focused = true
-key ArrowLeft
-tick 200
-settle
-expect shell-island-history x < 100
-expect shell-island-websockets x > 700
-expect shell-island-proxy-tabs:1 focused = true
-press shell-island-websockets-close
-tick 200
-settle
-expect-missing shell-island-websockets
-expect-missing shell-island-proxy-2-tabs:0
 == split-grip
 press shell-add
 tick 100
@@ -321,3 +296,14 @@ up 1400 480
 tick 200
 settle
 expect shell-island-history x > 700
+== wrapped
+press history-grid:r45
+tick 100
+settle
+press history-request-wrap
+tick 100
+settle
+== pair-hidden
+press history-hide
+tick 100
+settle

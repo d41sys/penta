@@ -1,31 +1,31 @@
 generic #shell @0,0,1512,949 hov
  generic #shell-topbar @0,0,1512,40
   generic #shell-left @12,0,1299,40
-   generic @12,0,66,40
-   generic @80,6,28,28
-    button #shell-avatar @80,6,28,28 lb="Account: Penta User" tab tip="Penta User"
-     image @84,10,20,20 lb="Penta User"
-      generic @84,10,20,20
-       text @86.17,13.5,15.65,13 t="PU"
-   generic @110,6,104.05,28
-    button #shell-workspace @110,6,104.05,28 lb="Workspace: acme-shop" tab
-     image @118,12,16,16 deco
-     text @142,12,64.05,16 t="acme-shop" tip="acme-shop"
-   generic @216.05,20,4,0
-   generic @222.05,12,1,16
-   generic @225.05,20,4,0
-   generic #shell-strip @231.05,0,146.99,40
-    generic #shell-tab-scroll @231.05,0,116.99,40 sc=0,0,0,0 end
-     tablist #shell-tabs @231.05,6,116.99,28 lb="Workspace tabs"
-      tab #shell-tab-1 @231.05,6,116.99,28 lb="Intercept" tab
-       generic @243.05,12,34,16
-        image @243.05,12,16,16 deco
-        image @261.05,12,16,16 deco
-       text @285.05,12,50.99,16 t="Intercept" tip="Intercept"
-    generic @350.04,6,28,28
-     button #shell-add @350.04,6,28,28 lb="Open tab or split" tab tip="Open tab or split"
-      image @356.04,12,16,16 deco
-   generic @380.04,0,930.96,40
+   generic @12,0,71,40
+    generic #shell-lights @14,13,52,14
+   generic @85,6,28,28
+    button #shell-avatar @85,6,28,28 lb="Account: Penta User" tab tip="Penta User"
+     image @89,10,20,20 lb="Penta User"
+      generic @89,10,20,20
+       text @91.17,13.5,15.65,13 t="PU"
+   button #shell-workspace @115,6,104.05,28 lb="Workspace: acme-shop" tab
+    image @123,12,16,16 deco
+    text @147,12,64.05,16 t="acme-shop" tip="acme-shop"
+   generic @221.05,20,4,0
+   generic @227.05,12,1,16
+   generic @230.05,20,4,0
+   generic #shell-strip @236.05,0,127.62,40
+    generic #shell-tab-scroll @236.05,0,97.62,40 sc=0,0,0,0 end
+     tablist #shell-tabs @236.05,6,97.62,28 lb="Workspace tabs"
+      tab #shell-tab-1 @236.05,6,97.62,28 lb="Proxy" tab
+       generic @248.05,12,34,16
+        image @248.05,12,16,16 deco
+        image @266.05,12,16,16 deco
+       text @290.05,12,31.62,16 t="Proxy" tip="Proxy"
+    generic @335.67,6,28,28
+     button #shell-add @335.67,6,28,28 lb="Open tab or split" tab tip="Open tab or split"
+      image @341.67,12,16,16 deco
+   generic #shell-tabs-end @365.67,0,945.33,40
   generic #shell-tools @1319,6,181,28
    generic @1319,6,28,28
     button #shell-proxy @1319,6,28,28 lb="Proxy off" tab tip="Proxy off"
@@ -40,35 +40,33 @@ generic #shell @0,0,1512,949 hov
    generic @1442,6,28,28
     button #shell-bell @1442,6,28,28 lb="Notifications" tab tip="Notifications"
      image @1448,12,16,16 deco
-     generic #shell-bell-dot @1460,10,6,6
    button #shell-settings @1472,6,28,28 lb="Settings (⌘,)" tab tip="Settings (⌘,)"
     image @1478,12,16,16 deco
- generic #shell-stage @0,40,1512,885 hov
-  generic @8,40,1496,877 hov
-   tabpanel #shell-tab-panel @8,40,1496,877 lb="Intercept" hov
-    generic #shell-split-3 @8,40,1496,877 hov
-     generic @8,40,744,877 hov
-      group #shell-island-intercept @8,40,744,877 lb="Proxy" hov
+ generic #shell-stage @0,40,1512,887 hov
+  generic @8,40,1496,879 hov
+   tabpanel #shell-tab-panel @8,40,1496,879 lb="Proxy" hov
+    generic #shell-split-4 @8,40,1496,879 hov
+     generic @8,40,744,879 hov
+      group #shell-island-intercept @8,40,744,879 lb="Proxy" hov
        generic #shell-island-intercept-bar @9,41,742,40
         image @25,53,16,16 deco
         text @49,52,35.76,18 t="Proxy" tip="Proxy"
         generic @92.76,53,1,16
-        generic #shell-island-intercept-subtabs @101.76,41,365.71,40 sc=0,0,0,0 end
-         tablist @101.76,47,365.71,28 lb="Intercept sections"
-          tab #shell-island-proxy-tabs:0 @101.76,47,66.99,28 lb="Intercept" tab
-           generic @109.76,53,50.99,16
-            text @109.76,53,50.99,16 t="Intercept"
-           generic @101.76,79,66.99,2
-          tab #shell-island-proxy-tabs:1 @168.75,47,91.71,28 lb="HTTP History"
-           generic @176.75,53,75.71,16
-            text @176.75,53,75.71,16 t="HTTP History"
-          tab #shell-island-proxy-tabs:2 @260.47,47,86.31,28 lb="WebSockets"
-           generic @268.47,53,70.31,16
-            text @268.47,53,70.31,16 t="WebSockets"
-          tab #shell-island-proxy-tabs:3 @346.77,47,120.7,28 lb="Match and replace"
-           generic @354.77,53,104.7,16
-            text @354.77,53,104.7,16 t="Match and replace"
-        generic @475.48,61,153.52,0
+        generic #shell-island-intercept-subtabs @101.76,41,392,40 sc=0,0,0,0 end
+         tablist @101.76,47,392,28 lb="Intercept sections"
+          tab #shell-island-proxy-tabs:0 @101.76,47,70,28 lb="Intercept" tab
+           generic @109.84,53,53.85,16
+            text @109.84,53,53.85,16 t="Intercept"
+          tab #shell-island-proxy-tabs:1 @175.76,47,95,28 lb="HTTP History"
+           generic @185.41,53,75.71,16
+            text @185.41,53,75.71,16 t="HTTP History"
+          tab #shell-island-proxy-tabs:2 @274.76,47,90,28 lb="WebSockets"
+           generic @284.61,53,70.31,16
+            text @284.61,53,70.31,16 t="WebSockets"
+          tab #shell-island-proxy-tabs:3 @368.76,47,125,28 lb="Match and replace"
+           generic @378.91,53,104.7,16
+            text @378.91,53,104.7,16 t="Match and replace"
+        generic @501.76,61,127.24,0
         button #intercept-repeater @637,47,28,28 lb="Send to Repeater" dis tip="Send to Repeater, with your edits"
          image @644,54,14,14 deco dis
         button #shell-island-intercept-grip @673,47,34,28 lb="Move Intercept" tip="Drag to move"
@@ -84,8 +82,8 @@ generic #shell @0,0,1512,949 hov
         button #shell-island-intercept-close @715,47,28,28 lb="Close Proxy" tab tip="Close Proxy"
          image @723,55,12,12 deco
        generic @9,81,742,1
-       generic #shell-island-intercept-body @9,82,742,834 hov
-        generic #intercept-pane @9,82,742,834 hov
+       generic #shell-island-intercept-body @9,82,742,836 hov
+        generic #intercept-pane @9,82,742,836 hov
          toolbar #intercept-toolbar @9,82,742,48
           generic @25,96,114.14,20
            switch #intercept-enabled @25,96,36,20 lb="Intercept" ck=false tab
@@ -102,30 +100,30 @@ generic #shell @0,0,1512,949 hov
            text @280.47,98,29.52,16 t="Drop" dis
           button #intercept-forward-all @329.99,90,90.43,32 lb="Forward all" dis
            text @341.99,98,66.43,16 t="Forward all" dis
-          generic @428.42,106,32.53,0
-          radiogroup #intercept-mode @468.95,90,140.84,32 lb="Queue view"
-           radio #intercept-mode:0 @472.95,94,55.28,24 lb="Held" ck tab
-            generic #intercept-mode:pill:0 @472.95,94,55.28,24
-            text @485.95,98,29.28,16 t="Held"
-           radio #intercept-mode:1 @529.22,94,76.56,24 lb="Handled" ck=false tab
-            text @542.22,98,50.56,16 t="Handled"
+          generic @428.42,106,29.36,0
+          radiogroup #intercept-mode @465.78,90,144,32 lb="Queue view"
+           radio #intercept-mode:0 @469.78,94,56,24 lb="Held" ck tab
+            generic #intercept-mode:pill:0 @469.78,94,56,24
+            text @483.14,98,29.28,16 t="Held"
+           radio #intercept-mode:1 @526.78,94,79,24 lb="Handled" ck=false tab
+            text @541,98,50.56,16 t="Handled"
           button #intercept-rules-open @617.78,90,77.22,32 lb="Rules" tab tip="What Intercept holds, and the rules that choose"
            image @629.78,99,14,14 deco
            text @649.78,98,33.22,16 t="Rules"
           generic @703,90,32,32
-           button #intercept-toolbar-more @703,90,32,32 lb="More" tab
+           button #intercept-toolbar-more @703,90,32,32 lb="More" tab tip="More"
             image @712,99,14,14 deco
-         region #intercept-body-queue @9,130,742,786 hov
-          status #intercept-empty @9,130,742,786 lb="The proxy is not running" hov
-           generic @221.68,480,316.65,86
-            text @293.72,480,172.56,20 t="The proxy is not running"
-            text @221.68,508,316.65,18 t="Start it, then turn Intercept on to hold requests here."
-            button #intercept-start-proxy @334.63,534,90.73,32 lb="Start proxy" tab
-             text @346.63,542,66.73,16 t="Start proxy"
-     separator #shell-gutter-3 @752,40,8,877 lb="Resize split right"
-      generic @755,458.5,2,40
-     generic @760,40,744,877
-      group #shell-island-repeater @760,40,744,877 lb="Repeater"
+         region #intercept-body-queue @9,130,742,788 hov
+          status #intercept-empty @9,130,742,788 lb="The proxy is not running" hov
+           generic @221.68,481,316.65,86
+            text @293.72,481,172.56,20 t="The proxy is not running"
+            text @221.68,509,316.65,18 t="Start it, then turn Intercept on to hold requests here."
+            button #intercept-start-proxy @334.63,535,90.73,32 lb="Start proxy" tab
+             text @346.63,543,66.73,16 t="Start proxy"
+     separator #shell-gutter-4 @752,40,8,879 lb="Resize split right"
+      generic @755,459.5,2,40
+     generic @760,40,744,879
+      group #shell-island-repeater @760,40,744,879 lb="Repeater"
        generic #shell-island-repeater-bar @761,41,742,40
         image @777,53,16,16 deco
         text @801,52,57.2,18 t="Repeater" tip="Repeater"
@@ -147,8 +145,8 @@ generic #shell @0,0,1512,949 hov
         button #shell-island-repeater-close @1467,47,28,28 lb="Close Repeater" tab tip="Close Repeater"
          image @1475,55,12,12 deco
        generic @761,81,742,1
-       generic #shell-island-repeater-body @761,82,742,834
-        generic #repeater-pane @761,82,742,834
+       generic #shell-island-repeater-body @761,82,742,836
+        generic #repeater-pane @761,82,742,836
          generic #repeater-tab-strip @761,82,742,40
           generic #repeater-tab-scroll @761,82,742,40 sc=0,0,0,0 end
            tablist @777,86,109.47,32 lb="Repeater tabs"
@@ -161,7 +159,7 @@ generic #shell @0,0,1512,949 hov
           button #repeater-send @1109,130,74.98,32 lb="Send" tab tip="Send the request through the scope policy (⌘↵)"
            image @1121,139,14,14 deco
            text @1141,138,30.98,16 t="Send"
-          button #repeater-back @1191.98,130,32,32 lb="Previous send" dis
+          button #repeater-back @1191.98,130,32,32 lb="Previous send" dis tip="Previous send"
            image @1200.98,139,14,14 deco dis
           generic @1231.98,130,124.03,32
            combobox #repeater-history @1231.98,130,124.03,32 lb="No sends yet" tab
@@ -171,48 +169,47 @@ generic #shell @0,0,1512,949 hov
              image @1331.01,139,14,14 deco
            generic @1231.98,162,124.03,0
             text @1245.98,162,74.03,16 t="No sends yet"
-          button #repeater-forward @1364.01,130,32,32 lb="Next send" dis
+          button #repeater-forward @1364.01,130,32,32 lb="Next send" dis tip="Next send"
            image @1373.01,139,14,14 deco dis
           generic @1404.01,146,2.99,0
           button #repeater-settings @1415,130,32,32 lb="Request settings" ck=false tab tip="Redirects, cookies, unpacking, HTTP/2, Content-Length, race size, probe"
            image @1424,139,14,14 deco
           generic @1455,130,32,32
-           button #repeater-toolbar-more @1455,130,32,32 lb="More" tab
+           button #repeater-toolbar-more @1455,130,32,32 lb="More" tab tip="More"
             image @1464,139,14,14 deco
          generic @761,170,742,1
-         generic @761,171,742,745
-          generic #repeater-split @761,171,742,745
-           generic @761,171,366,745
-            generic #repeater-request-side @761,171,366,745
+         generic @761,171,742,747
+          generic #repeater-split @761,171,742,747
+           generic @761,171,366,747
+            generic #repeater-request-side @761,171,366,747
              generic #repeater-request-head @761,171,366,40
-              generic @761,171,366,40
-               heading @777,182,51.85,18 t="Request"
-               generic @836.85,191,159.3,0
-               generic @1004.15,175,106.85,32
-                button #repeater-request-view @1004.15,175,106.85,32 lb="Request editor view" tab
-                 text @1016.15,183,62.85,16 t="Raw HTTP"
-                 image @1085,184,14,14 deco
-             generic @761,211,366,705
-              textbox #repeater-raw:area @761,211,366,705 lb="Raw HTTP request" v="GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n" sel=[37,37] caret=37 multi tab sc=0,0,0,0 end
-           splitter #repeater-split:divider @1127,171,10,745 lb="Resize request and response" tab
-            generic @1130.5,529.5,3,28
-           generic @1137,171,366,745
-            generic #repeater-response-side @1137,171,366,745
+              heading @777,182,51.85,18 t="Request"
+              generic @836.85,191,159.3,0
+              generic @1004.15,175,106.85,32
+               button #repeater-request-view @1004.15,175,106.85,32 lb="Request editor view" tab
+                text @1016.15,183,62.85,16 t="Raw HTTP"
+                image @1085,184,14,14 deco
+             generic @761,211,366,707
+              textbox #repeater-raw:area @761,211,366,707 lb="Raw HTTP request" v="GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n" sel=[37,37] caret=37 multi tab sc=0,0,0,0 end
+           splitter #repeater-split:divider @1127,171,10,747 lb="Resize request and response" tab
+            generic #repeater-split:rule @1132,171,1,747
+            generic @1130.5,530.5,3,28
+           generic @1137,171,366,747
+            generic #repeater-response-side @1137,171,366,747
              generic #repeater-response-head @1137,171,366,40
-              generic @1137,171,366,40
-               heading @1153,182,61.77,18 t="Response"
-               generic @1222.77,191,175.74,0
-               generic @1406.51,175,80.49,32
-                button #repeater-response-view @1406.51,175,80.49,32 lb="Response view" tab
-                 text @1418.51,183,36.49,16 t="Pretty"
-                 image @1461,184,14,14 deco
-             generic #repeater-response @1137,211,366,705
+              heading @1153,182,61.77,18 t="Response"
+              generic @1222.77,191,175.74,0
+              generic @1406.51,175,80.49,32
+               button #repeater-response-view @1406.51,175,80.49,32 lb="Response view" tab
+                text @1418.51,183,36.49,16 t="Pretty"
+                image @1461,184,14,14 deco
+             generic #repeater-response @1137,211,366,707
               text #repeater-response-empty @1153,223,334,18 t="Press Send (⌘↵) to see the response here."
- status #shell-footer @0,925,1512,24 lb="Status bar"
-  generic #shell-footer-path @16,930,90.05,14
-   image @16,930,14,14 deco
-   text @34,930,72.05,14 t="…/acme-shop" tip="…/acme-shop"
-  generic @118.05,937,1300.83,0
-  generic #shell-footer-proxy @1430.88,930,65.12,14
-   image @1430.88,930,14,14 deco
-   text @1448.88,930,47.12,14 t="Proxy off"
+ status #shell-footer @0,927,1512,22 lb="Status bar"
+  generic #shell-footer-path @16,931,90.05,14
+   image @16,931,14,14 deco
+   text @34,931,72.05,14 t="…/acme-shop" tip="…/acme-shop"
+  generic @118.05,938,1300.83,0
+  generic #shell-footer-proxy @1430.88,931,65.12,14
+   image @1430.88,931,14,14 deco
+   text @1448.88,931,47.12,14 t="Proxy off"

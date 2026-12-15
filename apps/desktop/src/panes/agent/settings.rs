@@ -184,7 +184,7 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-fn config_dir(host: &Host) -> PathBuf {
+pub(crate) fn config_dir(host: &Host) -> PathBuf {
     if cfg!(test) {
         return host.workspace_dir.clone();
     }

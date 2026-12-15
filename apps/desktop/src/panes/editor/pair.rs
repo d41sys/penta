@@ -1,0 +1,937 @@
+//! The message pair: a request and its response side by side, the one viewer every tool shows
+//! an exchange in (History today; Logger, Site map, Organizer, Repeater, Intercept, Intruder
+//! results and Findings evidence take it in stage 6).
+//!
+//! Both halves share one header: the title, the status line (the response's status, then its
+//! time, protocol, size and connection as one aligned line of plain words), the views Pretty,
+//! Headers, Raw and Hex in a segmented control that keeps its width, the wrap toggle (one
+//! setting for every viewer, saved), Copy, and on the last half Hide. The halves touch: a
+//! hairline between them and no gap.
+//!
+//! A half is read-only ([`Half::read`]: a laid-out [`DetailView`] side) or editable
+//! ([`Half::edit`]): Raw is then the text field (long texts keep [`ui::bounded`]'s head and
+//! tail), Headers is the Inspector over the text, Pretty and Hex show the text as it is now.
+//! Both go through [`Pair`]; the caller owns a [`State`] and the data, the pair owns the
+//! layout.
+//!
+//! ```ignore
+//! Pair::new("history", &h.pair, |s| &mut s.history.pair)
+//!     .width(width)
+//!     .hide(|s, act| actions::hide_pair(s, act))
+//!     .request(Half::read(&view, Which::Request, rev, "Reading the request…").status(status).marks(marks))
+//!     .response(Half::read(&view, Which::Response, rev, "Reading the response…").status(status))
+//!     .build(cx)
+//! ```
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use weft::kit::{ContextMenu, ContextMenuModel, MenuOption};
+use weft::{Act, Align, Builtin, Color, Cx, El, Theme, col, row};
+
+use crate::ui::FadeScroll;
+
+use super::view::{self, DetailView, Keys, Mode, SideView};
+use super::{Edits, InspectorState, OnText};
+use crate::App;
+use crate::host::Host;
+use crate::panes::message::Message;
+use crate::ui::{self, Size, Tokens, space};
+
+/// The setting that holds whether messages wrap, one for every viewer.
+const WRAP_KEY: &str = "message.wrap";
+
+/// A half's view menu is a select instead of segments below this width, and below
+/// `FOLD_BELOW + FOLD_ACTIONS` when the tool adds controls of its own to the strip.
+const FOLD_BELOW: f32 = 520.0;
+const FOLD_ACTIONS: f32 = 240.0;
+
+/// Two halves sit side by side from this width each (the strip's title, views, wrap and Copy);
+/// with controls of the tool's own in the strip, from the second.
+const SIDE_MIN: f32 = 480.0;
+const SIDE_MIN_OWN: f32 = 520.0;
+
+/// The request or the response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    Request,
+    Response,
+}
+
+impl Which {
+    pub fn id(self) -> &'static str {
+        match self {
+            Which::Request => "request",
+            Which::Response => "response",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Which::Request => "Request",
+            Which::Response => "Response",
+        }
+    }
+}
+
+/// What a pane keeps for a pair: each half's view, whether lines wrap, the folded view menu
+/// that is open and the Inspector's state of each half.
+pub struct State {
+    pub request: Mode,
+    pub response: Mode,
+    pub wrap: bool,
+    /// The response shows its rendered view (a half that has one) instead of a mode.
+    pub render: bool,
+    open: Option<Which>,
+    pub(super) request_inspector: InspectorState,
+    pub(super) response_inspector: InspectorState,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            request: Mode::Pretty,
+            response: Mode::Pretty,
+            wrap: false,
+            render: false,
+            open: None,
+            request_inspector: InspectorState::default(),
+            response_inspector: InspectorState::default(),
+        }
+    }
+}
+
+impl State {
+    pub fn mode(&self, which: Which) -> Mode {
+        match which {
+            Which::Request => self.request,
+            Which::Response => self.response,
+        }
+    }
+}
+
+type Get = fn(&mut App) -> &mut State;
+
+/// Read the saved wrap setting into the pair's state: call once when the pane first shows.
+pub fn load_wrap(app: &mut App, get: Get) {
+    let Some(host) = app.host.clone() else { return };
+    let saved = Host::history_setting(&host, WRAP_KEY.to_string());
+    app.spawn(saved, move |app, _, saved| {
+        if let Ok(Some(raw)) = saved {
+            get(app).wrap = raw == "true";
+        }
+    });
+}
+
+fn set_wrap(app: &mut App, get: Get, on: bool) {
+    get(app).wrap = on;
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(
+        Host::save_history_setting(&host, WRAP_KEY.to_string(), on.to_string()),
+        |app, _, result| {
+            if let Err(e) = result {
+                app.toast(
+                    weft::kit::Tone::Danger,
+                    format!("Wrap setting not saved: {e}"),
+                );
+            }
+        },
+    );
+}
+
+/// How the status line reads: the response's status, the facts after it (time, protocol, size,
+/// connection: plain words, in a fixed order) and a note that takes the room left (a failure's
+/// reason, "waiting for the response").
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub code: Option<u16>,
+    pub facts: Vec<String>,
+    pub note: Option<String>,
+}
+
+fn status_color(t: &Theme, code: u16) -> Color {
+    match code {
+        500.. => t.colors.danger,
+        400..=499 => t.colors.warning,
+        300..=399 => t.colors.accent,
+        _ => t.colors.success,
+    }
+}
+
+/// The status line: the code whole, then the facts that fit whole (`shown`), the full list in a
+/// tooltip.
+fn status_line(
+    t: &Theme,
+    key: &str,
+    code: Option<u16>,
+    (shown, full): (String, String),
+) -> El<App> {
+    let mut line = row()
+        .key(format!("{key}-facts"))
+        .w(0.0)
+        // The strip's own spacer grows by 1: this takes the room, as the words of the strip.
+        .grow(100.0)
+        .align(Align::Center)
+        .gap(space::MD)
+        .tooltip(full);
+    if let Some(code) = code {
+        let words = format!("HTTP {code}");
+        line = line.child(
+            ui::text::data(t, words.clone())
+                .key(format!("{key}-status"))
+                .label(words)
+                .color(status_color(t, code))
+                .shrink(0.0),
+        );
+    }
+    if !shown.is_empty() {
+        line = line.child(
+            ui::text::data_muted(t, shown)
+                .key(format!("{key}-summary"))
+                .shrink(0.0),
+        );
+    }
+    line
+}
+
+/// The facts of `status` that fit in `room` px, whole and in order; what does not fit is left
+/// out, never cut. The second is everything, for the tooltip.
+fn fitting(size: f32, status: &Status, room: f32) -> (String, String) {
+    let mut all: Vec<&str> = Vec::new();
+    let note = status.note.as_deref();
+    // Without a status to show, the note (why there is none) comes first.
+    if status.code.is_none_or(|c| c == 0) {
+        all.extend(note);
+    }
+    all.extend(status.facts.iter().map(String::as_str));
+    if status.code.is_some_and(|c| c > 0) {
+        all.extend(note);
+    }
+    let full = all.join("   ");
+    let mut kept = String::new();
+    for fact in all {
+        let next = if kept.is_empty() {
+            fact.to_string()
+        } else {
+            format!("{kept}   {fact}")
+        };
+        if ui::data_w(size, &next) > room {
+            break;
+        }
+        kept = next;
+    }
+    (kept, full)
+}
+
+/// What a half shows.
+enum Body<'a> {
+    /// Words in the well: nothing to show yet.
+    Empty(&'a str),
+    Read {
+        view: Arc<DetailView>,
+        rev: u64,
+    },
+    /// A message held as text, read-only.
+    Text(&'a str),
+    Edit {
+        text: &'a str,
+        scope: &'a str,
+        on_text: OnText,
+    },
+}
+
+type Copy = Rc<dyn Fn(&App) -> String>;
+
+/// One half of a pair.
+pub struct Half<'a> {
+    body: Body<'a>,
+    status: Status,
+    marks: Option<ui::Marks>,
+    menu: Option<Menu<'a>>,
+    copy: Option<Copy>,
+    title: Option<String>,
+    actions: Vec<El<App>>,
+    overlays: Vec<El<App>>,
+    render: Option<El<App>>,
+}
+
+/// A half's message menu: its model (the caller's) and the items, built only while it is open.
+struct Menu<'a> {
+    model: &'a ContextMenuModel,
+    get: fn(&mut App) -> &mut ContextMenuModel,
+    items: Vec<MenuOption<App>>,
+}
+
+impl<'a> Half<'a> {
+    fn new(body: Body<'a>) -> Half<'a> {
+        Half {
+            body,
+            status: Status::default(),
+            marks: None,
+            menu: None,
+            copy: None,
+            title: None,
+            actions: Vec::new(),
+            overlays: Vec::new(),
+            render: None,
+        }
+    }
+
+    /// Nothing to show: `words` in the well (Select an exchange to inspect its request.).
+    pub fn empty(words: &'a str) -> Half<'a> {
+        Half::new(Body::Empty(words))
+    }
+
+    /// A side of a laid-out message. `rev` moves whenever `view` is replaced. An empty side (no
+    /// response) shows `words` instead.
+    pub fn read(view: &Arc<DetailView>, which: Which, rev: u64, words: &'a str) -> Half<'a> {
+        let side = match which {
+            Which::Request => &view.request,
+            Which::Response => &view.response,
+        };
+        if side.empty {
+            return Half::empty(words);
+        }
+        let view = Arc::clone(view);
+        let mut half = Half::new(Body::Read {
+            view: Arc::clone(&view),
+            rev,
+        });
+        half.copy = Some(Rc::new(move |_| {
+            let side = match which {
+                Which::Request => &view.request,
+                Which::Response => &view.response,
+            };
+            side.raw.join("\n")
+        }));
+        half
+    }
+
+    /// A message held as `text`, read-only in every view. `copy` gives the whole text.
+    pub fn text(text: &'a str, copy: impl Fn(&App) -> String + 'static) -> Half<'a> {
+        let mut half = Half::new(Body::Text(text));
+        half.copy = Some(Rc::new(copy));
+        half
+    }
+
+    /// An editable message `text` (`scope` names which message, for [`ui::bounded`]). Edits of
+    /// the Raw view and of the Inspector go to `on_text`. `copy` gives the whole text.
+    pub fn edit(
+        text: &'a str,
+        scope: &'a str,
+        on_text: impl Fn(&mut App, &mut Act, String) + Send + Sync + 'static,
+        copy: impl Fn(&App) -> String + 'static,
+    ) -> Half<'a> {
+        let mut half = Half::new(Body::Edit {
+            text,
+            scope,
+            on_text: Arc::new(on_text),
+        });
+        half.copy = Some(Rc::new(copy));
+        half
+    }
+
+    /// A title other than Request or Response ("Request, edited").
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Controls the half's tool adds to its header, before the wrap toggle.
+    pub fn actions(mut self, actions: impl IntoIterator<Item = El<App>>) -> Self {
+        self.actions.extend(actions);
+        self
+    }
+
+    /// Something that floats over the half (a popover its actions open).
+    pub fn overlay(mut self, overlay: Option<El<App>>) -> Self {
+        self.overlays.extend(overlay);
+        self
+    }
+
+    /// A rendered view of the half (a picture, an HTML outline): a fifth segment, Render, that
+    /// shows `rendered` instead of the lines.
+    pub fn render(mut self, rendered: El<App>) -> Self {
+        self.render = Some(rendered);
+        self
+    }
+
+    pub fn status(mut self, status: Status) -> Self {
+        self.status = status;
+        self
+    }
+
+    /// Find's matches over the half's text (read-only halves).
+    pub fn marks(mut self, marks: Option<ui::Marks>) -> Self {
+        self.marks = marks;
+        self
+    }
+
+    /// The message menu the half's body opens: `model` is the caller's, `items` are built only
+    /// while the menu is open (`model.is_open()`).
+    pub fn menu(
+        mut self,
+        model: &'a ContextMenuModel,
+        get: fn(&mut App) -> &mut ContextMenuModel,
+        items: Vec<MenuOption<App>>,
+    ) -> Self {
+        self.menu = Some(Menu { model, get, items });
+        self
+    }
+}
+
+/// A request and a response side by side, or the one half a message has (a held request).
+pub struct Pair<'a> {
+    key: &'a str,
+    state: &'a State,
+    get: Get,
+    width: f32,
+    request: Option<Half<'a>>,
+    response: Option<Half<'a>>,
+    hide: Option<super::headers::Submit>,
+}
+
+impl<'a> Pair<'a> {
+    /// A pair whose keys start `key` (`<key>-request-mode`, `<key>-response-view`), over the
+    /// caller's `state` (which `get` reaches in the app).
+    pub fn new(key: &'a str, state: &'a State, get: Get) -> Pair<'a> {
+        Pair {
+            key,
+            state,
+            get,
+            width: 0.0,
+            request: None,
+            response: None,
+            hide: None,
+        }
+    }
+
+    /// The width the pair has: under a pane's compact width the halves stack.
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Shows a Hide button at the end of the last half; the caller hides the pair.
+    pub fn hide(mut self, f: impl Fn(&mut App, &mut Act) + 'static) -> Self {
+        self.hide = Some(Rc::new(f));
+        self
+    }
+
+    pub fn request(mut self, half: Half<'a>) -> Self {
+        self.request = Some(half);
+        self
+    }
+
+    pub fn response(mut self, half: Half<'a>) -> Self {
+        self.response = Some(half);
+        self
+    }
+
+    pub fn build(self, cx: &Cx) -> El<App> {
+        let t = cx.theme();
+        let count = usize::from(self.request.is_some()) + usize::from(self.response.is_some());
+        // Halves with controls of their own need more room each before they sit side by side.
+        let own = [&self.request, &self.response]
+            .into_iter()
+            .flatten()
+            .any(|h| !h.actions.is_empty());
+        // The pair's well keeps the inset (and its line) from the pane's edges.
+        let width = self.width - 2.0 * Tokens::of(t).inset - 2.0;
+        let side_by_side = (width - 1.0) / count.max(1) as f32;
+        let stacked = count > 1
+            && (ui::Size::of(self.width) == Size::Compact
+                || side_by_side < if own { SIDE_MIN_OWN } else { SIDE_MIN });
+        let half_w = if stacked || count < 2 {
+            width
+        } else {
+            side_by_side
+        };
+        let key = self.key;
+        let (state, get, hide) = (self.state, self.get, self.hide);
+        let last = if self.response.is_some() {
+            Which::Response
+        } else {
+            Which::Request
+        };
+        let mut halves = Vec::new();
+        for (which, half) in [
+            (Which::Request, self.request),
+            (Which::Response, self.response),
+        ] {
+            if let Some(half) = half {
+                let hide = hide.clone().filter(|_| which == last);
+                halves.push(side(cx, (key, state, get), which, half, half_w, hide));
+            }
+        }
+        let mut inner = if stacked { col() } else { row() }.key(format!("{key}-halves"));
+        for (i, half) in halves.into_iter().enumerate() {
+            if i > 0 {
+                inner = inner.child(
+                    if stacked {
+                        ui::divider(t)
+                    } else {
+                        ui::vdivider(t)
+                    }
+                    .key(format!("{key}-rule")),
+                );
+            }
+            inner = inner.child(if stacked {
+                half.w_full().h(stacked_h(t)).shrink(0.0)
+            } else {
+                half.w(0.0).grow(1.0).h_full()
+            });
+        }
+        let body = if stacked {
+            col()
+                .fade_scroll_y(cx, &format!("{key}-pair-scroll"), ui::Surface::Island)
+                .w_full()
+                .h_full()
+                .child(inner.w_full())
+        } else {
+            inner.w_full().h_full()
+        };
+        // One well for the pair: it carries the radius and the line, and the halves share its
+        // fill, told apart by a single divider.
+        ui::part(format!("{key}-pair")).well(body).build(t)
+    }
+}
+
+/// Each half of a stacked pair is this high: a handful of lines under its header.
+fn stacked_h(t: &Theme) -> f32 {
+    let tk = Tokens::of(t);
+    4.0 * tk.row_h + tk.block + tk.control_h
+}
+
+/// The labels of the views: the four, and Render when the half has it.
+fn labels(render: bool) -> Vec<&'static str> {
+    Mode::ALL
+        .map(Mode::label)
+        .into_iter()
+        .chain(render.then_some("Render"))
+        .collect()
+}
+
+/// What a header shows besides the views.
+struct Head {
+    title: String,
+    status: Status,
+    copy: Option<Copy>,
+    actions: Vec<El<App>>,
+    render: bool,
+}
+
+/// A half's strip actions: the status line (it takes the room left), the views, the tool's own
+/// controls, wrap, Copy and Hide.
+fn header(
+    cx: &Cx,
+    (key, state, get): (&str, &State, Get),
+    which: Which,
+    Head {
+        title,
+        status,
+        copy,
+        actions,
+        render,
+    }: Head,
+    width: f32,
+    hide: Option<super::headers::Submit>,
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let id = which.id();
+    let base = format!("{key}-{id}");
+    // What the strip keeps besides the status: the title, the views (the menu when folded),
+    // the tool's own controls, wrap, Copy and Hide, the gaps and the insets; a little over.
+    let own = if actions.is_empty() {
+        0.0
+    } else {
+        FOLD_ACTIONS
+    };
+    let labels = labels(render);
+    let strong = |words: &str| ui::text_w(tk.text.body.size, words) * 1.1;
+    let segments: f32 = labels.iter().map(|l| strong(l) + 24.0).sum();
+    let items = 4.0 + f32::from(copy.is_some()) + f32::from(hide.is_some());
+    let fixed = |views: f32| {
+        2.0 * tk.inset
+            + strong(&title)
+            + views
+            + own
+            + 64.0
+            + 32.0 * (f32::from(copy.is_some()) + f32::from(hide.is_some()))
+            + tk.gap * items
+            + 12.0
+    };
+    let code = status.code.filter(|&c| c > 0);
+    let code_w = code.map_or(0.0, |c| {
+        ui::data_w(tk.text.label.size, &format!("HTTP {c}")) + tk.gap
+    });
+    let mut folded = width < FOLD_BELOW + own;
+    // The code is whole or it is not there: the views fold to their menu to make room for it.
+    if !folded && width - fixed(segments) < code_w {
+        folded = true;
+    }
+    let room = width - fixed(if folded { 100.0 } else { segments }) - code_w;
+    let shown = fitting(tk.text.label.size, &status, room);
+    let mut head = vec![status_line(t, &base, code, shown)];
+    let mode = state.mode(which);
+    let rendered = render && state.render;
+    let at = if rendered {
+        Some(Mode::ALL.len())
+    } else {
+        Mode::ALL.iter().position(|&m| m == mode)
+    };
+    let size = if folded { Size::Compact } else { Size::Wide };
+    let open = Some(which) == state.open;
+    head.push(
+        ui::segmented(
+            &format!("{base}-mode"),
+            &format!("{} view", which.title()),
+            self::labels(render),
+        )
+        .selected(at)
+        .on_select(move |s: &mut App, _, i| {
+            let st = get(s);
+            st.open = None;
+            st.render = i == Mode::ALL.len();
+            if let Some(&m) = Mode::ALL.get(i) {
+                match which {
+                    Which::Request => st.request = m,
+                    Which::Response => st.response = m,
+                }
+            }
+        })
+        .fold(size, open, move |s: &mut App, on| {
+            get(s).open = on.then_some(which);
+        })
+        .build(cx)
+        .shrink(0.0),
+    );
+    head.extend(actions);
+    head.push(
+        ui::chip_toggle(cx, &format!("{base}-wrap"), "Wrap", state.wrap)
+            .on_change(move |s: &mut App, _, on| set_wrap(s, get, on))
+            .build(cx)
+            .shrink(0.0)
+            .tooltip("Wrap long lines"),
+    );
+    if let Some(copy) = copy {
+        head.push(
+            ui::icon_button(
+                cx,
+                &format!("{base}-copy"),
+                &format!("Copy {}", id),
+                Builtin::Copy,
+            )
+            .on_press(move |s: &mut App, act| {
+                act.copy(copy(s));
+                s.toast(weft::kit::Tone::Neutral, "Copied.");
+            })
+            .build(cx)
+            .shrink(0.0),
+        );
+    }
+    if let Some(hide) = hide {
+        head.push(
+            ui::icon_button(
+                cx,
+                &format!("{key}-hide"),
+                "Hide request and response",
+                Builtin::Close,
+            )
+            .on_press(move |s: &mut App, act| hide(s, act))
+            .build(cx)
+            .shrink(0.0),
+        );
+    }
+    ui::part::title_strip(t, &format!("{base}-strip"), Some(&title), None, None, head)
+}
+
+/// One half: its header over its body.
+fn side(
+    cx: &Cx,
+    (key, state, get): (&str, &State, Get),
+    which: Which,
+    half: Half,
+    width: f32,
+    hide: Option<super::headers::Submit>,
+) -> El<App> {
+    let Half {
+        body,
+        status,
+        marks,
+        menu,
+        copy,
+        title,
+        actions,
+        overlays,
+        render,
+    } = half;
+    let title = title.unwrap_or_else(|| which.title().to_string());
+    let head = Head {
+        title,
+        status,
+        copy,
+        actions,
+        render: render.is_some(),
+    };
+    let head = header(cx, (key, state, get), which, head, width, hide);
+    let base = format!("{key}-{}", which.id());
+    let mode = state.mode(which);
+    let body = match (render, state.render) {
+        (Some(rendered), true) => rendered,
+        _ => match body {
+            Body::Empty(words) => view::empty(cx.theme(), &format!("{base}-view"), words),
+            Body::Read { view, rev } => {
+                lines(cx, &base, (view, which, rev), (mode, state.wrap), marks)
+            }
+            Body::Text(text) => {
+                let (view, rev) = text_view(&base, which, text);
+                lines(cx, &base, (view, which, rev), (mode, state.wrap), marks)
+            }
+            Body::Edit {
+                text,
+                scope,
+                on_text,
+            } => edit(cx, (key, state, get), which, (text, scope), on_text),
+        },
+    };
+    let body = match menu {
+        Some(Menu { model, get, items }) => ContextMenu::new(format!("{base}-menu"), body)
+            .items(items)
+            .bind(model, get)
+            .build(cx),
+        None => body,
+    };
+    col()
+        .key(base)
+        .child(head)
+        .child(body.w_full().grow(1.0).min_h(0.0))
+        .children(overlays)
+}
+
+/// A laid-out side's lines in `mode`.
+fn lines(
+    cx: &Cx,
+    base: &str,
+    (view, which, rev): (Arc<DetailView>, Which, u64),
+    (mode, wrap): (Mode, bool),
+    marks: Option<ui::Marks>,
+) -> El<App> {
+    let well = format!("{base}-view");
+    let keys = Keys {
+        scroll: format!("{well}-scroll"),
+        list: format!("{well}-lines"),
+        row: format!("{well}-l"),
+        text: format!("{base}-t"),
+        memo: format!("{base}-m"),
+        well,
+    };
+    let version = view::version(rev, mode, wrap, cx.theme());
+    view::message(
+        cx,
+        keys,
+        view,
+        which == Which::Request,
+        (mode, wrap),
+        version,
+        marks,
+    )
+}
+
+/// An editable half: Raw is the text field, Headers the Inspector over the text, and Pretty and
+/// Hex the text as it is now.
+fn edit(
+    cx: &Cx,
+    (key, state, get): (&str, &State, Get),
+    which: Which,
+    (text, scope): (&str, &str),
+    on_text: OnText,
+) -> El<App> {
+    let base = format!("{key}-{}", which.id());
+    let mode = state.mode(which);
+    match mode {
+        Mode::Raw => {
+            let on = Arc::clone(&on_text);
+            ui::bounded_text_area(
+                format!("{base}-edit"),
+                format!("{} text", which.title()),
+                scope,
+                text,
+            )
+            .mono()
+            .fill()
+            .on_change(move |s: &mut App, act, v| on(s, act, v))
+            .build(cx)
+        }
+        Mode::Headers => {
+            let (st, msg) = match which {
+                Which::Request => (
+                    &state.request_inspector,
+                    Message {
+                        request: text.to_string(),
+                        ..Message::default()
+                    },
+                ),
+                Which::Response => (
+                    &state.response_inspector,
+                    Message {
+                        response: Some(text.to_string()),
+                        ..Message::default()
+                    },
+                ),
+            };
+            let edits = match which {
+                Which::Request => Edits::new(st, move |s: &mut App| &mut get(s).request_inspector)
+                    .on_request(move |s, act, t| on_text(s, act, t)),
+                Which::Response => {
+                    Edits::new(st, move |s: &mut App| &mut get(s).response_inspector)
+                        .on_response(move |s, act, t| on_text(s, act, t))
+                }
+            };
+            let selected = super::selected_text(cx, &format!("{base}-edit"), text);
+            super::inspector(
+                cx,
+                &format!("{base}-inspector"),
+                &msg,
+                selected,
+                Some(edits),
+            )
+        }
+        Mode::Pretty | Mode::Hex => {
+            let (view, rev) = text_view(&base, which, text);
+            lines(cx, &base, (view, which, rev), (mode, state.wrap), None)
+        }
+    }
+}
+
+thread_local! {
+    /// The laid-out views of edited texts by half (`<key>-<which>`), each with the hash of the
+    /// text it was laid out from: a text is laid out again only when it changed.
+    static LAID_OUT: RefCell<HashMap<String, (u64, Arc<DetailView>)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// `text` laid out as one side of a [`DetailView`], and a revision for the memos: from the
+/// cache when the half's text has not changed since the last build.
+fn text_view(base: &str, which: Which, text: &str) -> (Arc<DetailView>, u64) {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let rev = h.finish();
+    LAID_OUT.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((have, view)) = c.get(base)
+            && *have == rev
+        {
+            return (Arc::clone(view), rev);
+        }
+        let lf = text.replace("\r\n", "\n");
+        let body = lf.split_once("\n\n").map_or("", |(_, b)| b);
+        let side = SideView::new(&lf, body.as_bytes(), false);
+        let view = Arc::new(match which {
+            Which::Request => DetailView {
+                request: side,
+                response: SideView::default(),
+            },
+            Which::Response => DetailView {
+                request: SideView::default(),
+                response: side,
+            },
+        });
+        c.insert(base.to_string(), (rev, Arc::clone(&view)));
+        (view, rev)
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::cell::RefCell;
+
+    use weft::Runtime;
+
+    use super::*;
+
+    const REQUEST: &str = "POST /cart HTTP/1.1\nHost: shop.test\nX-Long: LONG\n\nq=1";
+    const RESPONSE: &str = "HTTP/1.1 200 OK\nContent-Type: text/plain\n\nok";
+
+    thread_local! {
+        static EDITED: RefCell<Option<String>> = const { RefCell::new(None) };
+        static EDITING: RefCell<bool> = const { RefCell::new(false) };
+    }
+
+    fn view(app: &App, cx: &Cx) -> El<App> {
+        let long = REQUEST.replace("LONG", &"x".repeat(400));
+        let long: &'static str = Box::leak(long.into_boxed_str());
+        let request = if EDITING.with(|e| *e.borrow()) {
+            Half::edit(
+                long,
+                "scope",
+                |_, _, t| EDITED.with(|e| *e.borrow_mut() = Some(t)),
+                |_| String::new(),
+            )
+        } else {
+            Half::text(long, |_| String::new())
+        };
+        Pair::new("t", &app.history.pair, |s| &mut s.history.pair)
+            .width(1200.0)
+            .request(request)
+            .response(Half::text(RESPONSE, |_| String::new()))
+            .build(cx)
+    }
+
+    fn window(editing: bool) -> (tempfile::TempDir, Runtime<App>) {
+        EDITING.with(|e| *e.borrow_mut() = editing);
+        EDITED.with(|e| *e.borrow_mut() = None);
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let rt = Runtime::new(App::new(&dir, true), view, (1200.0, 700.0), 1.0, false);
+        (temp, rt)
+    }
+
+    #[test]
+    fn the_views_keep_their_width_whichever_is_chosen() {
+        let (_temp, mut rt) = window(false);
+        let mut widths = Vec::new();
+        for i in 0..4 {
+            assert!(rt.press_key(&format!("t-request-mode:{i}")));
+            widths.push(rt.rect_of("t-request-mode").unwrap().w);
+        }
+        assert!(
+            widths.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01),
+            "{widths:?}"
+        );
+    }
+
+    #[test]
+    fn wrapping_breaks_a_long_line_into_more_lines() {
+        let (_temp, mut rt) = window(false);
+        assert!(rt.press_key("t-request-mode:2"));
+        let one = rt.rect_of("t-request-t2").unwrap().h;
+        assert!(rt.press_key("t-request-wrap"));
+        let many = rt.rect_of("t-request-t2").unwrap().h;
+        assert!(many > 2.0 * one, "{one} then {many}");
+    }
+
+    #[test]
+    fn an_editable_half_hands_its_edits_on_and_its_headers_are_the_inspector() {
+        let (_temp, mut rt) = window(true);
+        assert!(rt.press_key("t-request-mode:2"));
+        assert!(rt.focus("t-request-edit:area"));
+        assert!(rt.type_text("A"));
+        assert!(EDITED.with(|e| e.borrow().as_deref().is_some_and(|t| t.contains('A'))));
+        assert!(rt.press_key("t-request-mode:1"));
+        assert!(
+            rt.rect_of("t-request-inspector-req-headers-0-value")
+                .is_some()
+        );
+        // The response half has no editor: its Raw view is lines.
+        assert!(rt.press_key("t-response-mode:2"));
+        assert!(rt.rect_of("t-response-edit").is_none());
+    }
+}

@@ -136,12 +136,8 @@ impl TextArea {
         let t = cx.theme();
         let tk = Tokens::of(t);
         let key = format!("{}:area", self.key);
-        let line = if cx.is_focused(&key) {
-            color::field_focus(t)
-        } else {
-            // A well is a surface: no frame at rest, the same width so focus moves nothing.
-            Color::TRANSPARENT
-        };
+        // A well keeps its 1 px line at rest (none in Surfaces) so focus moves nothing.
+        let line = cx.is_focused(&key).then(|| color::field_focus(t));
         let (size, lh) = if self.mono {
             (tk.text.label.size, tk.text.label.line)
         } else {
@@ -166,7 +162,7 @@ impl TextArea {
             Height::Fill => area.grow(1.0).h(0.0).min_h(self.min_h),
         };
         if self.height != Height::Fill {
-            area = area.radius(tk.radius.control).border(1.0, line);
+            area = super::part::frame(area, t, line);
         }
         if self.mono {
             area = area.family(Family::Mono).spellcheck(false);
@@ -338,7 +334,12 @@ impl CodeView {
             .map_or(0.0, |r| super::data_w(tk.text.label.size, &text[r.clone()]));
         let (size, lh) = (tk.text.label.size, tk.text.label.line);
         let ink = t.colors.text_body;
-        let inset = tk.inset;
+        // A block is framed: its line takes a pixel of the inset, so the words start at it.
+        let inset = if self.max_h.is_some() {
+            tk.inset - super::part::LINE
+        } else {
+            tk.inset
+        };
         let version = self
             .version
             .wrapping_mul(4)
@@ -353,14 +354,17 @@ impl CodeView {
         let (outer, inner) = match self.max_h {
             Some(max) => {
                 let h = (count as f32 * line_h + 2.0 * pad_y).min(max);
-                (
-                    col().shrink(0.0).radius(tk.radius.control).clip(),
-                    col().h(h),
-                )
+                (col().shrink(0.0).clip(), col().h(h))
             }
             None => (col().grow(1.0).h(0.0), col().grow(1.0).h(0.0)),
         };
-        outer.key(key.clone()).w_full().fill(color::well(t)).child(
+        let outer = outer.key(key.clone()).w_full().fill(color::well(t));
+        let outer = if self.max_h.is_some() {
+            super::part::frame(outer, t, None)
+        } else {
+            outer
+        };
+        outer.child(
             inner
                 .w_full()
                 .pad_xy(0.0, pad_y)

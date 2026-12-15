@@ -6,6 +6,7 @@ mod acp;
 mod autonomous;
 mod btw;
 mod chat;
+pub(crate) mod limits;
 mod mentor;
 pub(crate) mod settings;
 #[cfg(test)]
@@ -170,6 +171,7 @@ fn reload_all(app: &mut App) {
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::Agent);
+    chat::set_column(app.shell.appearance.chat_width.max_px());
     let body = match app.agent.mode {
         Mode::Autonomous => autonomous::view(app, cx, width),
         Mode::AcpBridge => acp::view(app, cx, width),

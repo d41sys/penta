@@ -1,38 +1,38 @@
 generic #shell @0,0,1512,949
  generic #shell-topbar @0,0,1512,40
   generic #shell-left @12,0,1299,40
-   generic @12,0,66,40
-   generic @80,6,28,28
-    button #shell-avatar @80,6,28,28 lb="Account: Penta User" tab tip="Penta User"
-     image @84,10,20,20 lb="Penta User"
-      generic @84,10,20,20
-       text @86.17,13.5,15.65,13 t="PU"
-   generic @110,6,104.05,28
-    button #shell-workspace @110,6,104.05,28 lb="Workspace: acme-shop" tab
-     image @118,12,16,16 deco
-     text @142,12,64.05,16 t="acme-shop" tip="acme-shop"
-   generic @216.05,20,4,0
-   generic @222.05,12,1,16
-   generic @225.05,20,4,0
-   generic #shell-strip @231.05,0,246.64,40
-    generic #shell-tab-scroll @231.05,0,216.64,40 sc=0,0,0,0 end
-     tablist #shell-tabs @231.05,6,216.64,28 lb="Workspace tabs"
-      tab #shell-tab-1 @231.05,6,97.62,28 lb="Proxy" tab
-       generic @243.05,12,16,16
-        image @243.05,12,16,16 deco
-       text @267.05,12,31.62,16 t="Proxy" tip="Proxy"
-       button #shell-tab-1-close @306.67,12,16,16 lb="Close tab Proxy" tab
-        image @309.67,15,10,10 deco
-      tab #shell-tab-2 @330.67,6,117.02,28 lb="Repeater" tab
-       generic @342.67,12,16,16
-        image @342.67,12,16,16 deco
-       text @366.67,12,51.02,16 t="Repeater" tip="Repeater"
-       button #shell-tab-2-close @425.69,12,16,16 lb="Close tab Repeater" tab
-        image @428.69,15,10,10 deco
-    generic @449.69,6,28,28
-     button #shell-add @449.69,6,28,28 lb="Open tab or split" tab tip="Open tab or split"
-      image @455.69,12,16,16 deco
-   generic @479.69,0,831.31,40
+   generic @12,0,71,40
+    generic #shell-lights @14,13,52,14
+   generic @85,6,28,28
+    button #shell-avatar @85,6,28,28 lb="Account: Penta User" tab tip="Penta User"
+     image @89,10,20,20 lb="Penta User"
+      generic @89,10,20,20
+       text @91.17,13.5,15.65,13 t="PU"
+   button #shell-workspace @115,6,104.05,28 lb="Workspace: acme-shop" tab
+    image @123,12,16,16 deco
+    text @147,12,64.05,16 t="acme-shop" tip="acme-shop"
+   generic @221.05,20,4,0
+   generic @227.05,12,1,16
+   generic @230.05,20,4,0
+   generic #shell-strip @236.05,0,246.64,40
+    generic #shell-tab-scroll @236.05,0,216.64,40 sc=0,0,0,0 end
+     tablist #shell-tabs @236.05,6,216.64,28 lb="Workspace tabs"
+      tab #shell-tab-1 @236.05,6,97.62,28 lb="Proxy" tab
+       generic @248.05,12,16,16
+        image @248.05,12,16,16 deco
+       text @272.05,12,31.62,16 t="Proxy" tip="Proxy"
+       button #shell-tab-1-close @311.67,12,16,16 lb="Close tab Proxy" tab
+        image @314.67,15,10,10 deco
+      tab #shell-tab-2 @335.67,6,117.02,28 lb="Repeater" tab
+       generic @347.67,12,16,16
+        image @347.67,12,16,16 deco
+       text @371.67,12,51.02,16 t="Repeater" tip="Repeater"
+       button #shell-tab-2-close @430.69,12,16,16 lb="Close tab Repeater" tab
+        image @433.69,15,10,10 deco
+    generic @454.69,6,28,28
+     button #shell-add @454.69,6,28,28 lb="Open tab or split" tab tip="Open tab or split"
+      image @460.69,12,16,16 deco
+   generic #shell-tabs-end @484.69,0,826.31,40
   generic #shell-tools @1319,6,181,28
    generic @1319,6,28,28
     button #shell-proxy @1319,6,28,28 lb="Proxy off" tab tip="Proxy off"
@@ -49,10 +49,10 @@ generic #shell @0,0,1512,949
      image @1448,12,16,16 deco
    button #shell-settings @1472,6,28,28 lb="Settings (⌘,)" tab tip="Settings (⌘,)"
     image @1478,12,16,16 deco
- generic #shell-stage @0,40,1512,885
-  generic @8,40,1496,877
-   tabpanel #shell-tab-panel @8,40,1496,877 lb="Repeater"
-    group #shell-island-repeater @8,40,1496,877 lb="Repeater"
+ generic #shell-stage @0,40,1512,887
+  generic @8,40,1496,879
+   tabpanel #shell-tab-panel @8,40,1496,879 lb="Repeater"
+    group #shell-island-repeater @8,40,1496,879 lb="Repeater"
      generic #shell-island-repeater-bar @9,41,1494,40
       image @25,53,16,16 deco
       text @49,52,57.2,18 t="Repeater" tip="Repeater"
@@ -62,8 +62,8 @@ generic #shell @0,0,1512,949
       button #repeater-from-curl @1467,47,28,28 lb="From cURL" tab tip="New tab from a curl command (bash, cmd or Firefox)"
        image @1474,54,14,14 deco
      generic @9,81,1494,1
-     generic #shell-island-repeater-body @9,82,1494,834
-      generic #repeater-pane @9,82,1494,834
+     generic #shell-island-repeater-body @9,82,1494,836
+      generic #repeater-pane @9,82,1494,836
        generic #repeater-tab-strip @9,82,1494,40
         generic #repeater-tab-scroll @9,82,1494,40 sc=0,0,0,0 end
          tablist @25,86,419.45,32 lb="Repeater tabs"
@@ -88,7 +88,7 @@ generic #shell @0,0,1512,949
         button #repeater-send @1109,130,74.98,32 lb="Send" tab tip="Send the request through the scope policy (⌘↵)"
          image @1121,139,14,14 deco
          text @1141,138,30.98,16 t="Send"
-        button #repeater-back @1191.98,130,32,32 lb="Previous send" dis
+        button #repeater-back @1191.98,130,32,32 lb="Previous send" dis tip="Previous send"
          image @1200.98,139,14,14 deco dis
         generic @1231.98,130,124.03,32
          combobox #repeater-history @1231.98,130,124.03,32 lb="No sends yet" tab
@@ -98,56 +98,55 @@ generic #shell @0,0,1512,949
            image @1331.01,139,14,14 deco
          generic @1231.98,162,124.03,0
           text @1245.98,162,74.03,16 t="No sends yet"
-        button #repeater-forward @1364.01,130,32,32 lb="Next send" dis
+        button #repeater-forward @1364.01,130,32,32 lb="Next send" dis tip="Next send"
          image @1373.01,139,14,14 deco dis
         generic @1404.01,146,2.99,0
         button #repeater-settings @1415,130,32,32 lb="Request settings" ck=false tab tip="Redirects, cookies, unpacking, HTTP/2, Content-Length, race size, probe"
          image @1424,139,14,14 deco
         generic @1455,130,32,32
-         button #repeater-toolbar-more @1455,130,32,32 lb="More" tab
+         button #repeater-toolbar-more @1455,130,32,32 lb="More" tab tip="More"
           image @1464,139,14,14 deco
        generic @9,170,1494,1
-       generic @9,171,1494,745
-        generic #repeater-split @9,171,1494,745
-         generic @9,171,742,745
-          generic #repeater-request-side @9,171,742,745
+       generic @9,171,1494,747
+        generic #repeater-split @9,171,1494,747
+         generic @9,171,742,747
+          generic #repeater-request-side @9,171,742,747
            generic #repeater-request-head @9,171,742,40
-            generic @9,171,742,40
-             heading @25,182,51.85,18 t="Request"
-             generic @84.85,191,408.05,0
-             radiogroup #repeater-request-view @500.9,175,234.1,32 lb="Request editor view"
-              radio #repeater-request-view:0 @504.9,179,91.03,24 lb="Raw HTTP" ck tab
-               generic #repeater-request-view:pill:0 @504.9,179,91.03,24
-               text @517.9,183,65.03,16 t="Raw HTTP"
-              radio #repeater-request-view:1 @596.93,179,134.07,24 lb="Session & Macros" ck=false tab
-               text @609.93,183,108.07,16 t="Session & Macros"
-           generic @9,211,742,705
-            textbox #repeater-raw:area @9,211,742,705 lb="Raw HTTP request" v="GET /admin HTTP/1.1\nHost: blocked.example\n\n" sel=[43,43] caret=43 multi tab sc=0,0,0,0 end
-         splitter #repeater-split:divider @751,171,10,745 lb="Resize request and response" tab
-          generic @754.5,529.5,3,28
-         generic @761,171,742,745
-          generic #repeater-response-side @761,171,742,745
+            heading @25,182,51.85,18 t="Request"
+            generic @84.85,191,402.15,0
+            radiogroup #repeater-request-view @495,175,240,32 lb="Request editor view"
+             radio #repeater-request-view:0 @499,179,92,24 lb="Raw HTTP" ck tab
+              generic #repeater-request-view:pill:0 @499,179,92,24
+              text @512.48,183,65.03,16 t="Raw HTTP"
+             radio #repeater-request-view:1 @592,179,139,24 lb="Session & Macros" ck=false tab
+              text @607.47,183,108.07,16 t="Session & Macros"
+           generic @9,211,742,707
+            textbox #repeater-raw:area @9,211,742,707 lb="Raw HTTP request" v="GET /admin HTTP/1.1\nHost: blocked.example\n\n" sel=[43,43] caret=43 multi tab sc=0,0,0,0 end
+         splitter #repeater-split:divider @751,171,10,747 lb="Resize request and response" tab
+          generic #repeater-split:rule @756,171,1,747
+          generic @754.5,530.5,3,28
+         generic @761,171,742,747
+          generic #repeater-response-side @761,171,742,747
            generic #repeater-response-head @761,171,742,40
-            generic @761,171,742,40
-             heading @777,182,61.77,18 t="Response"
-             generic @846.77,191,379.06,0
-             radiogroup #repeater-response-view @1233.83,175,253.17,32 lb="Response view"
-              radio #repeater-response-view:0 @1237.83,179,64.82,24 lb="Pretty" ck tab
-               generic #repeater-response-view:pill:0 @1237.83,179,64.82,24
-               text @1250.83,183,38.82,16 t="Pretty"
-              radio #repeater-response-view:1 @1303.65,179,76.76,24 lb="Headers" ck=false tab
-               text @1316.65,183,50.76,16 t="Headers"
-              radio #repeater-response-view:2 @1381.4,179,51.19,24 lb="Raw" ck=false tab
-               text @1394.4,183,25.19,16 t="Raw"
-              radio #repeater-response-view:3 @1433.59,179,49.41,24 lb="Hex" ck=false tab
-               text @1446.59,183,23.41,16 t="Hex"
-           generic #repeater-response @761,211,742,705
+            heading @777,182,61.77,18 t="Response"
+            generic @846.77,191,373.23,0
+            radiogroup #repeater-response-view @1228,175,259,32 lb="Response view"
+             radio #repeater-response-view:0 @1232,179,65,24 lb="Pretty" ck tab
+              generic #repeater-response-view:pill:0 @1232,179,65,24
+              text @1245.09,183,38.82,16 t="Pretty"
+             radio #repeater-response-view:1 @1298,179,79,24 lb="Headers" ck=false tab
+              text @1312.12,183,50.76,16 t="Headers"
+             radio #repeater-response-view:2 @1378,179,53,24 lb="Raw" ck=false tab
+              text @1391.91,183,25.19,16 t="Raw"
+             radio #repeater-response-view:3 @1432,179,51,24 lb="Hex" ck=false tab
+              text @1445.79,183,23.41,16 t="Hex"
+           generic #repeater-response @761,211,742,707
             text #repeater-response-empty @777,223,710,18 t="Press Send (⌘↵) to see the response here."
- status #shell-footer @0,925,1512,24 lb="Status bar"
-  generic #shell-footer-path @16,930,90.05,14
-   image @16,930,14,14 deco
-   text @34,930,72.05,14 t="…/acme-shop" tip="…/acme-shop"
-  generic @118.05,937,1300.83,0
-  generic #shell-footer-proxy @1430.88,930,65.12,14
-   image @1430.88,930,14,14 deco
-   text @1448.88,930,47.12,14 t="Proxy off"
+ status #shell-footer @0,927,1512,22 lb="Status bar"
+  generic #shell-footer-path @16,931,90.05,14
+   image @16,931,14,14 deco
+   text @34,931,72.05,14 t="…/acme-shop" tip="…/acme-shop"
+  generic @118.05,938,1300.83,0
+  generic #shell-footer-proxy @1430.88,931,65.12,14
+   image @1430.88,931,14,14 deco
+   text @1448.88,931,47.12,14 t="Proxy off"

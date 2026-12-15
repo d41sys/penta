@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use weft::{Act, CornerStyle, Density, Scheme, SchemeChoice, Theme};
 
 use crate::theme::{self, Accent, BASE_FONT_SIZE, FONT_SIZE_RANGE, Look};
+use crate::ui::tokens::Parts;
 
 /// React's `appearance.theme`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +55,144 @@ pub enum TabsPlace {
     Side,
 }
 
+/// When a pane shows its title bar (name, sections, actions, grip, close).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneHeaders {
+    #[default]
+    Always,
+    /// Only while the tab has more than one pane.
+    WhenSplit,
+    Never,
+}
+
+impl PaneHeaders {
+    pub const ALL: [PaneHeaders; 3] = [
+        PaneHeaders::Never,
+        PaneHeaders::WhenSplit,
+        PaneHeaders::Always,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PaneHeaders::Always => "Always",
+            PaneHeaders::WhenSplit => "When split",
+            PaneHeaders::Never => "Never",
+        }
+    }
+
+    /// Whether a pane in a tab of `panes` panes draws its title bar.
+    pub fn shown(self, panes: usize) -> bool {
+        match self {
+            PaneHeaders::Always => true,
+            PaneHeaders::WhenSplit => panes > 1,
+            PaneHeaders::Never => false,
+        }
+    }
+}
+
+/// Whether the window follows the system's "reduce motion", or the person decides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionPref {
+    #[default]
+    System,
+    Reduced,
+    Full,
+}
+
+impl MotionPref {
+    pub const ALL: [MotionPref; 3] = [MotionPref::System, MotionPref::Reduced, MotionPref::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MotionPref::System => "System",
+            MotionPref::Reduced => "Reduced",
+            MotionPref::Full => "Full",
+        }
+    }
+
+    /// What to tell the window; `None` leaves the system's setting in charge.
+    fn reduced(self) -> Option<bool> {
+        match self {
+            MotionPref::System => None,
+            MotionPref::Reduced => Some(true),
+            MotionPref::Full => Some(false),
+        }
+    }
+}
+
+/// The widgets of the status bar, each shown or hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FooterWidgets {
+    pub path: bool,
+    pub branch: bool,
+    pub memory: bool,
+    pub proxy: bool,
+}
+
+impl Default for FooterWidgets {
+    fn default() -> FooterWidgets {
+        FooterWidgets {
+            path: true,
+            branch: true,
+            memory: true,
+            proxy: true,
+        }
+    }
+}
+
+/// How wide the Agent pane's message column grows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatWidth {
+    Narrow,
+    #[default]
+    Default,
+    Wide,
+    /// The whole pane, less its inset.
+    Full,
+}
+
+impl ChatWidth {
+    pub const ALL: [ChatWidth; 4] = [
+        ChatWidth::Narrow,
+        ChatWidth::Default,
+        ChatWidth::Wide,
+        ChatWidth::Full,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatWidth::Narrow => "Narrow",
+            ChatWidth::Default => "Default",
+            ChatWidth::Wide => "Wide",
+            ChatWidth::Full => "Full",
+        }
+    }
+
+    /// The column's widest, px.
+    pub fn max_px(self) -> f32 {
+        match self {
+            ChatWidth::Narrow => 600.0,
+            ChatWidth::Default => 760.0,
+            ChatWidth::Wide => 960.0,
+            ChatWidth::Full => f32::INFINITY,
+        }
+    }
+}
+
+/// The terminal's text size, in px more or less than the interface's small text.
+pub const TERMINAL_TEXT_RANGE: (i8, i8) = (-3, 6);
+
+/// The room between panes, and between panes and the window's edge, in px.
+pub const PANE_GAP_RANGE: (u8, u8) = (0, 16);
+pub const EDGE_GAP_RANGE: (u8, u8) = (0, 24);
+/// The defaults the stage was drawn with.
+pub const PANE_GAP: u8 = 8;
+pub const EDGE_GAP: u8 = 8;
+
 pub const DENSITIES: [(Density, &str); 3] = [
     (Density::Compact, "Compact"),
     (Density::Default, "Default"),
@@ -74,6 +213,22 @@ pub struct Appearance {
     pub tabs: TabsPlace,
     /// The status bar along the window's bottom edge.
     pub status_bar: bool,
+    /// Which widgets the status bar shows.
+    pub footer: FooterWidgets,
+    /// The gutter between two panes, px (`Layout::Islands`).
+    pub pane_gap: u8,
+    /// The room between the panes and the window's edge, px (`Layout::Islands`).
+    pub edge_gap: u8,
+    pub pane_headers: PaneHeaders,
+    /// Fade the panes that do not hold the focus, while a tab has several.
+    pub dim_unfocused: bool,
+    pub motion: MotionPref,
+    /// Start-up: reopen the tabs the workspace had, rather than one HTTP History tab.
+    pub restore_tabs: bool,
+    /// The Agent pane's message column.
+    pub chat_width: ChatWidth,
+    /// The terminal's text size relative to the interface's small text, px.
+    pub terminal_text: i8,
 }
 
 impl Default for Appearance {
@@ -84,6 +239,15 @@ impl Default for Appearance {
             layout: Layout::Islands,
             tabs: TabsPlace::Top,
             status_bar: true,
+            footer: FooterWidgets::default(),
+            pane_gap: PANE_GAP,
+            edge_gap: EDGE_GAP,
+            pane_headers: PaneHeaders::Always,
+            dim_unfocused: false,
+            motion: MotionPref::System,
+            restore_tabs: true,
+            chat_width: ChatWidth::Default,
+            terminal_text: 0,
         }
     }
 }
@@ -107,9 +271,30 @@ struct Saved {
     ui_font_size: Option<f32>,
     #[serde(deserialize_with = "or_default")]
     tabs_position: TabsPlace,
+    #[serde(deserialize_with = "or_default")]
+    parts: Parts,
     /// `None` in a file from before the status bar: shown.
     #[serde(deserialize_with = "or_default")]
     status_bar: Option<bool>,
+    #[serde(deserialize_with = "or_default")]
+    footer: FooterWidgets,
+    /// `None` in a file from before the setting: the default gap.
+    #[serde(deserialize_with = "or_default")]
+    pane_gap: Option<u8>,
+    #[serde(deserialize_with = "or_default")]
+    edge_gap: Option<u8>,
+    #[serde(deserialize_with = "or_default")]
+    pane_headers: PaneHeaders,
+    #[serde(deserialize_with = "or_default")]
+    dim_unfocused: bool,
+    #[serde(deserialize_with = "or_default")]
+    motion: MotionPref,
+    #[serde(deserialize_with = "or_default")]
+    restore_tabs: Option<bool>,
+    #[serde(deserialize_with = "or_default")]
+    chat_width: ChatWidth,
+    #[serde(deserialize_with = "or_default")]
+    terminal_text: i8,
 }
 
 /// A saved field's value, or its default when the value is not one it takes.
@@ -162,10 +347,26 @@ impl Appearance {
                 font_size: saved.ui_font_size.map_or(BASE_FONT_SIZE, |px| {
                     px.clamp(FONT_SIZE_RANGE.0, FONT_SIZE_RANGE.1)
                 }),
+                parts: saved.parts,
             },
             layout: saved.layout,
             tabs: saved.tabs_position,
             status_bar: saved.status_bar.unwrap_or(true),
+            footer: saved.footer,
+            pane_gap: saved
+                .pane_gap
+                .map_or(PANE_GAP, |px| px.clamp(PANE_GAP_RANGE.0, PANE_GAP_RANGE.1)),
+            edge_gap: saved
+                .edge_gap
+                .map_or(EDGE_GAP, |px| px.clamp(EDGE_GAP_RANGE.0, EDGE_GAP_RANGE.1)),
+            pane_headers: saved.pane_headers,
+            dim_unfocused: saved.dim_unfocused,
+            motion: saved.motion,
+            restore_tabs: saved.restore_tabs.unwrap_or(true),
+            chat_width: saved.chat_width,
+            terminal_text: saved
+                .terminal_text
+                .clamp(TERMINAL_TEXT_RANGE.0, TERMINAL_TEXT_RANGE.1),
         }
     }
 
@@ -178,7 +379,17 @@ impl Appearance {
             corners: Some(corners_id(self.look.corners).to_string()),
             ui_font_size: (self.look.font_size != BASE_FONT_SIZE).then_some(self.look.font_size),
             tabs_position: self.tabs,
+            parts: self.look.parts,
             status_bar: Some(self.status_bar),
+            footer: self.footer,
+            pane_gap: Some(self.pane_gap),
+            edge_gap: Some(self.edge_gap),
+            pane_headers: self.pane_headers,
+            dim_unfocused: self.dim_unfocused,
+            motion: self.motion,
+            restore_tabs: Some(self.restore_tabs),
+            chat_width: self.chat_width,
+            terminal_text: self.terminal_text,
         };
         serde_json::to_string(&saved).unwrap_or_default()
     }
@@ -192,6 +403,9 @@ impl Appearance {
         let (light, dark) = self.themes();
         act.set_themes(light, dark);
         act.set_scheme(self.theme.choice());
+        if let Some(reduced) = self.motion.reduced() {
+            act.set_reduced_motion(reduced);
+        }
     }
 
     /// The theme the top bar's sun/moon switches to from `now`.
@@ -212,6 +426,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_newer_settings_read_back_and_an_older_file_takes_their_defaults() {
+        let a = Appearance {
+            footer: FooterWidgets {
+                path: false,
+                branch: true,
+                memory: false,
+                proxy: true,
+            },
+            pane_gap: 12,
+            edge_gap: 0,
+            pane_headers: PaneHeaders::Never,
+            dim_unfocused: true,
+            motion: MotionPref::Reduced,
+            restore_tabs: false,
+            chat_width: ChatWidth::Wide,
+            terminal_text: -2,
+            ..Appearance::default()
+        };
+        assert_eq!(Appearance::parse(&a.to_json()), a);
+
+        let old = Appearance::parse(
+            r#"{"theme":"dark","accent":"rose","layout":"flush","density":"compact","corners":"soft","ui_font_size":15,"tabs_position":"side","status_bar":false}"#,
+        );
+        let d = Appearance::default();
+        assert_eq!(old.theme, ThemePref::Dark);
+        assert!(
+            !old.status_bar && old.layout == Layout::Flush,
+            "what it had is kept"
+        );
+        assert_eq!(
+            (
+                old.footer,
+                old.pane_gap,
+                old.edge_gap,
+                old.pane_headers,
+                old.dim_unfocused
+            ),
+            (
+                d.footer,
+                d.pane_gap,
+                d.edge_gap,
+                d.pane_headers,
+                d.dim_unfocused
+            )
+        );
+        assert_eq!(
+            (
+                old.motion,
+                old.restore_tabs,
+                old.chat_width,
+                old.terminal_text
+            ),
+            (d.motion, d.restore_tabs, d.chat_width, d.terminal_text)
+        );
+
+        let wild = Appearance::parse(r#"{"pane_gap":200,"edge_gap":200,"terminal_text":99}"#);
+        assert_eq!(wild.pane_gap, PANE_GAP_RANGE.1);
+        assert_eq!(wild.edge_gap, EDGE_GAP_RANGE.1);
+        assert_eq!(wild.terminal_text, TERMINAL_TEXT_RANGE.1);
+    }
+
+    #[test]
     fn a_saved_appearance_reads_back_and_bad_values_fall_back() {
         let mut a = Appearance {
             theme: ThemePref::Light,
@@ -221,11 +497,21 @@ mod tests {
         a.look.density = Density::Compact;
         a.look.corners = CornerStyle::Soft;
         a.look.font_size = 15.0;
+        a.look.parts = Parts::Surfaces;
         a.layout = Layout::Flush;
         a.tabs = TabsPlace::Side;
         a.status_bar = false;
         assert_eq!(Appearance::parse(&a.to_json()), a);
         assert!(Appearance::parse(r#"{"theme":"dark"}"#).status_bar);
+        assert_eq!(
+            Appearance::parse(r#"{"theme":"dark"}"#).look.parts,
+            Parts::Lines,
+            "a file from before Parts reads as the default look"
+        );
+        assert_eq!(
+            Appearance::parse(r#"{"parts":"plaid"}"#).look.parts,
+            Parts::Lines
+        );
 
         let odd = Appearance::parse(r#"{"accent":"plaid","ui_font_size":99,"theme":"dark"}"#);
         assert_eq!(odd.look.accent, Look::default().accent);

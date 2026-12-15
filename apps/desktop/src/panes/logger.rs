@@ -12,7 +12,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use penta_core::store::{
     TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
@@ -27,13 +26,15 @@ use weft::{
 
 use crate::App;
 use crate::panes::Pane;
+use crate::panes::editor;
+use crate::panes::editor::pair::{Half, Pair, Which};
 use crate::panes::filter_form::{Form, check, checks, chip, chip_w, chips, line};
 use crate::panes::history::actions as history_actions;
-use crate::panes::history::detail::{self, Mode};
+use crate::panes::history::detail as history_detail;
 use crate::panes::history::{HistoryDetail, expression_error};
 use crate::panes::message::{self, MenuKind, Message, Part};
 use crate::theme;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
+use crate::ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
 
 /// Rows fetched per page.
 const PAGE: usize = 200;
@@ -156,12 +157,6 @@ pub fn build_query_filter(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpenMenu {
-    ReqMode,
-    ResMode,
-}
-
 /// The toolbar's open panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Panel {
@@ -203,9 +198,8 @@ pub struct State {
     detail_rev: u64,
     detail_loading: Option<i64>,
     detail_wanted: Option<i64>,
-    request_mode: Mode,
-    response_mode: Mode,
-    open_menu: Option<OpenMenu>,
+    /// The request and response of the chosen exchange: their views, wrap, and open menus.
+    pair: editor::pair::State,
     panel: Panel,
     /// The columns shown, in [`LOG_COLS`] order.
     shown: [bool; LOG_COLS.len()],
@@ -214,9 +208,8 @@ pub struct State {
     menu_row: Option<i64>,
     request_menu: ContextMenuModel,
     response_menu: ContextMenuModel,
-    /// The grid's share of the body's height, and the request's of the detail's width.
+    /// The grid's share of the body's height.
     split_ratio: ui::SplitState,
-    side_ratio: ui::SplitState,
     /// Why the last query failed (not an HTTPQL rejection, which shows under its field).
     error: Option<String>,
     loaded: bool,
@@ -249,9 +242,7 @@ impl Default for State {
             detail_rev: 0,
             detail_loading: None,
             detail_wanted: None,
-            request_mode: Mode::Pretty,
-            response_mode: Mode::Pretty,
-            open_menu: None,
+            pair: editor::pair::State::default(),
             panel: Panel::None,
             shown: default_shown(),
             menu: ContextMenuModel::new(),
@@ -259,7 +250,6 @@ impl Default for State {
             request_menu: ContextMenuModel::new(),
             response_menu: ContextMenuModel::new(),
             split_ratio: ui::SplitState::new(0.46),
-            side_ratio: ui::SplitState::new(0.5),
             error: None,
             loaded: false,
             paging: false,
@@ -341,6 +331,7 @@ impl State {
 // ---- Lifecycle, live tailing & queries ---------------------------------------------------
 
 pub fn opened(app: &mut App, act: &mut Act) {
+    editor::pair::load_wrap(app, |s| &mut s.logger.pair);
     if !app.logger.loaded {
         reload(app);
     } else {
@@ -1837,134 +1828,60 @@ fn grid_region(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 // ---- Detail view -------------------------------------------------------------------------
 
-fn detail_side(app: &App, cx: &Cx, is_request: bool, side_size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// Hide: the pair goes and the row is no longer chosen.
+fn hide(app: &mut App, _: &mut Act) {
+    app.logger.selected_id = None;
+    app.logger.detail = None;
+}
+
+/// The pair of the chosen exchange, `width` wide.
+fn pair(app: &App, cx: &Cx, width: f32) -> El<App> {
     let l = &app.logger;
-    let id_tag = if is_request { "request" } else { "response" };
-    let title = if is_request { "Request" } else { "Response" };
-    let mode = if is_request {
-        l.request_mode
-    } else {
-        l.response_mode
-    };
-    let open_which = if is_request {
-        OpenMenu::ReqMode
-    } else {
-        OpenMenu::ResMode
-    };
-
-    let mut head = row()
-        .key(format!("logger-{id_tag}-head"))
-        .w_full()
-        .shrink(0.0)
-        .h(tk.control_h + 2.0 * space::XS)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(ui::text::body_strong(t, title).shrink(0.0));
-
-    // One compact row: the title, the response's status, and the view.
-    if !is_request && let Some(r) = l.selected_row() {
-        let (words, muted) = status_text(r);
-        let status = if muted || r.record.status_code == 0 {
-            ui::text::data_muted(t, words)
-        } else {
-            let tone = match r.record.status_code {
-                500.. => Tone::Danger,
-                400..=499 => Tone::Warning,
-                300..=399 => Tone::Accent,
-                _ => Tone::Success,
-            };
-            ui::tag(cx, format!("HTTP {}", r.record.status_code), tone)
-        };
-        head = head.child(status.key("logger-response-status").shrink(0.0));
-    }
-
-    head = head.child(el().grow(1.0));
-
-    head = head.child(
-        ui::segmented(
-            &format!("logger-{id_tag}-mode"),
-            &format!("{title} view"),
-            Mode::ALL.map(Mode::label),
-        )
-        .selected(Mode::ALL.iter().position(|&m| m == mode))
-        .on_select(move |app: &mut App, _, idx| {
-            app.logger.open_menu = None;
-            if let Some(&next) = Mode::ALL.get(idx) {
-                if is_request {
-                    app.logger.request_mode = next;
-                } else {
-                    app.logger.response_mode = next;
-                }
-            }
-        })
-        .fold(
-            side_size,
-            l.open_menu == Some(open_which),
-            move |app: &mut App, on| {
-                app.logger.open_menu = on.then_some(open_which);
-            },
-        )
-        .build(cx)
-        .shrink(0.0),
-    );
-
     let shown = l.detail.as_ref().filter(|_| l.selected_id.is_some());
-    let body_el = match shown.map(|d| Arc::clone(&d.view)) {
-        Some(view)
-            if !(if is_request {
-                view.request.empty
-            } else {
-                view.response.empty
-            }) =>
-        {
-            let keys = detail::Keys {
-                well: format!("logger-{id_tag}-body"),
-                scroll: format!("logger-{id_tag}-scroll"),
-                list: format!("logger-{id_tag}-lines"),
-                row: format!("logger-{id_tag}-l"),
-                text: format!("logger-{id_tag}-t"),
-                memo: format!("logger-{id_tag}-m"),
-            };
-            let version = detail::version(l.detail_rev, mode, t);
-            let marks = crate::shell::find::marks(app, Pane::Logger, usize::from(!is_request));
-            detail::message(cx, keys, view, is_request, mode, version, marks)
+    let id = shown.map(|d| d.detail.record.id);
+    let half = |which: Which| {
+        let (words, model, get): (_, _, fn(&mut App) -> &mut ContextMenuModel) = match which {
+            Which::Request => ("Reading the request…", &l.request_menu, |s| {
+                &mut s.logger.request_menu
+            }),
+            Which::Response => ("Reading the response…", &l.response_menu, |s| {
+                &mut s.logger.response_menu
+            }),
+        };
+        let words = match (which, shown) {
+            (Which::Response, Some(_)) => "This exchange has no response.",
+            _ => words,
+        };
+        let half = match shown {
+            Some(d) => Half::read(&d.view, which, l.detail_rev, words),
+            None => Half::empty(words),
+        };
+        let half = match (l.selected_row(), shown) {
+            (Some(row), Some(d)) => half.status(history_detail::status_of(
+                row,
+                d.detail.request_body.len(),
+                which,
+            )),
+            _ => half,
         }
-        _ => detail::empty(
-            t,
-            &format!("logger-{id_tag}-empty"),
-            &format!("Select an exchange to inspect its {id_tag}."),
-        ),
-    };
-
-    let (model, get): (_, fn(&mut App) -> &mut ContextMenuModel) = if is_request {
-        (&l.request_menu, |app| &mut app.logger.request_menu)
-    } else {
-        (&l.response_menu, |app| &mut app.logger.response_menu)
-    };
-    let body_el = match shown.map(|d| d.detail.record.id) {
-        Some(id) => {
-            let items = if model.is_open() {
-                menu(app, cx, id)
-            } else {
-                Vec::new()
-            };
-            ContextMenu::new(format!("logger-{id_tag}-menu"), body_el)
-                .items(items)
-                .bind(model, get)
-                .build(cx)
+        .marks(crate::shell::find::marks(
+            app,
+            Pane::Logger,
+            usize::from(which == Which::Response),
+        ));
+        // The message's menu is built only while it is open.
+        match id.filter(|_| model.is_open()) {
+            Some(id) => half.menu(model, get, menu(app, cx, id)),
+            None if shown.is_some() => half.menu(model, get, Vec::new()),
+            None => half,
         }
-        None => body_el,
     };
-
-    col()
-        .key(format!("logger-{id_tag}"))
-        .w_full()
-        .h_full()
-        .child(head)
-        .child(body_el)
+    Pair::new("logger", &l.pair, |s| &mut s.logger.pair)
+        .width(width)
+        .hide(hide)
+        .request(half(Which::Request))
+        .response(half(Which::Response))
+        .build(cx)
 }
 
 // ---- Root view ---------------------------------------------------------------------------
@@ -1988,57 +1905,33 @@ pub fn subtabs(_app: &crate::App) -> Vec<super::SubTab> {
 pub fn select_section(_app: &mut crate::App, _index: usize) {}
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Logger);
-    let compact = app.pane_size(cx, Pane::Logger) == Size::Compact;
-
-    let detail_min = 4.0 * tk.row_h + tk.block;
     let l = &app.logger;
 
-    // The grid over the exchange, shared 46 to 54 until the divider is dragged; in a compact
-    // pane the request over the response in a scroll.
-    let body = if l.rows.is_empty() {
-        grid_region(app, cx, width).w_full().grow(1.0).h(0.0)
+    // The grid over the exchange, shared 46 to 54 until the divider is dragged. With no row
+    // chosen the grid has the whole body.
+    let traffic = || {
+        ui::part("logger-traffic")
+            .body([grid_region(app, cx, width).w_full().grow(1.0).h(0.0)])
+            .build(cx.theme())
+    };
+    let body = if l.rows.is_empty() || l.selected_id.is_none() {
+        traffic().w_full().grow(1.0).h(0.0)
     } else {
-        let split = ui::split(
+        ui::split(
             "logger-split",
             "Resize log and detail",
             &l.split_ratio,
             (width, app.below_toolbar(cx, Pane::Logger)),
         )
         .axis(ui::Axis::Vertical)
-        .bounds(0.2, 0.8);
-        let sides = ui::split(
-            "logger-sides",
-            "Resize request and response",
-            &l.side_ratio,
-            split.layout().second,
-        )
-        .bounds(0.25, 0.75);
-        let at = sides.layout();
-        let size_of = |w: f32| Size::of(if compact { width } else { w });
-        let req = detail_side(app, cx, true, size_of(at.first.0));
-        let res = detail_side(app, cx, false, size_of(at.second.0));
-        let exchange = if compact {
-            col()
-                .fade_scroll_y(cx, "logger-exchange-scroll", ui::Surface::Island)
-                .child(req.h(detail_min).shrink(0.0))
-                .child(ui::divider(t))
-                .child(res.h(detail_min).shrink(0.0))
-        } else {
-            sides.build(cx, req, res, |app| &mut app.logger.side_ratio)
-        };
-        split
-            .build(
-                cx,
-                grid_region(app, cx, width),
-                exchange.key("logger-exchange"),
-                |app| &mut app.logger.split_ratio,
-            )
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
+        .bounds(0.2, 0.8)
+        .build(cx, traffic(), pair(app, cx, width), |app| {
+            &mut app.logger.split_ratio
+        })
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
     };
 
     col()
@@ -2055,9 +1948,9 @@ pub(crate) fn find_text(app: &App, request: bool) -> Option<impl Fn() -> String 
     let l = &app.logger;
     let d = l.detail.as_ref().filter(|_| l.selected_id.is_some())?;
     let (side, mode) = if request {
-        (&d.view.request, l.request_mode)
+        (&d.view.request, l.pair.request)
     } else {
-        (&d.view.response, l.response_mode)
+        (&d.view.response, l.pair.response)
     };
     (!side.empty).then_some(move || side.find_text(mode))
 }
@@ -2065,6 +1958,8 @@ pub(crate) fn find_text(app: &App, request: bool) -> Option<impl Fn() -> String 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use penta_core::{TrafficRecord, TrafficScheme};
 

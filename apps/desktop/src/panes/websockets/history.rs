@@ -8,7 +8,7 @@ use std::sync::Arc;
 use penta_core::store::WsFrameAnnotation;
 use penta_core::{TrafficTool, WebSocketFrameRecord, WsConnectionRecord};
 use penta_proxy::{WsSecurityFinding, WsSecuritySeverity};
-use weft::kit::{CodeEditor, ContextMenu, ContextMenuModel, Dialog, MenuOption, Tone};
+use weft::kit::{CodeEditor, ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{Act, Align, ContextEvent, Cx, El, Role, col, el, list, row};
 
 use super::host::{WsFrameDetail, WsPayload};
@@ -433,8 +433,6 @@ pub fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
         return Vec::new();
     };
     let id = *id;
-    let t = cx.theme();
-    let tk = Tokens::of(t);
     let field = ui::field(cx, "websockets-note-input", "Note", text.clone())
         .placeholder("A note on this frame")
         .on_change(|s: &mut App, _, v| {
@@ -445,27 +443,13 @@ pub fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
         .on_submit(move |s: &mut App, _| save_note(s, id))
         .build(cx)
         .w_full();
-    let buttons = row()
-        .w_full()
-        .gap(tk.gap)
-        .child(el().grow(1.0))
-        .child(
-            ui::button(cx, "websockets-note-cancel", "Cancel", Kind::Ghost)
-                .on_press(|s: &mut App, _| s.websockets.history.note_edit = None)
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "websockets-note-save", "Save note", Kind::Primary)
-                .on_press(move |s: &mut App, _| save_note(s, id))
-                .build(cx),
-        );
-    Dialog::new("websockets-note-dialog", format!("Note on frame #{id}"))
-        .size(NOTE_W)
-        .close_label("Close the note")
-        .child(col().w_full().gap(tk.block).child(field).child(buttons))
+    ui::dialog("websockets-note-dialog", format!("Note on frame #{id}"))
+        .width(NOTE_W)
+        .field(field)
+        .focus("websockets-note-input:input")
+        .primary("Save note", move |s: &mut App, _| save_note(s, id))
         .on_dismiss(|s: &mut App, _| s.websockets.history.note_edit = None)
         .build(cx)
-        .into()
 }
 
 /// The note dialog's width.

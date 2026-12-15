@@ -5,6 +5,7 @@
 //! gives the theme for a density, and [`Tokens::of`] reads the density and the text scale back
 //! from it, so a component needs nothing but the theme.
 
+use serde::{Deserialize, Serialize};
 use weft::{Color, ColorExt, Density, Scheme, Spacing, TextSize, Theme};
 
 /// The spacing scale. Nothing is placed off it.
@@ -58,9 +59,56 @@ pub struct Radius {
     pub tag: f32,
 }
 
+/// How a window's parts (see [`super::part`]) are told apart: the Appearance › Parts setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Parts {
+    /// One canvas: a line between adjacent parts, a tinted title strip on each, and the
+    /// content of a part on a grey well with a small radius and a 1 px line.
+    #[default]
+    Lines,
+    /// Each part a filled, radiused surface with a gap round it and no line.
+    Surfaces,
+}
+
+impl Parts {
+    pub const ALL: [Parts; 2] = [Parts::Lines, Parts::Surfaces];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Parts::Lines => "Lines",
+            Parts::Surfaces => "Surfaces",
+        }
+    }
+
+    /// The look a theme was made for ([`Parts::mark`]).
+    pub fn of(t: &Theme) -> Parts {
+        if t.radii.pill > PILL {
+            Parts::Surfaces
+        } else {
+            Parts::Lines
+        }
+    }
+
+    /// Puts the look on `theme`, which carries it to every component through `cx.theme()`.
+    /// Nothing draws with the pill radius that the pill's last pixel could show, so the radius
+    /// is where the look rides: [`PILL`] for Lines, one more for Surfaces.
+    pub fn mark(self, theme: &mut Theme) {
+        theme.radii.pill = match self {
+            Parts::Lines => PILL,
+            Parts::Surfaces => PILL + 1.0,
+        };
+    }
+}
+
+/// A pill's radius: large enough that any box ends in a half circle.
+const PILL: f32 = 999.0;
+
 /// The metrics a pane lays out with, for the theme's density and text scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
+    /// How parts are told apart (Appearance › Parts).
+    pub parts: Parts,
     /// From an island's inside edge to every row's first thing, left and right.
     pub inset: f32,
     /// Between the controls of a row, and between the rows of a toolbar block.
@@ -133,6 +181,7 @@ impl Tokens {
         // that a UI font size above 13 px makes taller than the scale's 16.
         let chrome_grow = (step(LABEL).line - LABEL.1).max(0.0).ceil();
         Tokens {
+            parts: Parts::of(t),
             inset: t.spacing.s4,
             gap,
             block: t.spacing.s3,
@@ -171,14 +220,6 @@ pub mod color {
         }
     }
 
-    /// An island's 1 px edge when it does not have focus.
-    pub fn island_line(t: &Theme) -> Color {
-        match t.scheme {
-            Scheme::Dark => Color::new(1.0, 1.0, 1.0, 0.055),
-            Scheme::Light => Color::new(0.059, 0.09, 0.165, 0.12),
-        }
-    }
-
     /// The focused island's edge: the accent, 1 px.
     pub fn island_focus(t: &Theme) -> Color {
         t.colors.focus_ring
@@ -192,11 +233,39 @@ pub mod color {
         }
     }
 
-    /// The tinted well an editor or code sits in: no border, edge to edge in its region.
+    /// The grey a well (an editor, code, a field) is filled with. In Lines it is a tint on the
+    /// canvas; in Surfaces the canvas is a surface, so the well steps back toward the page.
     pub fn well(t: &Theme) -> Color {
+        match (Parts::of(t), t.scheme) {
+            (Parts::Lines, Scheme::Dark) => Color::new(1.0, 1.0, 1.0, 0.024),
+            (Parts::Lines, Scheme::Light) => Color::hex(0xF7F8FA),
+            (Parts::Surfaces, Scheme::Dark) => Color::hex(0x12151C),
+            (Parts::Surfaces, Scheme::Light) => Color::hex(0xFFFFFF),
+        }
+    }
+
+    /// The 1 px line round a well: a border token in Lines, none in Surfaces.
+    pub fn well_line(t: &Theme) -> Color {
+        match (Parts::of(t), t.scheme) {
+            (Parts::Surfaces, _) => Color::TRANSPARENT,
+            (Parts::Lines, Scheme::Dark) => Color::new(1.0, 1.0, 1.0, 0.09),
+            (Parts::Lines, Scheme::Light) => Color::new(0.059, 0.09, 0.165, 0.13),
+        }
+    }
+
+    /// A part's filled surface in Surfaces: a step off the island it sits in.
+    pub fn surface(t: &Theme) -> Color {
         match t.scheme {
-            Scheme::Dark => Color::new(1.0, 1.0, 1.0, 0.024),
-            Scheme::Light => Color::hex(0xF7F8FA),
+            Scheme::Dark => Color::hex(0x1B1F29),
+            Scheme::Light => Color::hex(0xF4F6F9),
+        }
+    }
+
+    /// A part's title strip: a tint over the canvas or the surface under it.
+    pub fn strip(t: &Theme) -> Color {
+        match t.scheme {
+            Scheme::Dark => Color::new(1.0, 1.0, 1.0, 0.045),
+            Scheme::Light => Color::new(0.059, 0.09, 0.165, 0.045),
         }
     }
 

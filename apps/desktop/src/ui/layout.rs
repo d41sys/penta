@@ -56,24 +56,30 @@ pub fn fonts() -> FontSystem {
 
 /// How wide one line of regular sans `words` of `size` px is, as Weft lays it out.
 pub fn text_w(size: f32, words: &str) -> f32 {
-    measure(words, "system-ui", size, false)
+    measure(words, "system-ui", size, false, super::tokens::REGULAR)
+}
+
+/// How wide one line of semibold sans `words` of `size` px is: what a segment keeps for its
+/// words so that choosing it (the words go bold) moves nothing.
+pub fn strong_w(size: f32, words: &str) -> f32 {
+    measure(words, "system-ui", size, false, super::tokens::SEMIBOLD)
 }
 
 /// How wide one line of mono `words` with tabular figures ([`super::text::data`]) is.
 pub fn data_w(size: f32, words: &str) -> f32 {
-    measure(words, "ui-monospace", size, true)
+    measure(words, "ui-monospace", size, true, super::tokens::REGULAR)
 }
 
-type MeasureKey = (String, bool, u32, bool);
+type MeasureKey = (String, bool, u32, bool, u16);
 const MEASURE_CACHE_CAP: usize = 4096;
 static MEASURE_CACHE: LazyLock<Mutex<HashMap<MeasureKey, f32>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn measure(words: &str, family: &str, size: f32, tabular: bool) -> f32 {
+fn measure(words: &str, family: &str, size: f32, tabular: bool, weight: u16) -> f32 {
     let clean = text::sanitize_display(words);
     let words = clean.as_str();
     let mono = family == "ui-monospace";
-    let key = (clean.clone(), mono, size.to_bits(), tabular);
+    let key = (clean.clone(), mono, size.to_bits(), tabular, weight);
     if let Ok(cache) = MEASURE_CACHE.lock()
         && let Some(&w) = cache.get(&key)
     {
@@ -82,7 +88,7 @@ fn measure(words: &str, family: &str, size: f32, tabular: bool) -> f32 {
     let style = TextStyle {
         families: Arc::new(vec![family.to_string()]),
         size,
-        weight: super::tokens::REGULAR,
+        weight,
         features: FontFeatures {
             tabular_nums: tabular,
             ..FontFeatures::NONE
@@ -327,39 +333,17 @@ impl Toolbar {
 /// The window's smallest size, which every pane lays out in.
 pub const MIN_WINDOW: (f32, f32) = (900.0, 600.0);
 
-/// The width a section header's title keeps beside its trailing controls in either half of a
-/// split at the smallest window.
-const SECTION_TITLE_ROOM: f32 = MIN_WINDOW.0 / 4.0;
-
-/// The header of a region (Request, Response, a list): `title` on the inset, `trailing` (view
-/// tabs, a count, a tool) at the end. No rule under it: the body under it is a well or a table
-/// whose head has its own.
+/// The title strip of a part (Request, Response, a list): `title` on the inset, `trailing` (view
+/// tabs, a count, a tool) at the end, on the strip's tint. No rule under it. Prefer
+/// [`super::part`], which builds the strip with its body; this is for a strip that goes to
+/// [`super::part::Part::bar`].
 pub fn section_header(
     cx: &Cx,
     key: &str,
     title: &str,
     trailing: impl IntoIterator<Item = El<App>>,
 ) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    col().key(key).shrink(0.0).child(
-        row()
-            .h(tk.control_h + 2.0 * space::XS)
-            .pad_xy(tk.inset, 0.0)
-            .gap(tk.gap)
-            .align(Align::Center)
-            .child({
-                let head = text::body_strong(t, title).role(Role::Heading).min_w(0.0);
-                // A title a narrow island can cut carries its whole words.
-                if text_w(tk.text.body.size, title) > SECTION_TITLE_ROOM {
-                    head.tooltip(title)
-                } else {
-                    head
-                }
-            })
-            .child(el().grow(1.0))
-            .children(trailing),
-    )
+    super::part::title_strip(cx.theme(), key, Some(title), None, None, trailing)
 }
 
 /// The line between regions: 1 px across its parent.
@@ -403,13 +387,13 @@ pub fn empty_state(
         )
 }
 
-/// A region: its section header (`title`, `trailing`), then `body` filling the rest.
+/// A region: a [`super::part`] with a title strip (`title`, `trailing`) over `body`.
 pub fn region(cx: &Cx, key: &str, title: &str, trailing: Vec<El<App>>, body: El<App>) -> El<App> {
-    col()
-        .key(key)
-        .min_w(0.0)
-        .child(section_header(cx, &format!("{key}-head"), title, trailing))
-        .child(body)
+    super::part::part(key)
+        .title(title)
+        .actions(trailing)
+        .body([body])
+        .build(cx.theme())
 }
 
 /// A detail strip under a table or over a viewer: the chosen row's words on the inset, in a

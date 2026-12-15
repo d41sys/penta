@@ -45,14 +45,24 @@ tick 100
 settle
 expect settings-title text = Advanced
 
-# The search finds a setting by name and opens its section; nothing found says so.
+# The search filters the rows of every section; the nav keeps the sections that match.
 focus settings-search:input
 type corn
 tick 100
 settle
-expect settings-hit-appearance-0 label = Corners
 expect settings-title text = Appearance
+expect settings-row-corners w > 100
+expect-missing settings-row-theme
+expect-missing settings-nav-general
 select-all
+type proxy
+tick 100
+settle
+expect settings-nav-proxy w > 100
+expect settings-nav-appearance w > 100
+expect-missing settings-nav-keyboard
+select-all
+type plaid
 type plaid
 tick 100
 settle
@@ -74,15 +84,17 @@ settle
 expect settings-terminal-shell-resolved w > 100
 expect settings-terminal-status text = Unsaved changes
 
-# The Keyboard filter.
-press settings-nav-keyboard
+# Shortcuts are found by the same search, by name or by keys.
+focus settings-search:input
+type palette
 tick 100
 settle
-focus settings-keyboard-filter:input
-type zzzz-no-such-shortcut
+expect settings-title text = Keyboard
+expect-missing settings-nav-terminal
+select-all
+key Backspace
 tick 100
 settle
-expect settings-keyboard-none w > 100
 
 # Appearance changes the window behind the popup.
 press settings-nav-appearance
@@ -103,11 +115,11 @@ expect settings-reset h = 32
 press settings-font-up
 tick 100
 settle
-expect settings-font-size text = 14 px
+expect settings-font-value text = 14 px
 press settings-font-default
 tick 100
 settle
-expect settings-font-size text = 13 px
+expect settings-font-value text = 13 px
 press settings-layout:1
 tick 100
 settle

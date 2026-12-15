@@ -42,9 +42,14 @@ pub enum Surface {
 impl Surface {
     /// The opaque colour of the surface: a fade of a translucent well would not hide anything.
     pub fn color(self, t: &Theme) -> Color {
+        // A pane's body is the island's canvas in Lines and a part's surface in Surfaces.
+        let canvas = match super::tokens::Parts::of(t) {
+            super::tokens::Parts::Lines => color::island(t),
+            super::tokens::Parts::Surfaces => color::surface(t),
+        };
         match self {
-            Surface::Island => color::island(t),
-            Surface::Well => over(color::well(t), color::island(t)),
+            Surface::Island => canvas,
+            Surface::Well => over(color::well(t), canvas),
             Surface::Raised => t.colors.raised,
             Surface::Page => t.colors.page,
         }
@@ -171,15 +176,20 @@ thread_local! {
 pub fn track(key: &str, st: &ScrollState) -> bool {
     let now = Drawn {
         edges: Edges::of(st),
-        viewport: (st.viewport.w, st.viewport.h),
+        // Whole pixels: a view whose width changes by a fraction (a count's digits arriving in
+        // a header beside it) is not resized, so it does not run the view again.
+        viewport: (st.viewport.w.round(), st.viewport.h.round()),
     };
     SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
         match seen.get_mut(key) {
             Some(was) if *was == now => false,
             Some(was) => {
+                // The fades are drawn from the viewport only where an edge has more beyond
+                // it: a view that shows everything it has, resized, draws the same.
+                let drawn_same = was.edges == now.edges && now.edges == Edges::default();
                 *was = now;
-                true
+                !drawn_same
             }
             None => {
                 seen.insert(key.to_string(), now);
@@ -223,7 +233,9 @@ fn faded<S: 'static>(view: El<S>, cx: &Cx, key: &str, on: Surface, axes: (bool, 
     let Some(seen) = drawn(key) else {
         return view;
     };
-    let ox = if axes.0 {
+    // The offset is asked only where a fade is to be drawn: a view with nothing beyond its
+    // edges is not run again for a width that changes.
+    let ox = if axes.0 && seen.edges != Edges::default() {
         cx.horizontal_viewport(key).map_or(0.0, |(x, _)| x)
     } else {
         0.0

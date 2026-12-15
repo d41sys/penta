@@ -16,18 +16,161 @@ expect-missing shell-theme
 expect-missing shell-held
 expect-missing shell-bell-dot
 expect-missing shell-island-history-close
-expect shell-footer h = 24
+expect shell-footer h = 22
 expect shell-footer-path w > 40
 expect shell-footer-proxy w > 40
 expect-missing shell-footer-branch
 
-# The avatar menu opens below the avatar: who, Settings, Keyboard shortcuts, About, Quit.
+# A context menu stays where it opened: hovering its items and submenus moves nothing.
+secondary-press-at 600 180
+tick 400
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:2
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:4
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:5
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:7
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:8
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:8:sub:0
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:8:sub:1
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:8:sub:2
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:8:sub:3
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:9
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:9:sub:0
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:9:sub:1
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+hover history-menu:menu:11
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 269
+expect history-menu:menu w < 270
+expect history-menu:menu h = 263
+key Escape
+tick 200
+settle
+
+
+# The window's buttons (where the window is asked to put them), the avatar, the workspace
+# button, the tab, + and the tools share one centre line, 20 px under the window's top.
+expect shell-lights y = 13
+expect shell-lights h = 14
+expect shell-avatar y = 6
+expect shell-avatar h = 28
+expect shell-workspace y = 6
+expect shell-workspace h = 28
+expect shell-tab-1 y = 6
+expect shell-tab-1 h = 28
+expect shell-add y = 6
+expect shell-add h = 28
+expect shell-find y = 6
+expect shell-find h = 28
+expect shell-settings y = 6
+expect shell-settings h = 28
+
+# The account panel opens below the avatar: who and that no account is linked, Sign in (not
+# available yet), Settings, Keyboard shortcuts, About, the device and the local user, the
+# workspace actions and Quit.
 press shell-avatar
 tick 100
 settle
 expect shell-avatar-head w > 200
+expect shell-avatar-signin w > 200
+expect shell-avatar-signin disabled = true
+expect shell-avatar-device w > 200
+expect shell-avatar-user w > 200
 expect shell-avatar-settings w > 200
 expect shell-avatar-keys w > 200
+expect shell-avatar-new-workspace w > 200
+expect shell-avatar-switch-workspace w > 200
 expect shell-avatar-quit w > 200
 press shell-avatar-about
 tick 100
@@ -38,18 +181,43 @@ tick 300
 settle
 expect-missing shell-about
 
-# The workspace panel: the current workspace, then Open folder and New workspace.
+# The workspace button opens the palette on its Workspaces category: the open workspace
+# marked, with its tab count, then Open folder and New workspace.
 press shell-workspace
 tick 100
 settle
-expect shell-workspace-current w > 200
-expect shell-workspace-open-folder w > 200
-press shell-workspace-new
+expect shell-palette:search w > 100
+expect shell-palette-row-workspace-current w > 200
+expect shell-palette-tabs-workspace-current text = 1 tab
+expect shell-palette-rename-workspace-current w > 0
+expect-missing shell-palette-remove-workspace-current
+expect shell-palette-row-open-folder w > 200
+press shell-palette-row-new-workspace
 tick 300
 settle
 expect shell-workspace-gate w > 500
 expect shell-gate-current w > 300
 expect shell-gate-create-submit disabled = true
+expect shell-gate-kind-local w > 20
+expect shell-gate-kind-remote tooltip = Remote (SSH)
+expect shell-gate-open-folder tooltip = Open folder
+
+# Remote and Cloud have no backend: each says so and shows nothing else.
+press shell-gate-kind-remote
+tick 100
+settle
+expect shell-gate-unavailable w > 100
+expect-missing shell-gate-create-submit
+expect-missing shell-gate-current
+press shell-gate-kind-cloud
+tick 100
+settle
+expect shell-gate-unavailable w > 100
+press shell-gate-kind-local
+tick 100
+settle
+expect-missing shell-gate-unavailable
+expect shell-gate-current w > 300
 
 # An error stands under the field it is about.
 focus shell-gate-path:input
@@ -68,17 +236,106 @@ tick 300
 settle
 expect-missing shell-workspace-gate
 
-# The + popover opens a pane in a new tab, 2 px after the last tab.
+# The + popover lists tools, not their sub-tabs: one Proxy, one Target, and none of
+# History, Intercept, WebSockets, Match and replace, Site Map, Scope or Issues.
 press shell-add
 tick 100
 settle
-expect shell-add:open-intercept label contains Intercept
+expect shell-add:open-proxy label contains Proxy
+expect shell-add:open-target label contains Target
+expect-missing shell-add:open-history
+expect-missing shell-add:open-intercept
+expect-missing shell-add:open-websockets
+expect-missing shell-add:open-match-replace
+expect-missing shell-add:open-sitemap
+expect-missing shell-add:open-scope
+expect-missing shell-add:open-issues
 expect-missing shell-add:open-settings
-press shell-add:open-intercept
+expect shell-add-menu max_y = 0
+key Escape
 tick 100
 settle
-expect shell-tab-2 label = Proxy
+
+# At 1280x800 the grid fits without scrolling and holds every tool once.
+size 1280 800
+settle
+press shell-add
+tick 100
+settle
+expect shell-add-menu max_y = 0
+expect shell-add:open-proxy w > 20
+expect shell-add:open-repeater w > 20
+expect shell-add:open-intruder w > 20
+expect shell-add:open-logger w > 20
+expect shell-add:open-organizer w > 20
+expect shell-add:open-target w > 20
+expect shell-add:open-decoder w > 20
+expect shell-add:open-comparer w > 20
+expect shell-add:open-sequencer w > 20
+expect shell-add:open-sessions w > 20
+expect shell-add:open-authz w > 20
+expect shell-add:open-collaborator w > 20
+expect shell-add:open-poc w > 20
+expect shell-add:open-scans w > 20
+expect shell-add:open-dashboard w > 20
+expect shell-add:open-findings w > 20
+expect shell-add:open-graph w > 20
+expect shell-add:open-workflows w > 20
+expect shell-add:open-protect w > 20
+expect shell-add:open-code-review w > 20
+expect shell-add:open-bench w > 20
+expect shell-add:open-dynamic-re w > 20
+expect shell-add:open-blue-crypto w > 20
+expect shell-add:open-privacy w > 20
+expect shell-add:open-policy-grc w > 20
+expect shell-add:open-reverse w > 20
+expect shell-add:open-agent w > 20
+expect shell-add:open-tools w > 20
+expect shell-add:open-extensions w > 20
+expect shell-add:open-notes w > 20
+expect shell-add:open-terminal w > 20
+key Escape
+tick 100
+settle
+size 1512 949
+settle
+
+# A group opens with the sub-tab last shown: Intercept chosen in Proxy, then Proxy from the
+# + menu goes back to it.
+press shell-island-proxy-tabs:0
+tick 100
+settle
 expect shell-island-intercept w > 100
+press shell-add
+tick 100
+settle
+press shell-add:open-decoder
+tick 100
+settle
+expect shell-tab-2 label = Decoder & JWT
+press shell-add
+tick 100
+settle
+press shell-add:open-proxy
+tick 100
+settle
+expect shell-tab-1 label = Proxy
+expect shell-island-intercept w > 100
+expect-missing shell-tab-3
+press shell-island-proxy-tabs:1
+tick 100
+settle
+expect shell-island-history w > 100
+
+# A pane opens in a new tab from the + popover.
+press shell-add
+tick 100
+settle
+press shell-add:open-repeater
+tick 100
+settle
+expect shell-tab-3 label = Repeater
+expect shell-island-repeater w > 100
 
 # Back to History, then Repeater split in beside it from the + popover: the tab shows the
 # focused pane's title.
@@ -91,7 +348,7 @@ settle
 press shell-add:right-repeater
 tick 100
 settle
-expect shell-tab-1 label = HTTP History
+expect shell-tab-1 label = Proxy
 expect shell-island-history w > 300
 expect shell-island-repeater w > 300
 
@@ -105,22 +362,22 @@ press-at 550 60
 move -1 -1
 tick 100
 settle
-expect shell-tab-1 label = HTTP History
+expect shell-tab-1 label = Proxy
 
-# Intercept split in below moves here and its tab closes.
+# Decoder split in below moves here and its tab closes.
 press shell-add
 tick 100
 settle
-press shell-add:down-intercept
+press shell-add:down-decoder
 tick 100
 settle
 expect-missing shell-tab-2
 expect shell-island-history h < 500
 expect shell-island-repeater h > 700
-press shell-island-intercept-close
+press shell-island-decoder-close
 tick 100
 settle
-expect-missing shell-island-intercept
+expect-missing shell-island-decoder
 snapshot shell-split-light
 
 # Divider drag moves the split ratio interactively (gutter sits at x=756 in 1512px window).
@@ -167,6 +424,14 @@ tick 100
 settle
 expect shell-palette-group-panes w > 0
 expect-missing shell-palette-group-settings
+expect shell-palette-group-panes-traffic w > 0
+expect-missing shell-palette-row-history
+# Rows are 40 px high and 2 px apart: the next row starts 42 px below the one before.
+expect shell-palette-row-proxy h = 40
+expect shell-palette-row-proxy y > 267
+expect shell-palette-row-proxy y < 269
+expect shell-palette-row-repeater y > 309
+expect shell-palette-row-repeater y < 311
 key Escape
 tick 300
 settle
@@ -191,16 +456,21 @@ press shell-bell
 tick 100
 settle
 expect shell-notes-0 w > 100
-expect shell-notes-unread text = 1
-press shell-notes-read
+expect shell-notes-group-hour w > 100
+expect shell-notes-0-unread w = 6
+expect shell-notes-unread text = 1 unread
+# A press on a notification reads it; Dismiss removes it.
+press shell-notes-0
 tick 100
 settle
+expect-missing shell-notes-0-unread
 expect-missing shell-notes-unread
 expect-missing shell-bell-dot
-press shell-notes-clear
+press shell-notes-0-dismiss
 tick 100
 settle
 expect shell-notes-empty w > 100
+expect-missing shell-notes-clear
 press shell-notes-close
 tick 100
 settle
@@ -219,6 +489,25 @@ press shell-toasts:2:close
 tick 300
 settle
 expect-missing shell-toasts:2
+
+# Mark all read keeps the notes; Clear all removes them and the empty state shows.
+press shell-bell
+tick 100
+settle
+expect shell-notes-unread w > 20
+press shell-notes-read
+tick 100
+settle
+expect-missing shell-notes-unread
+expect shell-notes-0 w > 100
+press shell-notes-clear
+tick 100
+settle
+expect shell-notes-empty w > 100
+expect-missing shell-notes-clear
+press shell-notes-close
+tick 100
+settle
 
 # The palette opens with Cmd+K on All; the arrows walk its categories while the query is empty.
 key k cmd
@@ -286,7 +575,7 @@ up 656 106
 move -1 -1
 tick 100
 settle
-expect shell-tab-1 label = Intercept
+expect shell-tab-1 label = Proxy
 expect intercept-rules-dialog w > 100
 key Escape
 tick 100
@@ -304,13 +593,13 @@ up 407 61
 move -1 -1
 tick 100
 settle
-expect shell-tab-1 label = Match and replace
+expect shell-tab-1 label = Proxy
 down 135 61
 up 135 61
 move -1 -1
 tick 100
 settle
-expect shell-tab-1 label = Intercept
+expect shell-tab-1 label = Proxy
 
 # Cmd+W closes the focused pane.
 press-at 1130 60

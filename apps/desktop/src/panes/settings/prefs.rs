@@ -13,12 +13,34 @@ const GENERAL_PREFS_KV: &str = "weft_general_prefs";
 /// Read by `host::unapplied_settings`: while enabled, this app refuses to start the proxy.
 const ASSESSMENT_IDENTITY_KV: &str = "assessment_identity_json";
 
+/// The fewest and most rows of scrollback a terminal can be set to keep.
+pub(super) const SCROLLBACK_RANGE: (usize, usize) = (200, 50_000);
+
 /// What a new terminal starts with.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct TerminalPrefs {
     /// The command line a new shell runs; empty runs the login shell.
     pub shell: String,
+    /// Rows of scrollback a new terminal keeps.
+    pub scrollback: usize,
+}
+
+impl Default for TerminalPrefs {
+    fn default() -> TerminalPrefs {
+        TerminalPrefs {
+            shell: String::new(),
+            scrollback: crate::panes::terminal::SCROLLBACK_ROWS,
+        }
+    }
+}
+
+impl TerminalPrefs {
+    /// The scrollback, within what a terminal can keep.
+    pub fn scrollback_rows(&self) -> usize {
+        self.scrollback
+            .clamp(SCROLLBACK_RANGE.0, SCROLLBACK_RANGE.1)
+    }
 }
 
 /// Validate a shell command line via `penta_pty::resolve_shell_setting`.
@@ -36,8 +58,10 @@ pub(super) fn validate_shell_setting(line: &str) -> Result<Option<String>, Strin
 pub(super) fn load_terminal_prefs(store: &WorkspaceStore) -> Result<TerminalPrefs, String> {
     let raw: serde_json::Value = load_kv_json(store, TERMINAL_PREFS_KV)?;
     if raw.get("shell").is_some() {
-        return serde_json::from_value(raw)
-            .map_err(|e| format!("{TERMINAL_PREFS_KV} is unreadable: {e}"));
+        let mut prefs: TerminalPrefs = serde_json::from_value(raw)
+            .map_err(|e| format!("{TERMINAL_PREFS_KV} is unreadable: {e}"))?;
+        prefs.scrollback = prefs.scrollback_rows();
+        return Ok(prefs);
     }
     let general: serde_json::Value = load_kv_json(store, GENERAL_PREFS_KV)?;
     Ok(TerminalPrefs {
@@ -46,6 +70,7 @@ pub(super) fn load_terminal_prefs(store: &WorkspaceStore) -> Result<TerminalPref
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
+        ..TerminalPrefs::default()
     })
 }
 

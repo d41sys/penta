@@ -47,6 +47,7 @@ macro_rules! scripts {
 
 scripts!(
     shell,
+    shell_menu,
     wave1,
     wave2,
     wave3,
@@ -101,7 +102,50 @@ fn a_picture_of_history_in_each_appearance() {
 }
 
 /// Scripts whose test sets up more than [`seed`] does.
-const TESTED_WITH_SETUP: &[&str] = &["repeater", "scope", "intercept", "history"];
+const TESTED_WITH_SETUP: &[&str] = &[
+    "repeater",
+    "scope",
+    "intercept",
+    "history",
+    "shell_tabs_a",
+    "shell_tabs_b",
+    "workspaces",
+];
+
+/// The tab strip is saved: `shell_tabs_a` drags tabs about, then `shell_tabs_b` opens the same
+/// workspace again and finds the order, group and active tab it left.
+#[test]
+fn shell_tab_order_persists() {
+    let folder = seed("shell_tabs");
+    run_over(&folder, "shell_tabs_a");
+    run_over(&folder, "shell_tabs_b");
+}
+
+/// The switcher: `workspaces` starts in a workspace with 6 exchanges and opens another, with 48,
+/// whose folder the script cannot name, so the test writes it into a copy.
+#[test]
+fn workspaces() {
+    let first = seed("workspaces");
+    let second = seed_history("workspaces_second");
+    let script = std::fs::read_to_string("scripts/workspaces.weft").unwrap();
+    let path = second.canonicalize().unwrap();
+    let copy = first.join("workspaces.weft");
+    std::fs::write(
+        &copy,
+        script.replace("{second}", &path.display().to_string()),
+    )
+    .unwrap();
+    let out = app(&first)
+        .args(["--script", &copy.display().to_string()])
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "scripts/workspaces.weft failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// History over [`seed_history`].
 #[test]
 fn history() {

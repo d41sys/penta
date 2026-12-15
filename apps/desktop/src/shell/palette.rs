@@ -6,14 +6,18 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use weft::kit::Tone;
 use weft::motion::{Motion, Transition};
 use weft::{
     Act, Align, Builtin, Cross, Cx, El, Icon, KeyEvent, Placement, Rect, Role, Shortcuts, Side,
     col, el, icon, overlay, row, text_field,
 };
 
+use super::launcher::{self, Category, Tool};
+use super::workspace::{WorkspaceKind, saved_tab_count};
 use super::{Axis, Dir, icons};
 use crate::App;
+use crate::backend::workspace_catalog::RecentWorkspace;
 use crate::panes::settings::{self, Section};
 use crate::panes::{Pane, intercept};
 use crate::ui::{self, FadeScroll, Tokens, space, text};
@@ -84,6 +88,9 @@ impl Scope {
 #[derive(Clone, Debug, PartialEq)]
 enum Run {
     Pane(Pane),
+    Tool(Tool),
+    /// A row that is already what is open: it only closes the palette.
+    Stay,
     Split(Axis, Pane),
     Move(Dir),
     ClosePane,
@@ -100,6 +107,14 @@ enum Run {
     Section(Section),
 }
 
+/// What a workspace row knows besides its words.
+#[derive(Clone, Debug, PartialEq)]
+struct Work {
+    path: PathBuf,
+    current: bool,
+    tabs: Option<usize>,
+}
+
 /// One row of the palette.
 struct Entry {
     id: String,
@@ -108,7 +123,10 @@ struct Entry {
     glyph: Icon,
     keys: Option<String>,
     scope: Scope,
-    keywords: &'static [&'static str],
+    /// The heading a tool stands under in the Panes list.
+    category: Option<Category>,
+    keywords: Vec<&'static str>,
+    workspace: Option<Work>,
     run: Run,
 }
 
@@ -127,9 +145,21 @@ impl Entry {
             glyph,
             keys: None,
             scope,
-            keywords: &[],
+            category: None,
+            keywords: Vec::new(),
+            workspace: None,
             run,
         }
+    }
+
+    fn category(mut self, category: Category) -> Entry {
+        self.category = Some(category);
+        self
+    }
+
+    fn workspace(mut self, work: Work) -> Entry {
+        self.workspace = Some(work);
+        self
     }
 
     fn keys(mut self, keys: Option<String>) -> Entry {
@@ -142,8 +172,8 @@ impl Entry {
         self
     }
 
-    fn keywords(mut self, words: &'static [&'static str]) -> Entry {
-        self.keywords = words;
+    fn keywords(mut self, words: impl Into<Vec<&'static str>>) -> Entry {
+        self.keywords = words.into();
         self
     }
 
@@ -179,14 +209,38 @@ thread_local! {
 /// empty palette is not a wall of them.
 fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
     let mut out = Vec::new();
-    for p in Pane::ALL {
-        let mut e = Entry::new(Scope::Panes, p.id(), p.title(), p.icon(), Run::Pane(p))
-            .keys(keys_of(&format!("shell-pane-{}", p.id())))
-            .keywords(pane_keywords(p));
-        if let Some(g) = p.group() {
-            e = e.meta(g.title());
+    for (category, tools) in launcher::catalog() {
+        for tool in tools {
+            let keys = match tool {
+                Tool::Pane(p) => keys_of(&format!("shell-pane-{}", p.id())),
+                Tool::Group(_) => None,
+            };
+            out.push(
+                Entry::new(
+                    Scope::Panes,
+                    tool.id(),
+                    tool.title(),
+                    tool.icon(),
+                    Run::Tool(tool),
+                )
+                .category(category)
+                .keys(keys)
+                .keywords(tool.keywords()),
+            );
         }
-        out.push(e);
+    }
+    // A search also reaches a merged tool's sub-tabs, which the list itself folds away.
+    if query {
+        for p in Pane::ALL {
+            if let Some(g) = p.group() {
+                out.push(
+                    Entry::new(Scope::Panes, p.id(), p.title(), p.icon(), Run::Pane(p))
+                        .keys(keys_of(&format!("shell-pane-{}", p.id())))
+                        .keywords(pane_keywords(p))
+                        .meta(g.title()),
+                );
+            }
+        }
     }
     out.push(
         Entry::new(
@@ -233,7 +287,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Builtin::Contrast.icon(),
             Run::Theme,
         )
-        .keywords(&["theme", "dark", "light", "appearance"]),
+        .keywords(["theme", "dark", "light", "appearance"]),
     );
     if query {
         for p in Pane::ALL {
@@ -268,7 +322,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Run::Proxy,
         ),
     };
-    out.push(proxy.keywords(&["listener", "mitm"]));
+    out.push(proxy.keywords(["listener", "mitm"]));
     out.push(
         Entry::new(
             Scope::Proxy,
@@ -277,7 +331,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             icons::global(),
             Run::Browser,
         )
-        .keywords(&["chrome", "testing"]),
+        .keywords(["chrome", "testing"]),
     );
     out.push(
         Entry::new(
@@ -287,7 +341,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             icons::copy(),
             Run::CopyCa,
         )
-        .keywords(&["pem", "certificate", "trust"]),
+        .keywords(["pem", "certificate", "trust"]),
     );
     out.push(
         Entry::new(
@@ -297,22 +351,57 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             icons::folder_2(),
             Run::RevealCa,
         )
-        .keywords(&["certificate"]),
+        .keywords(["certificate"]),
     );
-    let current = app.host.as_ref().map(|h| h.folder.as_path());
+    let tabs_of = |path: &std::path::Path| {
+        app.shell
+            .chrome
+            .tab_counts
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, n)| *n)
+    };
+    if let Some(h) = &app.host {
+        let name = recent_of(app, &h.folder).map_or(h.name(), |e| e.title());
+        out.push(
+            Entry::new(
+                Scope::Workspaces,
+                "workspace-current",
+                name,
+                WorkspaceKind::Local.icon(),
+                Run::Stay,
+            )
+            .meta(super::footer::shown_path(app, &h.folder))
+            .workspace(Work {
+                path: recent_of(app, &h.folder)
+                    .map_or_else(|| h.folder.clone(), |e| e.path.clone()),
+                current: true,
+                tabs: Some(app.shell.tabs.len()),
+            }),
+        );
+    }
     for (i, w) in app.shell.workspace_recent.iter().enumerate() {
-        if current.is_some_and(|c| c == w.path.as_path()) {
+        if app
+            .host
+            .as_ref()
+            .is_some_and(|h| same_folder(&h.folder, &w.path))
+        {
             continue;
         }
         out.push(
             Entry::new(
                 Scope::Workspaces,
                 format!("workspace-{i}"),
-                w.name.as_str(),
-                Builtin::Layers.icon(),
+                w.title(),
+                WorkspaceKind::Local.icon(),
                 Run::Workspace(w.path.clone()),
             )
-            .meta(super::footer::shown_path(app, &w.path)),
+            .meta(super::footer::shown_path(app, &w.path))
+            .workspace(Work {
+                path: w.path.clone(),
+                current: false,
+                tabs: tabs_of(&w.path),
+            }),
         );
     }
     out.push(Entry::new(
@@ -338,7 +427,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Run::Settings,
         )
         .keys(keys_of("shell-settings"))
-        .keywords(&["preferences"]),
+        .keywords(["preferences"]),
     );
     for s in Section::ALL {
         out.push(
@@ -367,11 +456,50 @@ fn visible(app: &App, cx: &Cx, scope: Scope, query: &str) -> Vec<Entry> {
     rows.into_iter().map(|(_, e)| e).collect()
 }
 
+/// Whether two paths name one folder.
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || a.canonicalize()
+            .ok()
+            .zip(b.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
+/// The listed workspace at `folder`.
+pub(super) fn recent_of<'a>(app: &'a App, folder: &std::path::Path) -> Option<&'a RecentWorkspace> {
+    app.shell
+        .workspace_recent
+        .iter()
+        .find(|e| same_folder(&e.path, folder))
+}
+
 impl App {
     /// Open the palette on All.
     pub fn open_palette(&mut self) {
         self.shell.chrome.scope = Scope::All;
+        self.read_tab_counts();
         self.palette.open();
+    }
+
+    /// Open the palette on its Workspaces category: the header's workspace button, the
+    /// account menu and ⇧⌘O.
+    pub fn open_workspaces(&mut self) {
+        self.shell.chrome.scope = Scope::Workspaces;
+        self.read_tab_counts();
+        self.palette.open();
+    }
+
+    /// How many tabs each listed workspace but the open one has saved, read from its own store.
+    fn read_tab_counts(&mut self) {
+        self.shell.chrome.workspace_rename = None;
+        let open = self.host.as_ref().map(|h| h.folder.clone());
+        self.shell.chrome.tab_counts = self
+            .shell
+            .workspace_recent
+            .iter()
+            .filter(|e| !open.as_ref().is_some_and(|o| same_folder(o, &e.path)))
+            .filter_map(|e| Some((e.path.clone(), saved_tab_count(&e.path)?)))
+            .collect();
     }
 
     fn palette_scope(&mut self, scope: Scope) {
@@ -384,6 +512,11 @@ impl App {
         self.palette.close();
         match run {
             Run::Pane(p) => self.open_pane(act, p),
+            Run::Tool(tool) => {
+                let pane = tool.pane(&self.shell.chrome.last_member);
+                self.open_pane(act, pane);
+            }
+            Run::Stay => {}
             Run::Split(axis, p) => self.split(act, axis, p),
             Run::Move(dir) => self.move_focused_pane(act, dir),
             Run::ClosePane => {
@@ -411,7 +544,7 @@ impl App {
     }
 }
 
-fn pane_keywords(p: Pane) -> &'static [&'static str] {
+pub(super) fn pane_keywords(p: Pane) -> &'static [&'static str] {
     match p {
         Pane::History => &["traffic", "http", "requests", "httpql"],
         Pane::Intercept => &["proxy", "mitm", "breakpoints"],
@@ -523,6 +656,8 @@ fn scope_chip(cx: &Cx, scope: Scope, on: bool) -> El<App> {
 #[derive(Clone, Copy)]
 enum Item {
     Heading(Scope),
+    /// A category's heading in the Panes list.
+    Category(Category),
     /// The entry at this place of the shown entries.
     Row(usize),
 }
@@ -532,6 +667,8 @@ const ITEMS: &str = "shell-palette-items";
 
 /// The height of a category's heading.
 const HEAD_H: f32 = 32.0;
+/// The height of a category's heading in the Panes list.
+const CATEGORY_H: f32 = 28.0;
 
 /// How far past the list's edge rows are built, in px.
 const OVERSCAN_PX: f32 = 80.0;
@@ -551,7 +688,113 @@ fn heading(cx: &Cx, scope: Scope) -> El<App> {
         .child(text::caption(cx.theme(), scope.label()))
 }
 
-fn entry_row(cx: &Cx, e: &Entry, selected: bool, run: Handler) -> El<App> {
+/// A category's heading in the Panes list: quieter than a scope's.
+fn category_heading(cx: &Cx, category: Category) -> El<App> {
+    row()
+        .key(format!("shell-palette-group-panes-{}", category.id()))
+        .w_full()
+        .h(CATEGORY_H)
+        .align(Align::End)
+        .pad_edges(weft::Edges {
+            top: 0.0,
+            right: space::SM,
+            bottom: space::XS,
+            left: space::SM,
+        })
+        .child(text::caption(cx.theme(), category.label()).color(cx.theme().colors.text_muted))
+}
+
+/// The words of a workspace's tab count.
+fn tab_count(n: usize) -> String {
+    if n == 1 {
+        "1 tab".to_string()
+    } else {
+        format!("{n} tabs")
+    }
+}
+
+/// The tail of a workspace row: its tab count, the mark of the open one, and Rename and
+/// Remove while the row is reached.
+fn workspace_tail(cx: &Cx, e: &Entry, work: &Work) -> Vec<El<App>> {
+    let t = cx.theme();
+    let mut out = Vec::new();
+    if let Some(n) = work.tabs {
+        out.push(
+            text::caption(t, tab_count(n))
+                .key(format!("shell-palette-tabs-{}", e.id))
+                .shrink(0.0),
+        );
+    }
+    if work.current {
+        out.push(ui::tag(cx, "Current", Tone::Accent));
+    }
+    let (path, title) = (work.path.clone(), e.title.clone());
+    out.push(
+        ui::chrome_button(
+            &format!("shell-palette-rename-{}", e.id),
+            &format!("Rename {}", e.title),
+            Builtin::Pencil.icon(),
+        )
+        .on_press(move |s: &mut App, a| {
+            s.shell.chrome.workspace_rename = Some((path.clone(), title.clone()));
+            a.focus("shell-palette-rename");
+        })
+        .build(cx)
+        .show_on_hover(),
+    );
+    if !work.current {
+        let path = work.path.clone();
+        out.push(
+            ui::chrome_button(
+                &format!("shell-palette-remove-{}", e.id),
+                &format!("Remove {} from the list; its folder stays", e.title),
+                icons::close(),
+            )
+            .on_press(move |s: &mut App, _| s.forget_recent_workspace(&path))
+            .build(cx)
+            .show_on_hover(),
+        );
+    }
+    out
+}
+
+/// The field a workspace's title becomes while it is renamed: Enter keeps the name, Escape
+/// leaves it, an empty name takes the workspace's own back.
+fn rename_field(cx: &Cx, work: &Work, draft: &str) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let path = work.path.clone();
+    text_field("shell-palette-rename")
+        .label("Workspace name")
+        .value(draft)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(tk.control_h)
+        .font_size(tk.text.body.size)
+        .color(t.colors.text_strong)
+        .on_change(|s: &mut App, _, v: &str| {
+            if let Some((_, d)) = s.shell.chrome.workspace_rename.as_mut() {
+                *d = v.to_string();
+            }
+        })
+        .on_key_with(move |s: &mut App, a, ev: &KeyEvent| match ev.key.as_str() {
+            "Enter" => {
+                if let Some((_, name)) = s.shell.chrome.workspace_rename.take() {
+                    s.rename_workspace(&path, &name);
+                }
+                a.focus("shell-palette:search");
+                true
+            }
+            "Escape" => {
+                s.shell.chrome.workspace_rename = None;
+                a.focus("shell-palette:search");
+                true
+            }
+            _ => false,
+        })
+}
+
+fn entry_row(cx: &Cx, e: &Entry, selected: bool, renaming: Option<&str>, run: Handler) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let mut r = row()
@@ -586,7 +829,10 @@ fn entry_row(cx: &Cx, e: &Entry, selected: bool, run: Handler) -> El<App> {
                         .el(),
                 ),
         )
-        .child(
+        .animate(Motion::ease(t.motion.fast));
+    r = match (&e.workspace, renaming) {
+        (Some(work), Some(draft)) => r.child(rename_field(cx, work, draft)),
+        _ => r.child(
             text::body(t, e.title.as_str())
                 .color(if selected {
                     t.colors.text_strong
@@ -597,7 +843,8 @@ fn entry_row(cx: &Cx, e: &Entry, selected: bool, run: Handler) -> El<App> {
                 .shrink(0.0)
                 .max_w(PANEL_W / 2.0)
                 .tooltip(e.title.as_str()),
-        );
+        ),
+    };
     if let Some(meta) = &e.meta {
         r = r.child(
             text::caption(t, meta.as_str())
@@ -608,6 +855,9 @@ fn entry_row(cx: &Cx, e: &Entry, selected: bool, run: Handler) -> El<App> {
         );
     }
     r = r.child(el().grow(1.0));
+    if let Some(work) = &e.workspace {
+        r = r.children(workspace_tail(cx, e, work));
+    }
     if let Some(keys) = &e.keys {
         r = r.child(chips(cx, keys));
     }
@@ -655,10 +905,19 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
     let mut items: Vec<Item> = Vec::with_capacity(count + Scope::ALL.len());
     let mut place: Vec<usize> = Vec::with_capacity(count);
     let mut under = None;
+    let mut sorted = None;
     for (i, e) in rows.iter().enumerate() {
         if under != Some(e.scope) {
             under = Some(e.scope);
+            sorted = None;
             items.push(Item::Heading(e.scope));
+        }
+        // With no query the Panes list stands in its categories; a search ranks across them.
+        if query.is_empty() && e.scope == Scope::Panes && e.category != sorted {
+            sorted = e.category;
+            if let Some(c) = sorted {
+                items.push(Item::Category(c));
+            }
         }
         place.push(items.len());
         items.push(Item::Row(i));
@@ -774,16 +1033,30 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
                 items.len(),
                 move |i| match row_items[i] {
                     Item::Heading(s) => format!("shell-palette-group-{}", s.id()),
+                    Item::Category(c) => format!("shell-palette-group-panes-{}", c.id()),
                     Item::Row(r) => format!("shell-palette-row-{}", row_rows[r].id),
                 },
-                move |_: &App, cx: &Cx, i| match items[i] {
+                move |app: &App, cx: &Cx, i| match items[i] {
                     Item::Heading(s) => heading(cx, s),
-                    Item::Row(r) => entry_row(cx, &rows[r], r == active, runs[r].clone()),
+                    Item::Category(c) => category_heading(cx, c),
+                    Item::Row(r) => {
+                        let e = &rows[r];
+                        let renaming = app
+                            .shell
+                            .chrome
+                            .workspace_rename
+                            .as_ref()
+                            .filter(|(p, _)| e.workspace.as_ref().is_some_and(|w| &w.path == p))
+                            .map(|(_, draft)| draft.as_str());
+                        entry_row(cx, e, r == active, renaming, runs[r].clone())
+                    }
                 },
             )
+            .gap(space::XXS)
             .overscan(OVERSCAN_PX)
             .estimate(move |i| match estimate_items[i] {
                 Item::Heading(_) => HEAD_H,
+                Item::Category(_) => CATEGORY_H,
                 Item::Row(_) => ROW_H,
             }),
         );
@@ -894,7 +1167,7 @@ fn bindings() -> Vec<(&'static str, String, &'static str, Action)> {
             Box::new(move |s: &mut App, a: &mut Act| s.move_focused_pane(a, dir)),
         ));
     }
-    let fixed: [(&'static str, &'static str, &'static str, Action); 8] = [
+    let fixed: [(&'static str, &'static str, &'static str, Action); 9] = [
         (
             "mod+,",
             "shell-settings",
@@ -920,6 +1193,16 @@ fn bindings() -> Vec<(&'static str, String, &'static str, Action)> {
             Box::new(|s: &mut App, _: &mut Act| {
                 if !s.palette.is_open() {
                     s.open_palette();
+                }
+            }),
+        ),
+        (
+            "mod+shift+o",
+            "shell-workspaces",
+            "Switch workspace",
+            Box::new(|s: &mut App, _: &mut Act| {
+                if !s.palette.is_open() || s.shell.chrome.scope != Scope::Workspaces {
+                    s.open_workspaces();
                 }
             }),
         ),
@@ -982,8 +1265,9 @@ pub fn shortcuts() -> Shortcuts<App> {
 
 /// The shortcuts that still work while a dialog covers the panes: the ones that open a popup
 /// or leave the app. The rest act on panes the person cannot see.
-const OVER_DIALOGS: [&str; 4] = [
+const OVER_DIALOGS: [&str; 5] = [
     "shell-settings",
+    "shell-workspaces",
     "shell-palette",
     "shell-palette-slash",
     "shell-quit",
@@ -1031,6 +1315,7 @@ mod tests {
         assert_eq!(keys("Settings").as_deref(), Some("⌘,"));
         assert_eq!(keys("Find and replace").as_deref(), Some("⌘F"));
         assert_eq!(keys("Command palette").as_deref(), Some("⌘K"));
+        assert_eq!(keys("Switch workspace").as_deref(), Some("⇧⌘O"));
         assert_eq!(keys("HTTP History").as_deref(), Some("⌘1"));
         assert_eq!(table.len(), bindings().len());
     }

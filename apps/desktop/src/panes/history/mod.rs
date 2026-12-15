@@ -24,7 +24,6 @@ use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Cx, El, col};
 
 pub use actions::apply_expression;
-use detail::Mode;
 pub use filter::expression_error;
 use filter::{FilterPreset, HistoryFilter, SavedExpression};
 use grid::{GridRow, Rows};
@@ -32,7 +31,7 @@ pub use host::HistoryDetail;
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll};
+use crate::ui;
 
 /// Rows fetched per page, and the first page.
 pub const PAGE: usize = 200;
@@ -71,8 +70,6 @@ pub struct NoteEdit {
 pub enum Open {
     Expressions,
     Presets,
-    RequestMode,
-    ResponseMode,
 }
 
 pub struct State {
@@ -96,8 +93,8 @@ pub struct State {
     detail_wanted: Option<i64>,
     /// Bumped by each move of the selection by key; a wait that ends behind it reads nothing.
     detail_settle: u64,
-    request_mode: Mode,
-    response_mode: Mode,
+    /// The request's and response's views, wrap and Inspectors.
+    pub pair: crate::panes::editor::pair::State,
     pub menu: ContextMenuModel,
     /// The row a context menu was opened on.
     pub menu_row: Option<i64>,
@@ -115,9 +112,8 @@ pub struct State {
     /// The request's and the response's message menus.
     pub request_menu: ContextMenuModel,
     pub response_menu: ContextMenuModel,
-    /// The grid's share of the body's height, and the request's of the detail's width.
+    /// The grid's share of the body's height while an exchange is shown.
     split_ratio: ui::SplitState,
-    side_ratio: ui::SplitState,
     purge_host: String,
     confirm_purge_all: bool,
     /// The exchanges a Delete of more than one waits on confirmation for.
@@ -154,8 +150,7 @@ impl Default for State {
             detail_loading: None,
             detail_wanted: None,
             detail_settle: 0,
-            request_mode: Mode::Pretty,
-            response_mode: Mode::Pretty,
+            pair: crate::panes::editor::pair::State::default(),
             menu: ContextMenuModel::new(),
             menu_row: None,
             note_edit: None,
@@ -170,7 +165,6 @@ impl Default for State {
             request_menu: ContextMenuModel::new(),
             response_menu: ContextMenuModel::new(),
             split_ratio: ui::SplitState::new(0.44),
-            side_ratio: ui::SplitState::new(0.5),
             purge_host: String::new(),
             confirm_purge_all: false,
             confirm_delete: Vec::new(),
@@ -686,17 +680,12 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = ui::Tokens::of(t);
     let h = &app.history;
     let width = app.pane_width(cx, Pane::History);
-    let compact = app.pane_size(cx, Pane::History) == ui::Size::Compact;
-    // The grid over the exchange, shared 44 to 56 (React's `wb-split-v`) until the divider is
-    // dragged; in a compact pane the request over the response in a scroll, each as high as
-    // the least the detail gets.
-    let detail_min = 4.0 * tk.row_h + tk.block;
+    // The grid takes the whole body until a row is chosen. Then the exchange shows under it, the
+    // grid's share 44 to 56 (React's `wb-split-v`) until the divider is dragged.
     // Without rows the grid's place (loading, error, empty) takes the whole body.
-    let body = if h.rows.is_empty() {
+    let body = if h.rows.is_empty() || h.selected().is_none() {
         grid::region(app, cx).w_full().grow(1.0).h(0.0)
     } else {
         let split = ui::split(
@@ -707,31 +696,13 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         )
         .axis(ui::Axis::Vertical)
         .bounds(0.2, 0.8);
-        let sides = ui::split(
-            "history-sides",
-            "Resize request and response",
-            &h.side_ratio,
-            split.layout().second,
-        )
-        .bounds(0.25, 0.75);
-        let l = sides.layout();
-        let size_of = |w: f32| ui::Size::of(if compact { width } else { w });
-        let request = detail::side(app, cx, true, size_of(l.first.0));
-        let response = detail::side(app, cx, false, size_of(l.second.0));
-        let exchange = if compact {
-            col()
-                .fade_scroll_y(cx, "history-exchange", ui::Surface::Island)
-                .child(request.h(detail_min).shrink(0.0))
-                .child(ui::divider(t))
-                .child(response.h(detail_min).shrink(0.0))
-        } else {
-            sides.build(cx, request, response, |s| &mut s.history.side_ratio)
-        };
         split
             .build(
                 cx,
-                grid::region(app, cx),
-                exchange.key("history-exchange"),
+                ui::part("history-traffic")
+                    .body([grid::region(app, cx).w_full().grow(1.0).h(0.0)])
+                    .build(cx.theme()),
+                detail::pair(app, cx, width),
                 |s| &mut s.history.split_ratio,
             )
             .w_full()

@@ -3,7 +3,8 @@
 //! create a new workspace. An error stands under the field it is about.
 
 use weft::kit::{Dialog, Tone};
-use weft::{Align, Builtin, Cx, El, OpenOptions, col, el, icon, row};
+use weft::motion::{Motion, Transition};
+use weft::{Align, Builtin, Cx, El, Icon, OpenOptions, col, el, icon, row};
 
 use super::footer::fit_middle;
 use super::{icons, now_ms, topbar::ago};
@@ -16,6 +17,73 @@ const DIALOG_W: f32 = 640.0;
 const LIST_MAX_H: f32 = 264.0;
 /// The name field's width in the create row.
 const NAME_W: f32 = 168.0;
+
+/// Where a workspace lives. Only a folder on this computer opens today.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceKind {
+    #[default]
+    Local,
+    Remote,
+    Cloud,
+}
+
+impl WorkspaceKind {
+    const ALL: [WorkspaceKind; 3] = [
+        WorkspaceKind::Local,
+        WorkspaceKind::Remote,
+        WorkspaceKind::Cloud,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            WorkspaceKind::Local => "local",
+            WorkspaceKind::Remote => "remote",
+            WorkspaceKind::Cloud => "cloud",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            WorkspaceKind::Local => "Local",
+            WorkspaceKind::Remote => "Remote (SSH)",
+            WorkspaceKind::Cloud => "Cloud",
+        }
+    }
+
+    /// The icon of the kind's button, and of a workspace of that kind in a list.
+    pub fn icon(self) -> Icon {
+        match self {
+            WorkspaceKind::Local => Builtin::Monitor.icon(),
+            WorkspaceKind::Remote => Builtin::SquareTerminal.icon(),
+            WorkspaceKind::Cloud => Builtin::Cloud.icon(),
+        }
+    }
+
+    /// What the dialog says in place of the list for a kind that has no backend.
+    fn unavailable(self) -> Option<&'static str> {
+        match self {
+            WorkspaceKind::Local => None,
+            WorkspaceKind::Remote => Some("Remote workspaces over SSH are not available yet."),
+            WorkspaceKind::Cloud => Some("Cloud workspaces are not available yet."),
+        }
+    }
+}
+
+/// How many tabs the workspace at `folder` saved, read from its own store; `None` when it has
+/// no store yet or saved none.
+pub(super) fn saved_tab_count(folder: &std::path::Path) -> Option<usize> {
+    let data = [
+        folder.join(".penta").join("workspace"),
+        folder.to_path_buf(),
+    ]
+    .into_iter()
+    .find(|d| penta_core::WorkspaceLayout::from_root(d).db_file.is_file())?;
+    let layout = penta_core::WorkspaceLayout::from_root(data);
+    let store = penta_core::WorkspaceStore::open(&layout.db_file).ok()?;
+    let raw = store.get_kv(super::host::TABS_KV).ok().flatten()?;
+    let saved: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    Some(saved.get("tabs")?.as_array()?.len()).filter(|n| *n > 0)
+}
 
 /// Which part of the dialog an error is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +136,10 @@ fn workspace_row(
         .gap(space::MD)
         .radius(tk.radius.control)
         .align(Align::Center)
+        .animate(Motion::ease(t.motion.fast))
+        .enter(Transition::fade(Motion::ease(t.motion.normal)))
+        .exit(Transition::fade(Motion::ease(t.motion.fast)))
+        .label(format!("{name}, {}", WorkspaceKind::Local.label()))
         .child(
             el().size(tk.chrome_h, tk.chrome_h)
                 .shrink(0.0)
@@ -79,7 +151,7 @@ fn workspace_row(
                 })
                 .center()
                 .child(
-                    icon(Builtin::Layers)
+                    icon(WorkspaceKind::Local.icon())
                         .size(tk.icon)
                         .color(if current {
                             t.colors.accent
@@ -169,7 +241,7 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                 app,
                 cx,
                 &format!("shell-gate-row-{i}"),
-                &entry.name,
+                entry.title(),
                 &entry.path,
                 Some(entry.opened_at_ms),
                 false,
@@ -206,26 +278,48 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
         );
     }
 
-    let heading = row()
-        .w_full()
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(text::label(t, "Workspaces").color(t.colors.text_body))
-        .child(el().grow(1.0))
-        .child(
-            ui::button(cx, "shell-gate-open-folder", "Open folder…", Kind::Ghost)
-                .icon(icons::folder_2())
-                .on_press(|_: &mut App, act| {
-                    act.open_panel(
-                        "shell-workspace-pick",
-                        OpenOptions::default()
-                            .directories(true)
-                            .title("Open workspace folder"),
-                    );
-                })
+    let kind = app.shell.chrome.gate_kind;
+    let heading = || {
+        let mut heading = row()
+            .w_full()
+            .gap(space::XS)
+            .align(Align::Center)
+            .child(text::label(t, "Workspaces").color(t.colors.text_body))
+            .child(el().grow(1.0));
+        for k in WorkspaceKind::ALL {
+            heading = heading.child(
+                ui::icon_button(
+                    cx,
+                    &format!("shell-gate-kind-{}", k.id()),
+                    k.label(),
+                    k.icon(),
+                )
+                .selected(k == kind)
+                .on_press(move |s: &mut App, _| s.shell.chrome.gate_kind = k)
                 .build(cx),
+            );
+        }
+        heading = heading.child(el().w(space::SM).shrink(0.0)).child(
+            ui::icon_button(
+                cx,
+                "shell-gate-open-folder",
+                "Open folder",
+                icons::folder_2(),
+            )
+            .disabled(kind != WorkspaceKind::Local)
+            .on_press(|_: &mut App, act| {
+                act.open_panel(
+                    "shell-workspace-pick",
+                    OpenOptions::default()
+                        .directories(true)
+                        .title("Open workspace folder"),
+                );
+            })
+            .build(cx),
         );
-    let mut open_block = col().w_full().gap(space::SM).child(heading).child(list);
+        heading
+    };
+    let mut open_block = col().w_full().gap(space::SM).child(heading()).child(list);
     let open_error = match (&app.host, &app.open_error) {
         (None, Some(e)) if err.is_none_or(|e| e.field != GateField::Open) => Some(GateError {
             field: GateField::Open,
@@ -350,13 +444,13 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
 
     // A body of the panel's full inner width: the kit's dialog body is as wide as its widest
     // child, and its header (with the close button) is as wide as the body.
-    let body = col()
-        .key("shell-gate-body")
-        .w(inner)
-        .gap(t.spacing.s4)
-        .child(open_block)
-        .child(ui::divider(t))
-        .child(create);
+    let body = col().key("shell-gate-body").w(inner).gap(t.spacing.s4);
+    let body = match kind.unavailable() {
+        Some(words) => body.child(heading()).child(
+            ui::empty_state(cx, "shell-gate-unavailable", words, None, None).pad_xy(0.0, space::XL),
+        ),
+        None => body.child(open_block).child(ui::divider(t)).child(create),
+    };
     Dialog::new("shell-workspace-gate", "Workspace")
         .close_label("Close")
         .size(DIALOG_W)

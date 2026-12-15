@@ -13,6 +13,7 @@ use crate::host::{Host, ProxySettings};
 use crate::shell::browser::{self, BrowserPrefs, BrowserView, ProfileMode};
 
 const APPEARANCE_KV: &str = "weft_appearance";
+pub(crate) const TABS_KV: &str = "weft_tabs";
 const LISTENER_KV: &str = "proxy_listener_json";
 const CA_NAME: &str = "penta-desktop";
 /// A browser that is already running takes a launch over and the new process exits at once.
@@ -96,6 +97,27 @@ impl Host {
             tokio::task::spawn_blocking(move || {
                 store
                     .set_kv(APPEARANCE_KV, &raw, now_ms())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// The saved tab strip, read once while the window is set up.
+    pub fn saved_tabs(&self) -> Option<String> {
+        self.store.get_kv(TABS_KV).ok().flatten()
+    }
+
+    pub fn save_tabs(
+        &self,
+        raw: String,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .set_kv(TABS_KV, &raw, now_ms())
                     .map_err(|e| e.to_string())
             })
             .await
