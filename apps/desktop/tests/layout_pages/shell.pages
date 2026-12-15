@@ -6,14 +6,24 @@ settle
 press shell-avatar-about
 tick 300
 settle
-== shell-workspace-panel
+== shell-workspace-switcher
 press shell-about:close
 tick 300
 press shell-workspace
 tick 100
 settle
+== shell-workspace-rename
+hover shell-palette-row-workspace-current
+press shell-palette-rename-workspace-current
+tick 100
+settle
 == shell-workspace-gate-empty
-press shell-workspace-new
+key Escape
+key Escape
+tick 300
+press shell-workspace
+tick 100
+press shell-palette-row-new-workspace
 tick 300
 settle
 == shell-workspace-gate-error
@@ -23,6 +33,14 @@ focus shell-gate-name:input
 type Acme
 tick 100
 press shell-gate-create-submit
+tick 100
+settle
+== shell-workspace-gate-remote
+press shell-gate-kind-remote
+tick 100
+settle
+== shell-workspace-gate-cloud
+press shell-gate-kind-cloud
 tick 100
 settle
 == shell-tab-menu
@@ -111,6 +129,15 @@ settle
 press shell-add
 tick 100
 settle
+== shell-add-menu-filtered
+focus shell-add-filter:input
+type re
+tick 100
+settle
+== shell-add-menu-nothing
+type zzz
+tick 100
+settle
 == shell-proxy-menu
 key Escape
 tick 100
@@ -121,6 +148,10 @@ settle
 key Escape
 tick 100
 press shell-bell
+tick 100
+settle
+== shell-notifications-read
+press shell-notes-0
 tick 100
 settle
 == shell-find-nothing
@@ -176,3 +207,23 @@ tick 100
 key Escape
 tick 300
 settle
+== shell-split-focus
+press shell-add
+tick 100
+press shell-add:right-repeater
+tick 300
+settle
+== shell-proxy-pair
+press shell-add
+tick 100
+press shell-add:right-repeater
+tick 300
+settle
+press shell-add
+tick 100
+press shell-add:right-proxy
+tick 300
+settle
+expect shell-island-history w > 100
+expect shell-island-repeater w > 100
+expect shell-island-proxy-tabs:1 w > 0

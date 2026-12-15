@@ -1,31 +1,31 @@
 generic #shell @0,0,1512,949
  generic #shell-topbar @0,0,1512,40
   generic #shell-left @12,0,1299,40
-   generic @12,0,66,40
-   generic @80,6,28,28
-    button #shell-avatar @80,6,28,28 lb="Account: Penta User" tab tip="Penta User"
-     image @84,10,20,20 lb="Penta User"
-      generic @84,10,20,20
-       text @86.17,13.5,15.65,13 t="PU"
-   generic @110,6,104.05,28
-    button #shell-workspace @110,6,104.05,28 lb="Workspace: acme-shop" tab
-     image @118,12,16,16 deco
-     text @142,12,64.05,16 t="acme-shop" tip="acme-shop"
-   generic @216.05,20,4,0
-   generic @222.05,12,1,16
-   generic @225.05,20,4,0
-   generic #shell-strip @231.05,0,171.71,40
-    generic #shell-tab-scroll @231.05,0,141.71,40 sc=0,0,0,0 end
-     tablist #shell-tabs @231.05,6,141.71,28 lb="Workspace tabs"
-      tab #shell-tab-1 @231.05,6,141.71,28 lb="HTTP History" tab
-       generic @243.05,12,34,16
-        image @243.05,12,16,16 deco
-        image @261.05,12,16,16 deco
-       text @285.05,12,75.71,16 t="HTTP History" tip="HTTP History"
-    generic @374.76,6,28,28
-     button #shell-add @374.76,6,28,28 lb="Open tab or split" tab tip="Open tab or split"
-      image @380.76,12,16,16 deco
-   generic @404.76,0,906.24,40
+   generic @12,0,71,40
+    generic #shell-lights @14,13,52,14
+   generic @85,6,28,28
+    button #shell-avatar @85,6,28,28 lb="Account: Penta User" tab tip="Penta User"
+     image @89,10,20,20 lb="Penta User"
+      generic @89,10,20,20
+       text @91.17,13.5,15.65,13 t="PU"
+   button #shell-workspace @115,6,104.05,28 lb="Workspace: acme-shop" tab
+    image @123,12,16,16 deco
+    text @147,12,64.05,16 t="acme-shop" tip="acme-shop"
+   generic @221.05,20,4,0
+   generic @227.05,12,1,16
+   generic @230.05,20,4,0
+   generic #shell-strip @236.05,0,127.62,40
+    generic #shell-tab-scroll @236.05,0,97.62,40 sc=0,0,0,0 end
+     tablist #shell-tabs @236.05,6,97.62,28 lb="Workspace tabs"
+      tab #shell-tab-1 @236.05,6,97.62,28 lb="Proxy" tab
+       generic @248.05,12,34,16
+        image @248.05,12,16,16 deco
+        image @266.05,12,16,16 deco
+       text @290.05,12,31.62,16 t="Proxy" tip="Proxy"
+    generic @335.67,6,28,28
+     button #shell-add @335.67,6,28,28 lb="Open tab or split" tab tip="Open tab or split"
+      image @341.67,12,16,16 deco
+   generic #shell-tabs-end @365.67,0,945.33,40
   generic #shell-tools @1319,6,181,28
    generic @1319,6,28,28
     button #shell-proxy @1319,6,28,28 lb="Proxy off" tab tip="Proxy off"
@@ -42,34 +42,33 @@ generic #shell @0,0,1512,949
      image @1448,12,16,16 deco
    button #shell-settings @1472,6,28,28 lb="Settings (⌘,)" tab tip="Settings (⌘,)"
     image @1478,12,16,16 deco
- generic #shell-stage @0,40,1512,885
-  generic @8,40,1496,877
-   tabpanel #shell-tab-panel @8,40,1496,877 lb="HTTP History"
-    generic #shell-split-3 @8,40,1496,877
-     generic @8,40,744,877
-      group #shell-island-history @8,40,744,877 lb="Proxy"
+ generic #shell-stage @0,40,1512,887
+  generic @8,40,1496,879
+   tabpanel #shell-tab-panel @8,40,1496,879 lb="Proxy"
+    generic #shell-split-4 @8,40,1496,879
+     generic @8,40,744,879
+      group #shell-island-history @8,40,744,879 lb="Proxy"
        generic #shell-island-history-bar @9,41,742,40
         image @25,53,16,16 deco
         text @49,52,35.76,18 t="Proxy" tip="Proxy"
         generic @92.76,53,1,16
-        generic #shell-island-history-subtabs @101.76,41,365.71,40 sc=0,0,0,0 end
-         tablist @101.76,47,365.71,28 lb="HTTP History sections"
-          tab #shell-island-proxy-tabs:0 @101.76,47,66.99,28 lb="Intercept"
-           generic @109.76,53,50.99,16
-            text @109.76,53,50.99,16 t="Intercept"
-          tab #shell-island-proxy-tabs:1 @168.75,47,91.71,28 lb="HTTP History" tab
-           generic @176.75,53,75.71,16
-            text @176.75,53,75.71,16 t="HTTP History"
-           generic @168.75,79,91.71,2
-          tab #shell-island-proxy-tabs:2 @260.47,47,86.31,28 lb="WebSockets"
-           generic @268.47,53,70.31,16
-            text @268.47,53,70.31,16 t="WebSockets"
-          tab #shell-island-proxy-tabs:3 @346.77,47,120.7,28 lb="Match and replace"
-           generic @354.77,53,104.7,16
-            text @354.77,53,104.7,16 t="Match and replace"
-        generic @475.48,61,153.52,0
-        button #history-to-repeater @637,47,28,28 lb="Send to Repeater" dis tip="Send to Repeater"
-         image @644,54,14,14 deco dis
+        generic #shell-island-history-subtabs @101.76,41,392,40 sc=0,0,0,0 end
+         tablist @101.76,47,392,28 lb="HTTP History sections"
+          tab #shell-island-proxy-tabs:0 @101.76,47,70,28 lb="Intercept"
+           generic @111.27,53,50.99,16
+            text @111.27,53,50.99,16 t="Intercept"
+          tab #shell-island-proxy-tabs:1 @175.76,47,95,28 lb="HTTP History" tab
+           generic @183.77,53,78.98,16
+            text @183.77,53,78.98,16 t="HTTP History"
+          tab #shell-island-proxy-tabs:2 @274.76,47,90,28 lb="WebSockets"
+           generic @284.61,53,70.31,16
+            text @284.61,53,70.31,16 t="WebSockets"
+          tab #shell-island-proxy-tabs:3 @368.76,47,125,28 lb="Match and replace"
+           generic @378.91,53,104.7,16
+            text @378.91,53,104.7,16 t="Match and replace"
+        generic @501.76,61,127.24,0
+        button #history-to-repeater @637,47,28,28 lb="Send to Repeater" tab tip="Send to Repeater"
+         image @644,54,14,14 deco
         button #shell-island-history-grip @673,47,34,28 lb="Move HTTP History" tip="Drag to move"
          generic @683.75,57.25,12.5,7.5
           generic @683.75,57.25,12.5,2.5
@@ -83,8 +82,8 @@ generic #shell @0,0,1512,949
         button #shell-island-history-close @715,47,28,28 lb="Close Proxy" tab tip="Close Proxy"
          image @723,55,12,12 deco
        generic @9,81,742,1
-       generic #shell-island-history-body @9,82,742,834
-        generic #history-pane @9,82,742,834
+       generic #shell-island-history-body @9,82,742,836
+        generic #history-pane @9,82,742,836
          generic #history-toolbar @9,82,742,48
           toolbar #history-search-row @9,82,742,48
            generic @25,90,254,32
@@ -95,158 +94,199 @@ generic #shell @0,0,1512,949
               textbox #history-search:input @55,91,214,30 lb="Search traffic text" v="" ph="Search URL, headers and bodies" tab sc=0,0,0,0 end
            generic @287,106,238.4,0
            text #history-count @533.4,98,81.6,16 t="6 exchanges"
-           button #history-chip-filter @623,90,32,32 lb="Filter" ck=false tab
+           button #history-chip-filter @623,90,32,32 lb="Filter" ck=false tab tip="Filter"
             image @632,99,14,14 deco
-           button #history-chip-columns @663,90,32,32 lb="Table settings" ck=false tab
+           button #history-chip-columns @663,90,32,32 lb="Table settings" ck=false tab tip="Table settings"
             image @672,99,14,14 deco
            generic @703,90,32,32
-            button #history-search-row-more @703,90,32,32 lb="More" tab
+            button #history-search-row-more @703,90,32,32 lb="More" tab tip="More"
              image @712,99,14,14 deco
-         generic #history-split @9,130,742,786
-          generic @9,130,742,341
-           generic @9,130,742,341
-            grid #history-grid @9,130,742,341 lb="HTTP traffic exchanges" tab sc=0,0,0,0 end ls=7,0,6
-             row #history-grid:head @9,130,742,32 i=0
-              columnheader #history-grid:h:id @9,130,72,32 lb="#"
-               text @25,138,32,16 t="#"
-               image @61,140,12,12 deco
-              columnheader #history-grid:h:tool @81,130,90,32 lb="Tool"
-               text @89,138,74,16 t="Tool"
-              columnheader #history-grid:h:host @171,130,168,32 lb="Host"
-               text @179,138,152,16 t="Host"
-              columnheader #history-grid:h:method @339,130,80,32 lb="Method"
-               text @347,138,64,16 t="Method"
-              columnheader #history-grid:h:url @419,130,162,32 lb="URL"
-               text @427,138,146,16 t="URL"
-              columnheader #history-grid:h:status @581,130,90,32 lb="Status"
-               text @589,138,74,16 t="Status"
-              columnheader #history-grid:h:length @671,130,80,32 lb="Length"
-               text @679,138,64,16 t="Length"
-              generic @9,161,742,1
-             row #history-grid:r6 @9,162,742,32 i=1
-              cell @9,162,72,32
-               text #history-r6-id @25,170,48,16 t="#6" tip="#6"
-              cell @81,162,90,32
-               text #history-r6-tool @89,170,74,16 t="Proxy" tip="Proxy"
-              cell @171,162,168,32
-               text #history-r6-host @179,170,152,16 t="api.example:8080" tip="api.example:8080"
-              cell @339,162,80,32
-               text #history-r6-method @347,170,64,16 t="DELETE" tip="DELETE"
-              cell @419,162,162,32
-               text #history-r6-url @427,170,146,16 t="http://api.example:8080/v1/sessions/42" tip="http://api.example:8080/v1/sessions/42"
-              cell @581,162,90,32
-               text #history-r6-status @589,170,74,16 t="204" tip="204"
-              cell @671,162,80,32
-               text #history-r6-length @679,170,64,16 t="0" tip="0"
-             row #history-grid:r5 @9,194,742,32 i=2
-              generic @9,194,742,32
-              cell @9,194,72,32
-               text #history-r5-id @25,202,48,16 t="#5" tip="#5"
-              cell @81,194,90,32
-               text #history-r5-tool @89,202,74,16 t="Proxy" tip="Proxy"
-              cell @171,194,168,32
-               text #history-r5-host @179,202,152,16 t="shop.example:443" tip="shop.example:443"
-              cell @339,194,80,32
-               text #history-r5-method @347,202,64,16 t="GET" tip="GET"
-              cell @419,194,162,32
-               text #history-r5-url @427,202,146,16 t="https://shop.example:443/api/basket/7" tip="https://shop.example:443/api/basket/7"
-              cell @581,194,90,32
-               text #history-r5-status @589,202,74,16 t="500" tip="500"
-              cell @671,194,80,32
-               text #history-r5-length @679,202,64,16 t="24" tip="24"
-             row #history-grid:r4 @9,226,742,32 i=3
-              cell @9,226,72,32
-               text #history-r4-id @25,234,48,16 t="#4" tip="#4"
-              cell @81,226,90,32
-               text #history-r4-tool @89,234,74,16 t="Proxy" tip="Proxy"
-              cell @171,226,168,32
-               text #history-r4-host @179,234,152,16 t="cdn.example:443" tip="cdn.example:443"
-              cell @339,226,80,32
-               text #history-r4-method @347,234,64,16 t="GET" tip="GET"
-              cell @419,226,162,32
-               text #history-r4-url @427,234,146,16 t="https://cdn.example:443/assets/app.js" tip="https://cdn.example:443/assets/app.js"
-              cell @581,226,90,32
-               text #history-r4-status @589,234,74,16 t="200" tip="200"
-              cell @671,226,80,32
-               text #history-r4-length @679,234,64,16 t="20" tip="20"
-             row #history-grid:r3 @9,258,742,32 i=4
-              generic @9,258,742,32
-              cell @9,258,72,32
-               text #history-r3-id @25,266,48,16 t="#3" tip="#3"
-              cell @81,258,90,32
-               text #history-r3-tool @89,266,74,16 t="Proxy" tip="Proxy"
-              cell @171,258,168,32
-               text #history-r3-host @179,266,152,16 t="shop.example:443" tip="shop.example:443"
-              cell @339,258,80,32
-               text #history-r3-method @347,266,64,16 t="POST" tip="POST"
-              cell @419,258,162,32
-               text #history-r3-url @427,266,146,16 t="https://shop.example:443/rest/user/login" tip="https://shop.example:443/rest/user/login"
-              cell @581,258,90,32
-               text #history-r3-status @589,266,74,16 t="401" tip="401"
-              cell @671,258,80,32
-               text #history-r3-length @679,266,64,16 t="38" tip="38"
-             row #history-grid:r2 @9,290,742,32 i=5
-              cell @9,290,72,32
-               text #history-r2-id @25,298,48,16 t="#2" tip="#2"
-              cell @81,290,90,32
-               text #history-r2-tool @89,298,74,16 t="Proxy" tip="Proxy"
-              cell @171,290,168,32
-               text #history-r2-host @179,298,152,16 t="shop.example:443" tip="shop.example:443"
-              cell @339,290,80,32
-               text #history-r2-method @347,298,64,16 t="GET" tip="GET"
-              cell @419,290,162,32
-               text #history-r2-url @427,298,146,16 t="https://shop.example:443/api/products?q=apple" tip="https://shop.example:443/api/products?q=apple"
-              cell @581,290,90,32
-               text #history-r2-status @589,298,74,16 t="200" tip="200"
-              cell @671,290,80,32
-               text #history-r2-length @679,298,64,16 t="35" tip="35"
-             row #history-grid:r1 @9,322,742,32 i=6
-              cell @9,322,72,32
-               text #history-r1-id @25,330,48,16 t="#1" tip="#1"
-              cell @81,322,90,32
-               text #history-r1-tool @89,330,74,16 t="Proxy" tip="Proxy"
-              cell @171,322,168,32
-               text #history-r1-host @179,330,152,16 t="shop.example:443" tip="shop.example:443"
-              cell @339,322,80,32
-               text #history-r1-method @347,330,64,16 t="GET" tip="GET"
-              cell @419,322,162,32
-               text #history-r1-url @427,330,146,16 t="https://shop.example:443/" tip="https://shop.example:443/"
-              cell @581,322,90,32
-               text #history-r1-status @589,330,74,16 t="200" tip="200"
-              cell @671,322,80,32
-               text #history-r1-length @679,330,64,16 t="32" tip="32"
-          splitter #history-split:divider @9,471,742,10 lb="Resize traffic and detail" tab
-           generic @366,474.5,28,3
-          generic @9,481,742,435
-           generic #history-exchange @9,481,742,435
-            generic @9,481,366,435
-             generic #history-request @9,481,366,435
-              generic #history-request-head @9,481,366,40
-               text @25,492,51.85,18 t="Request"
-               generic @84.85,501,185.66,0
-               generic @278.51,485,80.49,32
-                button #history-request-mode @278.51,485,80.49,32 lb="Request view" tab
-                 text @290.51,493,36.49,16 t="Pretty"
-                 image @333,494,14,14 deco
-              generic #history-request-view @9,521,366,395
-               text #history-request-view-empty @25,709.5,334,18 t="Select an exchange to inspect its request."
-            splitter #history-sides:divider @375,481,10,435 lb="Resize request and response" tab
-             generic @378.5,684.5,3,28
-            generic @385,481,366,435
-             generic #history-response @385,481,366,435
-              generic #history-response-head @385,481,366,40
-               text @401,492,61.77,18 t="Response"
-               generic @470.77,501,175.74,0
-               generic @654.51,485,80.49,32
-                button #history-response-mode @654.51,485,80.49,32 lb="Response view" tab
-                 text @666.51,493,36.49,16 t="Pretty"
-                 image @709,494,14,14 deco
-              generic #history-response-view @385,521,366,395
-               text #history-response-view-empty @401,709.5,334,18 t="Select an exchange to inspect its response."
-     separator #shell-gutter-3 @752,40,8,877 lb="Resize split right"
-      generic @755,458.5,2,40
-     generic @760,40,744,877
-      group #shell-island-repeater @760,40,744,877 lb="Repeater"
+         generic #history-split @9,130,742,788
+          generic @9,130,742,342
+           generic #history-traffic @9,130,742,342
+            generic #history-traffic-body @9,130,742,342
+             generic @9,130,742,342
+              grid #history-grid @9,130,742,342 lb="HTTP traffic exchanges" tab sc=0,0,0,0 end ls=7,0,6
+               row #history-grid:head @9,130,742,32 i=0
+                columnheader #history-grid:h:id @9,130,72,32 lb="#"
+                 text @25,138,32,16 t="#"
+                 image @61,140,12,12 deco
+                columnheader #history-grid:h:tool @81,130,90,32 lb="Tool"
+                 text @89,138,74,16 t="Tool"
+                columnheader #history-grid:h:host @171,130,168,32 lb="Host"
+                 text @179,138,152,16 t="Host"
+                columnheader #history-grid:h:method @339,130,80,32 lb="Method"
+                 text @347,138,64,16 t="Method"
+                columnheader #history-grid:h:url @419,130,162,32 lb="URL"
+                 text @427,138,146,16 t="URL"
+                columnheader #history-grid:h:status @581,130,90,32 lb="Status"
+                 text @589,138,74,16 t="Status"
+                columnheader #history-grid:h:length @671,130,80,32 lb="Length"
+                 text @679,138,64,16 t="Length"
+                generic @9,161,742,1
+               row #history-grid:r6 @9,162,742,32 i=1
+                cell @9,162,72,32
+                 text #history-r6-id @25,170,48,16 t="#6" tip="#6"
+                cell @81,162,90,32
+                 text #history-r6-tool @89,170,74,16 t="Proxy" tip="Proxy"
+                cell @171,162,168,32
+                 text #history-r6-host @179,170,152,16 t="api.example:8080" tip="api.example:8080"
+                cell @339,162,80,32
+                 text #history-r6-method @347,170,64,16 t="DELETE" tip="DELETE"
+                cell @419,162,162,32
+                 text #history-r6-url @427,170,146,16 t="http://api.example:8080/v1/sessions/42" tip="http://api.example:8080/v1/sessions/42"
+                cell @581,162,90,32
+                 text #history-r6-status @589,170,74,16 t="204" tip="204"
+                cell @671,162,80,32
+                 text #history-r6-length @679,170,64,16 t="0" tip="0"
+               row #history-grid:r5 @9,194,742,32 i=2
+                generic @9,194,742,32
+                cell @9,194,72,32
+                 text #history-r5-id @25,202,48,16 t="#5" tip="#5"
+                cell @81,194,90,32
+                 text #history-r5-tool @89,202,74,16 t="Proxy" tip="Proxy"
+                cell @171,194,168,32
+                 text #history-r5-host @179,202,152,16 t="shop.example:443" tip="shop.example:443"
+                cell @339,194,80,32
+                 text #history-r5-method @347,202,64,16 t="GET" tip="GET"
+                cell @419,194,162,32
+                 text #history-r5-url @427,202,146,16 t="https://shop.example:443/api/basket/7" tip="https://shop.example:443/api/basket/7"
+                cell @581,194,90,32
+                 text #history-r5-status @589,202,74,16 t="500" tip="500"
+                cell @671,194,80,32
+                 text #history-r5-length @679,202,64,16 t="24" tip="24"
+               row #history-grid:r4 @9,226,742,32 i=3
+                cell @9,226,72,32
+                 text #history-r4-id @25,234,48,16 t="#4" tip="#4"
+                cell @81,226,90,32
+                 text #history-r4-tool @89,234,74,16 t="Proxy" tip="Proxy"
+                cell @171,226,168,32
+                 text #history-r4-host @179,234,152,16 t="cdn.example:443" tip="cdn.example:443"
+                cell @339,226,80,32
+                 text #history-r4-method @347,234,64,16 t="GET" tip="GET"
+                cell @419,226,162,32
+                 text #history-r4-url @427,234,146,16 t="https://cdn.example:443/assets/app.js" tip="https://cdn.example:443/assets/app.js"
+                cell @581,226,90,32
+                 text #history-r4-status @589,234,74,16 t="200" tip="200"
+                cell @671,226,80,32
+                 text #history-r4-length @679,234,64,16 t="20" tip="20"
+               row #history-grid:r3 @9,258,742,32 i=4
+                generic @9,258,742,32
+                cell @9,258,72,32
+                 text #history-r3-id @25,266,48,16 t="#3" tip="#3"
+                cell @81,258,90,32
+                 text #history-r3-tool @89,266,74,16 t="Proxy" tip="Proxy"
+                cell @171,258,168,32
+                 text #history-r3-host @179,266,152,16 t="shop.example:443" tip="shop.example:443"
+                cell @339,258,80,32
+                 text #history-r3-method @347,266,64,16 t="POST" tip="POST"
+                cell @419,258,162,32
+                 text #history-r3-url @427,266,146,16 t="https://shop.example:443/rest/user/login" tip="https://shop.example:443/rest/user/login"
+                cell @581,258,90,32
+                 text #history-r3-status @589,266,74,16 t="401" tip="401"
+                cell @671,258,80,32
+                 text #history-r3-length @679,266,64,16 t="38" tip="38"
+               row #history-grid:r2 @9,290,742,32 i=5
+                cell @9,290,72,32
+                 text #history-r2-id @25,298,48,16 t="#2" tip="#2"
+                cell @81,290,90,32
+                 text #history-r2-tool @89,298,74,16 t="Proxy" tip="Proxy"
+                cell @171,290,168,32
+                 text #history-r2-host @179,298,152,16 t="shop.example:443" tip="shop.example:443"
+                cell @339,290,80,32
+                 text #history-r2-method @347,298,64,16 t="GET" tip="GET"
+                cell @419,290,162,32
+                 text #history-r2-url @427,298,146,16 t="https://shop.example:443/api/products?q=apple" tip="https://shop.example:443/api/products?q=apple"
+                cell @581,290,90,32
+                 text #history-r2-status @589,298,74,16 t="200" tip="200"
+                cell @671,290,80,32
+                 text #history-r2-length @679,298,64,16 t="35" tip="35"
+               row #history-grid:r1 @9,322,742,32 i=6
+                cell @9,322,72,32
+                 text #history-r1-id @25,330,48,16 t="#1" tip="#1"
+                cell @81,322,90,32
+                 text #history-r1-tool @89,330,74,16 t="Proxy" tip="Proxy"
+                cell @171,322,168,32
+                 text #history-r1-host @179,330,152,16 t="shop.example:443" tip="shop.example:443"
+                cell @339,322,80,32
+                 text #history-r1-method @347,330,64,16 t="GET" tip="GET"
+                cell @419,322,162,32
+                 text #history-r1-url @427,330,146,16 t="https://shop.example:443/" tip="https://shop.example:443/"
+                cell @581,322,90,32
+                 text #history-r1-status @589,330,74,16 t="200" tip="200"
+                cell @671,322,80,32
+                 text #history-r1-length @679,330,64,16 t="32" tip="32"
+          splitter #history-split:divider @9,472,742,10 lb="Resize traffic and detail" tab
+           generic #history-split:rule @9,477,742,1
+           generic @366,475.5,28,3
+          generic @9,482,742,436
+           generic #history-pair @9,482,742,436
+            generic #history-pair-body @9,482,742,436
+             generic #history-pair-well @25,498,710,404
+              generic #history-pair-scroll @26,499,708,402 sc=0,0,0,0 end
+               generic #history-halves @26,499,708,345
+                generic #history-request @26,499,708,172
+                 generic #history-request-strip @26,499,708,40
+                  heading @42,510,51.85,18 t="Request"
+                  generic @101.85,519,2.35,0
+                  generic #history-request-facts @112.2,511,234.85,16 tip="api.example:8080   HTTP/1.1"
+                   text #history-request-summary @112.2,511,200.29,16 t="api.example:8080   HTTP/1.1"
+                  radiogroup #history-request-mode @355.05,503,259,32 lb="Request view"
+                   radio #history-request-mode:0 @359.05,507,65,24 lb="Pretty" ck tab
+                    generic #history-request-mode:pill:0 @359.05,507,65,24
+                    text @372.14,511,38.82,16 t="Pretty"
+                   radio #history-request-mode:1 @425.05,507,79,24 lb="Headers" ck=false tab
+                    text @439.17,511,50.76,16 t="Headers"
+                   radio #history-request-mode:2 @505.05,507,53,24 lb="Raw" ck=false tab
+                    text @518.95,511,25.19,16 t="Raw"
+                   radio #history-request-mode:3 @559.05,507,51,24 lb="Hex" ck=false tab
+                    text @572.84,511,23.41,16 t="Hex"
+                  button #history-request-wrap @622.05,503,55.95,32 lb="Wrap" ck=false tab tip="Wrap long lines"
+                   text @634.05,511,31.95,16 t="Wrap"
+                  button #history-request-copy @686,503,32,32 lb="Copy request" tab tip="Copy request"
+                   image @695,512,14,14 deco
+                 generic #history-request-view @26,539,708,132
+                  generic #history-request-view-scroll @26,539,708,132 sc=0,0,0,0 end
+                   list #history-request-view-lines @26,547,708,60 ls=3,0,2
+                    generic #history-request-view-l0 @26,547,708,20 i=0
+                     text #history-request-t0 @42,549,229.96,16 t="DELETE /v1/sessions/42 HTTP/1.1"
+                    generic #history-request-view-l1 @26,567,708,20 i=1
+                     text #history-request-t1 @42,569,163.2,16 t="Host: api.example:8080"
+                    generic #history-request-view-l2 @26,587,708,20 i=2
+                     text #history-request-t2 @42,589,170.61,16 t="User-Agent: Mozilla/5.0"
+                generic #history-rule @26,671,708,1
+                generic #history-response @26,672,708,172
+                 generic #history-response-strip @26,672,708,40
+                  heading @42,683,61.77,18 t="Response"
+                  generic @111.77,692,1.85,0
+                  generic #history-response-facts @121.62,684,185.42,16 tip="12 ms   HTTP/1.1   0"
+                   text #history-response-status @121.62,684,59.34,16 lb="HTTP 204" t="HTTP 204"
+                   text #history-response-summary @192.96,684,37.09,16 t="12 ms"
+                  radiogroup #history-response-mode @315.05,676,259,32 lb="Response view"
+                   radio #history-response-mode:0 @319.05,680,65,24 lb="Pretty" ck tab
+                    generic #history-response-mode:pill:0 @319.05,680,65,24
+                    text @332.14,684,38.82,16 t="Pretty"
+                   radio #history-response-mode:1 @385.05,680,79,24 lb="Headers" ck=false tab
+                    text @399.17,684,50.76,16 t="Headers"
+                   radio #history-response-mode:2 @465.05,680,53,24 lb="Raw" ck=false tab
+                    text @478.95,684,25.19,16 t="Raw"
+                   radio #history-response-mode:3 @519.05,680,51,24 lb="Hex" ck=false tab
+                    text @532.84,684,23.41,16 t="Hex"
+                  button #history-response-wrap @582.05,676,55.95,32 lb="Wrap" ck=false tab tip="Wrap long lines"
+                   text @594.05,684,31.95,16 t="Wrap"
+                  button #history-response-copy @646,676,32,32 lb="Copy response" tab tip="Copy response"
+                   image @655,685,14,14 deco
+                  button #history-hide @686,676,32,32 lb="Hide request and response" tab tip="Hide request and response"
+                   image @695,685,14,14 deco
+                 generic #history-response-view @26,712,708,132
+                  generic #history-response-view-scroll @26,712,708,132 sc=0,0,0,0 end
+                   list #history-response-view-lines @26,720,708,20 ls=1,0,0
+                    generic #history-response-view-l0 @26,720,708,20 i=0
+                     text #history-response-t0 @42,722,170.61,16 t="HTTP/1.1 204 No Content"
+     separator #shell-gutter-4 @752,40,8,879 lb="Resize split right"
+      generic @755,459.5,2,40
+     generic @760,40,744,879
+      group #shell-island-repeater @760,40,744,879 lb="Repeater"
        generic #shell-island-repeater-bar @761,41,742,40
         image @777,53,16,16 deco
         text @801,52,57.2,18 t="Repeater" tip="Repeater"
@@ -268,8 +308,8 @@ generic #shell @0,0,1512,949
         button #shell-island-repeater-close @1467,47,28,28 lb="Close Repeater" tab tip="Close Repeater"
          image @1475,55,12,12 deco
        generic @761,81,742,1
-       generic #shell-island-repeater-body @761,82,742,834
-        generic #repeater-pane @761,82,742,834
+       generic #shell-island-repeater-body @761,82,742,836
+        generic #repeater-pane @761,82,742,836
          generic #repeater-tab-strip @761,82,742,40
           generic #repeater-tab-scroll @761,82,742,40 sc=0,0,0,0 end
            tablist @777,86,109.47,32 lb="Repeater tabs"
@@ -282,7 +322,7 @@ generic #shell @0,0,1512,949
           button #repeater-send @1109,130,74.98,32 lb="Send" tab tip="Send the request through the scope policy (⌘↵)"
            image @1121,139,14,14 deco
            text @1141,138,30.98,16 t="Send"
-          button #repeater-back @1191.98,130,32,32 lb="Previous send" dis
+          button #repeater-back @1191.98,130,32,32 lb="Previous send" dis tip="Previous send"
            image @1200.98,139,14,14 deco dis
           generic @1231.98,130,124.03,32
            combobox #repeater-history @1231.98,130,124.03,32 lb="No sends yet" tab
@@ -292,48 +332,47 @@ generic #shell @0,0,1512,949
              image @1331.01,139,14,14 deco
            generic @1231.98,162,124.03,0
             text @1245.98,162,74.03,16 t="No sends yet"
-          button #repeater-forward @1364.01,130,32,32 lb="Next send" dis
+          button #repeater-forward @1364.01,130,32,32 lb="Next send" dis tip="Next send"
            image @1373.01,139,14,14 deco dis
           generic @1404.01,146,2.99,0
           button #repeater-settings @1415,130,32,32 lb="Request settings" ck=false tab tip="Redirects, cookies, unpacking, HTTP/2, Content-Length, race size, probe"
            image @1424,139,14,14 deco
           generic @1455,130,32,32
-           button #repeater-toolbar-more @1455,130,32,32 lb="More" tab
+           button #repeater-toolbar-more @1455,130,32,32 lb="More" tab tip="More"
             image @1464,139,14,14 deco
          generic @761,170,742,1
-         generic @761,171,742,745
-          generic #repeater-split @761,171,742,745
-           generic @761,171,366,745
-            generic #repeater-request-side @761,171,366,745
+         generic @761,171,742,747
+          generic #repeater-split @761,171,742,747
+           generic @761,171,366,747
+            generic #repeater-request-side @761,171,366,747
              generic #repeater-request-head @761,171,366,40
-              generic @761,171,366,40
-               heading @777,182,51.85,18 t="Request"
-               generic @836.85,191,159.3,0
-               generic @1004.15,175,106.85,32
-                button #repeater-request-view @1004.15,175,106.85,32 lb="Request editor view" tab
-                 text @1016.15,183,62.85,16 t="Raw HTTP"
-                 image @1085,184,14,14 deco
-             generic @761,211,366,705
-              textbox #repeater-raw:area @761,211,366,705 lb="Raw HTTP request" v="GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n" sel=[37,37] caret=37 multi tab sc=0,0,0,0 end
-           splitter #repeater-split:divider @1127,171,10,745 lb="Resize request and response" tab
-            generic @1130.5,529.5,3,28
-           generic @1137,171,366,745
-            generic #repeater-response-side @1137,171,366,745
+              heading @777,182,51.85,18 t="Request"
+              generic @836.85,191,159.3,0
+              generic @1004.15,175,106.85,32
+               button #repeater-request-view @1004.15,175,106.85,32 lb="Request editor view" tab
+                text @1016.15,183,62.85,16 t="Raw HTTP"
+                image @1085,184,14,14 deco
+             generic @761,211,366,707
+              textbox #repeater-raw:area @761,211,366,707 lb="Raw HTTP request" v="GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n" sel=[37,37] caret=37 multi tab sc=0,0,0,0 end
+           splitter #repeater-split:divider @1127,171,10,747 lb="Resize request and response" tab
+            generic #repeater-split:rule @1132,171,1,747
+            generic @1130.5,530.5,3,28
+           generic @1137,171,366,747
+            generic #repeater-response-side @1137,171,366,747
              generic #repeater-response-head @1137,171,366,40
-              generic @1137,171,366,40
-               heading @1153,182,61.77,18 t="Response"
-               generic @1222.77,191,175.74,0
-               generic @1406.51,175,80.49,32
-                button #repeater-response-view @1406.51,175,80.49,32 lb="Response view" tab
-                 text @1418.51,183,36.49,16 t="Pretty"
-                 image @1461,184,14,14 deco
-             generic #repeater-response @1137,211,366,705
+              heading @1153,182,61.77,18 t="Response"
+              generic @1222.77,191,175.74,0
+              generic @1406.51,175,80.49,32
+               button #repeater-response-view @1406.51,175,80.49,32 lb="Response view" tab
+                text @1418.51,183,36.49,16 t="Pretty"
+                image @1461,184,14,14 deco
+             generic #repeater-response @1137,211,366,707
               text #repeater-response-empty @1153,223,334,18 t="Press Send (⌘↵) to see the response here."
- status #shell-footer @0,925,1512,24 lb="Status bar"
-  generic #shell-footer-path @16,930,90.05,14
-   image @16,930,14,14 deco
-   text @34,930,72.05,14 t="…/acme-shop" tip="…/acme-shop"
-  generic @118.05,937,1300.83,0
-  generic #shell-footer-proxy @1430.88,930,65.12,14
-   image @1430.88,930,14,14 deco
-   text @1448.88,930,47.12,14 t="Proxy off"
+ status #shell-footer @0,927,1512,22 lb="Status bar"
+  generic #shell-footer-path @16,931,90.05,14
+   image @16,931,14,14 deco
+   text @34,931,72.05,14 t="…/acme-shop" tip="…/acme-shop"
+  generic @118.05,938,1300.83,0
+  generic #shell-footer-proxy @1430.88,931,65.12,14
+   image @1430.88,931,14,14 deco
+   text @1448.88,931,47.12,14 t="Proxy off"

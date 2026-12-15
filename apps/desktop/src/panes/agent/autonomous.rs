@@ -22,6 +22,7 @@ use tokio::sync::oneshot;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, Proxy, col, wrap_row};
 
+use super::limits::RunLimits;
 use super::{chat, settings};
 use crate::App;
 use crate::backend::approval_gate::gate_tool_call;
@@ -31,8 +32,6 @@ use crate::ui::{self, Kind, Size, Tokens, space, text};
 const MAX_TASKS: usize = 50;
 const MAX_TOOL_RESULT_DISPLAY: usize = 16 * 1024;
 const MAX_STREAM_CHARS: usize = 64 * 1024;
-const GOAL_MAX_TURNS: usize = 40;
-const GOAL_MAX_TOKENS: u64 = 600_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ApprovalMode {
@@ -826,11 +825,10 @@ async fn run_autonomous_task(req: AutonomousRunRequest) {
     let mut config = AutonomousConfig::new(format!("agent-task-{task_id}-{}", now_ms()))
         .with_workspace_dir(&host.workspace_dir);
     config.noise_profile = NoiseProfile::from_str_lossy(&noise_raw);
-    config.max_history_messages = 80;
-    if goal.is_some() {
-        config.max_turns = GOAL_MAX_TURNS;
-        config.max_total_tokens = GOAL_MAX_TOKENS;
-    }
+    // Settings › Agents › Run limits; unreadable ones run with the defaults.
+    RunLimits::load(&host.store)
+        .unwrap_or_default()
+        .apply(&mut config, goal.is_some());
 
     let stream_reg = Arc::clone(&registry);
     let stream_ui = ui.clone();

@@ -40,6 +40,7 @@ mod keys;
 mod live;
 mod screen;
 
+pub(crate) use self::screen::SCROLLBACK_ROWS;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -74,6 +75,8 @@ const INITIAL_PTY_GRID: (u16, u16) = (120, 36);
 const MIN_PTY_GRID: (u16, u16) = (20, 6);
 /// Commands kept for Arrow Up at the prompt.
 const MAX_COMMAND_HISTORY: usize = 200;
+/// The smallest the terminal's text gets, px.
+const MIN_TEXT: f32 = 6.0;
 /// Said once per shell without the prompt hook that holds back input for a line-mode program.
 const HELD_BACK: &str = "This shell has no Penta prompt hook, so input typed while a line-mode program runs is held back: the shell would run it as a command afterwards without Penta's check. Programs that read keys one by one (vi, less) still get theirs.";
 /// The longest command kept for Arrow Up.
@@ -260,13 +263,19 @@ struct MouseState {
 }
 
 impl TerminalTab {
-    fn new(id: String, title: String, working_dir: String, proxy_url: Option<String>) -> Self {
+    fn new(
+        id: String,
+        title: String,
+        working_dir: String,
+        proxy_url: Option<String>,
+        scrollback: usize,
+    ) -> Self {
         Self {
             id,
             title,
             working_dir,
             proxy_url,
-            screen: Screen::new(INITIAL_PTY_GRID.0, INITIAL_PTY_GRID.1),
+            screen: Screen::new(INITIAL_PTY_GRID.0, INITIAL_PTY_GRID.1, scrollback),
             life: Life::Starting,
             command: CommandLine::default(),
             foreground_process: None,
@@ -550,9 +559,15 @@ fn spawn_new_shell(app: &mut App) -> String {
     let wd = host.folder.display().to_string();
     let proxy_url = app.proxy_addr.as_ref().map(|a| format!("http://{a}"));
 
-    app.terminal
-        .tabs
-        .push(TerminalTab::new(sid.clone(), title, wd, proxy_url));
+    // Settings › Terminal › Scrollback, for this terminal from its first line.
+    let scrollback = crate::panes::settings::terminal_scrollback(&host.store);
+    app.terminal.tabs.push(TerminalTab::new(
+        sid.clone(),
+        title,
+        wd,
+        proxy_url,
+        scrollback,
+    ));
     app.terminal.active_idx = app.terminal.tabs.len().saturating_sub(1);
 
     let sid_done = sid.clone();
@@ -1232,7 +1247,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             &format!("{} did not start: {err}", tab.title),
             move |app, _| restart_tab(app, idx),
         )),
-        Life::Running => root.child(build_console(cx, tab)),
+        Life::Running => root.child(build_console(cx, tab, app.shell.appearance.terminal_text)),
         Life::Exited => root
             .on_key_with(|app, act, ev: &KeyEvent| {
                 if ev.mods.cmd
@@ -1247,7 +1262,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                     false
                 }
             })
-            .child(build_console(cx, tab))
+            .child(build_console(cx, tab, app.shell.appearance.terminal_text))
             .child(exited_strip(cx, tab, idx)),
     }
 }
@@ -1358,6 +1373,14 @@ enum CursorLook {
     Outline,
 }
 
+/// The terminal's text size and line height: the interface's small text `delta` px larger or
+/// smaller (Settings › Terminal › Text size), its line keeping that text's proportion.
+pub(crate) fn text_metrics(tk: &Tokens, delta: i8) -> (f32, f32) {
+    let small = tk.text.label;
+    let size = (small.size + f32::from(delta)).max(MIN_TEXT);
+    (size, (size * small.line / small.size).round())
+}
+
 /// What every cell of a screen is drawn with, worked out once per view.
 #[derive(Clone, Copy)]
 struct Paint {
@@ -1377,12 +1400,13 @@ struct Paint {
 }
 
 impl Paint {
-    fn of(t: &Theme, tk: &Tokens, cursor: Option<CursorLook>, cols: u16) -> Paint {
+    fn of(t: &Theme, tk: &Tokens, cursor: Option<CursorLook>, cols: u16, delta: i8) -> Paint {
+        let (size, line_h) = text_metrics(tk, delta);
         Paint {
             cols,
-            cell_w: ui::data_w(tk.text.label.size, "0000000000") / 10.0,
-            line_h: tk.text.label.line,
-            size: tk.text.label.size,
+            cell_w: ui::data_w(size, "0000000000") / 10.0,
+            line_h,
+            size,
             palette: ansi_palette(t),
             fg: t.colors.text_body,
             bg: ui::color::island(t),
@@ -1482,7 +1506,7 @@ impl Paint {
 
 /// The session's screen: its scrollback, then the grid with the cursor, in a scroll view that
 /// keeps to its end; at the prompt, the command line field over the cursor.
-fn build_console(cx: &Cx, tab: &TerminalTab) -> El<App> {
+fn build_console(cx: &Cx, tab: &TerminalTab, text_delta: i8) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let running = tab.life == Life::Running;
@@ -1495,7 +1519,7 @@ fn build_console(cx: &Cx, tab: &TerminalTab) -> El<App> {
         (true, true, true) => Some(CursorLook::Block),
         (true, false, _) => Some(CursorLook::Outline),
     };
-    let paint = Paint::of(t, &tk, cursor, tab.screen.size().0);
+    let paint = Paint::of(t, &tk, cursor, tab.screen.size().0, text_delta);
     let (pad_x, pad_y) = (tk.inset, tk.block);
     let (cols, rows) = tab.screen.size();
     let hist = tab.screen.history_len();
@@ -1586,7 +1610,7 @@ fn build_console(cx: &Cx, tab: &TerminalTab) -> El<App> {
             .w(0.0)
             .h(0.0)
             .child(
-                input_field(cx, tab, raw)
+                input_field(cx, tab, raw, paint.size)
                     .absolute()
                     .left(0.0)
                     .top(0.0)
@@ -1705,9 +1729,8 @@ fn mouse_reports(lines: El<App>, sid: &str, cell_w: f32, line_h: f32) -> El<App>
 /// The field laid over the cursor. At the prompt it holds the command line, which goes
 /// through the policy gate on Enter; while a program holds the terminal it stays empty and
 /// every key and paste goes to the program as it comes.
-fn input_field(cx: &Cx, tab: &TerminalTab, raw: bool) -> El<App> {
+fn input_field(cx: &Cx, tab: &TerminalTab, raw: bool, size: f32) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let sid_keys = tab.id.clone();
     let sid_change = tab.id.clone();
     let sid_paste = tab.id.clone();
@@ -1717,7 +1740,7 @@ fn input_field(cx: &Cx, tab: &TerminalTab, raw: bool) -> El<App> {
         .label("Terminal input")
         .value(if raw { "" } else { tab.command.input.as_str() })
         .family(Family::Mono)
-        .font_size(tk.text.label.size)
+        .font_size(size)
         .color(t.colors.text_strong)
         // While a program holds the keys the screen draws the cursor.
         .caret_color(if raw {
@@ -1838,7 +1861,13 @@ mod tests {
     use penta_core::{ApprovalRuleRecord, EventBus, WorkspaceStore};
 
     fn running_tab(cols: u16, rows: u16) -> TerminalTab {
-        let mut tab = TerminalTab::new("s1".into(), "Shell 1".into(), "/tmp".into(), None);
+        let mut tab = TerminalTab::new(
+            "s1".into(),
+            "Shell 1".into(),
+            "/tmp".into(),
+            None,
+            SCROLLBACK_ROWS,
+        );
         tab.life = Life::Running;
         tab.request_resize((cols, rows));
         tab
@@ -2260,6 +2289,34 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_keeps_as_many_lines_as_it_was_opened_with() {
+        let mut tab = TerminalTab::new("s1".into(), "Shell 1".into(), "/tmp".into(), None, 300);
+        tab.life = Life::Running;
+        tab.request_resize((20, 5));
+        let mut out = Vec::new();
+        for i in 0..1000 {
+            out.extend_from_slice(format!("{i}\r\n").as_bytes());
+        }
+        tab.feed(&out);
+        assert_eq!(tab.screen.history_len(), 300);
+    }
+
+    #[test]
+    fn the_text_size_setting_moves_the_terminal_text_up_and_down() {
+        let t = weft::Theme::dark();
+        let tk = Tokens::of(&t);
+        let (base, _) = text_metrics(&tk, 0);
+        let (bigger, _) = text_metrics(&tk, 3);
+        let (smaller, _) = text_metrics(&tk, -3);
+        assert_eq!(bigger, base + 3.0);
+        assert_eq!(smaller, base - 3.0);
+        assert!(
+            text_metrics(&tk, -127).0 >= MIN_TEXT,
+            "never below the floor"
+        );
+    }
+
+    #[test]
     fn the_scrollback_is_bounded() {
         let mut tab = running_tab(20, 5);
         let total = SCROLLBACK_ROWS + 50;
@@ -2338,7 +2395,13 @@ mod tests {
 
     #[test]
     fn a_shell_not_running_has_no_grid_to_change() {
-        let mut tab = TerminalTab::new("s1".into(), "Shell 1".into(), "/tmp".into(), None);
+        let mut tab = TerminalTab::new(
+            "s1".into(),
+            "Shell 1".into(),
+            "/tmp".into(),
+            None,
+            SCROLLBACK_ROWS,
+        );
         assert!(!tab.request_resize((100, 30)));
         assert_eq!(tab.pty_grid, INITIAL_PTY_GRID);
     }

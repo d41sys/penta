@@ -305,6 +305,12 @@ impl App {
             }
         };
 
+        let left = self.host.as_ref().map(|h| {
+            (
+                h.folder.canonicalize().unwrap_or_else(|_| h.folder.clone()),
+                h.name().to_owned(),
+            )
+        });
         let abandoned = panes::extensions::stop_running_jobs(&self.extensions);
         if let Some(old_host) = self.host.take() {
             agent::shutdown(&mut self.agent, &old_host);
@@ -329,6 +335,9 @@ impl App {
         {
             let mut catalog = WorkspaceCatalog::load(&cfg_path);
             catalog.select(&canonical_folder, new_host.name(), host::now_ms());
+            if let Some((folder, name)) = &left {
+                catalog.keep(folder, name, host::now_ms());
+            }
             if let Err(err) = catalog.save(&cfg_path) {
                 eprintln!("could not save Penta desktop config: {err}");
             }
@@ -339,6 +348,9 @@ impl App {
                 ..WorkspaceCatalog::default()
             };
             catalog.select(&canonical_folder, new_host.name(), host::now_ms());
+            if let Some((folder, name)) = &left {
+                catalog.keep(folder, name, host::now_ms());
+            }
             self.shell.workspace_recent = catalog.list_recent().to_vec();
         }
 
@@ -379,18 +391,7 @@ impl App {
             });
         }
 
-        let active_panes = self
-            .shell
-            .active_tab()
-            .map(|t| t.panes())
-            .unwrap_or_default();
-        if active_panes.is_empty() {
-            self.open_pane(act, Pane::History);
-        } else {
-            for pane in active_panes {
-                panes::opened(pane, self, act);
-            }
-        }
+        self.enter_workspace_tabs(act);
         self.toast(Tone::Success, format!("Switched workspace to {new_name}."));
     }
 
@@ -729,6 +730,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     rt.set_window_options(
         WindowOptions::default()
             .full_size_content()
+            .traffic_lights(shell::traffic_lights().0, shell::traffic_lights().1)
             .min_size(ui::MIN_WINDOW.0, ui::MIN_WINDOW.1)
             .remember("main"),
     );
@@ -780,7 +782,11 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     ui.send(move |app: &mut App, act| {
         app.ui = Some(handle);
         shell::footer::refresh(app);
-        app.open_pane(act, Pane::History);
+        if app.shell.appearance.restore_tabs && app.restore_tabs() {
+            app.opened_active(act);
+        } else {
+            app.open_pane(act, Pane::History);
+        }
     });
     if headless {
         // Run the first tab's load and build its rows now, so a `--snap` shows them.

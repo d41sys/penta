@@ -1,2 +1,61 @@
-# Panes still waiting for their restyle (stage B): their layout findings print but do not fail.
-# Delete a pane's line once `cargo test --test layout_lint -- <pane>` has no findings.
+# The baseline for rules 8 to 11 (parts, fill, segment, alone) of panes still waiting for their
+# restyle: `<pane> <lines|surfaces|source> <rule 8-11> <findings today>`. The found count must
+# equal the listed one, so it goes down and never up; a clean line fails until it is deleted.
+# Rules 1 to 7 have no baseline: every pane is at 0. Print the lines a run would write with
+# `cargo test --test layout_lint every_pane -- --nocapture | grep '^baseline:'`.
+agent lines 8 12
+agent surfaces 8 12
+authz lines 8 96
+authz surfaces 8 96
+blue-crypto lines 8 144
+blue-crypto surfaces 8 144
+code-review lines 8 78
+code-review surfaces 8 78
+collaborator lines 8 96
+collaborator surfaces 8 96
+comparer lines 8 204
+comparer source 9 3
+comparer surfaces 8 204
+dynamic-re lines 8 60
+dynamic-re surfaces 8 60
+extensions lines 8 156
+extensions surfaces 8 156
+findings lines 8 144
+findings surfaces 8 144
+graph lines 8 180
+graph source 8 3
+graph source 9 1
+graph surfaces 8 180
+intruder lines 8 120
+intruder surfaces 8 120
+issues lines 8 48
+issues surfaces 8 48
+match-replace lines 8 108
+match-replace surfaces 8 108
+notes lines 8 132
+notes surfaces 8 132
+poc lines 11 132
+poc surfaces 11 132
+policy-grc lines 8 114
+policy-grc surfaces 8 114
+privacy lines 8 108
+privacy surfaces 8 108
+protect lines 8 312
+protect surfaces 8 312
+repeater lines 8 360
+repeater surfaces 8 360
+reverse lines 8 300
+reverse surfaces 8 300
+scans lines 8 96
+scans surfaces 8 96
+sessions lines 8 156
+sessions source 8 1
+sessions surfaces 8 156
+sitemap lines 8 312
+sitemap surfaces 8 312
+tools lines 8 204
+tools surfaces 8 204
+websockets lines 8 228
+websockets surfaces 8 228
+workflows lines 8 132
+workflows surfaces 8 132

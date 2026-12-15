@@ -45,51 +45,57 @@ settle
 == inspector
 key Escape
 tick 100
-press organizer-inspector
+press organizer-request-mode
+tick 100
+settle
+press organizer-request-mode:menu:1
 tick 100
 settle
 == inspector-add-row
-scroll-to-end organizer-inspector-body-scroll
+scroll-to-end organizer-request-inspector-scroll
 tick 100
-focus organizer-inspector-body-req-headers-new-name:input
+focus organizer-request-inspector-req-headers-new-name:input
 type X-Debug
 tick 100
-focus organizer-inspector-body-req-headers-new-value:input
+focus organizer-request-inspector-req-headers-new-value:input
 type 1
 tick 100
-press organizer-inspector-body-req-headers-add
+press organizer-request-inspector-req-headers-add
 tick 100
-scroll-to-end organizer-inspector-body-scroll
+scroll-to-end organizer-request-inspector-scroll
 tick 100
 settle
-expect organizer-inspector-body-req-headers-new-name:input value = ""
-expect organizer-inspector-body-req-headers-4-name:input value = X-Debug
+expect organizer-request-inspector-req-headers-new-name:input value = ""
+expect organizer-request-inspector-req-headers-4-name:input value = X-Debug
 == inspector-row-removed
-press organizer-inspector-body-req-headers-0-remove
+press organizer-request-inspector-req-headers-0-remove
 tick 100
 settle
-expect organizer-inspector-body-req-headers-0-name:input value = User-Agent
-expect-missing organizer-inspector-body-req-headers-4-name:input
+expect organizer-request-inspector-req-headers-0-name:input value = User-Agent
+expect-missing organizer-request-inspector-req-headers-4-name:input
 == inspector-refused
-scroll-to-end organizer-inspector-body-scroll
+scroll-to-end organizer-request-inspector-scroll
 tick 100
-focus organizer-inspector-body-req-headers-new-name:input
+focus organizer-request-inspector-req-headers-new-name:input
 type Bad Name
 tick 100
-press organizer-inspector-body-req-headers-add
+press organizer-request-inspector-req-headers-add
 tick 100
-scroll-to-end organizer-inspector-body-scroll
+scroll-to-end organizer-request-inspector-scroll
 tick 100
 settle
-expect organizer-inspector-body-req-headers-refused w > 10
+expect organizer-request-inspector-req-headers-refused w > 10
 == render
-press organizer-inspector
+press organizer-request-mode
 tick 100
-press organizer-res-mode:1
+settle
+press organizer-request-mode:menu:2
+tick 100
+press organizer-response-mode:4
 tick 100
 settle
 == raw-again
-press organizer-res-mode:0
+press organizer-response-mode:2
 tick 100
 settle
 == new-collection

@@ -35,6 +35,17 @@ focus settings-search:input
 type corn
 tick 100
 settle
+== search-many
+focus settings-search:input
+select-all
+type proxy
+tick 100
+settle
+== search-keys
+select-all
+type palette
+tick 100
+settle
 == search-none
 focus settings-search:input
 select-all

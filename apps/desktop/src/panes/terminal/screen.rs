@@ -5,8 +5,8 @@
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
 
-/// Rows of scrollback kept per session.
-pub(super) const SCROLLBACK_ROWS: usize = 2_000;
+/// Rows of scrollback a session keeps unless Settings › Terminal says otherwise.
+pub(crate) const SCROLLBACK_ROWS: usize = 2_000;
 /// Answers given at most per `Screen::feed`: a stream of questions gets this many.
 pub(super) const MAX_REPLIES: usize = 16;
 
@@ -166,12 +166,13 @@ fn dim(v: u16) -> NonZeroU16 {
 }
 
 impl Screen {
-    pub fn new(cols: u16, rows: u16) -> Screen {
+    /// A screen of `cols` x `rows` keeping `scrollback` rows of history.
+    pub fn new(cols: u16, rows: u16, scrollback: usize) -> Screen {
         Screen {
             parser: vt100::Parser::new_with_callbacks(
                 dim(rows),
                 dim(cols),
-                SCROLLBACK_ROWS,
+                scrollback,
                 Hooks::default(),
             ),
             history: VecDeque::new(),

@@ -1,16 +1,19 @@
-//! The Terminal section (the shell a new terminal runs) and the Keyboard section (every
-//! shortcut, filtered by name or keys).
+//! The Terminal section (the shell a new terminal runs, its scrollback and text size) and the
+//! Keyboard section (every shortcut, found by the Settings search).
 
 use weft::kit::Tone;
 use weft::{Align, Cx, El, col, row};
 
 use crate::App;
-use crate::ui::{self, Kind, Tokens, form, space, text};
+use crate::shell::appearance::TERMINAL_TEXT_RANGE;
+use crate::ui::{self, Kind, Size, Tokens, space, text};
 
+use super::change;
+use super::page::{self, Group, Row, Stepper, footer, status_text};
 use super::prefs::{
-    TERMINAL_PREFS_KV, TerminalPrefs, load_terminal_prefs, save_kv_json, validate_shell_setting,
+    SCROLLBACK_RANGE, TERMINAL_PREFS_KV, TerminalPrefs, load_terminal_prefs, save_kv_json,
+    validate_shell_setting,
 };
-use super::{footer, status_text};
 
 #[derive(Debug, Default)]
 pub(super) struct WorkbenchState {
@@ -19,8 +22,6 @@ pub(super) struct WorkbenchState {
     pub terminal_saved: Option<TerminalPrefs>,
     pub terminal_saving: bool,
     pub shell_status: Option<Result<Option<String>, String>>,
-    /// The Keyboard section's filter.
-    pub shortcut_filter: String,
 }
 
 impl WorkbenchState {
@@ -91,7 +92,8 @@ fn save_terminal(app: &mut App) {
     );
 }
 
-pub(super) fn terminal_section(app: &App, cx: &Cx) -> El<App> {
+/// The shell row's control: the command, and what it resolves to.
+fn shell_control(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let wb = &app.scope.workbench;
@@ -141,14 +143,98 @@ pub(super) fn terminal_section(app: &App, cx: &Cx) -> El<App> {
         Some(Err(err)) => shell = shell.child(note(Tone::Danger, "Not found", err.clone())),
         None => {}
     }
-    let rows = vec![form::stacked(
+    shell
+}
+
+pub(super) fn load_terminal_section(app: &mut App) {
+    if !app.scope.workbench.terminal_loaded {
+        load_terminal(app);
+    }
+}
+
+pub(super) fn terminal_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+    let wb = &app.scope.workbench;
+    let rows = wb.terminal.scrollback_rows();
+    let default_rows = crate::panes::terminal::SCROLLBACK_ROWS;
+    let scrollback = Stepper {
+        base: "scrollback",
+        shown: format!("{rows} lines"),
+        can_down: rows > SCROLLBACK_RANGE.0,
+        can_up: rows < SCROLLBACK_RANGE.1,
+        is_default: rows == default_rows,
+    }
+    .build(
         cx,
-        "settings-row-terminal-shell",
-        "Shell",
-        "The command a new terminal runs. Leave it empty for your login shell.",
-        shell,
-    )];
-    form::rows(cx, "settings-terminal", rows)
+        |s, _| nudge_scrollback(s, false),
+        |s, _| nudge_scrollback(s, true),
+        move |s, _| s.scope.workbench.terminal.scrollback = default_rows,
+    );
+    let delta = app.shell.appearance.terminal_text;
+    let tk = Tokens::of(cx.theme());
+    let text_size = Stepper {
+        base: "terminal-text",
+        shown: format!("{} px", crate::panes::terminal::text_metrics(&tk, delta).0),
+        can_down: delta > TERMINAL_TEXT_RANGE.0,
+        can_up: delta < TERMINAL_TEXT_RANGE.1,
+        is_default: delta == 0,
+    }
+    .build(
+        cx,
+        |s, a| {
+            change(s, a, |ap| {
+                page::nudge(&mut ap.terminal_text, false, 1, TERMINAL_TEXT_RANGE)
+            })
+        },
+        |s, a| {
+            change(s, a, |ap| {
+                page::nudge(&mut ap.terminal_text, true, 1, TERMINAL_TEXT_RANGE)
+            })
+        },
+        |s, a| change(s, a, |ap| ap.terminal_text = 0),
+    );
+    vec![
+        Group::new(
+            "Shell",
+            vec![
+                Row::stacked(
+                    cx,
+                    "settings-row-terminal-shell",
+                    "Shell",
+                    "The command a new terminal runs. Leave it empty for your login shell.",
+                    shell_control(app, cx),
+                ),
+                Row::auto(
+                    cx,
+                    size,
+                    "settings-row-scrollback",
+                    "Scrollback",
+                    "How many lines of output a terminal keeps above the screen.",
+                    scrollback,
+                ),
+            ],
+        )
+        .notes(["The shell and the scrollback apply to terminals you open after saving."]),
+        Group::new(
+            "Display",
+            vec![Row::auto(
+                cx,
+                size,
+                "settings-row-terminal-text",
+                "Text size",
+                "The size of the terminal's text. The interface's own size is under Appearance.",
+                text_size,
+            )],
+        ),
+    ]
+}
+
+fn nudge_scrollback(app: &mut App, up: bool) {
+    page::nudge(
+        &mut app.scope.workbench.terminal.scrollback,
+        up,
+        1_000,
+        SCROLLBACK_RANGE,
+    );
 }
 
 pub(super) fn terminal_actions(app: &App, cx: &Cx) -> Option<El<App>> {
@@ -171,86 +257,25 @@ pub(super) fn terminal_actions(app: &App, cx: &Cx) -> Option<El<App>> {
     ))
 }
 
-/// The shortcuts whose name or keys hold `filter`, case aside.
-fn shortcuts_matching(
-    table: Vec<(&'static str, String)>,
-    filter: &str,
-) -> Vec<(&'static str, String)> {
-    let q = filter.trim().to_lowercase();
-    table
+/// Every shortcut, found by its name or its keys. They are fixed: the table that registers them
+/// holds one chord each, so there is nothing here to rebind.
+pub(super) fn keyboard_groups(_app: &App, cx: &Cx, _size: Size) -> Vec<Group> {
+    let rows = crate::shell::shortcut_table()
         .into_iter()
-        .filter(|(label, keys)| {
-            q.is_empty() || label.to_lowercase().contains(&q) || keys.to_lowercase().contains(&q)
-        })
-        .collect()
-}
-
-pub(super) fn keyboard_section(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let filter = &app.scope.workbench.shortcut_filter;
-    let shown = shortcuts_matching(crate::shell::shortcut_table(), filter);
-    let search = ui::field(
-        cx,
-        "settings-keyboard-filter",
-        "Filter shortcuts",
-        filter.clone(),
-    )
-    .placeholder("Filter by name or keys")
-    .on_change(|s: &mut App, _, v| s.scope.workbench.shortcut_filter = v)
-    .build(cx)
-    .w_full();
-    let mut rows = Vec::with_capacity(shown.len());
-    for (i, (label, keys)) in shown.iter().enumerate() {
-        rows.push(
-            row()
-                .key(format!("settings-shortcut-{i}"))
-                .w_full()
-                .h(tk.row_h)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(text::body(t, *label).tooltip(*label).grow(1.0).min_w(0.0))
-                .child(ui::key_hint(cx, [keys.as_str()])),
-        );
-    }
-    let mut body = col()
-        .key("settings-keyboard")
-        .w_full()
-        .gap(tk.block)
-        .child(search);
-    body = if rows.is_empty() {
-        body.child(
-            text::label(
-                t,
-                format!("No shortcut matches \u{201c}{}\u{201d}.", filter.trim()),
+        .enumerate()
+        .map(|(i, (label, keys))| {
+            Row::inline(
+                cx,
+                &format!("settings-shortcut-{i}"),
+                label,
+                "",
+                ui::key_hint(cx, [keys.as_str()]),
             )
-            .key("settings-keyboard-none"),
-        )
-    } else {
-        body.child(form::rows(cx, "settings-keyboard-table", rows))
-    };
-    body
-}
-
-#[cfg(test)]
-mod tests {
-    use super::shortcuts_matching;
-
-    #[test]
-    fn the_shortcut_filter_matches_names_and_keys_case_aside() {
-        let table = vec![
-            ("Open command palette", "⌘K".to_string()),
-            ("Settings", "⌘,".to_string()),
-        ];
-        assert_eq!(shortcuts_matching(table.clone(), "").len(), 2);
-        assert_eq!(
-            shortcuts_matching(table.clone(), "PALETTE"),
-            vec![("Open command palette", "⌘K".to_string())]
-        );
-        assert_eq!(
-            shortcuts_matching(table.clone(), "⌘,"),
-            vec![("Settings", "⌘,".to_string())]
-        );
-        assert!(shortcuts_matching(table, "zzz").is_empty());
-    }
+            .also(&keys)
+        })
+        .collect();
+    vec![
+        Group::new("Shortcuts", rows)
+            .notes(["Shortcuts are fixed in this version. Search by name or by the keys."]),
+    ]
 }

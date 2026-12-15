@@ -723,6 +723,7 @@ fn late_start_cleanup_kills_a_shell_from_a_closed_tab_or_previous_workspace() {
                 "Shell 1".into(),
                 String::new(),
                 None,
+                super::screen::SCROLLBACK_ROWS,
             ));
             if switch_workspace {
                 app.switch_workspace(act, next.clone());

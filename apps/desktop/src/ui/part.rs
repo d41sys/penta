@@ -1,0 +1,338 @@
+//! A part of a pane: the one component that draws a title strip, a body, a well and what
+//! separates a part from its neighbour. A pane composes parts; it never draws its own strip,
+//! its own grey fill, a radius or a split line.
+//!
+//! Two looks ([`Parts`], Settings › Appearance › Parts) come from the theme, so a part needs no
+//! argument for them:
+//!
+//! - **Lines** (the default): one canvas. A part has a tinted title strip; what a part holds in
+//!   an editor, a viewer or a list is a well on the grey fill with the control radius and a
+//!   1 px line; adjacent parts are told apart by a hairline (a split's bar).
+//! - **Surfaces**: each part is a filled, radiused surface. Adjacent parts have a gap between
+//!   them and nothing is outlined.
+//!
+//! Every part is keyed `<key>`, its strip `<key>-strip`, its body `<key>-body` and a well in it
+//! `<key>-well`; a split's bar is `<key>:divider` and holds `<key>:rule` in Lines.
+//! The layout lint reads those keys.
+
+use weft::kit::Tone;
+use weft::{Align, Color, Edges, El, Role, Theme, col, el, row};
+
+use super::layout::text_w;
+use super::text;
+use super::tokens::{Parts, Tokens, color, space};
+use crate::App;
+
+/// The width a strip's title keeps beside its actions in either half of a split at the smallest
+/// window.
+const TITLE_ROOM: f32 = super::layout::MIN_WINDOW.0 / 4.0;
+
+/// A part being built: see [`part`].
+pub struct Part {
+    key: String,
+    title: Option<String>,
+    actions: Vec<El<App>>,
+    /// A strip somebody else built (a tool's input bar); it replaces the title and actions.
+    bar: Option<El<App>>,
+    body: Vec<El<App>>,
+    well: bool,
+}
+
+/// A part keyed `key`. Chain [`Part::title`],
+/// [`Part::actions`], then [`Part::body`] (plain content) or [`Part::well`] (an editor, a
+/// viewer, a list on the grey fill), then [`Part::build`].
+pub fn part(key: impl Into<String>) -> Part {
+    Part {
+        key: key.into(),
+        title: None,
+        actions: Vec::new(),
+        bar: None,
+        body: Vec::new(),
+        well: false,
+    }
+}
+
+impl Part {
+    /// The strip's title (13/600), at its start.
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// The strip's actions at its end (28 px buttons, view tabs).
+    pub fn actions(mut self, actions: impl IntoIterator<Item = El<App>>) -> Self {
+        self.actions.extend(actions);
+        self
+    }
+
+    /// A strip built by [`title_strip`] or [`super::section_header`] in place of the title and
+    /// actions (it can carry a count and a status).
+    pub fn bar(mut self, bar: El<App>) -> Self {
+        self.bar = Some(bar);
+        self
+    }
+
+    /// The part's content, as it is. Several elements are laid out one under the other.
+    pub fn body(mut self, body: impl IntoIterator<Item = El<App>>) -> Self {
+        self.body.extend(body);
+        self
+    }
+
+    /// The part's content as a well: grey fill, the control radius and a 1 px line (none in
+    /// Surfaces), held in by the inset. `content` fills it; it clips to the corners.
+    pub fn well(mut self, content: El<App>) -> Self {
+        self.body.push(content);
+        self.well = true;
+        self
+    }
+
+    pub fn build(self, t: &Theme) -> El<App> {
+        let tk = Tokens::of(t);
+        let mut root = col().key(self.key.as_str()).min_w(0.0);
+        if tk.parts == Parts::Surfaces {
+            root = root
+                .fill(color::surface(t))
+                .radius(tk.radius.control)
+                .clip();
+        }
+        let strip_key = format!("{}-strip", self.key);
+        let bar = match self.bar {
+            Some(bar) => Some(bar),
+            None if self.title.is_some() || !self.actions.is_empty() => Some(title_strip(
+                t,
+                &strip_key,
+                self.title.as_deref(),
+                None,
+                None,
+                self.actions,
+            )),
+            None => None,
+        };
+        // A well under a strip keeps a gap from it; one at the top of a part, the inset.
+        let top = if bar.is_some() { tk.gap } else { tk.inset };
+        root = root.children(bar);
+        let body = if self.well {
+            let key = format!("{}-well", self.key);
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .pad_edges(Edges {
+                    top,
+                    right: tk.inset,
+                    bottom: tk.inset,
+                    left: tk.inset,
+                })
+                .child(well(t, &key, self.body))
+        } else {
+            col().w_full().grow(1.0).min_h(0.0).children(self.body)
+        };
+        root.child(body.key(format!("{}-body", self.key)))
+    }
+}
+
+/// A title strip: a tinted row, `title` and a muted `count` or a toned `status` at its start,
+/// `actions` at its end. Parts draw theirs through [`Part`]; this is the one place a strip is
+/// made, and what [`super::section_header`] returns.
+pub fn title_strip(
+    t: &Theme,
+    key: &str,
+    title: Option<&str>,
+    count: Option<&str>,
+    status: Option<(String, Tone)>,
+    actions: impl IntoIterator<Item = El<App>>,
+) -> El<App> {
+    let tk = Tokens::of(t);
+    let mut bar = row()
+        .key(key)
+        .w_full()
+        .shrink(0.0)
+        .h(tk.control_h + 2.0 * space::XS)
+        .pad_xy(tk.inset, 0.0)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .fill(color::strip(t));
+    if let Some(title) = title {
+        let head = text::body_strong(t, title).role(Role::Heading).min_w(0.0);
+        // A title a narrow part can cut carries its whole words.
+        bar = bar.child(if text_w(tk.text.body.size, title) > TITLE_ROOM {
+            head.tooltip(title)
+        } else {
+            head
+        });
+    }
+    if let Some(count) = count {
+        bar = bar.child(
+            text::label(t, count)
+                .color(t.colors.text_muted)
+                .tabular_nums()
+                .shrink(0.0),
+        );
+    }
+    if let Some((words, tone)) = status {
+        bar = bar.child(
+            text::label(t, words)
+                .color(super::tool::tone_ink(t, tone))
+                .shrink(0.0),
+        );
+    }
+    bar.child(el().grow(1.0)).children(actions)
+}
+
+/// A well keyed `key` holding `content`: the grey fill, the control radius, a 1 px line in
+/// Lines. The one place a well is framed.
+pub fn well(t: &Theme, key: &str, content: impl IntoIterator<Item = El<App>>) -> El<App> {
+    frame(
+        col()
+            .key(key)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .min_w(0.0)
+            .clip()
+            .children(content),
+        t,
+        None,
+    )
+}
+
+/// The width of the line a frame draws, which the words inside give up of their inset.
+pub(super) const LINE: f32 = 1.0;
+
+/// `el` as a well: the grey fill, the control radius and the well's 1 px line, or `line` (a
+/// field's focus line) when it has one.
+pub(super) fn frame<S>(el: El<S>, t: &Theme, line: Option<Color>) -> El<S> {
+    el.fill(color::well(t))
+        .radius(Tokens::of(t).radius.control)
+        .border(LINE, line.unwrap_or_else(|| color::well_line(t)))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use weft::{Cx, Runtime};
+
+    use super::*;
+    use crate::backend::workspace_catalog::create_workspace_dir;
+    use crate::shell::appearance::Appearance;
+    use crate::ui::split::DIVIDER;
+    use crate::ui::{SplitState, split};
+
+    const SIZE: (f32, f32) = (900.0, 600.0);
+
+    fn parts_view(app: &App, cx: &Cx) -> El<App> {
+        let _ = app;
+        let t = cx.theme();
+        let first = part("pa").title("Request").body([el().h(80.0)]).build(t);
+        let second = part("pb").title("Response").well(el().h(80.0)).build(t);
+        let side_a = part("sa").title("List").body([el().h(40.0)]).build(t);
+        let side_b = part("sb").title("Detail").well(el().h(40.0)).build(t);
+        col()
+            .w_full()
+            .h_full()
+            .child(col().w_full().h(300.0).child(first).child(second))
+            .child(
+                split("sp", "Resize", &SplitState::default(), (SIZE.0, 200.0)).build(
+                    cx,
+                    side_a,
+                    side_b,
+                    |s: &mut App| &mut s.agent.autonomous.chats_split,
+                ),
+            )
+    }
+
+    fn window(parts: Parts) -> (tempfile::TempDir, Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(App::new(&dir, true), parts_view, SIZE, 1.0, false);
+        rt.set_fonts(crate::ui::fonts());
+        let mut a = Appearance::default();
+        a.look.parts = parts;
+        let (light, dark) = a.themes();
+        rt.set_themes(light, dark);
+        rt.advance(0.1);
+        (temp, rt)
+    }
+
+    /// The corner radius of the filled box over `key`'s rect, and whether a visible border is
+    /// drawn round it.
+    fn drawn(rt: &mut Runtime<App>, key: &str) -> (f32, bool) {
+        let r = rt.rect_of(key).unwrap_or_else(|| panic!("{key} is drawn"));
+        let rect = format!("rect: {r:?}");
+        let cmds: Vec<String> = rt.frame().cmds.iter().map(|c| format!("{c:?}")).collect();
+        let fill = cmds
+            .iter()
+            .find(|c| c.starts_with("Rect {") && c.contains(&rect))
+            .unwrap_or_else(|| panic!("{key} is filled"));
+        let at = fill.find("tl: ").expect("a radius") + 4;
+        let radius = fill[at..fill[at..].find(',').unwrap() + at]
+            .parse()
+            .unwrap();
+        // A transparent line (a well in Surfaces keeps its width, so focus moves nothing) is no line.
+        let border = cmds
+            .iter()
+            .any(|c| c.starts_with("Border {") && c.contains(&rect) && !c.contains("a: 0.0"));
+        (radius, border)
+    }
+
+    #[test]
+    fn lines_draw_a_rule_between_parts_and_no_gap() {
+        let (_dir, mut rt) = window(Parts::Lines);
+        let (a, rule, b) = (
+            rt.rect_of("sa").unwrap(),
+            rt.rect_of("sp:rule")
+                .expect("a split's bar draws a line between the parts"),
+            rt.rect_of("sb").unwrap(),
+        );
+        assert_eq!(rule.w, 1.0);
+        assert!(a.x + a.w <= rule.x && rule.x + rule.w <= b.x);
+    }
+
+    #[test]
+    fn surfaces_leave_a_gap_between_parts_and_draw_no_rule() {
+        let (_dir, mut rt) = window(Parts::Surfaces);
+        let (a, b) = (rt.rect_of("sa").unwrap(), rt.rect_of("sb").unwrap());
+        assert!(
+            (b.x - (a.x + a.w) - DIVIDER).abs() < 0.01,
+            "a gap of {DIVIDER} between the surfaces"
+        );
+        assert!(
+            rt.rect_of("sp:rule").is_none(),
+            "a split's bar is the gap between two surfaces"
+        );
+        // Each part is a radiused surface.
+        let (radius, border) = drawn(&mut rt, "pa");
+        assert!(radius > 0.0 && !border, "{radius} {border}");
+    }
+
+    #[test]
+    fn a_well_has_the_control_radius_in_both_looks_and_a_line_only_in_lines() {
+        for parts in Parts::ALL {
+            let (_dir, mut rt) = window(parts);
+            let (radius, border) = drawn(&mut rt, "pb-well");
+            assert!(radius > 0.0, "{parts:?}: a well with square corners");
+            assert_eq!(border, parts == Parts::Lines, "{parts:?}: the 1 px line");
+        }
+    }
+
+    #[test]
+    fn the_title_strip_is_the_parts_first_element_and_keeps_its_height() {
+        for parts in Parts::ALL {
+            let (_dir, mut rt) = window(parts);
+            let (part, strip) = (rt.rect_of("pa").unwrap(), rt.rect_of("pa-strip").unwrap());
+            assert_eq!((strip.x, strip.y, strip.w), (part.x, part.y, part.w));
+            assert_eq!(strip.h, 40.0);
+        }
+    }
+
+    #[test]
+    fn the_look_rides_the_theme() {
+        for parts in Parts::ALL {
+            let mut a = Appearance::default();
+            a.look.parts = parts;
+            let (light, dark) = a.themes();
+            assert_eq!(Tokens::of(&light).parts, parts);
+            assert_eq!(Tokens::of(&dark).parts, parts);
+        }
+    }
+}

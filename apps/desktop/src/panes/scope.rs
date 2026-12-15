@@ -22,8 +22,6 @@ use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space};
 
 const DESKTOP_SCOPE_KV: &str = "desktop_scope";
 const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
-/// The page's widest line.
-const PAGE_MAX_W: f32 = 880.0;
 /// A field that takes a host or a regex.
 const PATTERN_W: f32 = 220.0;
 const PORT_W: f32 = 96.0;
@@ -1100,7 +1098,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 )
             });
     }
-    let page_w = (width - 2.0 * tk.inset).min(PAGE_MAX_W);
+    let page_w = (width - 2.0 * tk.inset).min(form::COLUMN_W);
     let page = form::sections(
         "scope-sections",
         [
@@ -1120,7 +1118,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 .h(0.0)
                 .fade_scroll_y(cx, "scope-scroll", ui::Surface::Island)
                 .pad_xy(tk.inset, space::LG)
-                .child(col().w_full().max_w(PAGE_MAX_W).child(page)),
+                .child(form::column("scope-column", page)),
         )
         .child(ui::divider(t))
         .child(footer(app, cx))

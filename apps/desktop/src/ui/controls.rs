@@ -20,9 +20,10 @@ use crate::App;
 pub enum Kind {
     /// The one filled action of a pane: Send, Forward, Save.
     Primary,
-    /// Every other action that is a button: a raised fill with a line.
+    /// Every other action that is a button: a filled button.
     Quiet,
-    /// Words only until the pointer is on it: actions beside a primary, row tools.
+    /// An outlined button on the surface: actions beside a primary, row tools. A text button
+    /// is always a fill or an outline; words with neither are not a button.
     Ghost,
     /// Something that deletes or purges: quiet, in the danger ink.
     Danger,
@@ -51,19 +52,69 @@ pub fn button(cx: &Cx, key: &str, label: &str, kind: Kind) -> Button<App> {
     match kind {
         Kind::Primary => b.variant(ButtonVariant::Primary),
         Kind::Quiet => b.variant(ButtonVariant::Secondary),
-        Kind::Ghost => b.variant(ButtonVariant::Ghost),
+        Kind::Ghost => b.variant(ButtonVariant::Outline),
         Kind::Danger => b.variant(ButtonVariant::Secondary).danger(true),
     }
 }
 
-/// A square icon button of the pane body's height; `label` is its name and tooltip.
-pub fn icon_button(cx: &Cx, key: &str, label: &str, glyph: impl Into<Icon>) -> IconButton<App> {
-    IconButton::new(key, label, glyph).size(size_of(cx.theme()))
+/// A square icon button of the pane body's height; `label` is its name and its tooltip.
+pub fn icon_button(cx: &Cx, key: &str, label: &str, glyph: impl Into<Icon>) -> IconBtn {
+    IconBtn::new(
+        IconButton::new(key, label, glyph).size(size_of(cx.theme())),
+        label,
+    )
 }
 
-/// A square icon button for the top bar and an island's header (28 px).
-pub fn chrome_button(key: &str, label: &str, glyph: impl Into<Icon>) -> IconButton<App> {
-    IconButton::new(key, label, glyph).size(ButtonSize::Compact)
+/// A square icon button for the top bar and an island's header (28 px); `label` is its name
+/// and its tooltip.
+pub fn chrome_button(key: &str, label: &str, glyph: impl Into<Icon>) -> IconBtn {
+    IconBtn::new(
+        IconButton::new(key, label, glyph).size(ButtonSize::Compact),
+        label,
+    )
+}
+
+/// An icon button: it fills under the pointer, and it always carries its name as a tooltip,
+/// since a picture alone does not say what it does. Built by [`icon_button`] and
+/// [`chrome_button`].
+pub struct IconBtn {
+    button: IconButton<App>,
+    tooltip: String,
+}
+
+impl IconBtn {
+    fn new(button: IconButton<App>, tooltip: &str) -> IconBtn {
+        IconBtn {
+            button,
+            tooltip: tooltip.to_string(),
+        }
+    }
+
+    /// Reads as pressed while on (a panel is open, a mode is chosen).
+    pub fn selected(mut self, on: bool) -> Self {
+        self.button = self.button.selected(on);
+        self
+    }
+
+    /// Reads as open while `open` (it holds a popup).
+    pub fn expanded(mut self, open: bool) -> Self {
+        self.button = self.button.expanded(open);
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.button = self.button.disabled(disabled);
+        self
+    }
+
+    pub fn on_press(mut self, f: impl Fn(&mut App, &mut Act) + 'static) -> Self {
+        self.button = self.button.on_press(f);
+        self
+    }
+
+    pub fn build(self, cx: &Cx) -> El<App> {
+        self.button.build(cx).tooltip(self.tooltip)
+    }
 }
 
 /// A compact, optically concentric close button nested inside a rounded tab, pill, or chip.
@@ -349,8 +400,15 @@ impl Segmented {
         let cell_key = key.clone();
         let focus_ring = cx.theme().colors.focus_ring;
         let t = cx.theme();
+        // A segment's words go semibold when it is chosen: each keeps the room of its bold
+        // words (the kit's cell padding either side), so a choice moves no other segment.
+        let widths: Vec<f32> = labels
+            .iter()
+            .map(|l| super::layout::strong_w(t.text.sm.size, l) + 2.0 * (t.spacing.s3 + 1.0))
+            .collect();
         let track = track.build_with(cx, move |i, cell| {
             let mut cell = cell
+                .min_w(widths[i])
                 .key(format!("{cell_key}:{i}"))
                 .role(Role::Radio)
                 .label(labels[i].clone())
@@ -393,4 +451,61 @@ pub fn controls(cx: &Cx, items: impl IntoIterator<Item = El<App>>) -> El<App> {
         .gap(Tokens::of(cx.theme()).gap)
         .align(Align::Center)
         .children(items)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::cell::Cell;
+
+    use weft::Runtime;
+
+    use super::*;
+    use crate::backend::workspace_catalog::create_workspace_dir;
+    use crate::shell::appearance::Appearance;
+
+    const CHOICES: [&str; 3] = ["Lines", "Wide surfaces", "Mi"];
+
+    thread_local! {
+        static CHOSEN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn view(_: &App, cx: &Cx) -> El<App> {
+        col().child(
+            segmented("seg", "Choice", CHOICES)
+                .selected(Some(CHOSEN.get()))
+                .on_select(|_, _, _| {})
+                .build(cx),
+        )
+    }
+
+    /// The width of the track and of each segment with segment `chosen` chosen.
+    fn widths(chosen: usize) -> Vec<f32> {
+        CHOSEN.set(chosen);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(App::new(&dir, true), view, (600.0, 200.0), 1.0, false);
+        rt.set_fonts(crate::ui::fonts());
+        let (light, dark) = Appearance::default().themes();
+        rt.set_themes(light, dark);
+        rt.advance(0.1);
+        std::iter::once("seg".to_string())
+            .chain((0..CHOICES.len()).map(|i| format!("seg:{i}")))
+            .map(|k| rt.rect_of(&k).unwrap().w)
+            .collect()
+    }
+
+    #[test]
+    fn a_segments_width_does_not_change_when_it_is_chosen() {
+        let first = widths(0);
+        for chosen in 1..CHOICES.len() {
+            let now = widths(chosen);
+            for (i, (a, b)) in first.iter().zip(&now).enumerate() {
+                assert!(
+                    (a - b).abs() < 0.01,
+                    "element {i} is {a} px with the first chosen and {b} px with {chosen} chosen"
+                );
+            }
+        }
+    }
 }

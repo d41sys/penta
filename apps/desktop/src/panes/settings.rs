@@ -1,34 +1,38 @@
 //! Settings: a centred popup over the window (`open`, `overlay`). A nav down its left side
-//! lists the sections and a search that filters them and their settings by name; the open
-//! section's rows sit beside it, a name and a line on what it does at the start of each row
-//! and its control at the end. A panel too narrow for the nav folds it into a select above.
+//! lists the sections and a search that filters the rows of every section by name and words;
+//! the open section's groups sit beside it, each row a name and a line on what it does at the
+//! start and its control at the end ([`page`]). A panel too narrow for the nav folds it into a
+//! select above.
 //!
 //! Every setting shown changes the running app. The sections are one table ([`SPECS`]): a
-//! section is a [`Section`] variant, its entry, and the fn that draws its rows.
+//! section is a [`Section`] variant, its entry, and the fn that makes its groups.
 
+mod advanced;
 mod agent_page;
+mod agents;
+mod appearance;
+mod general;
+mod network;
+mod page;
 mod prefs;
+mod target;
 mod workbench;
 mod workspace_page;
 
 use penta_core::WorkspaceStore;
-use penta_policy::ScopeRuleKind;
 use penta_pty::PtyConfig;
-use weft::kit::{Choice, Tone};
 use weft::motion::{Motion, Transition};
 use weft::{
-    Act, Align, Cx, Edges, El, FileChoice, Icon, Justify, Placement, Role, SaveOptions, col, el,
-    icon, overlay as layer, row, wrap_row,
+    Act, Align, Cx, Edges, El, Icon, Placement, Role, col, el, icon, overlay as layer, row,
 };
 
+use self::page::Group;
 use crate::App;
-use crate::panes::{Pane, scope};
-use crate::shell::appearance::{Appearance, CORNERS, DENSITIES, Layout, TabsPlace, ThemePref};
-use crate::shell::browser::{BrowserPrefs, BrowserView, ProfileMode};
+use crate::shell::appearance::Appearance;
+use crate::shell::browser::BrowserView;
 use crate::shell::host::ProxyPage;
 use crate::shell::icons;
-use crate::theme::{Accent, BASE_FONT_SIZE, FONT_SIZE_RANGE};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, space, text};
+use crate::ui::{self, FadeScroll, Size, Tokens, space, text};
 
 /// The popup's size when the window has the room.
 const PANEL: (f32, f32) = (880.0, 620.0);
@@ -38,8 +42,6 @@ const PANEL_MARGIN: f32 = space::XL;
 const NAV_W: f32 = 220.0;
 /// Below this width the nav folds into a select above the section.
 const FOLD_W: f32 = 640.0;
-const LOOPBACK: &str = "127.0.0.1";
-const ALL_INTERFACES: &str = "0.0.0.0";
 
 /// A section of Settings, in nav order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,12 +62,10 @@ struct Spec {
     id: &'static str,
     label: &'static str,
     icon: fn() -> Icon,
-    /// The names of its settings, for the search.
-    settings: &'static [&'static str],
     /// Reads what the section shows and is not read yet.
     load: fn(&mut App),
-    /// Its rows at a width class.
-    body: fn(&App, &Cx, Size) -> El<App>,
+    /// Its groups of rows at a width class.
+    groups: fn(&App, &Cx, Size) -> Vec<Group>,
     /// Its actions (a status, then Save and the like), pinned under the rows.
     actions: fn(&App, &Cx) -> Option<El<App>>,
 }
@@ -76,104 +76,64 @@ const SPECS: [Spec; 8] = [
         id: "general",
         label: "General",
         icon: icons::settings,
-        settings: &["Testing browser", "Browser profile"],
-        load: load_general,
-        body: general_section,
+        load: general::load,
+        groups: general::groups,
         actions: |_, _| None,
     },
     Spec {
         id: "appearance",
         label: "Appearance",
         icon: icons::palette,
-        settings: &[
-            "Theme",
-            "Light",
-            "Dark",
-            "Accent color",
-            "Layout",
-            "Density",
-            "Corners",
-            "UI font size",
-            "Tabs",
-            "Status bar",
-        ],
         load: |_| {},
-        body: appearance_section,
-        actions: appearance_actions,
+        groups: appearance::groups,
+        actions: appearance::actions,
     },
     Spec {
         id: "proxy",
         label: "Proxy and TLS",
         icon: icons::global,
-        settings: &[
-            "Listener",
-            "Bind address",
-            "Port",
-            "CA certificate",
-            "Export CA",
-            "SOCKS5 proxy",
-            "Assessment User-Agent",
-        ],
-        load: load_proxy_section,
-        body: proxy_section,
-        actions: proxy_actions,
+        load: network::load,
+        groups: network::groups,
+        actions: network::actions,
     },
     Spec {
         id: "scope",
         label: "Target scope",
         icon: icons::target,
-        settings: &[
-            "Allowed hosts",
-            "Denied hosts",
-            "Allow loopback target",
-            "Record out-of-scope traffic",
-            "Advanced rules",
-        ],
-        load: load_scope_section,
-        body: target_section,
-        actions: scope_actions,
+        load: target::load,
+        groups: target::groups,
+        actions: target::actions,
     },
     Spec {
         id: "agents",
         label: "Agents",
         icon: || weft::Builtin::Bot.icon(),
-        settings: &[
-            "LLM providers",
-            "Circuit breakers",
-            "ACP agents",
-            "Credential vault",
-            "Noise governor",
-            "Approval rules",
-        ],
-        load: load_agents_section,
-        body: agents_section,
+        load: agents::load,
+        groups: agents::groups,
         actions: |_, _| None,
     },
     Spec {
         id: "terminal",
         label: "Terminal",
         icon: || weft::Builtin::SquareTerminal.icon(),
-        settings: &["Shell"],
-        load: load_terminal_section,
-        body: |app, cx, _| workbench::terminal_section(app, cx),
+        load: workbench::load_terminal_section,
+        groups: workbench::terminal_groups,
         actions: workbench::terminal_actions,
     },
     Spec {
         id: "keyboard",
         label: "Keyboard",
         icon: || weft::Builtin::CommandKey.icon(),
-        settings: &["Keyboard shortcuts"],
         load: |_| {},
-        body: |app, cx, _| workbench::keyboard_section(app, cx),
+        groups: workbench::keyboard_groups,
         actions: |_, _| None,
     },
     Spec {
         id: "advanced",
         label: "Advanced",
         icon: || weft::Builtin::Blocks.icon(),
-        settings: &["REST API", "Storage and integrity", "Export archive"],
-        load: load_workspace_services,
-        body: advanced_section,
+        load: advanced::load,
+        groups: advanced::groups,
         actions: |_, _| None,
     },
 ];
@@ -208,38 +168,30 @@ impl Section {
     }
 }
 
-/// A search result: a section whose name matches, or one of its settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Hit {
-    section: Section,
-    setting: Option<&'static str>,
-}
-
-/// What the search `query` finds, case aside: each section whose name holds it, then each
-/// setting whose name does, in nav order. Empty for an empty query.
-fn hits(query: &str) -> Vec<Hit> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+/// What the search finds: each section with rows that match, with just those groups and rows.
+/// Empty for an empty query. Rows do not depend on the width, so any class finds the same.
+fn results(app: &App, cx: &Cx, size: Size) -> Vec<(Section, Vec<Group>)> {
+    let terms = page::terms(&app.scope.query);
+    if terms.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for section in Section::ALL {
-        if section.label().to_lowercase().contains(&q) {
-            out.push(Hit {
-                section,
-                setting: None,
-            });
-        }
-        for name in section.spec().settings {
-            if name.to_lowercase().contains(&q) {
-                out.push(Hit {
-                    section,
-                    setting: Some(name),
-                });
-            }
-        }
-    }
-    out
+    Section::ALL
+        .into_iter()
+        .filter_map(|section| {
+            let found = page::filtered((section.spec().groups)(app, cx, size), &terms);
+            (page::count(&found) > 0).then_some((section, found))
+        })
+        .collect()
+}
+
+/// The section on screen while a search is typed: the chosen one if the search finds rows in
+/// it, else the first the search finds. `None` when it finds nothing.
+fn shown_in(found: &[(Section, Vec<Group>)], chosen: Section) -> Option<Section> {
+    found
+        .iter()
+        .find(|(s, _)| *s == chosen)
+        .or_else(|| found.first())
+        .map(|(s, _)| *s)
 }
 
 #[derive(Debug, Default)]
@@ -274,6 +226,11 @@ impl State {
                 || p.settings.port.to_string() != self.port_input.trim()
         })
     }
+
+    /// Whether a search is typed.
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
 }
 
 /// Open Settings as the centred popup, on the section it was last on.
@@ -303,10 +260,15 @@ fn close(app: &mut App) {
     s.profile_open = false;
 }
 
-/// Read what the shown section needs and is not read yet.
+/// Read what the shown section needs and is not read yet; while a search is typed, what every
+/// section needs, since any may hold a row it finds.
 fn load(app: &mut App) {
-    if let Some(section) = shown(&app.scope) {
-        (section.spec().load)(app);
+    if app.scope.searching() {
+        for section in Section::ALL {
+            (section.spec().load)(app);
+        }
+    } else {
+        (app.scope.section.spec().load)(app);
     }
 }
 
@@ -314,20 +276,6 @@ fn select_section(app: &mut App, section: Section) {
     app.scope.section = section;
     app.scope.nav_open = false;
     load(app);
-}
-
-/// The section on screen: the chosen one, or while a search is typed, the chosen one if the
-/// search finds it, else the first the search finds; `None` when it finds nothing.
-fn shown(s: &State) -> Option<Section> {
-    if s.query.trim().is_empty() {
-        return Some(s.section);
-    }
-    let found = hits(&s.query);
-    if found.iter().any(|h| h.section == s.section) {
-        Some(s.section)
-    } else {
-        found.first().map(|h| h.section)
-    }
 }
 
 /// The Terminal section's shell, put on a new terminal's `cfg`: an empty setting keeps the
@@ -338,121 +286,15 @@ pub fn terminal_launch(store: &WorkspaceStore, cfg: &mut PtyConfig) -> Result<()
     Ok(())
 }
 
-fn load_general(app: &mut App) {
-    if app.scope.browsers.is_none() {
-        load_browsers(app);
-    }
+/// The Terminal section's scrollback: the rows a new terminal keeps. An unreadable setting
+/// keeps the default.
+pub fn terminal_scrollback(store: &WorkspaceStore) -> usize {
+    prefs::load_terminal_prefs(store).map_or(crate::panes::terminal::SCROLLBACK_ROWS, |p| {
+        p.scrollback_rows()
+    })
 }
 
-fn load_proxy_section(app: &mut App) {
-    if app.scope.proxy.is_none() {
-        load_proxy(app);
-    }
-    load_workspace_services(app);
-}
-
-fn load_scope_section(app: &mut App) {
-    scope::ensure_loaded(app);
-}
-
-fn load_agents_section(app: &mut App) {
-    if !app.scope.agent_page.loaded {
-        agent_page::load_agent_page(app);
-    }
-    load_workspace_services(app);
-}
-
-fn load_terminal_section(app: &mut App) {
-    if !app.scope.workbench.terminal_loaded {
-        workbench::load_terminal(app);
-    }
-}
-
-fn load_workspace_services(app: &mut App) {
-    if !app.scope.workspace_page.loaded {
-        workspace_page::load_workspace_page(app);
-    }
-}
-
-fn load_proxy(app: &mut App) {
-    let Some(host) = app.host.clone() else { return };
-    app.scope.proxy_error = None;
-    app.spawn(host.proxy_page(), |app, _, result| match result {
-        Ok(page) => {
-            app.scope.bind_input = page.settings.bind_address.clone();
-            app.scope.port_input = page.settings.port.to_string();
-            app.scope.proxy = Some(page);
-        }
-        Err(e) => app.scope.proxy_error = Some(e.to_string()),
-    });
-}
-
-fn load_browsers(app: &mut App) {
-    let Some(host) = app.host.clone() else { return };
-    app.spawn(host.testing_browsers(), |app, _, result| match result {
-        Ok(view) => app.scope.browsers = Some(view),
-        Err(e) => app.toast(Tone::Danger, format!("Browsers could not be listed: {e}")),
-    });
-}
-
-fn save_browser_prefs(app: &mut App, prefs: BrowserPrefs) {
-    let Some(host) = app.host.clone() else { return };
-    app.spawn(
-        host.save_testing_browser_prefs(prefs),
-        |app, _, result| match result {
-            Ok(view) => app.scope.browsers = Some(view),
-            Err(e) => app.toast(Tone::Danger, e),
-        },
-    );
-}
-
-fn save_listener(app: &mut App) {
-    let Some(host) = app.host.clone() else { return };
-    let Ok(port) = app.scope.port_input.trim().parse::<u16>() else {
-        app.toast(
-            Tone::Danger,
-            "Listener not saved: the port must be a number from 1 to 65535.",
-        );
-        return;
-    };
-    let bind = app.scope.bind_input.clone();
-    app.spawn(
-        host.save_listener(bind, port),
-        |app, _, result| match result {
-            Ok(addr) => {
-                if let Some(p) = &mut app.scope.proxy {
-                    p.settings.bind_address = addr.ip().to_string();
-                    p.settings.port = addr.port();
-                }
-                app.scope.bind_input = addr.ip().to_string();
-                app.scope.port_input = addr.port().to_string();
-                let msg = if app.proxy_addr.is_some() {
-                    format!("Listener saved. Restart the proxy to listen on {addr}.")
-                } else {
-                    format!("Listener saved: the proxy will listen on {addr}.")
-                };
-                app.toast(Tone::Success, msg);
-            }
-            Err(e) => app.toast(Tone::Danger, format!("Listener not saved: {e}")),
-        },
-    );
-}
-
-/// Advanced › Export CA: the save panel's answer.
-pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
-    let Some(path) = choice.paths.first().cloned() else {
-        return;
-    };
-    let der = choice.tag == "settings-export-ca-der";
-    let Some(host) = app.host.clone() else { return };
-    app.spawn(host.export_ca(path, der), |app, _, result| match result {
-        Ok(path) => app.toast(
-            Tone::Success,
-            format!("Exported the CA certificate to {}.", path.display()),
-        ),
-        Err(e) => app.toast(Tone::Danger, format!("CA certificate not exported: {e}")),
-    });
-}
+pub use self::network::on_file_choice;
 
 fn change(app: &mut App, act: &mut Act, edit: impl FnOnce(&mut Appearance)) {
     let mut next = app.shell.appearance;
@@ -520,7 +362,13 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let size = section_size(w);
-    let section = shown(&app.scope);
+    let found = results(app, cx, size);
+    let section = if app.scope.searching() {
+        shown_in(&found, app.scope.section)
+    } else {
+        Some(app.scope.section)
+    };
+    let counts: Vec<(Section, usize)> = found.iter().map(|(s, g)| (*s, page::count(g))).collect();
     let folded = w < FOLD_W;
     // Folded, the section select stands where the title would, naming the same section.
     let lead = if folded {
@@ -551,7 +399,18 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
                 .build(cx),
         );
     let body = match section {
-        Some(section) => (section.spec().body)(app, cx, size),
+        Some(section) => {
+            let groups = if app.scope.searching() {
+                found
+                    .into_iter()
+                    .find(|(s, _)| *s == section)
+                    .map(|(_, g)| g)
+                    .unwrap_or_default()
+            } else {
+                (section.spec().groups)(app, cx, size)
+            };
+            page::view(cx, &format!("settings-{}", section.id()), groups)
+        }
         None => ui::empty_state(
             cx,
             "settings-search-empty",
@@ -596,7 +455,7 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
             .key("settings-frame")
             .w_full()
             .h_full()
-            .child(nav(app, cx))
+            .child(nav(app, cx, &counts))
             .child(content)
     }
 }
@@ -648,12 +507,17 @@ fn nav_row(
     r
 }
 
-/// The nav: the search, then the sections, or what the search finds.
-fn nav(app: &App, cx: &Cx) -> El<App> {
+/// The nav: the search, then the sections; while a search is typed, the sections that hold
+/// rows it finds, each with how many.
+fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope;
-    let current = shown(s);
+    let current = if s.searching() {
+        shown_in_counts(counts, s.section)
+    } else {
+        Some(s.section)
+    };
     let search = ui::field(cx, "settings-search", "Search settings", s.query.clone())
         .placeholder("Search settings")
         .on_change(|s: &mut App, _, v| {
@@ -671,10 +535,11 @@ fn nav(app: &App, cx: &Cx) -> El<App> {
         .shrink(0.0)
         .pad_xy(space::SM, tk.inset)
         .gap(space::XXS)
+        .radius(tk.radius.control)
         .fill(ui::color::well(t))
         .child(el().w_full().pad_xy(space::SM, 0.0).child(search))
         .child(el().h(tk.block - space::XXS));
-    if s.query.trim().is_empty() {
+    if !s.searching() {
         for section in Section::ALL {
             list = list.child(nav_row(
                 cx,
@@ -688,8 +553,7 @@ fn nav(app: &App, cx: &Cx) -> El<App> {
         }
         return list.fade_scroll_y(cx, "settings-nav", ui::Surface::Well);
     }
-    let found = hits(&s.query);
-    if found.is_empty() {
+    if counts.is_empty() {
         return list.child(
             el().w_full().pad_xy(space::SM, 0.0).child(
                 text::label(
@@ -701,30 +565,27 @@ fn nav(app: &App, cx: &Cx) -> El<App> {
             ),
         );
     }
-    for (i, hit) in found.iter().enumerate() {
-        let (key, name, trail) = match hit.setting {
-            None => (
-                format!("settings-hit-{}", hit.section.id()),
-                hit.section.label(),
-                None,
-            ),
-            Some(name) => (
-                format!("settings-hit-{}-{i}", hit.section.id()),
-                name,
-                Some(hit.section.label()),
-            ),
-        };
+    for (section, n) in counts {
         list = list.child(nav_row(
             cx,
-            key,
-            hit.section.icon(),
-            name,
-            trail,
-            hit.setting.is_none() && current == Some(hit.section),
-            hit.section,
+            format!("settings-nav-{}", section.id()),
+            section.icon(),
+            section.label(),
+            Some(&n.to_string()),
+            current == Some(*section),
+            *section,
         ));
     }
     list.fade_scroll_y(cx, "settings-nav", ui::Surface::Well)
+}
+
+/// [`shown_in`] over the counts the nav was given.
+fn shown_in_counts(counts: &[(Section, usize)], chosen: Section) -> Option<Section> {
+    counts
+        .iter()
+        .find(|(s, _)| *s == chosen)
+        .or_else(|| counts.first())
+        .map(|(s, _)| *s)
 }
 
 /// The folded nav: the sections in a select above the section.
@@ -756,929 +617,6 @@ fn section_select(app: &App, cx: &Cx) -> El<App> {
         .child(menu.w_full())
 }
 
-/// Groups of rows under their names ([`form::section`]); group `i`'s rows are keyed
-/// `<key>-<i>-rows`.
-fn groups(key: &str, cx: &Cx, parts: Vec<(&str, Vec<El<App>>)>) -> El<App> {
-    form::sections(
-        key,
-        parts
-            .into_iter()
-            .enumerate()
-            .map(|(i, (name, rows))| form::section(cx, &format!("{key}-{i}"), name, None, rows)),
-    )
-}
-
-/// A row of controls that moves to a second line when the first is full.
-fn controls(cx: &Cx) -> El<App> {
-    wrap_row()
-        .w_full()
-        .gap(Tokens::of(cx.theme()).gap)
-        .align(Align::Center)
-}
-
-/// A section's action bar, pinned under its rows: a status at the start, the actions at the
-/// end, inset like the head.
-fn footer(cx: &Cx, status: El<App>, actions: Vec<El<App>>) -> El<App> {
-    let tk = Tokens::of(cx.theme());
-    row()
-        .key("settings-actions")
-        .w_full()
-        .shrink(0.0)
-        .pad(tk.inset)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(status.min_w(0.0).shrink(1.0))
-        .child(el().grow(1.0))
-        .children(actions)
-}
-
-fn status_text(cx: &Cx, key: &str, words: String) -> El<App> {
-    text::data_muted(cx.theme(), words.clone())
-        .key(key)
-        .tooltip(words)
-}
-
-// ---- Appearance ---------------------------------------------------------------------------
-
-fn segmented<T: Copy + PartialEq + 'static>(
-    app: &App,
-    cx: &Cx,
-    size: Size,
-    label: &str,
-    choices: &[(T, &'static str)],
-    now: T,
-    set: fn(&mut Appearance, T),
-) -> El<App> {
-    // Keyed by its name: `settings-theme`, `settings-corners`…
-    let key = format!("settings-{}", label.to_lowercase());
-    let values: Vec<T> = choices.iter().map(|(v, _)| *v).collect();
-    let open = app.shell.overflow.as_deref() == Some(key.as_str());
-    let menu = key.clone();
-    ui::segmented(&key, label, choices.iter().map(|(_, l)| *l))
-        .selected(values.iter().position(|v| *v == now))
-        .fold(size, open, move |s, o| {
-            s.shell.overflow = o.then(|| menu.clone())
-        })
-        .on_select(move |s: &mut App, a, i| {
-            if let Some(&v) = values.get(i) {
-                change(s, a, |ap| set(ap, v));
-            }
-        })
-        .build(cx)
-}
-
-fn swatches(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let now = app.shell.appearance.look.accent;
-    // A swatch's ring is a control's height less the gap round the dot inside it.
-    let ring_d = tk.control_h - space::XS;
-    let dot_d = ring_d - space::SM;
-    let mut r = row()
-        .key("settings-accent")
-        .role(Role::RadioGroup)
-        .label("Accent color")
-        .h(tk.control_h)
-        .gap(space::XS)
-        .align(Align::Center);
-    for accent in Accent::ALL {
-        let on = accent == now;
-        let mut ring = el()
-            .key(format!("settings-accent-{}", accent.id()))
-            .role(Role::Radio)
-            .label(accent.label())
-            .selected(on)
-            .focusable()
-            .focus_ring(t.colors.focus_ring)
-            .tooltip(accent.label())
-            .size(ring_d, ring_d)
-            .radius(ring_d / 2.0)
-            .align(Align::Center)
-            .justify(Justify::Center)
-            .on_press_with(move |s: &mut App, a| change(s, a, |ap| ap.look.accent = accent))
-            .child(
-                el().size(dot_d, dot_d)
-                    .radius(dot_d / 2.0)
-                    .fill(accent.swatch()),
-            );
-        if on {
-            ring = ring.border(2.0, t.colors.text_strong);
-        }
-        r = r.child(ring);
-    }
-    r
-}
-
-fn font_size(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let px = app.shell.appearance.look.font_size;
-    let step = move |s: &mut App, a: &mut Act, by: f32| {
-        change(s, a, |ap| {
-            ap.look.font_size =
-                (ap.look.font_size + by).clamp(FONT_SIZE_RANGE.0, FONT_SIZE_RANGE.1);
-        });
-    };
-    ui::controls(
-        cx,
-        [
-            ui::button(cx, "settings-font-default", "Default", Kind::Ghost)
-                .disabled(px == BASE_FONT_SIZE)
-                .on_press(|s: &mut App, a| change(s, a, |ap| ap.look.font_size = BASE_FONT_SIZE))
-                .build(cx),
-            ui::icon_button(cx, "settings-font-down", "Smaller", weft::Builtin::Minus)
-                .disabled(px <= FONT_SIZE_RANGE.0)
-                .on_press(move |s: &mut App, a| step(s, a, -1.0))
-                .build(cx),
-            text::figure(t, format!("{px} px"))
-                .key("settings-font-size")
-                .color(t.colors.text_strong)
-                .w(space::XXL + space::LG),
-            ui::icon_button(cx, "settings-font-up", "Larger", weft::Builtin::Plus)
-                .disabled(px >= FONT_SIZE_RANGE.1)
-                .on_press(move |s: &mut App, a| step(s, a, 1.0))
-                .build(cx),
-        ],
-    )
-}
-
-fn appearance_section(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let a = app.shell.appearance;
-    let themes: Vec<(ThemePref, &'static str)> =
-        ThemePref::ALL.iter().map(|p| (*p, p.label())).collect();
-    let look = vec![
-        form::row(
-            cx,
-            "settings-row-theme",
-            size,
-            "Theme",
-            "Light or dark, or follow macOS.",
-            segmented(app, cx, size, "Theme", &themes, a.theme, |ap, v| {
-                ap.theme = v
-            }),
-        ),
-        form::row(
-            cx,
-            "settings-row-accent",
-            size,
-            "Accent color",
-            "The current selection, focus rings and the primary action.",
-            swatches(app, cx),
-        ),
-        form::row(
-            cx,
-            "settings-row-corners",
-            size,
-            "Corners",
-            "How round panes, controls and tags are.",
-            segmented(
-                app,
-                cx,
-                size,
-                "Corners",
-                &CORNERS,
-                a.look.corners,
-                |ap, v| ap.look.corners = v,
-            ),
-        ),
-        form::row(
-            cx,
-            "settings-row-font",
-            size,
-            "UI font size",
-            "The size every pane, bar and popup draws its words at.",
-            font_size(app, cx),
-        ),
-    ];
-    let layout = vec![
-        form::row(
-            cx,
-            "settings-row-layout",
-            size,
-            "Layout",
-            "Panes as separate islands, or flush edge to edge.",
-            segmented(
-                app,
-                cx,
-                size,
-                "Layout",
-                &[(Layout::Islands, "Islands"), (Layout::Flush, "Flush")],
-                a.layout,
-                |ap, v| ap.layout = v,
-            ),
-        ),
-        form::row(
-            cx,
-            "settings-row-density",
-            size,
-            "Density",
-            "The height of controls and the room between them.",
-            segmented(
-                app,
-                cx,
-                size,
-                "Density",
-                &DENSITIES,
-                a.look.density,
-                |ap, v| ap.look.density = v,
-            ),
-        ),
-        form::row(
-            cx,
-            "settings-row-tabs",
-            size,
-            "Tabs",
-            "Along the top of the window, or in a column at its left.",
-            segmented(
-                app,
-                cx,
-                size,
-                "Tabs",
-                &[(TabsPlace::Top, "Top"), (TabsPlace::Side, "Side")],
-                a.tabs,
-                |ap, v| ap.tabs = v,
-            ),
-        ),
-        form::row(
-            cx,
-            "settings-row-status-bar",
-            size,
-            "Status bar",
-            "The bar along the window's bottom edge.",
-            ui::switch("settings-status-bar", "Status bar")
-                .hide_label()
-                .on(a.status_bar)
-                .on_change(|s: &mut App, act, on| change(s, act, |ap| ap.status_bar = on))
-                .build(cx),
-        ),
-    ];
-    groups(
-        "settings-appearance",
-        cx,
-        vec![("Look", look), ("Window", layout)],
-    )
-}
-
-fn appearance_actions(app: &App, cx: &Cx) -> Option<El<App>> {
-    let a = app.shell.appearance;
-    Some(footer(
-        cx,
-        el(),
-        vec![
-            ui::button(cx, "settings-reset", "Reset appearance", Kind::Quiet)
-                .icon(weft::Builtin::Refresh)
-                .disabled(a == Appearance::default())
-                .on_press(|s: &mut App, act| s.set_appearance(act, Appearance::default()))
-                .build(cx),
-        ],
-    ))
-}
-
-// ---- Target -------------------------------------------------------------------------------
-
-/// The saved advanced rules, read-only: Target › Scope edits them.
-fn rules(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let mut list = col().w_full().gap(space::SM);
-    for (i, spec) in app.target_scope.saved_rules().iter().enumerate() {
-        let (kind, tone) = match spec.kind {
-            ScopeRuleKind::Include => ("Include", Tone::Success),
-            ScopeRuleKind::Exclude => ("Exclude", Tone::Danger),
-        };
-        let pattern = scope::rule_pattern(spec);
-        list = list.child(
-            row()
-                .key(format!("settings-scope-rule-{i}"))
-                .w_full()
-                .gap(tk.block)
-                .align(Align::Center)
-                .child(
-                    el().w(space::XXL + space::XL + space::SM)
-                        .shrink(0.0)
-                        .child(ui::tag(cx, kind, tone)),
-                )
-                .child(
-                    text::data(t, pattern.clone())
-                        .color(if spec.enabled {
-                            t.colors.text_body
-                        } else {
-                            t.colors.text_faint
-                        })
-                        .tooltip(pattern)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(text::label(
-                    t,
-                    if spec.enabled { "Enabled" } else { "Disabled" },
-                )),
-        );
-    }
-    list
-}
-
-/// Close Settings and open Target › Scope, where the rules are edited.
-fn open_scope_pane(app: &mut App, act: &mut Act) {
-    close(app);
-    app.open_pane(act, Pane::Scope);
-}
-
-fn target_section(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let s = &app.target_scope;
-    let mut rows = Vec::new();
-    if s.passive_only_lock() {
-        rows.push(form::row(
-            cx,
-            "settings-scope-lock",
-            size,
-            "Passive-only lock",
-            scope::LOCK_HELP,
-            ui::tag(cx, "Locked", Tone::Warning),
-        ));
-    }
-    rows.push(form::stacked(
-        cx,
-        "settings-row-allow",
-        "Allowed hosts",
-        scope::ALLOW_HELP,
-        scope::hosts_field(app, cx, "settings-scope-allow", false),
-    ));
-    rows.push(form::stacked(
-        cx,
-        "settings-row-deny",
-        "Denied hosts",
-        scope::DENY_HELP,
-        scope::hosts_field(app, cx, "settings-scope-deny", true),
-    ));
-    rows.push(form::row(
-        cx,
-        "settings-row-loopback",
-        size,
-        "Allow loopback target",
-        scope::LOOPBACK_HELP,
-        scope::loopback_switch(app, cx, "settings-scope-loopback"),
-    ));
-    rows.push(form::row(
-        cx,
-        "settings-row-record",
-        size,
-        "Record out-of-scope traffic",
-        scope::RECORD_HELP,
-        scope::record_switch(app, cx, "settings-record-out-of-scope"),
-    ));
-    let rules_control = if s.saved_rules().is_empty() {
-        ui::button(
-            cx,
-            "settings-scope-rules-open",
-            "Add rules in Scope",
-            Kind::Quiet,
-        )
-        .on_press(open_scope_pane)
-        .build(cx)
-    } else {
-        col().w_full().gap(space::SM).child(rules(app, cx)).child(
-            ui::button(
-                cx,
-                "settings-scope-rules-open",
-                "Edit rules in Scope",
-                Kind::Quiet,
-            )
-            .on_press(open_scope_pane)
-            .build(cx),
-        )
-    };
-    rows.push(form::stacked(
-        cx,
-        "settings-row-rules",
-        "Advanced rules",
-        "Include and exclude rules by protocol, host, port and path. A save here keeps them; edit them in Target › Scope.",
-        rules_control,
-    ));
-    form::rows(cx, "settings-target", rows)
-}
-
-fn scope_actions(app: &App, cx: &Cx) -> Option<El<App>> {
-    let t = cx.theme();
-    let s = &app.target_scope;
-    let dirty = s.dirty();
-    Some(footer(
-        cx,
-        row()
-            .gap(space::SM)
-            .min_w(0.0)
-            .align(Align::Center)
-            .child(
-                icon(icons::shield_warning())
-                    .size(Tokens::of(t).icon)
-                    .color(t.colors.text_muted)
-                    .el(),
-            )
-            .child(status_text(cx, "settings-scope-count", s.count_words())),
-        vec![
-            ui::button(cx, "settings-scope-revert", "Revert", Kind::Ghost)
-                .disabled(!dirty)
-                .on_press(|s: &mut App, _| scope::revert(s))
-                .build(cx),
-            ui::button(cx, "settings-scope-save", "Save scope", Kind::Primary)
-                .loading(s.saving())
-                .on_press(|s: &mut App, _| scope::save(s))
-                .build(cx),
-        ],
-    ))
-}
-
-// ---- Proxy --------------------------------------------------------------------------------
-
-fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> El<App> {
-    let s = &app.scope;
-    let mut binds = vec![
-        (
-            LOOPBACK.to_string(),
-            "Loopback only (127.0.0.1)".to_string(),
-        ),
-        (
-            ALL_INTERFACES.to_string(),
-            "All interfaces (0.0.0.0)".to_string(),
-        ),
-    ];
-    let bind = s.bind_input.trim().to_string();
-    if bind != LOOPBACK && bind != ALL_INTERFACES {
-        binds.push((bind.clone(), bind.clone()));
-    }
-    let values: Vec<String> = binds.iter().map(|(v, _)| v.clone()).collect();
-    let select = ui::select("settings-bind", "Proxy bind address")
-        .options(binds.into_iter().map(|(_, label)| label))
-        .selected(values.iter().position(|v| *v == bind))
-        .open(s.bind_open)
-        .on_open(|s: &mut App, open| s.scope.bind_open = open)
-        .on_choose(move |s: &mut App, i| {
-            if let Some(v) = values.get(i) {
-                s.scope.bind_input = v.clone();
-            }
-        });
-    let running = app.proxy_addr.is_some();
-    let mut fields = ui::controls(
-        cx,
-        [
-            select.build(cx),
-            ui::field(cx, "settings-port", "Proxy port", s.port_input.clone())
-                .placeholder("8788")
-                .on_change(|s: &mut App, _, v| s.scope.port_input = v.trim().to_string())
-                .on_submit(|s: &mut App, _| save_listener(s))
-                .build(cx)
-                .w(space::XXL * 2.0 + space::LG),
-            ui::tag(
-                cx,
-                if running { "running" } else { "stopped" },
-                if running {
-                    Tone::Success
-                } else {
-                    Tone::Neutral
-                },
-            )
-            .key("settings-proxy-state"),
-        ],
-    );
-    if bind != LOOPBACK && bind != "::1" {
-        fields = fields.child(ui::tag(cx, "network", Tone::Warning));
-    }
-    let restart = running
-        && app.proxy_addr.as_deref()
-            != Some(&format!(
-                "{}:{}",
-                page.settings.bind_address, page.settings.port
-            ));
-    if restart {
-        fields = fields.child(ui::tag(cx, "restart to apply", Tone::Warning));
-    }
-    let controls = controls(cx).child(fields);
-    let hint = match &app.proxy_addr {
-        Some(addr) => format!("Running on {addr}."),
-        None => "Not running. Used the next time the proxy or testing browser starts.".to_string(),
-    };
-    form::stacked(
-        cx,
-        "settings-row-listener",
-        "Listener",
-        format!(
-            "{hint} Keep it on loopback unless another device must send traffic through Penta."
-        ),
-        controls,
-    )
-}
-
-fn ca_row(cx: &Cx, page: &ProxyPage) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let fingerprint = page.fingerprint.clone();
-    let file = page.settings.ca_file.clone();
-    let save_options = |der: bool| SaveOptions {
-        title: Some("Export CA certificate".to_string()),
-        name: Some(if der {
-            "penta-proxy-ca.der".to_string()
-        } else {
-            "penta-proxy-ca.pem".to_string()
-        }),
-        extensions: vec![if der { "der" } else { "pem" }.to_string()],
-        ..SaveOptions::default()
-    };
-    let pem = save_options(false);
-    let der = save_options(true);
-    let body = col()
-        .w_full()
-        .gap(tk.gap)
-        .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(ui::tag(cx, "SHA-256", Tone::Neutral))
-                .child(
-                    text::data(t, page.fingerprint.as_str())
-                        .key("settings-ca-fingerprint")
-                        .tooltip(page.fingerprint.as_str())
-                        .selectable()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    ui::icon_button(cx, "settings-ca-copy", "Copy fingerprint", icons::copy())
-                        .on_press(move |s: &mut App, a| {
-                            a.copy(fingerprint.clone());
-                            s.toast(Tone::Success, "Copied the CA fingerprint.");
-                        })
-                        .build(cx),
-                ),
-        )
-        .child(ui::controls(
-            cx,
-            [
-                ui::button(cx, "settings-ca-show", "Show certificate file", Kind::Quiet)
-                    .icon(icons::folder_2())
-                    .on_press(move |_: &mut App, a| a.reveal_in_file_manager(file.clone()))
-                    .build(cx),
-                ui::button(cx, "settings-export-pem", "Export PEM…", Kind::Ghost)
-                    .icon(icons::download())
-                    .on_press(move |_: &mut App, act| {
-                        act.save_panel("settings-export-ca-pem", pem.clone())
-                    })
-                    .build(cx),
-                ui::button(cx, "settings-export-der", "Export DER…", Kind::Ghost)
-                    .icon(icons::download())
-                    .on_press(move |_: &mut App, act| {
-                        act.save_panel("settings-export-ca-der", der.clone())
-                    })
-                    .build(cx),
-            ],
-        ));
-    form::stacked(
-        cx,
-        "settings-row-ca",
-        "CA certificate",
-        "Browsers and devices must trust this certificate before Penta can intercept HTTPS. The testing browser trusts it already. Through the proxy, open http://penta/ to download it on any device.",
-        body,
-    )
-}
-
-fn browser_row(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let hint = "The browser Open browser starts, routed through the proxy with the Penta CA trusted. Chrome for Testing and Chromium do not auto-update or ask you to sign in, so runs stay repeatable.";
-    let Some(view) = &app.scope.browsers else {
-        return form::stacked(
-            cx,
-            "settings-row-browser",
-            "Testing browser",
-            hint,
-            text::label(t, "Looking for browsers…"),
-        );
-    };
-    if view.browsers.is_empty() {
-        return form::stacked(cx, "settings-row-browser",
-            "Testing browser",
-            hint,
-            text::label(t, "No Chrome, Chromium, Edge or Brave found. Install one, or point another browser at the proxy and trust the CA certificate.")
-                .key("settings-browser-none")
-                .max_lines(3),
-        );
-    }
-    let prefs = view.prefs.clone();
-    let chosen = view.chosen().cloned();
-    let ids: Vec<String> = std::iter::once(String::new())
-        .chain(view.browsers.iter().map(|b| b.id.clone()))
-        .collect();
-    let first = view.browsers.first().map_or("none", |b| b.name.as_str());
-    let p = prefs.clone();
-    let choose_ids = ids.clone();
-    let select = ui::select("settings-browser", "Testing browser")
-        .max_w(240.0)
-        .option(format!("Automatic ({first})"))
-        .options(view.browsers.iter().map(|b| {
-            if b.for_testing {
-                format!("{} (testing build)", b.name)
-            } else {
-                b.name.clone()
-            }
-        }))
-        .selected(ids.iter().position(|id| *id == prefs.browser))
-        .open(app.scope.browser_open)
-        .on_open(|s: &mut App, open| s.scope.browser_open = open)
-        .on_choose(move |s: &mut App, i| {
-            let Some(id) = choose_ids.get(i) else { return };
-            let has_profile = s
-                .scope
-                .browsers
-                .as_ref()
-                .and_then(|v| {
-                    v.browsers
-                        .iter()
-                        .find(|b| b.id == *id)
-                        .or_else(|| v.browsers.first())
-                })
-                .is_some_and(|b| b.user_data_dir.is_some());
-            save_browser_prefs(
-                s,
-                BrowserPrefs {
-                    browser: id.clone(),
-                    profile_mode: if has_profile {
-                        p.profile_mode
-                    } else {
-                        ProfileMode::Isolated
-                    },
-                    profile_directory: String::new(),
-                },
-            );
-        });
-    let mut pick = row()
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(select.build(cx));
-    if let Some(b) = &chosen {
-        pick = pick.child(
-            text::data_muted(t, b.path.as_str())
-                .key("settings-browser-path")
-                .tooltip(b.path.as_str())
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    } else {
-        pick = pick.child(el().grow(1.0));
-    }
-    pick = pick.child(
-        ui::icon_button(
-            cx,
-            "settings-browser-refresh",
-            "Look for browsers again",
-            weft::Builtin::Refresh,
-        )
-        .on_press(|s: &mut App, _| load_browsers(s))
-        .build(cx),
-    );
-    let name = chosen.as_ref().map_or("browser", |b| b.name.as_str());
-    let personal_ok = chosen.as_ref().is_some_and(|b| b.user_data_dir.is_some());
-    let p = prefs.clone();
-    let radio = ui::radio_group(
-        "settings-profile",
-        "Browser profile",
-        [
-            Choice::new("Isolated testing profile (recommended)"),
-            Choice::new(format!("My {name} profile (logins, cookies, extensions)"))
-                .disabled(!personal_ok),
-        ],
-    )
-    .selected(Some(match prefs.profile_mode {
-        ProfileMode::Isolated => 0,
-        ProfileMode::Personal => 1,
-    }))
-    .on_select(move |s: &mut App, _, i| {
-        let mut next = p.clone();
-        next.profile_mode = if i == 1 {
-            ProfileMode::Personal
-        } else {
-            ProfileMode::Isolated
-        };
-        save_browser_prefs(s, next);
-    })
-    .build(cx);
-    let mut body = col().w_full().gap(tk.block).child(pick).child(radio);
-    if prefs.profile_mode == ProfileMode::Personal
-        && let Some(b) = &chosen
-    {
-        let mut line = row().w_full().gap(tk.gap).align(Align::Center);
-        if b.profiles.len() > 1 {
-            let dirs: Vec<String> = b.profiles.iter().map(|p| p.directory.clone()).collect();
-            let now = if prefs.profile_directory.is_empty() {
-                "Default".to_string()
-            } else {
-                prefs.profile_directory.clone()
-            };
-            let p = prefs.clone();
-            let at = dirs.iter().position(|d| *d == now);
-            line = line.child(
-                ui::select("settings-profile-dir", "Profile")
-                    .options(b.profiles.iter().map(|p| p.name.clone()))
-                    .selected(at)
-                    .open(app.scope.profile_open)
-                    .on_open(|s: &mut App, open| s.scope.profile_open = open)
-                    .on_choose(move |s: &mut App, i| {
-                        if let Some(dir) = dirs.get(i) {
-                            let mut next = p.clone();
-                            next.profile_directory = dir.clone();
-                            save_browser_prefs(s, next);
-                        }
-                    })
-                    .build(cx),
-            );
-        }
-        let note = if b.running {
-            line = line.child(ui::tag(cx, "running", Tone::Warning));
-            format!(
-                "Quit {0} completely (⌘Q) before opening the testing browser: a running {0} ignores the proxy settings.",
-                b.name
-            )
-        } else {
-            format!(
-                "Your real profile sends its own background traffic (sync, extensions) through the proxy too. Quit {} before each launch.",
-                b.name
-            )
-        };
-        line = line.child(text::label(t, note).max_lines(3).grow(1.0).min_w(0.0));
-        body = body.child(line);
-    }
-    form::stacked(cx, "settings-row-browser", "Testing browser", hint, body)
-}
-
-// ---- Sections -----------------------------------------------------------------------------
-
-fn general_section(app: &App, cx: &Cx, _size: Size) -> El<App> {
-    groups(
-        "settings-general",
-        cx,
-        vec![("Browser", vec![browser_row(app, cx)])],
-    )
-}
-
-fn proxy_section(app: &App, cx: &Cx, _size: Size) -> El<App> {
-    let t = cx.theme();
-    let s = &app.scope;
-    let listener = match (&s.proxy, &s.proxy_error) {
-        (Some(page), _) => vec![listener_row(app, cx, page), ca_row(cx, page)],
-        (None, Some(err)) => vec![
-            row()
-                .w_full()
-                .pad_xy(0.0, Tokens::of(t).block)
-                .gap(Tokens::of(t).gap)
-                .align(Align::Center)
-                .child(
-                    text::label(t, format!("The proxy settings could not be read: {err}"))
-                        .key("settings-proxy-error")
-                        .color(t.colors.danger)
-                        .max_lines(3)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    ui::button(cx, "settings-proxy-retry", "Try again", Kind::Quiet)
-                        .on_press(|s: &mut App, _| load_proxy(s))
-                        .build(cx),
-                ),
-        ],
-        (None, None) => {
-            vec![text::label(t, "Reading the proxy settings…").key("settings-proxy-loading")]
-        }
-    };
-    let mut sections = vec![
-        ("Recording proxy", listener),
-        ("SOCKS5", vec![workspace_page::socks5_section(app, cx)]),
-        (
-            "Assessment identity",
-            vec![workspace_page::identity_section(app, cx)],
-        ),
-    ];
-    if let Some(page) = s.proxy.as_ref().filter(|p| blocks_start(&p.advanced)) {
-        sections.push(("Saved by the Penta app", penta_app_rows(cx, page)));
-    }
-    groups("settings-proxy", cx, sections)
-}
-
-/// Whether a saved listener field this app does not apply keeps it from starting the proxy
-/// (`host::unapplied_settings`).
-fn blocks_start(a: &crate::shell::host::Advanced) -> bool {
-    !a.tls_passthrough.is_empty()
-        || a.invisible_tls_port != 443
-        || a.upstream_rules.iter().any(|r| r.starts_with("on"))
-}
-
-/// The listener fields the Penta app saved and this app cannot apply, read-only: while one is
-/// set, start the proxy from the Penta app or change it there.
-fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<El<App>> {
-    let t = cx.theme();
-    let a = &page.advanced;
-    let value = |key: &str, words: String| text::data(t, words).key(key).max_lines(8).selectable();
-    let list_of = |items: &[String]| {
-        if items.is_empty() {
-            "None".to_string()
-        } else {
-            items.join("\n")
-        }
-    };
-    let why = "This app cannot apply it, so it will not start the proxy while it is set. Change it in the Penta app.";
-    vec![
-        form::stacked(
-            cx,
-            "settings-adv-passthrough",
-            "TLS pass-through",
-            format!("Hosts tunneled without interception or recording. {why}"),
-            value(
-                "settings-adv-passthrough-value",
-                list_of(&a.tls_passthrough),
-            ),
-        ),
-        form::stacked(
-            cx,
-            "settings-adv-invisible",
-            "Invisible TLS target port",
-            format!(
-                "Where a TLS client that connects straight to the listener goes; 443 is the default. {why}"
-            ),
-            value(
-                "settings-adv-invisible-value",
-                a.invisible_tls_port.to_string(),
-            ),
-        ),
-        form::stacked(
-            cx,
-            "settings-adv-upstream",
-            "Upstream proxy rules",
-            format!(
-                "The first enabled rule whose destination matches routes the connection. {why}"
-            ),
-            value("settings-adv-upstream-value", list_of(&a.upstream_rules)),
-        ),
-    ]
-}
-
-/// One Save for the listener (applies at the next proxy start) and the Assessment identity.
-fn proxy_actions(app: &App, cx: &Cx) -> Option<El<App>> {
-    let s = &app.scope;
-    let listener = s.listener_dirty();
-    let identity = s.workspace_page.identity_dirty();
-    let dirty = listener || identity;
-    Some(footer(
-        cx,
-        status_text(
-            cx,
-            "settings-proxy-status",
-            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
-        ),
-        vec![
-            ui::button(cx, "settings-proxy-save", "Save", Kind::Primary)
-                .disabled(!dirty)
-                .loading(s.workspace_page.identity_saving)
-                .on_press(|s: &mut App, _| {
-                    if s.scope.listener_dirty() {
-                        save_listener(s);
-                    }
-                    workspace_page::save_identity(s);
-                })
-                .build(cx),
-        ],
-    ))
-}
-
-fn agents_section(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let models = agent_page::model_rows(app, cx, size).unwrap_or_else(|| {
-        vec![text::label(cx.theme(), "Reading the agent settings…").key("settings-agent-loading")]
-    });
-    groups(
-        "settings-agents",
-        cx,
-        vec![
-            ("Models", models),
-            ("Credentials", vec![workspace_page::vault_section(app, cx)]),
-            (
-                "Safety",
-                vec![
-                    workspace_page::noise_section(app, cx, size),
-                    workspace_page::approval_rules_section(app, cx),
-                ],
-            ),
-        ],
-    )
-}
-
-fn advanced_section(app: &App, cx: &Cx, _size: Size) -> El<App> {
-    groups(
-        "settings-advanced",
-        cx,
-        vec![
-            ("REST API", vec![workspace_page::rest_api_section(app, cx)]),
-            ("Storage", vec![workspace_page::storage_section(app, cx)]),
-        ],
-    )
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1692,7 +630,7 @@ mod tests {
     use super::prefs::{
         TERMINAL_PREFS_KV, TerminalPrefs, load_noise_profile, save_kv_json, save_noise_profile,
     };
-    use super::{Hit, Section, hits, open_section, shown, terminal_launch};
+    use super::{Section, load, open_section, terminal_launch};
     use crate::App;
     use crate::backend::approval_gate;
     use crate::backend::workspace_catalog::create_workspace_dir;
@@ -1818,38 +756,80 @@ mod tests {
         assert!(!rt.state().scope.open, "a press outside closes it");
     }
 
-    #[test]
-    fn the_search_finds_sections_and_settings_by_name() {
-        assert_eq!(
-            hits("CORN"),
-            vec![Hit {
-                section: Section::Appearance,
-                setting: Some("Corners"),
-            }]
-        );
-        let proxy = hits("proxy");
-        assert!(proxy.contains(&Hit {
-            section: Section::Proxy,
-            setting: None,
-        }));
-        assert!(proxy.iter().any(|h| h.setting == Some("SOCKS5 proxy")));
-        assert!(hits("plaid").is_empty());
-        assert!(hits("  ").is_empty());
+    /// Types `query` into the search and lets the popup settle.
+    fn search(rt: &mut Runtime<App>, query: &str) {
+        rt.update(|app, _| {
+            app.scope.query = query.to_string();
+            load(app);
+        });
+        for _ in 0..8 {
+            if rt.run_proxied() == 0 {
+                break;
+            }
+        }
+        for _ in 0..5 {
+            rt.advance(0.1);
+        }
+    }
 
-        let mut s = super::State {
-            section: Section::Keyboard,
-            query: "shell".into(),
-            ..super::State::default()
-        };
-        assert_eq!(
-            shown(&s),
-            Some(Section::Terminal),
-            "the first hit's section"
+    #[test]
+    fn the_search_filters_the_rows_of_every_section() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        open_on(&mut rt, Section::General);
+        search(&mut rt, "CORN");
+        assert!(
+            rt.rect_of("settings-row-corners").is_some(),
+            "the row it names"
         );
-        s.query = "plaid".into();
-        assert_eq!(shown(&s), None);
-        s.query.clear();
-        assert_eq!(shown(&s), Some(Section::Keyboard));
+        assert!(
+            rt.rect_of("settings-row-theme").is_none(),
+            "other rows are filtered out"
+        );
+        assert!(rt.rect_of("settings-nav-appearance").is_some());
+        assert!(
+            rt.rect_of("settings-nav-general").is_none(),
+            "no match there"
+        );
+        assert_eq!(
+            rt.state().scope.section,
+            Section::General,
+            "the chosen section is kept; the screen shows the first that matches"
+        );
+        assert!(rt.rect_of("settings-appearance-0").is_some());
+
+        // Words in a row's help find it too, and rows of several sections are counted.
+        search(&mut rt, "proxy");
+        assert!(rt.rect_of("settings-nav-proxy").is_some());
+        assert!(
+            rt.rect_of("settings-nav-appearance").is_some(),
+            "the Proxy state row"
+        );
+        assert!(rt.rect_of("settings-nav-general").is_none());
+        let r = rt.rect_of("settings-nav-appearance").unwrap();
+        rt.press_at(r.x + r.w / 2.0, r.y + r.h / 2.0);
+        for _ in 0..3 {
+            rt.advance(0.1);
+        }
+        assert!(rt.rect_of("settings-row-footer-proxy").is_some());
+        assert!(rt.rect_of("settings-row-theme").is_none());
+
+        // Shortcuts are found by their keys.
+        search(&mut rt, "⌘,");
+        assert!(rt.rect_of("settings-nav-keyboard").is_some());
+        assert!(
+            rt.rect_of("settings-shortcut-0").is_some()
+                || rt.rect_of("settings-keyboard-0").is_some()
+                || rt.rect_of("settings-keyboard-0-group").is_some()
+        );
+
+        search(&mut rt, "plaid");
+        assert!(rt.rect_of("settings-search-none").is_some());
+        assert!(rt.rect_of("settings-search-empty").is_some());
+        search(&mut rt, "  ");
+        assert!(
+            rt.rect_of("settings-nav-general").is_some(),
+            "a blank search shows every section"
+        );
     }
 
     // ---- Appearance takes effect -------------------------------------------------------------
@@ -1916,10 +896,39 @@ mod tests {
     #[test]
     fn the_accent_colours_the_focused_island() {
         let (_dir, mut rt) = window((1280.0, 800.0));
+        // Only the focused island of a tab with several panes has an edge: split one in.
+        rt.update(|app, act| {
+            app.split(act, crate::shell::Axis::Right, crate::panes::Pane::Repeater)
+        });
+        let mut focus = String::new();
+        rt.update(|app, _| {
+            focus = app
+                .shell
+                .active_tab()
+                .map(|t| format!("shell-island-{}", t.focus.id()))
+                .unwrap_or_default();
+        });
         appearance(&mut rt, |a| a.look.accent = Accent::Rose);
-        let rose = drawn(&mut rt, ISLAND, "Border");
+        let rose = drawn(&mut rt, &focus, "Border");
         appearance(&mut rt, |a| a.look.accent = Accent::Emerald);
-        assert_ne!(drawn(&mut rt, ISLAND, "Border"), rose);
+        assert_ne!(drawn(&mut rt, &focus, "Border"), rose);
+    }
+
+    #[test]
+    fn choosing_surfaces_applies_at_once_and_the_row_is_in_appearance() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        open_on(&mut rt, Section::Appearance);
+        let group = "settings-appearance-1-group";
+        let lines = drawn(&mut rt, group, "Border");
+        assert!(rt.press_key("settings-parts:1"));
+        for _ in 0..20 {
+            rt.advance(0.1);
+        }
+        let mut chosen = None;
+        rt.update(|app, _| chosen = Some(app.shell.appearance.look.parts));
+        assert_eq!(chosen, Some(crate::ui::Parts::Surfaces));
+        let surfaces = drawn(&mut rt, group, "Border");
+        assert_ne!(surfaces, lines, "the group's line is gone in Surfaces");
     }
 
     #[test]
@@ -1954,6 +963,256 @@ mod tests {
         assert!(with.h < without.h, "{with:?} {without:?}");
     }
 
+    // ---- New settings change what they say ---------------------------------------------------
+
+    /// Splits `pane` in beside History, so the tab has two islands.
+    fn split_in(rt: &mut Runtime<App>, pane: crate::panes::Pane) {
+        rt.update(|app, act| app.split(act, crate::shell::Axis::Right, pane));
+        rt.run_proxied();
+        for _ in 0..5 {
+            rt.advance(0.1);
+        }
+    }
+
+    /// Whether a layer at `key`'s box is drawn at `opacity`.
+    fn layer_at(rt: &mut Runtime<App>, key: &str, opacity: f32) -> bool {
+        let r = rt.rect_of(key).unwrap();
+        let bounds = format!("bounds: {r:?}");
+        let want = format!("opacity: {opacity:?}");
+        rt.frame()
+            .cmds
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .any(|c| c.starts_with("PushLayer") && c.contains(&bounds) && c.contains(&want))
+    }
+
+    #[test]
+    fn the_motion_setting_sets_reduced_motion() {
+        use crate::shell::appearance::MotionPref;
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        appearance(&mut rt, |a| a.motion = MotionPref::Reduced);
+        assert!(rt.reduced_motion());
+        appearance(&mut rt, |a| a.motion = MotionPref::Full);
+        assert!(!rt.reduced_motion());
+    }
+
+    #[test]
+    fn the_gaps_set_the_room_between_panes_and_round_the_window() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        split_in(&mut rt, crate::panes::Pane::Repeater);
+        for (pane_gap, edge_gap) in [(4u8, 0u8), (16, 12)] {
+            appearance(&mut rt, |a| {
+                a.pane_gap = pane_gap;
+                a.edge_gap = edge_gap;
+            });
+            let a = rt.rect_of(ISLAND).unwrap();
+            let b = rt.rect_of("shell-island-repeater").unwrap();
+            assert_eq!(a.x, f32::from(edge_gap), "the window's edge");
+            assert_eq!(b.x - (a.x + a.w), f32::from(pane_gap), "between the panes");
+        }
+    }
+
+    #[test]
+    fn the_pane_gap_row_moves_the_panes() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        split_in(&mut rt, crate::panes::Pane::Repeater);
+        let gap = |rt: &mut Runtime<App>| {
+            let a = rt.rect_of(ISLAND).unwrap();
+            rt.rect_of("shell-island-repeater").unwrap().x - (a.x + a.w)
+        };
+        let before = gap(&mut rt);
+        open_on(&mut rt, Section::Appearance);
+        assert!(rt.press_key("settings-pane-gap-up"));
+        rt.run_proxied();
+        for _ in 0..5 {
+            rt.advance(0.1);
+        }
+        assert_eq!(gap(&mut rt), before + 2.0);
+        assert!(rt.press_key("settings-pane-gap-default"));
+        rt.run_proxied();
+        for _ in 0..5 {
+            rt.advance(0.1);
+        }
+        assert_eq!(gap(&mut rt), before);
+    }
+
+    #[test]
+    fn pane_headers_can_be_hidden() {
+        use crate::shell::appearance::PaneHeaders;
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        let id = crate::panes::Pane::Comparer.id();
+        let (bar, close) = (
+            format!("shell-island-{id}-bar"),
+            format!("shell-island-{id}-close"),
+        );
+        let (bar, close) = (bar.as_str(), close.as_str());
+        split_in(&mut rt, crate::panes::Pane::Comparer);
+        appearance(&mut rt, |a| a.pane_headers = PaneHeaders::Always);
+        assert!(rt.rect_of(bar).is_some());
+        assert!(rt.rect_of(close).is_some());
+        appearance(&mut rt, |a| a.pane_headers = PaneHeaders::WhenSplit);
+        assert!(rt.rect_of(bar).is_some(), "two panes: the headers stay");
+        appearance(&mut rt, |a| a.pane_headers = PaneHeaders::Never);
+        assert!(rt.rect_of(bar).is_none());
+        assert!(rt.rect_of(close).is_none());
+    }
+
+    #[test]
+    fn unfocused_panes_dim_only_when_asked() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        split_in(&mut rt, crate::panes::Pane::Repeater);
+        let mut focus = String::new();
+        rt.update(|app, _| {
+            focus = app
+                .shell
+                .active_tab()
+                .map(|t| format!("shell-island-{}", t.focus.id()))
+                .unwrap_or_default();
+        });
+        let (focused, other) = if focus == "shell-island-repeater" {
+            ("shell-island-repeater", ISLAND)
+        } else {
+            (ISLAND, "shell-island-repeater")
+        };
+        appearance(&mut rt, |a| a.dim_unfocused = false);
+        assert!(!layer_at(&mut rt, other, 0.6));
+        appearance(&mut rt, |a| a.dim_unfocused = true);
+        assert!(layer_at(&mut rt, other, 0.6));
+        assert!(!layer_at(&mut rt, focused, 0.6));
+    }
+
+    #[test]
+    fn reopen_tabs_off_opens_a_workspace_on_one_history_tab() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        rt.update(|app, act| app.open_in_new_tab(act, crate::panes::Pane::Repeater));
+        rt.update(|app, _| app.save_tabs());
+        for _ in 0..8 {
+            if rt.run_proxied() == 0 {
+                break;
+            }
+        }
+        let tabs = |rt: &mut Runtime<App>| {
+            let mut n = 0;
+            rt.update(|app, act| {
+                app.enter_workspace_tabs(act);
+                n = app.shell.tabs.len();
+            });
+            n
+        };
+        appearance(&mut rt, |a| a.restore_tabs = true);
+        assert_eq!(tabs(&mut rt), 2, "the saved tabs come back");
+        appearance(&mut rt, |a| a.restore_tabs = false);
+        assert_eq!(tabs(&mut rt), 1, "one History tab");
+    }
+
+    #[test]
+    fn each_status_bar_widget_can_be_left_out() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        appearance(&mut rt, |a| a.status_bar = true);
+        for (key, off) in [
+            (
+                "shell-footer-path",
+                (|a: &mut Appearance| a.footer.path = false) as fn(&mut Appearance),
+            ),
+            ("shell-footer-proxy", |a| a.footer.proxy = false),
+        ] {
+            assert!(rt.rect_of(key).is_some(), "{key} starts on the bar");
+            appearance(&mut rt, off);
+            assert!(rt.rect_of(key).is_none(), "{key} is left out");
+        }
+    }
+
+    #[test]
+    fn the_chat_width_sets_how_wide_the_agent_column_grows() {
+        use crate::shell::appearance::ChatWidth;
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        rt.update(|app, act| app.open_in_new_tab(act, crate::panes::Pane::Agent));
+        rt.run_proxied();
+        let mut seen = Vec::new();
+        for w in [
+            ChatWidth::Narrow,
+            ChatWidth::Default,
+            ChatWidth::Wide,
+            ChatWidth::Full,
+        ] {
+            appearance(&mut rt, |a| a.chat_width = w);
+            seen.push(rt.rect_of("agent-auto-empty-prompts").unwrap().w);
+        }
+        assert!(seen.windows(2).all(|p| p[0] < p[1]), "{seen:?}");
+        assert!(seen[0] <= 600.0 && seen[2] <= 960.0);
+    }
+
+    #[test]
+    fn the_terminal_text_row_sets_the_text_size() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        open_on(&mut rt, Section::Terminal);
+        assert!(rt.press_key("settings-terminal-text-up"));
+        rt.run_proxied();
+        let mut size = 0;
+        rt.update(|app, _| size = app.shell.appearance.terminal_text);
+        assert_eq!(size, 1);
+        assert!(rt.press_key("settings-terminal-text-default"));
+        rt.run_proxied();
+        rt.update(|app, _| size = app.shell.appearance.terminal_text);
+        assert_eq!(size, 0);
+    }
+
+    #[test]
+    fn a_run_limit_row_saves_and_the_next_run_uses_it() {
+        use crate::panes::agent::limits::RunLimits;
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        open_on(&mut rt, Section::Agents);
+        assert!(rt.press_key("settings-limit-turns-up"));
+        for _ in 0..8 {
+            if rt.run_proxied() == 0 {
+                break;
+            }
+        }
+        let mut turns = 0;
+        rt.update(|app, _| {
+            let host = app.host.clone().unwrap();
+            let limits = RunLimits::load(&host.store).unwrap_or_default();
+            let mut config = penta_agent::AutonomousConfig::new("t");
+            limits.apply(&mut config, false);
+            turns = config.max_turns;
+        });
+        assert_eq!(turns, RunLimits::default().turns + 1);
+    }
+
+    #[test]
+    fn reset_preferences_puts_the_preferences_back_and_keeps_the_rest() {
+        use crate::panes::agent::limits::RunLimits;
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        appearance(&mut rt, |a| {
+            a.terminal_text = 3;
+            a.pane_gap = 2;
+            a.theme = ThemePref::Dark;
+        });
+        rt.update(|app, _| {
+            app.scope.workbench.terminal.scrollback = 500;
+            app.scope.agent_page.limits = Some(RunLimits {
+                turns: 50,
+                ..RunLimits::default()
+            });
+        });
+        rt.update(super::advanced::reset_preferences);
+        for _ in 0..8 {
+            if rt.run_proxied() == 0 {
+                break;
+            }
+        }
+        rt.update(|app, _| {
+            assert_eq!(app.shell.appearance, Appearance::default());
+            assert_eq!(app.scope.workbench.terminal, TerminalPrefs::default());
+            assert_eq!(app.scope.agent_page.limits, Some(RunLimits::default()));
+            let host = app.host.clone().unwrap();
+            assert_eq!(
+                RunLimits::load(&host.store).unwrap_or_default(),
+                RunLimits::default()
+            );
+        });
+    }
+
     // ---- Settings that reach the app ---------------------------------------------------------
 
     #[test]
@@ -1965,6 +1224,7 @@ mod tests {
 
         let prefs = TerminalPrefs {
             shell: "/bin/sh -l".into(),
+            ..TerminalPrefs::default()
         };
         save_kv_json(&store, TERMINAL_PREFS_KV, &prefs).unwrap();
         terminal_launch(&store, &mut cfg).unwrap();
@@ -1973,9 +1233,62 @@ mod tests {
 
         let bad = TerminalPrefs {
             shell: "/nonexistent/penta-missing-shell".into(),
+            ..TerminalPrefs::default()
         };
         save_kv_json(&store, TERMINAL_PREFS_KV, &bad).unwrap();
         assert!(terminal_launch(&store, &mut cfg).is_err());
+    }
+
+    #[test]
+    fn the_saved_scrollback_sets_how_many_lines_a_new_terminal_keeps() {
+        use crate::panes::terminal::SCROLLBACK_ROWS;
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        assert_eq!(super::terminal_scrollback(&store), SCROLLBACK_ROWS);
+
+        // A blob from before the setting existed has no scrollback and keeps the default.
+        store
+            .set_kv(TERMINAL_PREFS_KV, r#"{"shell":"/bin/sh -l"}"#, 1)
+            .unwrap();
+        assert_eq!(super::terminal_scrollback(&store), SCROLLBACK_ROWS);
+
+        let prefs = TerminalPrefs {
+            scrollback: 300,
+            ..TerminalPrefs::default()
+        };
+        save_kv_json(&store, TERMINAL_PREFS_KV, &prefs).unwrap();
+        let rows = super::terminal_scrollback(&store);
+        assert_eq!(rows, 300);
+
+        for (blob, want) in [
+            (
+                r#"{"shell":"","scrollback":18446744073709551615}"#,
+                super::prefs::SCROLLBACK_RANGE.1,
+            ),
+            (
+                r#"{"shell":"","scrollback":0}"#,
+                super::prefs::SCROLLBACK_RANGE.0,
+            ),
+        ] {
+            store.set_kv(TERMINAL_PREFS_KV, blob, 2).unwrap();
+            let loaded = super::prefs::load_terminal_prefs(&store).unwrap();
+            assert_eq!(loaded.scrollback, want, "{blob}");
+            let mut stepped = usize::MAX;
+            super::page::nudge(&mut stepped, true, 1_000, super::prefs::SCROLLBACK_RANGE);
+            assert_eq!(stepped, super::prefs::SCROLLBACK_RANGE.1);
+            stepped = 0;
+            super::page::nudge(&mut stepped, false, 1_000, super::prefs::SCROLLBACK_RANGE);
+            assert_eq!(stepped, super::prefs::SCROLLBACK_RANGE.0);
+        }
+
+        let wild = TerminalPrefs {
+            scrollback: 3,
+            ..TerminalPrefs::default()
+        };
+        save_kv_json(&store, TERMINAL_PREFS_KV, &wild).unwrap();
+        assert_eq!(
+            super::terminal_scrollback(&store),
+            super::prefs::SCROLLBACK_RANGE.0
+        );
     }
 
     #[test]

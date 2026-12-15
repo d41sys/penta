@@ -1,0 +1,111 @@
+# Tab drag and drop: reorder, in and out of a group, Escape, onto a pane edge. The tab strip is
+# saved; `shell_tabs_b` runs over the same workspace afterwards and finds it as left here.
+size 1512 949
+a11y on
+settle
+press shell-add
+tick 100
+settle
+press shell-add:open-repeater
+tick 100
+settle
+press shell-add
+tick 100
+settle
+press shell-add:open-decoder
+tick 100
+settle
+expect shell-tab-1 x < 240
+expect shell-tab-2 x > 330
+expect shell-tab-3 x > 430
+
+# Tab 3 dragged onto the left half of tab 1 goes before it.
+drag 460 20 250 20
+tick 100
+settle
+expect shell-tab-3 x < 240
+expect shell-tab-1 x > 390
+expect shell-tab-2 x > 490
+
+# A drag Escape cancels moves nothing, and the tab is not pressed.
+down 550 20
+move 450 22
+move 300 20
+tick 50
+settle
+expect shell-tab-3:line w = 2
+key Escape
+up 300 20
+tick 100
+settle
+expect shell-tab-3 x < 240
+expect shell-tab-1 x > 390
+expect shell-tab-2 x > 490
+expect-missing shell-tab-3:line
+
+# Tab 3 into a new group: its chip, a line under the group, one tab in it.
+secondary-press-at 270 20
+tick 100
+settle
+press shell-tab-menu:menu:2
+tick 100
+settle
+expect shell-group-1 label contains Group 1
+expect shell-group-1 label contains 1 tab
+expect shell-group-1-box:line h = 2
+expect shell-group-1-box:line y = 32
+expect shell-tab-3 x > 300
+expect shell-tab-1 x > 470
+
+# Tab 2 dropped on the later half of tab 3 joins the group: the group line spans both.
+drag 630 20 440 20
+tick 100
+settle
+expect shell-group-1 label contains 2 tabs
+expect shell-tab-2 x < 500
+expect shell-tab-1 x > 590
+
+# Dropped on the free room after the tabs it leaves the group and goes last.
+drag 540 20 900 20
+tick 100
+settle
+expect shell-group-1 label contains 1 tab
+expect shell-tab-2 x > 570
+
+
+# A tab with one pane draws no pane border.
+expect-a11y shell-island-decoder states != selected
+expect shell-tab-2 x > 570
+
+# Tab 2 (Decoder) dropped on the right edge of the pane in view docks beside it: both panes
+# are in the tab, its own tab is gone, and the dropped pane alone has the focus edge.
+drag 630 20 1400 500
+tick 100
+settle
+expect-missing shell-tab-2
+expect shell-island-decoder w > 300
+expect shell-island-repeater w > 300
+expect-a11y shell-island-repeater states contains selected
+expect-a11y shell-island-decoder states != selected
+
+# The focus edge follows a press into the other pane, and a drag that starts there.
+press-at 400 400
+move -1 -1
+tick 100
+settle
+expect-a11y shell-island-decoder states contains selected
+expect-a11y shell-island-repeater states != selected
+down 1100 400
+move 1110 410
+up 1110 410
+move -1 -1
+tick 100
+settle
+expect-a11y shell-island-repeater states contains selected
+expect-a11y shell-island-decoder states != selected
+
+# Closing a pane leaves one: no pane border.
+press shell-island-repeater-close
+tick 100
+settle
+expect-a11y shell-island-decoder states != selected

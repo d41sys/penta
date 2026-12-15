@@ -3,9 +3,7 @@
 //! down the side.
 
 use weft::kit::Grip;
-use weft::{
-    Act, Align, Cursor, Cx, DragPhase, Edges, El, Justify, KeyEvent, Role, col, el, icon, row,
-};
+use weft::{Act, Align, Cursor, Cx, DragPhase, Edges, El, Justify, Role, col, el, icon, row};
 
 use super::{Axis, Node, Zone, icons, topbar};
 use crate::App;
@@ -16,10 +14,8 @@ use crate::ui::{self, FadeScroll, Tokens, space, text};
 const SIDE_TABS_W: f32 = 184.0;
 /// A flush layout's gutter: 4 px with a line down it.
 const FLUSH_GUTTER: f32 = space::XS;
-/// Between two islands, and between the islands and the window's edges.
-const ISLAND_GAP: f32 = space::SM;
-/// A sub-tab is at least this wide, so a short label is still a target.
-const SUBTAB_MIN_W: f32 = 32.0;
+/// The slim opacity of an unfocused pane when the person dims them.
+const DIMMED_OPACITY: f32 = 0.6;
 /// The close button's glyph, smaller than the top bar's icons; its hit area is chrome high.
 const CLOSE_GLYPH: f32 = 12.0;
 /// The grip's width (`.tn-grip`); it is chrome high, like the close button.
@@ -41,9 +37,9 @@ const HELD_OPACITY: f32 = 0.5;
 fn room(app: &App, cx: &Cx) -> (f32, f32) {
     let size = cx.size();
     let a = &app.shell.appearance;
-    let pad = if a.flush() { 0.0 } else { ISLAND_GAP };
+    let pad = edge_gap(app);
     let side = if a.tabs == super::appearance::TabsPlace::Side {
-        SIDE_TABS_W + pad.max(ISLAND_GAP)
+        SIDE_TABS_W + pad.max(pane_gap(app))
     } else {
         0.0
     };
@@ -55,11 +51,64 @@ fn room(app: &App, cx: &Cx) -> (f32, f32) {
     )
 }
 
+/// Between two islands (Settings › Appearance › Pane gap).
+fn pane_gap(app: &App) -> f32 {
+    f32::from(app.shell.appearance.pane_gap)
+}
+
+/// Between the islands and the window's edges; none in a flush layout.
+fn edge_gap(app: &App) -> f32 {
+    if app.shell.appearance.flush() {
+        0.0
+    } else {
+        f32::from(app.shell.appearance.edge_gap)
+    }
+}
+
 fn gutter_of(app: &App) -> f32 {
     if app.shell.appearance.flush() {
         FLUSH_GUTTER
     } else {
-        ISLAND_GAP
+        pane_gap(app)
+    }
+}
+
+/// What an island draws above its body.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Header {
+    /// The title bar: what the pane is, its sections and controls, grip and close.
+    Full,
+    /// Only the sections and the header actions, when the title bar is off but the pane has
+    /// either, so they stay reachable.
+    Slim,
+    None,
+}
+
+impl Header {
+    fn of(app: &App, cx: &Cx, pane: Pane, many: bool) -> Header {
+        if app
+            .shell
+            .appearance
+            .pane_headers
+            .shown(if many { 2 } else { 1 })
+        {
+            Header::Full
+        } else if !panes::subtabs(app, pane).is_empty()
+            || !panes::header_actions(app, cx, pane).is_empty()
+        {
+            Header::Slim
+        } else {
+            Header::None
+        }
+    }
+
+    /// The room it takes above the body, its rule included.
+    fn height(self, bar_h: f32) -> f32 {
+        if self == Header::None {
+            0.0
+        } else {
+            bar_h + 1.0
+        }
     }
 }
 
@@ -94,10 +143,9 @@ pub fn pane_body_size(app: &App, cx: &Cx, pane: Pane) -> Option<(f32, f32)> {
     let (w, h) = island_size(app, cx, pane)?;
     let edge = island_edge(app);
     let find = super::find::bar_height(app, cx, pane);
-    Some((
-        w - edge,
-        h - edge - Tokens::of(cx.theme()).bar_h - 1.0 - find,
-    ))
+    let many = !matches!(app.shell.active_tab()?.root, Node::Leaf(_));
+    let header = Header::of(app, cx, pane, many).height(Tokens::of(cx.theme()).bar_h);
+    Some((w - edge, h - edge - header - find))
 }
 
 /// The width of `pane`'s body, when it is in view: [`pane_body_size`] without the height,
@@ -120,97 +168,40 @@ fn island_edge(app: &App) -> f32 {
     }
 }
 
-/// The pane being dragged by its grip, while one is.
-fn held_pane(cx: &Cx) -> Option<Pane> {
-    cx.drag()
-        .and_then(|d| d.payload.strip_prefix(PANE_PAYLOAD).and_then(Pane::from_id))
+/// What is being dragged over the islands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// A pane, by its grip.
+    Pane(Pane),
+    /// A tab, by the top bar's strip or the side column.
+    Tab(u32),
 }
 
-/// The island header's sub-tabs (`panes::subtabs`): underlined words on the header's
-/// hairline, scrolled sideways when they do not fit, an edge that cuts one fading.
+/// What is being dragged over the stage, while something is.
+fn held(cx: &Cx) -> Option<Held> {
+    let d = cx.drag()?;
+    if let Some(pane) = d.payload.strip_prefix(PANE_PAYLOAD).and_then(Pane::from_id) {
+        return Some(Held::Pane(pane));
+    }
+    d.payload
+        .strip_prefix(topbar::TAB_PAYLOAD)
+        .and_then(|id| id.parse().ok())
+        .map(Held::Tab)
+}
+
+/// The island header's sub-tabs (`panes::subtabs`), in the kit's sub-tab bar.
 fn subtab_strip(app: &App, cx: &Cx, pane: Pane) -> Option<El<App>> {
     let tabs = panes::subtabs(app, pane);
     if tabs.is_empty() {
         return None;
     }
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let id = pane.id();
-    let scroll_key = format!("shell-island-{id}-subtabs");
-    let keys: Vec<String> = tabs.iter().map(|tab| tab.key.clone()).collect();
-    let count = tabs.len();
-    let active = tabs.iter().position(|tab| tab.active);
-    let mut strip = row()
-        .role(Role::TabList)
-        .label(format!("{} sections", pane.title()))
-        .h(tk.chrome_h)
-        .align(Align::Stretch);
-    for (i, tab) in tabs.into_iter().enumerate() {
-        let ink = if tab.active {
-            t.colors.text_strong
-        } else {
-            t.colors.text_muted
-        };
-        let mut words = row()
-            .gap(space::XS)
-            .align(Align::Center)
-            .child(text::label(t, tab.label.as_str()).color(ink));
-        if let Some(n) = tab.count {
-            words = words.child(text::label(t, n.to_string()).tabular_nums());
-        }
-        let mut cell = col()
-            .key(tab.key.as_str())
-            .role(Role::Tab)
-            .label(tab.label.as_str())
-            .selected(tab.active)
-            .a11y_position(i, count)
-            .h_full()
-            .min_w(SUBTAB_MIN_W)
-            .shrink(0.0)
-            .pad_xy(space::SM, 0.0)
-            .align(Align::Center)
-            .justify(Justify::Center)
-            .cursor(Cursor::Pointer)
-            .radius(tk.radius.control)
-            .hover_fill(ui::color::hover(t))
-            .child(words)
-            .on_press_with(move |s: &mut App, a| panes::select_subtab(s, a, pane, i));
-        if tab.active {
-            cell = cell.focusable().focus_ring(t.colors.focus_ring).child(
-                // A chrome-high tab centred in the header: its underline reaches down to the
-                // header's hairline.
-                el().absolute()
-                    .left(0.0)
-                    .right(0.0)
-                    .bottom(-(tk.bar_h - tk.chrome_h) / 2.0)
-                    .h(space::XXS)
-                    .fill(t.colors.accent),
-            );
-        }
-        strip = strip.child(cell);
-    }
-    let from = keys.iter().position(|k| cx.is_focused(k)).or(active);
-    let strip = strip.on_key_with(move |s: &mut App, a: &mut Act, ev: &KeyEvent| {
-        let to = match (ev.key.as_str(), from) {
-            ("ArrowRight", Some(i)) if i + 1 < count => i + 1,
-            ("ArrowLeft", Some(i)) if i > 0 => i - 1,
-            ("Home", _) => 0,
-            ("End", _) => count - 1,
-            _ => return false,
-        };
-        panes::select_subtab(s, a, pane, to);
-        a.focus(keys[to].clone());
-        a.scroll_into_view(keys[to].clone());
-        true
-    });
-    let scroller = row()
-        .min_w(0.0)
-        .shrink(1.0)
-        .h_full()
-        .align(Align::Center)
-        .fade_scroll_x(cx, &scroll_key, ui::Surface::Island)
-        .child(strip);
-    Some(scroller)
+    Some(ui::subtab_bar(
+        cx,
+        &format!("shell-island-{}-subtabs", pane.id()),
+        &format!("{} sections", pane.title()),
+        tabs,
+        move |s, a, i| panes::select_subtab(s, a, pane, i),
+    ))
 }
 
 /// The six-dot handle a pane is dragged by, shown while the pointer is on its island.
@@ -236,8 +227,9 @@ fn grip(cx: &Cx, pane: Pane) -> El<App> {
 }
 
 /// Where a held pane lands on `target`: one drop target per zone, and the place it would take
-/// lit under the one the pointer is over.
-fn drop_layer(cx: &Cx, target: Pane, size: (f32, f32)) -> El<App> {
+/// lit under the one the pointer is over. A held tab docks on an edge only (it has no pane to
+/// swap with).
+fn drop_layer(cx: &Cx, target: Pane, size: (f32, f32), held: Held) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let id = target.id();
@@ -310,7 +302,10 @@ fn drop_layer(cx: &Cx, target: Pane, size: (f32, f32)) -> El<App> {
                 .border(DROP_RING, t.colors.accent.with_alpha(DROP_RING_ALPHA)),
         );
     }
-    for zone in Zone::ALL {
+    let zones = Zone::ALL
+        .into_iter()
+        .filter(|z| matches!(held, Held::Pane(_)) || *z != Zone::Centre);
+    for zone in zones {
         let (x, y, zw, zh) = match zone {
             Zone::Left => (0.0, 0.0, w * EDGE, h),
             Zone::Right => (w * (1.0 - EDGE), 0.0, w * EDGE, h),
@@ -330,13 +325,22 @@ fn drop_layer(cx: &Cx, target: Pane, size: (f32, f32)) -> El<App> {
                 .top(y)
                 .w(zw)
                 .h(zh)
-                .on_item_drop(move |s: &mut App, drop| {
+                .on_item_drop_with(move |s: &mut App, a: &mut Act, drop| {
                     if let Some(moved) = drop
                         .payload
                         .strip_prefix(PANE_PAYLOAD)
                         .and_then(Pane::from_id)
                     {
-                        s.shell.move_pane(moved, target, zone);
+                        if s.shell.move_pane(moved, target, zone) {
+                            s.save_tabs();
+                        }
+                    } else if let Some(moved) = drop
+                        .payload
+                        .strip_prefix(topbar::TAB_PAYLOAD)
+                        .and_then(|id| id.parse().ok())
+                        && s.shell.merge_tab(moved, target, zone)
+                    {
+                        s.opened_active(a);
                     }
                 }),
         );
@@ -354,6 +358,7 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
         Some(g) => (g.icon(), g.title()),
         None => (pane.icon(), pane.title()),
     };
+    let header = Header::of(app, cx, pane, many);
     // One row: what it is and its sections on the pane inset, then its controls, the close
     // button's glyph one inset from the island's edge.
     let mut bar = row()
@@ -364,28 +369,34 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
         .pad_start(tk.inset)
         .pad_end(tk.inset - (tk.chrome_h - CLOSE_GLYPH) / 2.0)
         .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            icon(head_icon)
-                .size(tk.icon)
-                .color(t.colors.accent)
-                .el()
-                .shrink(0.0),
-        )
-        .child(
-            text::body_strong(t, head_title)
-                .tooltip(head_title)
-                .shrink(0.0),
-        );
-    if let Some(strip) = subtab_strip(app, cx, pane) {
+        .align(Align::Center);
+    if header == Header::Full {
         bar = bar
             .child(
+                icon(head_icon)
+                    .size(tk.icon)
+                    .color(t.colors.accent)
+                    .el()
+                    .shrink(0.0),
+            )
+            .child(
+                text::body_strong(t, head_title)
+                    .max_lines(1)
+                    .tooltip(head_title)
+                    .min_w(0.0)
+                    .shrink(1.0),
+            );
+    }
+    if let Some(strip) = subtab_strip(app, cx, pane) {
+        if header == Header::Full {
+            bar = bar.child(
                 el().w(1.0)
                     .h(space::LG)
                     .shrink(0.0)
                     .fill(ui::color::hairline(t)),
-            )
-            .child(strip);
+            );
+        }
+        bar = bar.child(strip);
     }
     bar = bar.child(el().grow(1.0).min_w(0.0));
     bar = bar.children(
@@ -393,7 +404,7 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
             .into_iter()
             .map(|a| a.shrink(0.0)),
     );
-    if many {
+    if many && header == Header::Full {
         bar = bar.child(grip(cx, pane));
         bar = bar.child(
             ui::pill_close_button(
@@ -426,8 +437,8 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
         .fill(ui::color::island(t))
         .radius(radius)
         .clip()
-        .child(bar)
-        .child(ui::divider(t))
+        .children((header != Header::None).then_some(bar))
+        .children((header != Header::None).then(|| ui::divider(t)))
         .child(body)
         // A press anywhere in the island focuses its pane. It listens to the drag every press
         // starts, not to the press: a press handler would take the press from text selection
@@ -442,21 +453,32 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
                 s.shell.focus(pane);
             }
         });
-    match held_pane(cx) {
-        Some(held) if held == pane => tile = tile.opacity(HELD_OPACITY),
-        Some(_) => tile = tile.child(drop_layer(cx, pane, size)),
-        None => {}
+    match held(cx) {
+        Some(Held::Pane(held)) if held == pane => tile = tile.opacity(HELD_OPACITY),
+        Some(held @ Held::Pane(_)) => tile = tile.child(drop_layer(cx, pane, size, held)),
+        // A tab held over its own islands has nothing to dock to.
+        Some(held @ Held::Tab(id)) if app.shell.active_tab().is_some_and(|t| t.id != id) => {
+            tile = tile.child(drop_layer(cx, pane, size, held));
+        }
+        _ => {}
     }
+    if app.shell.appearance.dim_unfocused && many && !focused {
+        tile = tile.opacity(DIMMED_OPACITY);
+    }
+    // `.tern-tile.focused`: the focus edge, on the focused island when a tab has several. A
+    // tab with one pane has no edge, and the others have none either.
+    let edged = many && focused;
     if !flush {
-        // `.tern-tile.focused`: the edge in `--border-focus`.
-        let edge = if focused {
+        // The edge's width stays on every island, so the panes' room does not change when the
+        // focus moves; only the focused one's is drawn, the others take the island's colour.
+        let edge = if edged {
             ui::color::island_focus(t)
         } else {
-            ui::color::island_line(t)
+            ui::color::island(t)
         };
         tile = tile.border(1.0, edge);
     }
-    tile.selected(focused)
+    tile.selected(edged)
 }
 
 fn gutter(app: &App, cx: &Cx, id: u32, axis: Axis, span: f32) -> El<App> {
@@ -545,14 +567,19 @@ fn side_tabs(app: &App, cx: &Cx) -> El<App> {
     for item in topbar::tab_items(app, cx, true) {
         list = list.child(item);
     }
-    list
+    list.child(
+        topbar::end_zone(cx, "shell-side-tabs-end", true)
+            .w_full()
+            .grow(1.0)
+            .min_h(space::XL),
+    )
 }
 
 /// The stage: the active tab's islands, or what stands in for them.
 pub fn stage(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let a = &app.shell.appearance;
-    let pad = if a.flush() { 0.0 } else { ISLAND_GAP };
+    let pad = edge_gap(app);
     let body = if let Some(error) = &app.open_error {
         ui::empty_state(
             cx,
@@ -613,7 +640,66 @@ pub fn stage(app: &App, cx: &Cx) -> El<App> {
     if a.tabs == super::appearance::TabsPlace::Side {
         stage = stage
             .child(side_tabs(app, cx))
-            .child(el().w(pad.max(ISLAND_GAP)).shrink(0.0));
+            .child(el().w(pad.max(pane_gap(app))).shrink(0.0));
     }
     stage.child(col().grow(1.0).w(0.0).min_w(0.0).h_full().child(body))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use weft::Runtime;
+
+    use crate::App;
+    use crate::backend::workspace_catalog::create_workspace_dir;
+
+    /// A context menu that has opened stays where it is when the view runs again (a new
+    /// exchange, a hover that changes state) and when the pointer goes down its items: the
+    /// entrance does not replay under the pointer.
+    #[test]
+    fn an_open_context_menu_holds_its_place_through_view_runs_and_hovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        for _ in 0..10 {
+            rt.advance(0.1);
+        }
+        let tab = rt.rect_of("shell-tab-1").unwrap();
+        assert!(rt.context_click(tab.x + tab.w / 2.0, tab.y + tab.h / 2.0));
+        for _ in 0..20 {
+            rt.advance(0.1);
+        }
+        let menu = "shell-tab-menu:menu";
+        let at = rt.rect_of(menu).expect("the menu opened");
+        let same = |rt: &mut Runtime<App>, when: &str| {
+            let now = rt.rect_of(menu).expect("the menu is still open");
+            let moved = (now.x - at.x).abs()
+                + (now.y - at.y).abs()
+                + (now.w - at.w).abs()
+                + (now.h - at.h).abs();
+            assert!(
+                moved < 0.01,
+                "{when}: the menu moved from {at:?} to {now:?}"
+            );
+        };
+        for _ in 0..3 {
+            rt.update(|_, _| {});
+            rt.advance(0.05);
+            same(&mut rt, "after a view run");
+        }
+        let row = rt.rect_of("shell-tab-menu:menu:0").unwrap();
+        rt.pointer_move(row.x + row.w / 2.0, row.y + row.h / 2.0);
+        rt.advance(0.05);
+        same(&mut rt, "with the pointer on the first item");
+        rt.update(|_, _| {});
+        rt.advance(0.05);
+        same(&mut rt, "a view run under the pointer");
+    }
 }

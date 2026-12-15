@@ -1,6 +1,7 @@
 //! The shell: the top bar, the tabs, each tab's split tree of panes drawn as islands, the
-//! notifications, the command palette and the shortcuts. Nothing of it persists but the
-//! Appearance settings; the first run opens one HTTP History tab.
+//! notifications, the command palette and the shortcuts. Only the Appearance settings and the
+//! tab strip (its tabs, splits, colours and groups) persist; the first run opens one HTTP
+//! History tab.
 //!
 //! Each pane kind holds one state for the whole app, so a pane is open in at most one place: a
 //! pane opened or split in where it already is moves there.
@@ -14,6 +15,7 @@ pub mod host;
 pub mod icons;
 #[cfg(test)]
 mod idle;
+mod launcher;
 mod menus;
 mod palette;
 mod stage;
@@ -31,7 +33,7 @@ use appearance::Appearance;
 
 pub use palette::{palette, shortcut_table, shortcuts};
 pub use stage::{pane_body_size, pane_body_width, stage};
-pub use topbar::top_bar;
+pub use topbar::{top_bar, traffic_lights};
 pub use workspace::{GateError, GateField, workspace_gate};
 
 /// Which way a split lays out its two sides: React's `horizontal` (side by side, "split
@@ -395,11 +397,14 @@ impl Tab {
         out
     }
 
-    /// The group's title when every pane of the tab is of one group, else the focused pane's.
+    /// The focused pane's tool: its group's title (Proxy, Target) or its own, never the title
+    /// of a sub-tab of the group, whatever else the tab holds.
     pub fn title(&self) -> String {
-        let group = self.focus.group();
-        let shared = group.filter(|_| self.panes().iter().all(|p| p.group() == group));
-        shared.map_or(self.focus.title(), |g| g.title()).to_string()
+        let focus = self.focus;
+        focus
+            .group()
+            .map_or(focus.title(), |g| g.title())
+            .to_string()
     }
 }
 
@@ -436,6 +441,11 @@ pub struct State {
     pub groups: Vec<tabs::TabGroup>,
     pub active: usize,
     next_id: u32,
+    /// The tab strip as last saved (`App::save_tabs`).
+    saved_layout: String,
+    /// A write of the layout is running, and the newest layout that waits for it.
+    saving: bool,
+    pending_layout: Option<String>,
     pub appearance: Appearance,
     pub notes: Vec<Note>,
     drag: Option<Drag>,
@@ -887,7 +897,11 @@ mod tests {
         let mut s = tab_of(&[(Axis::Right, R), (Axis::Right, H)]);
         assert!(s.show_member(H, W));
         assert_eq!(s.tabs[0].panes(), vec![R, W]);
-        assert_eq!(s.tabs[0].title(), "WebSockets", "the tab is not all Proxy");
+        assert_eq!(
+            s.tabs[0].title(),
+            "Proxy",
+            "the tab names the tool, not its sub-tab"
+        );
         s.close_pane(W);
         assert_eq!(s.tabs[0].root, Node::Leaf(R));
     }
@@ -899,7 +913,18 @@ mod tests {
         s.split(Axis::Down, R);
         assert_eq!(s.tabs[0].title(), "Repeater");
         s.focus(H);
-        assert_eq!(s.tabs[0].title(), "HTTP History");
+        assert_eq!(s.tabs[0].title(), "Proxy", "not the sub-tab History is on");
+    }
+
+    #[test]
+    fn a_proxy_tab_keeps_its_title_on_any_sub_tab_and_beside_another_tool() {
+        let mut s = state_with(I);
+        assert_eq!(s.tabs[0].title(), "Proxy");
+        assert!(s.split(Axis::Right, R));
+        s.focus(I);
+        assert_eq!(s.tabs[0].title(), "Proxy");
+        s.focus(R);
+        assert_eq!(s.tabs[0].title(), "Repeater");
     }
 
     fn state_with(pane: Pane) -> State {
@@ -917,7 +942,7 @@ mod tests {
         assert_eq!(tab.focus, Pane::Repeater);
         assert_eq!(tab.title(), "Repeater");
         assert!(s.split(Axis::Down, Pane::Intercept));
-        assert_eq!(s.tabs[0].title(), "Intercept");
+        assert_eq!(s.tabs[0].title(), "Proxy");
     }
 
     #[test]
@@ -1104,8 +1129,10 @@ mod tests {
                 .iter()
                 .any(|n| n.text.contains("Switched workspace to Beta"))
         );
-        assert_eq!(rt.state().shell.workspace_recent.len(), 1);
+        // The workspace left stays in the list, so it can be switched back to.
+        assert_eq!(rt.state().shell.workspace_recent.len(), 2);
         assert_eq!(rt.state().shell.workspace_recent[0].name, "Beta");
+        assert_eq!(rt.state().shell.workspace_recent[1].name, "Alpha");
 
         // Create a brand new workspace via the modal form and verify it switches in.
         let dir_c = temp.path().join("gamma");
@@ -1122,7 +1149,7 @@ mod tests {
             }
         }
         assert_eq!(rt.state().host.as_ref().unwrap().name(), "Gamma");
-        assert_eq!(rt.state().shell.workspace_recent.len(), 2);
+        assert_eq!(rt.state().shell.workspace_recent.len(), 3);
         assert_eq!(rt.state().shell.workspace_recent[0].name, "Gamma");
 
         // Forget Beta from recent list.
@@ -1131,7 +1158,7 @@ mod tests {
             app.forget_recent_workspace(&forget_b);
         });
         rt.run_proxied();
-        assert_eq!(rt.state().shell.workspace_recent.len(), 1);
+        assert_eq!(rt.state().shell.workspace_recent.len(), 2);
         assert_eq!(rt.state().shell.workspace_recent[0].name, "Gamma");
     }
 }

@@ -19,12 +19,58 @@ impl App {
     /// Tell every pane of the active tab it is in view and keep its tab visible in the strip.
     pub(crate) fn opened_active(&mut self, act: &mut Act) {
         panes::repeater::flush(self);
+        self.save_tabs();
+        if let Some(tab) = self.shell.active_tab()
+            && let Some(group) = tab.focus.group()
+        {
+            let focus = tab.focus;
+            self.shell.chrome.last_member.insert(group, focus);
+        }
         let active = self.shell.active_tab().map(|t| (t.id, t.panes()));
         if let Some((tab_id, panes)) = active {
             act.scroll_into_view(format!("shell-tab-{tab_id}"));
             for pane in panes {
                 panes::opened(pane, self, act);
             }
+        }
+    }
+
+    /// The tabs of the workspace just opened: the ones it saved, else one HTTP History tab.
+    pub(crate) fn enter_workspace_tabs(&mut self, act: &mut Act) {
+        if !self.shell.appearance.restore_tabs || !self.restore_tabs() {
+            let shell = &mut self.shell;
+            shell.tabs.clear();
+            shell.groups.clear();
+            shell.active = 0;
+            shell.next_id = 0;
+            shell.forget_saved();
+            shell.reveal(Pane::History);
+        }
+        self.opened_active(act);
+    }
+
+    /// Show the workspace at `path` under `name` from now on; an empty name takes it back to
+    /// the workspace's own.
+    pub fn rename_workspace(&mut self, path: &Path, name: &str) {
+        if !self.headless()
+            && let Some(cfg_path) = desktop_config_path()
+        {
+            let mut catalog = WorkspaceCatalog::load(&cfg_path);
+            catalog.rename(path, name);
+            if let Err(err) = catalog.save(&cfg_path) {
+                self.toast(
+                    Tone::Danger,
+                    format!("Could not rename the workspace: {err}"),
+                );
+            }
+            self.shell.workspace_recent = catalog.list_recent().to_vec();
+        } else {
+            let mut catalog = WorkspaceCatalog {
+                recent: std::mem::take(&mut self.shell.workspace_recent),
+                ..WorkspaceCatalog::default()
+            };
+            catalog.rename(path, name);
+            self.shell.workspace_recent = catalog.list_recent().to_vec();
         }
     }
 
@@ -159,6 +205,7 @@ impl App {
             self.shell.workspace_recent = catalog.list_recent().to_vec();
         }
         self.shell.workspace_gate_error = None;
+        self.shell.chrome.gate_kind = Default::default();
         self.shell.workspace_gate_open = true;
     }
 

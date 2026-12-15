@@ -4,7 +4,7 @@
 
 use weft::{Color, ColorExt, CornerStyle, Density, Scheme, Theme};
 
-use crate::ui::tokens;
+use crate::ui::tokens::{self, Parts};
 
 /// The accent presets of React's Appearance settings (`--swatch-*`, `[data-accent=*]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +94,8 @@ pub struct Look {
     pub corners: CornerStyle,
     /// The interface font size in px; [`BASE_FONT_SIZE`] draws as designed.
     pub font_size: f32,
+    /// How parts are told apart: lines between them, or a surface each.
+    pub parts: Parts,
 }
 
 impl Default for Look {
@@ -105,6 +107,7 @@ impl Default for Look {
             density: Density::Default,
             corners: CornerStyle::Round,
             font_size: BASE_FONT_SIZE,
+            parts: Parts::Lines,
         }
     }
 }
@@ -149,6 +152,7 @@ pub fn penta(scheme: Scheme, look: Look) -> Theme {
     ty.weight.semibold = tokens::SEMIBOLD;
     ty.weight.bold = tokens::SEMIBOLD;
     theme.spacing = tokens::spacing(look.density);
+    look.parts.mark(&mut theme);
     theme
 }
 

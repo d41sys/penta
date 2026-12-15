@@ -13,7 +13,7 @@ use crate::ui::{self, Tokens, space, text};
 
 /// A path as a person reads it: the home folder as `~`. A headless run (a script, a snapshot)
 /// shows `…/` and the last name alone, since the rest names the computer and its user.
-pub(super) fn shown_path(app: &App, path: &std::path::Path) -> String {
+pub(crate) fn shown_path(app: &App, path: &std::path::Path) -> String {
     if app.headless() {
         let name = path
             .file_name()
@@ -32,8 +32,8 @@ pub(super) fn shown_path(app: &App, path: &std::path::Path) -> String {
     }
 }
 
-/// The bar's height.
-const BAR_H: f32 = 24.0;
+/// The bar's height: the 14 px line of its 11 px words and 4 px each side.
+const BAR_H: f32 = 22.0;
 /// How often the memory and the branch are read again.
 const EVERY: Duration = Duration::from_secs(10);
 /// The path never takes more than this share of the bar.
@@ -216,7 +216,8 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         (None, Some(_)) => Some("No workspace".to_string()),
         (None, None) => None,
     };
-    if let Some(path) = path {
+    let widgets = app.shell.appearance.footer;
+    if let Some(path) = path.filter(|_| widgets.path) {
         let max = (cx.size().0 * PATH_SHARE).max(0.0);
         bar = bar.child(
             item(
@@ -231,7 +232,7 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         );
     }
     let fresh = status.branch_of.as_deref() == app.host.as_ref().map(|h| h.folder.as_path());
-    if let Some(branch) = status.branch.as_deref().filter(|_| fresh) {
+    if let Some(branch) = status.branch.as_deref().filter(|_| fresh && widgets.branch) {
         bar = bar.child(item(
             "shell-footer-branch",
             Builtin::GitFork,
@@ -241,7 +242,7 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         ));
     }
     bar = bar.child(el().grow(1.0));
-    if let Some((used, all)) = status.memory {
+    if let Some((used, all)) = status.memory.filter(|_| widgets.memory) {
         let words = format!("{} of {} GB", gib(used), gib(all));
         bar = bar.child(item(
             "shell-footer-memory",
@@ -253,6 +254,9 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         Some(addr) => (format!("Proxy on {addr}"), t.colors.success),
         None => ("Proxy off".to_string(), t.colors.text_muted),
     };
+    if !widgets.proxy {
+        return Some(bar);
+    }
     bar = bar.child(
         row()
             .key("shell-footer-proxy")

@@ -9,15 +9,15 @@ use penta_agent::AuthRole;
 use penta_core::{ApprovalRuleRecord, export_workspace_archive};
 use penta_policy::{AssessmentIdentity, EgressPacer, NoiseProfile};
 use weft::kit::Tone;
-use weft::{Align, Builtin, Cx, El, col, row};
+use weft::{Align, Builtin, Cx, col, row};
 
 use crate::App;
 use crate::backend::approval_gate;
 use crate::backend::rest_api::RestApiStatus;
 use crate::host::{VaultRoleSummary, now_ms};
-use crate::ui::{self, Kind, Size, Tokens, form, space, text};
+use crate::ui::{self, Kind, Size, Tokens, space, text};
 
-use super::controls;
+use super::page::{Row, controls};
 use super::prefs::{
     load_assessment_identity, load_noise_profile, parse_origins, save_assessment_identity,
     save_noise_profile,
@@ -126,7 +126,14 @@ struct WorkspaceSnapshot {
 
 // ---- Loaders & Actions --------------------------------------------------------------------
 
-pub(super) fn load_workspace_page(app: &mut App) {
+/// Reads the workspace services (REST API, vault, rules, noise, identity) once.
+pub(super) fn load(app: &mut App) {
+    if !app.scope.workspace_page.loaded {
+        read(app);
+    }
+}
+
+fn read(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.scope.workspace_page.loaded = true;
     app.spawn(
@@ -682,7 +689,7 @@ fn toggle_socks5(app: &mut App) {
 
 // ---- Sections -----------------------------------------------------------------------------
 
-pub(super) fn rest_api_section(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn rest_api_row(app: &App, cx: &Cx) -> Row {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -804,26 +811,29 @@ pub(super) fn rest_api_section(app: &App, cx: &Cx) -> El<App> {
         );
     }
 
-    form::stacked(
+    Row::stacked(
         cx,
         "settings-row-workspace-rest",
-        "Loopback REST API",
-        "Opt-in loopback-only JSON API (127.0.0.1, ports 1024–65535) for scripts and CI. Only a SHA-256 digest of the key is persisted.",
+        "Local REST API",
+        "A local JSON API for scripts and CI. It listens on 127.0.0.1 only, on a port from 1024 to 65535, and only a hash of its key is kept.",
         body,
     )
 }
 
-pub(super) fn vault_section(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn vault_row(app: &App, cx: &Cx) -> Row {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
 
     let mut body = col().w_full().gap(tk.gap);
     if s.vault_roles.is_empty() {
-        body = body.child(text::label(
-            t,
-            "No sealed role credentials in memory yet. Add a role header below for cross-role BOLA/Authz verification.",
-        ));
+        body = body.child(
+            text::body(
+                t,
+                "No sealed role credentials in memory yet. Add a role header below for cross-role BOLA/Authz verification.",
+            )
+            .color(t.colors.text_muted),
+        );
     } else {
         for (i, role) in s.vault_roles.iter().enumerate() {
             let detail = format!("{}, header {}", role.id, role.header_name);
@@ -901,16 +911,16 @@ pub(super) fn vault_section(app: &App, cx: &Cx) -> El<App> {
             ),
     );
 
-    form::stacked(
+    Row::stacked(
         cx,
         "settings-row-workspace-vault",
-        "Credential Vault",
-        "Ephemeral AES-256-GCM sealed credentials bound to (id, role, header) via AAD with zeroize hygiene.",
+        "Credential vault",
+        "Credentials for authorization tests, sealed in memory and tied to their role and header.",
         body,
     )
 }
 
-pub(super) fn storage_section(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn storage_row(app: &App, cx: &Cx) -> Row {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -976,16 +986,16 @@ pub(super) fn storage_section(app: &App, cx: &Cx) -> El<App> {
         }
     }
 
-    form::stacked(
+    Row::stacked(
         cx,
         "settings-row-workspace-storage",
-        "Storage & integrity",
-        "Verify BLAKE3 evidence blobs and SQLite pragmas, reclaim unreferenced blobs, or export a signed-ready .tar.gz archive under exports/.",
+        "Storage and integrity",
+        "Check that stored evidence is intact, free space from files nothing refers to, or export the workspace as an archive.",
         body,
     )
 }
 
-pub(super) fn noise_section(app: &App, cx: &Cx, size: Size) -> El<App> {
+pub(super) fn noise_row(app: &App, cx: &Cx, size: Size) -> Row {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -1027,16 +1037,16 @@ pub(super) fn noise_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             .tooltip(summary),
     );
 
-    form::stacked(
+    Row::stacked(
         cx,
         "settings-row-workspace-noise",
         "Noise governor",
-        "Rate-limiting profile saved to noise_profile and applied live to the workspace EgressPacer.",
+        "How fast the agent and the tools may send requests. A change applies to running work at once.",
         body,
     )
 }
 
-pub(super) fn approval_rules_section(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -1142,18 +1152,18 @@ pub(super) fn approval_rules_section(app: &App, cx: &Cx) -> El<App> {
             ),
     );
 
-    form::stacked(
+    Row::stacked(
         cx,
         "settings-row-workspace-approvals",
         "Approval rules",
-        "Command and agent tool-call rules evaluated by penta-policy before shell, plugin, or ACP actions execute.",
+        "Rules that allow, ask about or deny a shell command or an agent's tool call before it runs.",
         body,
     )
 }
 
 /// The Assessment User-Agent. This app does not send it: while it is on, the proxy will not
 /// start here (`host::unapplied_settings`), so the switch is what turns that back off.
-pub(super) fn identity_section(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn identity_row(app: &App, cx: &Cx) -> Row {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -1213,7 +1223,7 @@ pub(super) fn identity_section(app: &App, cx: &Cx) -> El<App> {
     if s.identity_saved.as_ref().is_some_and(|i| i.enabled) {
         hint = format!("On: this app will not start the proxy. {hint}");
     }
-    form::stacked(
+    Row::stacked(
         cx,
         "settings-row-identity",
         "Assessment User-Agent",
@@ -1222,7 +1232,7 @@ pub(super) fn identity_section(app: &App, cx: &Cx) -> El<App> {
     )
 }
 
-pub(super) fn socks5_section(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn socks5_row(app: &App, cx: &Cx) -> Row {
     let t = cx.theme();
     let s = &app.scope.workspace_page;
     let running = s.socks5_addr.is_some();
@@ -1283,11 +1293,11 @@ pub(super) fn socks5_section(app: &App, cx: &Cx) -> El<App> {
             .tooltip(status_text_str),
     );
 
-    form::stacked(
+    Row::stacked(
         cx,
         "settings-row-workspace-socks5",
-        "Loopback SOCKS5 proxy",
-        "Opt-in RFC 1928 SOCKS5 CONNECT proxy on 127.0.0.1 enforcing workspace ScopePolicy and PinnedResolver SSRF protection.",
+        "SOCKS5 proxy",
+        "A SOCKS5 proxy on 127.0.0.1 for tools that cannot use an HTTP proxy. It enforces the workspace scope.",
         body,
     )
 }

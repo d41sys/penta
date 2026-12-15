@@ -10,6 +10,7 @@ use weft::motion::Motion;
 use weft::{Act, Adjust, Cursor, Cx, DragPhase, El, KeyEvent, Role, col, el, row};
 
 use super::Size;
+use super::tokens::{Parts, Tokens, color};
 use crate::App;
 
 /// How thick the divider is: the two sides share what it leaves.
@@ -331,7 +332,8 @@ impl Split {
             (false, false) => (3.0, 28.0),
         };
         let c = &t.colors;
-        // No line at rest: the gutter parts the sides. The grip shows while the pointer or the
+        // Lines: a 1 px hairline down the middle of the gutter, always. Surfaces: no line, the
+        // gutter is the gap between two surfaces. The grip shows while the pointer or the
         // keyboard focus is on the bar, and stays while it is dragged.
         let mut grip = el()
             .size(gw, gh)
@@ -429,11 +431,25 @@ impl Split {
             Adjust::Set(v) if v.is_finite() => set(s, v as f32),
             Adjust::Set(_) => {}
         };
+        let rule = (Tokens::of(t).parts == Parts::Lines).then(|| {
+            let line = el()
+                .key(format!("{}:rule", self.key))
+                .absolute()
+                .fill(color::hairline(t))
+                .a11y_hidden(true);
+            let mid = (DIVIDER / 2.0).floor();
+            if stacked {
+                line.left(0.0).right(0.0).top(mid).h(1.0)
+            } else {
+                line.top(0.0).bottom(0.0).left(mid).w(1.0)
+            }
+        });
         let bar = bar
             .on_drag_with(drag)
             .on_double_click_with(reset)
             .on_key_with(keys)
             .on_adjust_with(adjust)
+            .children(rule)
             .child(grip);
 
         if stacked { col() } else { row() }

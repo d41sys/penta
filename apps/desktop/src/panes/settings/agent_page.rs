@@ -4,17 +4,18 @@ use std::collections::BTreeMap;
 
 use penta_agent::BreakerStatus;
 use weft::kit::Tone;
-use weft::{Align, Builtin, Cx, El, col, el, row};
+use weft::{Align, Builtin, Cx, col, el, row};
 
 use crate::App;
 use crate::host::now_ms;
+use crate::panes::agent::limits::RunLimits;
 use crate::panes::agent::settings::{
     AcpAgentConfig, AgentSettings, AgentSettingsView, LlmKind, LlmProvider, get_settings_view,
     save_settings,
 };
-use crate::ui::{self, Kind, Size, Tokens, form, space, text};
+use crate::ui::{self, Kind, Tokens, space, text};
 
-use super::controls;
+use super::page::{Row, controls};
 
 #[derive(Debug, Default)]
 pub(super) struct AgentPageState {
@@ -22,6 +23,8 @@ pub(super) struct AgentPageState {
     pub view: Option<AgentSettingsView>,
     pub breakers: Vec<BreakerStatus>,
     pub saving: bool,
+    /// The run limits, once read.
+    pub limits: Option<RunLimits>,
 
     // Select dropdown open flags
     pub default_provider_open: bool,
@@ -123,16 +126,18 @@ pub(super) fn load_agent_page(app: &mut App) {
                     .map(|p| p.id.clone())
                     .collect();
                 let breakers = host.llm_breakers.snapshot(&ids, now_ms());
-                Ok::<_, String>((view, breakers))
+                let limits = RunLimits::load(&host.store).unwrap_or_default();
+                Ok::<_, String>((view, breakers, limits))
             })
             .await
             .map_err(|e| e.to_string())?
         },
         |app, _, res| match res {
-            Ok((view, breakers)) => {
+            Ok((view, breakers, limits)) => {
                 let s = &mut app.scope.agent_page;
                 s.view = Some(view);
                 s.breakers = breakers;
+                s.limits = Some(limits);
             }
             Err(e) => app.toast(Tone::Danger, format!("Agent settings: {e}")),
         },
@@ -361,7 +366,7 @@ const LLM_KINDS: [(LlmKind, &str); 3] = [
     (LlmKind::Ollama, "Ollama"),
 ];
 
-fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<El<App>> {
+fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.agent_page;
@@ -604,25 +609,25 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
     }
 
     vec![
-        form::row(
+        Row::inline(
             cx,
             "settings-row-agent-default-provider",
-            size,
-            "Default LLM provider",
-            "Primary model used for autonomous pentest runs and /btw assistant queries.",
+            "Default provider",
+            "The model the autonomous agent and side questions use.",
             default_picker,
         ),
-        form::stacked(
+        Row::stacked(
             cx,
             "settings-row-agent-providers",
-            "LLM providers",
-            "Saved in ~/.penta/agent-settings.json; API keys live separately in owner-only (0600) storage.",
+            "Providers",
+            "Where the models run. Settings are saved in ~/.penta/agent-settings.json; API keys are kept apart in owner-only storage.",
             list_col,
-        ),
+        )
+        .also("LLM openai anthropic ollama api key base url model failover fallback"),
     ]
 }
 
-fn breakers_section(app: &App, cx: &Cx) -> El<App> {
+fn breakers_section(app: &App, cx: &Cx) -> Row {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let breakers = &app.scope.agent_page.breakers;
@@ -696,16 +701,16 @@ fn breakers_section(app: &App, cx: &Cx) -> El<App> {
         );
     }
 
-    form::stacked(
+    Row::stacked(
         cx,
         "settings-row-agent-breakers",
         "Circuit breakers",
-        "Cooldown ladder (1m → 5m → 30m) protecting LLM failover pools from rate limits and auth errors.",
+        "A provider that keeps failing with rate limit or auth errors rests for 1, then 5, then 30 minutes while the others take over.",
         body,
     )
 }
 
-fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<El<App>> {
+fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.agent_page;
@@ -918,29 +923,37 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
     }
 
     vec![
-        form::row(
+        Row::inline(
             cx,
             "settings-row-agent-default-acp",
-            size,
             "Default ACP agent",
-            "External coding/pentest CLI launched by default in the Agent Bridge.",
+            "The coding or pentest tool the Agent pane's bridge starts.",
             acp_picker,
         ),
-        form::stacked(
+        Row::stacked(
             cx,
             "settings-row-agent-acp",
-            "ACP agents & detected presets",
-            "Adapters resolved via penta-policy on your login PATH without invoking a shell.",
+            "ACP agents",
+            "Tools that speak the Agent Client Protocol, found on your login PATH and started without a shell.",
             body,
-        ),
+        )
+        .also("Claude Code Codex Gemini Copilot omp adapter preset"),
     ]
 }
 
-/// The model rows, or `None` while the agent settings load.
-pub(super) fn model_rows(app: &App, cx: &Cx, size: Size) -> Option<Vec<El<App>>> {
-    let view = app.scope.agent_page.view.as_ref()?;
-    let mut rows = providers_section(app, cx, size, view);
+/// The provider, breaker and ACP rows; a placeholder row while the settings load.
+pub(super) fn model_rows(app: &App, cx: &Cx) -> Vec<Row> {
+    let Some(view) = app.scope.agent_page.view.as_ref() else {
+        return vec![Row::stacked(
+            cx,
+            "settings-row-agent-providers",
+            "Providers",
+            "Where the models run.",
+            text::label(cx.theme(), "Reading the agent settings…").key("settings-agent-loading"),
+        )];
+    };
+    let mut rows = providers_section(app, cx, view);
     rows.push(breakers_section(app, cx));
-    rows.extend(acp_section(app, cx, size, view));
-    Some(rows)
+    rows.extend(acp_section(app, cx, view));
+    rows
 }

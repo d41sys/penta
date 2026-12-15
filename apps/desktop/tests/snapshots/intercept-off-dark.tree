@@ -1,30 +1,30 @@
 generic #shell @0,0,1280,800
  generic #shell-topbar @0,0,1280,40
   generic #shell-left @12,0,1067,40
-   generic @12,0,66,40
-   generic @80,6,28,28
-    button #shell-avatar @80,6,28,28 lb="Account: Penta User" tab tip="Penta User"
-     image @84,10,20,20 lb="Penta User"
-      generic @84,10,20,20
-       text @86.17,13.5,15.65,13 t="PU"
-   generic @110,6,104.05,28
-    button #shell-workspace @110,6,104.05,28 lb="Workspace: acme-shop" tab
-     image @118,12,16,16 deco
-     text @142,12,64.05,16 t="acme-shop" tip="acme-shop"
-   generic @216.05,20,4,0
-   generic @222.05,12,1,16
-   generic @225.05,20,4,0
-   generic #shell-strip @231.05,0,109.62,40
-    generic #shell-tab-scroll @231.05,0,79.62,40 sc=0,0,0,0 end
-     tablist #shell-tabs @231.05,6,79.62,28 lb="Workspace tabs"
-      tab #shell-tab-1 @231.05,6,79.62,28 lb="Proxy" tab
-       generic @243.05,12,16,16
-        image @243.05,12,16,16 deco
-       text @267.05,12,31.62,16 t="Proxy" tip="Proxy"
-    generic @312.67,6,28,28
-     button #shell-add @312.67,6,28,28 lb="Open tab or split" tab tip="Open tab or split"
-      image @318.67,12,16,16 deco
-   generic @342.67,0,736.33,40
+   generic @12,0,71,40
+    generic #shell-lights @14,13,52,14
+   generic @85,6,28,28
+    button #shell-avatar @85,6,28,28 lb="Account: Penta User" tab tip="Penta User"
+     image @89,10,20,20 lb="Penta User"
+      generic @89,10,20,20
+       text @91.17,13.5,15.65,13 t="PU"
+   button #shell-workspace @115,6,104.05,28 lb="Workspace: acme-shop" tab
+    image @123,12,16,16 deco
+    text @147,12,64.05,16 t="acme-shop" tip="acme-shop"
+   generic @221.05,20,4,0
+   generic @227.05,12,1,16
+   generic @230.05,20,4,0
+   generic #shell-strip @236.05,0,109.62,40
+    generic #shell-tab-scroll @236.05,0,79.62,40 sc=0,0,0,0 end
+     tablist #shell-tabs @236.05,6,79.62,28 lb="Workspace tabs"
+      tab #shell-tab-1 @236.05,6,79.62,28 lb="Proxy" tab
+       generic @248.05,12,16,16
+        image @248.05,12,16,16 deco
+       text @272.05,12,31.62,16 t="Proxy" tip="Proxy"
+    generic @317.67,6,28,28
+     button #shell-add @317.67,6,28,28 lb="Open tab or split" tab tip="Open tab or split"
+      image @323.67,12,16,16 deco
+   generic #shell-tabs-end @347.67,0,731.33,40
   generic #shell-tools @1087,6,181,28
    generic @1087,6,28,28
     button #shell-proxy @1087,6,28,28 lb="Proxy off" tab tip="Proxy off"
@@ -41,35 +41,34 @@ generic #shell @0,0,1280,800
      image @1216,12,16,16 deco
    button #shell-settings @1240,6,28,28 lb="Settings (⌘,)" tab tip="Settings (⌘,)"
     image @1246,12,16,16 deco
- generic #shell-stage @0,40,1280,736
-  generic @8,40,1264,728
-   tabpanel #shell-tab-panel @8,40,1264,728 lb="Proxy"
-    group #shell-island-intercept @8,40,1264,728 lb="Proxy"
+ generic #shell-stage @0,40,1280,738
+  generic @8,40,1264,730
+   tabpanel #shell-tab-panel @8,40,1264,730 lb="Proxy"
+    group #shell-island-intercept @8,40,1264,730 lb="Proxy"
      generic #shell-island-intercept-bar @9,41,1262,40
       image @25,53,16,16 deco
       text @49,52,35.76,18 t="Proxy" tip="Proxy"
       generic @92.76,53,1,16
-      generic #shell-island-intercept-subtabs @101.76,41,365.71,40 sc=0,0,0,0 end
-       tablist @101.76,47,365.71,28 lb="Intercept sections"
-        tab #shell-island-proxy-tabs:0 @101.76,47,66.99,28 lb="Intercept" tab
-         generic @109.76,53,50.99,16
-          text @109.76,53,50.99,16 t="Intercept"
-         generic @101.76,79,66.99,2
-        tab #shell-island-proxy-tabs:1 @168.75,47,91.71,28 lb="HTTP History"
-         generic @176.75,53,75.71,16
-          text @176.75,53,75.71,16 t="HTTP History"
-        tab #shell-island-proxy-tabs:2 @260.47,47,86.31,28 lb="WebSockets"
-         generic @268.47,53,70.31,16
-          text @268.47,53,70.31,16 t="WebSockets"
-        tab #shell-island-proxy-tabs:3 @346.77,47,120.7,28 lb="Match and replace"
-         generic @354.77,53,104.7,16
-          text @354.77,53,104.7,16 t="Match and replace"
-      generic @475.48,61,751.52,0
+      generic #shell-island-intercept-subtabs @101.76,41,392,40 sc=0,0,0,0 end
+       tablist @101.76,47,392,28 lb="Intercept sections"
+        tab #shell-island-proxy-tabs:0 @101.76,47,70,28 lb="Intercept" tab
+         generic @109.84,53,53.85,16
+          text @109.84,53,53.85,16 t="Intercept"
+        tab #shell-island-proxy-tabs:1 @175.76,47,95,28 lb="HTTP History"
+         generic @185.41,53,75.71,16
+          text @185.41,53,75.71,16 t="HTTP History"
+        tab #shell-island-proxy-tabs:2 @274.76,47,90,28 lb="WebSockets"
+         generic @284.61,53,70.31,16
+          text @284.61,53,70.31,16 t="WebSockets"
+        tab #shell-island-proxy-tabs:3 @368.76,47,125,28 lb="Match and replace"
+         generic @378.91,53,104.7,16
+          text @378.91,53,104.7,16 t="Match and replace"
+      generic @501.76,61,725.24,0
       button #intercept-repeater @1235,47,28,28 lb="Send to Repeater" dis tip="Send to Repeater, with your edits"
        image @1242,54,14,14 deco dis
      generic @9,81,1262,1
-     generic #shell-island-intercept-body @9,82,1262,685
-      generic #intercept-pane @9,82,1262,685
+     generic #shell-island-intercept-body @9,82,1262,687
+      generic #intercept-pane @9,82,1262,687
        toolbar #intercept-toolbar @9,82,1262,48
         generic @25,96,114.14,20
          switch #intercept-enabled @25,96,36,20 lb="Intercept" ck=false tab
@@ -86,31 +85,31 @@ generic #shell @0,0,1280,800
          text @280.47,98,29.52,16 t="Drop" dis
         button #intercept-forward-all @329.99,90,90.43,32 lb="Forward all" dis
          text @341.99,98,66.43,16 t="Forward all" dis
-        generic @428.42,106,552.53,0
-        radiogroup #intercept-mode @988.95,90,140.84,32 lb="Queue view"
-         radio #intercept-mode:0 @992.95,94,55.28,24 lb="Held" ck tab
-          generic #intercept-mode:pill:0 @992.95,94,55.28,24
-          text @1005.95,98,29.28,16 t="Held"
-         radio #intercept-mode:1 @1049.22,94,76.56,24 lb="Handled" ck=false tab
-          text @1062.22,98,50.56,16 t="Handled"
+        generic @428.42,106,549.36,0
+        radiogroup #intercept-mode @985.78,90,144,32 lb="Queue view"
+         radio #intercept-mode:0 @989.78,94,56,24 lb="Held" ck tab
+          generic #intercept-mode:pill:0 @989.78,94,56,24
+          text @1003.14,98,29.28,16 t="Held"
+         radio #intercept-mode:1 @1046.78,94,79,24 lb="Handled" ck=false tab
+          text @1061,98,50.56,16 t="Handled"
         button #intercept-rules-open @1137.78,90,77.22,32 lb="Rules" tab tip="What Intercept holds, and the rules that choose"
          image @1149.78,99,14,14 deco
          text @1169.78,98,33.22,16 t="Rules"
         generic @1223,90,32,32
-         button #intercept-toolbar-more @1223,90,32,32 lb="More" tab
+         button #intercept-toolbar-more @1223,90,32,32 lb="More" tab tip="More"
           image @1232,99,14,14 deco
-       region #intercept-body-queue @9,130,1262,637
-        status #intercept-empty @9,130,1262,637 lb="The proxy is not running"
-         generic @481.68,405.5,316.65,86
-          text @553.72,405.5,172.56,20 t="The proxy is not running"
-          text @481.68,433.5,316.65,18 t="Start it, then turn Intercept on to hold requests here."
-          button #intercept-start-proxy @594.63,459.5,90.73,32 lb="Start proxy" tab
-           text @606.63,467.5,66.73,16 t="Start proxy"
- status #shell-footer @0,776,1280,24 lb="Status bar"
-  generic #shell-footer-path @16,781,90.05,14
-   image @16,781,14,14 deco
-   text @34,781,72.05,14 t="…/acme-shop" tip="…/acme-shop"
-  generic @118.05,788,1068.83,0
-  generic #shell-footer-proxy @1198.88,781,65.12,14
-   image @1198.88,781,14,14 deco
-   text @1216.88,781,47.12,14 t="Proxy off"
+       region #intercept-body-queue @9,130,1262,639
+        status #intercept-empty @9,130,1262,639 lb="The proxy is not running"
+         generic @481.68,406.5,316.65,86
+          text @553.72,406.5,172.56,20 t="The proxy is not running"
+          text @481.68,434.5,316.65,18 t="Start it, then turn Intercept on to hold requests here."
+          button #intercept-start-proxy @594.63,460.5,90.73,32 lb="Start proxy" tab
+           text @606.63,468.5,66.73,16 t="Start proxy"
+ status #shell-footer @0,778,1280,22 lb="Status bar"
+  generic #shell-footer-path @16,782,90.05,14
+   image @16,782,14,14 deco
+   text @34,782,72.05,14 t="…/acme-shop" tip="…/acme-shop"
+  generic @118.05,789,1068.83,0
+  generic #shell-footer-proxy @1198.88,782,65.12,14
+   image @1198.88,782,14,14 deco
+   text @1216.88,782,47.12,14 t="Proxy off"

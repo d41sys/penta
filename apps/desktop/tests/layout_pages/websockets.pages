@@ -76,7 +76,7 @@ expect websockets-note-input:input value = welcome id
 == note-saved
 type , checked
 expect websockets-note-input:input value = welcome id, checked
-press websockets-note-save
+press websockets-note-dialog-primary
 tick 300
 settle
 expect-missing websockets-note-dialog

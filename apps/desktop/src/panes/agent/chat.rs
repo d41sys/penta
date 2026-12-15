@@ -3,7 +3,7 @@
 //! Markdown across the column, tool calls folded into one-line rows, and the composer
 //! pinned under it all.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -14,8 +14,21 @@ use weft::{Align, Builtin, Cx, El, Justify, Role, col, el, icon, row, wrap_row};
 use crate::App;
 use crate::ui::{self, FadeScroll, Kind, Tokens, color, space, text};
 
-/// The widest the message column gets; a wider pane centres it.
-pub const COLUMN_MAX: f32 = 760.0;
+thread_local! {
+    /// The widest the message column gets, set for each view pass by [`set_column`].
+    static COLUMN_MAX: Cell<f32> = const { Cell::new(760.0) };
+}
+
+/// Sets the widest the message column gets (Settings › Agents › Chat width) for the chat views
+/// drawn after this call; a wider pane centres the column. The chat helpers below take only the
+/// pane's width, so the Agent pane sets this once as its view starts.
+pub fn set_column(px: f32) {
+    COLUMN_MAX.with(|c| c.set(px));
+}
+
+fn column_max() -> f32 {
+    COLUMN_MAX.with(Cell::get)
+}
 /// The most lines the composer grows to before it scrolls.
 const COMPOSER_MAX_ROWS: u32 = 8;
 /// The tallest a tool call's input or output gets before it scrolls.
@@ -62,7 +75,7 @@ impl MdCache {
 /// so the column either sits on the inset or clearly apart from the edge.
 pub fn side_pad(cx: &Cx, width: f32) -> f32 {
     let inset = Tokens::of(cx.theme()).inset;
-    let centred = (width - COLUMN_MAX) / 2.0;
+    let centred = (width - column_max()) / 2.0;
     if centred >= 2.0 * inset {
         centred
     } else {

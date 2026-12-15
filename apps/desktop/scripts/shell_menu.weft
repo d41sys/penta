@@ -1,0 +1,36 @@
+# A row's context menu holds its place once it has opened: the pointer going down its items,
+# a submenu opening beside it and another taking its place do not move it or its rows. (Its
+# entrance, a fade from 95 % and 4 px lower, takes about 300 ms: the pointer rests first.)
+size 1512 949
+a11y on
+settle
+secondary-press-at 500 178
+tick 600
+settle
+expect history-menu:menu x = 500
+expect history-menu:menu y = 178
+expect history-menu:menu:5 x = 504
+expect history-menu:menu:5 y = 279
+hover history-menu:menu:4
+tick 700
+expect history-menu:menu x = 500
+expect history-menu:menu y = 178
+expect history-menu:menu:5 y = 279
+expect history-menu:menu:4:sub x > 700
+hover history-menu:menu:5
+tick 700
+expect history-menu:menu x = 500
+expect history-menu:menu:5 y = 279
+expect history-menu:menu:5:sub x > 700
+expect-missing history-menu:menu:4:sub
+hover history-menu:menu:9
+tick 700
+expect history-menu:menu x = 500
+expect history-menu:menu y = 178
+expect history-menu:menu:5 y = 279
+expect history-menu:menu:9:sub x > 700
+hover history-menu:menu:2
+tick 700
+expect history-menu:menu x = 500
+expect history-menu:menu y = 178
+expect history-menu:menu:9 y = 372

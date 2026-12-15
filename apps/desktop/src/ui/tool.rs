@@ -251,20 +251,20 @@ pub fn option_row(cx: &Cx, key: &str, label: &str, control: El<App>) -> El<App> 
         .child(control.grow(1.0).min_w(0.0))
 }
 
-/// A tool's input or result region: its bar, a hairline, then its body.
+/// A tool's input or result region: a [`super::part`] with its bar (a title strip) over its
+/// body, filling its side of the split.
 pub fn region(
     key: &str,
     t: &Theme,
     bar: El<App>,
     body: impl IntoIterator<Item = El<App>>,
 ) -> El<App> {
-    col()
-        .key(key)
+    super::part::part(key)
+        .bar(bar)
+        .body(body)
+        .build(t)
         .w_full()
         .h_full()
-        .child(bar)
-        .child(super::divider(t))
-        .children(body)
 }
 
 /// A result's scroll of summaries, tables and previews.
