@@ -1,0 +1,180 @@
+# The Decoder's Pipeline over the seeded workspace: "Add step" sits directly under the last
+# step each time one is added (a step block is 68 px, 8 px of gap and a 1 px rule below it, so
+# the button is 76 px under the top of the last block), the step actions are named buttons, and a
+# step that outputs 5 KB of binary shows a bounded preview inside the pane.
+size 1280 800
+a11y on
+settle
+key k cmd
+tick 100
+settle
+type Decoder
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-decoder w > 300
+
+# Input and output side by side on the first row, the steps below them.
+expect decoder-input y < 200
+expect decoder-output y < 200
+expect decoder-input x < 400
+expect decoder-output x > 500
+expect decoder-steps y > 300
+
+# No steps: Add step opens the chain.
+press decoder-clear-steps
+tick 100
+settle
+expect decoder-chain-empty w > 100
+expect decoder-add-step y = 476
+
+# Three steps, Add step under the last one each time.
+press decoder-add-step
+tick 100
+press decoder-add-step:list:4
+tick 100
+settle
+expect decoder-step-block-0 y = 452
+expect decoder-add-step y = 528
+press decoder-add-step
+tick 100
+press decoder-add-step:list:18
+tick 100
+settle
+expect decoder-step-block-1 y = 537
+expect decoder-add-step y = 613
+press decoder-add-step
+tick 100
+press decoder-add-step:list:28
+tick 100
+settle
+expect decoder-step-block-2 y = 622
+expect decoder-add-step y = 698
+expect decoder-add-step h = 32
+
+# The step actions are buttons with names.
+expect decoder-step-use-1 tooltip = Use step 2 output as input
+expect decoder-step-up-1 tooltip = Move step 2 up
+expect decoder-step-down-1 tooltip = Move step 2 down
+expect decoder-remove-step-1 tooltip = Remove step 2
+expect decoder-step-up-0 disabled = true
+expect decoder-step-down-2 disabled = true
+
+# Removing the last step moves Add step up under the one before it.
+press decoder-remove-step-2
+tick 100
+settle
+expect decoder-add-step y = 613
+
+# Moving a step keeps the button where it was.
+press decoder-step-down-0
+tick 100
+settle
+expect decoder-add-step y = 613
+
+# 5 KB of binary out of a step stays inside the pane: a line or two, not the whole value.
+press decoder-clear-steps
+tick 100
+press decoder-input-view:1
+tick 100
+focus decoder-input:area
+select-all
+type 1f8b08000000000000ff6360646266616563e7e0e4e2e6e1e5e3171014121611151397909492969195935750545256515553d7d0d4d2d6d1d5d33730343236313533b7b0b4b2b6b1b5b37770747276717573f7f0f4f2f6f1f5f30f080c0a0e090d0b8f888c8a8e898d8b4f484c4a4e494d4bcfc8cccacec9cdcb2f282c2a2e292d2bafa8acaaaea9adab6f686c6a6e696d6befe8eceaeee9edeb9f3071d2e42953a74d9f3173d6ec3973e7cd5fb070d1e2254b972d5fb172d5ea356bd7addfb071d3e62d5bb76ddfb173d7ee3d7bf7ed3f70f0d0e123478f1d3f71f2d4e93367cf9dbf70f1d2e52b57af5dbf71f3d6ed3b77efdd7ff0f0d1e3274f9f3d7ff1f2d5eb376fdfbdfff0f1d3e72f5fbf7dfff1f3d7ef3f7ffffd6718f5ffa8ff47fd3feaff51ff8ffa7fd4ffa3fe1ff5ffa8ff47fd3feaff51ff8ffa7fd4ffa3fe1ff5ffa8ff87b1ff01cb22026700140000
+press decoder-add-step
+tick 100
+press decoder-add-step:list:19
+tick 100
+settle
+expect decoder-step-block-0 w < 1262
+expect decoder-trace-step-0 w < 1262
+expect decoder-trace-step-0 h < 40
+expect decoder-step-block-0 h = 68
+expect decoder-add-step y = 528
+expect decoder-output-strip w < 700
+
+# Open, the whole output shows under the step, still inside the pane.
+press decoder-step-expand-0
+tick 100
+settle
+expect decoder-step-full-0 w < 1262
+expect decoder-step-full-0 h < 200
+expect decoder-add-step y > 528
+press decoder-step-expand-0
+tick 100
+settle
+expect decoder-add-step y = 528
+
+# The JWT Workbench: a token decodes into editable header and claims, and its signature verifies
+# with the right secret and not the wrong one.
+press decoder-tab:1
+tick 100
+settle
+expect decoder-jwt-no-key text contains Paste a token
+focus decoder-jwt-input:area
+type {jwt}
+tick 100
+settle
+expect decoder-jwt-colored w > 100
+expect decoder-jwt-header:area value = {"alg":"HS256","typ":"JWT"}
+expect decoder-jwt-payload:area value = {"sub":"user-101","role":"auditor","exp":4102444800}
+expect decoder-jwt-no-key text contains Enter a secret
+focus decoder-jwt-pasted-key:area
+type lab-secret
+tick 100
+settle
+expect decoder-jwt-valid w > 100
+expect-missing decoder-jwt-invalid
+focus decoder-jwt-pasted-key:area
+select-all
+type not-the-secret
+tick 100
+settle
+expect decoder-jwt-invalid w > 100
+expect-missing decoder-jwt-valid
+
+# Editing the claims builds the token again: the old signature no longer matches.
+focus decoder-jwt-pasted-key:area
+select-all
+type lab-secret
+tick 100
+focus decoder-jwt-payload:area
+select-all
+type {"sub":"user-101","role":"admin"}
+tick 100
+settle
+expect decoder-jwt-input:area value contains eyJzdWIiOiJ1c2VyLTEwMSIsInJvbGUiOiJhZG1pbiJ9
+expect decoder-jwt-invalid w > 100
+expect-missing decoder-jwt-valid
+press decoder-jwt-sign-btn
+tick 100
+settle
+expect decoder-jwt-valid w > 100
+expect-missing decoder-jwt-invalid
+
+# Attack helpers build a token and show it.
+press decoder-jwt-none-btn
+tick 100
+settle
+expect decoder-jwt-none-token w > 100
+expect decoder-jwt-none-note text contains alg none
+press decoder-jwt-confusion-btn
+tick 100
+settle
+expect decoder-jwt-confusion-token w > 100
+focus decoder-jwt-resign-secret:input
+type other-secret
+press decoder-jwt-resign-btn
+tick 100
+settle
+expect decoder-jwt-resigned-note text contains Verifies as HS256 with this secret
+
+# Not a token: said so, nothing to edit.
+focus decoder-jwt-input:area
+select-all
+type not-a-jwt
+tick 100
+settle
+expect decoder-jwt-error w > 100
+expect-missing decoder-jwt-colored
+expect-missing decoder-jwt-header:area

@@ -24,7 +24,7 @@ use weft::{Act, Align, Builtin, Color, Cx, El, Family, KeyEvent, Role, col, el, 
 use self::matching::{Finder, Options};
 use crate::App;
 use crate::panes::{
-    self, Pane, code_review, comparer, decoder, history, intercept, intruder, logger, notes,
+    self, Pane, code_review, comparer, dashboard, decoder, history, intercept, intruder, notes,
     repeater, terminal,
 };
 use crate::ui::{self, Kind, Tokens};
@@ -181,7 +181,8 @@ fn section(app: &App, pane: Pane) -> usize {
 /// shows them; one name (not shown) for one text, none where there is nothing to search.
 fn scopes(app: &App, pane: Pane) -> &'static [&'static str] {
     match pane {
-        Pane::Repeater | Pane::History | Pane::Logger => &["Request", "Response"],
+        Pane::Repeater | Pane::History => &["Request", "Response"],
+        Pane::Dashboard if dashboard::logger_chosen(app) => &["Request", "Response"],
         Pane::Comparer => &["A", "B"],
         Pane::Intercept if app.intercept.tab == intercept::Tab::Queue => &["Message"],
         Pane::Decoder => &["Input"],
@@ -209,18 +210,6 @@ fn scope_of(app: &App, pane: Pane) -> usize {
     }
 }
 
-fn reveal_intruder_request(app: &App, act: &mut Act, line: usize) {
-    if let Some(row) = app.intruder.selected_row {
-        act.scroll_into_view(format!("intruder-req-code-{row}:line:{line}"));
-    }
-}
-
-fn reveal_intruder_response(app: &App, act: &mut Act, line: usize) {
-    if let Some(row) = app.intruder.selected_row {
-        act.scroll_into_view(format!("intruder-resp-code-{row}:line:{line}"));
-    }
-}
-
 /// Text `scope` of `pane` as it is now; `None` while the section shown has none (no
 /// response yet, no file open, another sub-tab).
 fn target(app: &App, pane: Pane, scope: usize) -> Option<Target<'_>> {
@@ -229,14 +218,18 @@ fn target(app: &App, pane: Pane, scope: usize) -> Option<Target<'_>> {
     }
     let first = scope == 0;
     match pane {
-        Pane::Repeater if first => {
-            repeater::find_request(app).map(|t| edited(t, "repeater-raw:area", repeater::set_text))
-        }
+        Pane::Repeater if first => repeater::find_request(app)
+            .map(|t| edited(t, "repeater-request-edit:area", repeater::set_text)),
         Pane::Repeater => repeater::view::find_response(app)
             .map(|b| shown(b, Some(repeater::view::find_reveal_response))),
-        Pane::Intercept => intercept::queue::find_held(app)
-            .map(|t| edited(t, "intercept-editor:input", intercept::queue::find_set_held)),
-        Pane::History => history::detail::find_text(app, first).map(|b| {
+        Pane::Intercept => intercept::queue::find_held(app).map(|t| {
+            edited(
+                t,
+                intercept::queue::find_field(app),
+                intercept::queue::find_set_held,
+            )
+        }),
+        Pane::History => history::detail::find_text(app, history::Log::History, first).map(|b| {
             let reveal: Reveal = if first {
                 |_, act, line| act.scroll_center_row("history-request-view-lines", line)
             } else {
@@ -244,11 +237,11 @@ fn target(app: &App, pane: Pane, scope: usize) -> Option<Target<'_>> {
             };
             shown(b, Some(reveal))
         }),
-        Pane::Logger => logger::find_text(app, first).map(|b| {
+        Pane::Dashboard => dashboard::find_text(app, first).map(|b| {
             let reveal: Reveal = if first {
-                |_, act, line| act.scroll_center_row("logger-request-lines", line)
+                |_, act, line| act.scroll_center_row("dashboard-logger-request-view-lines", line)
             } else {
-                |_, act, line| act.scroll_center_row("logger-response-lines", line)
+                |_, act, line| act.scroll_center_row("dashboard-logger-response-view-lines", line)
             };
             shown(b, Some(reveal))
         }),
@@ -270,18 +263,14 @@ fn target(app: &App, pane: Pane, scope: usize) -> Option<Target<'_>> {
                 intruder::recompute_preview(app);
             },
         )),
-        Pane::Intruder => {
-            let s = &app.intruder;
-            let d = s
-                .selected_detail
-                .as_ref()
-                .filter(|_| s.selected_row.is_some() && s.detail_error.is_none())?;
-            Some(if first {
-                shown(|| d.request_text.clone(), Some(reveal_intruder_request))
+        Pane::Intruder => intruder::find_text(app, first).map(|b| {
+            let reveal: Reveal = if first {
+                |_, act, line| act.scroll_center_row("intruder-request-lines", line)
             } else {
-                shown(|| d.response_text.clone(), Some(reveal_intruder_response))
-            })
-        }
+                |_, act, line| act.scroll_center_row("intruder-response-lines", line)
+            };
+            shown(b, Some(reveal))
+        }),
         Pane::CodeReview => code_review::find_file(app).map(|b| {
             let reveal: Reveal = |_, act, line| {
                 act.scroll_into_view(format!("code-review-file-editor:line:{line}"));

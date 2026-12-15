@@ -71,3 +71,14 @@ tick 100
 settle
 scroll-to-end poc-cj-scroll
 settle
+== clickjack-saved
+press poc-save
+tick 300
+settle
+== csrf-empty
+press poc-tab:0
+focus poc-csrf-raw:area
+key a cmd
+key Backspace
+tick 100
+settle

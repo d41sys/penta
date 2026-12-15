@@ -6,31 +6,28 @@ use weft::kit::{MenuOption, Tone};
 use weft::{Act, ContextEvent, Cx};
 
 use super::filter::{self, FilterPreset, SavedExpression};
-use super::{NoteEdit, grid, reload};
+use super::{Log, NoteEdit, grid, reload};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, MenuKind, Message, Part};
 
-/// The tool History's messages come from, as Organizer names it.
-const SOURCE: &str = "Proxy";
-
 /// The detail follows the selection; at most one read is in flight, and when it lands the
 /// newest selection is read next, so a run of arrow keys reads the row it stops on.
-pub fn load_detail(app: &mut App, id: i64) {
+pub fn load_detail(app: &mut App, log: Log, id: i64) {
     let Some(host) = app.host.clone() else { return };
-    let h = &mut app.history;
+    let h = log.of_mut(app);
     if h.detail_loading.is_some() {
         h.detail_wanted = Some(id);
         return;
     }
     h.detail_loading = Some(id);
     app.spawn(host.history_detail(id), move |app, _, result| {
-        let h = &mut app.history;
+        let h = log.of_mut(app);
         h.detail_loading = None;
         let wanted = h.detail_wanted.take();
         let current = h.selected();
         match result {
-            Ok(d) if current == Some(id) => super::detail::show(app, d),
+            Ok(d) if current == Some(id) => super::detail::show(app, log, d),
             Ok(_) => {}
             Err(e) if current == Some(id) => {
                 app.toast(Tone::Danger, format!("Failed to load #{id}: {e}"))
@@ -39,8 +36,8 @@ pub fn load_detail(app: &mut App, id: i64) {
         }
         // The same id again is a re-read asked for while this one was in flight (the exchange
         // finished meanwhile): what just landed may predate it.
-        if let Some(next) = wanted.filter(|&w| app.history.selected() == Some(w)) {
-            load_detail(app, next);
+        if let Some(next) = wanted.filter(|&w| log.of_mut(app).selected() == Some(w)) {
+            load_detail(app, log, next);
         }
     });
 }
@@ -51,39 +48,38 @@ const SETTLE_MS: u64 = 90;
 
 /// The selection changed. `now` (a press) reads the detail at once; a key waits for the
 /// selection to rest.
-pub fn on_selection(app: &mut App, act: &mut Act, now: bool) {
-    app.history.menu_row = None;
-    if app
-        .history
-        .note_edit
+pub fn on_selection(app: &mut App, act: &mut Act, log: Log, now: bool) {
+    log.of_mut(app).menu_row = None;
+    let h = log.of(app);
+    if h.note_edit
         .as_ref()
-        .is_some_and(|e| Some(e.id) != app.history.selected())
+        .is_some_and(|e| Some(e.id) != h.selected())
     {
-        close_note(app, act, true);
+        close_note(app, act, log, true);
     }
-    match app.history.selected() {
+    match log.of_mut(app).selected() {
         Some(id)
-            if app
-                .history
+            if log
+                .of_mut(app)
                 .detail
                 .as_ref()
                 .is_some_and(|d| d.detail.record.id == id) => {}
-        Some(id) if now => load_detail(app, id),
-        Some(id) => settle_detail(app, id),
-        None => app.history.detail = None,
+        Some(id) if now => load_detail(app, log, id),
+        Some(id) => settle_detail(app, log, id),
+        None => log.of_mut(app).detail = None,
     }
 }
 
-fn settle_detail(app: &mut App, id: i64) {
-    let h = &mut app.history;
+fn settle_detail(app: &mut App, log: Log, id: i64) {
+    let h = log.of_mut(app);
     h.detail_settle += 1;
     let settle = h.detail_settle;
     app.spawn(
         // Made inside the runtime: a sleep needs its timer.
         async { tokio::time::sleep(std::time::Duration::from_millis(SETTLE_MS)).await },
         move |app, act, ()| {
-            if app.history.detail_settle == settle && app.history.selected() == Some(id) {
-                load_detail(app, id);
+            if log.of_mut(app).detail_settle == settle && log.of_mut(app).selected() == Some(id) {
+                load_detail(app, log, id);
             } else {
                 act.view_unchanged();
             }
@@ -92,35 +88,35 @@ fn settle_detail(app: &mut App, id: i64) {
 }
 
 /// The row menu on row `id`: the row is chosen first (keeping a choice it is part of).
-pub fn open_menu(app: &mut App, act: &mut Act, id: i64, ev: ContextEvent) {
-    if !app.history.grid.contains(id) {
-        app.history.grid.select_only(id);
-        on_selection(app, act, true);
+pub fn open_menu(app: &mut App, act: &mut Act, log: Log, id: i64, ev: ContextEvent) {
+    if !log.of_mut(app).grid.contains(id) {
+        log.of_mut(app).grid.select_only(id);
+        on_selection(app, act, log, true);
     }
-    app.history.menu_row = Some(id);
-    app.history.menu.open_at(ev.at);
+    log.of_mut(app).menu_row = Some(id);
+    log.of_mut(app).menu.open_at(ev.at);
 }
 
-pub fn menu_target(app: &App) -> Option<i64> {
-    app.history.menu_row.or_else(|| app.history.selected())
+pub fn menu_target(app: &App, log: Log) -> Option<i64> {
+    log.of(app).menu_row.or_else(|| log.of(app).selected())
 }
 
-pub fn send_to_repeater(app: &mut App, act: &mut Act, id: Option<i64>) {
-    let Some(id) = id.or_else(|| menu_target(app)) else {
+pub fn send_to_repeater(app: &mut App, act: &mut Act, log: Log, id: Option<i64>) {
+    let Some(id) = id.or_else(|| menu_target(app, log)) else {
         return;
     };
-    send_to(app, act, Pane::Repeater, id);
+    send_to(app, act, log, Pane::Repeater, id);
 }
 
-fn patch(app: &mut App, ids: Vec<i64>, patch: TrafficAnnotationPatch) {
+fn patch(app: &mut App, log: Log, ids: Vec<i64>, patch: TrafficAnnotationPatch) {
     let Some(host) = app.host.clone() else { return };
     let what = ids.clone();
     app.spawn(
         host.patch_annotations(ids, patch),
         move |app, _, result| match result {
             Ok(()) => {
-                app.history.want_settle.extend(what);
-                super::pump(app);
+                log.of_mut(app).want_settle.extend(what);
+                super::pump(app, log);
             }
             Err(e) => {
                 let ids: Vec<String> = what.iter().map(i64::to_string).collect();
@@ -134,9 +130,9 @@ fn patch(app: &mut App, ids: Vec<i64>, patch: TrafficAnnotationPatch) {
 }
 
 /// The rows a menu entry acts on: the whole choice when the menu's row is part of it.
-fn targets(app: &App) -> Vec<i64> {
-    let chosen = app.history.chosen();
-    match menu_target(app) {
+fn targets(app: &App, log: Log) -> Vec<i64> {
+    let chosen = log.of(app).chosen();
+    match menu_target(app, log) {
         Some(id) if chosen.contains(&id) => chosen,
         Some(id) => vec![id],
         None => chosen,
@@ -145,28 +141,29 @@ fn targets(app: &App) -> Vec<i64> {
 
 /// Exchange `id` as a message: read in full when the detail shows it, else its row's summary
 /// (the menu reads the rest when an item needs it).
-fn message_of(app: &App, id: i64) -> Option<Message> {
-    let h = &app.history;
+fn message_of(app: &App, log: Log, id: i64) -> Option<Message> {
+    let h = log.of(app);
     if let Some(d) = h.detail.as_ref().filter(|d| d.detail.record.id == id) {
-        return Some(Message::from_detail(&d.detail, SOURCE));
+        return Some(Message::from_detail(&d.detail, log.source()));
     }
-    h.row(id).map(|r| Message::from_record(&r.record, SOURCE))
+    h.row(id)
+        .map(|r| Message::from_record(&r.record, log.source()))
 }
 
 /// Send exchange `id` to `to` (the grid's ⌘R, ⌘I, ⌘O, Enter and double-click).
-pub fn send_to(app: &mut App, act: &mut Act, to: Pane, id: i64) {
-    if let Some(msg) = message_of(app, id) {
+pub fn send_to(app: &mut App, act: &mut Act, log: Log, to: Pane, id: i64) {
+    if let Some(msg) = message_of(app, log, id) {
         message::send_read(app, act, to, &msg, Part::Request);
     }
 }
 
 /// The shared message menu on exchange `id` (a row, or the detail's request and response),
 /// with what History adds: notes, tags, the bookmark and Highlight. The purges are in More.
-pub fn menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
-    let Some(msg) = message_of(app, id) else {
+pub fn menu(app: &App, cx: &Cx, log: Log, id: i64) -> Vec<MenuOption<App>> {
+    let Some(msg) = message_of(app, log, id) else {
         return Vec::new();
     };
-    let row = app.history.row(id);
+    let row = log.of(app).row(id);
     let has_note = row.is_some_and(|r| !r.note.is_empty());
     let has_tags = row.is_some_and(|r| !r.tags.is_empty());
     let bookmarked = row.is_some_and(|r| r.bookmarked);
@@ -177,10 +174,11 @@ pub fn menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
         } else {
             "Add tags…"
         })
-        .on_press(|s: &mut App, a| begin_note(s, a, true)),
+        .on_press(move |s: &mut App, a| begin_note(s, a, log, true)),
     ];
     if has_note {
-        annotations.push(MenuOption::new("Clear note").on_press(|s: &mut App, _| clear_note(s)));
+        annotations
+            .push(MenuOption::new("Clear note").on_press(move |s: &mut App, _| clear_note(s, log)));
     }
     annotations.push(
         MenuOption::new(if bookmarked {
@@ -188,7 +186,7 @@ pub fn menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
         } else {
             "Bookmark"
         })
-        .on_press(move |s: &mut App, _| bookmark(s, !bookmarked)),
+        .on_press(move |s: &mut App, _| bookmark(s, log, !bookmarked)),
     );
     let kind = MenuKind::default()
         .note(
@@ -197,11 +195,11 @@ pub fn menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
             } else {
                 "Add note…"
             },
-            |s: &mut App, a| begin_note(s, a, false),
+            move |s: &mut App, a| begin_note(s, a, log, false),
         )
-        .highlight(targets(app), current)
+        .highlight(targets(app, log), current)
         .annotate(annotations);
-    let ids = targets(app);
+    let ids = targets(app, log);
     let many = ids.len() > 1;
     let mut extra = Vec::new();
     if row.is_some_and(|r| r.record.status_code > 0) {
@@ -216,8 +214,8 @@ pub fn menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
         } else {
             "Save item"
         })
-        .on_press(|s: &mut App, _| {
-            let ids = targets(s);
+        .on_press(move |s: &mut App, _| {
+            let ids = targets(s, log);
             save_items(s, ids);
         }),
     );
@@ -227,9 +225,9 @@ pub fn menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
         } else {
             "Delete item".to_string()
         },
-        |s: &mut App, _| {
-            let ids = targets(s);
-            ask_delete(s, ids);
+        move |s: &mut App, _| {
+            let ids = targets(s, log);
+            ask_delete(s, log, ids);
         },
     );
     message::menu(app, cx, &msg, kind)
@@ -292,7 +290,7 @@ pub fn save_items(app: &mut App, ids: Vec<i64>) {
     }
     app.spawn(
         host.save_traffic_items(ids),
-        |app, _, result| match result {
+        move |app, _, result| match result {
             Ok(path) => app.toast(
                 Tone::Neutral,
                 format!("Saved to {path}, with secrets redacted."),
@@ -303,27 +301,27 @@ pub fn save_items(app: &mut App, ids: Vec<i64>) {
 }
 
 /// Delete one exchange at once; more than one waits on the confirmation.
-pub fn ask_delete(app: &mut App, ids: Vec<i64>) {
+pub fn ask_delete(app: &mut App, log: Log, ids: Vec<i64>) {
     match ids.len() {
         0 => {}
-        1 => delete(app, ids),
-        _ => app.history.confirm_delete = ids,
+        1 => delete(app, log, ids),
+        _ => log.of_mut(app).confirm_delete = ids,
     }
 }
 
 /// Delete exchanges `ids` from the workspace. The grid reloads whatever happened: rows may be
 /// gone even when something failed.
-pub fn delete(app: &mut App, ids: Vec<i64>) {
+pub fn delete(app: &mut App, log: Log, ids: Vec<i64>) {
     let Some(host) = app.host.clone() else { return };
-    app.history.confirm_delete.clear();
-    app.spawn(host.delete_traffic(ids), |app, _, result| {
+    log.of_mut(app).confirm_delete.clear();
+    app.spawn(host.delete_traffic(ids), move |app, _, result| {
         match result {
             Ok(gone) => report_deletion(app, &gone, "exchange", "exchanges"),
             Err(e) => app.toast(Tone::Danger, format!("Could not delete: {e}")),
         }
-        app.history.detail = None;
-        app.history.grid.clear();
-        reload(app);
+        log.of_mut(app).detail = None;
+        log.of_mut(app).grid.clear();
+        reload(app, log);
     });
 }
 
@@ -369,10 +367,11 @@ pub(crate) fn blob_failure_message(gone: &DeletedTraffic) -> Option<String> {
     })
 }
 
-pub fn bookmark(app: &mut App, on: bool) {
-    let ids = targets(app);
+pub fn bookmark(app: &mut App, log: Log, on: bool) {
+    let ids = targets(app, log);
     patch(
         app,
+        log,
         ids,
         TrafficAnnotationPatch {
             bookmarked: Some(on),
@@ -381,10 +380,13 @@ pub fn bookmark(app: &mut App, on: bool) {
     );
 }
 
-pub fn clear_note(app: &mut App) {
-    let Some(id) = menu_target(app) else { return };
+pub fn clear_note(app: &mut App, log: Log) {
+    let Some(id) = menu_target(app, log) else {
+        return;
+    };
     patch(
         app,
+        log,
         vec![id],
         TrafficAnnotationPatch {
             note: Some(String::new()),
@@ -395,9 +397,11 @@ pub fn clear_note(app: &mut App) {
 
 /// Add/Edit note… and tags…: the Note column shows (as React reveals it) and its cell of the
 /// row becomes a field.
-pub fn begin_note(app: &mut App, act: &mut Act, tags: bool) {
-    let Some(id) = menu_target(app) else { return };
-    let Some(row) = app.history.row(id) else {
+pub fn begin_note(app: &mut App, act: &mut Act, log: Log, tags: bool) {
+    let Some(id) = menu_target(app, log) else {
+        return;
+    };
+    let Some(row) = log.of_mut(app).row(id) else {
         return;
     };
     let text = if tags {
@@ -405,24 +409,24 @@ pub fn begin_note(app: &mut App, act: &mut Act, tags: bool) {
     } else {
         row.note.clone()
     };
-    if !app.history.shown[grid::NOTE] {
-        app.history.shown[grid::NOTE] = true;
-        save_columns(app);
+    if !log.of_mut(app).shown[grid::NOTE] {
+        log.of_mut(app).shown[grid::NOTE] = true;
+        save_columns(app, log);
     }
-    app.history.note_edit = Some(NoteEdit { id, tags, text });
-    act.focus("history-note-input:input");
+    log.of_mut(app).note_edit = Some(NoteEdit { id, tags, text });
+    act.focus(log.key("note-input:input"));
 }
 
 /// Enter saves the note or tags (when they changed), Escape drops them.
-pub fn close_note(app: &mut App, act: &mut Act, save: bool) {
-    let Some(edit) = app.history.note_edit.take() else {
+pub fn close_note(app: &mut App, act: &mut Act, log: Log, save: bool) {
+    let Some(edit) = log.of_mut(app).note_edit.take() else {
         return;
     };
-    act.focus("history-grid");
+    act.focus(log.key("grid"));
     if !save {
         return;
     }
-    let Some(row) = app.history.row(edit.id) else {
+    let Some(row) = log.of_mut(app).row(edit.id) else {
         return;
     };
     let p = if edit.tags {
@@ -448,15 +452,15 @@ pub fn close_note(app: &mut App, act: &mut Act, save: bool) {
             ..TrafficAnnotationPatch::default()
         }
     };
-    patch(app, vec![edit.id], p);
+    patch(app, log, vec![edit.id], p);
 }
 
 /// HAR: the chosen rows when more than one is chosen, else the newest 500 (React's export).
-pub fn export_har(app: &mut App) {
+pub fn export_har(app: &mut App, log: Log) {
     let Some(host) = app.host.clone() else { return };
-    let chosen = app.history.chosen();
+    let chosen = log.of_mut(app).chosen();
     let ids = (chosen.len() > 1).then_some(chosen);
-    app.spawn(host.export_har(ids), |app, act, result| match result {
+    app.spawn(host.export_har(ids), move |app, act, result| match result {
         Ok(har) => {
             let bytes = har.len();
             act.copy(har);
@@ -471,7 +475,7 @@ pub fn export_har(app: &mut App) {
 
 /// Purge Host (a host) or Purge All (`None`): a Delete of those exchanges, reported the same
 /// way (evidence stays). The grid reloads whatever happened.
-pub fn purge(app: &mut App, host_name: Option<String>) {
+pub fn purge(app: &mut App, log: Log, host_name: Option<String>) {
     let Some(host) = app.host.clone() else { return };
     app.spawn(
         host.purge_traffic(host_name.clone()),
@@ -480,7 +484,7 @@ pub fn purge(app: &mut App, host_name: Option<String>) {
                 (Ok(gone), host_name) => {
                     report_deletion(app, &gone, "exchange", "exchanges");
                     if host_name.is_some() {
-                        app.history.purge_host.clear();
+                        log.of_mut(app).purge_host.clear();
                     }
                 }
                 (Err(e), Some(h)) => app.toast(
@@ -489,20 +493,23 @@ pub fn purge(app: &mut App, host_name: Option<String>) {
                 ),
                 (Err(e), None) => app.toast(Tone::Danger, format!("Failed to purge traffic: {e}")),
             }
-            app.history.detail = None;
-            app.history.grid.clear();
-            reload(app);
+            log.of_mut(app).detail = None;
+            log.of_mut(app).grid.clear();
+            reload(app, log);
         },
     );
 }
 
 fn save_setting(app: &mut App, key: String, value: String) {
     let Some(host) = app.host.clone() else { return };
-    app.spawn(host.save_history_setting(key, value), |app, _, result| {
-        if let Err(e) = result {
-            app.toast(Tone::Danger, format!("History settings not saved: {e}"));
-        }
-    });
+    app.spawn(
+        host.save_history_setting(key, value),
+        move |app, _, result| {
+            if let Err(e) = result {
+                app.toast(Tone::Danger, format!("History settings not saved: {e}"));
+            }
+        },
+    );
 }
 
 fn workspace(app: &App) -> String {
@@ -513,18 +520,18 @@ fn workspace(app: &App) -> String {
 }
 
 /// The saved filters and the column choice, read once.
-pub fn load_settings(app: &mut App) {
+pub fn load_settings(app: &mut App, log: Log) {
     let Some(host) = app.host.clone() else { return };
-    app.history.settings_loaded = true;
-    crate::panes::editor::pair::load_wrap(app, |s| &mut s.history.pair);
+    log.of_mut(app).settings_loaded = true;
+    crate::panes::editor::pair::load_wrap(app, log.pair_get());
     let ws = workspace(app);
-    let columns = host.history_setting(filter::COLUMNS_KEY.to_string());
-    let presets = host.history_setting(filter::presets_key(&ws));
-    let expressions = host.history_setting(filter::expressions_key(&ws));
+    let columns = host.history_setting(filter::columns_key(log));
+    let presets = host.history_setting(filter::presets_key(log, &ws));
+    let expressions = host.history_setting(filter::expressions_key(log, &ws));
     app.spawn(
         async move { (columns.await, presets.await, expressions.await) },
-        |app, _, (columns, presets, expressions)| {
-            let h = &mut app.history;
+        move |app, _, (columns, presets, expressions)| {
+            let h = log.of_mut(app);
             if let Ok(Some(raw)) = columns {
                 let ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
                 if ids.iter().any(|id| grid::COLS.iter().any(|c| c.id == id)) {
@@ -541,39 +548,39 @@ pub fn load_settings(app: &mut App) {
     );
 }
 
-pub fn toggle_column(app: &mut App, col: usize) {
-    let shown = &mut app.history.shown;
+pub fn toggle_column(app: &mut App, log: Log, col: usize) {
+    let shown = &mut log.of_mut(app).shown;
     shown[col] = !shown[col];
     // The grid keeps one column at least.
     if !shown.iter().any(|on| *on) {
         shown[col] = true;
         return;
     }
-    save_columns(app);
+    save_columns(app, log);
 }
 
-fn save_columns(app: &mut App) {
-    let ids = grid::shown_columns(&app.history.shown);
+fn save_columns(app: &mut App, log: Log) {
+    let ids = grid::shown_columns(&log.of(app).shown);
     let raw = serde_json::to_string(&ids).unwrap_or_default();
-    save_setting(app, filter::COLUMNS_KEY.to_string(), raw);
+    save_setting(app, filter::columns_key(log), raw);
 }
 
 /// Apply an HTTPQL expression (Enter, a saved one, the clear button). One that does not parse
 /// stays in the field with the reason under it; the filter in force (and the rows, the
 /// summary and the live updates it drives) keeps the last good one.
-pub fn apply_expression(app: &mut App, expression: &str) {
+pub fn apply_expression(app: &mut App, log: Log, expression: &str) {
     let trimmed = expression.trim().to_string();
-    let h = &mut app.history;
+    let h = log.of_mut(app);
     h.httpql_draft.clone_from(&trimmed);
     h.httpql_error = filter::expression_error(&trimmed);
     if h.httpql_error.is_none() && trimmed != h.filter.expression {
         h.filter.expression = trimmed;
-        reload(app);
+        reload(app, log);
     }
 }
 
-pub fn save_expression(app: &mut App) {
-    let h = &mut app.history;
+pub fn save_expression(app: &mut App, log: Log) {
+    let h = log.of_mut(app);
     let name = h.expression_name.trim().to_string();
     let expression = h.httpql_draft.trim().to_string();
     if name.is_empty() || expression.is_empty() {
@@ -588,31 +595,31 @@ pub fn save_expression(app: &mut App) {
         |e| &e.name,
     );
     let raw = serde_json::to_string(&h.expressions).unwrap_or_default();
-    let key = filter::expressions_key(&workspace(app));
+    let key = filter::expressions_key(log, &workspace(app));
     save_setting(app, key, raw);
-    apply_expression(app, &expression);
+    apply_expression(app, log, &expression);
 }
 
-pub fn delete_expression(app: &mut App) {
-    let h = &mut app.history;
+pub fn delete_expression(app: &mut App, log: Log) {
+    let h = log.of_mut(app);
     let name = h.expression_name.trim().to_string();
     h.expressions.retain(|e| e.name != name);
     h.expression_name.clear();
     let raw = serde_json::to_string(&h.expressions).unwrap_or_default();
-    let key = filter::expressions_key(&workspace(app));
+    let key = filter::expressions_key(log, &workspace(app));
     save_setting(app, key, raw);
 }
 
-pub fn choose_expression(app: &mut App, at: usize) {
-    let Some(entry) = app.history.expressions.get(at).cloned() else {
+pub fn choose_expression(app: &mut App, log: Log, at: usize) {
+    let Some(entry) = log.of_mut(app).expressions.get(at).cloned() else {
         return;
     };
-    app.history.expression_name = entry.name;
-    apply_expression(app, &entry.expression);
+    log.of_mut(app).expression_name = entry.name;
+    apply_expression(app, log, &entry.expression);
 }
 
-pub fn save_preset(app: &mut App) {
-    let h = &mut app.history;
+pub fn save_preset(app: &mut App, log: Log) {
+    let h = log.of_mut(app);
     let name = h.preset_name.trim().to_string();
     if name.is_empty() {
         return;
@@ -626,52 +633,52 @@ pub fn save_preset(app: &mut App) {
         |p| &p.name,
     );
     let raw = serde_json::to_string(&h.presets).unwrap_or_default();
-    let key = filter::presets_key(&workspace(app));
+    let key = filter::presets_key(log, &workspace(app));
     save_setting(app, key, raw);
     app.toast(Tone::Neutral, format!("Saved filter \"{name}\"."));
 }
 
-pub fn delete_preset(app: &mut App) {
-    let h = &mut app.history;
+pub fn delete_preset(app: &mut App, log: Log) {
+    let h = log.of_mut(app);
     let name = h.preset_name.trim().to_string();
     h.presets.retain(|p| p.name != name);
     h.preset_name.clear();
     let raw = serde_json::to_string(&h.presets).unwrap_or_default();
-    let key = filter::presets_key(&workspace(app));
+    let key = filter::presets_key(log, &workspace(app));
     save_setting(app, key, raw);
 }
 
-pub fn choose_preset(app: &mut App, at: usize) {
-    let Some(preset) = app.history.presets.get(at).cloned() else {
+pub fn choose_preset(app: &mut App, log: Log, at: usize) {
+    let Some(preset) = log.of_mut(app).presets.get(at).cloned() else {
         return;
     };
-    let h = &mut app.history;
+    let h = log.of_mut(app);
     h.preset_name = preset.name;
     h.httpql_draft.clone_from(&preset.filter.expression);
     h.filter = preset.filter;
-    reload(app);
+    reload(app, log);
 }
 
 /// Change the filter and query again.
-pub fn set_filter(app: &mut App, change: impl FnOnce(&mut filter::HistoryFilter)) {
-    change(&mut app.history.filter);
-    reload(app);
+pub fn set_filter(app: &mut App, log: Log, change: impl FnOnce(&mut filter::HistoryFilter)) {
+    change(&mut log.of_mut(app).filter);
+    reload(app, log);
 }
 
-pub fn reset_filter(app: &mut App) {
-    app.history.filter = filter::HistoryFilter::default();
-    app.history.httpql_draft.clear();
-    reload(app);
+pub fn reset_filter(app: &mut App, log: Log) {
+    log.of_mut(app).filter = filter::HistoryFilter::default();
+    log.of_mut(app).httpql_draft.clear();
+    reload(app, log);
 }
 
 /// Revert changes: the filter as it was when the Filter panel opened.
-pub fn revert_filter(app: &mut App) {
-    let Some(opened) = app.history.filter_opened.clone() else {
+pub fn revert_filter(app: &mut App, log: Log) {
+    let Some(opened) = log.of_mut(app).filter_opened.clone() else {
         return;
     };
-    app.history.httpql_draft.clone_from(&opened.expression);
-    app.history.filter = opened;
-    reload(app);
+    log.of_mut(app).httpql_draft.clone_from(&opened.expression);
+    log.of_mut(app).filter = opened;
+    reload(app, log);
 }
 
 #[cfg(test)]

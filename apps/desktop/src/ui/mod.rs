@@ -138,6 +138,7 @@
 //! ```
 
 pub mod bounded;
+pub mod chart;
 mod checks;
 mod controls;
 mod dialog;

@@ -1,6 +1,10 @@
 //! HTTP History: one toolbar row (search, the count, Filter, Table settings, More), the grid,
 //! and the selected exchange's request and response side by side under it.
 //!
+//! The same table, filter panel, column choice and message pair are the Logger of Analytics &
+//! Logs: a second [`State`] named by [`Log::Logger`], which adds only the Live and Paused
+//! switch. Everything here takes the [`Log`] it works on.
+//!
 //! Rows load a page of [`PAGE`] at a time as the grid scrolls near its end. A started exchange
 //! tails new rows by id, and a captured or failed one re-reads its row in place.
 
@@ -23,14 +27,14 @@ use penta_core::{EventKind, WorkspaceEvent};
 use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Cx, El, col};
 
-pub use actions::apply_expression;
-pub use filter::expression_error;
+pub use filter::tool_name;
 use filter::{FilterPreset, HistoryFilter, SavedExpression};
 use grid::{GridRow, Rows};
 pub use host::HistoryDetail;
 
 use crate::App;
 use crate::panes::Pane;
+use crate::panes::editor::pair;
 use crate::ui;
 
 /// Rows fetched per page, and the first page.
@@ -46,6 +50,123 @@ pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Which of the two tables a function works on: HTTP History, or the Logger sub-tab of
+/// Analytics & Logs. Each has its own [`State`], keys (`history-…`, `dashboard-logger-…`),
+/// saved columns and saved filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Log {
+    History,
+    Logger,
+}
+
+impl Log {
+    pub const ALL: [Log; 2] = [Log::History, Log::Logger];
+
+    pub fn of(self, app: &App) -> &State {
+        match self {
+            Log::History => &app.history,
+            Log::Logger => &app.logger,
+        }
+    }
+
+    pub fn of_mut(self, app: &mut App) -> &mut State {
+        match self {
+            Log::History => &mut app.history,
+            Log::Logger => &mut app.logger,
+        }
+    }
+
+    /// The start of every key of this table.
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Log::History => "history",
+            Log::Logger => "dashboard-logger",
+        }
+    }
+
+    /// `<prefix>-<tail>`.
+    pub fn key(self, tail: &str) -> String {
+        format!("{}-{tail}", self.prefix())
+    }
+
+    /// The name of the saved settings (`penta.<name>.columns`).
+    pub const fn setting(self) -> &'static str {
+        match self {
+            Log::History => "history",
+            Log::Logger => "logger",
+        }
+    }
+
+    /// The pane whose island shows it.
+    pub const fn pane(self) -> Pane {
+        match self {
+            Log::History => Pane::History,
+            Log::Logger => Pane::Dashboard,
+        }
+    }
+
+    /// The tool the messages sent from it name as their source.
+    pub const fn source(self) -> &'static str {
+        match self {
+            Log::History => "Proxy",
+            Log::Logger => "Logger",
+        }
+    }
+
+    /// Whether it is on screen: the pane is, and for the Logger its sub-tab is the chosen one.
+    pub fn visible(self, app: &App) -> bool {
+        match self {
+            Log::History => app.pane_visible(Pane::History),
+            Log::Logger => {
+                app.pane_visible(Pane::Dashboard) && crate::panes::dashboard::logger_chosen(app)
+            }
+        }
+    }
+
+    pub fn pair_get(self) -> fn(&mut App) -> &mut pair::State {
+        match self {
+            Log::History => |s| &mut s.history.pair,
+            Log::Logger => |s| &mut s.logger.pair,
+        }
+    }
+
+    pub fn menu_get(self) -> fn(&mut App) -> &mut ContextMenuModel {
+        match self {
+            Log::History => |s| &mut s.history.menu,
+            Log::Logger => |s| &mut s.logger.menu,
+        }
+    }
+
+    pub fn request_menu_get(self) -> fn(&mut App) -> &mut ContextMenuModel {
+        match self {
+            Log::History => |s| &mut s.history.request_menu,
+            Log::Logger => |s| &mut s.logger.request_menu,
+        }
+    }
+
+    pub fn response_menu_get(self) -> fn(&mut App) -> &mut ContextMenuModel {
+        match self {
+            Log::History => |s| &mut s.history.response_menu,
+            Log::Logger => |s| &mut s.logger.response_menu,
+        }
+    }
+
+    pub fn split_get(self) -> fn(&mut App) -> &mut ui::SplitState {
+        match self {
+            Log::History => |s| &mut s.history.split_ratio,
+            Log::Logger => |s| &mut s.logger.split_ratio,
+        }
+    }
+}
+
+/// A paused log: the newest exchange stored when it was paused, and how many exchanges the
+/// filter keeps were stored since.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Paused {
+    pub up_to: i64,
+    pub new: u64,
 }
 
 /// The toolbar's open panel: none, Filter, Table settings, or Purge host.
@@ -73,6 +194,7 @@ pub enum Open {
 }
 
 pub struct State {
+    pub log: Log,
     /// Loaded rows in the grid's order.
     pub rows: Rows,
     /// Rows matching the query on the server, across all pages.
@@ -131,13 +253,24 @@ pub struct State {
     live_busy: bool,
     want_tail: bool,
     want_settle: BTreeSet<i64>,
+    /// The Logger's Live switch: `None` while live. History is always live.
+    pub paused: Option<Paused>,
+    /// Paused, and exchanges may have been stored since the last count.
+    want_count: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
+        State::new(Log::History)
+    }
+}
+
+impl State {
+    pub fn new(log: Log) -> Self {
         let mut shown = [false; grid::COLS.len()];
         grid::apply_columns(&mut shown, &grid::default_columns());
         State {
+            log,
             rows: Vec::new(),
             total: 0,
             grid: grid::Selection::default(),
@@ -178,11 +311,11 @@ impl Default for State {
             live_busy: false,
             want_tail: false,
             want_settle: BTreeSet::new(),
+            paused: None,
+            want_count: false,
         }
     }
-}
 
-impl State {
     /// The exchange the detail shows: the row the keys are on when it is chosen, else the
     /// first chosen.
     pub fn selected(&self) -> Option<i64> {
@@ -233,8 +366,32 @@ impl State {
             .collect()
     }
 
+    /// The filter in force; while paused, only what was stored up to the pause.
     fn query(&self) -> TrafficQueryFilter {
-        self.filter.to_native()
+        TrafficQueryFilter {
+            up_to_id: self.paused.map(|p| p.up_to),
+            ..self.filter.to_native()
+        }
+    }
+
+    /// While paused, the filter in force over what was stored since the pause.
+    fn since_pause(&self) -> Option<TrafficQueryFilter> {
+        let up_to = self.paused?.up_to;
+        Some(TrafficQueryFilter {
+            after_id: Some(up_to),
+            up_to_id: None,
+            ..self.query()
+        })
+    }
+
+    /// A traffic event or a bus lag: the tail fetches what it names, or, paused, the count is
+    /// taken again.
+    fn traffic_stored(&mut self) {
+        if self.paused.is_some() {
+            self.want_count = true;
+        } else {
+            self.want_tail = true;
+        }
     }
 
     /// A row that left the window (a new query, a re-read it no longer matches) is no longer
@@ -292,33 +449,40 @@ impl State {
     }
 }
 
-pub fn opened(app: &mut App, act: &mut Act) {
-    if !app.history.settings_loaded {
-        actions::load_settings(app);
+/// The table comes into view: the saved settings are read once, the rows are read, or caught
+/// up with what arrived meanwhile.
+pub fn show(app: &mut App, log: Log) {
+    if !log.of(app).settings_loaded {
+        actions::load_settings(app, log);
     }
-    if !app.history.loaded {
-        reload(app);
+    if !log.of(app).loaded {
+        reload(app, log);
     } else {
-        pump(app);
+        pump(app, log);
     }
-    act.focus("history-grid");
+}
+
+pub fn opened(app: &mut App, act: &mut Act, log: Log) {
+    show(app, log);
+    act.focus(log.key("grid"));
 }
 
 /// A query answer that failed: an HTTPQL rejection stays under the bar, the rest is a toast.
-fn query_failed(app: &mut App, e: &str) {
+fn query_failed(app: &mut App, log: Log, e: &str) {
     // The store says "invalid input: filter: <why>".
+    let h = log.of_mut(app);
     match e.split_once(FILTER_ERROR_PREFIX) {
-        Some((_, msg)) => app.history.httpql_error = Some(msg.to_string()),
+        Some((_, msg)) => h.httpql_error = Some(msg.to_string()),
         // Without rows the grid's place says what failed, beside Retry.
-        None if app.history.rows.is_empty() => app.history.error = Some(e.to_string()),
+        None if h.rows.is_empty() => h.error = Some(e.to_string()),
         None => app.toast(Tone::Danger, format!("Traffic query failed: {e}")),
     }
 }
 
 /// Query from the first page again (the filter or the sort changed, or a purge).
-pub fn reload(app: &mut App) {
+pub fn reload(app: &mut App, log: Log) {
     let Some(host) = app.host.clone() else { return };
-    let h = &mut app.history;
+    let h = log.of_mut(app);
     h.generation += 1;
     h.paging = true;
     h.want_tail = false;
@@ -334,18 +498,19 @@ pub fn reload(app: &mut App) {
         },
     );
     app.spawn(fut, move |app, _, result| {
-        if app.history.generation != generation {
+        if log.of(app).generation != generation {
             return;
         }
-        app.history.paging = false;
+        log.of_mut(app).paging = false;
         match result {
             Ok(res) => {
-                app.history.error = None;
-                app.history.reloaded(res);
+                let h = log.of_mut(app);
+                h.error = None;
+                h.reloaded(res);
             }
             Err(e) => {
-                app.history.loaded = true;
-                query_failed(app, &e);
+                log.of_mut(app).loaded = true;
+                query_failed(app, log, &e);
             }
         }
     });
@@ -353,11 +518,11 @@ pub fn reload(app: &mut App) {
 
 /// Fetch the next page when there is one and nothing is loading.
 /// Reads the next page; false when there is none to read or one is being read.
-fn load_more(app: &mut App) -> bool {
+fn load_more(app: &mut App, log: Log) -> bool {
     let Some(host) = app.host.clone() else {
         return false;
     };
-    let h = &mut app.history;
+    let h = log.of_mut(app);
     if h.paging || !h.loaded || h.rows.len() as u64 >= h.total {
         return false;
     }
@@ -373,13 +538,13 @@ fn load_more(app: &mut App) -> bool {
         },
     );
     app.spawn(fut, move |app, _, result| {
-        if app.history.generation != generation {
+        if log.of(app).generation != generation {
             return;
         }
-        app.history.paging = false;
+        log.of_mut(app).paging = false;
         match result {
             Ok(res) => {
-                let h = &mut app.history;
+                let h = log.of_mut(app);
                 let seen: HashSet<i64> = h.rows.iter().map(|r| r.data.record.id).collect();
                 let fresh: Vec<TrafficQueryRow> = res
                     .rows
@@ -396,80 +561,138 @@ fn load_more(app: &mut App) -> bool {
                     res.total.max(h.rows.len() as u64)
                 };
             }
-            Err(e) => query_failed(app, &e),
+            Err(e) => query_failed(app, log, &e),
         }
     });
     true
 }
 
-/// Bus events: a started exchange tails new rows, a finished one is re-read in place.
+/// Bus events: a started exchange tails new rows, a finished one is re-read in place. A paused
+/// log counts what is stored instead.
 pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
-    let h = &mut app.history;
-    match ev.kind {
-        EventKind::TrafficExchangeStarted => h.want_tail = true,
-        EventKind::TrafficExchangeCaptured | EventKind::TrafficExchangeFailed => {
-            match ev
-                .payload
-                .get("traffic_id")
-                .and_then(serde_json::Value::as_i64)
-            {
-                Some(id) => {
-                    h.want_settle.insert(id);
-                }
-                None => h.want_tail = true,
+    for log in Log::ALL {
+        let h = log.of_mut(app);
+        if h.paused.is_some() {
+            if matches!(
+                ev.kind,
+                EventKind::TrafficExchangeStarted
+                    | EventKind::TrafficExchangeCaptured
+                    | EventKind::TrafficExchangeFailed
+            ) {
+                h.traffic_stored();
+                pump(app, log);
             }
+            continue;
         }
-        _ => return,
+        match ev.kind {
+            EventKind::TrafficExchangeStarted => h.want_tail = true,
+            EventKind::TrafficExchangeCaptured | EventKind::TrafficExchangeFailed => {
+                match ev
+                    .payload
+                    .get("traffic_id")
+                    .and_then(serde_json::Value::as_i64)
+                {
+                    Some(id) => {
+                        h.want_settle.insert(id);
+                    }
+                    None => h.want_tail = true,
+                }
+            }
+            _ => continue,
+        }
+        pump(app, log);
     }
-    pump(app);
 }
 
 /// The bus dropped events: read the new rows and every loaded row that still waits for its
-/// answer, through the same queue, so the selection and the loaded pages stay.
+/// answer, through the same queue, so the selection and the loaded pages stay. A paused log
+/// keeps its rows and counts again.
 pub fn on_lag(app: &mut App) {
-    let h = &mut app.history;
-    h.want_tail = true;
-    let pending = h
-        .rows
-        .iter()
-        .filter(|r| r.data.record.state == penta_core::TrafficState::Pending)
-        .map(|r| r.data.record.id);
-    h.want_settle.extend(pending);
-    pump(app);
+    for log in Log::ALL {
+        let h = log.of_mut(app);
+        h.traffic_stored();
+        if h.paused.is_none() {
+            let pending = h
+                .rows
+                .iter()
+                .filter(|r| r.data.record.state == penta_core::TrafficState::Pending)
+                .map(|r| r.data.record.id);
+            h.want_settle.extend(pending);
+        }
+        pump(app, log);
+    }
 }
 
 /// The annotations of exchanges `ids` changed (the message menu's Highlight): re-read the
 /// loaded ones.
 pub fn annotated(app: &mut App, ids: &[i64]) {
-    let h = &mut app.history;
-    let loaded: HashSet<i64> = h.rows.iter().map(|r| r.data.record.id).collect();
-    h.want_settle
-        .extend(ids.iter().copied().filter(|id| loaded.contains(id)));
-    pump(app);
+    for log in Log::ALL {
+        let h = log.of_mut(app);
+        let loaded: HashSet<i64> = h.rows.iter().map(|r| r.data.record.id).collect();
+        h.want_settle
+            .extend(ids.iter().copied().filter(|id| loaded.contains(id)));
+        pump(app, log);
+    }
+}
+
+/// The live loop's next query.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Idle,
+    /// Re-read rows already shown (an annotation changed), paused or not.
+    Settle,
+    /// Fetch rows newer than the window: only while live.
+    Tail,
+    /// Count the exchanges stored since the pause: only while paused.
+    Count,
+}
+
+fn next_step(h: &State) -> Step {
+    if h.live_busy || !h.loaded {
+        Step::Idle
+    } else if !h.want_settle.is_empty() {
+        Step::Settle
+    } else if h.paused.is_some() {
+        if h.want_count {
+            Step::Count
+        } else {
+            Step::Idle
+        }
+    } else if h.want_tail {
+        Step::Tail
+    } else {
+        Step::Idle
+    }
 }
 
 /// Run the next live update when none is in flight; one at a time, like the React grid's queue.
-fn pump(app: &mut App) {
+fn pump(app: &mut App, log: Log) {
     // A grid nobody sees is brought up to date when it comes back, not row by row meanwhile.
-    if !app.pane_visible(Pane::History) {
+    if !log.visible(app) {
         return;
     }
-    let h = &mut app.history;
-    if h.live_busy || !h.loaded {
-        return;
-    }
-    if !h.want_settle.is_empty() {
-        let ids: Vec<i64> = std::mem::take(&mut h.want_settle).into_iter().collect();
-        settle(app, ids);
-    } else if h.want_tail {
-        h.want_tail = false;
-        tail(app);
+    match next_step(log.of(app)) {
+        Step::Idle => {}
+        Step::Count => {
+            log.of_mut(app).want_count = false;
+            count_new(app, log);
+        }
+        Step::Settle => {
+            let ids: Vec<i64> = std::mem::take(&mut log.of_mut(app).want_settle)
+                .into_iter()
+                .collect();
+            settle(app, log, ids);
+        }
+        Step::Tail => {
+            log.of_mut(app).want_tail = false;
+            tail(app, log);
+        }
     }
 }
 
-fn tail(app: &mut App) {
+fn tail(app: &mut App, log: Log) {
     let Some(host) = app.host.clone() else { return };
-    let h = &mut app.history;
+    let h = log.of_mut(app);
     h.live_busy = true;
     let generation = h.generation;
     let descending = h.sort.descending;
@@ -486,16 +709,16 @@ fn tail(app: &mut App) {
             },
         );
         app.spawn(fut, move |app, _, result| {
-            app.history.live_busy = false;
-            if app.history.generation == generation
+            log.of_mut(app).live_busy = false;
+            if log.of(app).generation == generation
                 && let Ok(res) = result
             {
-                let beyond = app.history.reread_window(res);
+                let beyond = log.of_mut(app).reread_window(res);
                 if !beyond.is_empty() {
-                    confirm_beyond_edge(app, beyond);
+                    confirm_beyond_edge(app, log, beyond);
                 }
             }
-            pump(app);
+            pump(app, log);
         });
         return;
     }
@@ -516,22 +739,93 @@ fn tail(app: &mut App) {
         },
     );
     app.spawn(fut, move |app, _, result| {
-        app.history.live_busy = false;
-        if app.history.generation == generation
+        log.of_mut(app).live_busy = false;
+        if log.of(app).generation == generation
             && let Ok(batch) = result
-            && merge_tail(&mut app.history, batch, descending)
+            && merge_tail(log.of_mut(app), batch, descending)
         {
-            app.history.want_tail = true;
+            log.of_mut(app).want_tail = true;
         }
-        pump(app);
+        pump(app, log);
+    });
+}
+
+/// How many exchanges the filter keeps were stored since the pause.
+fn count_new(app: &mut App, log: Log) {
+    let Some(host) = app.host.clone() else { return };
+    let h = log.of_mut(app);
+    let Some(filter) = h.since_pause() else {
+        return;
+    };
+    h.live_busy = true;
+    let generation = h.generation;
+    let fut = host.query_traffic(
+        filter,
+        h.filter.in_scope_only,
+        TrafficSort::default(),
+        TrafficPage {
+            offset: 0,
+            limit: 1,
+        },
+    );
+    app.spawn(fut, move |app, _, result| {
+        let h = log.of_mut(app);
+        h.live_busy = false;
+        if h.generation == generation
+            && let Ok(res) = result
+            && let Some(p) = &mut h.paused
+        {
+            p.new = res.total;
+        }
+        pump(app, log);
+    });
+}
+
+/// Pause or resume the Logger. Paused, the table keeps its rows at the newest exchange shown;
+/// the store is then asked for the newest exchange it holds (a filter may hide newer ones stored
+/// before the pause), which becomes the line. Resume reads the log again with what came since.
+pub fn toggle_live(app: &mut App, log: Log) {
+    let h = log.of_mut(app);
+    if h.paused.is_some() {
+        h.paused = None;
+        h.want_count = false;
+        reload(app, log);
+        return;
+    }
+    h.paused = Some(Paused {
+        up_to: h.newest_loaded_id(),
+        new: 0,
+    });
+    h.want_tail = false;
+    h.want_count = true;
+    let Some(host) = app.host.clone() else { return };
+    let newest = host.query_traffic(
+        TrafficQueryFilter::default(),
+        false,
+        TrafficSort::default(),
+        TrafficPage {
+            offset: 0,
+            limit: 1,
+        },
+    );
+    app.spawn(newest, move |app, _, result| {
+        let h = log.of_mut(app);
+        if let Some(p) = &mut h.paused
+            && let Ok(res) = result
+            && let Some(row) = res.rows.first()
+        {
+            p.up_to = p.up_to.max(row.record.id);
+            h.want_count = true;
+        }
+        pump(app, log);
     });
 }
 
 /// Ask the store whether chosen rows `ids`, which a window re-read left past its edge, still
 /// match the query; those it no longer returns stop being chosen.
-fn confirm_beyond_edge(app: &mut App, ids: Vec<i64>) {
+fn confirm_beyond_edge(app: &mut App, log: Log, ids: Vec<i64>) {
     let Some(host) = app.host.clone() else { return };
-    let h = &app.history;
+    let h = log.of(app);
     let generation = h.generation;
     let filter = TrafficQueryFilter {
         ids: Some(ids.clone()),
@@ -543,11 +837,11 @@ fn confirm_beyond_edge(app: &mut App, ids: Vec<i64>) {
     };
     let fut = host.query_traffic(filter, h.filter.in_scope_only, h.sort, page);
     app.spawn(fut, move |app, _, result| {
-        if app.history.generation == generation
+        if log.of(app).generation == generation
             && let Ok(res) = result
         {
             let found: Vec<i64> = res.rows.iter().map(|r| r.record.id).collect();
-            app.history.confirm_beyond_edge(&ids, &found);
+            log.of_mut(app).confirm_beyond_edge(&ids, &found);
         }
     });
 }
@@ -579,9 +873,9 @@ fn merge_tail(h: &mut State, batch: TrafficQueryResult, descending: bool) -> boo
 }
 
 /// Re-read rows `ids` (an exchange finished, an annotation changed).
-fn settle(app: &mut App, ids: Vec<i64>) {
+fn settle(app: &mut App, log: Log, ids: Vec<i64>) {
     let Some(host) = app.host.clone() else { return };
-    let h = &mut app.history;
+    let h = log.of_mut(app);
     h.live_busy = true;
     let generation = h.generation;
     let filter = TrafficQueryFilter {
@@ -594,11 +888,11 @@ fn settle(app: &mut App, ids: Vec<i64>) {
     };
     let fut = host.query_traffic(filter, h.filter.in_scope_only, h.sort, page);
     app.spawn(fut, move |app, _, result| {
-        app.history.live_busy = false;
-        if app.history.generation == generation
+        log.of_mut(app).live_busy = false;
+        if log.of(app).generation == generation
             && let Ok(res) = result
         {
-            let h = &mut app.history;
+            let h = log.of_mut(app);
             let newest = h.newest_loaded_id();
             if res.rows.iter().any(|r| r.record.id > newest) {
                 // A finish whose start this grid never saw is a new row: page it in by id.
@@ -608,10 +902,10 @@ fn settle(app: &mut App, ids: Vec<i64>) {
             upsert_rows(h, &ids, res.rows);
             h.confirm_beyond_edge(&ids, &found);
             if let Some(id) = h.selected().filter(|id| ids.contains(id)) {
-                actions::load_detail(app, id);
+                actions::load_detail(app, log, id);
             }
         }
-        pump(app);
+        pump(app, log);
     });
 }
 
@@ -664,58 +958,64 @@ fn upsert_rows(h: &mut State, ids: &[i64], fetched: Vec<TrafficQueryRow>) {
 }
 
 /// The island header's action: send the selected exchange to Repeater.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    let selected = app.history.selected();
+pub fn header_actions(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
+    let selected = log.of(app).selected();
     vec![
         ui::chrome_button(
-            "history-to-repeater",
+            &log.key("to-repeater"),
             "Send to Repeater",
             weft::Builtin::Send,
         )
         .disabled(selected.is_none())
-        .on_press(move |s: &mut App, act| actions::send_to_repeater(s, act, selected))
+        .on_press(move |s: &mut App, act| actions::send_to_repeater(s, act, log, selected))
         .build(cx)
         .tooltip("Send to Repeater"),
     ]
 }
 
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let h = &app.history;
-    let width = app.pane_width(cx, Pane::History);
+/// Apply an HTTPQL expression to HTTP History's filter (the Site map's Open in History).
+pub fn apply_expression(app: &mut App, expression: &str) {
+    actions::apply_expression(app, Log::History, expression);
+}
+
+pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
+    let h = log.of(app);
+    let pane = log.pane();
+    let width = app.pane_width(cx, pane);
     // The grid takes the whole body until a row is chosen. Then the exchange shows under it, the
     // grid's share 44 to 56 (React's `wb-split-v`) until the divider is dragged.
     // Without rows the grid's place (loading, error, empty) takes the whole body.
     let body = if h.rows.is_empty() || h.selected().is_none() {
-        grid::region(app, cx).w_full().grow(1.0).h(0.0)
+        grid::region(app, cx, log).w_full().grow(1.0).h(0.0)
     } else {
         let split = ui::split(
-            "history-split",
+            log.key("split"),
             "Resize traffic and detail",
             &h.split_ratio,
-            (width, app.below_toolbar(cx, Pane::History)),
+            (width, app.below_toolbar(cx, pane)),
         )
         .axis(ui::Axis::Vertical)
         .bounds(0.2, 0.8);
         split
             .build(
                 cx,
-                ui::part("history-traffic")
-                    .body([grid::region(app, cx).w_full().grow(1.0).h(0.0)])
+                ui::part(log.key("traffic"))
+                    .body([grid::region(app, cx, log).w_full().grow(1.0).h(0.0)])
                     .build(cx.theme()),
-                detail::pair(app, cx, width),
-                |s| &mut s.history.split_ratio,
+                detail::pair(app, cx, width, log),
+                log.split_get(),
             )
             .w_full()
             .grow(1.0)
             .h(0.0)
     };
     let mut pane = col()
-        .key("history-pane")
+        .key(log.key("pane"))
         .w_full()
         .h_full()
-        .child(toolbar::view(app, cx))
+        .child(toolbar::view(app, cx, log))
         .child(body);
-    for overlay in toolbar::overlays(app, cx) {
+    for overlay in toolbar::overlays(app, cx, log) {
         pane = pane.child(overlay);
     }
     pane
@@ -724,7 +1024,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::actions::apply_expression;
+    use super::apply_expression;
     use crate::App;
     use crate::backend::workspace_catalog::create_workspace_dir;
     use penta_core::store::TrafficQueryResult;
@@ -826,5 +1126,117 @@ mod tests {
         apply_expression(&mut app, "");
         assert_eq!(app.history.httpql_error, None);
         assert_eq!(app.history.filter.expression, "");
+    }
+
+    mod pause {
+        use super::super::{Log, Paused, State, Step, next_step};
+        use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+        use penta_core::{TrafficRecord, WorkspaceStore};
+
+        fn store_one(store: &WorkspaceStore, status: u16) -> i64 {
+            store
+                .record_traffic(&TrafficRecord {
+                    method: "GET".into(),
+                    host: "a.test".into(),
+                    path: "/".into(),
+                    status_code: status,
+                    ..TrafficRecord::default()
+                })
+                .unwrap()
+        }
+
+        fn total(store: &WorkspaceStore, f: &TrafficQueryFilter) -> u64 {
+            store
+                .query_traffic(
+                    f,
+                    TrafficSort::default(),
+                    TrafficPage {
+                        offset: 0,
+                        limit: 0,
+                    },
+                )
+                .unwrap()
+                .total
+        }
+
+        #[test]
+        fn a_pause_freezes_the_rows_while_the_store_grows_and_resume_shows_them() {
+            let store = WorkspaceStore::open_in_memory().unwrap();
+            let ids: Vec<i64> = (0..3).map(|_| store_one(&store, 200)).collect();
+            let newest = ids[2];
+            let mut log = State::new(Log::Logger);
+            log.paused = Some(Paused {
+                up_to: newest,
+                new: 0,
+            });
+            for _ in 0..4 {
+                store_one(&store, 200);
+            }
+            assert_eq!(
+                total(&store, &log.query()),
+                3,
+                "the paused view holds what was stored then"
+            );
+            log.paused = None;
+            assert_eq!(
+                total(&store, &log.query()),
+                7,
+                "resumed, the view reads all"
+            );
+        }
+
+        #[test]
+        fn the_paused_count_is_the_new_exchanges_the_filter_keeps() {
+            let store = WorkspaceStore::open_in_memory().unwrap();
+            let newest = store_one(&store, 200);
+            let mut log = State::new(Log::Logger);
+            log.filter.status_classes = vec![5];
+            log.paused = Some(Paused {
+                up_to: newest,
+                new: 0,
+            });
+            store_one(&store, 200);
+            store_one(&store, 500);
+            store_one(&store, 503);
+            let since = log.since_pause().unwrap();
+            assert_eq!(
+                total(&store, &since),
+                2,
+                "only 5xx exchanges stored after the pause"
+            );
+            log.paused = None;
+            assert!(log.since_pause().is_none(), "a live log counts nothing");
+        }
+
+        #[test]
+        fn the_live_loop_tails_live_and_counts_paused() {
+            let mut h = State::new(Log::Logger);
+            h.loaded = true;
+            h.want_tail = true;
+            assert_eq!(next_step(&h), Step::Tail);
+            h.paused = Some(Paused { up_to: 1, new: 0 });
+            assert_eq!(next_step(&h), Step::Idle, "paused, a tail is not fetched");
+            h.want_count = true;
+            assert_eq!(next_step(&h), Step::Count);
+            h.want_settle.insert(5);
+            assert_eq!(
+                next_step(&h),
+                Step::Settle,
+                "a shown row's change comes first"
+            );
+            h.live_busy = true;
+            assert_eq!(next_step(&h), Step::Idle, "one query at a time");
+        }
+
+        #[test]
+        fn a_traffic_event_asks_for_a_count_while_paused_and_a_tail_while_live() {
+            let mut h = State::new(Log::Logger);
+            h.traffic_stored();
+            assert!(h.want_tail && !h.want_count);
+            h.want_tail = false;
+            h.paused = Some(Paused { up_to: 1, new: 0 });
+            h.traffic_stored();
+            assert!(h.want_count && !h.want_tail);
+        }
     }
 }

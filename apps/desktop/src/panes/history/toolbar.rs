@@ -10,9 +10,8 @@ use weft::{
 };
 
 use super::actions::{self as a, set_filter};
-use super::{Open, Panel, grid};
+use super::{Log, Open, Panel, Paused, grid};
 use crate::App;
-use crate::panes::Pane;
 use crate::ui::{self, Item, Kind, Tokens};
 
 const HTTPQL_EXAMPLE: &str =
@@ -27,10 +26,6 @@ const SEARCH_MIN_W: f32 = 120.0;
 pub(super) const FILTER_W: f32 = 640.0;
 /// The HTTPQL reference's width.
 const HELP_W: f32 = 480.0;
-/// The keys of the row's two panel buttons, which scripts press.
-pub(super) const FILTER_KEY: &str = "history-chip-filter";
-const COLUMNS_KEY: &str = "history-chip-columns";
-const ROW_KEY: &str = "history-search-row";
 
 /// How wide sans `words` of the body size are.
 fn words_w(t: &Theme, words: &str) -> f32 {
@@ -66,23 +61,24 @@ fn panel_chip(
         .build(cx)
 }
 
-fn set_open(s: &mut App, which: Open, on: bool) {
-    s.history.open = if on { Some(which) } else { None };
+fn set_open(s: &mut App, log: Log, which: Open, on: bool) {
+    log.of_mut(s).open = if on { Some(which) } else { None };
 }
 
-pub(super) fn set_panel(s: &mut App, panel: Panel, on: bool) {
-    s.history.open = None;
-    s.history.panel = if on { panel } else { Panel::None };
-    s.history.filter_opened = (s.history.panel == Panel::Filter).then(|| s.history.filter.clone());
+pub(super) fn set_panel(s: &mut App, log: Log, panel: Panel, on: bool) {
+    log.of_mut(s).open = None;
+    log.of_mut(s).panel = if on { panel } else { Panel::None };
+    log.of_mut(s).filter_opened =
+        (log.of_mut(s).panel == Panel::Filter).then(|| log.of_mut(s).filter.clone());
 }
 
 /// The search field, `w` wide, the long placeholder where it fits; Escape clears it.
-fn search_field(app: &App, cx: &Cx, w: f32, wide: bool) -> El<App> {
+fn search_field(app: &App, cx: &Cx, log: Log, w: f32, wide: bool) -> El<App> {
     row()
         .w(w)
-        .on_key(|s: &mut App, ev| {
-            if ev.key == "Escape" && !s.history.filter.search.is_empty() {
-                set_filter(s, |f| f.search.clear());
+        .on_key(move |s: &mut App, ev| {
+            if ev.key == "Escape" && !log.of_mut(s).filter.search.is_empty() {
+                set_filter(s, log, |f| f.search.clear());
                 return true;
             }
             false
@@ -90,9 +86,9 @@ fn search_field(app: &App, cx: &Cx, w: f32, wide: bool) -> El<App> {
         .child(
             ui::field(
                 cx,
-                "history-search",
+                &log.key("search"),
                 "Search traffic text",
-                app.history.filter.search.clone(),
+                log.of(app).filter.search.clone(),
             )
             .placeholder(if wide {
                 SEARCH_PLACEHOLDER
@@ -101,16 +97,16 @@ fn search_field(app: &App, cx: &Cx, w: f32, wide: bool) -> El<App> {
             })
             .leading_icon(Builtin::Search)
             .clearable(true)
-            .on_change(|s: &mut App, _, v| set_filter(s, |f| f.search = v))
+            .on_change(move |s: &mut App, _, v| set_filter(s, log, |f| f.search = v))
             .build(cx)
             .w_full(),
         )
 }
 
 /// How many exchanges match, and its width.
-fn count(app: &App, cx: &Cx) -> (El<App>, f32) {
+fn count(app: &App, cx: &Cx, log: Log) -> (El<App>, f32) {
     let t = cx.theme();
-    let total = app.history.total;
+    let total = log.of(app).total;
     let words = if total == 1 {
         "1 exchange".to_string()
     } else {
@@ -118,78 +114,142 @@ fn count(app: &App, cx: &Cx) -> (El<App>, f32) {
     };
     let w = ui::data_w(Tokens::of(t).text.label.size, &words);
     let el = ui::text::figure(t, words)
-        .key("history-count")
+        .key(log.key("count"))
         .color(t.colors.text_muted);
     (el, w)
 }
 
 /// The "More" entries: export HAR and the purges. Copy as code and the rest of what acts on
 /// one exchange are in the message menu.
-fn more_entries(app: &App) -> Vec<MenuOption<App>> {
-    let total = app.history.total > 0;
-    vec![
+fn more_entries(app: &App, log: Log) -> Vec<MenuOption<App>> {
+    let total = log.of(app).total > 0;
+    let mut entries = vec![
         MenuOption::new("Export HAR")
             .icon(Builtin::Download)
             .disabled(!total)
-            .on_press(|s: &mut App, _| a::export_har(s)),
+            .on_press(move |s: &mut App, _| a::export_har(s, log)),
+    ];
+    if log == Log::Logger {
+        entries.push(
+            MenuOption::new("Export CSV")
+                .icon(Builtin::Download)
+                .disabled(!total)
+                .on_press(move |s: &mut App, _| crate::panes::logger::export_csv(s)),
+        );
+    }
+    entries.extend([
         MenuOption::separator(),
         MenuOption::new("Purge host…")
             .icon(Builtin::Trash)
             .disabled(!total)
-            .on_press(|s: &mut App, _| set_panel(s, Panel::Purge, true)),
+            .on_press(move |s: &mut App, _| set_panel(s, log, Panel::Purge, true)),
         MenuOption::new("Purge all…")
             .icon(Builtin::Trash)
             .danger(true)
             .disabled(!total)
-            .on_press(|s: &mut App, _| s.history.confirm_purge_all = true),
-    ]
+            .on_press(move |s: &mut App, _| log.of_mut(s).confirm_purge_all = true),
+    ]);
+    entries
+}
+
+/// The Logger's Live switch: new traffic appears as it is stored, or the table is frozen and
+/// counts what is stored meanwhile.
+fn live_item(app: &App, cx: &Cx, log: Log) -> (Item, f32) {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let paused = log.of(app).paused;
+    let label = match paused {
+        None => "Live".to_string(),
+        Some(Paused { new: 0, .. }) => "Paused".to_string(),
+        Some(Paused { new, .. }) => format!("Paused, {new} new"),
+    };
+    let tip = if paused.is_some() {
+        "The table is frozen; traffic is still being stored. Press to resume and show it."
+    } else {
+        "New traffic appears as it is stored. Pausing freezes the table; traffic is still stored."
+    };
+    let w = tk.control_h + ui::space::XS + tk.gap + ui::text_w(tk.text.label.size, &label);
+    let switch = row()
+        .key(log.key("live-switch"))
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            ui::switch(log.key("live"), "Live")
+                .on(paused.is_none())
+                .hide_label()
+                .on_change(move |s: &mut App, _, _| super::toggle_live(s, log))
+                .build(cx),
+        )
+        .child(
+            ui::text::label(t, label)
+                .key(log.key("live-label"))
+                .tabular_nums()
+                .color(if paused.is_none() {
+                    t.colors.text_strong
+                } else {
+                    t.colors.text_muted
+                }),
+        )
+        .tooltip(tip);
+    let item = Item::new(switch, w).fold(
+        1,
+        MenuOption::new("Live tail")
+            .checked(paused.is_none())
+            .on_press(move |s: &mut App, _| super::toggle_live(s, log)),
+    );
+    (item, w)
 }
 
 /// The row: search, the count, Filter, Table settings, More.
-pub fn view(app: &App, cx: &Cx) -> El<App> {
+pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let h = &app.history;
-    let width = app.pane_width(cx, Pane::History);
+    let h = log.of(app);
+    let width = app.pane_width(cx, log.pane());
     let room = width - 2.0 * tk.inset;
-    let (count, count_w) = count(app, cx);
+    let (count, count_w) = count(app, cx, log);
     // The search takes what the ends leave, up to the width of its long placeholder.
-    let ends_w = count_w + 3.0 * (tk.control_h + tk.gap) + tk.gap;
+    let live = (log == Log::Logger).then(|| live_item(app, cx, log));
+    let live_w = live.as_ref().map_or(0.0, |(_, w)| w + tk.gap);
+    let ends_w = count_w + live_w + 3.0 * (tk.control_h + tk.gap) + tk.gap;
     let wanted = control_w(t, SEARCH_PLACEHOLDER, true) + tk.gap;
     let search_w = (room - ends_w).clamp(SEARCH_MIN_W, wanted.max(SEARCH_MIN_W));
     let filter_open = h.panel == Panel::Filter;
     let columns_open = h.panel == Panel::Columns;
-    let filter = filter_open.then(|| super::filter_panel::build(app, cx));
-    let columns = columns_open.then(|| columns_panel(app, cx));
-    let mut bar = ui::toolbar(ROW_KEY, width)
+    let filter = filter_open.then(|| super::filter_panel::build(app, cx, log));
+    let columns = columns_open.then(|| columns_panel(app, cx, log));
+    let mut bar = ui::toolbar(&log.key("search-row"), width)
         .start(Item::new(
-            search_field(app, cx, search_w, search_w >= wanted),
+            search_field(app, cx, log, search_w, search_w >= wanted),
             search_w,
         ))
         .end(Item::new(count, count_w))
         .filter(
             cx,
-            FILTER_KEY,
+            &log.key("chip-filter"),
             h.filter.describe().len() + usize::from(!h.filter.expression.is_empty()),
-            |s, on| set_panel(s, Panel::Filter, on),
+            move |s, on| set_panel(s, log, Panel::Filter, on),
             filter,
         )
         .table_settings(
             cx,
-            COLUMNS_KEY,
-            |s, on| set_panel(s, Panel::Columns, on),
+            &log.key("chip-columns"),
+            move |s, on| set_panel(s, log, Panel::Columns, on),
             columns,
         );
-    for e in more_entries(app) {
+    if let Some((live, _)) = live {
+        bar = bar.start(live);
+    }
+    for e in more_entries(app, log) {
         bar = bar.more(e);
     }
     let mut out = col()
-        .key("history-toolbar")
+        .key(log.key("toolbar"))
         .w_full()
         .shrink(0.0)
         .child(bar.build(app, cx));
     if h.panel == Panel::Purge {
-        out = out.child(purge_panel(app, cx));
+        out = out.child(purge_panel(app, cx, log));
     }
     out
 }
@@ -204,18 +264,17 @@ fn group(cx: &Cx) -> El<App> {
 
 /// The HTTPQL field with its reference chip and Clear, its error under it, and the saved
 /// expressions.
-pub(super) fn httpql_block(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn httpql_block(app: &App, cx: &Cx, log: Log) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let h = &app.history;
+    let h = log.of(app);
     let field = row()
         .grow(1.0)
         .min_w(0.0)
-        .on_key(|s: &mut App, ev| {
-            if ev.key == "Escape" && s.history.httpql_draft != s.history.filter.expression {
-                s.history
-                    .httpql_draft
-                    .clone_from(&s.history.filter.expression);
+        .on_key(move |s: &mut App, ev| {
+            let h = log.of_mut(s);
+            if ev.key == "Escape" && h.httpql_draft != h.filter.expression {
+                h.httpql_draft.clone_from(&h.filter.expression);
                 return true;
             }
             false
@@ -223,16 +282,16 @@ pub(super) fn httpql_block(app: &App, cx: &Cx) -> El<App> {
         .child(
             ui::field(
                 cx,
-                "history-httpql",
+                &log.key("httpql"),
                 "HTTPQL filter",
                 h.httpql_draft.clone(),
             )
             .placeholder("HTTPQL, Enter applies")
             .invalid(h.httpql_error.is_some())
-            .on_change(|s: &mut App, _, v| s.history.httpql_draft = v)
-            .on_submit(|s: &mut App, _| {
-                let draft = s.history.httpql_draft.clone();
-                a::apply_expression(s, &draft);
+            .on_change(move |s: &mut App, _, v| log.of_mut(s).httpql_draft = v)
+            .on_submit(move |s: &mut App, _| {
+                let draft = log.of_mut(s).httpql_draft.clone();
+                a::apply_expression(s, log, &draft);
             })
             .build(cx)
             .w_full(),
@@ -242,26 +301,29 @@ pub(super) fn httpql_block(app: &App, cx: &Cx) -> El<App> {
         line = line.child(
             ui::icon_button(
                 cx,
-                "history-httpql-clear",
+                &log.key("httpql-clear"),
                 "Clear filter expression",
                 Builtin::Close,
             )
-            .on_press(|s: &mut App, _| a::apply_expression(s, ""))
+            .on_press(move |s: &mut App, _| a::apply_expression(s, log, ""))
             .build(cx),
         );
     }
     line = line.child(panel_chip(
         cx,
-        "history-httpql-help",
+        log.key("httpql-help"),
         "Reference",
         h.httpql_help,
-        |s, _| s.history.httpql_help = !s.history.httpql_help,
+        move |s, _| {
+            let h = log.of_mut(s);
+            h.httpql_help = !h.httpql_help;
+        },
     ));
     let mut out = col().w_full().gap(tk.gap).child(line);
     if let Some(e) = &h.httpql_error {
         out = out.child(
             ui::text::caption(t, e.clone())
-                .key("history-httpql-error")
+                .key(log.key("httpql-error"))
                 .color(t.colors.danger)
                 .tooltip(e.clone())
                 .w_full(),
@@ -274,11 +336,11 @@ pub(super) fn httpql_block(app: &App, cx: &Cx) -> El<App> {
     out.child(
         group(cx)
             .child(
-                ui::select("history-httpql-saved", saved_label)
+                ui::select(&log.key("httpql-saved"), saved_label)
                     .options(h.expressions.iter().map(|e| e.name.clone()))
                     .open(h.open == Some(Open::Expressions))
-                    .on_open(|s: &mut App, on| set_open(s, Open::Expressions, on))
-                    .on_choose(a::choose_expression)
+                    .on_open(move |s: &mut App, on| set_open(s, log, Open::Expressions, on))
+                    .on_choose(move |s: &mut App, at| a::choose_expression(s, log, at))
                     .max_w(select_w(
                         t,
                         std::iter::once(saved_label)
@@ -289,43 +351,43 @@ pub(super) fn httpql_block(app: &App, cx: &Cx) -> El<App> {
             .child(
                 ui::field(
                     cx,
-                    "history-httpql-name",
+                    &log.key("httpql-name"),
                     "Saved expression name",
                     h.expression_name.clone(),
                 )
                 .placeholder("Name")
-                .on_change(|s: &mut App, _, v| s.history.expression_name = v)
+                .on_change(move |s: &mut App, _, v| log.of_mut(s).expression_name = v)
                 .build(cx)
                 .w(control_w(t, "Expression name", false)),
             )
             .child(
-                ui::button(cx, "history-httpql-save", "Save", Kind::Quiet)
+                ui::button(cx, &log.key("httpql-save"), "Save", Kind::Quiet)
                     .disabled(!can_save)
-                    .on_press(|s: &mut App, _| a::save_expression(s))
+                    .on_press(move |s: &mut App, _| a::save_expression(s, log))
                     .build(cx),
             )
             .child(
-                ui::button(cx, "history-httpql-delete", "Delete", Kind::Ghost)
+                ui::button(cx, &log.key("httpql-delete"), "Delete", Kind::Ghost)
                     .disabled(!can_delete)
-                    .on_press(|s: &mut App, _| a::delete_expression(s))
+                    .on_press(move |s: &mut App, _| a::delete_expression(s, log))
                     .build(cx),
             ),
     )
 }
 
 /// The saved filters: the list, a name for the next one, Save and Delete.
-pub(super) fn preset_row(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn preset_row(app: &App, cx: &Cx, log: Log) -> El<App> {
     let t = cx.theme();
-    let h = &app.history;
+    let h = log.of(app);
     let presets_label = "Saved filters…";
     let name = h.preset_name.trim();
     group(cx)
         .child(
-            ui::select("history-presets", presets_label)
+            ui::select(&log.key("presets"), presets_label)
                 .options(h.presets.iter().map(|p| p.name.clone()))
                 .open(h.open == Some(Open::Presets))
-                .on_open(|s: &mut App, on| set_open(s, Open::Presets, on))
-                .on_choose(a::choose_preset)
+                .on_open(move |s: &mut App, on| set_open(s, log, Open::Presets, on))
+                .on_choose(move |s: &mut App, at| a::choose_preset(s, log, at))
                 .max_w(select_w(
                     t,
                     std::iter::once(presets_label).chain(h.presets.iter().map(|p| p.name.as_str())),
@@ -335,38 +397,38 @@ pub(super) fn preset_row(app: &App, cx: &Cx) -> El<App> {
         .child(
             ui::field(
                 cx,
-                "history-preset-name",
+                &log.key("preset-name"),
                 "Filter name",
                 h.preset_name.clone(),
             )
             .placeholder("Name")
-            .on_change(|s: &mut App, _, v| s.history.preset_name = v)
+            .on_change(move |s: &mut App, _, v| log.of_mut(s).preset_name = v)
             .build(cx)
             .w(control_w(t, "Filter name", false)),
         )
         .child(
-            ui::button(cx, "history-preset-save", "Save", Kind::Quiet)
+            ui::button(cx, &log.key("preset-save"), "Save", Kind::Quiet)
                 .disabled(name.is_empty())
-                .on_press(|s: &mut App, _| a::save_preset(s))
+                .on_press(move |s: &mut App, _| a::save_preset(s, log))
                 .build(cx),
         )
         .child(
-            ui::button(cx, "history-preset-delete", "Delete", Kind::Ghost)
+            ui::button(cx, &log.key("preset-delete"), "Delete", Kind::Ghost)
                 .disabled(!h.presets.iter().any(|p| p.name == name))
-                .on_press(|s: &mut App, _| a::delete_preset(s))
+                .on_press(move |s: &mut App, _| a::delete_preset(s, log))
                 .build(cx),
         )
 }
 
 /// The Table settings panel: the grid's columns.
-fn columns_panel(app: &App, cx: &Cx) -> El<App> {
+fn columns_panel(app: &App, cx: &Cx, log: Log) -> El<App> {
     let cols: Vec<ui::Column<'_>> = grid::COLS
         .iter()
         .enumerate()
         .map(|(i, c)| ui::Column {
             id: c.id,
             title: c.title,
-            shown: app.history.shown[i],
+            shown: log.of(app).shown[i],
         })
         .collect();
     let defaults = {
@@ -374,53 +436,57 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
         grid::apply_columns(&mut d, &grid::default_columns());
         d
     };
-    let changed = app.history.shown != defaults;
-    ui::popover_panel("history-columns-panel", COLUMNS_KEY, "Table settings")
-        .width(ui::space::XXL * 7.0)
-        .child(ui::table_settings(
-            cx,
-            "history-col",
-            &cols,
-            |s: &mut App, _, i| a::toggle_column(s, i),
-        ))
-        .on_reset(changed, move |s: &mut App, _| {
-            for (i, wanted) in defaults.iter().enumerate() {
-                if s.history.shown[i] != *wanted {
-                    a::toggle_column(s, i);
-                }
+    let changed = log.of(app).shown != defaults;
+    ui::popover_panel(
+        &log.key("columns-panel"),
+        &log.key("chip-columns"),
+        "Table settings",
+    )
+    .width(ui::space::XXL * 7.0)
+    .child(ui::table_settings(
+        cx,
+        &log.key("col"),
+        &cols,
+        move |s: &mut App, _, i| a::toggle_column(s, log, i),
+    ))
+    .on_reset(changed, move |s: &mut App, _| {
+        for (i, wanted) in defaults.iter().enumerate() {
+            if log.of_mut(s).shown[i] != *wanted {
+                a::toggle_column(s, log, i);
             }
-        })
-        .on_close(|s: &mut App, _| set_panel(s, Panel::None, false))
-        .build(cx)
+        }
+    })
+    .on_close(move |s: &mut App, _| set_panel(s, log, Panel::None, false))
+    .build(cx)
 }
 
 /// "Purge host…": the host to purge (the selected row's by default) and Purge Host, under
 /// "More".
-fn purge_panel(app: &App, cx: &Cx) -> El<App> {
+fn purge_panel(app: &App, cx: &Cx, log: Log) -> El<App> {
     let t = cx.theme();
-    let h = &app.history;
+    let h = log.of(app);
     let placeholder = h
         .selected_row()
         .map_or(PURGE_PLACEHOLDER, |r| r.record.host.as_str());
     let host = ui::field(
         cx,
-        "history-purge-host",
+        &log.key("purge-host"),
         PURGE_PLACEHOLDER,
         h.purge_host.clone(),
     )
     .placeholder(placeholder)
-    .on_change(|s: &mut App, _, v| s.history.purge_host = v)
-    .on_submit(|s: &mut App, _| {
-        let host = s.history.purge_host.trim().to_string();
+    .on_change(move |s: &mut App, _, v| log.of_mut(s).purge_host = v)
+    .on_submit(move |s: &mut App, _| {
+        let host = log.of_mut(s).purge_host.trim().to_string();
         if !host.is_empty() {
-            a::purge(s, Some(host));
+            a::purge(s, log, Some(host));
         }
     })
     .build(cx)
     .w_full();
     ui::popover_panel(
-        "history-purge-panel",
-        &format!("{ROW_KEY}-more"),
+        &log.key("purge-panel"),
+        &log.key("search-row-more"),
         "Purge host",
     )
     .child(
@@ -433,22 +499,22 @@ fn purge_panel(app: &App, cx: &Cx) -> El<App> {
     .child(host)
     .child(
         row().w_full().child(weft::el().grow(1.0)).child(
-            ui::button(cx, "history-purge-one", "Purge host", Kind::Danger)
+            ui::button(cx, &log.key("purge-one"), "Purge host", Kind::Danger)
                 .disabled(h.total == 0 || h.purge_host.trim().is_empty())
-                .on_press(|s: &mut App, _| {
-                    let host = s.history.purge_host.trim().to_string();
-                    a::purge(s, Some(host));
-                    set_panel(s, Panel::None, false);
+                .on_press(move |s: &mut App, _| {
+                    let host = log.of_mut(s).purge_host.trim().to_string();
+                    a::purge(s, log, Some(host));
+                    set_panel(s, log, Panel::None, false);
                 })
                 .build(cx),
         ),
     )
-    .on_close(|s: &mut App, _| set_panel(s, Panel::None, false))
+    .on_close(move |s: &mut App, _| set_panel(s, log, Panel::None, false))
     .build(cx)
 }
 
 /// The HTTPQL reference under its chip (`FilterLanguageHelp`).
-fn httpql_help(cx: &Cx) -> El<App> {
+fn httpql_help(cx: &Cx, log: Log) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let name_w = ui::text_w(tk.text.label.size, "Operators");
@@ -460,8 +526,8 @@ fn httpql_help(cx: &Cx) -> El<App> {
             .child(ui::text::data(t, v).max_lines(u32::MAX).grow(1.0).w(0.0))
     };
     overlay()
-        .key("history-httpql-reference")
-        .anchor("history-httpql-help")
+        .key(log.key("httpql-reference"))
+        .anchor(log.key("httpql-help"))
         .placement(
             Placement::default()
                 .side(Side::Bottom)
@@ -469,7 +535,7 @@ fn httpql_help(cx: &Cx) -> El<App> {
                 .gap(ui::space::XS)
                 .margin(ui::space::SM),
         )
-        .on_dismiss(|s: &mut App| s.history.httpql_help = false)
+        .on_dismiss(move |s: &mut App| log.of_mut(s).httpql_help = false)
         .w(HELP_W)
         .pad(tk.block)
         .radius(tk.radius.control)
@@ -514,16 +580,16 @@ fn httpql_help(cx: &Cx) -> El<App> {
 }
 
 /// The HTTPQL reference and the Purge All confirmation, when open.
-pub fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
+pub fn overlays(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
     let mut out = Vec::new();
-    if app.history.httpql_help && app.history.panel == Panel::Filter {
-        out.push(httpql_help(cx));
+    if log.of(app).httpql_help && log.of(app).panel == Panel::Filter {
+        out.push(httpql_help(cx, log));
     }
-    if app.history.confirm_delete.len() > 1 {
-        let n = app.history.confirm_delete.len();
+    if log.of(app).confirm_delete.len() > 1 {
+        let n = log.of(app).confirm_delete.len();
         out.extend(
             AlertDialog::new(
-                "history-delete-confirm",
+                log.key("delete-confirm"),
                 format!("Delete {n} items?"),
                 format!(
                     "This deletes {n} recorded exchanges from this workspace. It cannot be undone."
@@ -531,30 +597,30 @@ pub fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
             )
             .labels("Cancel", "Delete")
             .destructive(true)
-            .on_cancel(|s: &mut App, _| s.history.confirm_delete.clear())
-            .on_confirm(|s: &mut App, _| {
-                let ids = std::mem::take(&mut s.history.confirm_delete);
-                a::delete(s, ids);
+            .on_cancel(move |s: &mut App, _| log.of_mut(s).confirm_delete.clear())
+            .on_confirm(move |s: &mut App, _| {
+                let ids = std::mem::take(&mut log.of_mut(s).confirm_delete);
+                a::delete(s, log, ids);
             })
             .build(cx),
         );
     }
-    if app.history.confirm_purge_all {
+    if log.of(app).confirm_purge_all {
         out.extend(
             AlertDialog::new(
-                "history-purge-confirm",
+                log.key("purge-confirm"),
                 "Purge all traffic?",
                 format!(
                     "This deletes all {} recorded exchanges of this workspace. It cannot be undone.",
-                    app.history.total
+                    log.of(app).total
                 ),
             )
             .labels("Cancel", "Purge All")
             .destructive(true)
-            .on_cancel(|s: &mut App, _| s.history.confirm_purge_all = false)
-            .on_confirm(|s: &mut App, _| {
-                s.history.confirm_purge_all = false;
-                a::purge(s, None);
+            .on_cancel(move |s: &mut App, _| log.of_mut(s).confirm_purge_all = false)
+            .on_confirm(move |s: &mut App, _| {
+                log.of_mut(s).confirm_purge_all = false;
+                a::purge(s, log, None);
             })
             .build(cx),
         );

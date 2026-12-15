@@ -1,13 +1,14 @@
 //! Positions section of Intruder: the target row (target URL, attack mode, the attack's
-//! controls), one row of `§marker§` actions, and the raw HTTP template filling the rest.
+//! controls), one row of `§marker§` actions, and the raw HTTP template in a part filling the
+//! rest.
 
 use penta_proxy::IntruderMode;
-use weft::kit::{Banner, CodeEditor, MenuOption, Tone};
+use weft::kit::{CodeEditor, MenuOption, Tone};
 use weft::{Cx, El, col, wrap_row};
 
 use super::{
-    MODES, attack_items, auto_markers, clear_markers, control_w, insert_marker_in_template,
-    mode_desc, plan_summary, recompute_preview, select_w,
+    MODES, attack_items, auto_markers, clear_markers, insert_marker_in_template, mode_desc,
+    plan_summary, recompute_preview, select_w,
 };
 use crate::App;
 use crate::ui::{self, Item, Kind, Size, Tokens, space, text_w};
@@ -23,16 +24,29 @@ fn set_mode(app: &mut App, mode: IntruderMode) {
 
 fn add_marker(app: &mut App) {
     app.intruder.raw = insert_marker_in_template(&app.intruder.raw);
+    app.intruder.marker_note = None;
     recompute_preview(app);
 }
 
-fn auto_mark(app: &mut App) {
-    app.intruder.raw = auto_markers(&app.intruder.raw);
+/// Auto §: every query, cookie and form or JSON body value becomes a position. A request with
+/// none of those keeps its template (and the positions already in it), and the note says why.
+pub(super) fn auto_mark(app: &mut App) {
+    let marked = auto_markers(&app.intruder.raw);
+    let found = marked.matches('§').count() / 2;
+    if found == 0 {
+        app.intruder.marker_note = Some(
+            "No query, cookie or body values to mark. Use Add § for a path segment.".to_string(),
+        );
+        return;
+    }
+    app.intruder.raw = marked;
+    app.intruder.marker_note = Some(ui::count_label(found, "value marked", "values marked"));
     recompute_preview(app);
 }
 
 fn clear(app: &mut App) {
     app.intruder.raw = clear_markers(&app.intruder.raw);
+    app.intruder.marker_note = None;
     recompute_preview(app);
 }
 
@@ -64,9 +78,6 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         })
         .collect();
 
-    let (attack, attack_w) = attack_items(app, cx);
-    let room = width - 2.0 * tk.inset - mode_w - attack_w - 2.0 * tk.gap;
-    let target_w = room.max(TARGET_MIN_W);
     let target_field = ui::field(cx, "intruder-target", "Target URL", s.target.clone())
         .placeholder("https://target.example")
         .on_change(|app: &mut App, _, v| {
@@ -74,42 +85,50 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             recompute_preview(app);
         })
         .build(cx)
-        .w(target_w)
         .tooltip("Origin every request of the attack goes to");
 
+    // The field takes the room the select and Start leave, so the gaps between the three are
+    // the toolbar's own.
     let mut target_row = ui::toolbar("intruder-target-row", width)
-        .start(Item::new(target_field, target_w))
+        .start(Item::fill(target_field, TARGET_MIN_W))
         .start(
             Item::new(mode_select, mode_w)
                 .fold(1, MenuOption::new("Attack mode").submenu(mode_menu)),
         );
-    for item in attack {
+    for item in attack_items(app, cx).0 {
         target_row = target_row.end(item);
     }
 
     let summary = plan_summary(s);
     let summary_w = text_w(tk.text.label.size, &summary);
     let marker_hint = "Wrap payload positions in §markers§; Content-Length follows each payload";
+    let marker_button = |key: &str, label: &str, tip: &'static str, press: fn(&mut App)| {
+        Item::new(
+            ui::button(cx, key, label, Kind::Quiet)
+                .on_press(move |app: &mut App, _| press(app))
+                .build(cx)
+                .tooltip(tip),
+            ui::control_w(t, label, false),
+        )
+    };
     let marker_row = ui::toolbar("intruder-marker-controls", width)
-        .start(Item::new(
-            ui::button(cx, "intruder-add-marker", "Add §", Kind::Quiet)
-                .on_press(|app: &mut App, _| add_marker(app))
-                .build(cx)
-                .tooltip(marker_hint),
-            control_w(t, "Add §", false),
+        .start(marker_button(
+            "intruder-add-marker",
+            "Add §",
+            marker_hint,
+            add_marker,
         ))
-        .start(Item::new(
-            ui::button(cx, "intruder-auto-marker", "Auto §", Kind::Quiet)
-                .on_press(|app: &mut App, _| auto_mark(app))
-                .build(cx)
-                .tooltip("Mark query, cookie and body values"),
-            control_w(t, "Auto §", false),
+        .start(marker_button(
+            "intruder-auto-marker",
+            "Auto §",
+            "Mark every query, cookie and body value",
+            auto_mark,
         ))
-        .start(Item::new(
-            ui::button(cx, "intruder-clear-marker", "Clear §", Kind::Ghost)
-                .on_press(|app: &mut App, _| clear(app))
-                .build(cx),
-            control_w(t, "Clear §", false),
+        .start(marker_button(
+            "intruder-clear-marker",
+            "Clear §",
+            "Remove every § from the template",
+            clear,
         ))
         .end(
             Item::new(
@@ -122,27 +141,24 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         )
         .build(app, cx);
 
-    let mut out = col()
-        .key("intruder-positions")
-        .w_full()
-        .h_full()
-        .child(target_row.build(app, cx))
-        .child(marker_row);
-
+    // What the template needs to say sits in its strip, so the editor never moves.
     let err = s
         .build_error
         .as_deref()
         .or_else(|| s.preview.as_ref().and_then(|p| p.error.as_deref()));
-    if let Some(msg) = err {
-        out = out.child(
-            col()
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(tk.inset, space::SM)
-                .child(Banner::callout("intruder-preview-error", Tone::Warning, msg).build(cx)),
-        );
-    }
-
+    let status = match (err, s.marker_note.as_deref()) {
+        (Some(e), _) => Some((e.to_string(), Tone::Warning)),
+        (None, Some(note)) => Some((note.to_string(), Tone::Neutral)),
+        (None, None) => None,
+    };
+    let strip = ui::part::title_strip(
+        t,
+        "intruder-template-strip",
+        Some("Request template"),
+        None,
+        status,
+        [],
+    );
     let editor = ui::code_editor(
         cx,
         "intruder-template",
@@ -154,10 +170,25 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .language("http")
         .on_change(|app: &mut App, _, next| {
             app.intruder.raw = next;
+            app.intruder.marker_note = None;
             recompute_preview(app);
         }),
     );
-    out = out.child(col().w_full().grow(1.0).h(0.0).child(editor));
+    let template = ui::part("intruder-template")
+        .bar(strip)
+        .body([editor])
+        .build(t)
+        .w_full()
+        .grow(1.0)
+        .h(0.0);
+
+    let mut out = col()
+        .key("intruder-positions")
+        .w_full()
+        .h_full()
+        .child(target_row.build(app, cx))
+        .child(marker_row)
+        .child(template);
 
     if let Some(preview) = s.preview.as_ref().filter(|p| !p.positions.is_empty()) {
         let mut strip = wrap_row()

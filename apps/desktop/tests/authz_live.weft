@@ -1,0 +1,102 @@
+# Authorization against the practice lab (tests/authz_live.rs, which fills in nothing here: the
+# two recorded requests are in the workspace). Two identities, Bob and Mallory, replay an
+# invoice that belongs to Alice and the admin flag. The lab checks that a token exists but not
+# whose invoice it is, so Bob is let in: bypassed. It checks the admin token's signature and
+# role, so Bob is refused there, and Mallory's token is refused everywhere: enforced.
+size 1280 800
+a11y on
+settle
+key k cmd
+tick 100
+settle
+type Authorization
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-authz w > 300
+
+# Nothing is set up yet: the pane opens on Identities, and the Run button says why it waits.
+expect authz-identities-empty w > 100
+expect-a11y authz-run-batch states contains disabled
+
+press authz-add-identity
+focus authz-id-0-name:input
+type Bob
+focus authz-id-0-token:input
+type Bearer demo-token-bob
+press authz-add-identity
+focus authz-id-1-name:input
+type Mallory
+focus authz-id-1-token:input
+type Bearer revoked
+tick 100
+settle
+expect authz-dirty w > 10
+press authz-save-settings
+tick 200
+settle
+expect-missing authz-dirty
+
+# Run: both recorded requests are replayed as both identities.
+press authz-run-batch
+tick 1000
+settle
+press authz-tab:0
+tick 200
+settle
+expect authz-run-progress-bar w > 100
+expect authz-matrix-table w > 300
+
+# The invoice is Alice's: Bob is let in (bypassed), Mallory's token is refused (enforced). The
+# admin flag refuses both.
+expect authz-cell-5-0-words text = 200 Bypassed
+expect authz-cell-5-1-words text = 401 Enforced
+expect authz-cell-6-0-words text = 401 Enforced
+expect authz-cell-6-1-words text = 401 Enforced
+
+# Nothing is chosen yet, so there is no pair.
+expect-missing authz-hide
+
+# Bob's replay of the invoice: the pair shows the request Bob sent and what came back.
+press authz-cell-5-0
+tick 300
+settle
+expect authz-hide w > 10
+expect authz-request-t0 text = GET /api/invoices/101 HTTP/1.1
+expect authz-response-status label contains 200
+expect authz-chosen w > 100
+expect authz-request-t2 text = Authorization: Bearer demo-token-bob
+
+# The owner's own exchange for the same request is one press away.
+press authz-pair-source:1
+tick 300
+settle
+expect authz-request-t0 text = GET /api/invoices/101 HTTP/1.1
+expect authz-request-t2 text = Authorization: Bearer demo-token-alice
+expect authz-response-status label contains 200
+
+# Mallory's replay of the same invoice: her token, and the refusal.
+press authz-cell-5-1
+tick 300
+settle
+press authz-pair-source:0
+tick 300
+settle
+expect authz-request-t2 text = Authorization: Bearer revoked
+expect authz-response-status label contains 401
+
+# The admin flag as Bob: his token, refused.
+press authz-cell-6-0
+tick 300
+settle
+expect authz-request-t0 text = GET /api/admin/flag HTTP/1.1
+expect authz-request-t2 text = Authorization: Bearer demo-token-bob
+expect authz-response-status label contains 401
+
+# Hide closes the pair and chooses nothing.
+press authz-hide
+tick 200
+settle
+expect-missing authz-hide
+expect-missing authz-chosen

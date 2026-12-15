@@ -202,14 +202,17 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .w_full(),
                 ),
         );
-    col().w_full().h_full().child(
-        ContextMenu::new("intercept-history-menu", table)
+    ui::part("intercept-handled")
+        .title("Handled")
+        .body([ContextMenu::new("intercept-history-menu", table)
             .items(menu_items(app))
             .bind(&app.intercept.handled_menu, |s: &mut App| {
                 &mut s.intercept.handled_menu
             })
-            .build(cx),
-    )
+            .build(cx)])
+        .build(cx.theme())
+        .w_full()
+        .h_full()
 }
 
 #[cfg(test)]

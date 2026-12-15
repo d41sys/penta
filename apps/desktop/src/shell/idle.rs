@@ -29,7 +29,7 @@ const QUIET_FOR: Duration = Duration::from_millis(250);
 /// The terminal starts a real shell, which runs the user's startup files before its prompt.
 const SHELL_QUIET_FOR: Duration = Duration::from_secs(4);
 
-const PANES: [Pane; 36] = [
+const PANES: [Pane; 35] = [
     Pane::History,
     Pane::Intercept,
     Pane::Repeater,
@@ -39,7 +39,6 @@ const PANES: [Pane; 36] = [
     Pane::Decoder,
     Pane::Comparer,
     Pane::Sequencer,
-    Pane::Logger,
     Pane::Organizer,
     Pane::Sessions,
     Pane::Authz,

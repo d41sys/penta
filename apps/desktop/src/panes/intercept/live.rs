@@ -205,7 +205,7 @@ fn the_queue_over_a_live_proxy() {
          expect intercept-rule-1-match w > 10\n\
          expect-missing intercept-rule-2\n\
          key Escape\ntick 100\nsettle\n\
-         expect-missing intercept-rules-dialog\n\
+         expect-missing intercept-rules-panel\n\
          press intercept-enabled\ntick 100\nsettle\n\
          expect intercept-enabled checked = true\n\
          expect intercept-enabled-label text = Intercept on\n\
@@ -240,7 +240,7 @@ fn the_queue_over_a_live_proxy() {
              expect intercept-queue:r2-method text = GET\n\
              expect intercept-target text = Request to http://{server}/a\n\
              expect-a11y intercept-queue:r1 states contains selected\n\
-             press intercept-editor:copy\n\
+             press intercept-request-copy\n\
              expect-clipboard GET /a HTTP/1.1\\nhost: {server}\\nconnection: close\\n\\n\n\
              focus intercept-queue\nkey ArrowDown\ntick 100\nsettle\n\
              expect-a11y intercept-queue:r2 states contains selected\n\
@@ -278,9 +278,9 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "focus intercept-editor:input\nclick-letter 0 left\nkey End shift\n\
+        "focus intercept-request-edit:input\nclick-letter 0 left\nkey End shift\n\
          type GET /b-edited HTTP/1.1\ntick 100\nsettle\n\
-         expect intercept-editor:input value contains GET /b-edited HTTP/1.1\n\
+         expect intercept-request-edit:input value contains GET /b-edited HTTP/1.1\n\
          key f cmd shift\ntick 100\nsettle",
     );
     assert!(reply(&b).ends_with("hello /b-edited"));
@@ -295,7 +295,7 @@ fn the_queue_over_a_live_proxy() {
         &mut rt,
         &shots,
         "settle\nexpect-a11y intercept-queue:r3 states contains selected\n\
-         focus intercept-editor:input\nclick-letter 0 left\nkey End shift\n\
+         focus intercept-request-edit:input\nclick-letter 0 left\nkey End shift\n\
          type GET http://elsewhere.example/ HTTP/1.1\ntick 100\nsettle\n\
          expect intercept-forward disabled = true\n\
          expect intercept-target-error w > 10\n\
@@ -344,21 +344,19 @@ fn the_queue_over_a_live_proxy() {
         &format!(
             "settle\nexpect intercept-queue:r5-direction text = Response\n\
              expect intercept-queue:r5-status text = 200\n\
-             press intercept-view:4\ntick 100\nsettle\n\
-             expect intercept-held-by-you w > 10\n\
-             press intercept-sent-request:copy\n\
+             press intercept-request-copy\n\
              expect-clipboard GET /pair HTTP/1.1\\nhost: {server}\\nconnection: close\\n\\n\n\
-             press intercept-view:0\ntick 100\nsettle\n\
-             press intercept-editor:copy\n\
+             press intercept-response-copy\n\
              expect-clipboard HTTP/1.1 200 OK\\ncontent-type: text/plain\\ncontent-length: 11\\nconnection: close\\n\\nhello /pair\n\
              {}\n\
-             press intercept-view:2\ntick 100\nsettle\n\
-             expect intercept-inspector-resp-headers-0-value:input value = text/plain\n\
-             scroll-to-end intercept-inspector-scroll\ntick 100\n\
-             focus intercept-inspector-resp-headers-new-name:input\ntype X-Frame-Options\ntick 100\n\
-             focus intercept-inspector-resp-headers-new-value:input\ntype DENY\ntick 100\n\
-             press intercept-inspector-resp-headers-add\ntick 100\nsettle\n\
-             expect intercept-inspector-resp-headers-3-name:input value = X-Frame-Options\n\
+             press intercept-response-mode\ntick 100\nsettle\n\
+             press intercept-response-mode:menu:1\ntick 100\nsettle\n\
+             expect intercept-response-inspector-resp-headers-0-value:input value = text/plain\n\
+             scroll-to-end intercept-response-inspector-scroll\ntick 100\n\
+             focus intercept-response-inspector-resp-headers-new-name:input\ntype X-Frame-Options\ntick 100\n\
+             focus intercept-response-inspector-resp-headers-new-value:input\ntype DENY\ntick 100\n\
+             press intercept-response-inspector-resp-headers-add\ntick 100\nsettle\n\
+             expect intercept-response-inspector-resp-headers-3-name:input value = X-Frame-Options\n\
              {}\n\
              press intercept-forward\ntick 100\nsettle",
             shots_of(&shots, "pair"),
@@ -732,6 +730,8 @@ fn a_large_held_request_is_forwarded_exactly() {
         body.push_str(&format!("{{\"row\":{n},\"v\":\"caf\u{e9} \u{20ac}\"}}\n"));
         n += 1;
     }
+    // A tail with a bare CR and a CRLF: the editor cannot carry them, the server must still get them.
+    body.push_str("tail\rbare\r\nmixed\rend\r");
     let sent = format!(
         "POST http://{server}/up HTTP/1.1\r\nHost: {server}\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",
@@ -750,11 +750,43 @@ fn a_large_held_request_is_forwarded_exactly() {
     step(
         &mut rt,
         &shots,
-        "settle\nexpect intercept-editor-capped w > 10",
+        "settle\nexpect intercept-request-edit-capped w > 10",
     );
 
+    // The editor's header stays where it is while a long body scrolls to its end.
+    let head_y = rt.rect_of("intercept-request-strip").unwrap().y;
+    step(
+        &mut rt,
+        &shots,
+        "scroll-to-end intercept-request-edit-scroll\ntick 100\nsettle",
+    );
+    assert_eq!(
+        rt.rect_of("intercept-request-strip").unwrap().y,
+        head_y,
+        "the header moved with the body"
+    );
+    step(
+        &mut rt,
+        &shots,
+        "scroll intercept-request-edit-scroll -1000000\ntick 100\nsettle",
+    );
+
+    // The views keep their width whichever is chosen.
+    let mut widths = Vec::new();
+    for i in 0..4 {
+        assert!(rt.press_key(&format!("intercept-request-mode:{i}")));
+        step(&mut rt, &shots, "tick 50\nsettle");
+        widths.push(rt.rect_of("intercept-request-mode").unwrap().w);
+    }
+    assert!(
+        widths.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01),
+        "{widths:?}"
+    );
+    assert!(rt.press_key("intercept-request-mode:2"));
+    step(&mut rt, &shots, "tick 50\nsettle");
+
     // Edit a header at the top of the editor.
-    assert!(rt.focus("intercept-editor:input"));
+    assert!(rt.focus("intercept-request-edit:input"));
     for key in [
         weft::KeyEvent::new("ArrowUp").cmd(),
         weft::KeyEvent::new("ArrowDown"),
@@ -769,16 +801,20 @@ fn a_large_held_request_is_forwarded_exactly() {
     step(&mut rt, &shots, "tick 100\nsettle");
 
     // Copy all puts the whole message on the clipboard.
-    assert!(rt.press_key("intercept-editor-copy-all"));
+    assert!(rt.press_key("intercept-request-copy"));
     step(&mut rt, &shots, "tick 100\nsettle");
     let copied = rt.clipboard().unwrap_or_default();
-    assert!(copied.contains("X-Edit: 1") && copied.ends_with(&body.replace("\r\n", "\n")));
+    assert!(
+        copied.contains("X-Edit: 1")
+            && copied.ends_with(&body.replace("\r\n", "\n").replace('\r', "\n"))
+    );
 
     // Replace all reaches the part the editor does not show.
     let held = crate::panes::intercept::queue::find_held(rt.state())
         .unwrap()
         .to_string();
-    assert!(held.len() > 1 << 20 && held.ends_with(&body));
+    let lines = body.replace("\r\n", "\n").replace('\r', "\n");
+    assert!(held.len() > 1 << 20 && held.ends_with(&lines));
     let (all, count) = crate::shell::find::matching::Finder::new(
         "row",
         crate::shell::find::matching::Options::default(),
@@ -793,10 +829,13 @@ fn a_large_held_request_is_forwarded_exactly() {
         .unwrap()
         .to_string();
     assert_eq!(held, all, "the replaced text is the message");
-    rt.update(|app, _| crate::panes::intercept::queue::find_set_held(app, &copied));
+    // One byte of the body's head changes; its tail, bare CRs and CRLFs, must go out as held.
+    let edited = copied.replacen("\"row\":0,", "\"row\":7,", 1);
+    assert_ne!(edited, copied);
+    rt.update(|app, _| crate::panes::intercept::queue::find_set_held(app, &edited));
     step(&mut rt, &shots, "tick 100\nsettle");
 
-    // Forward: the server reads the head with the edit and the body as it was.
+    // Forward: the server reads the head with the edit, the body's edited byte and the rest as it was.
     assert!(rt.press_key("intercept-forward"));
     step(&mut rt, &shots, "tick 100\nsettle");
     let _ = rx.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -804,6 +843,7 @@ fn a_large_held_request_is_forwarded_exactly() {
     let head_end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
     assert!(head.contains("x-edit: 1"), "{head}");
-    assert_eq!(got.len() - head_end, body.len(), "the body's length");
-    assert!(got[head_end..] == *body.as_bytes(), "the body's bytes");
+    let want = body.replacen("\"row\":0,", "\"row\":7,", 1);
+    assert_eq!(got.len() - head_end, want.len(), "the body's length");
+    assert!(got[head_end..] == *want.as_bytes(), "the body's bytes");
 }

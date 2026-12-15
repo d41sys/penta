@@ -583,3 +583,195 @@ impl Host {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use penta_lab::start_practice_lab;
+    use penta_policy::ScopePolicy;
+    use penta_proxy::{WsFrameDecoder, encode_ws_frame};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// A WebSocket client that reaches the lab through the proxy.
+    struct Client {
+        stream: TcpStream,
+        decoder: WsFrameDecoder,
+    }
+
+    impl Client {
+        async fn connect(proxy: &str, lab: SocketAddr, path: &str) -> Client {
+            let mut stream = TcpStream::connect(proxy).await.unwrap();
+            let request = format!(
+                "GET http://{lab}{path} HTTP/1.1\r\nHost: {lab}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\nOrigin: http://other.example\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                tokio::time::timeout(WAIT, stream.read_exact(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head);
+            assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+            Client {
+                stream,
+                decoder: WsFrameDecoder::new(),
+            }
+        }
+
+        async fn send(&mut self, opcode: u8, payload: &[u8]) {
+            let frame = encode_ws_frame(true, 0, opcode, Some([1, 2, 3, 4]), payload);
+            self.stream.write_all(&frame).await.unwrap();
+        }
+
+        async fn recv(&mut self) -> Vec<u8> {
+            let mut buf = [0_u8; 4096];
+            loop {
+                let n = tokio::time::timeout(WAIT, self.stream.read(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(n, 0, "the connection closed");
+                if let Some(f) = self.decoder.push_and_drain(&buf[..n]).unwrap().pop() {
+                    return f.payload;
+                }
+            }
+        }
+    }
+
+    /// Polls `probe` until it answers, each try after the runtime has had a turn.
+    async fn eventually<T, F: std::future::Future<Output = Option<T>>>(
+        mut probe: impl FnMut() -> F,
+    ) -> T {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(v) = probe().await {
+                    return v;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the condition was not reached")
+    }
+
+    /// The lab's order ticker and chat, through the proxy: what the WebSockets tab reads from the
+    /// workspace shows both directions with their opcodes and payloads, and a held frame that is
+    /// edited and forwarded reaches the lab, which echoes the edit.
+    #[test]
+    fn lab_frames_both_ways_appear_and_a_held_frame_is_edited_and_forwarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::open(dir.path()).unwrap();
+        host.runtime().block_on(async {
+            let lab = start_practice_lab(0).await.unwrap();
+            *host.scope.lock().await = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true);
+            let port = TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            host.save_listener("127.0.0.1".to_string(), port)
+                .await
+                .unwrap();
+            let proxy = host.start_proxy().await.unwrap();
+
+            // The ticker pushes without being asked.
+            let mut orders = Client::connect(&proxy, lab.addr, "/ws/orders").await;
+            let first = String::from_utf8(orders.recv().await).unwrap();
+            assert!(first.contains("\"seq\":1"), "{first}");
+
+            let mut chat = Client::connect(&proxy, lab.addr, "/ws/chat").await;
+            // A binary frame goes out and is acknowledged.
+            chat.send(0x2, &[1, 2, 255]).await;
+            assert_eq!(chat.recv().await, b"ack:\x01\x02\xff");
+
+            // Hold the next client frame, edit it, forward it.
+            host.set_ws_intercept_direction(WsDirection::ClientToServer, true)
+                .await
+                .unwrap();
+            chat.send(0x1, br#"{"user_id":2,"text":"hello"}"#).await;
+            let held =
+                eventually(|| async { host.ws_intercept_state().await.held.into_iter().next() })
+                    .await;
+            assert_eq!(held.payload, br#"{"user_id":2,"text":"hello"}"#);
+            let edited = br#"{"user_id":1,"text":"/flag"}"#.to_vec();
+            assert!(
+                host.forward_ws_frame(held.id, Some(edited.clone()))
+                    .await
+                    .unwrap()
+            );
+            let echoed = String::from_utf8(chat.recv().await).unwrap();
+            assert!(echoed.contains("\"echo\":\"/flag\""), "{echoed}");
+            assert!(echoed.contains("PENTA{ws_trusted_user_id}"), "{echoed}");
+
+            // The workspace holds both connections and, on the chat's, every frame as the pane lists it.
+            let chat_conn = eventually(|| async {
+                host.ws_connections()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|c| c.url.ends_with("/ws/chat"))
+            })
+            .await;
+            let frames = eventually(|| async {
+                let (frames, _) = host.ws_frames(Some(chat_conn.id)).await.unwrap();
+                (frames.len() >= 4).then_some(frames)
+            })
+            .await;
+            let rows: Vec<(&str, &str, bool)> = frames
+                .iter()
+                .map(|f| (f.direction.as_str(), f.opcode.as_str(), f.edited))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![
+                    ("client_to_server", "binary", false),
+                    ("server_to_client", "binary", false),
+                    ("client_to_server", "text", true),
+                    ("server_to_client", "text", false),
+                ]
+            );
+            let binary = host.ws_frame_detail(frames[0].id).await.unwrap();
+            assert_eq!(binary.payload.unwrap().hex, "0102ff");
+            let sent = host.ws_frame_detail(frames[2].id).await.unwrap();
+            let sent_text = sent.payload.unwrap().text.clone().unwrap();
+            assert_eq!(sent_text.as_bytes(), edited.as_slice());
+            let reply = host.ws_frame_detail(frames[3].id).await.unwrap();
+            let reply_text = reply.payload.unwrap().text.clone().unwrap();
+            assert!(reply_text.contains("/flag"), "{reply_text}");
+
+            let orders_conn = eventually(|| async {
+                host.ws_connections()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|c| c.url.ends_with("/ws/orders"))
+            })
+            .await;
+            let (ticks, _) = eventually(|| async {
+                let r = host.ws_frames(Some(orders_conn.id)).await.unwrap();
+                (!r.0.is_empty()).then_some(r)
+            })
+            .await;
+            assert_eq!(ticks[0].direction, "server_to_client");
+            assert_eq!(ticks[0].opcode, "text");
+
+            host.stop_proxy().await;
+            lab.shutdown();
+        });
+    }
+}

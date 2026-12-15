@@ -240,6 +240,8 @@ enum Body<'a> {
         text: &'a str,
         scope: &'a str,
         on_text: OnText,
+        /// The language the Raw view colours its text in; none: a plain text field.
+        language: Option<&'static str>,
     },
 }
 
@@ -329,9 +331,20 @@ impl<'a> Half<'a> {
             text,
             scope,
             on_text: Arc::new(on_text),
+            language: None,
         });
         half.copy = Some(Rc::new(copy));
         half
+    }
+
+    /// An editable half's Raw view coloured as `language` ("http"), with line numbers, in the
+    /// kit's code editor; long texts keep [`ui::bounded`]'s head and tail as the plain field
+    /// does. No effect on a read-only half.
+    pub fn highlight(mut self, language: &'static str) -> Self {
+        if let Body::Edit { language: l, .. } = &mut self.body {
+            *l = Some(language);
+        }
+        self
     }
 
     /// A title other than Request or Response ("Request, edited").
@@ -696,7 +709,14 @@ fn side(
                 text,
                 scope,
                 on_text,
-            } => edit(cx, (key, state, get), which, (text, scope), on_text),
+                language,
+            } => edit(
+                cx,
+                (key, state, get),
+                which,
+                (text, scope),
+                (on_text, language),
+            ),
         },
     };
     let body = match menu {
@@ -749,11 +769,31 @@ fn edit(
     (key, state, get): (&str, &State, Get),
     which: Which,
     (text, scope): (&str, &str),
-    on_text: OnText,
+    (on_text, language): (OnText, Option<&'static str>),
 ) -> El<App> {
     let base = format!("{key}-{}", which.id());
     let mode = state.mode(which);
     match mode {
+        Mode::Raw if language.is_some() => {
+            let (field, scope) = (format!("{base}-edit"), scope.to_string());
+            let shown = ui::bounded::shown(&field, &scope, text);
+            let mut raw = col().key(format!("{base}-raw")).w_full().grow(1.0).h(0.0);
+            if let Some(total) = shown.capped {
+                raw = raw.child(ui::bounded::strip(cx, &field, &scope, total, None));
+            }
+            let on = Arc::clone(&on_text);
+            let editor = weft::kit::CodeEditor::new(
+                field.clone(),
+                format!("{} text", which.title()),
+                shown.head,
+            )
+            .language(language.unwrap_or("text"))
+            .read_only(false)
+            .on_change(move |s: &mut App, act, v: String| {
+                on(s, act, ui::bounded::merged(&field, &scope, v))
+            });
+            raw.child(ui::code_editor(cx, &format!("{base}-edit"), editor))
+        }
         Mode::Raw => {
             let on = Arc::clone(&on_text);
             ui::bounded_text_area(

@@ -2,7 +2,7 @@
 focus repeater-target:input
 key a cmd
 type http://127.0.0.1:{echo}
-focus repeater-raw:area
+focus repeater-request-edit:area
 key a cmd
 type GET /json HTTP/1.1
 key Enter
@@ -13,30 +13,30 @@ press repeater-send
 tick 1500
 settle
 == headers-view
-press repeater-response-view:1
+press repeater-response-mode:1
 tick 100
 settle
 == raw-view
-press repeater-response-view:2
+press repeater-response-mode:2
 tick 100
 settle
 == hex-view
-press repeater-response-view:3
+press repeater-response-mode:3
 tick 100
 settle
 == history-select
-press repeater-response-view:0
+press repeater-response-mode:0
 tick 100
 press repeater-send
 tick 1500
 press repeater-history
 tick 100
 settle
-== connection-meta
+== status-line
 key Escape
 tick 100
 settle
-== settings
+== request-settings
 key Escape
 tick 100
 press repeater-settings
@@ -69,11 +69,11 @@ press repeater-send
 tick 1500
 settle
 == failed-headers
-press repeater-response-view:1
+press repeater-response-mode:1
 tick 100
 settle
 == length-off
-press repeater-response-view:0
+press repeater-response-mode:0
 tick 100
 press repeater-settings
 tick 100
@@ -81,17 +81,18 @@ press repeater-auto-length
 tick 100
 press repeater-settings
 tick 100
-focus repeater-raw:area
+focus repeater-request-edit:area
 key End cmd
 type x
 tick 100
 settle
-== session
-press repeater-request-view:1
+== session-groups
+press repeater-settings
 tick 300
 settle
+scroll repeater-settings-panel-body 2000
 == new-tab
-press repeater-request-view:0
+key Escape
 tick 100
 press repeater-new
 tick 200
@@ -111,7 +112,7 @@ type curl -Z -b cookies.txt 'https://a.test/api?q=1' -H 'Accept: application/jso
 tick 200
 settle
 == curl-opened
-press repeater-curl-open
+press repeater-curl-primary
 tick 200
 settle
 == tab-menu
@@ -131,7 +132,7 @@ key Enter
 tick 100
 settle
 == find-matches
-focus repeater-raw:area
+focus repeater-request-edit:area
 key a cmd
 type GET /json?a=1&b=1&c=11 HTTP/1.1
 press shell-find
@@ -169,4 +170,39 @@ settle
 == find-closed
 press find-close
 tick 100
+settle
+== request-headers
+press repeater-request-mode:1
+tick 100
+settle
+== request-raw
+press repeater-request-mode:2
+tick 100
+settle
+== many-tabs
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+tick 200
+settle
+wheel 600 102 0 -400
+tick 100
+settle
+== narrow-split
+press shell-add
+tick 100
+settle
+press shell-add:right-proxy
+tick 100
+settle
+size 900 600
 settle

@@ -1,3 +1,28 @@
+== empty
+tick 100
+settle
+== data
+press ws-conn-1
+tick 300
+settle
+== detail
+press ws-frame-1
+tick 300
+settle
+== detail-hex
+press websockets-detail-mode:1
+tick 200
+settle
+== detail-wrap
+press websockets-detail-mode:0
+tick 100
+press websockets-frame-wrap
+tick 200
+settle
+== hidden
+press websockets-detail-hide
+tick 200
+settle
 == filter
 press websockets-filter
 tick 200
@@ -23,6 +48,8 @@ settle
 == resend
 key Escape
 tick 100
+press ws-frame-1
+tick 200
 press websockets-detail-mode:2
 tick 200
 settle
@@ -60,7 +87,7 @@ press ws-frame-1
 tick 300
 settle
 == frame-menu
-secondary-press-at 700 212
+secondary-press-at 1000 250
 tick 100
 settle
 expect websockets-frame-menu:menu:6 label = Highlight

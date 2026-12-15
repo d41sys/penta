@@ -4,16 +4,16 @@ press comparer-mode:0
 press comparer-mode:2
 == lines
 press comparer-mode:1
+== unified
+press comparer-layout:1
 == side-by-side
-press comparer-toolbar-more
-tick 100
-press comparer-toolbar-more:menu:0
+press comparer-layout:0
 == more
 press comparer-toolbar-more
 tick 100
 settle
 == ignore-ws
-press comparer-toolbar-more:menu:1
+press comparer-toolbar-more:menu:0
 tick 100
 == add-open
 press comparer-add
@@ -37,12 +37,12 @@ press comparer-swap
 press comparer-item-1-a
 press comparer-item-1-a
 tick 100
-== unified
-press comparer-toolbar-more
-tick 100
-press comparer-toolbar-more:menu:0
 == next-diff
 press comparer-next-diff
+tick 100
+settle
+== previous-diff
+press comparer-prev-diff
 tick 100
 settle
 == masks-open
@@ -60,5 +60,5 @@ tick 100
 == empty
 press comparer-toolbar-more
 tick 100
-press comparer-toolbar-more:menu:3
+press comparer-toolbar-more:menu:2
 tick 100

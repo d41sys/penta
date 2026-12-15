@@ -5,6 +5,8 @@
 //!
 //! [`table_settings`] is the body of a Table settings panel: the columns, shown or hidden.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use weft::motion::{Motion, Transition};
@@ -20,9 +22,42 @@ use crate::App;
 /// A panel's width unless it asks for another.
 pub const PANEL_W: f32 = 360.0;
 /// The room kept between a panel and the window's edge.
-const WINDOW_MARGIN: f32 = space::SM;
+const WINDOW_MARGIN: f32 = space::LG;
 
 type Press = Rc<dyn Fn(&mut App, &mut Act)>;
+
+/// Runs of the view, a short step apart, a resize asks for under an open panel.
+const SETTLE_RUNS: u8 = 4;
+const SETTLE_STEP: f32 = 0.05;
+
+/// A panel's last build: the window size, and the runs it still asks for.
+type Built = ((f32, f32), u8);
+
+thread_local! {
+    /// Each panel's last build: the window size, and the runs it still asks for.
+    static BUILT: RefCell<HashMap<String, Built>> = RefCell::new(HashMap::new());
+}
+
+/// Asks for more runs of the view while the anchor of the panel `key` is settling after a
+/// resize. Weft places a panel against its anchor while the resize is still moving the anchor,
+/// and places it again only when something runs the view: `Cx::phase` wakes the window for a
+/// few more runs, a step apart, and the last of them finds the anchor where it stays.
+fn settle_after_resize(cx: &Cx, key: &str) {
+    let size = cx.size();
+    let again = BUILT.with(|built| {
+        let mut built = built.borrow_mut();
+        let left = match built.get(key) {
+            Some(&(was, _)) if was != size => SETTLE_RUNS,
+            Some(&(_, left)) => left.saturating_sub(1),
+            None => 0,
+        };
+        built.insert(key.to_string(), (size, left));
+        left > 0
+    });
+    if again {
+        let _ = cx.phase(SETTLE_STEP);
+    }
+}
 
 /// A panel hung under `anchor`; see the module.
 pub struct PopoverPanel {
@@ -84,6 +119,7 @@ impl PopoverPanel {
         let t = cx.theme();
         let tk = Tokens::of(t);
         let key = self.key;
+        settle_after_resize(cx, &key);
         let head = row()
             .key(format!("{key}-head"))
             .w_full()
@@ -135,6 +171,7 @@ impl PopoverPanel {
             .w(self.width)
             .radius(tk.radius.island)
             .fill(t.colors.raised)
+            .border(1.0, t.colors.line)
             .shadow(t.shadows.high)
             .clip()
             // A press on another control closes the panel and reaches the control.
@@ -199,4 +236,101 @@ pub fn table_settings(
         .gap(space::XS)
         .child(text::label(t, "Columns"))
         .child(rows)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use weft::Runtime;
+
+    use super::*;
+    use crate::backend::workspace_catalog::create_workspace_dir;
+    use crate::shell::appearance::Appearance;
+
+    const SIZE: (f32, f32) = (1280.0, 800.0);
+
+    fn view(_: &App, cx: &Cx) -> El<App> {
+        let tall = col()
+            .w_full()
+            .gap(space::SM)
+            .children((0..60).map(|i| text::body(cx.theme(), format!("row {i}"))));
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                row()
+                    .w_full()
+                    .h(40.0)
+                    .pad_xy(16.0, 0.0)
+                    .child(el().grow(1.0))
+                    .child(
+                        super::super::icon_button(cx, "pop-anchor", "Open", weft::Builtin::Sliders)
+                            .build(cx),
+                    ),
+            )
+            .child(
+                popover_panel("pop-panel", "pop-anchor", "Panel")
+                    .width(PANEL_W)
+                    .child(tall)
+                    .on_close(|_, _| {})
+                    .build(cx),
+            )
+    }
+
+    fn window(dark: bool) -> (tempfile::TempDir, Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(App::new(&dir, true), view, SIZE, 1.0, false);
+        rt.set_fonts(crate::ui::fonts());
+        let (light, dark_t) = Appearance::default().themes();
+        rt.set_themes(light, dark_t);
+        let _ = dark;
+        rt.advance(0.5);
+        rt.frame();
+        (temp, rt)
+    }
+
+    #[test]
+    fn a_panel_hangs_from_its_anchors_end_and_stays_clear_of_the_window_bottom() {
+        let (_dir, mut rt) = window(true);
+        rt.advance(0.5);
+        let anchor = rt.rect_of("pop-anchor").expect("the anchor");
+        let panel = rt.rect_of("pop-panel").expect("the panel");
+        assert!(
+            (panel.x + panel.w - (anchor.x + anchor.w)).abs() < 1.0,
+            "panel {panel:?} ends where its anchor {anchor:?} ends"
+        );
+        assert!(panel.y >= anchor.y + anchor.h, "under the anchor");
+        assert!(
+            panel.y + panel.h <= SIZE.1 - WINDOW_MARGIN,
+            "panel {panel:?} leaves a margin above the window bottom"
+        );
+        assert!(
+            rt.rect_of("pop-panel-done").is_some(),
+            "the foot stays on screen"
+        );
+    }
+
+    #[test]
+    fn an_open_panel_follows_its_anchor_when_the_window_is_resized() {
+        let (_dir, mut rt) = window(true);
+        for size in [(1512.0, 949.0), (900.0, 600.0), (1280.0, 800.0)] {
+            rt.resize(size, 1.0);
+            for _ in 0..6 {
+                rt.advance(0.1);
+                rt.frame();
+            }
+
+            let anchor = rt.rect_of("pop-anchor").expect("the anchor");
+            let panel = rt.rect_of("pop-panel").expect("the panel");
+            assert!(
+                (panel.x + panel.w - (anchor.x + anchor.w)).abs() <= 8.0,
+                "at {size:?} panel {panel:?} hangs from its anchor {anchor:?}"
+            );
+            assert!(
+                panel.x >= 0.0 && panel.y + panel.h <= size.1,
+                "at {size:?} panel {panel:?} is inside the window"
+            );
+        }
+    }
 }

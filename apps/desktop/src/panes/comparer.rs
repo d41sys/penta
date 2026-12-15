@@ -1,6 +1,7 @@
 //! Comparer pane: a list of items (pasted, picked from recent traffic or sent from another
 //! tool), any two of them marked A and B, and their word, line or byte diff side by side.
 
+use std::ops::Range;
 use std::rc::Rc;
 
 use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
@@ -10,7 +11,8 @@ use penta_proxy::{
 };
 use weft::kit::{Banner, MenuOption, Tone};
 use weft::{
-    Act, Align, Builtin, Cursor, Cx, El, Family, Role, Span, col, el, rich, row, span, text,
+    Act, Align, Builtin, Color, Cursor, Cx, El, Family, Role, Shortcuts, Span, col, el, rich, row,
+    span, text,
 };
 
 use crate::App;
@@ -35,12 +37,33 @@ const RECENT_MAX_H: f32 = 192.0;
 const LIST_H: f32 = 168.0;
 const ADD_PANEL_W: f32 = 420.0;
 const MODES: [&str; 3] = ["Words", "Lines", "Bytes"];
+const LAYOUTS: [&str; 2] = ["Side by side", "Unified"];
 
-/// How the text modes lay the diff out: one column of lines, or A beside B.
+/// How the text modes lay the diff out: A beside B (one scroll, so the sides move together), or
+/// one column of lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineLayout {
-    Unified,
     SideBySide,
+    Unified,
+}
+
+/// What marks a line of a text diff: Lines marks a changed line whole, Words marks only the
+/// changed words inside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineMark {
+    /// An unchanged line, or a side with no line.
+    None,
+    /// The whole line: its row is tinted.
+    Whole,
+    /// The whole line, too long for the word diff to cover it (it would cut the line): its row
+    /// is tinted like [`LineMark::Whole`] and the strip says so.
+    TooLong,
+    /// The changed words: `ranges` are byte ranges of `text`, the line as the word diff laid it
+    /// out.
+    Words {
+        text: String,
+        ranges: Vec<Range<usize>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +157,9 @@ pub struct State {
     /// The line diff in order (Unified), and its rows paired up (Side by side).
     lines: Rc<[DiffLine]>,
     rows: Rc<[SideBySideRow]>,
+    /// What marks each of the first lines and rows drawn, in the chosen mode.
+    line_marks: Rc<[LineMark]>,
+    row_marks: Rc<[(LineMark, LineMark)]>,
     /// The item list's share of the body, beside the diff (over it when the pane is narrow).
     split: ui::SplitState,
     /// Regular expressions, one per line, whose matches the text diffs ignore.
@@ -152,7 +178,7 @@ impl Default for State {
     fn default() -> Self {
         let mut s = Self {
             mode: DiffMode::Lines,
-            layout: LineLayout::Unified,
+            layout: LineLayout::SideBySide,
             ignore_whitespace: false,
             open: None,
             items: Vec::new(),
@@ -169,6 +195,8 @@ impl Default for State {
             computed: None,
             lines: Rc::from([]),
             rows: Rc::from([]),
+            line_marks: Rc::from([]),
+            row_marks: Rc::from([]),
             split: ui::SplitState::default(),
             masks_text: String::new(),
             masks: DiffMasks::default(),
@@ -257,6 +285,8 @@ impl State {
             self.computed = None;
             self.lines = Rc::from([]);
             self.rows = Rc::from([]);
+            self.line_marks = Rc::from([]);
+            self.row_marks = Rc::from([]);
             self.hunks = Rc::from([]);
             return;
         };
@@ -275,6 +305,14 @@ impl State {
             self.ignore_whitespace,
             &self.masks,
         );
+        if self.mode == DiffMode::Bytes {
+            self.line_marks = Rc::from([]);
+            self.row_marks = Rc::from([]);
+        } else {
+            let (mode, ws) = (self.mode, self.ignore_whitespace);
+            self.line_marks = line_marks(mode, &lines, ws, &self.masks).into();
+            self.row_marks = row_marks(mode, &rows, ws, &self.masks).into();
+        }
         self.lines = lines;
         self.rows = rows;
         self.computed = Some(computed);
@@ -315,6 +353,158 @@ impl State {
             .filter(|l| !l.trim().is_empty())
             .count()
     }
+}
+
+impl LineMark {
+    /// Whether the line's row is tinted whole.
+    fn is_whole(&self) -> bool {
+        matches!(self, Self::Whole | Self::TooLong)
+    }
+}
+
+/// The words of `left` and `right` that differ, as byte ranges of each side's text in the word
+/// diff (the left's equal words stand for the right's), and those texts.
+fn word_marks(
+    left: &str,
+    right: &str,
+    ignore_whitespace: bool,
+    masks: &DiffMasks,
+) -> (LineMark, LineMark) {
+    let diff = compute_word_diff_masked(left, right, ignore_whitespace, masks);
+    if diff.truncated {
+        // The spans stop at the cut: the lines are shown from the originals, whole.
+        return (LineMark::TooLong, LineMark::TooLong);
+    }
+    let (mut l, mut r) = (String::new(), String::new());
+    let (mut lr, mut rr): (Vec<Range<usize>>, Vec<Range<usize>>) = (Vec::new(), Vec::new());
+    let grow = |text: &mut String, ranges: &mut Vec<Range<usize>>, piece: &str, marked: bool| {
+        let start = text.len();
+        text.push_str(piece);
+        if !marked {
+            return;
+        }
+        match ranges.last_mut() {
+            Some(last) if last.end == start => last.end = text.len(),
+            _ => ranges.push(start..text.len()),
+        }
+    };
+    for s in &diff.spans {
+        match s.op {
+            DiffOp::Equal => {
+                grow(&mut l, &mut lr, &s.text, false);
+                grow(&mut r, &mut rr, &s.text, false);
+            }
+            DiffOp::Removed => grow(&mut l, &mut lr, &s.text, true),
+            DiffOp::Added => grow(&mut r, &mut rr, &s.text, true),
+        }
+    }
+    (
+        LineMark::Words {
+            text: l,
+            ranges: lr,
+        },
+        LineMark::Words {
+            text: r,
+            ranges: rr,
+        },
+    )
+}
+
+/// The marks of a changed line pair (`left` removed, `right` added), or of a line with no partner
+/// on the other side: Lines marks each whole; Words marks the words that differ, and a line with
+/// no partner is all changed words.
+fn mark_pair(
+    mode: DiffMode,
+    left: Option<&str>,
+    right: Option<&str>,
+    ignore_whitespace: bool,
+    masks: &DiffMasks,
+) -> (LineMark, LineMark) {
+    let lone = |text: &str| match mode {
+        DiffMode::Words if !text.trim().is_empty() => LineMark::Words {
+            text: text.to_string(),
+            ranges: std::iter::once(0..text.len()).collect(),
+        },
+        _ => LineMark::Whole,
+    };
+    match (left, right) {
+        (Some(l), Some(r)) if mode == DiffMode::Words => word_marks(l, r, ignore_whitespace, masks),
+        (Some(l), Some(_)) => (lone(l), LineMark::Whole),
+        (Some(l), None) => (lone(l), LineMark::None),
+        (None, Some(r)) => (LineMark::None, lone(r)),
+        (None, None) => (LineMark::None, LineMark::None),
+    }
+}
+
+/// What marks each of the first [`MAX_RENDERED_DIFF_LINES`] lines of a line diff in order: a
+/// run of removed lines pairs with the run of added lines after it, the n-th with the n-th.
+pub fn line_marks(
+    mode: DiffMode,
+    lines: &[DiffLine],
+    ignore_whitespace: bool,
+    masks: &DiffMasks,
+) -> Vec<LineMark> {
+    let shown = lines.len().min(MAX_RENDERED_DIFF_LINES);
+    let mut marks = vec![LineMark::None; shown];
+    let mut at = 0;
+    while at < lines.len() {
+        if lines[at].op == DiffOp::Equal {
+            at += 1;
+            continue;
+        }
+        let end = lines[at..]
+            .iter()
+            .position(|l| l.op == DiffOp::Equal)
+            .map_or(lines.len(), |p| at + p);
+        let of = |op| (at..end).filter(move |&i| lines[i].op == op);
+        let (removed, added): (Vec<usize>, Vec<usize>) =
+            (of(DiffOp::Removed).collect(), of(DiffOp::Added).collect());
+        for n in 0..removed.len().max(added.len()) {
+            let (l, r) = (removed.get(n).copied(), added.get(n).copied());
+            if l.is_none_or(|i| i >= shown) && r.is_none_or(|i| i >= shown) {
+                continue;
+            }
+            let (lm, rm) = mark_pair(
+                mode,
+                l.map(|i| lines[i].text.as_str()),
+                r.map(|i| lines[i].text.as_str()),
+                ignore_whitespace,
+                masks,
+            );
+            if let Some(i) = l.filter(|&i| i < shown) {
+                marks[i] = lm;
+            }
+            if let Some(i) = r.filter(|&i| i < shown) {
+                marks[i] = rm;
+            }
+        }
+        at = end;
+    }
+    marks
+}
+
+/// What marks each side of the first [`MAX_RENDERED_DIFF_LINES`] rows of Side by side.
+pub fn row_marks(
+    mode: DiffMode,
+    rows: &[SideBySideRow],
+    ignore_whitespace: bool,
+    masks: &DiffMasks,
+) -> Vec<(LineMark, LineMark)> {
+    rows.iter()
+        .take(MAX_RENDERED_DIFF_LINES)
+        .map(|r| {
+            fn side<'a>(kind: &SideCellKind, text: &'a str) -> Option<&'a str> {
+                (*kind != SideCellKind::Equal && *kind != SideCellKind::Empty).then_some(text)
+            }
+            mark_pair(
+                mode,
+                side(&r.left_kind, &r.left_text),
+                side(&r.right_kind, &r.right_text),
+                ignore_whitespace,
+                masks,
+            )
+        })
+        .collect()
 }
 
 /// The index of the first `true` of each run in `changed`, below `limit`.
@@ -773,11 +963,14 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             split.initial_px(LIST_W).min(220.0, 320.0).max_first(560.0)
         }
         .bounds(0.05, 0.95);
-        let diff_w = split.layout().second.0;
+        let layout = split.layout();
         split
-            .build(cx, item_list(app, cx), diff_region(app, cx, diff_w), |s| {
-                &mut s.comparer.split
-            })
+            .build(
+                cx,
+                inputs_part(app, cx, layout.first.0),
+                diff_region(app, cx, layout.second.0),
+                |s| &mut s.comparer.split,
+            )
             .w_full()
             .grow(1.0)
             .h(0.0)
@@ -787,6 +980,15 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .key("comparer-pane")
         .w_full()
         .h_full()
+        .shortcuts(
+            Shortcuts::new()
+                .bind("f3", "comparer-next-change", |s: &mut App, a| {
+                    go_hunk(s, a, true);
+                })
+                .bind("shift+f3", "comparer-previous-change", |s: &mut App, a| {
+                    go_hunk(s, a, false);
+                }),
+        )
         .child(toolbar(app, width, size, cx))
         .child(body)
 }
@@ -844,53 +1046,9 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
         .build(cx)
         .tooltip("Remove item");
 
-    let side = c.layout == LineLayout::SideBySide;
     let mut bar = ui::toolbar("comparer-toolbar", width);
-    // Bytes has its own hex layout; the choice is for the text modes.
+    // Bytes has its own hex layout; the masks are for the text modes.
     if c.mode != DiffMode::Bytes {
-        let none = c.hunks.is_empty();
-        let nav = |key: &str, label: &str, icon: Builtin, forward: bool| {
-            ui::icon_button(cx, key, label, icon)
-                .disabled(none)
-                .on_press(move |s: &mut App, act| go_hunk(s, act, forward))
-                .build(cx)
-                .tooltip(label)
-        };
-        bar = bar
-            .start(
-                Item::new(
-                    nav(
-                        "comparer-prev-diff",
-                        "Previous difference",
-                        Builtin::ArrowUp,
-                        false,
-                    ),
-                    tk.control_h,
-                )
-                .fold(
-                    1,
-                    MenuOption::new("Previous difference")
-                        .disabled(none)
-                        .on_press(|s: &mut App, act| go_hunk(s, act, false)),
-                ),
-            )
-            .start(
-                Item::new(
-                    nav(
-                        "comparer-next-diff",
-                        "Next difference",
-                        Builtin::ArrowDown,
-                        true,
-                    ),
-                    tk.control_h,
-                )
-                .fold(
-                    1,
-                    MenuOption::new("Next difference")
-                        .disabled(none)
-                        .on_press(|s: &mut App, act| go_hunk(s, act, true)),
-                ),
-            );
         let masks_open = c.open == Some(Open::Masks);
         bar = bar.filter(
             cx,
@@ -911,21 +1069,6 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
             ),
         )
         .end(Item::new(remove_btn, tk.control_h))
-        .more(
-            MenuOption::new("Side by side")
-                .checked(side)
-                .disabled(c.mode == DiffMode::Bytes)
-                .on_press(move |s: &mut App, _| {
-                    set_layout(
-                        s,
-                        if side {
-                            LineLayout::Unified
-                        } else {
-                            LineLayout::SideBySide
-                        },
-                    );
-                }),
-        )
         .more(
             MenuOption::new("Ignore whitespace")
                 .checked(c.ignore_whitespace)
@@ -1102,113 +1245,71 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
         .build(cx)
 }
 
-/// The items, one row each: its A and B marks, length, source and first line.
-fn item_list(app: &App, cx: &Cx) -> El<App> {
+/// The inputs part: the items, one row each with its A and B marks, length, source and first
+/// line. Pick which is A and which is B; the result part compares them.
+fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let ink = grid::Ink::of(t);
     let c = &app.comparer;
     // The first mark column holds the region's inset before its glyph.
-    let a_w = ink.inset + MARK_W + ink.pad;
-    let b_w = MARK_W + 2.0 * ink.pad;
-    let len_w = 64.0;
-    let src_w = 96.0;
+    let cols = [
+        grid::Col::text("A", ink.inset + MARK_W + ink.pad),
+        grid::Col::text("B", MARK_W + 2.0 * ink.pad),
+        grid::Col::num("Length", 64.0).drops(2),
+        grid::Col::text("Source", 96.0).drops(1),
+        grid::Col::fill("Data", 96.0),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit((width - 2.0 * tk.inset).max(0.0));
 
-    let head = row()
-        .role(Role::Row)
-        .w_full()
-        .h(ink.row_h)
-        .align(Align::Center)
-        .child(grid::header_cell(&ink, 0, a_w, "A", false))
-        .child(grid::header_cell(&ink, 1, b_w, "B", false))
-        .child(grid::header_cell(&ink, 2, len_w, "Length", true))
-        .child(grid::header_cell(&ink, 3, src_w, "Source", false))
-        .child(
-            grid::header_cell(&ink, 4, 0.0, "Data", false)
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(
-            el().absolute()
-                .left(0.0)
-                .right(0.0)
-                .bottom(0.0)
-                .h(1.0)
-                .fill(ink.line),
-        );
-
-    let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
-        cx,
-        "comparer-items-scroll",
-        ui::Surface::Island,
-    );
+    let mut rows = Vec::with_capacity(c.items.len() + 1);
     for (n, item) in c.items.iter().enumerate() {
         let id = item.id;
-        let is_a = c.a == Some(id);
-        let is_b = c.b == Some(id);
-        let mark = |b: bool, on: bool, d: usize, w: f32| {
+        let mark = |b: bool, on: bool| {
             let letter = if b { "B" } else { "A" };
             let name = format!("Use item {} as {letter}", n + 1);
-            let toggle = row()
-                .key(format!(
-                    "comparer-item-{id}-{}",
-                    letter.to_ascii_lowercase()
-                ))
-                .role(Role::Button)
-                .label(name.clone())
-                .selected(on)
-                .w(MARK_W)
-                .h(tk.control_h)
-                .align(Align::Center)
-                .cursor(Cursor::Pointer)
-                .tooltip(name)
-                .on_press(move |s: &mut App| s.comparer.mark(id, b))
-                .child(
-                    grid::data(&ink, if on { letter } else { "" }, t.colors.accent)
-                        .a11y_hidden(true),
-                );
-            grid::cell(&ink, d, w, Some(toggle))
+            Some(
+                row()
+                    .key(format!(
+                        "comparer-item-{id}-{}",
+                        letter.to_ascii_lowercase()
+                    ))
+                    .role(Role::Button)
+                    .label(name.clone())
+                    .selected(on)
+                    .w(MARK_W)
+                    .h(tk.control_h)
+                    .align(Align::Center)
+                    .cursor(Cursor::Pointer)
+                    .tooltip(name)
+                    .on_press(move |s: &mut App| s.comparer.mark(id, b))
+                    .child(
+                        grid::data(&ink, if on { letter } else { "" }, t.colors.accent)
+                            .a11y_hidden(true),
+                    ),
+            )
         };
         let line = first_line(&item.text);
-        let cells = vec![
-            mark(false, is_a, 0, a_w),
-            mark(true, is_b, 1, b_w),
-            grid::cell(
-                &ink,
-                2,
-                len_w,
-                Some(
-                    grid::data(&ink, item.text.len().to_string(), ink.muted)
-                        .text_align(weft::TextAlign::End),
-                ),
+        let cells = [
+            mark(false, c.a == Some(id)),
+            mark(true, c.b == Some(id)),
+            Some(
+                grid::data(&ink, item.text.len().to_string(), ink.muted)
+                    .text_align(weft::TextAlign::End),
             ),
-            grid::cell(
-                &ink,
-                3,
-                src_w,
-                Some(grid::data(&ink, item.source.clone(), ink.muted).tooltip(item.source.clone())),
-            ),
-            grid::cell(
-                &ink,
-                4,
-                0.0,
-                Some(grid::data(&ink, line, ink.body).tooltip(line)),
-            )
-            .w(0.0)
-            .grow(1.0)
-            .min_w(0.0),
+            Some(grid::data(&ink, item.source.clone(), ink.muted).tooltip(item.source.clone())),
+            Some(grid::data(&ink, line, ink.body).tooltip(line)),
         ];
-
-        rows = rows.child(
-            grid::row_of(&ink, c.selected == Some(id), None, 0.0, cells)
+        rows.push(
+            table
+                .row(c.selected == Some(id), cells)
                 .key(format!("comparer-item-{id}"))
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut App| s.comparer.selected = Some(id)),
         );
     }
     if c.loading_exchange {
-        rows = rows.child(
+        rows.push(
             row()
                 .key("comparer-items-loading")
                 .w_full()
@@ -1219,38 +1320,153 @@ fn item_list(app: &App, cx: &Cx) -> El<App> {
         );
     }
 
-    col()
-        .key("comparer-items")
-        .w_full()
-        .h_full()
-        .child(head)
-        .child(rows)
+    ui::part("comparer-inputs")
+        .bar(ui::part::title_strip(
+            t,
+            "comparer-inputs-strip",
+            Some("Items"),
+            Some(&ui::count_label(c.items.len(), "item", "items")),
+            None,
+            [],
+        ))
+        .well(table.list(cx, "comparer-items", "comparer-items-scroll", rows, None))
+        .build(t)
 }
 
+/// What the result's strip counts: the runs of differences (Bytes: the changed byte ranges), and
+/// which one the next/previous buttons are at.
+fn changes_words(c: &State, computed: &ComputedDiff) -> String {
+    if let ComputedDiff::Bytes(d) = computed {
+        let runs = d.ranges.iter().filter(|r| r.op != DiffOp::Equal).count();
+        return if runs == 0 {
+            "No changes".to_string()
+        } else {
+            ui::count_label(runs, "change", "changes")
+        };
+    }
+    match (c.hunks.len(), c.hunk) {
+        (0, _) => "No changes".to_string(),
+        (n, Some(at)) => format!("Change {} of {n}", at + 1),
+        (n, None) => ui::count_label(n, "change", "changes"),
+    }
+}
+
+/// The strip's note when Words mode showed lines whole because they are too long to diff by word.
+fn too_long_note(c: &State) -> Option<(String, Tone)> {
+    let n = c
+        .line_marks
+        .iter()
+        .filter(|m| **m == LineMark::TooLong)
+        .count();
+    (n > 0).then(|| {
+        (
+            format!(
+                "{} too long for word marks; shown as whole lines",
+                ui::count_label(n, "line", "lines")
+            ),
+            Tone::Warning,
+        )
+    })
+}
+
+/// The result part: the changes between A and B, in the chosen mode and layout.
 fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let c = &app.comparer;
 
     let (Some(a), Some(b), Some(computed)) = (c.item(c.a), c.item(c.b), c.computed.as_ref()) else {
-        return ui::empty_state(
-            cx,
-            "comparer-pick",
-            "Pick two items",
-            Some("Mark one item A and another B in the list to compare them."),
-            None,
-        );
+        return ui::part("comparer-result")
+            .title("Result")
+            .body([ui::empty_state(
+                cx,
+                "comparer-pick",
+                "Pick two items",
+                Some("Mark one item A and another B in the list to compare them."),
+                None,
+            )])
+            .build(t);
     };
 
     let summary = summarize_diff(computed);
     let index_of = |id: u64| c.items.iter().position(|i| i.id == id).map_or(0, |p| p + 1);
-    let legend_part = |sign: &str, color: weft::Color, words: String| {
+    let text_mode = c.mode != DiffMode::Bytes;
+    let side_by_side = text_mode && c.layout == LineLayout::SideBySide;
+
+    let mut actions = Vec::new();
+    {
+        let none = text_mode && c.hunks.is_empty();
+        let step = |key: &str, label: &str, tip: &str, icon: Builtin, forward: bool| {
+            ui::icon_button(cx, key, label, icon)
+                .disabled(none || !text_mode)
+                .on_press(move |s: &mut App, act| go_hunk(s, act, forward))
+                .build(cx)
+                .tooltip(if text_mode {
+                    tip
+                } else {
+                    "Stepping through changes needs Words or Lines mode; Bytes lists every changed offset"
+                })
+        };
+        actions.push(step(
+            "comparer-prev-diff",
+            "Previous change",
+            "Previous change (Shift+F3)",
+            Builtin::ArrowUp,
+            false,
+        ));
+        actions.push(step(
+            "comparer-next-diff",
+            "Next change",
+            "Next change (F3)",
+            Builtin::ArrowDown,
+            true,
+        ));
+        if text_mode {
+            actions.push(
+                ui::segmented("comparer-layout", "Layout", LAYOUTS)
+                    .selected(Some(usize::from(c.layout == LineLayout::Unified)))
+                    .on_select(|s: &mut App, _, i| {
+                        set_layout(
+                            s,
+                            if i == 0 {
+                                LineLayout::SideBySide
+                            } else {
+                                LineLayout::Unified
+                            },
+                        );
+                    })
+                    .build(cx),
+            );
+        }
+    }
+    let strip = ui::part::title_strip(
+        t,
+        "comparer-result-strip",
+        Some("Result"),
+        Some(&changes_words(c, computed)),
+        too_long_note(c),
+        actions,
+    );
+
+    let legend_part = |sign: &str, color: Color, words: String| {
         row()
             .gap(space::XS)
             .align(Align::Center)
             .shrink(0.0)
             .child(ui::text::data(t, sign).color(color))
             .child(ui::text::label(t, words))
+    };
+    let intro = if side_by_side {
+        el().grow(1.0)
+    } else {
+        let words = format!("A is item {}, B is item {}", index_of(a.id), index_of(b.id));
+        ui::text::label(t, words.clone())
+            .tooltip(words)
+            .color(t.colors.text_muted)
+            .max_lines(1)
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
     };
     let legend = row()
         .key("comparer-legend")
@@ -1260,17 +1476,7 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .pad_xy(tk.inset, 0.0)
         .gap(tk.block)
         .align(Align::Center)
-        .child(
-            ui::text::label(
-                t,
-                format!("A is item {}, B is item {}", index_of(a.id), index_of(b.id)),
-            )
-            .color(t.colors.text_muted)
-            .max_lines(1)
-            .w(0.0)
-            .grow(1.0)
-            .min_w(0.0),
-        )
+        .child(intro)
         .child(legend_part(
             "-",
             t.colors.danger,
@@ -1306,7 +1512,8 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     let mut out = col()
         .key("comparer-diff-area")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .h(0.0)
         .child(legend);
 
     if summary.coarse || summary.truncated {
@@ -1329,32 +1536,92 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         );
     }
 
+    if side_by_side {
+        // The two sides under one head, in one scroll: they move together.
+        let side = |letter: &str, id: u64, source: &str| {
+            row().w(0.0).grow(1.0).min_w(0.0).pad_start(tk.inset).child(
+                ui::text::label(t, format!("{letter}, item {}, {source}", index_of(id)))
+                    .color(t.colors.text_muted)
+                    .max_lines(1),
+            )
+        };
+        out = out.child(
+            row()
+                .key("comparer-sides")
+                .w_full()
+                .shrink(0.0)
+                .h(grid::Ink::of(t).row_h)
+                .align(Align::Center)
+                .child(side("A", a.id, &a.source))
+                .child(ui::vdivider(t))
+                .child(side("B", b.id, &b.source)),
+        );
+    }
+
     let body = match computed {
         ComputedDiff::Bytes(diff) => {
             byte_rows(diff, a.text.as_bytes(), b.text.as_bytes(), width, cx)
         }
         _ => match c.layout {
-            LineLayout::Unified => unified_rows(&c.lines, c.mode == DiffMode::Words, cx),
-            LineLayout::SideBySide => line_rows(
-                &c.rows,
-                c.mode == DiffMode::Words,
-                c.ignore_whitespace,
-                &c.masks,
-                cx,
-            ),
+            LineLayout::Unified => unified_rows(&c.lines, &c.line_marks, cx),
+            LineLayout::SideBySide => line_rows(&c.rows, &c.row_marks, cx),
         },
     };
-    out.child(body)
+    ui::part("comparer-result")
+        .bar(strip)
+        .well(out.child(body))
+        .build(t)
+}
+
+/// The fill that tints a changed line whole (Lines) and the one behind a changed word (Words).
+fn tints(t: &weft::Theme, removed: bool) -> (Color, Color) {
+    let base = if removed {
+        t.colors.danger
+    } else {
+        t.colors.success
+    };
+    (base.with_alpha(0.14), base.with_alpha(0.28))
+}
+
+/// A line's words, the marked ones (Words) behind a tint. A line with no marks, or marked whole,
+/// is plain words: its row carries the tint.
+fn marked_line(cx: &Cx, text: &str, mark: &LineMark, word_tint: Color) -> El<App> {
+    let LineMark::Words {
+        text: shown,
+        ranges,
+    } = mark
+    else {
+        return mono_words(cx, text.to_string());
+    };
+    let t = cx.theme();
+    let size = ui::text::data_size(t);
+    let piece = |s: &str, marked: bool| {
+        let sp = span(s.to_string())
+            .mono()
+            .size(size)
+            .color(t.colors.text_body);
+        if marked { sp.background(word_tint) } else { sp }
+    };
+    let mut spans: Vec<Span> = Vec::new();
+    let mut at = 0;
+    for r in ranges {
+        if at < r.start {
+            spans.push(piece(&shown[at..r.start], false));
+        }
+        spans.push(piece(&shown[r.clone()], true));
+        at = r.end;
+    }
+    if at < shown.len() {
+        spans.push(piece(&shown[at..], false));
+    }
+    rich(spans).wrap(true).break_words(true).selectable()
 }
 
 /// Text modes, Unified: the line diff in order, each line with its A and B numbers and a
 /// +/- gutter.
-fn unified_rows(lines: &[DiffLine], words: bool, cx: &Cx) -> El<App> {
+fn unified_rows(lines: &[DiffLine], marks: &[LineMark], cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let alpha = if words { 0.08 } else { 0.14 };
-    let rem_bg = t.colors.danger.with_alpha(alpha);
-    let add_bg = t.colors.success.with_alpha(alpha);
 
     let mut list = col()
         .key("comparer-diff")
@@ -1362,7 +1629,6 @@ fn unified_rows(lines: &[DiffLine], words: bool, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "comparer-diff-scroll", ui::Surface::Well)
-        .fill(ui::color::well(t))
         .pad_xy(0.0, space::SM);
 
     let number = |n: Option<usize>| {
@@ -1374,11 +1640,13 @@ fn unified_rows(lines: &[DiffLine], words: bool, cx: &Cx) -> El<App> {
     };
     let shown = lines.len().min(MAX_RENDERED_DIFF_LINES);
     for (idx, ln) in lines.iter().take(shown).enumerate() {
-        let (sign, color, fill) = match ln.op {
-            DiffOp::Removed => ("-", t.colors.danger, Some(rem_bg)),
-            DiffOp::Added => ("+", t.colors.success, Some(add_bg)),
-            DiffOp::Equal => (" ", t.colors.text_muted, None),
+        let (sign, color, removed) = match ln.op {
+            DiffOp::Removed => ("-", t.colors.danger, true),
+            DiffOp::Added => ("+", t.colors.success, false),
+            DiffOp::Equal => (" ", t.colors.text_muted, false),
         };
+        let (line_tint, word_tint) = tints(t, removed);
+        let mark = marks.get(idx).unwrap_or(&LineMark::None);
         let mut r = row()
             .key(format!("comparer-u-line-{idx}"))
             .w_full()
@@ -1394,9 +1662,9 @@ fn unified_rows(lines: &[DiffLine], words: bool, cx: &Cx) -> El<App> {
             )
             .child(number(ln.left_line))
             .child(number(ln.right_line))
-            .child(mono_words(cx, ln.text.clone()).w(0.0).grow(1.0));
-        if let Some(fill) = fill {
-            r = r.fill(fill);
+            .child(marked_line(cx, &ln.text, mark, word_tint).w(0.0).grow(1.0));
+        if mark.is_whole() {
+            r = r.fill(line_tint);
         }
         list = list.child(r);
     }
@@ -1464,62 +1732,13 @@ fn mono_words(cx: &Cx, words: String) -> El<App> {
         .selectable()
 }
 
-/// The two lines' words, the ones that differ marked (Words mode on a changed pair).
-fn word_spans(
-    cx: &Cx,
-    left: &str,
-    right: &str,
-    ignore_ws: bool,
-    masks: &DiffMasks,
-) -> (Vec<Span>, Vec<Span>) {
-    let t = cx.theme();
-    let size = ui::text::data_size(t);
-    let diff = compute_word_diff_masked(left, right, ignore_ws, masks);
-    let side = |skip: DiffOp, mark: DiffOp, tint: weft::Color| -> Vec<Span> {
-        diff.spans
-            .iter()
-            .filter(|s| s.op != skip)
-            .map(|s| {
-                let sp = span(s.text.clone())
-                    .mono()
-                    .size(size)
-                    .color(t.colors.text_body);
-                if s.op == mark {
-                    sp.background(tint)
-                } else {
-                    sp
-                }
-            })
-            .collect()
-    };
-    (
-        side(
-            DiffOp::Added,
-            DiffOp::Removed,
-            t.colors.danger.with_alpha(0.28),
-        ),
-        side(
-            DiffOp::Removed,
-            DiffOp::Added,
-            t.colors.success.with_alpha(0.28),
-        ),
-    )
-}
-
 /// Text modes: one row per line pair, A left and B right, in one scroll so both sides move
 /// together.
-fn line_rows(
-    rows: &[SideBySideRow],
-    words: bool,
-    ignore_ws: bool,
-    masks: &DiffMasks,
-    cx: &Cx,
-) -> El<App> {
+fn line_rows(rows: &[SideBySideRow], marks: &[(LineMark, LineMark)], cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let alpha = if words { 0.08 } else { 0.14 };
-    let rem_bg = t.colors.danger.with_alpha(alpha);
-    let add_bg = t.colors.success.with_alpha(alpha);
+    let (rem_tint, rem_word) = tints(t, true);
+    let (add_tint, add_word) = tints(t, false);
 
     let mut list = col()
         .key("comparer-diff")
@@ -1527,31 +1746,21 @@ fn line_rows(
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "comparer-diff-scroll", ui::Surface::Well)
-        .fill(ui::color::well(t))
         .pad_xy(0.0, space::SM);
 
     let shown = rows.len().min(MAX_RENDERED_DIFF_LINES);
+    let none = (LineMark::None, LineMark::None);
     for (idx, r) in rows.iter().take(shown).enumerate() {
-        let paired = r.left_kind == SideCellKind::Removed && r.right_kind == SideCellKind::Added;
-        let (left_words, right_words) = if words && paired {
-            let (l, rr) = word_spans(cx, &r.left_text, &r.right_text, ignore_ws, masks);
-            (
-                rich(l).wrap(true).break_words(true).selectable(),
-                rich(rr).wrap(true).break_words(true).selectable(),
-            )
+        let (left, right) = marks.get(idx).unwrap_or(&none);
+        let l_sign = if r.left_kind == SideCellKind::Removed {
+            "-"
         } else {
-            (
-                mono_words(cx, r.left_text.clone()),
-                mono_words(cx, r.right_text.clone()),
-            )
+            " "
         };
-        let (l_sign, l_fill) = match r.left_kind {
-            SideCellKind::Removed => ("-", Some(rem_bg)),
-            _ => (" ", None),
-        };
-        let (r_sign, r_fill) = match r.right_kind {
-            SideCellKind::Added => ("+", Some(add_bg)),
-            _ => (" ", None),
+        let r_sign = if r.right_kind == SideCellKind::Added {
+            "+"
+        } else {
+            " "
         };
         list = list.child(
             row()
@@ -1563,8 +1772,8 @@ fn line_rows(
                     l_sign,
                     t.colors.danger,
                     r.left_line,
-                    left_words,
-                    l_fill,
+                    marked_line(cx, &r.left_text, left, rem_word),
+                    left.is_whole().then_some(rem_tint),
                 ))
                 .child(ui::vdivider(t))
                 .child(side_cell(
@@ -1572,8 +1781,8 @@ fn line_rows(
                     r_sign,
                     t.colors.success,
                     r.right_line,
-                    right_words,
-                    r_fill,
+                    marked_line(cx, &r.right_text, right, add_word),
+                    right.is_whole().then_some(add_tint),
                 )),
         );
     }
@@ -1607,7 +1816,6 @@ fn byte_rows(diff: &ByteDiffResult, left: &[u8], right: &[u8], width: f32, cx: &
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "comparer-diff-scroll", ui::Surface::Well)
-        .fill(ui::color::well(t))
         .pad_xy(0.0, space::SM);
 
     if left.len() > MAX_HEX_VIEW_BYTES || right.len() > MAX_HEX_VIEW_BYTES {
@@ -1897,9 +2105,9 @@ mod tests {
     }
 
     #[test]
-    fn unified_is_the_default_layout_and_keeps_the_line_diff_in_order() {
+    fn side_by_side_is_the_default_layout_and_the_line_diff_keeps_its_order() {
         let mut c = State::default();
-        assert_eq!(c.layout, LineLayout::Unified);
+        assert_eq!(c.layout, LineLayout::SideBySide);
         c.clear();
         c.add("x", "same\nold\n".to_string());
         c.add("y", "same\nnew\n".to_string());
@@ -1939,5 +2147,184 @@ mod tests {
         assert_eq!(rows[2].left_kind, SideCellKind::Empty);
         assert_eq!(rows[2].right_kind, SideCellKind::Added);
         assert_eq!(rows[3].left_kind, SideCellKind::Equal);
+    }
+
+    fn diff_window(mode: DiffMode, layout: LineLayout) -> (tempfile::TempDir, weft::Runtime<App>) {
+        diff_window_of(
+            mode,
+            layout,
+            "same line\nalpha beta gamma\nlast",
+            "same line\nalpha BETA gamma\nlast",
+        )
+    }
+
+    fn diff_window_of(
+        mode: DiffMode,
+        layout: LineLayout,
+        a: &str,
+        b: &str,
+    ) -> (tempfile::TempDir, weft::Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut app = App::new(&dir, true);
+        app.comparer.clear();
+        app.comparer.mode = mode;
+        app.comparer.layout = layout;
+        app.comparer.add("A", a.into());
+        app.comparer.add("B", b.into());
+        let mut rt = weft::Runtime::new(
+            app,
+            |app: &App, cx: &Cx| diff_region(app, cx, 900.0),
+            (900.0, 600.0),
+            1.0,
+            false,
+        );
+        rt.set_fonts(crate::ui::fonts());
+        rt.advance(0.1);
+        (temp, rt)
+    }
+
+    /// The widths of the red and green tints the frame draws: a row's fill is as wide as its
+    /// side, a marked word's as wide as the word.
+    fn tint_widths(rt: &mut weft::Runtime<App>) -> Vec<f32> {
+        let number = |s: &str, name: &str| -> f32 {
+            let at = s.find(name).expect(name) + name.len();
+            s[at..]
+                .split([',', ' ', '}', ')'])
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        rt.frame()
+            .cmds
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .filter(|s| s.starts_with("Rect {"))
+            .filter_map(|s| {
+                let (r, g, a) = (number(&s, " r: "), number(&s, " g: "), number(&s, " a: "));
+                let tinted = ((a - 0.14).abs() < 0.005 || (a - 0.28).abs() < 0.005)
+                    && ((r > g + 0.3) || (g > r + 0.3));
+                (tinted && number(&s, " w: ") > 1.5).then(|| number(&s, " w: "))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_changed_word_marks_only_that_word_in_words_and_the_whole_line_in_lines() {
+        let (left, right) = ("alpha beta gamma", "alpha BETA gamma");
+        let (l, r) = mark_pair(DiffMode::Words, Some(left), Some(right), false, &no_masks());
+        let word = |mark: &LineMark| -> Vec<String> {
+            match mark {
+                LineMark::Words { text, ranges } => {
+                    ranges.iter().map(|r| text[r.clone()].to_string()).collect()
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(word(&l), ["beta"]);
+        assert_eq!(word(&r), ["BETA"]);
+        assert!(
+            matches!(&l, LineMark::Words { ranges, .. } if ranges.len() == 1 && ranges[0] == (6..10))
+        );
+
+        let (l, r) = mark_pair(DiffMode::Lines, Some(left), Some(right), false, &no_masks());
+        assert_eq!((l, r), (LineMark::Whole, LineMark::Whole));
+    }
+
+    #[test]
+    fn words_draw_a_tint_behind_the_changed_word_only_and_lines_tint_the_whole_line() {
+        for layout in [LineLayout::Unified, LineLayout::SideBySide] {
+            let (_dir, mut rt) = diff_window(DiffMode::Words, layout);
+            let widths = tint_widths(&mut rt);
+            assert_eq!(
+                widths.len(),
+                2,
+                "{layout:?} words: one word a side {widths:?}"
+            );
+            assert!(
+                widths.iter().all(|w| *w < 60.0),
+                "{layout:?} words: a tint the width of the word, not of the line: {widths:?}"
+            );
+
+            let (_dir, mut rt) = diff_window(DiffMode::Lines, layout);
+            let widths = tint_widths(&mut rt);
+            assert_eq!(
+                widths.len(),
+                2,
+                "{layout:?} lines: one line a side {widths:?}"
+            );
+            assert!(
+                widths.iter().all(|w| *w > 300.0),
+                "{layout:?} lines: the line's whole width: {widths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_with_no_partner_is_all_changed_words_in_words_and_whole_in_lines() {
+        let diff = compute_text_diff("a\nb", "a\nx y\nz", false);
+        let rows = build_side_by_side_rows(&diff.lines);
+        let marks = row_marks(DiffMode::Words, &rows, false, &no_masks());
+        assert_eq!(marks[0], (LineMark::None, LineMark::None));
+        // The unpaired added line "z": every word of it.
+        assert!(
+            matches!(&marks[2].1, LineMark::Words { text, ranges } if text == "z" && ranges.len() == 1 && ranges[0] == (0..1))
+        );
+        assert_eq!(marks[2].0, LineMark::None);
+        let marks = line_marks(DiffMode::Lines, &diff.lines, false, &no_masks());
+        assert_eq!(marks[0], LineMark::None);
+        assert!(marks[1..].iter().all(|m| *m == LineMark::Whole));
+    }
+
+    #[test]
+    fn a_line_too_long_for_the_word_diff_is_shown_whole_with_a_note() {
+        let long = |tail: &str| format!("{}{tail}", "ab ".repeat(40_000));
+        let (left, right) = (long("one"), long("two"));
+        assert_eq!(left.len(), 120_003);
+        let (l, r) = mark_pair(
+            DiffMode::Words,
+            Some(&left),
+            Some(&right),
+            false,
+            &DiffMasks::default(),
+        );
+        assert_eq!((l, r), (LineMark::TooLong, LineMark::TooLong));
+
+        for layout in [LineLayout::Unified, LineLayout::SideBySide] {
+            let (_t, mut rt) = diff_window_of(DiffMode::Words, layout, &left, &right);
+            let c = &rt.state().comparer;
+            assert_eq!(c.mode, DiffMode::Words);
+            let note = too_long_note(c).unwrap();
+            assert_eq!(
+                note.0,
+                "2 lines too long for word marks; shown as whole lines"
+            );
+            // Both lines are tinted whole, not cut to the words the diff reached.
+            let widths = tint_widths(&mut rt);
+            assert_eq!(widths.len(), 2, "{layout:?} {widths:?}");
+            assert!(widths.iter().all(|w| *w > 300.0), "{layout:?} {widths:?}");
+        }
+    }
+
+    #[test]
+    fn the_strip_counts_the_changes_and_steps_through_them() {
+        let mut c = State::default();
+        c.clear();
+        c.add("A", "a\nb\nc\nd\ne".into());
+        c.add("B", "a\nB\nc\nD\ne".into());
+        let computed = c.computed.clone().unwrap();
+        assert_eq!(changes_words(&c, &computed), "2 changes");
+        c.hunk = step_hunk(c.hunks.len(), c.hunk, true);
+        assert_eq!(changes_words(&c, &computed), "Change 1 of 2");
+        c.hunk = step_hunk(c.hunks.len(), c.hunk, false);
+        assert_eq!(changes_words(&c, &computed), "Change 2 of 2");
+        c.clear();
+        c.add("A", "same".into());
+        c.add("B", "same".into());
+        let computed = c.computed.clone().unwrap();
+        assert_eq!(changes_words(&c, &computed), "No changes");
     }
 }

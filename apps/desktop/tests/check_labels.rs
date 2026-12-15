@@ -10,6 +10,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/fill.rs"]
+mod fill;
 mod net;
 
 use std::path::Path;
@@ -59,6 +61,7 @@ fn pages(id: &str) -> Vec<String> {
     let steps = std::fs::read_to_string(file)
         .unwrap_or_default()
         .replace("{echo}", &ECHO.to_string())
+        .replace("{jwt}", &fill::lab_jwt())
         .replace("{free1}", &net::free_port().to_string())
         .replace("{free2}", &net::free_port().to_string())
         .replace(

@@ -196,6 +196,18 @@ impl Bench {
         self.settle();
     }
 
+    /// The Logger: Dashboard's sub-tab.
+    fn open_logger(&mut self) {
+        self.open(Pane::Dashboard);
+        self.rt
+            .update(|app, _| crate::panes::dashboard::show_logger(app));
+        self.settle();
+        // A window focuses its pane on the press that starts a drag, before the press itself;
+        // the first press here would instead make the pane focused and drop the grid's focus.
+        assert!(self.rt.focus("dashboard-logger-grid"));
+        self.settle();
+    }
+
     fn press(&mut self, key: &str) {
         assert!(self.rt.press_key(key), "{key} is not on screen");
         self.settle();
@@ -344,8 +356,8 @@ fn history_scrolls_without_running_the_view() {
 #[test]
 fn logger_scrolls_without_running_the_view() {
     let mut b = bench(10_000, 0);
-    b.open(Pane::Logger);
-    let run = b.scroll("logger-grid-scroll", STEP, FRAMES);
+    b.open_logger();
+    let run = b.scroll("dashboard-logger-grid", STEP, FRAMES);
     assert_cheap("logger", &run);
 }
 
@@ -486,30 +498,57 @@ fn the_keys_of_history_keep_the_chosen_row_in_sight_under_the_header() {
     );
 }
 
+/// The Logger is History's grid under Dashboard: the keys keep its chosen row in sight under
+/// the header, a page moves by the rows the view shows, and End reaches the last row.
 #[test]
-fn the_keys_of_the_logger_page_and_reach_the_ends() {
+fn the_keys_of_the_logger_keep_the_chosen_row_in_sight_under_the_header() {
     let mut b = bench(2_000, 0);
-    b.open(Pane::Logger);
-    let first = b.rt.state().logger.rows[0].record.id;
+    b.open_logger();
+    // The Logger opens with its first row chosen; a press on the chosen row moves no focus.
+    let second = b.rt.state().logger.rows[1].data.record.id;
+    b.press(&format!("dashboard-logger-grid:r{second}"));
+    let grid = b.rt.rect_of("dashboard-logger-grid").unwrap();
+    let head = 32.0;
+    let chosen = |b: &Bench| {
+        format!(
+            "dashboard-logger-grid:r{}",
+            b.rt.state().logger.selected().expect("a row is chosen")
+        )
+    };
+    for name in [
+        "PageDown",
+        "PageDown",
+        "PageDown",
+        "ArrowDown",
+        "PageUp",
+        "ArrowUp",
+        "ArrowUp",
+    ] {
+        key(&mut b, name);
+        let (top, bottom) = chosen_row(&mut b, "dashboard-logger-grid", chosen);
+        assert!(
+            top >= head - 0.5 && bottom <= grid.h + 0.5,
+            "{name}: the chosen row is at {top}..{bottom} of a grid {} high with a {head} px header",
+            grid.h
+        );
+    }
+    let before = b.rt.state().logger.selected().unwrap();
+    key(&mut b, "PageDown");
+    let after = b.rt.state().logger.selected().unwrap();
+    let rows = (grid.h / 28.0) as i64 - 3;
     assert!(
-        b.rt.press_key(&format!("logger-r-{first}")),
-        "the first row is on screen"
+        before - after >= rows,
+        "a page moved {} rows",
+        before - after
     );
-    b.settle();
-    let offset = |b: &mut Bench| b.rt.scroll_state("logger-grid-scroll").unwrap().offset.y;
-    assert_eq!(offset(&mut b), 0.0);
-    key(&mut b, "PageDown");
-    key(&mut b, "PageDown");
-    let paged = offset(&mut b);
-    assert!(paged > 0.0, "two pages down moved the view");
-    key(&mut b, "PageUp");
-    key(&mut b, "PageUp");
-    assert_eq!(offset(&mut b), 0.0, "two pages up are back at the top");
+    let last = b.rt.state().logger.rows.last().unwrap().data.record.id;
     key(&mut b, "End");
-    let state = b.rt.scroll_state("logger-grid-scroll").unwrap();
-    assert!(state.offset.y > paged, "End goes past the pages");
-    key(&mut b, "Home");
-    assert_eq!(offset(&mut b), 0.0, "Home shows the first row");
+    assert_eq!(b.rt.state().logger.selected(), Some(last));
+    let (top, bottom) = chosen_row(&mut b, "dashboard-logger-grid", chosen);
+    assert!(
+        top >= head - 0.5 && bottom <= grid.h + 0.5,
+        "End shows the last row"
+    );
 }
 
 // ---- Everyday interactions, every pane -----------------------------------------------------
@@ -750,12 +789,17 @@ fn capture(app: &mut App, act: &mut weft::Act, i: usize) {
 
 /// 60 frames of the proxy recording 200 exchanges a second (3 or 4 a frame), `pane` on screen
 /// and `loaded` panes opened before it, as a person leaves them.
-fn live_traffic(pane: Pane, loaded: &[Pane]) -> Cell {
+/// `logger`: the Logger sub-tab of Dashboard, which `pane` then is.
+fn live_traffic(pane: Pane, logger: bool, loaded: &[Pane]) -> Cell {
     let mut b = bench(10_000, 0);
     for p in loaded {
         b.open(*p);
     }
-    b.open(pane);
+    if logger {
+        b.open_logger();
+    } else {
+        b.open(pane);
+    }
     let mut next = 0;
     let run = b.measure(FRAMES, |b, f| {
         let n = if f % 3 == 2 { 4 } else { 3 };
@@ -770,7 +814,7 @@ fn live_traffic(pane: Pane, loaded: &[Pane]) -> Cell {
         });
     });
     Cell {
-        pane: pane.id(),
+        pane: if logger { "logger" } else { pane.id() },
         what: if loaded.is_empty() {
             "live"
         } else {
@@ -939,7 +983,7 @@ fn repeater_editor(size: usize) -> Vec<Cell> {
     let mut cells = Vec::new();
     b.open(Pane::Repeater);
     assert!(
-        b.rt.focus("repeater-raw:area"),
+        b.rt.focus("repeater-request-edit:area"),
         "the raw request editor is on screen"
     );
     b.settle();
@@ -987,15 +1031,16 @@ fn interaction_scenarios_table() {
     cells.extend(history_selection());
     cells.extend(history_big_message());
     cells.extend(intruder_results());
-    for (pane, loaded) in [
-        (Pane::History, vec![]),
-        (Pane::Logger, vec![]),
+    for (pane, logger, loaded) in [
+        (Pane::History, false, vec![]),
+        (Pane::Dashboard, true, vec![]),
         (
             Pane::History,
+            false,
             vec![Pane::SiteMap, Pane::Dashboard, Pane::Findings, Pane::Issues],
         ),
     ] {
-        cells.push(live_traffic(pane, &loaded));
+        cells.push(live_traffic(pane, logger, &loaded));
     }
     for cell in &cells {
         cell.print();
@@ -1031,6 +1076,9 @@ fn intruder_results_are_ordered_once_per_change() {
     );
     for i in 1..=4 {
         press(&mut b, &format!("intruder-row-{i}"));
+        // The chosen row opens the pair under the table: the list is rebuilt, and its rows
+        // are placeholders for a frame.
+        b.settle();
     }
     assert_eq!(
         order(&b),
@@ -1104,7 +1152,7 @@ fn events_do_not_make_panes_off_screen_read_the_store() {
 fn history_and_logger_tail_only_while_on_screen() {
     let mut b = bench(200, 0);
     b.open(Pane::History);
-    b.open(Pane::Logger);
+    b.open_logger();
     b.open(Pane::Repeater);
     let held = |b: &Bench| {
         let a = b.rt.state();
@@ -1118,7 +1166,7 @@ fn history_and_logger_tail_only_while_on_screen() {
     assert_eq!(held(&b), before, "20 exchanges moved a grid nobody sees");
     b.open(Pane::History);
     assert_eq!(held(&b).0, before.0 + 20, "History came back and read them");
-    b.open(Pane::Logger);
+    b.open_logger();
     assert_eq!(held(&b).1, before.1 + 20, "Logger came back and read them");
 }
 
@@ -1128,7 +1176,7 @@ fn history_and_logger_tail_only_while_on_screen() {
 fn a_long_request_is_edited_by_its_head() {
     let mut b = big_repeater(1 << 20);
     b.open(Pane::Repeater);
-    assert!(b.rt.focus("repeater-raw:area"));
+    assert!(b.rt.focus("repeater-request-edit:area"));
     b.settle();
     let whole = |b: &Bench| {
         b.rt.state()
@@ -1165,7 +1213,7 @@ fn a_long_request_is_edited_by_its_head() {
         tree.len()
     );
     assert!(
-        tree.contains("repeater-raw:area-capped"),
+        tree.contains("repeater-request-edit:area-capped"),
         "the strip says the body is cut"
     );
 }
@@ -1204,13 +1252,13 @@ fn the_palette_builds_only_the_rows_in_sight() {
 /// a frame, and shape the text of the new rows only.
 #[test]
 fn live_traffic_runs_one_view_a_frame_and_shapes_only_new_rows() {
-    for pane in [Pane::History, Pane::Logger] {
-        let cell = live_traffic(pane, &[]);
+    for (pane, logger) in [(Pane::History, false), (Pane::Dashboard, true)] {
+        let cell = live_traffic(pane, logger, &[]);
         let run = &cell.run;
         assert!(
             run.views <= run.frames as u64 + 2,
             "{}: {} view runs in {} frames",
-            pane.id(),
+            cell.pane,
             run.views,
             run.frames
         );
@@ -1218,7 +1266,7 @@ fn live_traffic_runs_one_view_a_frame_and_shapes_only_new_rows() {
         assert!(
             run.shaped <= 60 * 4 * 24,
             "{}: {} texts shaped in 60 frames of new rows",
-            pane.id(),
+            cell.pane,
             run.shaped
         );
     }
@@ -1273,7 +1321,7 @@ fn outgoing(b: &Bench, auto_length: bool) -> crate::panes::repeater::wire::Prepa
 /// Types `text` into the Repeater editor: where the caret starts (the end of what it shows)
 /// or, with `at_start`, at the start of the request.
 fn type_in_repeater(b: &mut Bench, at_start: bool, text: &str) {
-    assert!(b.rt.focus("repeater-raw:area"));
+    assert!(b.rt.focus("repeater-request-edit:area"));
     b.settle();
     if at_start {
         b.tick(|rt| {
@@ -1405,7 +1453,7 @@ fn deleting_the_end_of_the_head_joins_the_head_to_the_tail() {
     let mut b = big_repeater(1 << 20);
     b.open(Pane::Repeater);
     let before = repeater_text(&b);
-    assert!(b.rt.focus("repeater-raw:area"));
+    assert!(b.rt.focus("repeater-request-edit:area"));
     b.settle();
     for _ in 0..3 {
         b.tick(|rt| {

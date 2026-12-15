@@ -1,18 +1,20 @@
-//! Intercept's Rules dialog (`InterceptRulesTab`): what the proxy holds (requests, responses,
-//! in scope only, WebSocket frames each way), then the rule form and the ordered rules with
-//! their switches, moves, edit and delete. Rules are saved to `intercept-rules.json` and applied
-//! to the running proxy, so the Penta app reads the same list.
+//! Intercept's Rules panel (`InterceptRulesTab`), on the shared rules panel and hung under the
+//! Rules button: what the proxy holds (requests, responses, in scope only, WebSocket frames each
+//! way), then the rule form and the ordered rules with their switches, moves, edit and delete.
+//! Rules are saved to `intercept-rules.json` and applied to the running proxy, so the Penta app
+//! reads the same list.
 
 use penta_proxy::{
     InterceptPhase, InterceptRule, InterceptRuleAction, InterceptRuleScope, STATIC_FILE_EXTENSIONS,
     STATIC_FILES_RULE_ID, WsDirection,
 };
-use weft::kit::{Dialog, SwitchSize, Tone};
-use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
+use weft::kit::{SwitchSize, Tone};
+use weft::{Align, Builtin, Cx, El, col, row};
 
-use super::table::{W, cell, control_w, data, empty, fit, head, row_of, words};
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
+use crate::panes::Pane;
+use crate::panes::filter_form as ff;
+use crate::ui::{self, Kind, Tokens, space, text as role};
 
 /// The editable text form of a rule; lists are comma-separated (`InterceptRuleDraft`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,17 +289,19 @@ fn submit(app: &mut App) {
     });
 }
 
+/// The panel's width: wide enough for a label column beside the fields.
+const PANEL_W: f32 = 640.0;
+
 /// A select of `options` bound to one draft field, as wide as its longest option.
 fn select<T: Copy + PartialEq + 'static>(
     app: &App,
     cx: &Cx,
     key: &'static str,
     label: &str,
-    options: &'static [(T, &'static str)],
-    value: T,
+    (options, value): (&'static [(T, &'static str)], T),
     set: fn(&mut Draft, T),
 ) -> El<App> {
-    let control = ui::select(key, label)
+    ui::select(key, label)
         .options(options.iter().map(|(_, words)| *words))
         .selected(options.iter().position(|(v, _)| *v == value))
         .open(app.intercept.rule_form.open == Some(key))
@@ -309,13 +313,27 @@ fn select<T: Copy + PartialEq + 'static>(
                 set(&mut s.intercept.rule_form.draft, *v);
             }
         })
-        .build(cx);
-    form::field(cx, &format!("{key}-field"), label, control)
+        .build(cx)
 }
 
-/// A labelled text field as wide as its placeholder.
-fn input(
+/// A select on a line of the form, its label in the label column.
+fn select_line<T: Copy + PartialEq + 'static>(
+    app: &App,
     cx: &Cx,
+    fm: ff::Form,
+    key: &'static str,
+    label: &str,
+    (options, value): (&'static [(T, &'static str)], T),
+    set: fn(&mut Draft, T),
+) -> El<App> {
+    let control = select(app, cx, key, label, (options, value), set);
+    ff::line(cx, fm, &format!("{key}-row"), label, row().child(control))
+}
+
+/// A text field on a line of the form, as wide as the column.
+fn input_line(
+    cx: &Cx,
+    fm: ff::Form,
     key: &'static str,
     label: &str,
     placeholder: &str,
@@ -327,9 +345,8 @@ fn input(
         .on_change(move |s: &mut App, _, v| set(&mut s.intercept.rule_form.draft, v))
         .on_submit(|s: &mut App, _| submit(s))
         .build(cx)
-        .w(control_w(cx.theme(), placeholder, false).max(FIELD_MIN_W))
-        .shrink(0.0);
-    form::field(cx, &format!("{key}-field"), label, control)
+        .w_full();
+    ff::line(cx, fm, &format!("{key}-row"), label, control)
 }
 
 const ACTIONS: &[(InterceptRuleAction, &str)] = &[
@@ -342,126 +359,180 @@ const SCOPES: &[(InterceptRuleScope, &str)] = &[
     (InterceptRuleScope::Response, "Responses"),
 ];
 const PARAMS: &[(Option<bool>, &str)] = &[
-    (None, "Parameters: any"),
+    (None, "Any"),
     (Some(true), "Has parameters"),
     (Some(false), "No parameters"),
 ];
 const HELD: &[(Option<bool>, &str)] = &[
-    (None, "Request held: any"),
-    (Some(true), "Request was intercepted"),
-    (Some(false), "Request was not intercepted"),
+    (None, "Any"),
+    (Some(true), "Was intercepted"),
+    (Some(false), "Was not intercepted"),
 ];
 
-fn form(app: &App, cx: &Cx) -> El<App> {
+/// What the proxy holds: requests, responses, scope and WebSocket frames each way.
+fn hold_options(app: &App, cx: &Cx, fm: ff::Form) -> El<App> {
+    let st = app.intercept.settings;
+    let ws = &app.intercept.ws;
+    let check = |key: &str, label: &str, on: bool, f: fn(&mut App, bool)| {
+        (
+            ff::check(cx, key, label, on, move |s| f(s, !on)),
+            ff::check_w(cx, label),
+        )
+    };
+    let items = vec![
+        check("intercept-requests", "Requests", st.requests, |s, on| {
+            super::set_phase(s, InterceptPhase::Request, on)
+        }),
+        check("intercept-responses", "Responses", st.responses, |s, on| {
+            super::set_phase(s, InterceptPhase::Response, on)
+        }),
+        check(
+            "intercept-in-scope",
+            "Only in scope",
+            st.in_scope_only,
+            super::set_in_scope_only,
+        ),
+        check(
+            "intercept-ws-c2s",
+            "WebSocket frames to the server",
+            ws.to_server,
+            |s, on| super::ws::set_direction(s, WsDirection::ClientToServer, on),
+        ),
+        check(
+            "intercept-ws-s2c",
+            "WebSocket frames to the client",
+            ws.to_client,
+            |s, on| super::ws::set_direction(s, WsDirection::ServerToClient, on),
+        ),
+    ];
+    ff::line(
+        cx,
+        fm,
+        "intercept-hold-row",
+        "Hold",
+        ff::checks(cx, fm, items, 1),
+    )
+}
+
+/// The rule form: one line per condition, then Add or Save, Cancel and the static-files rule.
+fn rule_form(app: &App, cx: &Cx, fm: ff::Form) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let f = &app.intercept.rule_form;
     let d = &f.draft;
-    let mut fields = vec![
-        select(
+    let mut lines = vec![
+        select_line(
             app,
             cx,
+            fm,
             "intercept-rule-action",
-            "Rule action",
-            ACTIONS,
-            d.action,
+            "Action",
+            (ACTIONS, d.action),
             |d, v| d.action = v,
         ),
-        select(
+        select_line(
             app,
             cx,
+            fm,
             "intercept-rule-applies",
-            "Rule applies to",
-            SCOPES,
-            d.applies_to,
+            "Applies to",
+            (SCOPES, d.applies_to),
             |d, v| d.applies_to = v,
         ),
-        input(
+        input_line(
             cx,
+            fm,
             "intercept-rule-host",
             "Host regex",
             "api\\.example",
             &d.host_regex,
             |d, v| d.host_regex = v,
         ),
-        input(
+        input_line(
             cx,
+            fm,
             "intercept-rule-methods",
             "Methods",
             "GET, POST",
             &d.methods,
             |d, v| d.methods = v,
         ),
-        input(
+        input_line(
             cx,
+            fm,
             "intercept-rule-path",
             "Path regex",
             "^/api",
             &d.path_regex,
             |d, v| d.path_regex = v,
         ),
-        input(
+        input_line(
             cx,
+            fm,
             "intercept-rule-extensions",
-            "File extensions",
+            "Extensions",
             "png, css",
             &d.extensions,
             |d, v| d.extensions = v,
         ),
-        select(
+        select_line(
             app,
             cx,
+            fm,
             "intercept-rule-params",
-            "Request parameters",
-            PARAMS,
-            d.has_params,
+            "Parameters",
+            (PARAMS, d.has_params),
             |d, v| d.has_params = v,
         ),
     ];
     if d.applies_to != InterceptRuleScope::Request {
-        fields.push(input(
+        lines.push(input_line(
             cx,
+            fm,
             "intercept-rule-content-type",
-            "Content type regex",
+            "Content type",
             "json",
             &d.content_type_regex,
             |d, v| d.content_type_regex = v,
         ));
-        fields.push(input(
+        lines.push(input_line(
             cx,
+            fm,
             "intercept-rule-status",
             "Status codes",
             "302, 4xx, 500-599",
             &d.status_codes,
             |d, v| d.status_codes = v,
         ));
-        fields.push(select(
+        lines.push(select_line(
             app,
             cx,
+            fm,
             "intercept-rule-held",
-            "Request was intercepted",
-            HELD,
-            d.request_intercepted,
+            "Its request",
+            (HELD, d.request_intercepted),
             |d, v| d.request_intercepted = v,
         ));
     }
-    fields.push(form::field(
+    lines.push(ff::line(
         cx,
-        "intercept-rule-in-scope-field",
+        fm,
+        "intercept-rule-in-scope-row",
         "Scope",
-        row().h(tk.control_h).align(Align::Center).child(
-            ui::checkbox("intercept-rule-in-scope", "Only in scope")
-                .state(d.only_in_scope)
-                .on_change(|s: &mut App, _, c| {
-                    s.intercept.rule_form.draft.only_in_scope = c.is_on();
-                })
-                .build(cx),
+        ff::check(
+            cx,
+            "intercept-rule-in-scope",
+            "Only in scope",
+            d.only_in_scope,
+            |s| {
+                let d = &mut s.intercept.rule_form.draft;
+                d.only_in_scope = !d.only_in_scope;
+            },
         ),
     ));
 
     let editing = f.editing.is_some();
-    let mut buttons = Vec::new();
-    buttons.push(
+    let mut buttons = vec![
         ui::button(
             cx,
             "intercept-rule-submit",
@@ -476,7 +547,7 @@ fn form(app: &App, cx: &Cx) -> El<App> {
         .disabled(f.saving.is_some())
         .on_press(|s: &mut App, _| submit(s))
         .build(cx),
-    );
+    ];
     if editing {
         buttons.push(
             ui::button(cx, "intercept-rule-cancel", "Cancel", Kind::Quiet)
@@ -503,67 +574,72 @@ fn form(app: &App, cx: &Cx) -> El<App> {
         );
     }
     col()
-        .key("intercept-rules-top")
+        .key("intercept-rule-form")
         .w_full()
-        .shrink(0.0)
         .gap(tk.block)
         .child(
-            role::body(
-                t,
-                "Rules run top to bottom; the first enabled match decides. With no match, a message is held unless an include rule exists for its phase.",
-            )
-            .key("intercept-rules-hint")
-            .color(t.colors.text_muted),
+            role::body_strong(t, if editing { "Edit rule" } else { "Add a rule" })
+                .key("intercept-rule-form-title"),
         )
-        .child(
-            wrap_row()
-                .key("intercept-rule-form")
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::End)
-                .children(fields),
-        )
+        .children(lines)
         .child(ui::controls(cx, buttons))
 }
 
-/// The columns for a pane of `size`: # and Applies to leave a compact pane.
-fn columns(t: &weft::Theme, ink: &grid::Ink, size: Size) -> Vec<(&'static str, &'static str, W)> {
-    let tk = Tokens::of(t);
-    let mut cols = Vec::new();
-    if size != Size::Compact {
-        cols.push(("num", "#", "99"));
-    }
-    cols.extend([("on", "On", "Switch"), ("action", "Action", "Exclude")]);
-    if size != Size::Compact {
-        cols.push(("applies", "Applies to", "Applies to"));
-    }
-    let mut out: Vec<(&str, &str, W)> = cols
-        .into_iter()
-        .enumerate()
-        .map(|(i, (id, title, widest))| (id, title, fit(ink, i, widest)))
-        .collect();
-    out.push(("match", "Match", W::Share(1.0)));
-    out.push((
-        "tools",
-        "",
-        W::Px(3.0 * tk.control_h + control_w(t, "Edit", false) + 3.0 * space::XS + 2.0 * ink.pad),
-    ));
-    out
-}
-
-fn rule_row(app: &App, cx: &Cx, index: usize, rule: &InterceptRule, size: Size) -> El<App> {
+/// One rule: its switch, what it does and matches, then move, edit and delete.
+fn rule_row(app: &App, cx: &Cx, index: usize, rule: &InterceptRule) -> El<App> {
     let t = cx.theme();
+    let tk = Tokens::of(t);
     let c = &t.colors;
-    let ink = grid::Ink::of(t);
     let n = index + 1;
     let last = app.intercept.rules.len().saturating_sub(1);
     let id = rule.id.clone();
     let on = rule.enabled;
     let toggle_id = id.clone();
     let edit_id = id.clone();
+    let action = match rule.action {
+        InterceptRuleAction::Include => "Hold",
+        InterceptRuleAction::Exclude => "Pass",
+    };
+    let switch = ui::switch(format!("intercept-rule-{n}-on"), format!("Enable rule {n}"))
+        .on(on)
+        .size(SwitchSize::Small)
+        .hide_label()
+        .on_change(move |s: &mut App, _, _| {
+            let next = s
+                .intercept
+                .rules
+                .iter()
+                .map(|r| {
+                    let mut r = r.clone();
+                    if r.id == toggle_id {
+                        r.enabled = !r.enabled;
+                    }
+                    r
+                })
+                .collect();
+            save(s, next, nothing);
+        })
+        .build(cx);
+    let words = describe(rule);
+    let text = col()
+        .grow(1.0)
+        .w(0.0)
+        .min_w(0.0)
+        .child(
+            role::body(t, words.clone())
+                .key(format!("intercept-rule-{n}-match"))
+                .tooltip(words)
+                .max_lines(1),
+        )
+        .child(
+            role::caption(t, format!("{action}, {}", scope_word(rule.applies_to)))
+                .key(format!("intercept-rule-{n}-kind"))
+                .color(c.text_muted),
+        );
     let tools = row()
         .gap(space::XS)
         .align(Align::Center)
+        .shrink(0.0)
         .child(
             ui::icon_button(
                 cx,
@@ -624,136 +700,55 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &InterceptRule, size: Size) 
             })
             .build(cx),
         );
-    let action = match rule.action {
-        InterceptRuleAction::Include => "Hold",
-        InterceptRuleAction::Exclude => "Pass",
-    };
-    let mut tools = Some(tools);
-    let cells = columns(t, &ink, size)
-        .into_iter()
-        .enumerate()
-        .map(|(i, (col, _, w))| {
-            let inner = match col {
-                "num" => data(&ink, n.to_string(), c.text_muted),
-                "on" => ui::switch(format!("intercept-rule-{n}-on"), format!("Enable rule {n}"))
-                    .on(on)
-                    .size(SwitchSize::Small)
-                    .hide_label()
-                    .on_change({
-                        let toggle_id = toggle_id.clone();
-                        move |s: &mut App, _, _| {
-                            let next = s
-                                .intercept
-                                .rules
-                                .iter()
-                                .map(|r| {
-                                    let mut r = r.clone();
-                                    if r.id == toggle_id {
-                                        r.enabled = !r.enabled;
-                                    }
-                                    r
-                                })
-                                .collect();
-                            save(s, next, nothing);
-                        }
-                    })
-                    .build(cx),
-                "action" => words(&ink, action, c.text_body),
-                "applies" => words(&ink, scope_word(rule.applies_to), c.text_body),
-                "match" => {
-                    data(&ink, describe(rule), c.text_body).key(format!("intercept-rule-{n}-match"))
-                }
-                _ => tools.take().unwrap_or_else(el),
-            };
-            cell(&ink, i, w, inner)
-        })
-        .collect::<Vec<_>>();
-    row_of(format!("intercept-rule-{n}"), &ink, false, cells).opacity(if on { 1.0 } else { 0.55 })
+    row()
+        .key(format!("intercept-rule-{n}"))
+        .w_full()
+        .min_h(tk.control_h + space::SM)
+        .gap(tk.gap)
+        .pad_xy(0.0, space::XS)
+        .align(Align::Center)
+        .opacity(if on { 1.0 } else { 0.55 })
+        .child(switch)
+        .child(text)
+        .child(tools)
 }
 
-/// The narrowest a rule field is drawn, so a short placeholder still leaves room to type.
-const FIELD_MIN_W: f32 = 140.0;
-
-/// The dialog's width (the old Rules sub-tab's form wrapped in four columns at this width).
-const DIALOG_W: f32 = 760.0;
-
-/// The room the dialog keeps above and below its body: its title, its padding, the window's
-/// margin.
-const DIALOG_CHROME_H: f32 = 160.0;
-
-/// The holding options: what the proxy holds, each way.
-fn hold_options(app: &App, cx: &Cx) -> El<App> {
-    let st = app.intercept.settings;
-    let ws = &app.intercept.ws;
-    ui::option_list("intercept-hold", "Hold")
-        .option(
-            "intercept-requests",
-            "Requests",
-            "Requests on their way to the server",
-            st.requests,
-        )
-        .option(
-            "intercept-responses",
-            "Responses",
-            "Responses on their way back to the client",
-            st.responses,
-        )
-        .option(
-            "intercept-in-scope",
-            "Only in scope",
-            "Pass everything outside the target scope",
-            st.in_scope_only,
-        )
-        .option(
-            "intercept-ws-c2s",
-            "WebSocket frames to the server",
-            "Whole text and binary messages from the client",
-            ws.to_server,
-        )
-        .option(
-            "intercept-ws-s2c",
-            "WebSocket frames to the client",
-            "Whole text and binary messages from the server",
-            ws.to_client,
-        )
-        .two_columns(true)
-        .on_toggle(|s: &mut App, _, i, on| match i {
-            0 => super::set_phase(s, InterceptPhase::Request, on),
-            1 => super::set_phase(s, InterceptPhase::Response, on),
-            2 => super::set_in_scope_only(s, on),
-            3 => super::ws::set_direction(s, WsDirection::ClientToServer, on),
-            _ => super::ws::set_direction(s, WsDirection::ServerToClient, on),
-        })
-        .build(cx)
-}
-
-fn table(app: &App, cx: &Cx, size: Size) -> El<App> {
+/// The ordered rules, or what to do when there are none.
+fn rule_list(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let tk = Tokens::of(t);
     let rules = &app.intercept.rules;
+    let mut list = col().key("intercept-rules-rows").w_full();
     if rules.is_empty() {
-        return empty(
-            "intercept-rules-empty",
-            "No intercept rules",
-            "Every proxied message pauses while its phase is held. Add a rule above to hold or pass only some.",
-            cx,
-            None,
+        list = list.child(
+            role::body(
+                t,
+                "No intercept rules. Every proxied message pauses while its phase is held. Add a rule above to hold or pass only some.",
+            )
+            .key("intercept-rules-empty")
+            .color(t.colors.text_muted),
         );
     }
-    let cols: Vec<(&str, W)> = columns(t, &ink, size)
-        .into_iter()
-        .map(|(_, title, w)| (title, w))
-        .collect();
-    let mut body = col().key("intercept-rules-rows").w_full().child(head(
-        "intercept-rules-head",
-        cx,
-        &ink,
-        &cols,
-    ));
     for (i, rule) in rules.iter().enumerate() {
-        body = body.child(rule_row(app, cx, i, rule, size));
+        if i > 0 {
+            list = list.child(ui::divider(t));
+        }
+        list = list.child(rule_row(app, cx, i, rule));
     }
-    body
+    col()
+        .key("intercept-rules")
+        .w_full()
+        .gap(tk.block)
+        .child(role::body_strong(t, "Rules").key("intercept-rules-title"))
+        .child(
+            role::body(
+                t,
+                "Rules run top to bottom; the first enabled match decides. With no match, a message is held unless an include rule exists for its phase.",
+            )
+            .key("intercept-rules-hint")
+            .color(t.colors.text_muted),
+        )
+        .child(list)
 }
 
 pub fn close(app: &mut App) {
@@ -761,39 +756,28 @@ pub fn close(app: &mut App) {
     app.intercept.rule_form.open = None;
 }
 
-/// The Rules dialog, as the two overlays the shell puts last; nothing while it is closed.
-pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The Rules panel, hung under the Rules button while it is open: what the proxy holds, the
+/// rule form and the ordered rules, on the shared rules panel.
+pub fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
     if !app.intercept.rules_open {
-        return Vec::new();
+        return None;
     }
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let (win_w, win_h) = cx.size();
-    let width = DIALOG_W.min(win_w - 2.0 * tk.inset);
-    // A narrow dialog keeps the rule table to its # and Applies to-less columns.
-    let size = Size::of(width - 2.0 * tk.inset);
-    let body = col()
-        .key("intercept-rules")
-        .w_full()
-        .gap(tk.block)
-        .pad_xy(0.0, space::XS)
-        .child(hold_options(app, cx))
-        .child(form(app, cx))
-        .child(table(app, cx, size));
-    Dialog::new("intercept-rules-dialog", "Intercept rules")
-        .size(width)
-        .close_label("Close intercept rules")
-        .child(
-            col()
-                .w_full()
-                .h((win_h - DIALOG_CHROME_H).max(tk.row_h * 6.0))
-                .fade_scroll_y(cx, "intercept-rules-scroll", ui::Surface::Raised)
-                .child(body),
-        )
-        .initial_focus("intercept-rule-host")
-        .on_dismiss(|s: &mut App, _| close(s))
-        .build(cx)
-        .into()
+    let width = PANEL_W.min(app.pane_width(cx, Pane::Intercept));
+    let fm = ff::Form::of(cx, width);
+    Some(
+        ui::popover_panel("intercept-rules-panel", super::RULES_KEY, "Intercept rules")
+            .width(width)
+            .child(
+                col()
+                    .w_full()
+                    .gap(space::XL)
+                    .child(hold_options(app, cx, fm))
+                    .child(rule_form(app, cx, fm))
+                    .child(rule_list(app, cx)),
+            )
+            .on_close(|s: &mut App, _| close(s))
+            .build(cx),
+    )
 }
 
 #[cfg(test)]

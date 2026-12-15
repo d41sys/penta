@@ -59,7 +59,6 @@ pub enum Pane {
     Decoder,
     Comparer,
     Sequencer,
-    Logger,
     Organizer,
     Sessions,
     Authz,
@@ -135,7 +134,7 @@ impl Group {
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 36] = [
+    pub const ALL: [Pane; 35] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -145,7 +144,6 @@ impl Pane {
         Pane::Decoder,
         Pane::Comparer,
         Pane::Sequencer,
-        Pane::Logger,
         Pane::Organizer,
         Pane::Sessions,
         Pane::Authz,
@@ -187,7 +185,6 @@ impl Pane {
             Pane::Decoder => "decoder",
             Pane::Comparer => "comparer",
             Pane::Sequencer => "sequencer",
-            Pane::Logger => "logger",
             Pane::Organizer => "organizer",
             Pane::Sessions => "sessions",
             Pane::Authz => "authz",
@@ -228,7 +225,6 @@ impl Pane {
             Pane::Decoder => "Decoder & JWT",
             Pane::Comparer => "Comparer",
             Pane::Sequencer => "Sequencer",
-            Pane::Logger => "Logger",
             Pane::Organizer => "Organizer",
             Pane::Sessions => "Session Rules",
             Pane::Authz => "Authorization",
@@ -270,7 +266,6 @@ impl Pane {
             Pane::Decoder => Builtin::CodeXml.icon(),
             Pane::Comparer => Builtin::GitFork.icon(),
             Pane::Sequencer => Builtin::TrendingUp.icon(),
-            Pane::Logger => Builtin::List.icon(),
             Pane::Organizer => icons::folder_2(),
             Pane::Sessions => Builtin::KeyRound.icon(),
             Pane::Authz => Builtin::Lock.icon(),
@@ -415,7 +410,6 @@ pub fn subtabs(app: &App, pane: Pane) -> Vec<SubTab> {
         Pane::Workflows => workflows::subtabs(app),
         Pane::Collaborator => collaborator::subtabs(app),
         Pane::Comparer => comparer::subtabs(app),
-        Pane::Logger => logger::subtabs(app),
         Pane::Organizer => organizer::subtabs(app),
         Pane::Repeater => repeater::subtabs(app),
         Pane::Scans => scans::subtabs(app),
@@ -438,7 +432,7 @@ pub fn subtabs(app: &App, pane: Pane) -> Vec<SubTab> {
 /// A pane's toolbar keeps the controls that act on what the toolbar filters.
 pub fn header_actions(app: &App, cx: &Cx, pane: Pane) -> Vec<El<App>> {
     match pane {
-        Pane::History => history::header_actions(app, cx),
+        Pane::History => history::header_actions(app, cx, history::Log::History),
         Pane::Intercept => intercept::header_actions(app, cx),
         Pane::Repeater => repeater::header_actions(app, cx),
         Pane::SiteMap => sitemap::header_actions(app, cx),
@@ -448,7 +442,6 @@ pub fn header_actions(app: &App, cx: &Cx, pane: Pane) -> Vec<El<App>> {
         Pane::Decoder => decoder::header_actions(app, cx),
         Pane::Comparer => comparer::header_actions(app, cx),
         Pane::Sequencer => sequencer::header_actions(app, cx),
-        Pane::Logger => logger::header_actions(app, cx),
         Pane::Organizer => organizer::header_actions(app, cx),
         Pane::Sessions => sessions::header_actions(app, cx),
         Pane::Authz => authz::header_actions(app, cx),
@@ -508,7 +501,6 @@ pub fn select_subtab(app: &mut App, act: &mut Act, pane: Pane, index: usize) {
         Pane::Workflows => workflows::select_section(app, index),
         Pane::Collaborator => collaborator::select_section(app, index),
         Pane::Comparer => comparer::select_section(app, index),
-        Pane::Logger => logger::select_section(app, index),
         Pane::Organizer => organizer::select_section(app, index),
         Pane::Repeater => repeater::select_section(app, index),
         Pane::Scans => scans::select_section(app, index),
@@ -528,7 +520,7 @@ pub fn select_subtab(app: &mut App, act: &mut Act, pane: Pane, index: usize) {
 /// The pane's body: the shell draws its island and header around it.
 pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
     match pane {
-        Pane::History => history::view(app, cx),
+        Pane::History => history::view(app, cx, history::Log::History),
         Pane::Intercept => intercept::view(app, cx),
         Pane::Repeater => repeater::view(app, cx),
         Pane::SiteMap => sitemap::view(app, cx),
@@ -538,7 +530,6 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::Decoder => decoder::view(app, cx),
         Pane::Comparer => comparer::view(app, cx),
         Pane::Sequencer => sequencer::view(app, cx),
-        Pane::Logger => logger::view(app, cx),
         Pane::Organizer => organizer::view(app, cx),
         Pane::Sessions => sessions::view(app, cx),
         Pane::Authz => authz::view(app, cx),
@@ -570,7 +561,7 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
 /// Runs when the pane comes into view: its tab becomes active, or it is split into one.
 pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
     match pane {
-        Pane::History => history::opened(app, act),
+        Pane::History => history::opened(app, act, history::Log::History),
         Pane::Intercept => intercept::opened(app, act),
         Pane::Repeater => repeater::opened(app, act),
         Pane::SiteMap => sitemap::opened(app, act),
@@ -580,7 +571,6 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::Decoder => decoder::opened(app, act),
         Pane::Comparer => comparer::opened(app, act),
         Pane::Sequencer => sequencer::opened(app, act),
-        Pane::Logger => logger::opened(app, act),
         Pane::Organizer => organizer::opened(app, act),
         Pane::Sessions => sessions::opened(app, act),
         Pane::Authz => authz::opened(app, act),
@@ -615,7 +605,6 @@ pub fn on_event(app: &mut App, act: &mut Act, ev: &WorkspaceEvent) {
     intercept::on_event(app, act, ev);
     sitemap::on_event(app, act, ev);
     websockets::on_event(app, act, ev);
-    logger::on_event(app, act, ev);
     authz::on_event(app, act, ev);
     collaborator::on_event(app, act, ev);
     dashboard::on_event(app, act, ev);
@@ -629,7 +618,6 @@ pub fn on_event(app: &mut App, act: &mut Act, ev: &WorkspaceEvent) {
 /// read again, so no row or count stays as the dropped events left it.
 pub fn on_lag(app: &mut App) {
     history::on_lag(app);
-    logger::on_lag(app);
     sitemap::on_lag(app);
     intercept::refresh(app);
     findings::on_lag(app);
