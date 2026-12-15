@@ -32,13 +32,15 @@ settle
 expect history-grid:r48 y = 162
 
 # More rows lie below, none above: the bottom edge fades (22 px over the grid's last pixels,
-# from y 896, the grid having the whole body while no row is chosen; the fade is a box of no
-# size that its strokes are drawn from), the top does not. A press on the fade (y 905, inside
-# it, over the row #25 that runs 898 to 930) reaches the row.
-expect history-grid-fade-bottom y > 895.9
+# from y 905, the grid having the whole body while no row is chosen; the fade is a box of no
+# size that its strokes are drawn from), the top does not. The frame is flush: the body ends at
+# the window's bottom edge, 9 px lower than with the island's 8 px edge gap and 1 px border
+# (y 896 then). A press on the fade (y 914, inside it, over the row #25 that runs 898 to 930)
+# reaches the row.
+expect history-grid-fade-bottom y > 904.9
 expect history-grid-fade-bottom y < 905.1
 expect-missing history-grid-fade-top
-press-at 600 905
+press-at 600 914
 tick 100
 settle
 expect-a11y history-grid:r25 states contains selected

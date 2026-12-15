@@ -809,6 +809,9 @@ fn a_large_held_request_is_forwarded_exactly() {
             && copied.ends_with(&body.replace("\r\n", "\n").replace('\r', "\n"))
     );
 
+    // Only a header was edited: the held body goes as it is, and nothing is said of line ends.
+    assert!(rt.rect_of("intercept-eol-note").is_none());
+
     // Replace all reaches the part the editor does not show.
     let held = crate::panes::intercept::queue::find_held(rt.state())
         .unwrap()
@@ -834,6 +837,10 @@ fn a_large_held_request_is_forwarded_exactly() {
     assert_ne!(edited, copied);
     rt.update(|app, _| crate::panes::intercept::queue::find_set_held(app, &edited));
     step(&mut rt, &shots, "tick 100\nsettle");
+    assert!(
+        rt.rect_of("intercept-eol-note").is_some(),
+        "the edited body keeps held line ends: the editor says so"
+    );
 
     // Forward: the server reads the head with the edit, the body's edited byte and the rest as it was.
     assert!(rt.press_key("intercept-forward"));

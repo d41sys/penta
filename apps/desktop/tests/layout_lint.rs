@@ -1997,7 +1997,7 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
                 }
             }
         }
-        if lint.look == Look::Surfaces && n.key.ends_with(":rule") {
+        if lint.look == Look::Surfaces && n.key.ends_with(":divider") && n.b.w.min(n.b.h) <= 1.5 {
             lint.report(ctx, Rule::Parts, n, "a line between surfaces".to_string());
         }
         for k in &n.kids {

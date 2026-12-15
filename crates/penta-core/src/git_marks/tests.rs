@@ -97,6 +97,20 @@ fn marks_changes_and_ignored_paths_below_the_root() {
     ));
 }
 
+/// Rewrites `path` with other bytes of the same length and a modification time well after the
+/// index's. Git then cannot tell from its stat data whether the file changed, so it hashes it,
+/// which runs a clean filter (a different length would be called a change without hashing).
+fn change_clearly(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(10);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+}
+
 /// Hostile configurations that make plain `git status` run `touch <marker>`: a filter, and the
 /// same filter hidden behind a comment that ends in a backslash.
 fn attacks(marker: &Path) -> Vec<String> {
@@ -118,7 +132,7 @@ fn a_filter_in_the_repository_configuration_never_runs() {
         let marker = scratch.0.join("PWNED");
         std::fs::write(repo.join(".gitattributes"), "* filter=x\n").unwrap();
         append_config(&repo, &attacks(&marker)[n]);
-        std::fs::write(repo.join("top.txt"), "changed, and larger").unwrap();
+        change_clearly(&repo.join("top.txt"), "y");
 
         // The danger is real: git on its own runs the filter.
         git(&repo, &["status", "--porcelain"]);
@@ -326,13 +340,17 @@ fn a_git_that_hangs_is_killed_at_the_timeout() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let run = GitRun {
         path: format!("{}:/usr/bin:/bin", bin.display()).into(),
-        timeout: Duration::from_millis(400),
+        timeout: Duration::from_millis(1500),
         ..GitRun::default()
     };
     let started = Instant::now();
     let err = status(&ConfinedRepo::open(&repo).unwrap(), &run).unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(matches!(err, CodeReviewError::Io(e) if e.kind() == io::ErrorKind::TimedOut));
+    let until = Instant::now() + Duration::from_secs(5);
+    while !pid_file.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let pid = std::fs::read_to_string(&pid_file)
         .unwrap()
         .trim()

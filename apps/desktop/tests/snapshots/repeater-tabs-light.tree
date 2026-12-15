@@ -56,7 +56,7 @@ generic #shell @0,0,1512,949
     group #shell-island-repeater @0,41,1512,886 lb="Repeater"
      generic #shell-island-repeater-bar @0,41,1512,40
       image @16,53,16,16 deco
-      text @40,52,57.2,18 t="Repeater" tip="Repeater"
+      text #shell-island-repeater-name @40,52,57.2,18 t="Repeater" tip="Repeater"
       generic @105.2,61,1326.8,0
       button #repeater-new @1440,47,28,28 lb="New tab" tab tip="New tab"
        image @1447,54,14,14 deco

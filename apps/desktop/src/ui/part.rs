@@ -12,7 +12,7 @@
 //!   inset in it. Adjacent parts have a gap between them and nothing is outlined.
 //!
 //! Every part is keyed `<key>`, its strip `<key>-strip`, its body `<key>-body` and a well in it
-//! `<key>-well`; a split's bar is `<key>:divider` and holds `<key>:rule` in Lines.
+//! `<key>-well`; a split's bar is `<key>:divider`: the 1 px hairline itself in Lines, the gap in Surfaces.
 //! The layout lint reads those keys.
 
 use weft::kit::Tone;
@@ -228,13 +228,12 @@ mod tests {
     use super::*;
     use crate::backend::workspace_catalog::create_workspace_dir;
     use crate::shell::appearance::Appearance;
+    use crate::ui::split;
     use crate::ui::split::DIVIDER;
-    use crate::ui::{SplitState, split};
 
     const SIZE: (f32, f32) = (900.0, 600.0);
 
     fn parts_view(app: &App, cx: &Cx) -> El<App> {
-        let _ = app;
         let t = cx.theme();
         let first = part("pa").title("Request").body([el().h(80.0)]).build(t);
         let second = part("pb").title("Response").well(el().h(80.0)).build(t);
@@ -245,19 +244,46 @@ mod tests {
             .h_full()
             .child(col().w_full().h(300.0).child(first).child(second))
             .child(
-                split("sp", "Resize", &SplitState::default(), (SIZE.0, 200.0)).build(
-                    cx,
-                    side_a,
-                    side_b,
-                    |s: &mut App| &mut s.agent.autonomous.chats_split,
-                ),
+                split(
+                    "sp",
+                    "Resize",
+                    &app.agent.autonomous.chats_split,
+                    (SIZE.0, 200.0),
+                )
+                .build(cx, side_a, side_b, |s: &mut App| {
+                    &mut s.agent.autonomous.chats_split
+                }),
             )
     }
 
+    /// A column split: `top` over `bottom`, a 300 px tall box.
+    fn stacked_view(app: &App, cx: &Cx) -> El<App> {
+        let t = cx.theme();
+        let top = part("ta").title("Table").body([el().h(40.0)]).build(t);
+        let bottom = part("tb").title("Pair").well(el().h(40.0)).build(t);
+        split(
+            "st",
+            "Resize",
+            &app.agent.autonomous.chats_split,
+            (SIZE.0, SIZE.1),
+        )
+        .axis(crate::ui::Axis::Vertical)
+        .build(cx, top, bottom, |s: &mut App| {
+            &mut s.agent.autonomous.chats_split
+        })
+    }
+
     fn window(parts: Parts) -> (tempfile::TempDir, Runtime<App>) {
+        window_of(parts, parts_view)
+    }
+
+    fn window_of(
+        parts: Parts,
+        view: fn(&App, &Cx) -> El<App>,
+    ) -> (tempfile::TempDir, Runtime<App>) {
         let temp = tempfile::tempdir().unwrap();
         let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
-        let mut rt = Runtime::new(App::new(&dir, true), parts_view, SIZE, 1.0, false);
+        let mut rt = Runtime::new(App::new(&dir, true), view, SIZE, 1.0, false);
         rt.set_fonts(crate::ui::fonts());
         let mut a = Appearance::default();
         a.look.parts = parts;
@@ -293,12 +319,121 @@ mod tests {
         let (_dir, mut rt) = window(Parts::Lines);
         let (a, rule, b) = (
             rt.rect_of("sa").unwrap(),
-            rt.rect_of("sp:rule")
+            rt.rect_of("sp:divider")
                 .expect("a split's bar draws a line between the parts"),
             rt.rect_of("sb").unwrap(),
         );
         assert_eq!(rule.w, 1.0);
         assert!(a.x + a.w <= rule.x && rule.x + rule.w <= b.x);
+    }
+
+    #[test]
+    fn in_lines_the_second_part_starts_at_the_rules_edge_and_the_bar_is_held_from_4_px_off() {
+        for (view, one, two, rule, across) in [
+            (
+                parts_view as fn(&App, &Cx) -> El<App>,
+                "sa",
+                "sb",
+                "sp:divider",
+                true,
+            ),
+            (stacked_view, "ta", "tb", "st:divider", false),
+        ] {
+            let (_dir, mut rt) = window_of(Parts::Lines, view);
+            let (a, line, b) = (
+                rt.rect_of(one).unwrap(),
+                rt.rect_of(rule).unwrap(),
+                rt.rect_of(two).unwrap(),
+            );
+            if across {
+                assert_eq!(
+                    (a.x + a.w, line.x + line.w),
+                    (line.x, b.x),
+                    "a gap at the rule"
+                );
+            } else {
+                assert_eq!(
+                    (a.y + a.h, line.y + line.h),
+                    (line.y, b.y),
+                    "a gap at the rule"
+                );
+            }
+            // Each side of the hairline takes hold of the bar, 4 px off, and moves it.
+            for off in [0.5_f32, -3.5, 4.5] {
+                let before = rt.rect_of(one).unwrap();
+                let (x, y) = if across {
+                    (line.x + off, line.y + line.h / 2.0)
+                } else {
+                    (line.x + line.w / 2.0, line.y + off)
+                };
+                rt.pointer_down(x, y);
+                let (mx, my) = if across { (x + 40.0, y) } else { (x, y + 40.0) };
+                rt.pointer_move(mx, my);
+                rt.pointer_up(mx, my);
+                rt.advance(0.1);
+                rt.frame();
+                let after = rt.rect_of(one).unwrap();
+                let (was, now) = if across {
+                    (before.w, after.w)
+                } else {
+                    (before.h, after.h)
+                };
+                assert!(now > was + 20.0, "{rule} from {off}: {was} -> {now}");
+                rt.pointer_move(0.0, 0.0);
+                // Back to the start for the next side.
+                let (px, py) = (mx, my);
+                rt.pointer_down(px, py);
+                rt.pointer_move(
+                    px - 40.0 * f32::from(across),
+                    py - 40.0 * f32::from(!across),
+                );
+                rt.pointer_up(px, py);
+                rt.advance(0.1);
+                rt.frame();
+            }
+        }
+    }
+
+    #[test]
+    fn each_side_is_built_as_big_as_layout_says_in_both_looks_and_directions() {
+        for parts in Parts::ALL {
+            let mut a = Appearance::default();
+            a.look.parts = parts;
+            let (light, _) = a.themes();
+            for (view, one, two, across, span) in [
+                (
+                    parts_view as fn(&App, &Cx) -> El<App>,
+                    "sa",
+                    "sb",
+                    true,
+                    (SIZE.0, 200.0),
+                ),
+                (stacked_view, "ta", "tb", false, (SIZE.0, SIZE.1)),
+            ] {
+                let (_dir, mut rt) = window_of(parts, view);
+                let _ = Tokens::of(&light);
+                let mut s = split(
+                    "k",
+                    "Resize",
+                    &rt.state().agent.autonomous.chats_split,
+                    span,
+                );
+                if !across {
+                    s = s.axis(crate::ui::Axis::Vertical);
+                }
+                let lay = s.layout();
+                let (first, second) = (rt.rect_of(one).unwrap(), rt.rect_of(two).unwrap());
+                let (built, said) = if across {
+                    ((first.w, second.w), (lay.first.0, lay.second.0))
+                } else {
+                    ((first.h, second.h), (lay.first.1, lay.second.1))
+                };
+                assert!(
+                    (built.0 - said.0).abs() < 0.1 && (built.1 - said.1).abs() < 0.1,
+                    "{parts:?} {one}: built {built:?}, layout {said:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -309,8 +444,9 @@ mod tests {
             (b.x - (a.x + a.w) - DIVIDER).abs() < 0.01,
             "a gap of {DIVIDER} between the surfaces"
         );
-        assert!(
-            rt.rect_of("sp:rule").is_none(),
+        assert_eq!(
+            rt.rect_of("sp:divider").unwrap().w,
+            DIVIDER,
             "a split's bar is the gap between two surfaces"
         );
         // Each part is a radiused surface.

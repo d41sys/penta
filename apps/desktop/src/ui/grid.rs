@@ -454,4 +454,9 @@ mod tests {
         );
         assert!(label_is_cut(&ink, 0, 40.0, label));
     }
+
+    #[test]
+    fn a_table_row_is_32_px() {
+        assert_eq!(ink().row_h, 32.0);
+    }
 }
