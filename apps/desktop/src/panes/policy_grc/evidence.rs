@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use penta_core::grc::posture::{EvidenceLink, EvidenceRef};
+use weft::kit::Tone;
 use weft::{Act, Builtin, Cx, El, col, el};
 
 use super::host::{Candidate, Source};
@@ -24,19 +25,37 @@ const COLS: [grid::Col<'static>; 3] = [
 pub fn open_link(app: &mut App, act: &mut Act, link: &EvidenceLink) {
     match link {
         EvidenceLink::Finding(id) => crate::panes::findings::show_finding(app, act, id),
-        EvidenceLink::Scan(id) => {
-            crate::panes::scans::select_task(app, *id);
-            app.open_pane(act, crate::panes::Pane::Scans);
+        EvidenceLink::Scan { session, task } => {
+            if session.is(super::host::session()) {
+                crate::panes::scans::select_task(app, *task);
+                app.open_pane(act, crate::panes::Pane::Scans);
+            }
         }
         EvidenceLink::Traffic(id) => {
             app.open_pane(act, crate::panes::Pane::History);
             crate::panes::history::apply_expression(app, &format!("id == {id}"));
         }
+        // A stored path is text anyone could have edited: it opens only if the workspace root
+        // type accepts it (relative, inside, a regular file), the check the links use.
         EvidenceLink::File(path) => {
-            if let Some(host) = app.host.as_ref() {
-                let full = host.workspace_dir.join(path).display().to_string();
-                crate::panes::files::open_in_tab(app, act, &full);
-            }
+            let Some(host) = app.host.clone() else {
+                return;
+            };
+            let path = path.clone();
+            let dir = host.workspace_dir.clone();
+            app.spawn(host.grc_file_exists(path.clone()), move |app, act, ok| {
+                if ok {
+                    let full = dir.join(&path).display().to_string();
+                    crate::panes::files::open_in_tab(app, act, &full);
+                } else {
+                    app.toast(
+                        Tone::Warning,
+                        format!(
+                            "{path} is not a file inside this workspace, so it was not opened."
+                        ),
+                    );
+                }
+            });
         }
     }
 }

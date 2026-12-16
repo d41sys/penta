@@ -4096,6 +4096,7 @@ name = "penta-policy"
 version = "0.1.0-alpha.1"
 dependencies = [
  "brush-parser",
+ "cap-primitives",
  "cap-std",
  "ed25519-dalek",
  "hex",
@@ -4209,6 +4210,7 @@ dependencies = [
  "penta-proxy",
  "penta-pty",
  "penta-workflow",
+ "rand 0.9.5",
  "rcgen",
  "regex",
  "rustc-demangle",

@@ -12,11 +12,13 @@ use std::sync::Arc;
 
 use penta_core::grc::catalogue::{CatControl, Catalogue, CatalogueKind};
 use penta_core::grc::export::{parse_csv, parse_oscal_results};
-use penta_core::grc::posture::{EvidenceLink, EvidenceRef, GapKind, ImplStatus, Posture};
+use penta_core::grc::posture::{
+    EvidenceLink, EvidenceRef, GapKind, ImplStatus, Posture, ScanSession,
+};
 use penta_core::{FindingRecord, WorkspaceLayout, WorkspaceStore};
 use weft::{FileChoice, PanelKind, Runtime};
 
-use super::host::Source;
+use super::host::{self, Source};
 use super::model::{self, Format, Load, Open, Tab};
 use crate::backend::workspace_catalog::create_workspace_dir;
 use crate::{App, Pane};
@@ -248,12 +250,7 @@ fn a_catalogue_to_a_gap_list_to_an_export_that_reads_back() {
             .iter()
             .any(|c| c.link == EvidenceLink::Finding("F-1".into()))
     );
-    assert!(
-        candidates
-            .1
-            .iter()
-            .any(|c| c.link == EvidenceLink::Scan(scan))
-    );
+    assert!(candidates.1.iter().any(|c| c.link == host::scan_link(scan)));
 
     w.act(|app| {
         model::link(
@@ -271,7 +268,7 @@ fn a_catalogue_to_a_gap_list_to_an_export_that_reads_back() {
             app,
             "AC-3",
             EvidenceRef {
-                link: EvidenceLink::Scan(scan),
+                link: host::scan_link(scan),
                 label: "Scan".into(),
             },
         );
@@ -304,7 +301,7 @@ fn a_catalogue_to_a_gap_list_to_an_export_that_reads_back() {
             .iter()
             .map(|e| e.link.clone())
             .collect();
-        assert_eq!(links, vec![EvidenceLink::Scan(scan)]);
+        assert_eq!(links, vec![host::scan_link(scan)]);
     }
 
     // The export tab renders what the pane holds.
@@ -318,7 +315,10 @@ fn a_link_to_a_scan_that_is_gone_shows_as_dangling_and_is_a_gap_again() {
     let mut w = window(|_| {});
     w.choose("nist_csf_2");
     let id = w.open().cat.controls[0].id.clone();
-    let gone = EvidenceLink::Scan(u64::MAX - 7);
+    let gone = EvidenceLink::Scan {
+        session: host::session(),
+        task: u64::MAX - 7,
+    };
     w.act(|app| {
         model::set_status(app, &id, ImplStatus::Implemented);
         model::link(
@@ -334,6 +334,197 @@ fn a_link_to_a_scan_that_is_gone_shows_as_dangling_and_is_a_gap_again() {
     let listing = w.g().gaps_listing().unwrap();
     let at = listing.position(&id).unwrap();
     assert_eq!(listing.rows[at].kinds, vec![GapKind::MissingEvidence]);
+}
+
+#[test]
+fn a_scan_link_from_an_earlier_run_is_dangling_even_when_a_new_scan_has_its_id() {
+    let mut w = window(|_| {});
+    w.choose("nist_csf_2");
+    let (a, b) = (
+        w.open().cat.controls[0].id.clone(),
+        w.open().cat.controls[1].id.clone(),
+    );
+    let total = w.gaps();
+    // What an earlier run stored: a link made with another run's nonce, and an old bare id.
+    let host = w.rt.state().host.clone().unwrap();
+    let (scan, _, _) = host.scan_tasks.insert_task(Default::default()).unwrap();
+    let other_run = EvidenceLink::Scan {
+        session: ScanSession(0x5eed),
+        task: scan,
+    };
+    let legacy = EvidenceLink::Scan {
+        session: ScanSession::NONE,
+        task: scan,
+    };
+    assert_ne!(other_run, host::scan_link(scan));
+    w.act(|app| {
+        for (id, link) in [(&a, &other_run), (&b, &legacy)] {
+            model::set_status(app, id, ImplStatus::Implemented);
+            model::link(
+                app,
+                id,
+                EvidenceRef {
+                    link: link.clone(),
+                    label: "Scan (shop, started 2026-12-14 09:05)".into(),
+                },
+            );
+        }
+    });
+    let dir = w.dir.clone();
+    let temp = w._temp.take();
+    drop(w);
+
+    // A new run: the registry holds a scan with the stored id.
+    let again = open_window(temp, dir);
+    let host = again.rt.state().host.clone().unwrap();
+    // Ids are process-wide, so a scan of the new run cannot be given the old id; the same-id
+    // collision is checked on a live scan's own id instead.
+    let (fresh, _, _) = host.scan_tasks.insert_task(Default::default()).unwrap();
+    let foreign = EvidenceLink::Scan {
+        session: ScanSession(0x5eed),
+        task: fresh,
+    };
+    let bare = EvidenceLink::Scan {
+        session: ScanSession::NONE,
+        task: fresh,
+    };
+    assert_eq!(
+        rt_dangling(
+            &host,
+            vec![foreign.clone(), bare.clone(), host::scan_link(fresh)]
+        ),
+        vec![foreign, bare]
+    );
+    assert!(again.g().dangling.contains(&other_run));
+    assert!(again.g().dangling.contains(&legacy));
+    assert_eq!(again.gaps(), total, "both controls are gaps again");
+    let listing = again.g().gaps_listing().unwrap();
+    for id in [&a, &b] {
+        let at = listing.position(id).unwrap();
+        assert_eq!(listing.rows[at].kinds, vec![GapKind::MissingEvidence]);
+    }
+    for format in [Format::Oscal, Format::Csv] {
+        let read = match format {
+            Format::Oscal => parse_oscal_results(&again.render(format)).unwrap().1,
+            _ => parse_csv(&again.render(format)).unwrap().1,
+        };
+        for id in [&a, &b] {
+            assert!(read.get(id).is_none_or(|s| s.evidence.is_empty()));
+        }
+    }
+    let md = again.render(Format::Markdown);
+    assert!(
+        md.contains(r"\(missing\)"),
+        "the report marks it unresolved"
+    );
+}
+
+fn rt_dangling(host: &crate::host::Host, links: Vec<EvidenceLink>) -> Vec<EvidenceLink> {
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(host.grc_dangling(links))
+        .unwrap()
+}
+
+fn finding_ids_in(text: &str) -> bool {
+    text.contains("F-1")
+}
+
+#[test]
+fn the_export_is_built_from_the_links_as_they_are_when_it_opens() {
+    let mut w = window(|store| store.upsert_finding(&finding("F-1")).unwrap());
+    w.choose("nist_csf_2");
+    let id = w.open().cat.controls[0].id.clone();
+    w.act(|app| {
+        model::set_status(app, &id, ImplStatus::Implemented);
+        model::link(
+            app,
+            &id,
+            EvidenceRef {
+                link: EvidenceLink::Finding("F-1".into()),
+                label: "Title of F-1".into(),
+            },
+        );
+    });
+    assert!(w.g().dangling.is_empty(), "the finding is live when linked");
+    // It goes away without the Controls or Gaps tab being visited.
+    let host = w.rt.state().host.clone().unwrap();
+    host.store.delete_findings(&["F-1".to_string()]).unwrap();
+
+    w.act(|app| model::select_tab(app, Tab::Export));
+    let preview = |w: &Window| w.g().preview.as_ref().map(|p| p.text.to_string());
+    let oscal = preview(&w).expect("rendered on opening the tab");
+    assert!(
+        !finding_ids_in(&oscal),
+        "OSCAL does not count a deleted finding"
+    );
+    for (pick, label) in [(2, "csv"), (3, "markdown")] {
+        w.press("policy-grc-export-format");
+        w.press(&format!("policy-grc-export-format:list:{}", pick - 1));
+        let text = preview(&w).unwrap_or_else(|| panic!("{label} rendered"));
+        if pick == 2 {
+            assert!(!finding_ids_in(&text), "CSV does not count it");
+        } else {
+            assert!(text.contains(r"\(missing\)"), "Markdown marks it missing");
+        }
+    }
+}
+
+#[test]
+fn a_check_of_the_links_that_fails_produces_no_export() {
+    let mut w = window(|_| {});
+    w.choose("nist_csf_2");
+    let id = w.open().cat.controls[0].id.clone();
+    w.act(|app| {
+        model::link(
+            app,
+            &id,
+            EvidenceRef {
+                link: EvidenceLink::File("reports/a.pdf".into()),
+                label: "a".into(),
+            },
+        );
+    });
+    // With the workspace folder gone, a file link cannot be checked.
+    std::fs::remove_dir_all(&w.dir).unwrap();
+    w.act(|app| model::select_tab(app, Tab::Export));
+    assert!(w.g().preview.is_none(), "no export text without the check");
+    let err = w
+        .g()
+        .preview_error
+        .clone()
+        .expect("the pane shows the failure");
+    assert!(
+        err.starts_with("Could not check the evidence links"),
+        "{err}"
+    );
+    assert!(!w.g().preview_busy);
+    let save = w.rt.rect_of("policy-grc-export-save");
+    assert!(save.is_some());
+    assert!(
+        !w.rt.press_key("policy-grc-export-save") || w.g().preview.is_none(),
+        "Save is disabled"
+    );
+}
+
+#[test]
+fn a_stored_file_path_outside_the_workspace_is_not_opened() {
+    let mut w = window(|_| {});
+    let dir = w.dir.clone();
+    std::fs::create_dir_all(dir.join("reports")).unwrap();
+    std::fs::write(dir.join("reports/a.md"), "x").unwrap();
+    let title = |w: &Window| crate::panes::files::tab_title(w.rt.state());
+    let before = title(&w);
+    for path in ["/etc/hosts", "../x", "reports/../../x"] {
+        let link = EvidenceLink::File(path.into());
+        w.rt.update(|app, act| super::evidence::open_link(app, act, &link));
+        w.settle();
+        assert_eq!(title(&w), before, "{path} must not open");
+    }
+    let link = EvidenceLink::File("reports/a.md".into());
+    w.rt.update(|app, act| super::evidence::open_link(app, act, &link));
+    w.settle();
+    assert_eq!(title(&w), "a.md", "a file inside the workspace opens");
 }
 
 #[test]

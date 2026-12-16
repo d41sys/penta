@@ -15,7 +15,7 @@
 //! The rules, numbered as `local://penta-weft-hallmark.md` § 6:
 //! 1. `control-size`: a control is 32 high in a pane body, 28 in the top bar and an island
 //!    header; a control in a row is centred on the row within 0.5 px.
-//! 2. `type`: a text's size is on the scale (11, 12, 13, 15, 17, 22) and its weight is 400, 500 or 600.
+//! 2. `type`: a text's size is on the scale (11, 12, 13, 15, 17, 22) and its weight is 400 or 600 (500 is only looked for inside a tab, a button, a toggle or a tag: a width cannot tell it from 400 elsewhere).
 //! 3. `spacing`: gaps between siblings, and a row's leading inset, are on the scale
 //!    (0, 2, 4, 8, 12, 16, 24, 40).
 //! 4. `inset`: what starts within 28 px of a region's left edge (the island's inside edge, or a
@@ -82,7 +82,10 @@ use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 const TYPE_SCALE: [f32; 6] = [11.0, 12.0, 13.0, 15.0, 17.0, 22.0];
 /// The line heights `ui::text` gives its roles, px.
 const ROLE_LINES: [f32; 6] = [14.0, 16.0, 18.0, 20.0, 24.0, 28.0];
-const WEIGHTS: [u16; 3] = [400, 500, 600];
+/// The weights text is set in: regular and semibold.
+const WEIGHTS: [u16; 2] = [400, 600];
+/// The weight of the words of a tab (`ui::tab_words`) and of weft's own buttons, toggles and tags.
+const TAB_WEIGHT: u16 = 500;
 const SPACE_SCALE: [f32; 8] = [0.0, 2.0, 4.0, 8.0, 12.0, 16.0, 24.0, 40.0];
 const INSET: f32 = 16.0;
 /// The width of a well's line in Lines (`ui::part`'s `LINE`).
@@ -554,6 +557,8 @@ struct Node {
     placeholder: Option<String>,
     value: Option<String>,
     multiline: bool,
+    /// It reads pressed or not (a toggle or a chip): the kit sets its words medium.
+    toggle: bool,
     overlay: bool,
     leaving: bool,
     /// The scroll's (max_x, max_y), for a scroll view.
@@ -576,6 +581,7 @@ impl Node {
             placeholder: s("placeholder"),
             value: s("value"),
             multiline: v.get("multiline").and_then(Value::as_bool) == Some(true),
+            toggle: v.get("checked").is_some_and(|c| !c.is_null()),
             overlay: v.get("overlay").and_then(Value::as_bool) == Some(true),
             leaving: v.get("leaving").and_then(Value::as_bool) == Some(true),
             scroll: v.get("scroll").map(|sc| (f(sc, "max_x"), f(sc, "max_y"))),
@@ -720,8 +726,9 @@ impl Typer {
         out
     }
 
-    /// The face whose glyphs are exactly `b` wide, on the scale first.
-    fn identify(&mut self, s: &str, b: Rect) -> Ident {
+    /// The face whose glyphs are exactly `b` wide, on the scale first; `medium` (inside a tab)
+    /// also tries the tab weight.
+    fn identify(&mut self, s: &str, b: Rect, medium: bool) -> Ident {
         if s.contains('\n') {
             return Ident::Unknown;
         }
@@ -729,11 +736,14 @@ impl Typer {
         // A box up to a pixel wider than a scale face's glyphs was given their width rounded up.
         let mut stretched = false;
         for size in TYPE_SCALE {
-            for weight in WEIGHTS {
+            for weight in WEIGHTS.into_iter().chain([TAB_WEIGHT]) {
                 for mono in [false, true] {
                     for tabular in [false, true] {
                         let face = Face { size, weight, mono };
                         let (nw, nh) = self.measure(s, face, tabular, 0.0);
+                        if weight == TAB_WEIGHT && !medium {
+                            continue;
+                        }
                         if line_ok(b.h, nh, size) && (-0.35..=1.0).contains(&(b.w - nw)) {
                             return Ident::Known(face);
                         }
@@ -895,6 +905,7 @@ impl Rule {
     }
 }
 
+#[derive(Debug)]
 struct Finding {
     owner: String,
     place: String,
@@ -930,8 +941,10 @@ struct Ctx {
     tip_dist: Option<u8>,
     overlay: bool,
     in_cell: bool,
-    /// Inside a tab: its close button is the tab's own part, 24 px.
+    /// Inside a tab: its close button is 24 px.
     in_tab: bool,
+    /// Inside a tab, a button or a tag: the kit's own words there are medium weight.
+    medium: bool,
     /// The grid cell a node is in.
     cell: Option<Rect>,
     /// Inside a kit component's parts: its spacing is the kit's.
@@ -1097,6 +1110,9 @@ impl Lint<'_> {
         if n.role == "tab" {
             ctx.in_tab = true;
         }
+        if n.role == "tab" || n.control() || n.toggle || pill(n) {
+            ctx.medium = true;
+        }
         if n.role == "cell" || n.role == "columnheader" {
             ctx.in_cell = true;
             ctx.cell = Some(n.b);
@@ -1194,7 +1210,7 @@ impl Lint<'_> {
         let ident = if ctx.in_select || fills_cell || ctx.tip_dist.is_some_and(|d| d <= 1) {
             Ident::Unknown
         } else {
-            self.typer.identify(t, n.b)
+            self.typer.identify(t, n.b, ctx.medium)
         };
         match ident {
             Ident::Known(face) => {
@@ -1209,7 +1225,9 @@ impl Lint<'_> {
                             if face.mono { "mono" } else { "sans" }
                         ),
                     );
-                } else if !WEIGHTS.contains(&face.weight) {
+                } else if !WEIGHTS.contains(&face.weight)
+                    && !(face.weight == TAB_WEIGHT && ctx.medium)
+                {
                     self.report(
                         ctx,
                         Rule::Type,
@@ -1317,7 +1335,9 @@ impl Lint<'_> {
 
     // Rule 1.
     fn control(&mut self, n: &Node, ctx: &Ctx) {
-        if ctx.overlay || ctx.in_cell || ctx.in_tab {
+        // A tab's close button is the tab's own part, 24 px; every other control in a tab is
+        // measured.
+        if ctx.overlay || ctx.in_cell || (ctx.in_tab && n.key.ends_with("-close")) {
             return;
         }
         let want = match ctx.zone {
@@ -1562,7 +1582,7 @@ impl Lint<'_> {
     }
 
     fn content_width(&mut self, label: &Node, words: &str) -> f32 {
-        match self.typer.identify(words, label.b) {
+        match self.typer.identify(words, label.b, false) {
             Ident::Known(..) => label.b.w,
             Ident::Unknown => self.typer.narrowest(words, label.b.h).unwrap_or(label.b.w),
         }
@@ -1623,6 +1643,7 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
         overlay: false,
         in_cell: false,
         in_tab: false,
+        medium: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -1634,6 +1655,11 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
     collect_continued(body, &mut continued);
     let mut cut_tabs = Vec::new();
     collect_cut_tabs(body, body.b, &mut cut_tabs);
+    // Only what is inside a cut tab (its own words and close button).
+    let mut in_cut_tab = Vec::new();
+    for tab in cut_tabs {
+        collect_all(tab, &mut in_cut_tab);
+    }
     for (shown, leaf, _) in leaves {
         // What is centred lands where its width puts it, not on the inset; a run that starts
         // where the one before it ends is the same line of text going on.
@@ -1645,11 +1671,7 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
         let b = leaf.b;
         // Something a sideways scroll has cut on the left is scrolled content, not laid out
         // there.
-        if shown.x > b.x + EPS
-            || cut_tabs.iter().any(|t| {
-                b.x >= t.b.x && b.x <= t.b.right() && b.cy() >= t.b.y && b.cy() <= t.b.bottom()
-            })
-        {
+        if shown.x > b.x + EPS || in_cut_tab.iter().any(|p| std::ptr::eq(*p, leaf)) {
             continue;
         }
         for (edge, top, bottom) in &edges {
@@ -1718,6 +1740,14 @@ fn collect_cut_tabs<'a>(n: &'a Node, clip: Rect, out: &mut Vec<&'a Node>) {
     };
     for k in &n.kids {
         collect_cut_tabs(k, clip, out);
+    }
+}
+
+/// `n` and everything under it.
+fn collect_all<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+    out.push(n);
+    for k in &n.kids {
+        collect_all(k, out);
     }
 }
 
@@ -1842,6 +1872,7 @@ fn lint_shot(typer: &mut Typer, shot: &Shot) -> Vec<Finding> {
         overlay: false,
         in_cell: false,
         in_tab: false,
+        medium: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -1951,6 +1982,7 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
         overlay: false,
         in_cell: false,
         in_tab: false,
+        medium: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -2437,6 +2469,7 @@ fn cards(lint: &mut Lint, scope: &Node, owner: &str) {
         overlay: false,
         in_cell: false,
         in_tab: false,
+        medium: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -2518,6 +2551,7 @@ fn rules(lint: &mut Lint, scope: &Node, owner: &str) {
         overlay: false,
         in_cell: false,
         in_tab: false,
+        medium: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -2571,7 +2605,7 @@ fn title_above(lint: &mut Lint, n: &Node, y: f32) -> Option<String> {
     if near
         && n.role == "text"
         && let Some(t) = n.text.as_deref().filter(|t| !t.trim().is_empty())
-        && let Ident::Known(face) = lint.typer.identify(t, n.b)
+        && let Ident::Known(face) = lint.typer.identify(t, n.b, false)
         && face.size >= 15.0
         && face.weight >= 600
     {
@@ -2649,6 +2683,7 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
                     overlay: false,
                     in_cell: false,
                     in_tab: false,
+                    medium: false,
                     cell: None,
                     in_kit: false,
                     in_select: false,
@@ -3188,5 +3223,156 @@ mod baseline {
         let commented =
             "fn a() {\n    // .fill(color::well(t))\n    let s = \".fill(color::well(t))\";\n}";
         assert!(unrounded_fills(commented).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod rules_self {
+    use super::*;
+    use serde_json::json;
+
+    fn ctx(zone: Zone, in_tab: bool) -> Ctx {
+        Ctx {
+            owner: "p".to_string(),
+            zone,
+            clip: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 2000.0,
+                h: 2000.0,
+            },
+            clip_by: "window".to_string(),
+            in_control: None,
+            tip: false,
+            tip_dist: None,
+            overlay: false,
+            in_cell: false,
+            in_tab,
+            medium: in_tab,
+            cell: None,
+            in_kit: false,
+            in_select: false,
+            frame: None,
+        }
+    }
+
+    fn b(x: f32, y: f32, w: f32, h: f32) -> Value {
+        json!({ "x": x, "y": y, "w": w, "h": h })
+    }
+
+    fn with_lint<T>(f: impl FnOnce(&mut Lint) -> T) -> (T, Vec<Finding>) {
+        let mut typer = Typer::new();
+        let lines = single_lines(&mut typer);
+        let mut lint = Lint {
+            typer: &mut typer,
+            lines,
+            place: "1280x800 light t".to_string(),
+            window: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 2000.0,
+                h: 2000.0,
+            },
+            look: Look::Lines,
+            out: Vec::new(),
+        };
+        let r = f(&mut lint);
+        (r, lint.out)
+    }
+
+    fn words_at(weight: u16, in_tab: bool) -> Vec<Finding> {
+        with_lint(|lint| {
+            let face = Face {
+                size: 13.0,
+                weight,
+                mono: false,
+            };
+            let (w, h) = lint.typer.measure("Request", face, false, 0.0);
+            let n = Node::from(&json!({
+                "role": "text", "text": "Request", "bounds": b(16.0, 10.0, w, h)
+            }));
+            lint.text(&n, &ctx(Zone::Body, in_tab));
+        })
+        .1
+    }
+
+    #[test]
+    fn medium_weight_words_are_only_looked_for_where_the_kit_sets_them() {
+        let mut typer = Typer::new();
+        let face = Face {
+            size: 13.0,
+            weight: 500,
+            mono: false,
+        };
+        let (w, h) = typer.measure("Request", face, false, 0.0);
+        let at = Rect {
+            x: 16.0,
+            y: 10.0,
+            w,
+            h,
+        };
+        assert!(matches!(typer.identify("Request", at, true), Ident::Known(f) if f.weight == 500));
+        assert!(
+            !matches!(typer.identify("Request", at, false), Ident::Known(f) if f.weight == 500),
+            "outside a tab, button, toggle or tag a width cannot say 500"
+        );
+        assert!(!WEIGHTS.contains(&500), "rule 2 allows 400 and 600 only");
+        assert_eq!(words_at(500, true).len(), 0);
+        assert_eq!(words_at(400, false).len() + words_at(600, false).len(), 0);
+    }
+
+    #[test]
+    fn a_control_in_a_tab_is_measured_unless_it_is_the_close_button() {
+        let measured = |key: &str| {
+            with_lint(|lint| {
+                let n = Node::from(&json!({
+                    "role": "button", "key": key, "bounds": b(100.0, 0.0, 24.0, 24.0)
+                }));
+                lint.control(&n, &ctx(Zone::Body, true));
+            })
+            .1
+        };
+        assert!(measured("t-tab-1-close").is_empty());
+        let out = measured("t-tab-1-pin");
+        assert!(
+            out.len() == 1 && out[0].rule == Rule::ControlSize,
+            "{out:?}"
+        );
+    }
+
+    /// A body 800 wide with one sideways-scrolling strip holding a tab scrolled out on the
+    /// left (its close button at 17.5 px) and a stray word at 5 px.
+    fn inset_findings(stray_at: f32, cut_tab: bool) -> Vec<Finding> {
+        let text = |t: &str, x: f32| json!({ "role": "text", "text": t, "bounds": b(x, 10.0, 40.0, 16.0) });
+        let tab_x = if cut_tab { -100.0 } else { 100.0 };
+        let tab_inner = if cut_tab { 17.5 } else { 116.0 };
+        let strip = json!({
+            "role": "generic", "key": "strip", "scroll": { "max_x": 300.0, "max_y": 0.0 },
+            "bounds": b(0.0, 0.0, 800.0, 40.0),
+            "children": [
+                { "role": "tab", "key": "tab", "bounds": b(tab_x, 0.0, 200.0, 40.0),
+                  "children": [text("close", tab_inner)] },
+                text("stray", stray_at),
+            ]
+        });
+        let body = Node::from(&json!({
+            "role": "generic", "key": "shell-island-t-body", "bounds": b(0.0, 0.0, 800.0, 400.0),
+            "children": [strip]
+        }));
+        with_lint(|lint| insets(lint, &body, "t")).1
+    }
+
+    #[test]
+    fn the_inset_rule_skips_only_what_a_sideways_scroll_cut_on_the_left() {
+        // Nothing cut: both a tab's words at 17.5 and a stray word at 5 are findings.
+        let out = inset_findings(5.0, false);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].detail.contains("5.0 px"), "{out:?}");
+        // The cut tab's own words are skipped; the stray word in the same scroll view is not.
+        let out = inset_findings(5.0, true);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].detail.contains("5.0 px"), "{out:?}");
+        // With nothing stray, the cut tab alone is clean; an uncut tab's words at 17.5 are not.
+        assert!(inset_findings(16.0, true).is_empty());
     }
 }

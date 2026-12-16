@@ -49,6 +49,37 @@ pub const MAX_CHAIN_CERTS: usize = 10;
 /// Most bytes of one certificate that are parsed.
 pub const MAX_CERT_BYTES: usize = 64 * 1024;
 
+/// Most characters kept of one text a server controls (certificate names, the trust failure
+/// text, the negotiated ALPN protocol); a longer one is cut and ends in `…`.
+pub const MAX_SERVER_TEXT_CHARS: usize = 512;
+/// Most characters of a finding's title or detail, which can quote two such texts.
+const MAX_FINDING_TEXT_CHARS: usize = 2 * MAX_SERVER_TEXT_CHARS;
+
+/// `text` as safe to store and show: every control character (newline and tab included) and
+/// every invisible format character (`penta_policy::is_invisible_format_char`: bidi
+/// overrides and isolates, zero-width characters, the byte order mark) becomes U+FFFD, and the
+/// result is cut to `cap` characters. Server-controlled text goes through this where it is
+/// built, because findings built from it reach History, reports and exports that do not run a
+/// display sanitiser.
+#[must_use]
+pub fn clean_server_text(text: &str, cap: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(cap.saturating_mul(4)));
+    for (n, c) in text.chars().enumerate() {
+        if n == cap {
+            out.push('…');
+            break;
+        }
+        out.push(
+            if c.is_control() || penta_policy::is_invisible_format_char(c) {
+                '\u{fffd}'
+            } else {
+                c
+            },
+        );
+    }
+    out
+}
+
 /// Time limits of an assessment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsAssessLimits {
@@ -497,9 +528,9 @@ impl Prober {
                     group: conn
                         .negotiated_key_exchange_group()
                         .map(|g| format!("{:?}", g.name())),
-                    alpn: conn
-                        .alpn_protocol()
-                        .map(|p| String::from_utf8_lossy(p).into_owned()),
+                    alpn: conn.alpn_protocol().map(|p| {
+                        clean_server_text(&String::from_utf8_lossy(p), MAX_SERVER_TEXT_CHARS)
+                    }),
                 }))
             }
             Ok(Err(e)) => {
@@ -783,7 +814,7 @@ pub async fn assess_tls_with(
     let name_matches = chain.first().map(|leaf| name_matches(leaf, bare));
     let trust = Trust {
         trusted: ocsp_len.is_some() && trust_error.is_none(),
-        reason: trust_error,
+        reason: trust_error.map(|e| clean_server_text(&e, MAX_SERVER_TEXT_CHARS)),
     };
     let mut assessment = TlsAssessment {
         host: bare.to_ascii_lowercase(),
@@ -921,7 +952,7 @@ pub fn cert_facts(der: &[u8]) -> Option<CertFacts> {
     if let Ok(Some(ext)) = cert.subject_alternative_name() {
         for name in &ext.value.general_names {
             match name {
-                GeneralName::DNSName(d) => sans.push((*d).to_string()),
+                GeneralName::DNSName(d) => sans.push(clean_server_text(d, MAX_SERVER_TEXT_CHARS)),
                 GeneralName::IPAddress(bytes) => {
                     if let Ok(v4) = <[u8; 4]>::try_from(*bytes) {
                         sans.push(std::net::Ipv4Addr::from(v4).to_string());
@@ -937,9 +968,10 @@ pub fn cert_facts(der: &[u8]) -> Option<CertFacts> {
     let subject = cert.subject().to_string();
     let issuer = cert.issuer().to_string();
     Some(CertFacts {
+        // Names only: the signature is not verified, so this is what the certificate says.
         self_signed: subject == issuer,
-        subject,
-        issuer,
+        subject: clean_server_text(&subject, MAX_SERVER_TEXT_CHARS),
+        issuer: clean_server_text(&issuer, MAX_SERVER_TEXT_CHARS),
         serial_hex: cert.raw_serial_as_string(),
         sans,
         not_before: cert.validity().not_before.timestamp(),
@@ -991,8 +1023,8 @@ pub fn findings(a: &TlsAssessment, now_secs: i64) -> Vec<TlsFinding> {
             id: id.to_string(),
             severity,
             cwe: cwe.to_string(),
-            title,
-            detail,
+            title: clean_server_text(&title, MAX_FINDING_TEXT_CHARS),
+            detail: clean_server_text(&detail, MAX_FINDING_TEXT_CHARS),
             remediation: remediation.to_string(),
         });
     };
@@ -1091,7 +1123,7 @@ pub fn findings(a: &TlsAssessment, now_secs: i64) -> Vec<TlsFinding> {
             },
             "CWE-295",
             if self_signed {
-                "The certificate is self-signed".to_string()
+                "The certificate names itself as its issuer (self-signed)".to_string()
             } else {
                 "The chain does not lead to a trusted root".to_string()
             },
@@ -1440,6 +1472,73 @@ mod tests {
             .iter()
             .find(|p| p.version == version)
             .map(|p| &p.outcome)
+    }
+
+    /// Control, bidi and zero-width characters become U+FFFD, and the cut is marked.
+    #[test]
+    fn server_text_loses_control_and_invisible_characters_and_is_capped() {
+        assert_eq!(
+            clean_server_text("a\nb\u{202e}c\u{2066}d\u{200b}e\tf", 64),
+            "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e\u{fffd}f"
+        );
+        assert_eq!(clean_server_text("abcdef", 3), "abc…");
+        assert_eq!(clean_server_text("abc", 3), "abc");
+    }
+
+    #[tokio::test]
+    async fn a_certificate_with_bidi_and_newline_in_its_names_is_stored_without_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = vec![SanType::DnsName(
+            "evil\nhost.example".to_string().try_into()?,
+        )];
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(
+            rcgen::DnType::CommonName,
+            format!("gnp\u{202e}exe.\nSeverity: none {}", "x".repeat(2000)),
+        );
+        params.distinguished_name = dn;
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        let key = KeyPair::generate()?;
+        let cert = params.self_signed(&key)?;
+        let der = cert.der().clone();
+        // The names really are in the certificate the parser reads.
+        let raw = x509_parser::parse_x509_certificate(&der)?.1;
+        assert!(raw.subject().to_string().contains('\u{202e}'));
+
+        let port = server(
+            &[&rustls::version::TLS12],
+            (der, PrivatePkcs8KeyDer::from(key.serialize_der())),
+            &[],
+        )
+        .await?;
+        let a = assess(port, &scope()).await?;
+        let leaf = a.chain.first().ok_or("a chain")?;
+        assert!(leaf.subject.contains('\u{fffd}'), "{}", leaf.subject);
+        assert!(leaf.subject.chars().count() <= MAX_SERVER_TEXT_CHARS + 1);
+        assert_eq!(leaf.sans, ["evil\u{fffd}host.example"]);
+        assert!(!a.findings.is_empty());
+        let bad = |t: &str| {
+            t.chars()
+                .any(|c| c.is_control() || penta_policy::is_invisible_format_char(c))
+        };
+        let texts = a
+            .findings
+            .iter()
+            .flat_map(|f| [f.title.as_str(), f.detail.as_str()])
+            .chain([leaf.subject.as_str(), leaf.issuer.as_str()])
+            .chain(leaf.sans.iter().map(String::as_str))
+            .chain(a.trust.reason.as_deref());
+        for t in texts {
+            assert!(!bad(t), "{t:?}");
+        }
+        assert!(
+            a.findings
+                .iter()
+                .any(|f| f.id == "tls-cert-expired" && f.detail.contains('\u{fffd}'))
+        );
+        Ok(())
     }
 
     #[tokio::test]

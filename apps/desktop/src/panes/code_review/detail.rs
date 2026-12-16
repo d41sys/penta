@@ -36,7 +36,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 fn title_of(rule_id: &str) -> String {
-    rule_info(rule_id).map_or_else(|| rule_id.to_string(), |r| r.title.to_string())
+    rule_info(rule_id).map_or_else(|| ident(rule_id), |r| r.title.to_string())
 }
 
 /// What the last scan covered, and what it left out and why.
@@ -83,7 +83,7 @@ fn summary(app: &App, cx: &Cx) -> El<App> {
     if !sum.skipped.is_empty() {
         c = c.child(ui::text::label(t, "Left out"));
         for s in &sum.skipped {
-            let line = format!("{}: {}", s.file, s.reason);
+            let line = format!("{}: {}", ident(&s.file), s.reason);
             c = c.child(
                 ui::text::caption(t, line.clone())
                     .tooltip(line)
@@ -131,7 +131,7 @@ fn finding(app: &App, cx: &Cx, item: &Item) -> El<App> {
             )),
         );
     }
-    let place = format!("{}:{}:{}", f.file, f.line, f.col);
+    let place = format!("{}:{}:{}", ident(&f.file), f.line, f.col);
     let head = ui::strip_head(
         cx,
         vec![
@@ -269,7 +269,7 @@ fn trace(app: &App, cx: &Cx, item: &Item) -> El<App> {
             StepRole::Step => "Flows to",
             StepRole::Sink => "Sink",
         };
-        let place = format!("{}:{}  {}", s.file, s.line, s.message);
+        let place = format!("{}:{}  {}", ident(&s.file), s.line, s.message);
         grid::Table::new(&ink, &TRACE_COLS)
             .row(
                 r.step == Some(n),

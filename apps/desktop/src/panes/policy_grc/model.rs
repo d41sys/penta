@@ -580,6 +580,16 @@ pub fn refresh_dangling(app: &mut App) {
     let id = open.cat.id.clone();
     let links: Vec<EvidenceLink> = app.policy_grc.link_counts.keys().cloned().collect();
     app.spawn(host.grc_dangling(links), move |app, _, dangling| {
+        let dangling = match dangling {
+            Ok(d) => d,
+            Err(e) => {
+                app.toast(
+                    Tone::Danger,
+                    format!("Could not check the evidence links: {e}"),
+                );
+                return;
+            }
+        };
         let st = &mut app.policy_grc;
         if st.open.as_ref().is_none_or(|o| o.cat.id != id) {
             return;

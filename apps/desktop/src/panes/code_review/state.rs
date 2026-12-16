@@ -275,8 +275,6 @@ pub(super) struct Review {
     pub(super) gen_: u64,
     pub(super) error: Option<String>,
     pub(super) summary: Option<Summary>,
-    /// The key the findings are stored under: the folder, or the folder with its range.
-    pub(super) scope: String,
     /// Every path shown in the tree: the folder's files and the files findings are in.
     pub(super) paths: Arc<Vec<String>>,
     pub(super) items: Arc<Vec<Item>>,
@@ -324,7 +322,6 @@ impl Default for Review {
             gen_: 0,
             error: None,
             summary: None,
-            scope: String::new(),
             paths: Arc::default(),
             items: Arc::default(),
             by_file: HashMap::new(),

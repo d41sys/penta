@@ -53,7 +53,7 @@ pub const MAX_REVIEW_NOTE_BYTES: usize = 16 * 1024;
 
 impl WorkspaceStore {
     /// Stores `findings` as the current findings of `source_key` (`builtin`, `opengrep`,
-    /// `sarif:<tool>`) for the folder `root`, and marks the ones that source had before and
+    /// `sarif:<tool>:<path>`) for the folder `root`, and marks the ones that source had before and
     /// no longer reports as fixed. Returns how many became fixed.
     pub fn save_review_scan(
         &self,

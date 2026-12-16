@@ -219,7 +219,7 @@ fn tree_row(app: &App, cx: &Cx, i: usize, tr: &TreeRow) -> El<App> {
         .child(
             grid::mono(
                 &ink,
-                tr.name.clone(),
+                ident(&tr.name),
                 if tr.dir { ink.strong } else { ink.body },
             )
             .min_w(0.0)
@@ -230,9 +230,9 @@ fn tree_row(app: &App, cx: &Cx, i: usize, tr: &TreeRow) -> El<App> {
     let path = tr.path.clone();
     let dir = tr.dir;
     let tip = if tr.dir {
-        format!("{} (folder)", tr.path)
+        format!("{} (folder)", ident(&tr.path))
     } else {
-        tr.path.clone()
+        ident(&tr.path)
     };
     grid::Table::new(&ink, &TREE_COLS)
         .row(selected, vec![Some(name), counts])
@@ -294,11 +294,7 @@ fn findings_list(app: &App, cx: &Cx) -> El<App> {
             let chosen = r.selected.as_deref() == Some(f.fingerprint.as_str());
             let fp = f.fingerprint.clone();
             let idx = r.list[i];
-            let rule = f
-                .rule_id
-                .strip_prefix("penta.")
-                .unwrap_or(&f.rule_id)
-                .to_string();
+            let rule = ident(f.rule_id.strip_prefix("penta.").unwrap_or(&f.rule_id));
             let tone = if matches!(status, Status::Dismissed | Status::Fixed) {
                 Tone::Neutral
             } else {
@@ -314,7 +310,11 @@ fn findings_list(app: &App, cx: &Cx) -> El<App> {
                     chosen,
                     vec![
                         Some(ui::tag(cx, word, tone)),
-                        Some(grid::mono(&ink, format!("{}:{}", f.file, f.line), ink.body)),
+                        Some(grid::mono(
+                            &ink,
+                            format!("{}:{}", ident(&f.file), f.line),
+                            ink.body,
+                        )),
                         Some(grid::words(&ink, rule, ink.muted)),
                     ],
                 )

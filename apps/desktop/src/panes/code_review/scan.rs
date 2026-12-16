@@ -54,12 +54,26 @@ fn range_of(st: &State) -> Result<Option<(String, String)>, String> {
 /// Everything a read or a scan brings back.
 pub(super) struct Loaded {
     pub(super) root: PathBuf,
-    pub(super) scope: String,
     pub(super) files: Vec<String>,
     pub(super) items: Vec<Item>,
     pub(super) triage: HashMap<String, Triage>,
     pub(super) excluded: HashSet<String>,
     pub(super) summary: Option<Summary>,
+}
+
+/// The key the findings of a folder (or of a range in it) are stored under. Every save and
+/// every load of the current source takes it from here.
+fn scope_key(root_key: &str, range: Option<&(String, String)>) -> String {
+    match range {
+        None => root_key.to_string(),
+        Some((b, h)) => format!("{root_key}#{b}..{h}"),
+    }
+}
+
+/// [`scope_key`] for `root` as the confined repository reports it, the way a load names it.
+fn scope_of(root: &Path, range: Option<&(String, String)>) -> Result<String, String> {
+    let repo = ConfinedRepo::open(root).map_err(|e| e.to_string())?;
+    Ok(scope_key(&repo.root_path().display().to_string(), range))
 }
 
 /// Reads the folder's (or the range's) files and the findings kept for it, scanning first when
@@ -91,10 +105,7 @@ pub(super) fn load_blocking(
             (files, Some(diff))
         }
     };
-    let scope = match &range {
-        None => root_key.clone(),
-        Some((b, h)) => format!("{root_key}#{b}..{h}"),
-    };
+    let scope = scope_key(&root_key, range.as_ref());
     let mut summary = None;
     if scan {
         let report = engine::scan_files(&repo, &files, cancel);
@@ -144,7 +155,6 @@ pub(super) fn load_blocking(
     };
     Ok(Loaded {
         root,
-        scope,
         files,
         items,
         triage,
@@ -161,7 +171,6 @@ pub(super) fn apply(app: &mut App, loaded: Loaded) {
     if let Some(sum) = loaded.summary {
         st.review.summary = Some(sum);
     }
-    st.review.scope = loaded.scope;
     st.review
         .apply(loaded.files, loaded.items, loaded.triage, loaded.excluded);
 }
@@ -726,7 +735,6 @@ pub(super) fn import_action(app: &mut App) {
         return;
     }
     let store = app.host.as_ref().map(|h| h.store.clone());
-    let scope = app.code_review.review.scope.clone();
     let range = match range_of(&app.code_review) {
         Ok(r) => r,
         Err(e) => {
@@ -754,8 +762,7 @@ pub(super) fn import_action(app: &mut App) {
                     &root,
                     range,
                     store.as_ref(),
-                    &scope,
-                    &format!("sarif:{}", import.tool),
+                    &sarif_source(&import.tool, &rel),
                     &import,
                     now,
                 )?;
@@ -771,6 +778,7 @@ pub(super) fn import_action(app: &mut App) {
             app.code_review.review.job = None;
             match res {
                 Ok((loaded, tool, left_out)) => {
+                    let tool = ident(&tool);
                     let n = loaded.items.iter().filter(|i| !i.fixed).count();
                     apply(app, loaded);
                     let r = &mut app.code_review.review;
@@ -793,6 +801,14 @@ pub(super) fn import_action(app: &mut App) {
     );
 }
 
+/// The source an imported SARIF file is kept as: its tool and its path in the folder, so a
+/// second file naming the same tool never replaces the first, and importing a file again
+/// replaces only its own findings.
+fn sarif_source(tool: &str, rel: &str) -> String {
+    let rel = rel.trim().trim_start_matches("./");
+    format!("sarif:{tool}:{rel}")
+}
+
 /// Keeps an imported report's findings as the source `source_key`, with fingerprints that are
 /// that source's own, and reads the whole section back. The report's suppressions are shown,
 /// never applied as a decision.
@@ -800,7 +816,6 @@ fn persist_import(
     root: &Path,
     range: Option<(String, String)>,
     store: Option<&penta_core::WorkspaceStore>,
-    scope: &str,
     source_key: &str,
     import: &engine::SarifImport,
     now: i64,
@@ -811,11 +826,10 @@ fn persist_import(
     for f in &mut findings {
         engine::qualify_fingerprint(source_key, f);
     }
-    let root_key = root.display().to_string();
-    let scope = if scope.is_empty() { &root_key } else { scope };
     if let Some(store) = store {
+        let scope = scope_of(root, range.as_ref())?;
         store
-            .save_review_scan(scope, source_key, &findings, now)
+            .save_review_scan(&scope, source_key, &findings, now)
             .map_err(|e| e.to_string())?;
     }
     load_blocking(root, range, store, false, &AtomicBool::new(false), now)
@@ -908,7 +922,6 @@ pub(super) fn run_opengrep_action(app: &mut App) {
             return;
         }
     };
-    let scope = app.code_review.review.scope.clone();
     let r = &mut app.code_review.review;
     r.job = Some(Job::Opengrep);
     r.opengrep_hint = None;
@@ -930,15 +943,7 @@ pub(super) fn run_opengrep_action(app: &mut App) {
             let import = opengrep::run(&program, &canon, &rule, &deny).await?;
             let n = import.findings.len();
             let loaded = tokio::task::spawn_blocking(move || {
-                persist_import(
-                    &canon,
-                    range,
-                    store.as_ref(),
-                    &scope,
-                    "opengrep",
-                    &import,
-                    now,
-                )
+                persist_import(&canon, range, store.as_ref(), "opengrep", &import, now)
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -979,16 +984,11 @@ pub(super) fn save_source(app: &mut App, source_key: &'static str, findings: Vec
         return;
     };
     let range = range_of(&app.code_review).ok().flatten();
-    let scope = app.code_review.review.scope.clone();
     let now = now_ms();
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let scope = if scope.is_empty() {
-                    root.display().to_string()
-                } else {
-                    scope
-                };
+                let scope = scope_of(&root, range.as_ref())?;
                 store
                     .save_review_scan(&scope, source_key, &findings, now)
                     .map_err(|e| e.to_string())?;
@@ -1009,4 +1009,103 @@ pub(super) fn save_source(app: &mut App, source_key: &'static str, findings: Vec
             Err(e) => app.code_review.review.error = Some(e),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    fn sarif(tool: &str, file: &str, rule: &str) -> String {
+        format!(
+            r#"{{"version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"{tool}","rules":[]}}}},"results":[{{"ruleId":"{rule}","level":"warning","message":{{"text":"m"}},"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":"{file}"}},"region":{{"startLine":1}}}}}}]}}]}}]}}"#
+        )
+    }
+
+    fn import(
+        root: &Path,
+        range: Option<(String, String)>,
+        store: &penta_core::WorkspaceStore,
+        rel: &str,
+        text: &str,
+    ) -> Loaded {
+        let import = engine::parse_sarif(text, Some(root)).unwrap();
+        persist_import(
+            root,
+            range,
+            Some(store),
+            &sarif_source(&import.tool, rel),
+            &import,
+            1,
+        )
+        .unwrap()
+    }
+
+    fn live(l: &Loaded) -> Vec<String> {
+        let mut v: Vec<String> = l
+            .items
+            .iter()
+            .filter(|i| !i.fixed)
+            .map(|i| i.f.rule_id.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn repo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("penta-scan-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "commit.gpgsign=false", "-C"])
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("a.js"), "const a = 1;\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "one"]);
+        std::fs::write(dir.join("a.js"), "const a = 2;\n").unwrap();
+        git(&["commit", "-q", "-am", "two"]);
+        dir
+    }
+
+    #[test]
+    fn a_report_imported_with_a_range_chosen_before_any_scan_shows_and_survives_a_reload() {
+        let dir = repo("range");
+        let db = tempfile::tempdir().unwrap();
+        let store = penta_core::WorkspaceStore::open(db.path().join("w.db")).unwrap();
+        let range = Some(("HEAD~1".to_string(), "HEAD".to_string()));
+        let loaded = import(
+            &dir,
+            range.clone(),
+            &store,
+            "r.sarif",
+            &sarif("T", "a.js", "R1"),
+        );
+        assert_eq!(live(&loaded), ["R1"]);
+        let again =
+            load_blocking(&dir, range, Some(&store), false, &AtomicBool::new(false), 2).unwrap();
+        assert_eq!(live(&again), ["R1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_files_naming_one_tool_both_stay_and_a_re_import_replaces_only_its_own() {
+        let dir = repo("two");
+        let db = tempfile::tempdir().unwrap();
+        let store = penta_core::WorkspaceStore::open(db.path().join("w.db")).unwrap();
+        let first = import(&dir, None, &store, "a.sarif", &sarif("T", "a.js", "A1"));
+        assert_eq!(live(&first), ["A1"]);
+        let both = import(&dir, None, &store, "b.sarif", &sarif("T", "a.js", "B1"));
+        assert_eq!(live(&both), ["A1", "B1"]);
+        let redone = import(&dir, None, &store, "a.sarif", &sarif("T", "a.js", "A2"));
+        assert_eq!(live(&redone), ["A2", "B1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

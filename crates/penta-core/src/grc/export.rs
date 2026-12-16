@@ -423,7 +423,10 @@ mod tests {
         p.link(
             &first,
             EvidenceRef {
-                link: EvidenceLink::Scan(4),
+                link: EvidenceLink::Scan {
+                    session: crate::grc::posture::ScanSession(4),
+                    task: 4,
+                },
                 label: "Crawl".into(),
             },
         );
@@ -495,10 +498,14 @@ mod tests {
     #[test]
     fn the_report_lists_gaps_and_marks_missing_evidence() {
         let (cat, p) = sample();
-        let dangling: HashSet<_> = [EvidenceLink::Scan(4)].into();
+        let dangling: HashSet<_> = [EvidenceLink::Scan {
+            session: crate::grc::posture::ScanSession(4),
+            task: 4,
+        }]
+        .into();
         let text = markdown_report(&cat, &p, "Acme", "2026-06-01", &dangling);
         assert!(text.contains("## Gaps ("));
-        assert!(text.contains("scan:4 \\(missing\\)"));
+        assert!(text.contains("scan:4-4 \\(missing\\)"));
         assert!(text.contains("Review overdue"));
     }
 }

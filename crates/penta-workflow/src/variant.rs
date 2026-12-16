@@ -11,7 +11,7 @@
 //!    from confirmed findings and a confined pure-Rust deterministic variant scanner
 //!    operating over [`ConfinedRepo`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
@@ -28,16 +28,12 @@ pub const MAX_ROUTES_PER_FILE: usize = 256;
 pub const MAX_ROUTES_PER_REPO: usize = 4_096;
 /// Maximum byte length allowed for an extracted route path.
 pub const MAX_ROUTE_PATH_LEN: usize = 512;
-/// Maximum bytes inspected per source line during route extraction and variant sweeping.
+/// Maximum bytes inspected per source line during route extraction.
 pub const MAX_LINE_SCAN_BYTES: usize = 4_096;
-/// Maximum files inspected during repository route extraction or local variant sweep.
+/// Maximum files inspected during repository route extraction.
 pub const MAX_SWEEP_FILES: usize = 4_096;
-/// Maximum variant matches returned from a single sweep.
-pub const MAX_VARIANT_MATCHES: usize = 512;
 /// Maximum byte length of a generated Opengrep rule identifier.
 pub const MAX_RULE_ID_LEN: usize = 128;
-/// Maximum byte length of a stored match snippet.
-pub const MAX_SNIPPET_BYTES: usize = 240;
 /// Maximum byte size accepted when parsing an Opengrep YAML rule file (256 KiB).
 pub const MAX_YAML_RULE_BYTES: usize = 256 * 1024;
 /// Maximum number of rules allowed in a parsed Opengrep YAML rule file.
@@ -598,30 +594,6 @@ pub struct OpengrepVariantRule {
     pub languages: Vec<String>,
     pub spec: OpengrepRuleFile,
     pub yaml: String,
-}
-
-/// Single line-anchored hit returned by [`run_local_variant_sweep`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VariantMatch {
-    pub rule_id: String,
-    pub file_path: String,
-    pub line: u32,
-    pub sink_kind: VariantSinkKind,
-    pub is_origin: bool,
-    pub matched_pattern: String,
-    pub snippet: String,
-}
-
-/// Aggregated result of sweeping a [`ConfinedRepo`] with an [`OpengrepVariantRule`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VariantSweepReport {
-    pub rule_id: String,
-    pub sink_kind: VariantSinkKind,
-    pub files_scanned: usize,
-    pub files_skipped: usize,
-    pub origin_matches: usize,
-    pub variant_matches: usize,
-    pub matches: Vec<VariantMatch>,
 }
 
 // ============================================================================
@@ -2647,158 +2619,6 @@ fn build_opengrep_patterns(
     }
 }
 
-// ============================================================================
-// Pure-Rust Confined Deterministic Variant Scanner
-// ============================================================================
-
-/// Sweep a [`ConfinedRepo`] offline using a generated [`OpengrepVariantRule`].
-///
-/// Re-parses `rule.yaml` through [`parse_opengrep_rule_yaml`] first to guarantee the
-/// YAML rule is syntactically and semantically valid before scanning any file.
-pub fn run_local_variant_sweep(
-    repo: &ConfinedRepo,
-    rule: &OpengrepVariantRule,
-) -> Result<VariantSweepReport, VariantError> {
-    let parsed_file = parse_opengrep_rule_yaml(&rule.yaml)?;
-    let parsed_rule = parsed_file.rules.first().ok_or_else(|| {
-        VariantError::InvalidRule("parsed Opengrep rule file is empty".to_string())
-    })?;
-
-    let sink_kind =
-        VariantSinkKind::parse(&parsed_rule.metadata.sink_kind).unwrap_or(rule.sink_kind);
-    let custom_anchors = if sink_kind == VariantSinkKind::CustomSnippet {
-        extract_custom_rule_anchors(parsed_rule)
-    } else {
-        Vec::new()
-    };
-
-    let files = repo.list_files(MAX_SWEEP_FILES)?;
-    let mut files_scanned = 0usize;
-    let mut files_skipped = 0usize;
-    let mut matches = Vec::new();
-
-    for rel_path in files {
-        if matches.len() >= MAX_VARIANT_MATCHES {
-            break;
-        }
-        if !file_matches_opengrep_languages(&rel_path, &parsed_rule.languages) {
-            continue;
-        }
-        let Ok(content) = repo.read_file_to_string(&rel_path) else {
-            files_skipped += 1;
-            continue;
-        };
-        files_scanned += 1;
-
-        for (idx, raw_line) in content.lines().enumerate() {
-            if matches.len() >= MAX_VARIANT_MATCHES {
-                break;
-            }
-            let line = bounded_line(raw_line);
-            if is_comment_only_line(line) {
-                continue;
-            }
-            if let Some(matched_pattern) = match_variant_line(sink_kind, line, &custom_anchors) {
-                let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-                let is_origin = rel_path == parsed_rule.metadata.source_file
-                    && line_no == parsed_rule.metadata.source_line;
-                matches.push(VariantMatch {
-                    rule_id: parsed_rule.id.clone(),
-                    file_path: rel_path.clone(),
-                    line: line_no,
-                    sink_kind,
-                    is_origin,
-                    matched_pattern,
-                    snippet: truncate_utf8(line.trim(), MAX_SNIPPET_BYTES).to_string(),
-                });
-            }
-        }
-    }
-
-    matches.sort_by(|a, b| {
-        a.is_origin
-            .cmp(&b.is_origin)
-            .then_with(|| a.file_path.cmp(&b.file_path))
-            .then_with(|| a.line.cmp(&b.line))
-    });
-
-    let origin_matches = matches.iter().filter(|m| m.is_origin).count();
-    let variant_matches = matches.len().saturating_sub(origin_matches);
-
-    Ok(VariantSweepReport {
-        rule_id: parsed_rule.id.clone(),
-        sink_kind,
-        files_scanned,
-        files_skipped,
-        origin_matches,
-        variant_matches,
-        matches,
-    })
-}
-
-fn file_matches_opengrep_languages(rel_path: &str, languages: &[String]) -> bool {
-    let ext = file_extension_lower(rel_path);
-    for lang in languages {
-        let matched = match lang.as_str() {
-            "typescript" => matches!(ext.as_str(), "ts" | "tsx"),
-            "javascript" => matches!(ext.as_str(), "js" | "jsx" | "mjs" | "cjs"),
-            "python" => ext == "py",
-            "rust" => ext == "rs",
-            "go" => ext == "go",
-            "java" => ext == "java",
-            "kotlin" => ext == "kt",
-            "generic" => matches!(
-                ext.as_str(),
-                "ts" | "tsx" | "js" | "jsx" | "py" | "rs" | "go" | "java" | "kt" | "rb" | "php"
-            ),
-            _ => false,
-        };
-        if matched {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_comment_only_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.is_empty()
-        || trimmed.starts_with("//")
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-}
-
-fn match_variant_line(
-    sink_kind: VariantSinkKind,
-    line: &str,
-    custom_anchors: &[String],
-) -> Option<String> {
-    match sink_kind {
-        VariantSinkKind::SqlInjection => {
-            line_has_sql_injection_sink(line).then(|| "sql-dynamic-interpolation".to_string())
-        }
-        VariantSinkKind::ShellCommandInjection => {
-            line_has_shell_injection_sink(line).then(|| "shell-dynamic-exec".to_string())
-        }
-        VariantSinkKind::SsrfFetch => {
-            line_has_ssrf_sink(line).then(|| "ssrf-dynamic-fetch".to_string())
-        }
-        VariantSinkKind::UnsafeDeserialization => {
-            line_has_deserialization_sink(line).then(|| "unsafe-deserialization".to_string())
-        }
-        VariantSinkKind::MissingAuthMiddleware => line_has_unauthenticated_sensitive_route(line)
-            .then(|| "missing-auth-middleware".to_string()),
-        VariantSinkKind::CustomSnippet => {
-            if !custom_anchors.is_empty() && custom_anchors.iter().all(|tok| line.contains(tok)) {
-                Some(format!("custom-anchors({})", custom_anchors.join(",")))
-            } else {
-                None
-            }
-        }
-    }
-}
-
 fn line_has_sql_injection_sink(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     let has_sql_stmt = (lower.contains("select ") && lower.contains(" from "))
@@ -2968,69 +2788,4 @@ fn line_has_deserialization_sink(line: &str) -> bool {
         || lower.contains(".readobject(")
         || lower.contains("node-serialize")
         || lower.contains("new function(")
-}
-
-fn line_has_unauthenticated_sensitive_route(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    let is_route_decl = lower.contains(".get(")
-        || lower.contains(".post(")
-        || lower.contains(".put(")
-        || lower.contains(".delete(")
-        || lower.contains(".route(")
-        || lower.contains("@app.route(")
-        || lower.contains("@router.");
-    if !is_route_decl {
-        return false;
-    }
-    let is_sensitive = lower.contains("/admin")
-        || lower.contains("/internal")
-        || lower.contains("/billing")
-        || lower.contains("/debug")
-        || lower.contains("/users");
-    if !is_sensitive {
-        return false;
-    }
-    let has_auth_guard = lower.contains("requireauth")
-        || lower.contains("authenticate")
-        || lower.contains("authmiddleware")
-        || lower.contains("isadmin")
-        || lower.contains("require_auth")
-        || lower.contains("jwt")
-        || lower.contains("guard")
-        || lower.contains("login_required")
-        || lower.contains("preauthorize")
-        || lower.contains("depends(");
-    !has_auth_guard
-}
-
-fn extract_custom_rule_anchors(rule: &OpengrepRuleSpec) -> Vec<String> {
-    let first_pattern = rule.pattern.as_deref().or_else(|| {
-        rule.pattern_either
-            .as_ref()
-            .and_then(|list| list.first())
-            .map(|c| c.pattern.as_str())
-    });
-    let Some(pat) = first_pattern else {
-        return Vec::new();
-    };
-    let mut anchors = BTreeSet::new();
-    let mut current = String::new();
-    for ch in pat.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '$') {
-            current.push(ch);
-        } else {
-            push_anchor_token(&mut anchors, &current);
-            current.clear();
-        }
-    }
-    push_anchor_token(&mut anchors, &current);
-    anchors.into_iter().take(4).collect()
-}
-
-fn push_anchor_token(anchors: &mut BTreeSet<String>, token: &str) {
-    let clean = token.trim_matches('.');
-    if clean.len() < 3 || clean.starts_with('$') || clean.contains("...") {
-        return;
-    }
-    anchors.insert(clean.to_string());
 }

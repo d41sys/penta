@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use super::run::FuzzApproval;
 use penta_policy::{ActionRisk, EgressPacer, PinnedResolver, ScopePolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -232,25 +233,32 @@ pub struct Case {
     pub payload: Vec<u8>,
 }
 
-/// Sends `baseline`, then each case on a connection of its own, paced, and reports a row for
+/// The cases of a fuzz run: the unchanged `baseline` first, then each of `cases`.
+#[must_use]
+pub fn series(baseline: Vec<u8>, cases: Vec<Case>) -> Vec<Case> {
+    std::iter::once(Case {
+        label: "original".to_string(),
+        payload: baseline,
+    })
+    .chain(cases)
+    .collect()
+}
+
+/// Sends the first case of `series` (the baseline, see [`series`]), then each other case on a
+/// connection of its own, paced, and reports a row for
 /// each; a row `differs` when its reply or the way it ended is not the baseline's. Stops when
 /// `cancel` is set. Returns an error, with nothing sent, when the target is refused.
 pub async fn fuzz(
+    _approval: FuzzApproval,
     egress: &Egress,
     target: &Target,
-    baseline: Vec<u8>,
-    cases: Vec<Case>,
+    series: Vec<Case>,
     wait: Duration,
     cancel: Arc<AtomicBool>,
     mut on_row: impl FnMut(Row),
 ) -> Result<(), String> {
-    let all = std::iter::once(Case {
-        label: "original".to_string(),
-        payload: baseline,
-    })
-    .chain(cases);
     let mut base: Option<(Vec<u8>, Outcome)> = None;
-    for case in all {
+    for case in series {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -402,10 +410,10 @@ mod tests {
         assert!(err.contains("scope") || err.contains("outside"), "{err}");
         assert!(rows.is_empty());
         let err = fuzz(
+            FuzzApproval::for_test(),
             &e,
             &target(port),
-            b"x".to_vec(),
-            vec![],
+            series(b"x".to_vec(), vec![]),
             Duration::from_millis(200),
             Arc::new(AtomicBool::new(false)),
             |r| rows.push(r),
@@ -445,10 +453,10 @@ mod tests {
         let mut rows = Vec::new();
         let started = Instant::now();
         fuzz(
+            FuzzApproval::for_test(),
             &e,
             &target(port),
-            b"base".to_vec(),
-            cases,
+            series(b"base".to_vec(), cases),
             Duration::from_secs(2),
             Arc::new(AtomicBool::new(false)),
             |r| rows.push(r),
@@ -491,10 +499,10 @@ mod tests {
             })
             .collect();
         fuzz(
+            FuzzApproval::for_test(),
             &e,
             &target(port),
-            vec![9],
-            cases,
+            series(vec![9], cases),
             Duration::from_secs(2),
             cancel,
             |r| {
@@ -588,10 +596,10 @@ mod tests {
         let mut e = egress(&["127.0.0.1"], fast());
         e.policy = e.policy.with_passive_only_lock(true);
         let err = fuzz(
+            FuzzApproval::for_test(),
             &e,
             &target(port),
-            vec![1],
-            Vec::new(),
+            series(vec![1], Vec::new()),
             Duration::from_millis(200),
             Arc::new(AtomicBool::new(false)),
             |_| {},

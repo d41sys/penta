@@ -9,7 +9,7 @@ use penta_core::grc::catalogue::{Catalogue, CatalogueKind, CompactFile};
 use penta_core::grc::import::{
     ImportOptions, MAX_IMPORT_BYTES, import_csv_catalogue, import_oscal_catalog, imported_id,
 };
-use penta_core::grc::posture::{EvidenceLink, Posture};
+use penta_core::grc::posture::{EvidenceLink, Posture, ScanSession};
 use penta_core::grc::{ComplianceSnapshot, catalogue};
 use penta_policy::{WorkspaceRoot, read_picked_file};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,22 @@ const KEY_IMPORTED: &str = "grc.imported";
 pub(super) const MAX_CANDIDATES: usize = 500;
 /// A candidate list longer than this is cut.
 const MAX_FINDINGS: usize = 2_000;
+
+/// This run's scan session. Task ids restart with the process, so a scan link names the run
+/// that made it and resolves only in that run.
+pub(super) fn session() -> ScanSession {
+    static SESSION: std::sync::OnceLock<ScanSession> = std::sync::OnceLock::new();
+    // `rand::rng()` is a CSPRNG seeded from the operating system.
+    *SESSION.get_or_init(|| ScanSession(rand::random::<u64>().max(1)))
+}
+
+/// The link to scan task `task` of this run.
+pub(super) fn scan_link(task: u64) -> EvidenceLink {
+    EvidenceLink::Scan {
+        session: session(),
+        task,
+    }
+}
 
 fn key_catalogue(id: &str) -> String {
     format!("grc.catalogue.{id}")
@@ -247,33 +263,46 @@ impl Host {
         }
     }
 
-    /// The links among `links` whose object is gone from the workspace.
+    /// The links among `links` whose object is gone from the workspace. A check that cannot be
+    /// made is an error, never "nothing is gone".
     pub fn grc_dangling(
         &self,
         links: Vec<EvidenceLink>,
-    ) -> impl Future<Output = Vec<EvidenceLink>> + Send + 'static {
+    ) -> impl Future<Output = Result<Vec<EvidenceLink>, String>> + Send + use<> {
         let store = self.store.clone();
         let scans = std::sync::Arc::clone(&self.scan_tasks);
         let dir = self.workspace_dir.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                let root = WorkspaceRoot::open(&dir).ok();
-                links
-                    .into_iter()
-                    .filter(|link| match link {
-                        EvidenceLink::Finding(id) => matches!(store.get_finding(id), Ok(None)),
-                        EvidenceLink::Traffic(id) => {
-                            matches!(store.get_traffic_by_id(*id), Ok(None))
+                let mut root: Option<WorkspaceRoot> = None;
+                let mut gone = Vec::new();
+                for link in links {
+                    let is_gone = match &link {
+                        EvidenceLink::Finding(id) => {
+                            store.get_finding(id).map_err(|e| e.to_string())?.is_none()
                         }
-                        EvidenceLink::Scan(id) => !scans.contains(*id),
+                        EvidenceLink::Traffic(id) => store
+                            .get_traffic_by_id(*id)
+                            .map_err(|e| e.to_string())?
+                            .is_none(),
+                        EvidenceLink::Scan { session: s, task } => {
+                            !(s.is(session()) && scans.contains(*task))
+                        }
                         EvidenceLink::File(path) => {
+                            if root.is_none() {
+                                root = Some(WorkspaceRoot::open(&dir).map_err(|e| e.to_string())?);
+                            }
                             root.as_ref().is_none_or(|r| r.read_head(path, 0).is_err())
                         }
-                    })
-                    .collect()
+                    };
+                    if is_gone {
+                        gone.push(link);
+                    }
+                }
+                Ok(gone)
             })
             .await
-            .unwrap_or_default()
+            .map_err(|e| e.to_string())?
         }
     }
 
@@ -302,13 +331,18 @@ impl Host {
                 Source::Scans => Ok(scans
                     .into_iter()
                     .map(|s| Candidate {
-                        label: s.name.clone(),
+                        label: format!(
+                            "{} ({}, started {})",
+                            s.name,
+                            s.target,
+                            crate::ui::utc_stamp(s.created_at_ms)
+                        ),
                         detail: format!(
                             "{}, {}",
                             s.target,
                             format!("{:?}", s.state).to_lowercase()
                         ),
-                        link: EvidenceLink::Scan(s.id),
+                        link: scan_link(s.id),
                     })
                     .collect()),
                 Source::History => store

@@ -10,6 +10,10 @@ use super::*;
 
 const SPLIT_FILES: &str = "code-review-review-split";
 const SPLIT_CODE: &str = "code-review-code-split";
+/// The least height the code keeps over the finding (and the finding under the code), so a
+/// short window still shows a screenful of lines.
+const MIN_CODE_H: f32 = 300.0;
+const MIN_FINDING_H: f32 = 140.0;
 
 /// The header's actions for this section: scan, import and export.
 pub(super) fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
@@ -166,6 +170,7 @@ pub(super) fn body(app: &App, cx: &Cx) -> El<App> {
         room.second,
     )
     .over(0.62)
+    .min(MIN_CODE_H, MIN_FINDING_H)
     .build(cx, viewer::view(app, cx), detail::view(app, cx), |s| {
         s.code_review.review.splits.at(SPLIT_CODE)
     });
@@ -346,7 +351,7 @@ fn agent_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             "Sends lines {} to {} of {} to {} ({}). About {} tokens, {} KiB. It has no tools: the model reads only the words below. Files you keep from the agent are never sent.",
             p.lines.0,
             p.lines.1,
-            p.file,
+            ident(&p.file),
             p.model,
             p.provider,
             p.tokens,

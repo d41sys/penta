@@ -45,7 +45,8 @@ pub enum PickedFileError {
 /// - an absolute path with a file name;
 /// - not a symbolic link in its last component (the folders above it may be links: `/tmp` is
 ///   one on macOS). The file is opened with `O_NOFOLLOW` as well, so a link swapped in after the
-///   check is refused too;
+///   check is refused too (the open is made with no-follow on the last component, then the
+///   handle is checked again);
 /// - a regular file: a folder, pipe, socket or device is refused before it is opened, and again
 ///   on the open handle;
 /// - at most `max_bytes` long: the size is read from the open handle before any byte is, and the
@@ -116,16 +117,24 @@ pub fn read_picked_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PickedFi
     Ok(bytes)
 }
 
-/// Read-only, never following a link, never blocking on a pipe, never taking a terminal.
+/// Read-only, never following a link in the last component, never blocking on a pipe, never
+/// taking a terminal.
+///
+/// The no-follow is cap-std's own `follow` option, not a raw `O_NOFOLLOW` in `custom_flags`:
+/// where `openat2` is missing (macOS) cap-primitives resolves the path itself
+/// (`fs/manually/open.rs`), opens every component with no-follow, and on `ELOOP` for the last
+/// one reads the link and follows it unless `options.follow` is `No`. A custom flag does not
+/// set that field, so it would not stop the follow. The crate that exposes the option under a
+/// stable name, `cap-fs-ext`, is not in the lock file; `_cap_fs_ext_follow` is the hook it
+/// calls.
 fn picked_options() -> cap_std::fs::OpenOptions {
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true);
+    options._cap_fs_ext_follow(cap_primitives::fs::FollowSymlinks::No);
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
-        let flags = rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NOCTTY;
+        let flags = rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY;
         options.custom_flags(i32::try_from(flags.bits()).unwrap_or(0));
     }
     options
@@ -1186,6 +1195,25 @@ mod tests {
             read_picked_file(Path::new("/"), 1024),
             Err(PickedFileError::Directory(_))
         ));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_picked_open_itself_refuses_a_link_put_in_place_after_the_check()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("picked-swap");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("real"), b"secret")?;
+        // The state after the swap: the name is a link to a regular file. The check before the
+        // open is not run; only the open's own no-follow stands in the way.
+        // Relative, so that following it stays inside the folder: a cap-std open that followed
+        // it would succeed, where an absolute target would be refused as an escape either way.
+        std::os::unix::fs::symlink("real", dir.join("swapped"))?;
+        let ambient = Dir::open_ambient_dir(&dir, ambient_authority())?;
+        assert!(ambient.open_with("swapped", &picked_options()).is_err());
+        assert!(ambient.open_with("real", &picked_options()).is_ok());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

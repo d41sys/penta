@@ -210,11 +210,33 @@ pub(super) enum Mode {
     Fuzz,
 }
 
+/// Proof that a fuzz run was approved: the policy allowed it outright ([`gate`]), or the
+/// operator confirmed what it asked about ([`confirmed`]). `replay::fuzz` takes one by value.
+/// The field and both constructors are private to this module, so nothing else can make one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FuzzApproval(());
+
+impl FuzzApproval {
+    const fn allowed_outright() -> Self {
+        Self(())
+    }
+
+    const fn confirmed_by_operator() -> Self {
+        Self(())
+    }
+
+    /// For tests of `replay::fuzz`, which have no gate to ask.
+    #[cfg(test)]
+    pub(super) const fn for_test() -> Self {
+        Self(())
+    }
+}
+
 /// What the policy says of fuzzing a target.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Gate {
-    Go,
-    /// The operator must say yes first; why.
+    Go(FuzzApproval),
+    /// The operator must say yes first; why. No approval exists until they do.
     Ask(String),
     Refuse(String),
 }
@@ -225,7 +247,7 @@ pub(super) fn gate(policy: &ScopePolicy, target: &Target) -> Gate {
         &format!("{}:{}", target.host, target.port),
         ActionRisk::Intrusive,
     ) {
-        PolicyDecision::Allow => Gate::Go,
+        PolicyDecision::Allow => Gate::Go(FuzzApproval::allowed_outright()),
         PolicyDecision::RequireApproval { reason } => Gate::Ask(reason),
         PolicyDecision::Deny { reason } => Gate::Refuse(format!(
             "Fuzzing is an intrusive action and was refused: {reason}"
@@ -248,7 +270,7 @@ pub(super) fn go(app: &mut App, mode: Mode) {
         }
     };
     if mode != Mode::Fuzz {
-        start(app, mode, plan);
+        start(app, Launch::Replay, plan);
         return;
     }
     let Some(host) = app.host.clone() else {
@@ -267,7 +289,7 @@ pub(super) fn go(app: &mut App, mode: Mode) {
             gate(&policy, &target)
         },
         move |app, _, g| match g {
-            Gate::Go => start(app, Mode::Fuzz, plan),
+            Gate::Go(approval) => start(app, Launch::Fuzz(approval), plan),
             Gate::Ask(reason) => {
                 app.dynamic_re.protocols.run.confirm = Some(Confirm {
                     host_port: format!("{}:{}", plan.0.host, plan.0.port),
@@ -284,7 +306,11 @@ pub(super) fn go(app: &mut App, mode: Mode) {
 /// The operator said yes to the held fuzz run.
 fn confirmed(app: &mut App) {
     if let Some(c) = app.dynamic_re.protocols.run.confirm.take() {
-        start(app, Mode::Fuzz, c.plan);
+        start(
+            app,
+            Launch::Fuzz(FuzzApproval::confirmed_by_operator()),
+            c.plan,
+        );
     }
 }
 
@@ -319,8 +345,14 @@ pub(super) fn confirm_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .build(cx)
 }
 
-/// Runs `plan`: the target has been through the gates the mode needs.
-fn start(app: &mut App, mode: Mode, plan: Plan) {
+/// What `start` runs: a replay needs no approval, a fuzz run carries its proof.
+enum Launch {
+    Replay,
+    Fuzz(FuzzApproval),
+}
+
+/// Runs `plan`: the target has been through the gates the launch needs.
+fn start(app: &mut App, launch: Launch, plan: Plan) {
     let (target, payloads, cases) = plan;
     let Some(host) = app.host.clone() else {
         app.dynamic_re.protocols.run.error = Some("No workspace is open.".into());
@@ -354,17 +386,25 @@ fn start(app: &mut App, mode: Mode, plan: Plan) {
                 policy: host.scope.lock().await.clone(),
                 pacer: host.pacer.lock().await.clone(),
             };
-            match mode {
-                Mode::Fuzz => {
+            match launch {
+                Launch::Fuzz(approval) => {
                     let mut it = payloads.into_iter();
                     let baseline = it.next().unwrap_or_default();
                     let _ = it;
                     replay::fuzz(
-                        &egress, &target, baseline, cases, REPLY_WAIT, cancel, on_row,
+                        approval,
+                        &egress,
+                        &target,
+                        replay::series(baseline, cases),
+                        REPLY_WAIT,
+                        cancel,
+                        on_row,
                     )
                     .await
                 }
-                _ => replay::replay(&egress, &target, &payloads, REPLY_WAIT, &cancel, on_row).await,
+                Launch::Replay => {
+                    replay::replay(&egress, &target, &payloads, REPLY_WAIT, &cancel, on_row).await
+                }
             }
         },
         move |app, _, result| {

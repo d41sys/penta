@@ -457,6 +457,21 @@ fn a_fuzz_run_the_policy_denies_is_refused_without_a_question() {
 }
 
 #[test]
+fn a_decision_that_requires_approval_yields_no_fuzz_approval_until_confirmed() {
+    use run::{Gate, gate};
+    let target = replay::Target {
+        host: "127.0.0.1".into(),
+        port: 9,
+    };
+    let scope = penta_policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
+    // `replay::fuzz` takes a `FuzzApproval` by value; the gate hands one out only on `Go`.
+    let Gate::Ask(reason) = gate(&scope, &target) else {
+        panic!("an intrusive send to an in-scope host should need approval");
+    };
+    assert!(!reason.is_empty());
+}
+
+#[test]
 fn the_policy_gate_tells_allow_ask_and_refuse_apart() {
     use run::{Gate, gate};
     let target = replay::Target {

@@ -102,7 +102,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let r = &app.code_review.review;
     let v = &r.viewer;
-    let title = v.file.clone().unwrap_or_else(|| "Code".to_string());
+    let title = v.file.as_deref().map_or_else(|| "Code".to_string(), ident);
     let mut actions = Vec::new();
     if let Some(file) = &v.file {
         let excluded = r.is_excluded(file);
@@ -479,7 +479,7 @@ fn finding_row(app: &App, ink: Ink, theme: &weft::Theme, idx: usize, rev: u64) -
     let status = r.status_of(item);
     let chosen = r.selected.as_deref() == Some(f.fingerprint.as_str());
     let fp = f.fingerprint.clone();
-    let words = format!("{} · {}", f.rule_id, f.message);
+    let words = format!("{} · {}", ident(&f.rule_id), f.message);
     let state = match status {
         Status::Open => None,
         Status::Confirmed => Some(("Confirmed", Tone::Success)),
@@ -522,22 +522,26 @@ fn finding_row(app: &App, ink: Ink, theme: &weft::Theme, idx: usize, rev: u64) -
                     .color(ink.level(level))
                     .weight(600),
             );
-        line = line.child(
+        // The row is as wide as the longest line, which may be wider than the viewer: the
+        // counts stand before the words, where they stay in view.
+        if let Some(s) = &steps {
+            line = line.child(ui::text::caption(&theme, s.clone()).shrink(0.0));
+        }
+        if let Some((word, tone)) = state {
+            line = line.child(
+                ui::text::caption(&theme, word)
+                    .color(ui::tool::tone_ink(&theme, tone))
+                    .shrink(0.0),
+            );
+        }
+        line.child(
             ui::text::label(&theme, words_c.clone())
                 .color(ink.body)
                 .grow(1.0)
                 .min_w(0.0)
                 .max_lines(1)
                 .tooltip(words_c.clone()),
-        );
-        if let Some(s) = &steps {
-            line = line.child(ui::text::caption(&theme, s.clone()));
-        }
-        if let Some((word, tone)) = state {
-            line =
-                line.child(ui::text::caption(&theme, word).color(ui::tool::tone_ink(&theme, tone)));
-        }
-        line
+        )
     })
 }
 

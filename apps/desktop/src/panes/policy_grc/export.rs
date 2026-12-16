@@ -1,6 +1,8 @@
 //! Export: the posture as OSCAL assessment results, CSV or a Markdown report, previewed, copied
 //! or saved under the workspace's reports through the Findings report writer.
 
+use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 
 use penta_core::grc::{export, posture::Posture};
@@ -35,48 +37,74 @@ const fn about(f: Format) -> &'static str {
     }
 }
 
-/// Renders the open posture in the chosen format.
+/// The export of the open posture as it is now: the links are checked first, and the text is
+/// built from that answer, never from an earlier one. `None` when nothing is open.
+fn fresh_export(
+    app: &App,
+) -> Option<impl Future<Output = Result<Arc<str>, String>> + Send + 'static> {
+    let host = app.host.clone()?;
+    let st = &app.policy_grc;
+    let open = st.open.as_ref()?;
+    let links: Vec<_> = open.posture.link_counts().into_keys().collect();
+    let check = host.grc_dangling(links);
+    let (format, cat, posture) = (st.format, Arc::clone(&open.cat), open.posture.clone());
+    let workspace = host.name.clone();
+    Some(async move {
+        let dangling: HashSet<_> = check
+            .await
+            .map_err(|e| format!("Could not check the evidence links: {e}"))?
+            .into_iter()
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let text = render_text(
+                format,
+                &cat,
+                &posture,
+                &workspace,
+                now_ms(),
+                &model::today(),
+                &dangling,
+            );
+            Arc::from(text)
+        })
+        .await
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// Renders the open posture in the chosen format. Until the answer arrives there is no preview
+/// to copy or save.
 pub(super) fn render(app: &mut App) {
-    let Some(host) = app.host.clone() else {
+    let Some(fut) = fresh_export(app) else {
         return;
     };
     let st = &mut app.policy_grc;
     let Some(open) = st.open.as_ref() else {
         return;
     };
-    let (format, cat, posture) = (st.format, Arc::clone(&open.cat), open.posture.clone());
-    let dangling = st.dangling.clone();
-    let workspace = host.name.clone();
+    let (format, posture) = (st.format, open.posture.clone());
+    st.preview = None;
     st.preview_busy = true;
     st.preview_error = None;
-    app.spawn(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let now = now_ms();
-                let today = model::today();
-                render_text(format, &cat, &posture, &workspace, now, &today, &dangling)
-            })
-            .await
-            .map_err(|e| e.to_string())
-        },
-        move |app, _, text| {
-            let st = &mut app.policy_grc;
-            st.preview_busy = false;
-            if st.format != format {
-                return;
-            }
-            match text {
-                Ok(text) => {
-                    st.preview = Some(Preview {
-                        format,
-                        version: ui::text_version(&text),
-                        text: Arc::from(text),
-                    });
-                }
-                Err(e) => st.preview_error = Some(e),
-            }
-        },
-    );
+    app.spawn(fut, move |app, _, text| {
+        let st = &mut app.policy_grc;
+        if st.format != format || st.open.as_ref().is_none_or(|o| o.posture != posture) {
+            return;
+        }
+        st.preview_busy = false;
+        match text {
+            Ok(text) => st.preview = Some(preview(format, text)),
+            Err(e) => st.preview_error = Some(e),
+        }
+    });
+}
+
+fn preview(format: Format, text: Arc<str>) -> Preview {
+    Preview {
+        format,
+        version: ui::text_version(&text),
+        text,
+    }
 }
 
 pub(super) fn render_text(
@@ -88,9 +116,22 @@ pub(super) fn render_text(
     today: &str,
     dangling: &std::collections::HashSet<penta_core::grc::posture::EvidenceLink>,
 ) -> String {
+    // OSCAL and CSV have no way to mark a reference unresolved, so a link to something gone is
+    // left out of them rather than read back as live evidence; the Markdown report lists it.
+    let live;
+    let machine = if dangling.is_empty() {
+        posture
+    } else {
+        let mut copy = posture.clone();
+        for state in copy.states.values_mut() {
+            state.evidence.retain(|e| !dangling.contains(&e.link));
+        }
+        live = copy;
+        &live
+    };
     match format {
-        Format::Oscal => export::oscal_results(cat, posture, workspace, now),
-        Format::Csv => export::csv(cat, posture),
+        Format::Oscal => export::oscal_results(cat, machine, workspace, now),
+        Format::Csv => export::csv(cat, machine),
         Format::Markdown => export::markdown_report(cat, posture, workspace, today, dangling),
     }
 }
@@ -128,43 +169,68 @@ fn copy(app: &mut App, act: &mut Act) {
     app.toast(Tone::Success, msg);
 }
 
-/// Save pressed: a report of that name already saved asks first; else it is written.
+/// Save pressed: the export is built again from the links as they are now; a report of that
+/// name already saved asks first, else it is written.
 fn save(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
     };
-    if app.policy_grc.preview.is_none() {
+    let Some(fresh) = fresh_export(app) else {
         return;
-    }
+    };
     let name = filename(app).trim().to_string();
+    let exists = host.findings_report_exists(name.clone());
+    let format = app.policy_grc.format;
     app.spawn(
-        host.findings_report_exists(name.clone()),
+        async move { Ok::<_, String>((fresh.await?, exists.await?)) },
         move |app, _, r| match r {
-            Ok(false) => write(app, name),
-            Ok(true) => app.policy_grc.overwrite = Some(name),
             Err(e) => app.toast(Tone::Danger, format!("Save failed: {e}")),
+            Ok((text, exists)) => {
+                if app.policy_grc.format == format {
+                    app.policy_grc.preview = Some(preview(format, Arc::clone(&text)));
+                }
+                if exists {
+                    app.policy_grc.overwrite = Some(name);
+                } else {
+                    store(app, name, text);
+                }
+            }
         },
     );
 }
 
+/// Replace confirmed: built again, then written.
 fn write(app: &mut App, name: String) {
     let Some(host) = app.host.clone() else {
         return;
     };
-    let Some(p) = &app.policy_grc.preview else {
+    let Some(fresh) = fresh_export(app) else {
         return;
     };
-    let content = p.text.to_string();
     app.spawn(
-        host.findings_save_report(name, content),
-        |app, _, r| match r {
-            Ok(path) => {
-                app.policy_grc.last_saved = Some(path.clone());
-                app.toast(Tone::Success, format!("Saved the report to {path}"));
-            }
-            Err(e) => app.toast(Tone::Danger, format!("Save failed: {e}")),
+        async move {
+            host.findings_save_report(name, fresh.await?.to_string())
+                .await
         },
+        saved,
     );
+}
+
+fn store(app: &mut App, name: String, text: Arc<str>) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    app.spawn(host.findings_save_report(name, text.to_string()), saved);
+}
+
+fn saved(app: &mut App, _: &mut Act, r: Result<String, String>) {
+    match r {
+        Ok(path) => {
+            app.policy_grc.last_saved = Some(path.clone());
+            app.toast(Tone::Success, format!("Saved the report to {path}"));
+        }
+        Err(e) => app.toast(Tone::Danger, format!("Save failed: {e}")),
+    }
 }
 
 pub(super) fn overwrite_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {

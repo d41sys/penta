@@ -521,7 +521,7 @@ fn evidence_list(
             r = r.child(
                 ui::tag(
                     cx,
-                    if matches!(e.link, EvidenceLink::Scan(_)) {
+                    if matches!(e.link, EvidenceLink::Scan { .. }) {
                         "Scan ended with its session"
                     } else {
                         "Missing"

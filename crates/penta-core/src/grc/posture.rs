@@ -87,16 +87,73 @@ impl ImplStatus {
 
 /// The object a piece of evidence is.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "id",
+    rename_all = "snake_case",
+    from = "LinkWire"
+)]
 pub enum EvidenceLink {
     /// A finding of the workspace, by id.
     Finding(String),
-    /// A scan of the session, by task id.
-    Scan(u64),
+    /// A scan, by task id. Task ids restart with the process, so the link also names the run
+    /// that made it and only resolves in that run.
+    Scan { session: ScanSession, task: u64 },
     /// A History exchange, by id.
     Traffic(i64),
     /// A file of the workspace, by its path inside it.
     File(String),
+}
+
+/// Which run of the app a scan link was made in: a random 64-bit number chosen at start-up.
+/// [`Self::NONE`] is no run at all, which is what a link stored before sessions were recorded
+/// reads as, so such a link can never match.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct ScanSession(pub u64);
+
+impl ScanSession {
+    pub const NONE: Self = Self(0);
+
+    /// Whether this is `current`, a real run's session.
+    #[must_use]
+    pub fn is(self, current: Self) -> bool {
+        self != Self::NONE && self == current
+    }
+}
+
+/// What is stored: the current shape, and the bare task id older versions wrote.
+#[derive(Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+enum LinkWire {
+    Finding(String),
+    Scan(ScanWire),
+    Traffic(i64),
+    File(String),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ScanWire {
+    Task(u64),
+    Run { session: ScanSession, task: u64 },
+}
+
+impl From<LinkWire> for EvidenceLink {
+    fn from(w: LinkWire) -> Self {
+        match w {
+            LinkWire::Finding(s) => Self::Finding(s),
+            LinkWire::Scan(ScanWire::Task(task)) => Self::Scan {
+                session: ScanSession::NONE,
+                task,
+            },
+            LinkWire::Scan(ScanWire::Run { session, task }) => Self::Scan { session, task },
+            LinkWire::Traffic(n) => Self::Traffic(n),
+            LinkWire::File(s) => Self::File(s),
+        }
+    }
 }
 
 impl EvidenceLink {
@@ -104,7 +161,7 @@ impl EvidenceLink {
     pub const fn kind_label(&self) -> &'static str {
         match self {
             Self::Finding(_) => "Finding",
-            Self::Scan(_) => "Scan",
+            Self::Scan { .. } => "Scan",
             Self::Traffic(_) => "History",
             Self::File(_) => "File",
         }
@@ -113,7 +170,7 @@ impl EvidenceLink {
     fn kind_slug(&self) -> &'static str {
         match self {
             Self::Finding(_) => "finding",
-            Self::Scan(_) => "scan",
+            Self::Scan { .. } => "scan",
             Self::Traffic(_) => "traffic",
             Self::File(_) => "file",
         }
@@ -124,7 +181,7 @@ impl EvidenceLink {
     pub fn id_text(&self) -> String {
         match self {
             Self::Finding(s) | Self::File(s) => s.clone(),
-            Self::Scan(n) => n.to_string(),
+            Self::Scan { session, task } => format!("{}-{task}", session.0),
             Self::Traffic(n) => n.to_string(),
         }
     }
@@ -146,7 +203,16 @@ impl EvidenceLink {
         Some(match kind {
             "finding" => Self::Finding(id),
             "file" => Self::File(id),
-            "scan" => Self::Scan(id.parse().ok()?),
+            "scan" => match id.split_once('-') {
+                Some((session, task)) => Self::Scan {
+                    session: ScanSession(session.parse().ok()?),
+                    task: task.parse().ok()?,
+                },
+                None => Self::Scan {
+                    session: ScanSession::NONE,
+                    task: id.parse().ok()?,
+                },
+            },
             "traffic" => Self::Traffic(id.parse().ok()?),
             _ => return None,
         })
@@ -542,7 +608,10 @@ mod tests {
         for link in [
             EvidenceLink::Finding("f-1".into()),
             EvidenceLink::File("reports/a | b %20.md".into()),
-            EvidenceLink::Scan(7),
+            EvidenceLink::Scan {
+                session: ScanSession(9),
+                task: 7,
+            },
             EvidenceLink::Traffic(-3),
         ] {
             assert_eq!(EvidenceLink::parse_reference(&link.reference()), Some(link));
@@ -566,12 +635,21 @@ mod tests {
     fn a_link_is_added_once_and_removed() {
         let mut p = Posture::new("c");
         let e = EvidenceRef {
-            link: EvidenceLink::Scan(1),
+            link: EvidenceLink::Scan {
+                session: ScanSession(1),
+                task: 1,
+            },
             label: "scan".into(),
         };
         assert!(p.link("A", e.clone()));
         assert!(!p.link("A", e));
-        p.unlink("A", &EvidenceLink::Scan(1));
+        p.unlink(
+            "A",
+            &EvidenceLink::Scan {
+                session: ScanSession(1),
+                task: 1,
+            },
+        );
         assert!(p.states.is_empty());
     }
 
@@ -591,7 +669,10 @@ mod tests {
         p.edit("A.5.3", |s| {
             s.status = ImplStatus::Implemented;
             s.evidence.push(EvidenceRef {
-                link: EvidenceLink::Scan(1),
+                link: EvidenceLink::Scan {
+                    session: ScanSession(1),
+                    task: 1,
+                },
                 label: String::new(),
             });
             s.review_date = "2026-01-01".into();
@@ -610,6 +691,27 @@ mod tests {
         assert_eq!(kinds("A.5.4"), None);
         assert_eq!(kinds("A.5.5"), Some(vec![GapKind::NotAssessed]));
         assert_eq!(list.len(), cat.controls.len() - 1);
+    }
+
+    #[test]
+    fn a_scan_link_stored_without_a_session_can_never_match_one() {
+        let old: EvidenceLink = serde_json::from_str(r#"{"kind":"scan","id":7}"#).unwrap();
+        assert_eq!(
+            old,
+            EvidenceLink::Scan {
+                session: ScanSession::NONE,
+                task: 7
+            }
+        );
+        assert!(!ScanSession::NONE.is(ScanSession::NONE));
+        let now = EvidenceLink::Scan {
+            session: ScanSession(5),
+            task: 7,
+        };
+        let text = serde_json::to_string(&now).unwrap();
+        assert_eq!(serde_json::from_str::<EvidenceLink>(&text).unwrap(), now);
+        assert_eq!(EvidenceLink::parse_reference("scan:7"), Some(old));
+        assert!(ScanSession(5).is(ScanSession(5)) && !ScanSession(5).is(ScanSession(6)));
     }
 
     #[test]
