@@ -18,12 +18,14 @@ pub mod graph;
 pub mod grc;
 pub mod har;
 pub mod headers;
+pub mod hosts;
 pub mod js_deobf;
 pub mod notify;
 pub mod privacy_export;
 pub mod protocols;
 pub mod re;
 pub mod re_llm_packet;
+pub mod session;
 pub mod static_re;
 pub mod store;
 pub mod triage;
@@ -118,6 +120,11 @@ pub use har::{
     HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
 };
 pub use headers::HeaderList;
+pub use hosts::{
+    DiscoveredSshHost, HOST_ROUTING_PREFS_KV, HostConnectionState, HostError, HostKeyVerification,
+    HostRegistry, HostRoutingPrefs, HostSource, LocalhostRouting, MAX_REMOTE_HOSTS,
+    PINNED_HOST_KEYS_KV, PinnedHostKey, REMOTE_HOSTS_KV, RemoteHostProfile, parse_ssh_config,
+};
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
     MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES, MAX_OUTPUT_BYTES,
@@ -146,6 +153,11 @@ pub use re_llm_packet::{
     MAX_REPLAY_CACHE_ENTRIES, PacketDryRunPreview, PacketReplayCache, RePacketError,
     RePacketEvidence, RePacketHeader, RePacketSubject, StructuredReAnswer, build_re_llm_packet,
     redact_local_paths, validate_structured_re_answer,
+};
+pub use session::{
+    CrossSessionClick, MAX_WORKSPACE_SESSIONS, SESSION_LIFECYCLE_KV, SessionError,
+    SessionLifecyclePrefs, SessionManager, SessionPaneHit, SessionPaneRecord, SessionTabRecord,
+    WORKSPACE_SESSIONS_KV, WorkspaceSession,
 };
 pub use static_re::{
     BYTE_GROUND_DOMAIN, BinaryFormat, BinaryMitigations, ByteGroundProof, ChaffCorpus,

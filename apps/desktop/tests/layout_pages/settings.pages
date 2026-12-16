@@ -10,6 +10,14 @@ settle
 press settings-nav-layout
 tick 100
 settle
+== sessions
+press settings-nav-sessions
+tick 100
+settle
+== hosts
+press settings-nav-hosts
+tick 100
+settle
 == proxy
 press settings-nav-proxy
 tick 100
