@@ -48,6 +48,10 @@ press settings-nav-agents
 tick 100
 settle
 expect settings-title text = Agents
+press settings-nav-assistant
+tick 100
+settle
+expect settings-title text = Assistant
 press settings-nav-terminal
 tick 100
 settle

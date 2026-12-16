@@ -521,7 +521,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                     "Server name",
                     wb.draft_mcp_name.clone(),
                 )
-                .placeholder("Local Scanner MCP")
+                .placeholder("Server name")
                 .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_name = v)
                 .build(cx)
                 .grow(1.0)
@@ -534,7 +534,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                     "URL or command",
                     wb.draft_mcp_target.clone(),
                 )
-                .placeholder("http://127.0.0.1:8791/mcp")
+                .placeholder("URL or command")
                 .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_target = v)
                 .build(cx)
                 .grow(1.4)
@@ -547,10 +547,11 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                     "Auth env var",
                     wb.draft_mcp_env.clone(),
                 )
-                .placeholder("MCP_TOKEN")
+                .placeholder("Auth env var")
                 .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_env = v)
                 .build(cx)
-                .w(120.0),
+                .grow(1.0)
+                .min_w(0.0),
             )
             .child(
                 ui::button(cx, "settings-mcp-add-btn", "Add", Kind::Primary)

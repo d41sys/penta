@@ -308,21 +308,24 @@ generic #shell @0,0,1280,800
     link #settings-nav-agents @208,424,204,32 lb="Agents" tab
      image @216,432,16,16 deco
      text @240,431,164,18 t="Agents" tip="Agents"
-    link #settings-nav-terminal @208,458,204,32 lb="Terminal" tab
+    link #settings-nav-assistant @208,458,204,32 lb="Assistant" tab
      image @216,466,16,16 deco
-     text @240,465,164,18 t="Terminal" tip="Terminal"
-    link #settings-nav-keyboard @208,492,204,32 lb="Keyboard" tab
+     text @240,465,164,18 t="Assistant" tip="Assistant"
+    link #settings-nav-terminal @208,492,204,32 lb="Terminal" tab
      image @216,500,16,16 deco
-     text @240,499,164,18 t="Keyboard" tip="Keyboard"
-    link #settings-nav-logs @208,526,204,32 lb="Logs" tab
+     text @240,499,164,18 t="Terminal" tip="Terminal"
+    link #settings-nav-keyboard @208,526,204,32 lb="Keyboard" tab
      image @216,534,16,16 deco
-     text @240,533,164,18 t="Logs" tip="Logs"
-    link #settings-nav-monitoring @208,560,204,32 lb="Monitoring" tab
+     text @240,533,164,18 t="Keyboard" tip="Keyboard"
+    link #settings-nav-logs @208,560,204,32 lb="Logs" tab
      image @216,568,16,16 deco
-     text @240,567,164,18 t="Monitoring" tip="Monitoring"
-    link #settings-nav-advanced @208,594,204,32 lb="Advanced" tab
+     text @240,567,164,18 t="Logs" tip="Logs"
+    link #settings-nav-monitoring @208,594,204,32 lb="Monitoring" tab
      image @216,602,16,16 deco
-     text @240,601,164,18 t="Advanced" tip="Advanced"
+     text @240,601,164,18 t="Monitoring" tip="Monitoring"
+    link #settings-nav-advanced @208,628,204,32 lb="Advanced" tab
+     image @216,636,16,16 deco
+     text @240,635,164,18 t="Advanced" tip="Advanced"
    generic #settings-section @420,90,660,620
     generic #settings-head @420,90,660,60
      text #settings-title @436,108,103.2,24 t="Target scope"

@@ -419,7 +419,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                             "Checklist prompt",
                             st.draft_task_prompt.clone(),
                         )
-                        .placeholder("Check buffered app logs for recurring warnings")
+                        .placeholder("Check logs for warnings")
                         .on_change(|s: &mut App, _, v| s.scope.assistant.draft_task_prompt = v)
                         .build(cx)
                         .grow(1.8)
