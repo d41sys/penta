@@ -12,11 +12,13 @@ mod agent_page;
 mod agents;
 mod appearance;
 mod general;
+mod hosts;
 mod keyboard;
 mod layout;
 mod network;
 mod page;
 mod prefs;
+mod sessions;
 mod target;
 mod workbench;
 mod workspace_page;
@@ -52,6 +54,8 @@ pub enum Section {
     General,
     Appearance,
     Layout,
+    Sessions,
+    Hosts,
     Proxy,
     Scope,
     Agents,
@@ -74,7 +78,7 @@ struct Spec {
 }
 
 /// The sections, in [`Section`]'s order.
-const SPECS: [Spec; 9] = [
+const SPECS: [Spec; 11] = [
     Spec {
         id: "general",
         label: "General",
@@ -98,6 +102,22 @@ const SPECS: [Spec; 9] = [
         load: layout::load,
         groups: layout::groups,
         actions: layout::actions,
+    },
+    Spec {
+        id: "sessions",
+        label: "Sessions",
+        icon: || weft::Builtin::Layers.icon(),
+        load: sessions::load,
+        groups: sessions::groups,
+        actions: sessions::actions,
+    },
+    Spec {
+        id: "hosts",
+        label: "Hosts",
+        icon: || weft::Builtin::Monitor.icon(),
+        load: hosts::load,
+        groups: hosts::groups,
+        actions: hosts::actions,
     },
     Spec {
         id: "proxy",
@@ -150,10 +170,12 @@ const SPECS: [Spec; 9] = [
 ];
 
 impl Section {
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 11] = [
         Section::General,
         Section::Appearance,
         Section::Layout,
+        Section::Sessions,
+        Section::Hosts,
         Section::Proxy,
         Section::Scope,
         Section::Agents,
@@ -227,6 +249,8 @@ pub struct State {
     profile_open: bool,
     workbench: workbench::WorkbenchState,
     layout: layout::LayoutSettingsState,
+    sessions: sessions::SessionsSettingsState,
+    hosts: hosts::HostsSettingsState,
     keyboard: keyboard::KeyboardState,
     agent_page: agent_page::AgentPageState,
     workspace_page: workspace_page::WorkspacePageState,

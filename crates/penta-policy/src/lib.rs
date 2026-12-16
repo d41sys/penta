@@ -3,6 +3,7 @@
 pub mod approval_rules;
 pub mod dns_pin;
 pub mod fs_root;
+pub mod host_policy;
 pub mod identity;
 pub mod nonce;
 pub mod pace;
@@ -22,6 +23,11 @@ pub use dns_pin::{DnsPinError, PinnedResolver};
 pub use fs_root::{
     DirEntry, EntryKind, FsConfinementError, PickedFileError, WorkspaceLock, WorkspaceRoot,
     read_picked_file,
+};
+pub use host_policy::{
+    HostPolicyDecision, HostPolicyError, MAX_HOSTNAME_LEN, MAX_USERNAME_LEN, ValidatedRemoteHost,
+    evaluate_remote_host, is_denied_metadata_hostname, is_denied_metadata_ip, validate_hostname,
+    validate_username,
 };
 pub use identity::{AssessmentIdentity, validate_upstream_proxy_url};
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
