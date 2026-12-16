@@ -335,9 +335,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     }
 
     let mut viewer_rows = vec![
-        Row::auto(
+        Row::stacked(
             cx,
-            size,
             "settings-row-log-actions",
             "Diagnostics and buffer",
             format!(
