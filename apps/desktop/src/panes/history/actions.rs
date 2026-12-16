@@ -10,6 +10,7 @@ use super::{Log, NoteEdit, grid, reload};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, MenuKind, Message, Part};
+use crate::ui;
 
 /// The detail follows the selection; at most one read is in flight, and when it lands the
 /// newest selection is read next, so a run of arrow keys reads the row it stops on.
@@ -274,7 +275,7 @@ pub fn copy_links(app: &mut App, id: i64) {
                 act.copy(links.join("\n"));
                 app.toast(
                     Tone::Neutral,
-                    format!("Copied {n} link{}.", if n == 1 { "" } else { "s" }),
+                    format!("Copied {}.", ui::count_label(n, "link", "links")),
                 );
             }
             Err(e) => app.toast(Tone::Danger, format!("Could not read #{id}: {e}")),
@@ -337,8 +338,7 @@ pub(crate) fn report_deletion(app: &mut App, gone: &DeletedTraffic, one: &str, m
 
 /// "Deleted 2 exchanges. 1 kept: evidence for a finding." (a warning when any stayed).
 pub(crate) fn deletion_message(gone: &DeletedTraffic, one: &str, many: &str) -> (Tone, String) {
-    let noun = if gone.deleted == 1 { one } else { many };
-    let mut text = format!("Deleted {} {noun}.", gone.deleted);
+    let mut text = format!("Deleted {}.", ui::count_label(gone.deleted, one, many));
     let tone = match gone.kept_summary() {
         Some(kept) => {
             text.push_str(&format!(" {kept}."));

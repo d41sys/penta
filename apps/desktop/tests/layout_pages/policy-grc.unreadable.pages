@@ -1,0 +1,4 @@
+== load-error
+tick 200
+settle
+expect policy-grc-load-error x > -1

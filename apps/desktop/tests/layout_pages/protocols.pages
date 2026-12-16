@@ -1,0 +1,113 @@
+== empty
+press dynamic-re-tabs:4
+tick 100
+settle
+expect protocols-empty w > 100
+== paste-dialog
+press protocols-paste
+tick 100
+settle
+expect protocols-paste-dialog w > 100
+== loaded
+focus protocols-paste-text:area
+type 00 08 00 01 01 68 65 6c 6c 6f 00 05 00 02 02 61 62 00 0a 00 03 01 70 61 79 6c 6f 61 64 00 04 00 04 02 7a 00 06 00 05 01 6f 6b 21
+press protocols-paste-dialog-primary
+tick 300
+settle
+expect protocols-message-0 w > 100
+expect protocols-field-0 w > 100
+expect protocols-byte-0 w > 0
+== field-chosen
+press protocols-field-1
+tick 100
+settle
+expect protocols-fields w > 100
+== byte-chosen
+press protocols-byte-4
+tick 100
+settle
+expect protocols-fields w > 100
+== second-message
+press protocols-message-2
+tick 100
+settle
+expect protocols-field-0 w > 100
+== framing-panel
+press protocols-framing
+tick 100
+settle
+expect protocols-framing-panel w > 100
+== framing-fixed-bad
+press protocols-form-kind:3
+tick 100
+settle
+focus protocols-form-size:input
+key a cmd
+type 0
+press protocols-form-apply
+tick 100
+settle
+expect protocols-framing-panel w > 100
+== replay-form
+key Escape
+tick 100
+settle
+press protocols-field-0
+tick 100
+settle
+focus protocols-value:input
+type 99
+press protocols-set-edit
+tick 100
+settle
+expect protocols-send w > 100
+== replay-refused
+focus protocols-host:input
+type 203.0.113.9
+focus protocols-port:input
+type 9
+press protocols-send
+tick 300
+settle
+expect protocols-run-error w > 100
+== findings-tab
+press protocols-left-tab:1
+tick 100
+settle
+expect protocols-findings-none w > 100
+== framing-delimiter
+press protocols-left-tab:0
+tick 100
+settle
+press protocols-framing
+tick 100
+settle
+press protocols-form-kind:2
+tick 100
+settle
+press protocols-form-apply
+tick 300
+settle
+expect protocols-messages-part w > 100
+== paste-error
+press protocols-paste
+tick 100
+settle
+focus protocols-paste-text:area
+key a cmd
+type zz !
+press protocols-paste-dialog-primary
+tick 300
+settle
+expect protocols-error w > 100
+== limits
+key Escape
+tick 100
+settle
+press protocols-toolbar-more
+tick 100
+settle
+press protocols-toolbar-more:menu:0
+tick 100
+settle
+expect protocols-limits-dialog w > 100

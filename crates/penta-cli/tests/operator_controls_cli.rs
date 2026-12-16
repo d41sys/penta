@@ -758,3 +758,57 @@ nodes:
     let _ = fs::remove_dir_all(&ws_dir);
     Ok(())
 }
+
+#[test]
+fn protect_vault_does_not_create_a_key_for_a_workspace_with_sealed_secrets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ws_dir = unique_temp_dir("vault-cli-orphan");
+    let ws = path_str(&ws_dir);
+    let (pass_env, pass_val) = ("PENTA_TEST_KEYFILE_PASS", "ci-headless-vault-passphrase-99");
+    let val_env = "PENTA_TEST_SECRET_VAL";
+    let init = run_penta(&["init", &ws, "--scope", "127.0.0.1"], &[])?;
+    assert!(init.status.success(), "init failed: {}", stderr_str(&init));
+    let put = run_penta(
+        &[
+            "protect",
+            "vault",
+            "put",
+            "--workspace",
+            &ws,
+            "--keyfile-passphrase-env",
+            pass_env,
+            "--env",
+            "staging",
+            "--name",
+            "tok",
+            "--value-env",
+            val_env,
+        ],
+        &[(pass_env, pass_val), (val_env, "orphan-secret-value-1")],
+    )?;
+    assert!(put.status.success(), "put failed: {}", stderr_str(&put));
+
+    // The key file is somewhere else (here: gone): opening must not mint a new one.
+    let keyfile = ws_dir.join(".penta-vault.key.enc");
+    fs::remove_file(&keyfile)?;
+    let list = run_penta(
+        &[
+            "protect",
+            "vault",
+            "list",
+            "--workspace",
+            &ws,
+            "--keyfile-passphrase-env",
+            pass_env,
+        ],
+        &[(pass_env, pass_val)],
+    )?;
+    assert!(!list.status.success());
+    assert!(
+        stderr_str(&list).contains("no master key was found"),
+        "stderr: {}",
+        stderr_str(&list)
+    );
+    assert!(!keyfile.exists(), "a new key file must not be created");
+    Ok(())
+}

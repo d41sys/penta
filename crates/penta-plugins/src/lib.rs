@@ -24,13 +24,10 @@ pub use custom_tool::{
     MAX_SCHEMA_DEPTH, dry_run_custom_tool, execute_custom_tool, validate_params_against_schema,
 };
 pub use dynamic_re::{
-    DebuggerBatchPlan, DebuggerKind, DynamicReError, FirmwareAuditCheckItem,
-    FirmwareAuditChecklist, FuzzRunConfig, FuzzerEngine, HardeningCategory, HardeningSeverity,
-    MAX_DEBUGGER_ARG_LEN, MAX_DEBUGGER_ARGS, MAX_DEBUGGER_TIMEOUT_SECS, MAX_FUZZ_CORPUS_INPUTS,
-    MAX_FUZZ_RSS_MIB, MAX_FUZZ_TIME_SECS, MAX_RELATIVE_PATH_LEN, MAX_SYMBOL_IDENTIFIER_LEN,
-    MIN_FUZZ_RSS_MIB, RenderedTelemetryObserver, TelemetryObserverTemplate,
-    build_debugger_batch_argv, build_fuzzer_argv, default_firmware_hardening_checklist,
-    render_telemetry_observer, validate_symbol_identifier,
+    DynamicReError, FirmwareAuditCheckItem, FirmwareAuditChecklist, HardeningCategory,
+    HardeningSeverity, MAX_SYMBOL_IDENTIFIER_LEN, RenderedTelemetryObserver,
+    TelemetryObserverTemplate, default_firmware_hardening_checklist, render_telemetry_observer,
+    validate_symbol_identifier,
 };
 pub use installer::{
     ArtifactDownloadPolicy, INSTALL_PROGRESS_EVENT_TYPE, InstallError, InstallProgressEvent,
@@ -45,7 +42,7 @@ pub use manifest::{
     ActionOutputFile, ActionParam, EnvSource, EnvVar, GitSource, HostCwd, HostRuntime,
     IngestTarget, LicenseClass, ManifestError, OutputFormat, ParamKind, PluginAction,
     PluginManifest, PluginRuntime, RequiredTool, Requirement, SkillRuntime, asset_kind_for,
-    classify_license,
+    classify_license, git_host_is_private, is_valid_plugin_id,
 };
 pub use mcp::{
     JsonRpcRequest, JsonRpcResponse, McpError, McpStdioClient, ReEdit, ReProjectError, ReSession,

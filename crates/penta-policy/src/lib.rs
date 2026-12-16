@@ -19,7 +19,10 @@ pub use approval_rules::{
     is_always_allow_denylisted, parse_approval_rule, validate_always_allow_prefix,
 };
 pub use dns_pin::{DnsPinError, PinnedResolver};
-pub use fs_root::{DirEntry, EntryKind, FsConfinementError, WorkspaceLock, WorkspaceRoot};
+pub use fs_root::{
+    DirEntry, EntryKind, FsConfinementError, PickedFileError, WorkspaceLock, WorkspaceRoot,
+    read_picked_file,
+};
 pub use identity::{AssessmentIdentity, validate_upstream_proxy_url};
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
 pub use pace::{

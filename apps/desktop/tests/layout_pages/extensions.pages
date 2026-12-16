@@ -1,7 +1,35 @@
-== store
+== available
 press extensions-subtab:1
 tick 300
 settle
+expect extensions-detail-install w > 0
+== available-copyleft
+press extensions-available-row-shannon
+tick 100
+settle
+== install-confirm
+press extensions-detail-install
+tick 300
+settle
+expect extensions-install-primary w > 0
+== installed-plugin
+press extensions-install-primary
+tick 1500
+settle
+press extensions-subtab:0
+tick 300
+settle
+expect extensions-detail-remove w > 0
+== remove-confirm
+press extensions-detail-remove
+tick 300
+settle
+expect extensions-remove-primary w > 0
+== removed
+press extensions-remove-primary
+tick 1500
+settle
+expect-missing extensions-detail-remove
 == scripts
 press extensions-subtab:2
 tick 300
@@ -34,16 +62,30 @@ settle
 press extensions-installed-detail-tabs:1
 tick 100
 settle
-== store-copyleft
+== git-invalid
 press extensions-subtab:1
 tick 100
-press extensions-store-row-shannon
+press extensions-available-git
+tick 100
+focus extensions-git-url:input
+type https://example.com/owner/repo
+focus extensions-git-commit:input
+type abc123
 tick 100
 settle
-== store-git
-press extensions-store-git
+expect extensions-git-error w > 0
+== git-refused
+focus extensions-git-url:input
+key a cmd
+type https://127.0.0.1:{free1}/owner/repo
+focus extensions-git-commit:input
+key a cmd
+type 0123456789abcdef0123456789abcdef01234567
 tick 100
+press extensions-git-primary
+tick 1500
 settle
+expect extensions-git-error w > 0
 == plugin-runs
 key Escape
 press extensions-subtab:6

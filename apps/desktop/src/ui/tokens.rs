@@ -19,8 +19,9 @@ pub mod space {
     pub const XXL: f32 = 40.0;
 }
 
-/// The two weights.
+/// The weights: running text, the chosen tab, titles.
 pub const REGULAR: u16 = 400;
+pub const MEDIUM: u16 = 500;
 pub const SEMIBOLD: u16 = 600;
 
 /// The type scale at the 13 px body: (size, line height) of each role.
@@ -167,8 +168,21 @@ pub fn type_steps(px: f32) -> [TextSize; 5] {
     ]
 }
 
+thread_local! {
+    /// The look of the theme the view last read tokens from: a split's layout, asked for before
+    /// the split is built and given no theme, sizes its gutter by it.
+    static LOOK: std::cell::Cell<Parts> = const { std::cell::Cell::new(Parts::Lines) };
+}
+
 impl Tokens {
+    /// The look of the theme the view is built with (see [`Tokens::of`]).
+    pub(super) fn look() -> Parts {
+        LOOK.with(std::cell::Cell::get)
+    }
+
     pub fn of(t: &Theme) -> Tokens {
+        let parts = Parts::of(t);
+        LOOK.with(|l| l.set(parts));
         let k = t.text.sm.size / BODY_SIZE;
         let step = |(size, line): (f32, f32)| Step {
             size: size * k,
@@ -181,7 +195,7 @@ impl Tokens {
         // that a UI font size above 13 px makes taller than the scale's 16.
         let chrome_grow = (step(LABEL).line - LABEL.1).max(0.0).ceil();
         Tokens {
-            parts: Parts::of(t),
+            parts,
             inset: t.spacing.s4,
             gap,
             block: t.spacing.s3,
@@ -258,6 +272,15 @@ pub mod color {
         match t.scheme {
             Scheme::Dark => Color::hex(0x1B1F29),
             Scheme::Light => Color::hex(0xF4F6F9),
+        }
+    }
+
+    /// A table's header row: a neutral grey a step above the page, under the muted words. A tint,
+    /// so it reads the same on the canvas and on a surface; never the accent.
+    pub fn head(t: &Theme) -> Color {
+        match t.scheme {
+            Scheme::Dark => Color::new(1.0, 1.0, 1.0, 0.06),
+            Scheme::Light => Color::new(0.059, 0.09, 0.165, 0.06),
         }
     }
 

@@ -425,11 +425,13 @@ fn line(
         wrap: ink.wrap && mode != Mode::Hex,
         ..ink
     };
+    // A wrapping line is the only child of a column: it takes the column's width and is as tall
+    // as its words are at it (a row works its height out before it shares out its width).
     let base = if ink.wrap {
-        row()
+        col()
             .min_h(ink.line_h + 2.0 * ink.lead)
             .w_full()
-            .align(Align::Start)
+            .shrink(0.0)
             .pad_xy(ink.inset, ink.lead)
     } else {
         row()
@@ -438,7 +440,7 @@ fn line(
             .pad_xy(ink.inset, 0.0)
     };
     // The words of a wrapping line take the row's width; a running line is as long as it is.
-    let words = |e: El<App>| if ink.wrap { e.w(0.0).grow(1.0) } else { e };
+    let words = |e: El<App>| if ink.wrap { e.w_full() } else { e };
     // A plain line with marks over it: the runs split at the marks.
     let marked = |words: &str| ink.set(rich(ui::marked_spans(t, [(words, ink.body)], marks)));
     match mode {

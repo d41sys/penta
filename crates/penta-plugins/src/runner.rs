@@ -1010,7 +1010,7 @@ fn validate_ssh_remote_cmd(remote_cmd: &str) -> Result<(), RunnerError> {
     Ok(())
 }
 
-fn validate_oci_image_ref(image: &str) -> Result<(), RunnerError> {
+pub fn validate_oci_image_ref(image: &str) -> Result<(), RunnerError> {
     if image.is_empty()
         || image.starts_with('-')
         || image.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -1452,7 +1452,11 @@ pub fn quote_command(program: &str, args: &[String]) -> String {
 }
 
 fn display_quote(arg: &str) -> String {
+    // A word that zsh expands is quoted too: a leading `=` (`=ls` is the path of `ls`), `~`,
+    // and the glob and history characters are not in the plain set, so the line means the
+    // same in zsh and bash.
     let plain = !arg.is_empty()
+        && !arg.starts_with('=')
         && arg.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(

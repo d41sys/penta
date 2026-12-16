@@ -22,6 +22,124 @@ pub enum FsConfinementError {
     Io(#[from] io::Error),
 }
 
+/// Why [`read_picked_file`] refused a file the user picked.
+#[derive(Debug, Error)]
+pub enum PickedFileError {
+    #[error("'{0}' is not an absolute path; pick the file with the file panel")]
+    NotAbsolute(String),
+    #[error("'{0}' is a symbolic link; pick the file it points to")]
+    Symlink(String),
+    #[error("'{0}' is a folder; pick a file inside it")]
+    Directory(String),
+    #[error("'{0}' is not a regular file (it is a pipe, socket or device)")]
+    NotRegular(String),
+    #[error("'{path}' is {size} bytes; files over {limit} bytes are not opened")]
+    TooLarge { path: String, size: u64, limit: u64 },
+    #[error("cannot read '{path}': {source}")]
+    Io { path: String, source: io::Error },
+}
+
+/// Reads a file the user picked with the native file panel or dropped on a pane, wherever it
+/// lies: the explicit choice is the authority, so the workspace root does not confine it. It is
+/// read-only (never executed, never written), and refused unless it is:
+/// - an absolute path with a file name;
+/// - not a symbolic link in its last component (the folders above it may be links: `/tmp` is
+///   one on macOS). The file is opened with `O_NOFOLLOW` as well, so a link swapped in after the
+///   check is refused too (the open is made with no-follow on the last component, then the
+///   handle is checked again);
+/// - a regular file: a folder, pipe, socket or device is refused before it is opened, and again
+///   on the open handle;
+/// - at most `max_bytes` long: the size is read from the open handle before any byte is, and the
+///   read stops one byte past the cap if the file grew.
+///
+/// The whole file is read into memory: call it off the UI thread.
+pub fn read_picked_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PickedFileError> {
+    let shown = path.display().to_string();
+    let io_err = |source: io::Error| PickedFileError::Io {
+        path: shown.clone(),
+        source,
+    };
+    if !path.is_absolute() {
+        return Err(PickedFileError::NotAbsolute(shown));
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(PickedFileError::Directory(shown));
+    };
+    let dir = Dir::open_ambient_dir(parent, ambient_authority()).map_err(io_err)?;
+    let kind = |meta: &cap_std::fs::Metadata| {
+        if meta.is_symlink() {
+            Some(PickedFileError::Symlink(shown.clone()))
+        } else if meta.is_dir() {
+            Some(PickedFileError::Directory(shown.clone()))
+        } else if !meta.is_file() {
+            Some(PickedFileError::NotRegular(shown.clone()))
+        } else {
+            None
+        }
+    };
+    if let Some(refused) = kind(&dir.symlink_metadata(name).map_err(io_err)?) {
+        return Err(refused);
+    }
+    let file = dir.open_with(name, &picked_options()).map_err(|e| {
+        // A link put in place after the check above: `O_NOFOLLOW` fails the open.
+        match dir.symlink_metadata(name) {
+            Ok(meta) if meta.is_symlink() => PickedFileError::Symlink(shown.clone()),
+            _ => io_err(e),
+        }
+    })?;
+    let meta = file.metadata().map_err(io_err)?;
+    if let Some(refused) = kind(&meta) {
+        return Err(refused);
+    }
+    if meta.len() > max_bytes {
+        return Err(PickedFileError::TooLarge {
+            path: shown,
+            size: meta.len(),
+            limit: max_bytes,
+        });
+    }
+    let mut bytes = Vec::new();
+    let reserve = usize::try_from(meta.len().saturating_add(1)).unwrap_or(usize::MAX);
+    bytes
+        .try_reserve_exact(reserve)
+        .map_err(|e| io_err(io::Error::new(io::ErrorKind::OutOfMemory, e)))?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io_err)?;
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if read > max_bytes {
+        return Err(PickedFileError::TooLarge {
+            path: shown,
+            size: read,
+            limit: max_bytes,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Read-only, never following a link in the last component, never blocking on a pipe, never
+/// taking a terminal.
+///
+/// The no-follow is cap-std's own `follow` option, not a raw `O_NOFOLLOW` in `custom_flags`:
+/// where `openat2` is missing (macOS) cap-primitives resolves the path itself
+/// (`fs/manually/open.rs`), opens every component with no-follow, and on `ELOOP` for the last
+/// one reads the link and follows it unless `options.follow` is `No`. A custom flag does not
+/// set that field, so it would not stop the follow. The crate that exposes the option under a
+/// stable name, `cap-fs-ext`, is not in the lock file; `_cap_fs_ext_follow` is the hook it
+/// calls.
+fn picked_options() -> cap_std::fs::OpenOptions {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    options._cap_fs_ext_follow(cap_primitives::fs::FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        let flags = rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY;
+        options.custom_flags(i32::try_from(flags.bits()).unwrap_or(0));
+    }
+    options
+}
+
 /// What a directory entry is. Symlinks are never reported: [`WorkspaceRoot::read_dir`] skips them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
@@ -83,6 +201,25 @@ impl WorkspaceRoot {
             .map_err(|e| map_escape(rel, e))?;
         require_regular(&file, rel)?;
         read_capped(file, rel, max_bytes)
+    }
+
+    /// Reads the first `max_bytes` bytes of the file `rel`, however long it is. The same
+    /// confinement as [`Self::read_bytes`]; a longer file is not an error, only cut.
+    pub fn read_head(
+        &self,
+        rel_path: impl AsRef<Path>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, FsConfinementError> {
+        let rel = rel_path.as_ref();
+        validate_relative(rel)?;
+        let file = self
+            .dir
+            .open_with(rel, &read_options(false))
+            .map_err(|e| map_escape(rel, e))?;
+        require_regular(&file, rel)?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes).read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 
     /// Reads the regular file `rel` like [`Self::read_bytes`], but follows no symlink at all:
@@ -557,6 +694,21 @@ mod tests {
         std::env::temp_dir().join(format!("penta-fsroot-{label}-{nanos}-{seq}"))
     }
 
+    #[test]
+    fn read_head_cuts_a_long_file_and_keeps_the_confinement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("head");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("long.txt"), "0123456789")?;
+        let root = WorkspaceRoot::open(&dir)?;
+        assert_eq!(root.read_head("long.txt", 4)?, b"0123");
+        assert_eq!(root.read_head("long.txt", 99)?, b"0123456789");
+        assert!(root.read_head("../long.txt", 4).is_err());
+        assert!(root.read_head("/etc/hosts", 4).is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn private_atomic_write_is_owner_only_and_tightens_an_open_file()
@@ -987,6 +1139,114 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+        Ok(())
+    }
+    #[test]
+    fn a_picked_file_is_read_whole_and_a_relative_path_is_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("picked");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("tool"), b"\x7fELF-ish")?;
+        assert_eq!(read_picked_file(&dir.join("tool"), 64)?, b"\x7fELF-ish");
+        // A link among the folders above the file is fine (`/tmp` is one on macOS).
+        let name = dir.file_name().ok_or("temp dir has no name")?;
+        assert_eq!(
+            read_picked_file(&dir.join("../").join(name).join("tool"), 64)?,
+            b"\x7fELF-ish"
+        );
+        assert!(matches!(
+            read_picked_file(Path::new("tool"), 64),
+            Err(PickedFileError::NotAbsolute(_))
+        ));
+        assert!(matches!(
+            read_picked_file(&dir.join("missing"), 64),
+            Err(PickedFileError::Io { .. })
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_picked_folder_oversized_file_and_root_are_refused_with_their_own_words()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("picked-refused");
+        fs::create_dir_all(dir.join("folder"))?;
+        fs::write(dir.join("big"), vec![7u8; 1025])?;
+        fs::write(dir.join("exact"), vec![7u8; 1024])?;
+        let Err(folder) = read_picked_file(&dir.join("folder"), 1024) else {
+            return Err("a folder was read".into());
+        };
+        assert!(matches!(folder, PickedFileError::Directory(_)));
+        assert!(folder.to_string().contains("is a folder"));
+        let Err(big) = read_picked_file(&dir.join("big"), 1024) else {
+            return Err("an oversized file was read".into());
+        };
+        assert!(matches!(
+            big,
+            PickedFileError::TooLarge {
+                size: 1025,
+                limit: 1024,
+                ..
+            }
+        ));
+        assert!(big.to_string().contains("1025 bytes"));
+        assert_eq!(read_picked_file(&dir.join("exact"), 1024)?.len(), 1024);
+        assert!(matches!(
+            read_picked_file(Path::new("/"), 1024),
+            Err(PickedFileError::Directory(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_picked_open_itself_refuses_a_link_put_in_place_after_the_check()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("picked-swap");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("real"), b"secret")?;
+        // The state after the swap: the name is a link to a regular file. The check before the
+        // open is not run; only the open's own no-follow stands in the way.
+        // Relative, so that following it stays inside the folder: a cap-std open that followed
+        // it would succeed, where an absolute target would be refused as an escape either way.
+        std::os::unix::fs::symlink("real", dir.join("swapped"))?;
+        let ambient = Dir::open_ambient_dir(&dir, ambient_authority())?;
+        assert!(ambient.open_with("swapped", &picked_options()).is_err());
+        assert!(ambient.open_with("real", &picked_options()).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_picked_symlink_or_pipe_is_refused_without_being_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("picked-special");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("real"), b"secret")?;
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link"))?;
+        std::os::unix::fs::symlink(&dir, dir.join("dirlink"))?;
+        for link in ["link", "dirlink"] {
+            let Err(refused) = read_picked_file(&dir.join(link), 64) else {
+                return Err(format!("{link} was read").into());
+            };
+            assert!(matches!(refused, PickedFileError::Symlink(_)), "{link}");
+            assert!(refused.to_string().contains("symbolic link"));
+        }
+        let fifo = dir.join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success()
+        );
+        let Err(refused) = read_picked_file(&fifo, 64) else {
+            return Err("a pipe was read".into());
+        };
+        assert!(matches!(refused, PickedFileError::NotRegular(_)));
+        assert!(refused.to_string().contains("not a regular file"));
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

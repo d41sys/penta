@@ -165,11 +165,3 @@ pub fn checks(cx: &Cx, form: Form, items: Vec<(El<App>, f32)>, columns: usize) -
         items.into_iter().map(|i| i.0).collect(),
     )
 }
-
-/// `words` with its first letter capital.
-pub fn sentence(words: &str) -> String {
-    let mut chars = words.chars();
-    chars
-        .next()
-        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
-}

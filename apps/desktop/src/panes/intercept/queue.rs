@@ -10,10 +10,9 @@ use penta_proxy::{
     HeldWsFrame, InterceptPhase, InterceptResolution, PendingIntercept, QuickExclusion,
     decode_body_b64, encode_body_b64, path_directory, path_extension,
 };
-use weft::kit::{ContextMenu, Dropdown, MenuOption, Tone};
+use weft::kit::{ContextMenu, MenuOption, Tone};
 use weft::{Act, ContextEvent, Cross, Cx, El, KeyEvent, Role, Side, TextAlign, col, el, list};
 
-use super::clock;
 use super::table::{W, cell, data, fit, head, note, row_of, words};
 use crate::App;
 use crate::http_text::{RawRequest, parse_request, parse_response, request_text, response_text};
@@ -265,6 +264,22 @@ pub fn resolution_for(
             })
         }
     }
+}
+
+/// Whether Forward puts held line ends back into a body the text `draft` edits: the body itself
+/// is edited and what follows the edit has CRs the editor could not carry. A header-only edit
+/// has the held body but for the editor's LF, and changes none.
+fn line_ends_kept(item: &PendingIntercept, draft: &str) -> bool {
+    let Some(held) = item.body_text.as_deref() else {
+        return false;
+    };
+    let body = match item.phase {
+        InterceptPhase::Request => parse_request(draft).map(|e| e.body),
+        InterceptPhase::Response => parse_response(draft).map(|e| e.body),
+    };
+    let Ok(body) = body else { return false };
+    let lf = held.replace("\r\n", "\n").replace('\r', "\n");
+    body != lf && keep_line_ends(held, &body) != body.as_bytes()
 }
 
 /// The bytes of an edited text `body` of the held `held`: the editor hands every line end back as
@@ -751,7 +766,7 @@ fn http_cells(cx: &Cx, held: &Held) -> Cells {
     };
     let url = full_target(item);
     Cells {
-        time: clock(item.held_at_ms),
+        time: ui::clock(i64::try_from(item.held_at_ms).unwrap_or_default()),
         kind: "HTTP",
         direction: direction.to_string(),
         method: role::method(cx.theme(), &item.method).tooltip(item.method.clone()),
@@ -765,7 +780,7 @@ fn http_cells(cx: &Cx, held: &Held) -> Cells {
 fn ws_cells(cx: &Cx, ink: &grid::Ink, f: &HeldWsFrame) -> Cells {
     let direction = super::ws::direction_word(f.direction);
     Cells {
-        time: clock(u64::try_from(f.held_at_ms).unwrap_or_default()),
+        time: ui::clock(f.held_at_ms),
         kind: "WS",
         direction: direction.to_string(),
         method: data(ink, f.opcode.as_str(), cx.theme().colors.text_body),
@@ -958,7 +973,7 @@ pub fn table(app: &App, cx: &Cx, size: Size) -> El<App> {
         .key("intercept-queue-box")
         .w_full()
         .h_full()
-        .child(head("intercept-queue-head", cx, &ink, &cols))
+        .child(head("intercept-queue-head", &ink, &cols))
         .child(
             ContextMenu::new("intercept-menu", body)
                 .items(menu_items(app, cx))
@@ -974,16 +989,11 @@ fn editor_notes(cx: &Cx, held: &Held, draft: Option<&String>) -> Option<El<App>>
     if let Some(e) = draft.and_then(|d| target_error(&held.item, d)) {
         notes.push(note(cx, "intercept-target-error", e, c.danger).role(Role::Alert));
     }
-    let crs = held
-        .item
-        .body_text
-        .as_deref()
-        .is_some_and(|b| b.contains('\r'));
-    if crs && draft.is_some_and(|d| *d != held.text) {
+    if draft.is_some_and(|d| line_ends_kept(&held.item, d)) {
         notes.push(note(
             cx,
             "intercept-eol-note",
-            "Line-ending changes are not applied here. Use Repeater to send exact bytes."
+            "The line ends after your edit are sent as held. Use Repeater to change them."
                 .to_string(),
             c.text_muted,
         ));
@@ -1014,12 +1024,17 @@ fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
     let scope = format!("{id}-{}", if request { "request" } else { "response" });
     let action_trigger =
         ui::button(cx, "intercept-action-trigger", "Action", ui::Kind::Quiet).build(cx);
-    let action = Dropdown::custom("intercept-action", "Action", action_trigger)
-        .items(menu_items(app, cx))
-        .open(s.action_open)
-        .placement(Side::Bottom, Cross::End)
-        .on_open(|s: &mut App, open| s.intercept.action_open = open)
-        .build(cx);
+    let action = ui::dropdown(
+        cx,
+        "intercept-action",
+        "Action",
+        action_trigger,
+        s.action_open,
+    )
+    .items(menu_items(app, cx))
+    .placement(Side::Bottom, Cross::End)
+    .on_open(|s: &mut App, open| s.intercept.action_open = open)
+    .build(cx);
     let edit = Half::edit(
         source,
         &scope,
@@ -1190,6 +1205,20 @@ mod tests {
         assert_eq!(keep_line_ends(held, "a\nb\nc\n"), held.as_bytes());
         assert_eq!(keep_line_ends(held, "X\nb\nc\n"), b"X\r\nb\rc\r\n");
         assert_eq!(keep_line_ends(held, "a\nb\nY\n"), b"a\nb\nY\r\n");
+    }
+    #[test]
+    fn the_line_end_note_is_for_edits_that_put_held_line_ends_back() {
+        let item = held(
+            InterceptPhase::Request,
+            &[("Host", "shop.example")],
+            Some(b"a\r\nb\r\nc"),
+        );
+        let lf = |t: String| t.replace("\r\n", "\n").replace('\r', "\n");
+        let text = lf(message_text(&item));
+        let header_only = text.replace("Host: shop.example", "Host: shop.example\nX-A: 1");
+        assert!(!line_ends_kept(&item, &header_only));
+        assert!(line_ends_kept(&item, &text.replace("a\nb", "X\nb")));
+        assert!(!line_ends_kept(&item, &text.replace("\nc", "\nY")));
     }
     #[test]
     fn unedited_text_forwards_unchanged() {

@@ -1769,7 +1769,7 @@ fn walk_cbom(
     Ok(())
 }
 
-fn infer_algorithm_properties(algorithm: &str, posture: QuantumPosture) -> Value {
+pub(crate) fn infer_algorithm_properties(algorithm: &str, posture: QuantumPosture) -> Value {
     let low = algorithm.to_ascii_lowercase();
     let (primitive, functions, classical_bits, nist_quantum_level) =
         if low.contains("ml-kem") || low.contains("mlkem") || low.contains("kyber") {

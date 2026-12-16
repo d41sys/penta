@@ -1,9 +1,11 @@
-# Privacy & DSAR (W18) smoke & interaction script.
+# Privacy & DSAR over the exchanges tests/scripts.rs `seed` puts in the workspace (one has an
+# email in a request body). Nothing is seeded in the pane itself: it starts empty, scans the
+# stored traffic, opens a match in the message pair, keeps a request with a deadline, and
+# exports the records masked.
 size 1280 800
 a11y on
 settle
 
-# Open Privacy & DSAR via Command Palette
 key k cmd
 tick 100
 settle
@@ -14,138 +16,95 @@ tick 200
 settle
 expect shell-island-privacy w > 300
 expect privacy-root w > 300
-expect privacy-lineage-body w > 300
 
-# Tab 1: Shadow PII and LINDDUN: multi-surface lineage, 7-category matrix, AI gov alerts & Mermaid DFD
-expect privacy-lineage-metrics w > 200
-expect privacy-linddun-matrix w > 200
-expect privacy-ai-gov-alerts w > 200
-expect privacy-flow-0 w > 200
-expect privacy-mermaid-panel w > 200
+# Inventory is empty until something is scanned; demo data is an offer, never a default.
+expect privacy-inv-empty w > 100
+expect privacy-demo-load w > 20
+expect-missing privacy-demo
 
-press privacy-lineage-bar-more
-tick 100
-settle
-press privacy-lineage-bar-more:menu:1
-tick 100
-settle
-expect privacy-ai-gov-clean w > 200
-
-press privacy-lineage-bar-more
-tick 100
-settle
-press privacy-lineage-bar-more:menu:0
-tick 100
-settle
-expect privacy-ai-alert-0 w > 200
-
-press privacy-lineage-run
-tick 100
-settle
-expect privacy-finding-0 w > 200
-
-press privacy-copy-mermaid
-tick 100
-settle
-
-# Tab 2: Trackers and erasure: pre-consent auditor & scoped DSAR verifier
+# PII in traffic: the scan reads the stored exchanges. The seed's only address is on a
+# reserved `.example` domain, which the detectors leave out, so the scan finds nothing and says so.
 press privacy-tabs:1
 tick 100
 settle
-expect privacy-trackers-body w > 300
-expect privacy-preconsent-metrics w > 200
-expect privacy-preconsent-finding-0 w > 200
+expect privacy-scan-empty w > 20
+press privacy-scan-empty
+tick 400
+settle
+expect privacy-pii-empty w > 100
+expect-missing privacy-pii-grid
 
-press privacy-trackers-bar-more
+# Demo rows stand in for results and say what they are; they come out again.
+press privacy-demo-load
 tick 100
 settle
-press privacy-trackers-bar-more:menu:1
+expect privacy-demo w > 100
+expect privacy-pii-grid w > 300
+expect privacy-pii-row-0 w > 200
+press privacy-pii-row-0
+tick 300
+settle
+expect privacy-detail w > 300
+press privacy-filter
 tick 100
 settle
-expect privacy-preconsent-clean w > 200
+expect privacy-type-email w > 10
+key Escape
+tick 100
+settle
+press privacy-demo-clear
+tick 100
+settle
+expect-missing privacy-demo
+expect privacy-scan-empty w > 20
 
-press privacy-trackers-bar-more
-tick 100
-settle
-press privacy-trackers-bar-more:menu:0
-tick 100
-settle
-expect privacy-preconsent-finding-0 w > 200
-
-press privacy-preconsent-run
-tick 100
-settle
-expect privacy-preconsent-finding-0 w > 200
-
-# Trigger live scoped DSAR verification (fail-closed ScopePolicy check over default workspace)
-press privacy-trackers-view
-tick 100
-settle
-press privacy-trackers-view:list:1
-tick 100
-settle
-expect privacy-dsar-panel w > 200
-expect privacy-dsar-idle w > 200
-press privacy-dsar-run
-tick 200
-settle
-expect privacy-dsar-error w > 200
-
-# Tab 3: ROPA and DPIA exports: mandatory redaction gate, 4 formats, frameworks & W18 DAG
+# Requests: one with a reference, due a month after it was received.
 press privacy-tabs:2
 tick 100
 settle
-expect privacy-export-body w > 300
-expect privacy-export-metrics w > 200
-expect privacy-export-panel w > 200
-expect privacy-export-controls w > 200
-expect privacy-w18-dag w > 200
+expect privacy-req-new-empty w > 20
+press privacy-req-new-empty
+tick 100
+settle
+focus privacy-new-subject:input
+type CASE-1042
+press privacy-new-primary
+tick 200
+settle
+expect privacy-req-detail w > 200
+expect privacy-req-row-1 w > 200
 
-press privacy-export-fmt
+# A reference that looks like personal data is refused.
+press privacy-req-new
 tick 100
 settle
-press privacy-export-fmt:list:1
+focus privacy-new-subject:input
+type jane.doe@mail.test
+press privacy-new-primary
 tick 100
 settle
-expect privacy-export-panel w > 200
+expect privacy-new-error w > 100
+key Escape
+tick 100
+settle
 
-press privacy-export-fmt
+# Exports: the records have nothing to say yet; the request log has the request made above.
+press privacy-tabs:3
 tick 100
 settle
-press privacy-export-fmt:list:2
+expect-missing privacy-export-preview
+press privacy-export-format
+tick 100
+press privacy-export-format:list:2
 tick 100
 settle
-expect privacy-export-panel w > 200
+expect privacy-export-preview w > 200
+press privacy-export-save
+tick 400
+settle
+expect privacy-export-preview w > 200
 
-press privacy-export-fmt
-tick 100
-settle
-press privacy-export-fmt:list:3
-tick 100
-settle
-expect privacy-export-panel w > 200
-
-press privacy-export-bar-more
-tick 100
-settle
-press privacy-export-bar-more:menu:1
-tick 100
-settle
-expect privacy-export-panel w > 200
-
-press privacy-export-bar-more
-tick 100
-settle
-press privacy-export-bar-more:menu:0
-tick 100
-settle
-expect privacy-export-run w > 60
-press privacy-export-run
-tick 100
-settle
-expect privacy-export-panel w > 200
-
-# Narrow resize + dark theme smoke check
+# The tabs hold when the window is small.
 size 900 600
 dark on
 tick 100

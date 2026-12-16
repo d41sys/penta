@@ -165,6 +165,8 @@ pub enum InstallError {
     UnsupportedPlatform(String),
     #[error("plugins/{0} is already installed; confirm to replace it")]
     AlreadyInstalled(String),
+    #[error("'{0}' is not a plugin id")]
+    InvalidPluginId(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1377,6 +1379,9 @@ pub fn git_clone_steps(source: &crate::manifest::GitSource) -> Vec<Vec<String>> 
             "protocol.allow=never".to_string(),
             "-c".to_string(),
             "protocol.https.allow=always".to_string(),
+            // A public host must not send the fetch on to a private one.
+            "-c".to_string(),
+            "http.followRedirects=false".to_string(),
             "fetch".to_string(),
             "--quiet".to_string(),
             "--depth=1".to_string(),
@@ -1402,6 +1407,28 @@ pub fn git_clone_steps(source: &crate::manifest::GitSource) -> Vec<Vec<String>> 
         ]),
         s(&["git", "rev-parse", "HEAD"]),
     ]
+}
+
+/// The message for a failed `git` step. A fetch refused because the host answered with a
+/// redirect (redirects are off, so a public host cannot send it to a private one) says what to
+/// do about it.
+fn git_failure_words(step: &[String], exit_code: i32, detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    let redirected = step.iter().any(|a| a == "fetch")
+        && (lower.contains("redirect")
+            || ["301", "302", "303", "307", "308"]
+                .iter()
+                .any(|c| lower.contains(&format!("error: {c}"))));
+    if redirected {
+        return "The host redirected the fetch; use the repository's current HTTPS address"
+            .to_string();
+    }
+    let name = step
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-') && !a.contains('='))
+        .map_or("", String::as_str);
+    format!("git {name} failed (exit {exit_code}): {detail}")
 }
 
 /// Fetch `source` at its pinned commit into `<staging>/src` through the policy sandbox runner:
@@ -1438,10 +1465,10 @@ pub async fn clone_git_source(
             .map_err(|e| InstallError::Archive(format!("git could not run: {e}")))?;
         if outcome.exit_code != 0 {
             let detail: String = outcome.stderr.trim().chars().take(400).collect();
-            return Err(InstallError::Archive(format!(
-                "git {} failed (exit {}): {detail}",
-                step.get(1).map_or("", String::as_str),
-                outcome.exit_code
+            return Err(InstallError::Archive(git_failure_words(
+                &step,
+                outcome.exit_code,
+                &detail,
             )));
         }
         head = outcome.stdout.trim().to_string();
@@ -1735,6 +1762,48 @@ pub fn finalize_install(
     let _ = fs::remove_dir_all(&old);
     PluginManifest::load_from_dir(&target).map_err(|e| InstallError::Archive(e.to_string()))?;
     Ok(target)
+}
+
+/// Remove the installed plugin `plugins/<id>` and everything in it. `id` must be an id a
+/// manifest allows ([`crate::manifest::is_valid_plugin_id`], the rule install uses; no path),
+/// the folder a real directory (never a symlink) directly under the workspace's `plugins/`;
+/// anything else is refused and nothing is deleted. A folder that is already gone counts as
+/// removed, so a retry after a partial removal succeeds.
+pub fn remove_installed(workspace: &Path, id: &str) -> Result<(), InstallError> {
+    if !crate::manifest::is_valid_plugin_id(id) {
+        return Err(InstallError::InvalidPluginId(id.to_string()));
+    }
+    let plugins_dir = workspace.join("plugins");
+    match fs::symlink_metadata(&plugins_dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let plugins = crate::runner::confine_dir(workspace, &plugins_dir)
+        .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
+    let target = plugins.join(id);
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(InstallError::ArchiveEscape(format!(
+            "plugins/{id} is a symlink"
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!("plugins/{id} is not a folder")).into());
+    }
+    let canon = crate::runner::confine_dir(workspace, &target)
+        .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
+    if canon.parent() != Some(plugins.as_path()) {
+        return Err(InstallError::ArchiveEscape(format!(
+            "plugins/{id} is not directly under plugins/"
+        )));
+    }
+    fs::remove_dir_all(&canon)?;
+    Ok(())
 }
 
 /// Every plugin installed in the workspace (`plugins/<id>/plugin.yaml`), with its guide. A
@@ -2123,5 +2192,127 @@ mod tests {
         ));
         let _ = server.await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod remove_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A fresh folder under the system temp directory, removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "penta-plugins-remove-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn workspace_with(id: &str) -> TempDir {
+        let dir = TempDir::new();
+        let plugin = dir.path().join("plugins").join(id);
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(plugin.join("plugin.yaml"), "x").unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_id_with_an_underscore_removes_as_the_manifest_rule_allows_it() {
+        let ws = workspace_with("foo_bar");
+        assert!(crate::manifest::is_valid_plugin_id("foo_bar"));
+        remove_installed(ws.path(), "foo_bar").unwrap();
+        assert!(!ws.path().join("plugins/foo_bar").exists());
+    }
+
+    #[test]
+    fn removing_what_is_already_gone_succeeds_so_a_retry_can_finish() {
+        let ws = workspace_with("alpha");
+        remove_installed(ws.path(), "alpha").unwrap();
+        remove_installed(ws.path(), "alpha").unwrap();
+        let empty = TempDir::new();
+        remove_installed(empty.path(), "alpha").unwrap();
+    }
+
+    #[test]
+    fn a_bad_id_is_not_labelled_an_archive_escape_but_a_symlink_is() {
+        let ws = workspace_with("alpha");
+        assert!(matches!(
+            remove_installed(ws.path(), "../alpha"),
+            Err(InstallError::InvalidPluginId(_))
+        ));
+        assert!(matches!(
+            remove_installed(ws.path(), "Alpha"),
+            Err(InstallError::InvalidPluginId(_))
+        ));
+        let elsewhere = TempDir::new();
+        std::os::unix::fs::symlink(elsewhere.path(), ws.path().join("plugins/link")).unwrap();
+        assert!(matches!(
+            remove_installed(ws.path(), "link"),
+            Err(InstallError::ArchiveEscape(_))
+        ));
+        assert!(ws.path().join("plugins/alpha").exists());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod git_step_tests {
+    use super::*;
+
+    #[test]
+    fn a_fetch_refused_for_a_redirect_says_to_use_the_current_address() {
+        let source = crate::manifest::GitSource {
+            git: "https://example.com/o/r".to_string(),
+            commit: "a".repeat(40),
+        };
+        let steps = git_clone_steps(&source);
+        let said = "The host redirected the fetch; use the repository's current HTTPS address";
+        for detail in [
+            "fatal: unable to update url base from redirection:\n  asked for: https://x/info/refs\n   redirect: http://y/info/refs",
+            "fatal: unable to access 'https://x/o/r/': The requested URL returned error: 301",
+            "warning: redirecting to https://x/o/r.git/",
+        ] {
+            assert_eq!(git_failure_words(&steps[1], 128, detail), said, "{detail}");
+        }
+        // Another failure, or a redirect word in a step that is not the fetch, keeps its detail.
+        assert_eq!(
+            git_failure_words(&steps[1], 128, "fatal: repository not found"),
+            "git fetch failed (exit 128): fatal: repository not found"
+        );
+        assert!(git_failure_words(&steps[3], 1, "redirect").starts_with("git rev-parse failed"));
+    }
+
+    #[test]
+    fn the_fetch_refuses_redirects_and_every_other_protocol() {
+        let source = crate::manifest::GitSource {
+            git: "https://example.com/o/r".to_string(),
+            commit: "a".repeat(40),
+        };
+        let fetch = &git_clone_steps(&source)[1];
+        let has = |flag: &str| fetch.windows(2).any(|w| w[0] == "-c" && w[1] == flag);
+        assert!(has("http.followRedirects=false"));
+        assert!(has("protocol.allow=never"));
+        assert!(has("protocol.https.allow=always"));
+        let config_end = fetch.iter().position(|a| a == "fetch").unwrap();
+        assert!(fetch[..config_end].contains(&"http.followRedirects=false".to_string()));
     }
 }

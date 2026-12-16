@@ -318,7 +318,14 @@ const COL_GAP: f32 = 72.0;
 const ROW_GAP: f32 = 16.0;
 const MARGIN: f32 = 24.0;
 /// The most nodes the canvas draws.
-pub const MAX_CANVAS_NODES: usize = 60;
+pub const MAX_CANVAS_NODES: usize = 5000;
+/// The most edges the canvas draws; the layout says how many there were.
+pub const MAX_CANVAS_EDGES: usize = 10_000;
+/// The most placeholder slots one edge gets: an edge that crosses more columns than this is
+/// drawn as one wire from its source to its target.
+pub const MAX_EDGE_SLOTS: usize = 3;
+/// The most placeholder slots a whole layout holds; an edge that would pass it is a direct wire.
+pub const MAX_PLACEHOLDERS: usize = 8000;
 const SWEEPS: usize = 4;
 
 /// A node where the canvas draws it: its box's top left in canvas px.
@@ -330,6 +337,8 @@ pub struct LaidNode {
     pub group: usize,
     pub x: f32,
     pub y: f32,
+    /// The node holds a request, so the message menu opens on it.
+    pub menu: bool,
 }
 
 /// An edge as the canvas draws it: from the source's right edge to the target's left edge,
@@ -338,6 +347,8 @@ pub struct LaidNode {
 pub struct LaidEdge {
     pub source: String,
     pub target: String,
+    /// The relation of the first edge between the two assets: what kind of line it is.
+    pub relation: String,
     /// The points the edge passes, joined by horizontal-tangent curves; a pair of points in the
     /// same slot is a straight run through the column.
     pub points: Vec<(f32, f32)>,
@@ -350,20 +361,33 @@ pub struct VisualGraphLayout {
     pub edges: Vec<LaidEdge>,
     pub width: f32,
     pub height: f32,
+    /// How many edges join the nodes in all: more than `edges` holds when the cap cut some.
+    pub edges_total: usize,
+    /// The placeholder slots the edges were given (at most [`MAX_PLACEHOLDERS`]).
+    pub placeholders: usize,
 }
 
 /// The edges the canvas draws between `ids`: each `(source, target)` pair once (two relations
-/// between the same assets are one line), self-loops and edges to hidden nodes left out, in
-/// the order the edges came.
-fn canvas_edges<'a>(ids: &[&'a str], edges: &'a [GraphEdgeView]) -> Vec<(&'a str, &'a str)> {
+/// between the same assets are one line, of the first's relation), self-loops and edges to
+/// hidden nodes left out, in the order the edges came, the first [`MAX_CANVAS_EDGES`] of them;
+/// and how many there are in all.
+fn canvas_edges<'a>(
+    ids: &[&'a str],
+    edges: &'a [GraphEdgeView],
+) -> (Vec<(&'a str, &'a str, &'a str)>, usize) {
     let id_set: HashSet<&str> = ids.iter().copied().collect();
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
-    edges
-        .iter()
-        .map(|e| (e.source.as_str(), e.target.as_str()))
-        .filter(|&(s, t)| s != t && id_set.contains(s) && id_set.contains(t))
-        .filter(|&pair| seen.insert(pair))
-        .collect()
+    let mut kept = Vec::new();
+    for e in edges {
+        let (s, t) = (e.source.as_str(), e.target.as_str());
+        if s == t || !id_set.contains(s) || !id_set.contains(t) {
+            continue;
+        }
+        if seen.insert((s, t)) && kept.len() < MAX_CANVAS_EDGES {
+            kept.push((s, t, e.relation.as_str()));
+        }
+    }
+    (kept, seen.len())
 }
 
 /// Column depths: the longest path from a root (a node with edges out and none in), so every
@@ -437,6 +461,7 @@ struct Placed<'a> {
     label: &'a str,
     group: usize,
     tier: usize,
+    menu: bool,
 }
 
 /// The order of each column after barycenter sweeps: a slot moves to the mean position of the
@@ -490,7 +515,10 @@ fn order_columns(columns: &mut [Vec<usize>], links: &[(usize, usize)]) {
 /// placeholder slot for each column an edge crosses, barycenter ordering, each column centred.
 fn place(shown: Vec<Placed<'_>>, edges: &[GraphEdgeView]) -> VisualGraphLayout {
     let ids: Vec<&str> = shown.iter().map(|n| n.id).collect();
-    let pairs = canvas_edges(&ids, edges);
+    #[cfg(test)]
+    LAYOUTS_ON_THIS_THREAD.with(|n| n.set(n.get() + 1));
+    let (wires, edges_total) = canvas_edges(&ids, edges);
+    let pairs: Vec<(&str, &str)> = wires.iter().map(|&(s, t, _)| (s, t)).collect();
     let default_tiers: HashMap<&str, usize> = shown.iter().map(|n| (n.id, n.tier)).collect();
     let depths = compute_layers(&ids, &pairs, &default_tiers);
     // Close up empty columns.
@@ -516,13 +544,16 @@ fn place(shown: Vec<Placed<'_>>, edges: &[GraphEdgeView]) -> VisualGraphLayout {
     }
     let mut slot_layer: Vec<usize> = shown.iter().map(|p| layer_of(p.id)).collect();
     let mut links: Vec<(usize, usize)> = Vec::new();
+    let mut placeholders = 0usize;
     // Per edge: the slots it passes, source to target.
     let mut chains: Vec<Vec<usize>> = Vec::with_capacity(pairs.len());
     for &(s, t) in &pairs {
         let (si, ti) = (index[s], index[t]);
         let (ls, lt) = (slot_layer[si], slot_layer[ti]);
         let mut chain = vec![si];
-        if lt > ls {
+        let between = lt.saturating_sub(ls + 1);
+        if lt > ls && between <= MAX_EDGE_SLOTS && placeholders + between <= MAX_PLACEHOLDERS {
+            placeholders += between;
             for (layer, column) in columns.iter_mut().enumerate().take(lt).skip(ls + 1) {
                 let slot = slot_layer.len();
                 slot_layer.push(layer);
@@ -534,7 +565,8 @@ fn place(shown: Vec<Placed<'_>>, edges: &[GraphEdgeView]) -> VisualGraphLayout {
                 links.push((w[0], w[1]));
             }
         } else {
-            // A back edge of a cycle: drawn straight, it joins no columns.
+            // A back edge of a cycle, or one too long to give slots: drawn straight, it joins
+            // no columns.
             chain.push(ti);
         }
         chains.push(chain);
@@ -561,13 +593,14 @@ fn place(shown: Vec<Placed<'_>>, edges: &[GraphEdgeView]) -> VisualGraphLayout {
             group: p.group,
             x: at[i].0,
             y: at[i].1,
+            menu: p.menu,
         })
         .collect();
     let mid = NODE_H * 0.5;
-    let edges = pairs
+    let edges = wires
         .iter()
         .zip(chains)
-        .map(|(&(s, t), chain)| {
+        .map(|(&(s, t, relation), chain)| {
             let last = chain.len() - 1;
             let mut points = Vec::with_capacity(chain.len() * 2);
             for (k, &slot) in chain.iter().enumerate() {
@@ -584,6 +617,7 @@ fn place(shown: Vec<Placed<'_>>, edges: &[GraphEdgeView]) -> VisualGraphLayout {
             LaidEdge {
                 source: s.to_string(),
                 target: t.to_string(),
+                relation: relation.to_string(),
                 points,
             }
         })
@@ -594,37 +628,57 @@ fn place(shown: Vec<Placed<'_>>, edges: &[GraphEdgeView]) -> VisualGraphLayout {
         edges,
         width: 2.0 * MARGIN + cols * NODE_W + (cols - 1.0).max(0.0) * COL_GAP,
         height: 2.0 * MARGIN + rows as f32 * step - ROW_GAP,
+        edges_total,
+        placeholders,
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many layouts this thread has run: a test of the UI thread asserts it is still 0.
+    pub static LAYOUTS_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the message menu opens on `node`: it is a request Repeater can take.
+fn asset_has_request(node: &AssetNode) -> bool {
+    extract_asset_repeater_seed(node)
+        .and_then(|(m, u, b)| build_http_request_for_endpoint(&m, &u, &b))
+        .is_some()
+}
+
 /// Lay out the asset graph: at most [`MAX_CANVAS_NODES`] of `nodes`.
-pub fn build_asset_node_graph(nodes: &[AssetNode], edges: &[GraphEdgeView]) -> VisualGraphLayout {
+pub fn build_asset_node_graph<'a>(
+    nodes: impl IntoIterator<Item = &'a AssetNode>,
+    edges: &[GraphEdgeView],
+) -> VisualGraphLayout {
     let shown = nodes
-        .iter()
+        .into_iter()
         .take(MAX_CANVAS_NODES)
         .map(|n| Placed {
             id: &n.id,
             label: &n.label,
             group: asset_group(n.kind),
             tier: asset_default_tier(n.kind),
+            menu: asset_has_request(n),
         })
         .collect();
     place(shown, edges)
 }
 
 /// Lay out the exploration graph: at most [`MAX_CANVAS_NODES`] of `nodes`.
-pub fn build_exploration_node_graph(
-    nodes: &[ExplorationNode],
+pub fn build_exploration_node_graph<'a>(
+    nodes: impl IntoIterator<Item = &'a ExplorationNode>,
     edges: &[GraphEdgeView],
 ) -> VisualGraphLayout {
     let shown = nodes
-        .iter()
+        .into_iter()
         .take(MAX_CANVAS_NODES)
         .map(|n| Placed {
             id: &n.id,
             label: &n.title,
             group: exploration_group(n.kind),
             tier: exploration_group(n.kind),
+            menu: false,
         })
         .collect();
     place(shown, edges)

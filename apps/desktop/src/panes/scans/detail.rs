@@ -8,8 +8,8 @@ use weft::{Act, Align, Builtin, ContextEvent, Cx, El, col, row};
 
 use super::model::{
     DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSummary,
-    SelectedFinding, evidence_snippets, format_param_location, format_time_ms, issue_total,
-    progress_fraction, severity_name_from_api, state_tone,
+    SelectedFinding, evidence_snippets, format_param_location, issue_total, progress_fraction,
+    severity_name_from_api, state_tone,
 };
 use crate::App;
 use crate::panes::editor::pair::{Half, Pair, Which};
@@ -22,15 +22,6 @@ fn confidence_label(c: Confidence) -> &'static str {
         Confidence::Firm => "Firm",
         Confidence::Tentative => "Tentative",
     }
-}
-
-/// "high" → "High".
-fn sentence(word: &str) -> String {
-    let mut out = word.to_string();
-    if let Some(first) = out.get_mut(0..1) {
-        first.make_ascii_uppercase();
-    }
-    out
 }
 
 pub fn select_finding(app: &mut App, sel: SelectedFinding, traffic_id: Option<i64>) {
@@ -540,13 +531,13 @@ fn rename_bar(cx: &Cx, draft: &str) -> El<App> {
                 .grow(1.0),
         )
         .child(
-            ui::button(cx, "scans-rename-save", "Save", Kind::Primary)
-                .on_press(|app: &mut App, _| super::commit_rename(app))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "scans-rename-cancel", "Cancel", Kind::Ghost)
-                .on_press(|app: &mut App, _| app.scans.renaming = None)
+            ui::button_row("scans-rename-actions")
+                .button("scans-rename-cancel", "Cancel", Kind::Ghost, |b| {
+                    b.on_press(|app: &mut App, _| app.scans.renaming = None)
+                })
+                .button("scans-rename-save", "Save", Kind::Primary, |b| {
+                    b.on_press(|app: &mut App, _| super::commit_rename(app))
+                })
                 .build(cx),
         )
 }
@@ -590,7 +581,11 @@ fn issues_view(app: &App, cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) 
         let sel = SelectedFinding::AuditIssue(idx);
         let proof = issue.traffic_ids.first().copied();
         let cells = [
-            grid::words(&ink, sentence(&issue.severity), sev_color(&issue.severity)),
+            grid::words(
+                &ink,
+                ui::text::capitalize(&issue.severity),
+                sev_color(&issue.severity),
+            ),
             grid::words(&ink, issue.title.clone(), ink.body),
             grid::words(&ink, confidence_label(issue.confidence), ink.body),
             grid::mono(
@@ -613,7 +608,7 @@ fn issues_view(app: &App, cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) 
         let sev = severity_name_from_api(finding.severity);
         let proof = finding.traffic_id;
         let cells = [
-            grid::words(&ink, sentence(&sev), sev_color(&sev)),
+            grid::words(&ink, ui::text::capitalize(&sev), sev_color(&sev)),
             grid::words(&ink, finding.title.clone(), ink.body),
             grid::words(&ink, finding.category.clone(), ink.body),
             grid::mono(
@@ -934,31 +929,13 @@ fn log_view(cx: &Cx, detail: Option<&ScanTaskDetail>) -> El<App> {
     };
     let text = lines
         .iter()
-        .map(|l| {
-            format!(
-                "{}  {:<5}  {}",
-                format_time_ms(l.time_ms),
-                l.level,
-                l.message
-            )
-        })
+        .map(|l| format!("{}  {:<5}  {}", ui::clock(l.time_ms), l.level, l.message))
         .collect::<Vec<_>>()
         .join("\n");
     let version = ui::text_version(&text);
-    let tk = Tokens::of(cx.theme());
-    col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .pad_edges(weft::Edges {
-            top: 0.0,
-            right: tk.inset,
-            bottom: tk.inset,
-            left: tk.inset,
-        })
-        .child(ui::part::well(
-            cx.theme(),
-            "scans-log-well",
-            [ui::code_view("scans-live-log", text, version).build(cx)],
-        ))
+    ui::part::well(
+        cx.theme(),
+        "scans-log-well",
+        [ui::code_view("scans-live-log", text, version).build(cx)],
+    )
 }

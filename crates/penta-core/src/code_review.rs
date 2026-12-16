@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::str::FromStr;
 
 use cap_std::ambient_authority;
@@ -36,6 +35,18 @@ const MAX_INSPECTED_LINE_BYTES: usize = 4_096;
 /// Maximum byte length stored for a hotspot evidence snippet.
 const MAX_SNIPPET_BYTES: usize = 200;
 
+/// What git says about a folder's files ([`ConfinedRepo::git_status`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitMarks {
+    /// Changed or untracked paths with their mark: `M` modified, `A` added, `D` deleted,
+    /// `R` renamed, `U` conflicted, `?` untracked. A path ending in `/` is a whole folder.
+    pub changed: Vec<(String, char)>,
+    /// Ignored paths; one ending in `/` is a whole ignored folder.
+    pub ignored: Vec<String>,
+    /// The status was longer than what is read, so the marks stop at a whole entry.
+    pub truncated: bool,
+}
+
 /// Errors produced by confined repository I/O, Git ref validation, and diff parsing.
 #[derive(Debug, Error)]
 pub enum CodeReviewError {
@@ -53,6 +64,10 @@ pub enum CodeReviewError {
     MalformedDiff { line: usize, detail: String },
     #[error("invalid code review status '{0}': expected unreviewed, in_review, clean, or flagged")]
     InvalidReviewStatus(String),
+    /// Git marks are not computed: the repository's own configuration names programs git
+    /// would run, or is not understood.
+    #[error("git marks are off: {reason}")]
+    GitMarksOff { reason: String },
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 }
@@ -361,8 +376,10 @@ impl ConfinedRepo {
         Ok(out)
     }
 
-    /// Run `git diff --no-ext-diff --no-textconv --no-color --unified=3 <base>..<head> --` safely
-    /// against this repository and parse the output into a structured [`CodeReviewDiff`].
+    /// Run `git diff <base>..<head>` through the hardened runner of [`crate::git_marks`] (empty
+    /// environment, no external diff or text conversion, the repository's configuration checked
+    /// first) against this repository, paths relative to its root, and parse the output into a
+    /// structured [`CodeReviewDiff`].
     pub fn git_diff(
         &self,
         base_ref: &str,
@@ -370,63 +387,21 @@ impl ConfinedRepo {
     ) -> Result<CodeReviewDiff, CodeReviewError> {
         validate_git_ref(base_ref)?;
         validate_git_ref(head_ref)?;
-        let range = format!("{base_ref}..{head_ref}");
-        let git_cwd = normalize_git_cwd_path(&self.root_path);
-
-        let mut child = Command::new("git")
-            .arg("-c")
-            .arg("core.quotepath=false")
-            .arg("-c")
-            .arg("core.fsmonitor=false")
-            .arg("-C")
-            .arg(&git_cwd)
-            .arg("diff")
-            .arg("--no-ext-diff")
-            .arg("--no-textconv")
-            .arg("--no-color")
-            .arg("--unified=3")
-            .arg(&range)
-            .arg("--")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(CodeReviewError::Io(io::Error::other(
-                "failed to capture git diff stdout",
-            )));
+        let run = crate::git_marks::GitRun {
+            cap: MAX_DIFF_BYTES,
+            timeout: std::time::Duration::from_secs(30),
+            ..crate::git_marks::GitRun::default()
         };
-
-        let mut buf = Vec::new();
-        let mut limited = stdout.take(u64::try_from(MAX_DIFF_BYTES).unwrap_or(u64::MAX) + 1);
-        limited.read_to_end(&mut buf)?;
-
-        if buf.len() > MAX_DIFF_BYTES {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(CodeReviewError::DiffTooLarge {
-                limit: MAX_DIFF_BYTES,
-            });
-        }
-
-        let mut stderr_buf = Vec::new();
-        if let Some(stderr) = child.stderr.take() {
-            stderr.take(64 * 1024).read_to_end(&mut stderr_buf)?;
-        }
-
-        let status = child.wait()?;
-        if !status.success() {
-            return Err(CodeReviewError::GitCommandFailed {
-                status: status.code(),
-                stderr: String::from_utf8_lossy(&stderr_buf).trim().to_string(),
-            });
-        }
-
+        let buf = crate::git_marks::diff(self, base_ref, head_ref, &run)?;
         let raw_diff = String::from_utf8_lossy(&buf);
         parse_unified_diff(&raw_diff, Some(base_ref), Some(head_ref))
+    }
+
+    /// What git says about the files under this root: changed and untracked paths with their
+    /// mark, and ignored paths. See [`crate::git_marks`] for how it keeps a repository's own
+    /// configuration from running anything.
+    pub fn git_status(&self) -> Result<GitMarks, CodeReviewError> {
+        crate::git_marks::status(self, &crate::git_marks::GitRun::default())
     }
 }
 

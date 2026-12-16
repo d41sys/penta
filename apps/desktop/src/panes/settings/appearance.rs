@@ -7,8 +7,8 @@ use super::change;
 use super::page::{self, Group, Named, Row, Stepper};
 use crate::App;
 use crate::shell::appearance::{
-    Appearance, CORNERS, DENSITIES, EDGE_GAP, EDGE_GAP_RANGE, Layout, MotionPref, PANE_GAP,
-    PANE_GAP_RANGE, PaneHeaders, TabsPlace, ThemePref,
+    Appearance, CORNERS, DENSITIES, EDGE_GAP, EDGE_GAP_RANGE, MotionPref, PANE_GAP, PANE_GAP_RANGE,
+    PaneHeaders, TabsPlace, ThemePref,
 };
 use crate::theme::{Accent, BASE_FONT_SIZE, FONT_SIZE_RANGE};
 use crate::ui::{self, Kind, Parts, Size, Tokens, space};
@@ -163,7 +163,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             Named {
                 base: "parts",
                 label: "Parts",
-                help: "Lines between the parts of a pane, or a filled surface for each.",
+                help: "Lines: regions separated by lines. Surfaces: regions as tiles.",
             },
             &Parts::ALL.map(|p| (p, p.label())),
             a.look.parts,
@@ -213,19 +213,6 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
         ),
     ];
     let panes = vec![
-        page::choice(
-            app,
-            cx,
-            size,
-            Named {
-                base: "layout",
-                label: "Layout",
-                help: "Panes as separate islands, or flush edge to edge.",
-            },
-            &[(Layout::Islands, "Islands"), (Layout::Flush, "Flush")],
-            a.layout,
-            |s, act, v| change(s, act, |ap| ap.layout = v),
-        ),
         px_row(
             cx,
             size,
@@ -341,8 +328,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     vec![
         Group::new("Look", look),
         Group::new("Type and motion", type_and_motion),
-        Group::new("Panes", panes)
-            .notes(["Pane gap and edge gap apply to the Islands layout; Flush has none."]),
+        Group::new("Panes", panes).notes(["The gaps apply to the Surfaces look; Lines has none."]),
         Group::new("Status bar", status).notes(["The items show only while the status bar is on."]),
     ]
 }

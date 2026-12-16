@@ -261,27 +261,6 @@ pub fn format_duration(ms: Option<u64>) -> String {
     }
 }
 
-/// Time of day, UTC.
-fn time_text(ms: i64) -> String {
-    if ms <= 0 {
-        return String::new();
-    }
-    let secs = ms.div_euclid(1000).rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60
-    )
-}
-
-fn title_case(word: &str) -> String {
-    let mut chars = word.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
-
 /// `exchangeStatus`: the code, or the exchange's state while it has none worth showing; true
 /// for a state (drawn muted).
 fn status_text(row: &TrafficQueryRow) -> (String, bool) {
@@ -322,7 +301,7 @@ fn content(t: &Theme, row: &TrafficQueryRow, col: usize) -> Content {
     let plain = |s: String| Content::Plain(s, body);
     match COLS.get(col).map(|c| c.id).unwrap_or_default() {
         "id" => Content::Plain(format!("#{}", r.id), muted),
-        "tool" => plain(title_case(tool_name(r.tool))),
+        "tool" => plain(ui::text::capitalize(tool_name(r.tool))),
         "host" => plain(r.host.clone()),
         "method" => Content::Strong(r.method.clone(), theme::method_color(t, &r.method)),
         "url" => plain(record_url(r)),
@@ -358,7 +337,7 @@ fn content(t: &Theme, row: &TrafficQueryRow, col: usize) -> Content {
             row.listener_port
                 .map_or_else(String::new, |p| p.to_string()),
         ),
-        "time" => plain(time_text(r.timestamp_ms)),
+        "time" => plain(ui::clock_or(r.timestamp_ms, "")),
         "duration" => plain(duration_text(row)),
         "color" => theme::highlight_color(t, &row.color).map_or(Content::Empty, |c| {
             Content::Swatch(c, Tokens::of(t).radius.tag)
@@ -617,16 +596,9 @@ fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
         u64::from(dark),
     ]);
     let ink = Ink::of(t);
-    // Sticky over the rows it scrolls past: the island's own surface.
-    let (fill, strong) = (ui::color::island(t), t.colors.text_strong);
+    let strong = t.colors.text_strong;
     memo(format!("{}:head", log.key("grid")), version, move || {
-        let mut head = row()
-            .role(Role::Row)
-            .w_full()
-            .min_w(min_w)
-            .h(ink.row_h)
-            .fill(fill)
-            .align(Align::Center);
+        let mut cells = Vec::with_capacity(cols.len());
         for (d, &(ci, w)) in cols.iter().enumerate() {
             let k = &COLS[ci];
             let on = sorted == Some(ci);
@@ -655,16 +627,9 @@ fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
                     .shrink(0.0),
                 );
             }
-            head = head.child(cell);
+            cells.push(cell);
         }
-        head.child(
-            el().absolute()
-                .left(0.0)
-                .right(0.0)
-                .bottom(0.0)
-                .h(1.0)
-                .fill(ink.line),
-        )
+        grid::head_row(&ink, min_w, cells)
     })
 }
 
@@ -834,7 +799,7 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     .hide_bar_x()
     .hide_bar_y()
     .focusable()
-    .focus_ring(t.colors.focus_ring)
+    .focus_ring(weft::Color::TRANSPARENT)
     .on_key_with(move |s: &mut App, a: &mut Act, ev: &KeyEvent| on_key(s, a, log, ev, row_h))
     .on_scroll_with(move |s: &mut App, a: &mut Act, st: ScrollState| {
         // Scrolling moves what is drawn, not what the view reads, unless a page is read or an
@@ -877,7 +842,7 @@ pub fn region(app: &App, cx: &Cx, log: Log) -> El<App> {
         return ui::empty_state(cx, &log.key("loading"), "Loading traffic", None, None);
     }
     if let Some(err) = &h.error {
-        let retry = ui::button(cx, &log.key("retry"), "Retry", ui::Kind::Quiet)
+        let retry = ui::button(cx, &log.key("retry"), "Try again", ui::Kind::Quiet)
             .on_press(move |s: &mut App, _| super::reload(s, log))
             .build(cx);
         return ui::empty_state(

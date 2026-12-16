@@ -3,7 +3,9 @@
 //! down the side.
 
 use weft::kit::Grip;
-use weft::{Act, Align, Cursor, Cx, DragPhase, Edges, El, Justify, Role, col, el, icon, row};
+use weft::{
+    Act, Align, Cursor, Cx, DragEvent, DragPhase, Edges, El, Justify, Role, col, el, icon, row,
+};
 
 use super::{Axis, Node, Zone, icons, topbar};
 use crate::App;
@@ -12,8 +14,12 @@ use crate::ui::{self, FadeScroll, Tokens, space, text};
 
 /// `--side-tabs-width`.
 const SIDE_TABS_W: f32 = 184.0;
-/// A flush layout's gutter: 4 px with a line down it.
-const FLUSH_GUTTER: f32 = space::XS;
+/// The Lines look's gutter: the hairline itself, so two panes share an edge.
+const FLUSH_GUTTER: f32 = 1.0;
+/// How far the grab area of a flush gutter reaches on each side of its line.
+const FLUSH_GRAB: f32 = space::XS;
+/// The accent rule under the focused pane's header in a split, in the Lines look.
+const FOCUS_RULE: f32 = 2.0;
 /// The slim opacity of an unfocused pane when the person dims them.
 const DIMMED_OPACITY: f32 = 0.6;
 /// The close button's glyph, smaller than the top bar's icons; its hit area is chrome high.
@@ -38,11 +44,12 @@ fn room(app: &App, cx: &Cx) -> (f32, f32) {
     let size = cx.size();
     let a = &app.shell.appearance;
     let pad = edge_gap(app);
-    let side = if a.tabs == super::appearance::TabsPlace::Side {
-        SIDE_TABS_W + pad.max(pane_gap(app))
-    } else {
-        0.0
-    };
+    let side = files_w(app)
+        + if a.tabs == super::appearance::TabsPlace::Side {
+            SIDE_TABS_W + pad.max(pane_gap(app))
+        } else {
+            0.0
+        };
     let border = if a.flush() { 1.0 } else { 0.0 };
     let footer = super::footer::height(app, cx);
     (
@@ -71,6 +78,55 @@ fn gutter_of(app: &App) -> f32 {
     } else {
         pane_gap(app)
     }
+}
+
+/// The width of the divider between the files panel and the stage.
+const FILES_DIVIDER_W: f32 = space::MD;
+
+/// The room the files panel takes from the stage's width, its divider included.
+fn files_w(app: &App) -> f32 {
+    if app.files.panel_open {
+        app.files.panel_w + FILES_DIVIDER_W
+    } else {
+        0.0
+    }
+}
+
+/// The files panel on the stage's left, with the divider that sizes it.
+fn files_panel(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let divider = el()
+        .key("shell-files-divider")
+        .role(Role::Separator)
+        .label("Resize files panel")
+        .w(FILES_DIVIDER_W)
+        .h_full()
+        .shrink(0.0)
+        .cursor(Cursor::ResizeX)
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .on_drag(move |s: &mut App, e: DragEvent| match e.phase {
+            DragPhase::Start => s.shell.files_drag_w = s.files.panel_w,
+            DragPhase::Move => {
+                let w = s.shell.files_drag_w + e.dx;
+                panes::files::set_panel_w(s, w);
+            }
+            DragPhase::End => s.save_files_panel(),
+        })
+        .child(el().w(1.0).h_full().fill(ui::color::hairline(t)));
+    row()
+        .key("shell-files")
+        .h_full()
+        .shrink(0.0)
+        .child(
+            col()
+                .key("shell-files-column")
+                .w(app.files.panel_w)
+                .h_full()
+                .shrink(0.0)
+                .child(panes::files::panel(app, cx)),
+        )
+        .child(divider)
 }
 
 /// What an island draws above its body.
@@ -381,6 +437,7 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
             )
             .child(
                 text::body_strong(t, head_title)
+                    .key(format!("shell-island-{id}-name"))
                     .max_lines(1)
                     .tooltip(head_title)
                     .min_w(0.0)
@@ -396,7 +453,8 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
                     .fill(ui::color::hairline(t)),
             );
         }
-        bar = bar.child(strip);
+        // The sections scroll sideways when the island is narrow.
+        bar = bar.child(strip.shrink(1.0).min_w(0.0));
     }
     bar = bar.child(el().grow(1.0).min_w(0.0));
     bar = bar.children(
@@ -453,6 +511,19 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
                 s.shell.focus(pane);
             }
         });
+    // In Lines the focused pane of a split has no box: a rule of the accent on its header's
+    // bottom edge marks it.
+    if flush && many && focused && header != Header::None {
+        tile = tile.child(
+            el().key(format!("shell-island-{id}-focus"))
+                .absolute()
+                .left(0.0)
+                .top(tk.bar_h + 1.0 - FOCUS_RULE)
+                .w_full()
+                .h(FOCUS_RULE)
+                .fill(t.colors.accent),
+        );
+    }
     match held(cx) {
         Some(Held::Pane(held)) if held == pane => tile = tile.opacity(HELD_OPACITY),
         Some(held @ Held::Pane(_)) => tile = tile.child(drop_layer(cx, pane, size, held)),
@@ -493,18 +564,7 @@ fn gutter(app: &App, cx: &Cx, id: u32, axis: Axis, span: f32) -> El<App> {
     if !app.shell.dragging(id) {
         pill = pill.show_on_hover();
     }
-    let mut g = match axis {
-        Axis::Right => row().w(size).h_full().cursor(Cursor::ResizeX),
-        Axis::Down => col().h(size).w_full().cursor(Cursor::ResizeY),
-    }
-    .key(format!("shell-gutter-{id}"))
-    .role(Role::Separator)
-    .label(format!("Resize split {}", axis.label()))
-    .shrink(0.0)
-    .align(Align::Center)
-    .justify(Justify::Center)
-    .child(pill)
-    .on_drag(move |s: &mut App, e| match e.phase {
+    let drag = move |s: &mut App, e: weft::DragEvent| match e.phase {
         DragPhase::Start => s.shell.start_drag(id),
         DragPhase::Move => s.shell.drag_to(
             match axis {
@@ -513,15 +573,51 @@ fn gutter(app: &App, cx: &Cx, id: u32, axis: Axis, span: f32) -> El<App> {
             } / span,
         ),
         DragPhase::End => s.shell.drag = None,
-    });
-    if flush {
-        let line = el().fill(ui::color::hairline(t)).absolute();
-        g = g.child(match axis {
-            Axis::Right => line.w(1.0).h_full().left(0.0).top(0.0),
-            Axis::Down => line.h(1.0).w_full().left(0.0).top(0.0),
-        });
+    };
+    let g = match axis {
+        Axis::Right => row().w(size).h_full(),
+        Axis::Down => col().h(size).w_full(),
     }
-    g
+    .key(format!("shell-gutter-{id}"))
+    .role(Role::Separator)
+    .label(format!("Resize split {}", axis.label()))
+    .shrink(0.0);
+    if !flush {
+        return g
+            .cursor(match axis {
+                Axis::Right => Cursor::ResizeX,
+                Axis::Down => Cursor::ResizeY,
+            })
+            .align(Align::Center)
+            .justify(Justify::Center)
+            .child(pill)
+            .on_drag(drag);
+    }
+    // The line is the gutter; the grab area is wider than it, over the panes' edges.
+    let line = el().fill(ui::color::hairline(t)).absolute();
+    let grab = el()
+        .absolute()
+        .on_drag(drag)
+        .align(Align::Center)
+        .justify(Justify::Center);
+    match axis {
+        Axis::Right => g.child(line.w(1.0).h_full().left(0.0).top(0.0)).child(
+            grab.w(size + 2.0 * FLUSH_GRAB)
+                .h_full()
+                .left(-FLUSH_GRAB)
+                .top(0.0)
+                .cursor(Cursor::ResizeX)
+                .child(pill),
+        ),
+        Axis::Down => g.child(line.h(1.0).w_full().left(0.0).top(0.0)).child(
+            grab.h(size + 2.0 * FLUSH_GRAB)
+                .w_full()
+                .top(-FLUSH_GRAB)
+                .left(0.0)
+                .cursor(Cursor::ResizeY)
+                .child(pill),
+        ),
+    }
 }
 
 fn node(app: &App, cx: &Cx, n: &Node, size: (f32, f32), focus: Pane, alone: bool) -> El<App> {
@@ -602,7 +698,7 @@ pub fn stage(app: &App, cx: &Cx) -> El<App> {
         col()
             .key("shell-tab-panel")
             .role(Role::TabPanel)
-            .label(tab.title())
+            .label(tab.title_in(app))
             .w_full()
             .h_full()
             .child(node(app, cx, &tab.root, room(app, cx), tab.focus, alone))
@@ -637,6 +733,9 @@ pub fn stage(app: &App, cx: &Cx) -> El<App> {
                 .fill(ui::color::hairline(t)),
         );
     }
+    if app.files.panel_open {
+        stage = stage.child(files_panel(app, cx));
+    }
     if a.tabs == super::appearance::TabsPlace::Side {
         stage = stage
             .child(side_tabs(app, cx))
@@ -652,6 +751,111 @@ mod tests {
 
     use crate::App;
     use crate::backend::workspace_catalog::create_workspace_dir;
+
+    /// A window with a split of History and Repeater in the look `parts`.
+    fn split_window(parts: crate::ui::tokens::Parts) -> (tempfile::TempDir, Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| {
+            let mut next = app.shell.appearance;
+            next.look.parts = parts;
+            app.set_appearance(act, next);
+            app.split(act, crate::shell::Axis::Right, crate::panes::Pane::Repeater);
+        });
+        for _ in 0..10 {
+            rt.advance(0.1);
+        }
+        (temp, rt)
+    }
+
+    /// In Lines a split's panes share an edge, held apart by a hairline and no more, reach the
+    /// window's edges, and the focused one has a rule instead of a box; Surfaces keeps the
+    /// island gap, and a pane alone has no rule.
+    #[test]
+    fn lines_panes_are_flush_and_surfaces_panes_are_islands() {
+        use crate::ui::tokens::Parts;
+        let (_t, mut rt) = split_window(Parts::Lines);
+        let a = rt.rect_of("shell-island-history").unwrap();
+        let b = rt.rect_of("shell-island-repeater").unwrap();
+        let (left, right) = if a.x < b.x { (a, b) } else { (b, a) };
+        assert!(
+            right.x - (left.x + left.w) <= 1.0,
+            "a hairline between: {left:?} {right:?}"
+        );
+        assert!(
+            left.x <= 0.5 && (right.x + right.w - 1280.0).abs() <= 0.5,
+            "to the window's edges"
+        );
+        let marks = ["history", "repeater"]
+            .iter()
+            .filter(|p| rt.rect_of(&format!("shell-island-{p}-focus")).is_some())
+            .count();
+        assert_eq!(marks, 1, "only the focused pane of a split");
+
+        let (_t, mut rt) = split_window(Parts::Surfaces);
+        let a = rt.rect_of("shell-island-history").unwrap();
+        let b = rt.rect_of("shell-island-repeater").unwrap();
+        let (left, right) = if a.x < b.x { (a, b) } else { (b, a) };
+        let gap = f32::from(crate::shell::appearance::Appearance::default().pane_gap);
+        assert!(
+            (right.x - (left.x + left.w) - gap).abs() <= 0.5,
+            "the island gap"
+        );
+        assert!(rt.rect_of("shell-island-repeater-focus").is_none());
+        assert!(rt.rect_of("shell-island-history-focus").is_none());
+
+        let (_t, mut rt) = split_window(Parts::Lines);
+        rt.update(|app, act| app.close_pane(act, crate::panes::Pane::Repeater));
+        for _ in 0..5 {
+            rt.advance(0.1);
+        }
+        assert!(
+            rt.rect_of("shell-island-history-focus").is_none(),
+            "alone: no rule"
+        );
+    }
+
+    /// A split of two panes in a window `w` wide, in Lines.
+    fn narrow_window(w: f32) -> (tempfile::TempDir, Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(App::new(&dir, true), crate::view, (w, 800.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| {
+            app.split(act, crate::shell::Axis::Right, crate::panes::Pane::Repeater);
+        });
+        for _ in 0..10 {
+            rt.advance(0.1);
+        }
+        (temp, rt)
+    }
+
+    /// A pane 300 px wide keeps its name, cut, and its handle and close button, all inside it.
+    #[test]
+    fn a_narrow_pane_keeps_a_cut_name_and_its_handle() {
+        let (_t, mut rt) = narrow_window(600.0);
+        for pane in ["history", "repeater"] {
+            let island = rt.rect_of(&format!("shell-island-{pane}")).unwrap();
+            assert!(island.w <= 300.0, "{island:?}");
+            let name = rt.rect_of(&format!("shell-island-{pane}-name")).unwrap();
+            assert!(name.w > 0.0, "{pane}: a name remains");
+            for part in ["grip", "close"] {
+                let r = rt.rect_of(&format!("shell-island-{pane}-{part}")).unwrap();
+                assert!(
+                    r.x >= island.x && r.x + r.w <= island.x + island.w + 0.5,
+                    "{pane} {part} {r:?} inside {island:?}"
+                );
+            }
+        }
+    }
 
     /// A context menu that has opened stays where it is when the view runs again (a new
     /// exchange, a hover that changes state) and when the pointer goes down its items: the

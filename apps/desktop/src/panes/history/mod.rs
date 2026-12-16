@@ -13,7 +13,7 @@ pub mod detail;
 mod filter;
 mod filter_panel;
 mod grid;
-mod host;
+pub(crate) mod host;
 mod toolbar;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1238,5 +1238,68 @@ mod tests {
             h.traffic_stored();
             assert!(h.want_count && !h.want_tail);
         }
+    }
+
+    fn open_filter() -> (tempfile::TempDir, weft::Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = weft::Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1600.0, 900.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| app.open_in_new_tab(act, crate::panes::Pane::History));
+        rt.run_proxied();
+        assert!(rt.press_key("history-chip-filter"));
+        for _ in 0..3 {
+            rt.advance(0.1);
+            rt.frame();
+        }
+        (temp, rt)
+    }
+
+    fn press(rt: &mut weft::Runtime<App>, key: &str) {
+        assert!(rt.press_key(key), "{key}");
+        rt.advance(0.1);
+        rt.frame();
+    }
+
+    #[test]
+    fn the_filter_panels_footer_ends_on_done_and_revert_and_clear_all_differ() {
+        let (_temp, mut rt) = open_filter();
+        let x = |rt: &mut weft::Runtime<App>, key: &str| {
+            rt.rect_of(key).unwrap_or_else(|| panic!("{key}")).x
+        };
+        let (clear, revert, done) = (
+            x(&mut rt, "history-f-show-all"),
+            x(&mut rt, "history-f-revert"),
+            x(&mut rt, "history-filter-panel-done"),
+        );
+        assert!(
+            clear < revert && revert < done,
+            "{clear} {revert} {done}: Done is last"
+        );
+
+        // A filter already in force when the panel opened survives Revert, not Clear all.
+        press(&mut rt, "history-f-404");
+        assert!(rt.state().history.filter.hide_not_found);
+        press(&mut rt, "history-f-revert");
+        assert!(!rt.state().history.filter.hide_not_found);
+        press(&mut rt, "history-f-404");
+        press(&mut rt, "history-filter-panel-done");
+        assert!(rt.press_key("history-chip-filter"));
+        rt.advance(0.2);
+        rt.frame();
+        press(&mut rt, "history-f-params");
+        assert!(rt.state().history.filter.only_with_params);
+        press(&mut rt, "history-f-revert");
+        assert!(
+            rt.state().history.filter.hide_not_found && !rt.state().history.filter.only_with_params
+        );
+        press(&mut rt, "history-f-show-all");
+        assert!(rt.state().history.filter == super::filter::HistoryFilter::default());
     }
 }

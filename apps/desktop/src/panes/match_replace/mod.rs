@@ -1,6 +1,6 @@
 //! Match and replace: one toolbar (Add rule, search, HTTP | WebSocket | Script, More), the
-//! rules of the chosen kind in a table, and the selected rule's editor below, the two split
-//! by a divider that drags. HTTP rules rewrite proxied messages, WebSocket rules rewrite frame
+//! rules of the chosen kind in a list on the left, and the selected rule's form on the right
+//! (one over the other when the pane is narrow), the two split by a divider that drags. HTTP rules rewrite proxied messages, WebSocket rules rewrite frame
 //! payloads, and Script lists the saved Luau hooks read-only.
 
 mod http;
@@ -26,9 +26,11 @@ pub enum Mode {
 
 const MODES: [&str; 3] = ["HTTP", "WebSocket", "Script"];
 
-/// The table's share of the body when nothing was dragged.
-const SPLIT: f32 = 0.5;
+/// The least the rules list keeps beside the form, and the least the form keeps.
+const MIN_RULES_W: f32 = 300.0;
+const MIN_FORM_W: f32 = 380.0;
 
+#[derive(Default)]
 pub struct State {
     mode: Mode,
     /// The searched words, over every mode's rules.
@@ -38,19 +40,6 @@ pub struct State {
     script: script::State,
     /// The table's share of the body, as last dragged.
     split: ui::SplitState,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        State {
-            mode: Mode::default(),
-            search: String::new(),
-            http: http::State::default(),
-            ws: ws::State::default(),
-            script: script::State::default(),
-            split: ui::SplitState::new(SPLIT),
-        }
-    }
 }
 
 fn load(app: &mut App) {
@@ -146,21 +135,32 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::MatchReplace);
-    let size = Size::of(width);
     let s = &app.match_replace;
     let q = s.search.trim();
+    // The rules on the left, the chosen rule's form on the right; the kit stacks them when the
+    // two least widths do not fit.
+    let split = ui::split(
+        "match-replace-split",
+        "Resize rules and editor",
+        &s.split,
+        (width, app.below_toolbar(cx, Pane::MatchReplace)),
+    )
+    .list_detail(MIN_RULES_W, MIN_FORM_W);
+    let layout = split.layout();
+    let size = Size::of(layout.first.0);
+    let form_w = layout.second.0;
     // An empty list has nothing to edit: its empty state is the whole body (the WebSocket
     // editor is also its add form, so it stays).
     let (key, first, second) = match s.mode {
         Mode::Http => (
             "match-replace-http",
             http::table(app, cx, size, q),
-            http::has_rules_or_draft(app).then(|| http::editor(app, cx)),
+            http::has_rules_or_draft(app).then(|| http::editor(app, cx, form_w)),
         ),
         Mode::WebSocket => (
             "match-replace-ws",
             ws::table(app, cx, size, q),
-            Some(ws::editor(app, cx)),
+            Some(ws::editor(app, cx, form_w)),
         ),
         Mode::Script => (
             "match-replace-script",
@@ -182,14 +182,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .build(cx.theme());
     let body = match second {
         None => list,
-        Some(second) => ui::split(
-            "match-replace-split",
-            "Resize rules and editor",
-            &s.split,
-            (width, app.below_toolbar(cx, Pane::MatchReplace)),
-        )
-        .axis(ui::Axis::Vertical)
-        .build(
+        Some(second) => split.build(
             cx,
             list,
             ui::part("match-replace-editor")
@@ -215,4 +208,53 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         )
         .children(http::variables_dialog(app, cx))
         .children(http::restore_dialog(app, cx))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use weft::Runtime;
+
+    use super::*;
+    use crate::backend::workspace_catalog::create_workspace_dir;
+
+    fn window(size: (f32, f32)) -> (tempfile::TempDir, Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(App::new(&dir, true), crate::view, size, 1.0, false);
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| {
+            app.open_in_new_tab(act, Pane::MatchReplace);
+            add_rule(app, act);
+        });
+        rt.run_proxied();
+        for _ in 0..4 {
+            rt.advance(0.1);
+            rt.frame();
+        }
+        (temp, rt)
+    }
+
+    #[test]
+    fn the_rules_list_and_the_form_sit_side_by_side_and_stack_when_narrow() {
+        let (_t, mut rt) = window((1600.0, 900.0));
+        let list = rt.rect_of("match-replace-rules").expect("the list");
+        let form = rt.rect_of("match-replace-editor").expect("the form");
+        assert!(form.x >= list.x + list.w, "{form:?} right of {list:?}");
+        assert!((form.y - list.y).abs() < 0.5 && (form.h - list.h).abs() < 0.5);
+        assert!(
+            list.w >= MIN_RULES_W && form.w >= MIN_FORM_W,
+            "{list:?} {form:?}"
+        );
+        assert!(
+            rt.rect_of("intercept-rewrite-save")
+                .is_some_and(|r| r.x >= form.x)
+        );
+
+        let (_t, mut rt) = window((640.0, 900.0));
+        let list = rt.rect_of("match-replace-rules").expect("the list");
+        let form = rt.rect_of("match-replace-editor").expect("the form");
+        assert!(form.y >= list.y + list.h, "{form:?} under {list:?}");
+        assert!((form.w - list.w).abs() < 0.5, "{form:?} {list:?}");
+    }
 }

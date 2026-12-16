@@ -6,7 +6,7 @@ use weft::kit::{ContextMenu, MenuOption, Tone};
 use weft::{Align, Builtin, ContextEvent, Cx, El, col, el, list, row};
 
 use super::table::{W, cell, data, empty, fit, head, row_of, words};
-use super::{clock, traffic_url};
+use super::traffic_url;
 use crate::App;
 use crate::panes::Pane;
 use crate::ui::{self, FadeScroll, Size, grid, space, text as role};
@@ -75,7 +75,12 @@ fn decision_row(app: &App, cx: &Cx, i: usize) -> El<App> {
         .enumerate()
         .map(|(n, (col, _, w))| {
             let inner = match col {
-                "time" => data(&ink, clock(d.timestamp_ms), c.text_muted).key(key("time")),
+                "time" => data(
+                    &ink,
+                    ui::clock(i64::try_from(d.timestamp_ms).unwrap_or_default()),
+                    c.text_muted,
+                )
+                .key(key("time")),
                 "outcome" => {
                     let mut decision = row()
                         .w(0.0)
@@ -185,7 +190,7 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .key("intercept-history")
         .w_full()
         .h_full()
-        .child(head("intercept-history-head", cx, &ink, &cols))
+        .child(head("intercept-history-head", &ink, &cols))
         .child(
             col()
                 .w_full()

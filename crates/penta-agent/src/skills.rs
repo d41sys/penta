@@ -76,6 +76,20 @@ pub fn list_playbook_skills(workspace_dir: Option<&Path>) -> Vec<PlaybookSkill> 
     let Some(ws) = workspace_dir else {
         return skills;
     };
+    for (package, id, markdown) in crate::skill_packages::enabled_package_skills(ws) {
+        if skills.iter().any(|s| s.id == id) {
+            continue;
+        }
+        let name = skill_title(&markdown).unwrap_or(&id).to_string();
+        skills.push(PlaybookSkill {
+            id,
+            name,
+            summary: format!("From playbook package {package}"),
+            category: "Package".to_string(),
+            builtin: false,
+            markdown,
+        });
+    }
     let Ok(root) = WorkspaceRoot::open(ws) else {
         return skills;
     };
@@ -160,6 +174,13 @@ pub fn list_playbook_skills(workspace_dir: Option<&Path>) -> Vec<PlaybookSkill> 
     skills
 }
 
+fn skill_title(markdown: &str) -> Option<&str> {
+    markdown
+        .lines()
+        .find_map(|l| l.strip_prefix("# ").map(str::trim))
+        .filter(|t| !t.is_empty())
+}
+
 /// Save a custom Markdown playbook under `<workspace>/skills/<id>/SKILL.md` confined by `WorkspaceRoot`.
 pub fn save_playbook_skill(
     workspace_dir: &Path,
@@ -230,7 +251,7 @@ pub struct InstalledSkillFolder {
     pub skipped: Vec<String>,
 }
 
-fn allowed_skill_file(rel: &str) -> bool {
+pub(crate) fn allowed_skill_file(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     !name.starts_with('.')
         && name.rsplit_once('.').is_some_and(|(_, ext)| {
@@ -238,7 +259,7 @@ fn allowed_skill_file(rel: &str) -> bool {
         })
 }
 
-fn safe_rel_component(part: &str) -> bool {
+pub(crate) fn safe_rel_component(part: &str) -> bool {
     !part.is_empty()
         && part != "."
         && part != ".."
@@ -367,6 +388,21 @@ pub fn install_skill_folder(
     })
 }
 
+/// Remove the skill folder `skills/<id>` an installed plugin copied there; no folder is fine.
+/// An id no skill can have (install refuses it) has no folder to remove.
+pub fn remove_skill_folder(workspace_dir: &Path, id: &str) -> Result<(), String> {
+    if !is_safe_skill_id(id) {
+        return Ok(());
+    }
+    let canon_ws = std::fs::canonicalize(workspace_dir).map_err(|e| e.to_string())?;
+    let target = canon_ws.join("skills").join(id);
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => remove_confined_dir(&canon_ws, &target),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Remove `dir` when it is a real directory inside `canon_ws/skills` (never a symlink).
 fn remove_confined_dir(canon_ws: &Path, dir: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
@@ -465,7 +501,7 @@ pub fn is_builtin_skill_id(id: &str) -> bool {
     BUILTIN_SKILLS.iter().any(|(b, ..)| *b == id)
 }
 
-fn is_safe_skill_id(id: &str) -> bool {
+pub(crate) fn is_safe_skill_id(id: &str) -> bool {
     (2..=48).contains(&id.len())
         && id
             .chars()
@@ -488,6 +524,24 @@ mod tests {
         std::fs::write(src.join("logo.png"), [0u8, 1, 2])?;
         std::fs::write(src.join(".env"), "SECRET=1")?;
         Ok(src)
+    }
+
+    #[test]
+    fn a_skill_folder_removes_once_and_a_second_removal_is_fine()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ws = unique_temp_dir("remove-ws");
+        std::fs::create_dir_all(&ws)?;
+        let src = skill_source("remove-src")?;
+        install_skill_folder(&ws, "security-audit", &src)?;
+        remove_skill_folder(&ws, "security-audit")?;
+        assert!(!ws.join("skills/security-audit").exists());
+        remove_skill_folder(&ws, "security-audit")?;
+        // An id no skill can have names no folder; it is not an error and removes nothing.
+        std::fs::create_dir_all(ws.join("skills/keep"))?;
+        remove_skill_folder(&ws, "foo_bar")?;
+        remove_skill_folder(&ws, "../keep")?;
+        assert!(ws.join("skills/keep").exists());
+        Ok(())
     }
 
     #[test]

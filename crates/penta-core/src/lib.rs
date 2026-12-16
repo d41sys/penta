@@ -13,6 +13,7 @@ pub mod events;
 pub mod export;
 pub mod fingerprint;
 pub mod forensics;
+mod git_marks;
 pub mod graph;
 pub mod grc;
 pub mod har;
@@ -23,6 +24,7 @@ pub mod privacy_export;
 pub mod protocols;
 pub mod re;
 pub mod re_llm_packet;
+pub mod review;
 pub mod static_re;
 pub mod store;
 pub mod triage;
@@ -101,16 +103,16 @@ pub use graph::{
     ExplorationStatus, GraphEdgeView, GraphSnapshot,
 };
 pub use grc::{
-    ComplianceFramework, ComplianceSnapshot, ControlDriftItem, ControlDriftKind,
-    ControlDriftReport, ControlRecord, ControlStatus, GrcError, MAX_GRC_CONTROLS,
-    MAX_GRC_EVIDENCE_RECORDS, MAX_GRC_FIELD_BYTES, MAX_GRC_FINDINGS, MAX_GRC_QUESTIONS,
-    MaturityGapRecommendation, MaturityScorecard, MaturityScorecardInput, NistCsfFunction,
-    NistCsfFunctionScore, QuestionnaireAnswerStatus, QuestionnaireDraftAnswer,
-    QuestionnaireQuestion, RETEST_ATTESTATION_DOMAIN, RetestAttestation, RetestAttestationInput,
-    RetestFindingRecord, RetestStatus, SammFunction, SammFunctionScore, TprmQuestionnaireReport,
-    VerifiedEvidenceRecord, build_retest_attestation, compute_maturity_scorecard,
-    compute_retest_attestation_digest, diff_compliance_snapshots, draft_tprm_questionnaire,
-    redact_grc_text, render_grc_board_report_html, render_retest_attestation_html,
+    ComplianceSnapshot, ControlDriftItem, ControlDriftKind, ControlDriftReport, ControlRecord,
+    ControlStatus, FrameworkId, GrcError, MAX_GRC_CONTROLS, MAX_GRC_EVIDENCE_RECORDS,
+    MAX_GRC_FIELD_BYTES, MAX_GRC_FINDINGS, MAX_GRC_QUESTIONS, MaturityGapRecommendation,
+    MaturityScorecard, MaturityScorecardInput, NistCsfFunction, NistCsfFunctionScore,
+    QuestionnaireAnswerStatus, QuestionnaireDraftAnswer, QuestionnaireQuestion,
+    RETEST_ATTESTATION_DOMAIN, RetestAttestation, RetestAttestationInput, RetestFindingRecord,
+    RetestStatus, SammFunction, SammFunctionScore, TprmQuestionnaireReport, VerifiedEvidenceRecord,
+    build_retest_attestation, compute_maturity_scorecard, compute_retest_attestation_digest,
+    diff_compliance_snapshots, draft_tprm_questionnaire, redact_grc_text,
+    render_grc_board_report_html, render_retest_attestation_html,
     render_retest_attestation_markdown,
 };
 pub use har::{
@@ -281,6 +283,7 @@ mod tests {
                 "0024_organizer_highlight",
                 "0025_blob_and_evidence_reference_indexes",
                 "0026_blob_removal_queue",
+                "0027_review_findings",
             ]
         );
 

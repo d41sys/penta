@@ -1,10 +1,13 @@
 //! Pure domain logic for the Findings pane: issue enrichment & joining, triage/severity/lane
 //! filtering, PoC URL extraction, retest verdict classification, passive alert promotion,
-//! coverage ledger validation, the exploitation queue, SLA due dates and MTTR, and redacted
+//! coverage ledger validation, the exploitation queue and its lane moves, SLA due dates and MTTR, and redacted
 //! multi-format report export.
+
+use std::borrow::Borrow;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use url::Url;
 
 use penta_agent::{
     CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome, OwaspTop10, compute_finding_fingerprint,
@@ -12,11 +15,11 @@ use penta_agent::{
 };
 use penta_core::{
     AttestationInput, CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane,
-    FindingRecord, FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord, SlaPolicy,
-    WorkspaceStore, default_cvss4_for_finding, enrich_findings, enrich_findings_with_retests,
-    export_attestation_markdown, export_executive_report_html, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_pdf, export_findings_sarif,
-    finding_is_open, redact_enriched_findings,
+    FindingRecord, FindingRetestRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord,
+    SlaPolicy, WorkspaceStore, default_cvss4_for_finding, enrich_findings,
+    enrich_findings_with_retests, export_attestation_markdown, export_executive_report_html,
+    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_pdf,
+    export_findings_sarif, finding_is_open, redact_enriched_findings,
 };
 use penta_protect::SecretScanner;
 use penta_proxy::ReplayResponse;
@@ -263,9 +266,10 @@ pub struct Mttr {
 }
 
 /// [`Mttr`] per [`SEVERITIES`] bucket, `None` where nothing was fixed with a close time.
-pub fn mttr_by_severity(rows: &[IssueRow]) -> [Option<Mttr>; 5] {
+pub fn mttr_by_severity<T: Borrow<IssueRow>>(rows: &[T]) -> [Option<Mttr>; 5] {
     let mut sums = [(0i64, 0usize); 5];
     for row in rows {
+        let row: &IssueRow = row.borrow();
         let fixed = row.finding.status.trim().eq_ignore_ascii_case("fixed")
             || row.triage_state.trim().eq_ignore_ascii_case("fixed");
         if let (true, Some(closed)) = (fixed, row.closed_at_ms) {
@@ -330,27 +334,149 @@ pub fn owasp_class_of(vuln_class: &str) -> Option<OwaspTop10> {
     })
 }
 
-/// Open candidates grouped by OWASP Top 10 (2021) class in the Top 10's order, findings whose
-/// class names no mapped CWE last; most severe first within a group.
-pub fn exploitation_queue(rows: &[IssueRow]) -> Vec<(Option<OwaspTop10>, Vec<&IssueRow>)> {
-    let mut groups: BTreeMap<(bool, Option<OwaspTop10>), Vec<&IssueRow>> = BTreeMap::new();
-    for row in rows
-        .iter()
-        .filter(|r| r.lane == FindingLane::Candidate && r.is_open())
-    {
-        let class = owasp_class_of(&row.finding.vuln_class);
-        groups
-            .entry((class.is_none(), class))
-            .or_default()
-            .push(row);
-    }
-    groups
-        .into_iter()
-        .map(|((_, class), mut rows)| {
-            rows.sort_by_key(|r| (severity_rank(&r.finding.severity), r.finding.created_at_ms));
-            (class, rows)
+/// Whether the exploitation queue lists `row`: triage has not closed it as fixed, a false
+/// positive or a duplicate. Its lane says where it stands on proof, so a finding proven or
+/// shown not exploitable stays in the queue, where it can be reopened.
+pub fn in_queue(row: &IssueRow) -> bool {
+    finding_is_open(
+        &row.finding.status,
+        &row.triage_state,
+        FindingLane::Candidate,
+    )
+}
+
+/// The positions in `rows` of what the exploitation queue lists in `lane` (every lane for
+/// `None`) and `class` (every class for `None`; see [`class_slot`]), most severe first, the
+/// oldest first within a severity.
+pub fn queue_rows<T: Borrow<IssueRow>>(
+    rows: &[T],
+    lane: Option<FindingLane>,
+    class: Option<usize>,
+) -> Vec<usize> {
+    let mut out: Vec<usize> = (0..rows.len())
+        .filter(|&i| {
+            let r: &IssueRow = rows[i].borrow();
+            in_queue(r)
+                && lane.is_none_or(|l| r.lane == l)
+                && class.is_none_or(|c| class_slot(&r.finding.vuln_class) == c)
         })
+        .collect();
+    out.sort_by(|&a, &b| {
+        let (a, b): (&IssueRow, &IssueRow) = (rows[a].borrow(), rows[b].borrow());
+        (
+            severity_rank(&a.finding.severity),
+            a.finding.created_at_ms,
+            &a.finding.id,
+        )
+            .cmp(&(
+                severity_rank(&b.finding.severity),
+                b.finding.created_at_ms,
+                &b.finding.id,
+            ))
+    });
+    out
+}
+
+/// Where a finding's class sits among the OWASP Top 10 (the place in [`OwaspTop10::ALL`]), or
+/// [`OTHER_CLASS`] for one outside it.
+pub fn class_slot(vuln_class: &str) -> usize {
+    owasp_class_of(vuln_class)
+        .and_then(|c| OwaspTop10::ALL.iter().position(|&x| x == c))
+        .unwrap_or(OTHER_CLASS)
+}
+
+/// The class slot of a finding outside the OWASP Top 10.
+pub const OTHER_CLASS: usize = OwaspTop10::ALL.len();
+
+/// What the queue's class filter offers: every class, each class of the Top 10, then the rest.
+/// The first choice is every class; choice `n` is class slot `n - 1`.
+pub fn class_choices() -> Vec<String> {
+    std::iter::once("All classes".to_string())
+        .chain(
+            OwaspTop10::ALL
+                .iter()
+                .map(|c| format!("{} {}", &c.id()[..3], class_name(*c))),
+        )
+        .chain(std::iter::once("Not in the Top 10".to_string()))
         .collect()
+}
+
+/// A class's name short enough for a table cell and a filter.
+pub const fn class_name(class: OwaspTop10) -> &'static str {
+    match class {
+        OwaspTop10::A01BrokenAccessControl => "Access control",
+        OwaspTop10::A02CryptographicFailures => "Cryptography",
+        OwaspTop10::A03Injection => "Injection",
+        OwaspTop10::A04InsecureDesign => "Insecure design",
+        OwaspTop10::A05SecurityMisconfiguration => "Misconfiguration",
+        OwaspTop10::A06VulnerableComponents => "Old components",
+        OwaspTop10::A07AuthenticationFailures => "Authentication",
+        OwaspTop10::A08IntegrityFailures => "Integrity",
+        OwaspTop10::A09LoggingFailures => "Logging",
+        OwaspTop10::A10Ssrf => "SSRF",
+    }
+}
+
+/// A finding's class as the queue's Class column shows it: `A03 Injection`, or `Other`.
+pub fn class_cell(vuln_class: &str) -> String {
+    match owasp_class_of(vuln_class) {
+        Some(c) => format!("{} {}", &c.id()[..3], class_name(c)),
+        None => "Other".to_string(),
+    }
+}
+
+/// A change of a queue item's lane, as a button names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueMove {
+    MarkExploited,
+    MarkNotExploitable,
+    Reopen,
+}
+
+impl QueueMove {
+    pub const fn label(self) -> &'static str {
+        match self {
+            QueueMove::MarkExploited => "Mark exploited",
+            QueueMove::MarkNotExploitable => "Mark not exploitable",
+            QueueMove::Reopen => "Reopen",
+        }
+    }
+
+    /// The word a button's key ends with.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            QueueMove::MarkExploited => "exploited",
+            QueueMove::MarkNotExploitable => "not-exploitable",
+            QueueMove::Reopen => "reopen",
+        }
+    }
+
+    /// The lane the item is in afterwards.
+    pub const fn lane(self) -> FindingLane {
+        match self {
+            QueueMove::MarkExploited => FindingLane::Exploited,
+            QueueMove::MarkNotExploitable => FindingLane::Refuted,
+            QueueMove::Reopen => FindingLane::Candidate,
+        }
+    }
+}
+
+/// What may be done to an item in `lane`: a candidate is proven or ruled out; a proven or ruled
+/// out item goes back to the candidates. Nothing moves a lane to itself.
+pub const fn queue_moves(lane: FindingLane) -> &'static [QueueMove] {
+    match lane {
+        FindingLane::Candidate => &[QueueMove::MarkExploited, QueueMove::MarkNotExploitable],
+        FindingLane::Exploited | FindingLane::Refuted => &[QueueMove::Reopen],
+    }
+}
+
+/// The queue's states in words: a lane as the queue and the issue list name it.
+pub const fn lane_label(lane: FindingLane) -> &'static str {
+    match lane {
+        FindingLane::Candidate => "Candidate",
+        FindingLane::Exploited => "Exploited",
+        FindingLane::Refuted => "Not exploitable",
+    }
 }
 
 /// Where a severity sorts: critical first, anything off the scale with info, last.
@@ -493,18 +619,19 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
     Ok(rows)
 }
 
-/// The issue rows whose severity and triage state are shown and that hold the search text.
-pub fn filter_issues<'a>(
-    issues: &'a [IssueRow],
+/// The positions in `issues` of the rows whose severity, triage state and lane are shown and
+/// that hold the search text.
+pub fn filter_issues<T: Borrow<IssueRow>>(
+    issues: &[T],
     severities: &[bool; 5],
     states: &[bool; 5],
     lanes: &[bool; 3],
     query: &str,
-) -> Vec<&'a IssueRow> {
+) -> Vec<usize> {
     let needle = query.trim().to_ascii_lowercase();
-    issues
-        .iter()
-        .filter(|row| {
+    (0..issues.len())
+        .filter(|&i| {
+            let row: &IssueRow = issues[i].borrow();
             severities[severity_bucket(&row.finding.severity)]
                 && states[triage_bucket(&row.triage_state)]
                 && lanes[lane_bucket(row.lane)]
@@ -522,38 +649,269 @@ pub fn filter_issues<'a>(
         .collect()
 }
 
+/// Whether `alert` holds the search text `needle` (lower case, trimmed; empty matches all).
+pub fn alert_matches(alert: &PassiveAlertRecord, needle: &str) -> bool {
+    needle.is_empty()
+        || alert.title.to_ascii_lowercase().contains(needle)
+        || alert.rule_id.to_ascii_lowercase().contains(needle)
+        || alert.host.to_ascii_lowercase().contains(needle)
+        || alert.path.to_ascii_lowercase().contains(needle)
+        || alert.evidence.to_ascii_lowercase().contains(needle)
+        || alert.severity.to_ascii_lowercase().contains(needle)
+}
+
+/// The search text as [`alert_matches`] takes it.
+pub fn alert_needle(query: &str) -> String {
+    query.trim().to_ascii_lowercase()
+}
+
 /// Filter passive alerts by search query.
 pub fn filter_passive_alerts<'a>(
     alerts: &'a [PassiveAlertRecord],
     query: &str,
 ) -> Vec<&'a PassiveAlertRecord> {
-    let needle = query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return alerts.iter().collect();
-    }
+    let needle = alert_needle(query);
     alerts
         .iter()
-        .filter(|a| {
-            a.title.to_ascii_lowercase().contains(&needle)
-                || a.rule_id.to_ascii_lowercase().contains(&needle)
-                || a.host.to_ascii_lowercase().contains(&needle)
-                || a.path.to_ascii_lowercase().contains(&needle)
-                || a.evidence.to_ascii_lowercase().contains(&needle)
-                || a.severity.to_ascii_lowercase().contains(&needle)
-        })
+        .filter(|a| alert_matches(a, &needle))
         .collect()
 }
 
-/// Extract `(method, url)` from a PoC command or script (e.g. `curl -X POST https://...`).
+/// Where a request goes: its scheme, host (lower case, punycode for a name outside ASCII) and
+/// port (the scheme's own when the URL names none), as the HTTP client reads the URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+/// `url` as the HTTP client parses it: an `http(s)` URL with a host, or the words that refuse
+/// it. Everything that decides where a request goes reads this value, never the text again.
+pub fn parse_target(url: &str) -> Result<Url, String> {
+    let parsed =
+        Url::parse(url.trim()).map_err(|e| format!("'{url}' is not a valid address: {e}."))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!("'{url}' is not an http(s) address with a host."));
+    }
+    Ok(parsed)
+}
+
+fn origin_of_url(url: &Url) -> Option<Origin> {
+    Some(Origin {
+        scheme: url.scheme().to_string(),
+        host: url.host_str()?.to_ascii_lowercase(),
+        port: url.port_or_known_default()?,
+    })
+}
+
+/// The origin of an `http(s)` URL; `None` for any other text.
+pub fn origin_of(url: &str) -> Option<Origin> {
+    origin_of_url(&parse_target(url).ok()?)
+}
+
+/// The only headers a retest sends to an address that is not the recorded exchange's.
+const NEUTRAL_HEADERS: [&str; 4] = ["accept", "accept-language", "content-type", "user-agent"];
+
+/// What a retest says when the recorded exchange has no host to compare the address with.
+pub const RETEST_UNKNOWN_ORIGIN: &str = "Replayed with only Accept, Accept-Language, Content-Type and User-Agent and no body: the recorded exchange has no known origin to compare the PoC's address with.";
+
+/// What a retest says when it did not replay the recorded request as it was.
+pub const RETEST_WITHOUT_CREDENTIALS: &str = "Replayed with only Accept, Accept-Language, Content-Type and User-Agent and no body: the PoC's address is not the recorded exchange's.";
+
+/// A retest as it goes out: the address (the serialised form of the URL that was compared),
+/// the headers and body, and the words to say when it is not the recorded request.
+#[derive(Debug)]
+pub struct RetestRequest {
+    pub url: String,
+    pub headers: HeaderList,
+    pub body: Vec<u8>,
+    pub left_out: Option<&'static str>,
+}
+
+/// What a retest sends to `url`. At the `recorded` exchange's scheme, host and port it is the
+/// recorded headers and body; anywhere else only the neutral headers and no body, so no
+/// credential of any name goes there. A recorded origin that is not known counts as another
+/// one. An address that does not parse is refused.
+pub fn retest_request(
+    recorded: Option<&Origin>,
+    url: &str,
+    headers: HeaderList,
+    body: Vec<u8>,
+) -> Result<RetestRequest, String> {
+    let parsed = parse_target(url)?;
+    let same = recorded.is_some_and(|r| origin_of_url(&parsed).as_ref() == Some(r));
+    let url = parsed.to_string();
+    if same {
+        return Ok(RetestRequest {
+            url,
+            headers,
+            body,
+            left_out: None,
+        });
+    }
+    let (kept, left_out) = (
+        recorded.is_some(),
+        recorded.is_none() && (!headers.is_empty() || !body.is_empty()),
+    );
+    let headers = headers
+        .into_iter()
+        .filter(|(k, _)| NEUTRAL_HEADERS.iter().any(|n| k.eq_ignore_ascii_case(n)))
+        .collect();
+    Ok(RetestRequest {
+        url,
+        headers,
+        body: Vec::new(),
+        left_out: if kept {
+            Some(RETEST_WITHOUT_CREDENTIALS)
+        } else if left_out {
+            Some(RETEST_UNKNOWN_ORIGIN)
+        } else {
+            None
+        },
+    })
+}
+
+/// Bind the recorded exchange `traffic_id` to the finding `finding_id` as proof at `poe_level`.
+/// An exchange that was never recorded, or a level off the scale, is an error.
+pub fn bind_evidence_in_store(
+    store: &WorkspaceStore,
+    finding_id: String,
+    traffic_id: i64,
+    poe_level: String,
+    note: String,
+) -> Result<FindingEvidenceRecord, String> {
+    if !POE_LEVELS.contains(&poe_level.as_str()) {
+        return Err(format!("'{poe_level}' is not a PoE level."));
+    }
+    if store
+        .get_traffic_by_id(traffic_id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        return Err(format!("Exchange #{traffic_id} is not in History."));
+    }
+    let mut rec = FindingEvidenceRecord {
+        id: 0,
+        finding_id,
+        traffic_id,
+        poe_level,
+        note,
+        created_at_ms: now_ms(),
+    };
+    rec.id = store
+        .bind_finding_evidence(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+/// `(method, url)` of the request a PoC makes, for showing; `None` when it has no address or
+/// one a retest would refuse (see [`poc_request`]).
 pub fn extract_request_from_poc(poc: &str) -> Option<(String, String)> {
-    let start = poc.find("https://").or_else(|| poc.find("http://"))?;
-    let rest = &poc[start..];
-    let end = rest
-        .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | '`' | ';'))
-        .unwrap_or(rest.len());
-    let url = rest[..end].trim().to_string();
-    if url.is_empty() {
-        return None;
+    poc_request(poc).ok().flatten()
+}
+
+/// The options of curl whose next word is their value, not an address.
+const CURL_VALUE_OPTIONS: [&str; 16] = [
+    "-H",
+    "--header",
+    "-d",
+    "--data",
+    "--data-raw",
+    "--data-binary",
+    "--data-urlencode",
+    "-X",
+    "--request",
+    "-e",
+    "--referer",
+    "-b",
+    "--cookie",
+    "-u",
+    "--user",
+    "-A",
+];
+
+/// The words of a shell line, quotes taken off and nothing else unescaped; the `\` that
+/// continues a line is no word.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut open = false;
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                open = true;
+            }
+            None if c.is_whitespace() => {
+                if open || !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                open = false;
+            }
+            None => word.push(c),
+        }
+    }
+    if open || !word.is_empty() {
+        words.push(word);
+    }
+    words.retain(|w| w != "\\");
+    words
+}
+
+fn is_http_address(word: &str) -> bool {
+    let head = word.get(..8).unwrap_or(word).to_ascii_lowercase();
+    head.starts_with("https://") || head.starts_with("http://")
+}
+
+/// The address of a PoC. In a curl line it is curl's own address argument; in any other text
+/// the first `http(s)://` word. An address with a backslash is refused with a message, not cut:
+/// the shell and the HTTP client read a backslash differently, so what would be sent is unclear.
+pub fn poc_request(poc: &str) -> Result<Option<(String, String)>, String> {
+    let words = shell_words(poc);
+    let url = match words
+        .iter()
+        .position(|w| w == "curl" || w.ends_with("/curl"))
+    {
+        Some(at) => {
+            let mut rest = words[at + 1..].iter();
+            let mut found = None;
+            while let Some(word) = rest.next() {
+                if word == "--url" {
+                    found = rest.next().cloned();
+                    break;
+                }
+                if CURL_VALUE_OPTIONS.contains(&word.as_str()) {
+                    rest.next();
+                } else if is_http_address(word) {
+                    // A `;` or `)` after the word ends the command, not the address.
+                    found = Some(word.trim_end_matches([';', ')', '`']).to_string());
+                    break;
+                }
+            }
+            found
+        }
+        None => {
+            let Some(start) = poc.find("https://").or_else(|| poc.find("http://")) else {
+                return Ok(None);
+            };
+            let rest = &poc[start..];
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | '`' | ';'))
+                .unwrap_or(rest.len());
+            Some(rest[..end].to_string())
+        }
+    };
+    let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if url.contains('\\') {
+        return Err(format!(
+            "The PoC's address '{url}' has a backslash, which a shell and an HTTP client read differently: write it without one."
+        ));
     }
     let method = extract_curl_method(poc).unwrap_or_else(|| {
         if poc.contains(" -d ") || poc.contains(" --data ") || poc.contains(" --data-raw ") {
@@ -562,7 +920,7 @@ pub fn extract_request_from_poc(poc: &str) -> Option<(String, String)> {
             "GET".to_string()
         }
     });
-    Some((method, url))
+    Ok(Some((method, url)))
 }
 
 fn extract_curl_method(poc: &str) -> Option<String> {

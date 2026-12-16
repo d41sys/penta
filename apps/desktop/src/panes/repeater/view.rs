@@ -283,7 +283,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .filter(|s| s.hops.len() > 1)
             .map(|s| hop_row(tab, s, cx));
         // `below_toolbar` leaves the toolbar's row out; the tab strip and the chain are ours.
-        let used = (tk.control_h + 2.0 * space::XS)
+        let used = strip::strip_h(&tk)
             + if hops.is_some() {
                 tk.control_h + 2.0 * space::SM
             } else {
@@ -460,5 +460,29 @@ mod tests {
         rt.advance(0.1);
         rt.advance(0.1);
         assert!(rt.rect_of("repeater-response-t1-n").is_some());
+    }
+
+    #[test]
+    fn the_tab_strip_has_a_full_width_rule_the_active_tab_sits_on() {
+        let (_temp, mut rt) = window();
+        let pane = rt.rect_of("repeater-pane").expect("the pane");
+        let strip = rt.rect_of("repeater-tab-strip").expect("the strip");
+        let rule = rt.rect_of("repeater-tab-strip-rule").expect("the rule");
+        assert!((rule.x - pane.x).abs() < 0.5 && (rule.w - pane.w).abs() < 0.5);
+        assert!(
+            (rule.y + rule.h - (strip.y + strip.h)).abs() < 0.5,
+            "the strip ends on its rule"
+        );
+        let id = rt.state().repeater.tab().unwrap().id.clone();
+        let underline = rt
+            .rect_of(&format!("repeater-tab-{id}:underline"))
+            .expect("the active tab's underline");
+        assert!(
+            (underline.y + underline.h - rule.y).abs() < 0.5,
+            "{underline:?} sits on {rule:?}"
+        );
+        // The row below keeps its own room: it starts under the rule.
+        let below = rt.rect_of("repeater-send").expect("the toolbar");
+        assert!(below.y > rule.y + rule.h, "{below:?} under {rule:?}");
     }
 }

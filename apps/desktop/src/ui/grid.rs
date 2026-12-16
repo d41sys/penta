@@ -34,6 +34,8 @@ pub struct Ink {
     pub selection: Color,
     pub hover: Color,
     pub line: Color,
+    /// The fill of a header row.
+    pub head: Color,
 }
 
 impl Ink {
@@ -52,6 +54,7 @@ impl Ink {
             selection: color::selection(t),
             hover: color::hover(t),
             line: color::hairline(t),
+            head: color::head(t),
         }
     }
 }
@@ -272,22 +275,7 @@ impl<'a> Table<'a> {
             let c = &self.cols[i];
             Self::sized(c, header_cell(ink, d, c.w, c.title, c.numeric))
         });
-        row()
-            .role(Role::Row)
-            .w_full()
-            .min_w(self.min_w())
-            .h(ink.row_h)
-            .shrink(0.0)
-            .align(Align::Center)
-            .children(cells)
-            .child(
-                el().absolute()
-                    .left(0.0)
-                    .right(0.0)
-                    .bottom(0.0)
-                    .h(1.0)
-                    .fill(ink.line),
-            )
+        head_row(ink, self.min_w(), cells)
     }
 
     /// A row of `cells`, one per column of the model (the cells of columns that left are
@@ -393,6 +381,28 @@ impl<S> Line<S> {
     }
 }
 
+/// A table's header row: `cells` (see [`header_cell`]) on the one header fill, a row high, with
+/// the hairline under it. Every header the kit or a pane draws is this row.
+pub fn head_row<S>(ink: &Ink, min_w: f32, cells: impl IntoIterator<Item = El<S>>) -> El<S> {
+    row()
+        .role(Role::Row)
+        .w_full()
+        .min_w(min_w)
+        .h(ink.row_h)
+        .shrink(0.0)
+        .fill(ink.head)
+        .align(Align::Center)
+        .children(cells)
+        .child(
+            el().absolute()
+                .left(0.0)
+                .right(0.0)
+                .bottom(0.0)
+                .h(1.0)
+                .fill(ink.line),
+        )
+}
+
 /// A row of `cells`: the selection tint when `selected`, a `tint` of its own (a highlight)
 /// under it and the hover wash. No rule: the fills carry the rows.
 pub fn row_of<S: 'static>(
@@ -453,5 +463,57 @@ mod tests {
             "a narrowed column cuts it"
         );
         assert!(label_is_cut(&ink, 0, 40.0, label));
+    }
+
+    #[test]
+    fn a_table_row_is_32_px() {
+        assert_eq!(ink().row_h, 32.0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod head_tests {
+    use weft::{Cx, El, col};
+
+    use super::*;
+    use crate::App;
+    use crate::ui::Parts;
+    use crate::ui::testing::{fills, window};
+
+    const COLS: [Col; 3] = [
+        Col::fill("Name", 120.0),
+        Col::text("Method", 80.0),
+        Col::num("Size", 60.0),
+    ];
+
+    fn view(_: &App, cx: &Cx) -> El<App> {
+        let ink = Ink::of(cx.theme());
+        let table = Table::new(&ink, &COLS);
+        col().child(table.head().key("head"))
+    }
+
+    #[test]
+    fn a_table_head_is_the_grey_head_token_in_every_theme_and_look() {
+        for parts in Parts::ALL {
+            for dark in [true, false] {
+                let (_dir, mut rt) = window(view, (400.0, 200.0), dark, parts);
+                let head = rt.rect_of("head").expect("the head");
+                let (light, darker) = crate::shell::appearance::Appearance::default().themes();
+                let t = if dark { darker } else { light };
+                assert!(
+                    fills(&mut rt, head, color::head(&t)),
+                    "{parts:?} dark {dark}: the head row has the head fill"
+                );
+                let c = color::head(&t);
+                assert!(c.a > 0.0 && c.a < 0.12, "a step, not a block");
+                // A tint of the page's own ink, never the accent.
+                let accent = t.colors.accent;
+                assert!(
+                    (c.r - accent.r).abs() + (c.g - accent.g).abs() + (c.b - accent.b).abs() > 0.3,
+                    "the head is not accent-tinted"
+                );
+            }
+        }
     }
 }

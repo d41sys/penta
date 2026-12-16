@@ -8,11 +8,10 @@ use std::collections::BTreeMap;
 use penta_proxy::{
     RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, validate_rewrite_rule,
 };
-use weft::kit::{AlertDialog, Dialog, SwitchSize, Tone};
+use weft::kit::{Dialog, SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Role, col, el, row};
 
 use crate::App;
-use crate::panes::Pane;
 use crate::panes::filter_form as ff;
 use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, row_of, words};
 use crate::ui::{self, FadeScroll, Kind as Button, Size, Tokens, grid, space, text as role};
@@ -308,22 +307,19 @@ pub fn restore_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     if !app.match_replace.http.confirm_restore {
         return Vec::new();
     }
-    AlertDialog::new(
-        "match-replace-restore-confirm",
-        "Restore default rules?",
-        format!(
-            "This deletes all {} HTTP rules and adds the {} bundled ones, switched off. It cannot be undone.",
-            app.match_replace.http.rules.len(),
-            PRESETS.len()
-        ),
-    )
-    .labels("Cancel", "Restore defaults")
-    .destructive(true)
-    .on_cancel(|s: &mut App, _| s.match_replace.http.confirm_restore = false)
-    .on_confirm(|s: &mut App, _| restore_defaults(s))
-    .build(cx)
-    .into_iter()
-    .collect()
+    ui::dialog("match-replace-restore-confirm", "Restore default rules?")
+        .field(ui::text::body(
+            cx.theme(),
+            format!(
+                "This deletes all {} HTTP rules and adds the {} bundled ones, switched off. It cannot be undone.",
+                app.match_replace.http.rules.len(),
+                PRESETS.len()
+            ),
+        ))
+        .primary("Restore defaults", |s: &mut App, _| restore_defaults(s))
+        .danger(true)
+        .on_dismiss(|s: &mut App, _| s.match_replace.http.confirm_restore = false)
+        .build(cx)
 }
 
 struct VarRow {
@@ -818,7 +814,6 @@ pub fn variables_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     } else {
         body = body.child(head(
             "intercept-vars-head",
-            cx,
             &ink,
             &[
                 ("Name", W::Share(1.0)),
@@ -997,6 +992,21 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &RewriteRule, size: Size) ->
         .map(|(i, (col, _, w))| {
             let inner = match col {
                 "on" => on.take().unwrap_or_else(el),
+                "name" if size == Size::Compact => {
+                    // No Match column here: the rule's name keeps what it matches beside it.
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(space::SM)
+                        .align(Align::Center)
+                        .child(words(&ink, rule.name.clone(), c.text_strong).key(key("name")))
+                        .child(
+                            data(&ink, describe_matcher(&rule.matcher), c.text_muted)
+                                .key(key("match"))
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                }
                 "name" => words(&ink, rule.name.clone(), c.text_strong).key(key("name")),
                 "type" => words(&ink, kind, c.text_body).key(key("type")),
                 "match" => {
@@ -1077,7 +1087,7 @@ pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
             .child(rows)
     };
     region
-        .child(head("intercept-rewrite-head", cx, &ink, &cols))
+        .child(head("intercept-rewrite-head", &ink, &cols))
         .child(list)
 }
 
@@ -1249,7 +1259,7 @@ pub fn editor_title(app: &App) -> &'static str {
 
 /// The selected rule's editor: one line per field on the shared rows, the placeholders it may
 /// use, the save error, then Move up, Move down, Delete, Cancel and Save.
-pub fn editor(app: &App, cx: &Cx) -> El<App> {
+pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     let s = &app.match_replace.http;
     let Some(d) = &s.editor else {
         let add = ui::button(
@@ -1264,14 +1274,14 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
         return empty(
             "intercept-rewrite-editor-empty",
             "No rule selected",
-            "Select a rule above to edit it, or add one.",
+            "Select a rule to edit it, or add one.",
             cx,
             Some(add),
         );
     };
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let fm = ff::Form::of(cx, app.pane_width(cx, Pane::MatchReplace).min(FORM_W));
+    let fm = ff::Form::of(cx, width.min(FORM_W));
     let pattern = d.kind.is_pattern();
     let target_label = match (pattern, d.literal) {
         (true, true) => "Match text",
@@ -1422,9 +1432,10 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
         .gap(tk.block)
         .child(col().w_full().gap(tk.gap).children(fields))
         .child(
-            role::label(t, hint_words.trim_start().to_string())
+            // Running text: it wraps, so every placeholder stays readable.
+            ui::text::body(t, hint_words.trim_start().to_string())
                 .key("intercept-rewrite-placeholders")
-                .tooltip(hint_words.trim_start().to_string())
+                .w_full()
                 .color(t.colors.text_muted),
         );
     if let Some(e) = &s.editor_error {
@@ -1466,18 +1477,19 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
                 .build(cx),
             );
     }
-    tools = tools
-        .child(el().grow(1.0))
-        .child(
-            ui::button(cx, "intercept-rewrite-cancel", "Cancel", Button::Ghost)
-                .on_press(|s: &mut App, _| close(s))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "intercept-rewrite-save", "Save rule", Button::Primary)
-                .on_press(|s: &mut App, _| save_editor(s))
-                .build(cx),
-        );
+    tools = tools.child(el().grow(1.0)).child(
+        ui::button_row("intercept-rewrite-actions")
+            .button("intercept-rewrite-cancel", "Cancel", Button::Ghost, |b| {
+                b.on_press(|s: &mut App, _| close(s))
+            })
+            .button(
+                "intercept-rewrite-save",
+                "Save rule",
+                Button::Primary,
+                |b| b.on_press(|s: &mut App, _| save_editor(s)),
+            )
+            .build(cx),
+    );
     col()
         .key("intercept-rewrite-editor")
         .w_full()

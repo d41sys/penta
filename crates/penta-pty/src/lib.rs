@@ -1,8 +1,15 @@
 //! Cross-OS PTY terminal session bridge powered by `portable-pty` (Unix PTY + Windows ConPTY).
 
+mod gate;
+mod marks;
+mod session;
 pub mod shell_integration;
 pub mod transcript;
 mod utf8;
+
+pub use gate::{CommandGate, DEFAULT_GATE_WAIT, MAX_LINE_BYTES, PolicyGate, Verdict};
+pub use marks::{Integration, Mark, MarkParser, Marked, PlacedMark, PromptInfo, ShellKind};
+pub use session::{Checking, PasteRefused, Unchecked};
 
 pub use penta_policy::{ShellLaunch, ShellLaunchError};
 pub use shell_integration::install_shell_integration;
@@ -20,6 +27,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use penta_core::{Actor, EventBus, EventKind};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -45,18 +53,80 @@ pub enum PtyError {
     Io(#[from] std::io::Error),
 }
 
+/// Code points that are default-ignorable or otherwise draw nothing, so a command containing
+/// one reads differently from what the shell receives. Default_Ignorable_Code_Point from
+/// Unicode 16.0 `DerivedCoreProperties.txt` (soft hyphen, combining grapheme joiner, Arabic
+/// letter mark, Hangul fillers, Khmer vowel inherent, Mongolian free variation selectors,
+/// zero-width and bidi controls, invisible operators, variation selectors, BOM, interlinear
+/// and shorthand format controls, musical formatting, tag characters and the variation
+/// selectors supplement), plus the blank Braille pattern U+2800, the object replacement
+/// character, and the noncharacters and private use areas (no font promise what they show).
+const HIDDEN_RANGES: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xE000, 0xF8FF),
+    (0xFDD0, 0xFDEF),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFFC),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+    (0xF0000, 0x10FFFF),
+];
+
+/// Whether `c` draws nothing, or nothing a reader can tell from another character: a
+/// character of [`HIDDEN_RANGES`] or a noncharacter. The one definition of "invisible" that
+/// what is shown for review and what the app shows from outside text share.
+#[must_use]
+pub fn is_invisible(c: char) -> bool {
+    let code = u32::from(c);
+    (code & 0xFFFE) == 0xFFFE
+        || HIDDEN_RANGES
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&code))
+}
+
+/// The first character of `command` that may not be pasted for review, with its 1-based
+/// position (in characters). A pasted command may hold printable ASCII, the space, and
+/// non-ASCII letters, digits, punctuation and symbols; control characters, tab, line breaks,
+/// every kind of space but the ASCII one, and the invisible characters of [`HIDDEN_RANGES`]
+/// are refused. Emoji are allowed without a variation selector (U+FE0F is refused, and so
+/// is the zero-width joiner that builds sequences): what is shown is then what is sent.
+#[must_use]
+pub fn first_unreviewable_char(command: &str) -> Option<(usize, char)> {
+    command.chars().enumerate().find_map(|(at, c)| {
+        let code = u32::from(c);
+        let allowed = if c.is_ascii() {
+            (0x20..0x7F).contains(&code)
+        } else {
+            !c.is_control() && !c.is_whitespace() && !is_invisible(c)
+        };
+        (!allowed).then_some((at + 1, c))
+    })
+}
+
 /// Validate a command before pasting into a live PTY for human review (never auto-executed).
-/// Strips trailing `\r`/`\n` and fails closed if any embedded newline, Unicode line separator,
-/// or control character (other than horizontal tab) remains.
+/// Strips trailing `\r`/`\n`, then fails closed on the first character
+/// [`first_unreviewable_char`] names, with its code point and position in the error.
 pub fn validate_command_for_review(command: &str) -> Result<&str, PtyError> {
     let trimmed = command.trim_end_matches(['\r', '\n']);
-    if trimmed.chars().any(|c| {
-        matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}')
-            || (c.is_control() && c != '\t')
-    }) {
-        return Err(PtyError::UnsafeCommand(
-            "embedded newline or control character forbidden in a command for review".to_string(),
-        ));
+    if let Some((at, c)) = first_unreviewable_char(trimmed) {
+        return Err(PtyError::UnsafeCommand(format!(
+            "U+{:04X} at position {at} cannot be shown as it is sent (control, line break, tab, \
+             space other than the ASCII space, or an invisible character)",
+            u32::from(c)
+        )));
     }
     Ok(trimmed)
 }
@@ -85,7 +155,42 @@ pub struct PtyConfig {
     /// Native prompt options (`PENTA_PROMPT_BLANK_LINE=1`, `PENTA_PROMPT_COLLAPSE=1`).
     pub prompt_blank_line: bool,
     pub prompt_collapse: bool,
+    /// Run the shell on scratch startup files: `HOME` and `HISTFILE` (`<dir>/.history`) point
+    /// into this directory and the user's `ZDOTDIR` is not passed on, so no plugin, theme or
+    /// history of the developer is read (tests).
+    pub scratch_home: Option<PathBuf>,
+    /// Decides each command line the shell's hook asks about (Enter at the prompt). `None`
+    /// checks with [`PolicyGate`].
+    pub gate: Option<GateHandle>,
+    /// How long the gate may take to decide, the operator's answer included; after it the
+    /// line is refused. At least one second.
+    pub gate_wait: Duration,
 }
+
+/// A [`CommandGate`] a [`PtyConfig`] holds; two handles are equal when they are the same gate.
+#[derive(Clone)]
+pub struct GateHandle(Arc<dyn CommandGate>);
+
+impl GateHandle {
+    #[must_use]
+    pub fn new(gate: impl CommandGate + 'static) -> Self {
+        Self(Arc::new(gate))
+    }
+}
+
+impl std::fmt::Debug for GateHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GateHandle(..)")
+    }
+}
+
+impl PartialEq for GateHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for GateHandle {}
 
 impl PtyConfig {
     #[must_use]
@@ -103,6 +208,9 @@ impl PtyConfig {
             completion_token: None,
             prompt_blank_line: false,
             prompt_collapse: false,
+            scratch_home: None,
+            gate: None,
+            gate_wait: DEFAULT_GATE_WAIT,
         }
     }
 
@@ -167,6 +275,8 @@ pub struct PtyIo {
     child_pid: Option<u32>,
     /// The shell runs Penta's prompt hook (see [`PtyIo::has_prompt_hook`]).
     hooked: bool,
+    /// Where the hook's exchange with Penta stands (see [`PtyIo::checking`]).
+    gate: Arc<session::GateShared>,
 }
 
 impl std::fmt::Debug for PtySession {
@@ -206,16 +316,14 @@ impl PtySession {
 
     /// Spawn a real interactive shell inside `config.working_dir` and return the session + output stream.
     pub fn spawn(config: &PtyConfig, bus: EventBus) -> Result<(Self, PtyOutput), PtyError> {
-        let token = new_drain_token()?;
-        let start = shell_command(config, &token);
-        Self::spawn_command(config, bus, start, token)
+        let start = shell_command(config);
+        Self::spawn_command(config, bus, start)
     }
 
     fn spawn_command(
         config: &PtyConfig,
         bus: EventBus,
         start: ShellStart,
-        token: String,
     ) -> Result<(Self, PtyOutput), PtyError> {
         let ShellStart {
             cmd,
@@ -251,14 +359,31 @@ impl PtySession {
             .map_err(|e| PtyError::Open(e.to_string()))?;
 
         let (tx, rx) = output_pipe(MAX_PENDING_OUTPUT);
+        let gate_shared = Arc::new(session::GateShared::new(hooked));
         let io = PtyIo {
             master: Arc::new(Mutex::new(pair.master)),
             writer: Arc::new(Mutex::new(writer)),
             child_pid,
             hooked,
+            gate: Arc::clone(&gate_shared),
         };
-        let drain_io = io.clone();
-        let drain_token = hooked.then_some(token);
+        let reader_io = io.clone();
+        let mut gate_session = hooked.then(|| {
+            session::GateSession::new(
+                config
+                    .gate
+                    .as_ref()
+                    .map_or_else(gate::default_gate, |g| Arc::clone(&g.0)),
+                config.gate_wait.max(Duration::from_secs(1)),
+                gate_shared,
+            )
+        });
+        let no_hook = Mark::Integration(Integration::Absent {
+            reason: format!(
+                "{} runs without Penta's hook, so nothing typed in it is checked",
+                shell.rsplit('/').next().unwrap_or(&shell)
+            ),
+        });
         let bus_for_exit = bus.clone();
         bus.publish_with_payload(
             Actor::Operator,
@@ -269,22 +394,64 @@ impl PtySession {
 
         std::thread::spawn(move || {
             let mut buf = [0_u8; 4096];
-            let mut drain = DrainRequests::new(drain_token.as_deref());
-            loop {
-                match reader.read(&mut buf) {
+            let mut parser = MarkParser::new();
+            let mut screen = Vec::new();
+            let mut events = Vec::new();
+            if gate_session.is_none()
+                && !tx.push_marked(
+                    &[],
+                    vec![PlacedMark {
+                        at: 0,
+                        mark: no_hook,
+                    }],
+                )
+            {
+                return;
+            }
+            'read: loop {
+                let n = match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        // Answered before the bytes are handed on, which may block on a full pipe.
-                        if drain.seen_in(&buf[..n]) {
-                            drain_io.answer_drain_request(drain.token());
+                    Ok(n) => n,
+                };
+                let chunk = match gate_session.as_mut() {
+                    Some(s) => std::borrow::Cow::Owned(s.echo.filter(&buf[..n])),
+                    None => std::borrow::Cow::Borrowed(&buf[..n]),
+                };
+                screen.clear();
+                events.clear();
+                parser.feed_events(&chunk, &mut screen, &mut events);
+                let mut from = 0;
+                let mut placed: Vec<PlacedMark> = Vec::new();
+                for (at, event) in events.drain(..) {
+                    // The shell waits for the gate's answer, which can take a while: what was
+                    // printed before the request (the prompt, the typed line) is shown first.
+                    if matches!(event, marks::Event::Gate { .. })
+                        && (from < at || !placed.is_empty())
+                    {
+                        if !tx.push_marked(&screen[from..at], std::mem::take(&mut placed)) {
+                            break 'read;
                         }
-                        if !tx.push(&buf[..n]) {
-                            break;
+                        from = at;
+                    }
+                    let mut made = Vec::new();
+                    match gate_session.as_mut() {
+                        Some(s) => s.handle(&reader_io, event, &mut made),
+                        None => {
+                            if let marks::Event::Mark(m) = event {
+                                made.push(m);
+                            }
                         }
                     }
+                    placed.extend(made.into_iter().map(|mark| PlacedMark {
+                        at: at - from,
+                        mark,
+                    }));
+                }
+                if !tx.push_marked(&screen[from..], placed) {
+                    break;
                 }
             }
-            drop(drain_io);
+            drop(reader_io);
             drop(tx);
             let exit_code = child.wait().map(|s| s.exit_code()).unwrap_or(0);
             bus_for_exit.publish_with_payload(
@@ -305,70 +472,6 @@ impl PtySession {
     }
 }
 
-/// A fresh secret for one session, from the OS's random source: 128 bits as hex. The shell gets
-/// it in `PENTA_DRAIN` and never exports it on, so only the shell's own hook can ask for a drain.
-fn new_drain_token() -> Result<String, PtyError> {
-    use rand::TryRngCore;
-    let mut bytes = [0_u8; 16];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut bytes)
-        .map_err(|e| PtyError::Integration(format!("no random bytes for the session: {e}")))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// What the shell integration prints before each prompt to have the terminal throw away input
-/// nobody read (see [`PtyIo::discard_pending_input`]): `ESC ] 6973 ; drain ; <token> ESC \`.
-/// Without the session's token it is ignored, so output of a program or a file cannot ask. The
-/// hook then waits for [`drain_answer`], which [`PtyIo::answer_drain_request`] sends back once
-/// the input is gone.
-fn drain_request(token: &str) -> Vec<u8> {
-    format!("\x1b]6973;drain;{token}\x1b\\").into_bytes()
-}
-
-/// The line that ends the shell's wait, after the flush: `: PENTA-DRAIN-ACK-<token>`. The hook
-/// reads lines until one ends in that, so input that was read before the flush happened is read
-/// and dropped too, and a typed-ahead line cannot end the wait early (it cannot know the token).
-/// If a line editor ever got it, `: ` makes it a command that does nothing.
-fn drain_answer(token: &str) -> Vec<u8> {
-    format!(": PENTA-DRAIN-ACK-{token}\n").into_bytes()
-}
-
-/// Finds a session's drain request in a stream, also where it is split between two reads.
-#[derive(Debug)]
-struct DrainRequests {
-    request: Option<(String, Vec<u8>)>,
-    carry: Vec<u8>,
-}
-
-impl DrainRequests {
-    /// Without a token (a shell without the hook) nothing is ever found.
-    fn new(token: Option<&str>) -> Self {
-        Self {
-            request: token.map(|t| (t.to_string(), drain_request(t))),
-            carry: Vec::new(),
-        }
-    }
-
-    fn token(&self) -> &str {
-        self.request.as_ref().map_or("", |(token, _)| token)
-    }
-
-    fn seen_in(&mut self, chunk: &[u8]) -> bool {
-        let Some((_, request)) = &self.request else {
-            return false;
-        };
-        self.carry.extend_from_slice(chunk);
-        let found = self.carry.windows(request.len()).any(|w| w == request);
-        let keep = request.len() - 1;
-        if found {
-            self.carry.clear();
-        } else if self.carry.len() > keep {
-            self.carry.drain(..self.carry.len() - keep);
-        }
-        found
-    }
-}
-
 /// Output a shell has printed and nobody has read yet, at most this many bytes. A PTY hands
 /// a fast program's output over a few bytes per read, so the bound is in bytes, not reads:
 /// past it the reader stops reading and the program blocks on its next write.
@@ -377,6 +480,8 @@ pub const MAX_PENDING_OUTPUT: usize = 256 * 1024;
 #[derive(Debug)]
 struct Pending {
     bytes: Vec<u8>,
+    /// Marks inside `bytes`, `at` counted from its start.
+    marks: Vec<PlacedMark>,
     /// The writer has finished (the shell's output ended).
     ended: bool,
     /// The [`PtyOutput`] was dropped, so nothing will read again.
@@ -417,6 +522,7 @@ pub fn output_pipe(cap: usize) -> (OutputWriter, PtyOutput) {
     let shared = Arc::new(Shared {
         pending: Mutex::new(Pending {
             bytes: Vec::new(),
+            marks: Vec::new(),
             ended: false,
             unread: false,
         }),
@@ -437,6 +543,14 @@ impl OutputWriter {
     /// Adds `bytes`, blocking the thread while `cap` bytes are unread. False once the reading
     /// end is gone.
     pub fn push(&self, bytes: &[u8]) -> bool {
+        self.push_marked(bytes, Vec::new())
+    }
+
+    /// [`OutputWriter::push`] with marks inside `bytes` (`at` counted from its start).
+    pub fn push_marked(&self, bytes: &[u8], marks: Vec<PlacedMark>) -> bool {
+        if bytes.is_empty() && marks.is_empty() {
+            return !self.shared.lock().unread;
+        }
         let mut pending = self.shared.lock();
         while pending.bytes.len() >= self.cap && !pending.unread {
             pending = self
@@ -448,7 +562,12 @@ impl OutputWriter {
         if pending.unread {
             return false;
         }
-        let was_empty = pending.bytes.is_empty();
+        let was_empty = pending.bytes.is_empty() && pending.marks.is_empty();
+        let base = pending.bytes.len();
+        pending.marks.extend(marks.into_iter().map(|m| PlacedMark {
+            at: m.at + base,
+            mark: m.mark,
+        }));
         pending.bytes.extend_from_slice(bytes);
         drop(pending);
         if was_empty {
@@ -467,17 +586,26 @@ impl Drop for OutputWriter {
 }
 
 impl PtyOutput {
-    /// Waits for output and returns all of it (up to the pipe's bound); `None` once the output has
-    /// ended and everything was read.
+    /// Waits for output and returns the bytes of it (up to the pipe's bound), without the
+    /// marks; `None` once the output has ended and everything was read. Use
+    /// [`PtyOutput::recv_marked`] to get the marks.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.recv_marked().await.map(|m| m.screen)
+    }
+
+    /// Waits for output and returns all of it (up to the pipe's bound): the bytes for the
+    /// terminal emulator and the marks inside them. `None` once the output has ended and
+    /// everything was read.
+    pub async fn recv_marked(&mut self) -> Option<Marked> {
         loop {
             {
                 let mut pending = self.shared.lock();
-                if !pending.bytes.is_empty() {
-                    let bytes = std::mem::replace(&mut pending.bytes, Vec::with_capacity(4096));
+                if !pending.bytes.is_empty() || !pending.marks.is_empty() {
+                    let screen = std::mem::replace(&mut pending.bytes, Vec::with_capacity(4096));
+                    let marks = std::mem::take(&mut pending.marks);
                     drop(pending);
                     self.shared.room.notify_all();
-                    return Some(bytes);
+                    return Some(Marked { screen, marks });
                 }
                 if pending.ended {
                     return None;
@@ -514,6 +642,41 @@ impl PtyIo {
         #[cfg(not(unix))]
         {
             None
+        }
+    }
+
+    /// Like [`PtyIo::shell_in_foreground`], but a fork of the shell itself counts: a subshell or a
+    /// stage of a pipeline holds the foreground as its own process group while it runs the
+    /// line's commands, and its hook asks about the line. Such a process is a child of the shell
+    /// with the shell's own name; it holds the session secret, which a program does not.
+    pub(crate) fn shell_or_its_fork_in_foreground(&self) -> Option<bool> {
+        if self.shell_in_foreground()? {
+            return Some(true);
+        }
+        #[cfg(unix)]
+        {
+            let shell = sysinfo::Pid::from_u32(self.child_pid?);
+            let leader = sysinfo::Pid::from_u32(
+                u32::try_from(
+                    self.master
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .process_group_leader()?,
+                )
+                .ok()?,
+            );
+            let mut system = sysinfo::System::new();
+            system.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::Some(&[shell, leader]),
+                false,
+                sysinfo::ProcessRefreshKind::nothing(),
+            );
+            let (shell_proc, fork) = (system.process(shell)?, system.process(leader));
+            Some(fork.is_some_and(|f| f.parent() == Some(shell) && f.name() == shell_proc.name()))
+        }
+        #[cfg(not(unix))]
+        {
+            Some(false)
         }
     }
 
@@ -616,15 +779,6 @@ impl PtyIo {
         }
     }
 
-    /// The shell asked for its input to be thrown away ([`drain_request`]): flushes it and sends the
-    /// line the hook waits for. Only while the shell itself holds the terminal: a program that
-    /// prints the request (a file `cat`ted to the screen) gets neither the flush nor a keypress.
-    fn answer_drain_request(&self, token: &str) {
-        if self.shell_in_foreground() == Some(true) && self.discard_pending_input() {
-            let _ = self.write_input(&drain_answer(token));
-        }
-    }
-
     /// Sends SIGINT to the foreground job's process group, as the terminal's interrupt key would
     /// if the program were reading its input. For a program that is not (its input queue full),
     /// where a Ctrl+C byte would wait behind the keys already queued. False when the shell holds
@@ -691,7 +845,7 @@ impl PtyIo {
 /// The command that starts the session's shell: the Shell setting or the login shell, as a
 /// login shell, with the integration injected and Penta's environment. Returns it with the
 /// shell's path and arguments.
-fn shell_command(config: &PtyConfig, drain_token: &str) -> ShellStart {
+fn shell_command(config: &PtyConfig) -> ShellStart {
     let (shell, user_args) = config.shell.as_ref().map_or_else(
         || (default_shell(), Vec::new()),
         |launch| (launch.program.display().to_string(), launch.args.clone()),
@@ -706,7 +860,14 @@ fn shell_command(config: &PtyConfig, drain_token: &str) -> ShellStart {
     }
     args.extend(user_args);
     let injection = match &config.integration_dir {
-        Some(dir) => shell_integration::inject(&shell, args, dir, std::env::var("ZDOTDIR").ok()),
+        Some(dir) => shell_integration::inject(
+            &shell,
+            args,
+            dir,
+            std::env::var("ZDOTDIR")
+                .ok()
+                .filter(|_| config.scratch_home.is_none()),
+        ),
         None => shell_integration::Injection {
             args,
             env: Vec::new(),
@@ -727,14 +888,26 @@ fn shell_command(config: &PtyConfig, drain_token: &str) -> ShellStart {
         cmd.env(key, value);
     }
     let hooked = !injection.env.is_empty();
-    let drain_env = hooked.then(|| ("PENTA_DRAIN".to_string(), drain_token.to_string()));
+    // How long the hook waits for Penta's answer to a command line: a second more than the
+    // gate may take, so the gate's own refusal arrives before the hook gives up. Not a secret.
+    let wait_env = hooked.then(|| {
+        (
+            "PENTA_GATE_WAIT".to_string(),
+            (config.gate_wait.as_secs().max(1) + 1).to_string(),
+        )
+    });
     for (k, v) in config
         .injected_env()
         .into_iter()
         .chain(injection.env)
-        .chain(drain_env)
+        .chain(wait_env)
     {
         cmd.env(k, v);
+    }
+    if let Some(home) = &config.scratch_home {
+        let _ = std::fs::create_dir_all(home);
+        cmd.env("HOME", home);
+        cmd.env("HISTFILE", home.join(".history"));
     }
     ShellStart {
         cmd,
@@ -972,6 +1145,9 @@ fn login_flag(shell: &str) -> Option<&'static str> {
 fn is_login_arg(arg: &str) -> bool {
     matches!(arg, "-l" | "--login" | "-Login" | "-login")
 }
+
+#[cfg(test)]
+mod live;
 
 #[cfg(test)]
 mod tests {
@@ -1217,334 +1393,6 @@ mod tests {
         Ok(())
     }
 
-    /// Starts `shell` with integration installed in a scratch app folder (and `HOME` replaced by
-    /// `home`, if given) and collects its output until `done` holds for it (or 30 s pass), after
-    /// writing `input` once the first prompt is in.
-    #[cfg(unix)]
-    async fn integrated_output(
-        label: &str,
-        shell: &str,
-        home: Option<&Path>,
-        input: &[u8],
-        done: impl Fn(&str) -> bool,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        let app = std::env::temp_dir().join(format!(
-            "penta-pty-integration-{label}-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&app)?;
-        let mut cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
-        cfg.shell = Some(ShellLaunch {
-            program: PathBuf::from(shell),
-            args: Vec::new(),
-        });
-        cfg.integration_dir = Some(install_shell_integration(&app)?);
-        let token = new_drain_token()?;
-        let mut start = shell_command(&cfg, &token);
-        if let Some(home) = home {
-            start.cmd.env("HOME", home);
-            start.cmd.env_remove("PENTA_USER_ZDOTDIR");
-        }
-        let (session, mut rx) = PtySession::spawn_command(&cfg, EventBus::new(), start, token)?;
-        let mut out = String::new();
-        let mut sent = false;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        while tokio::time::Instant::now() < deadline && !done(&out) {
-            if let Ok(Some(chunk)) =
-                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
-            {
-                out.push_str(&String::from_utf8_lossy(&chunk));
-            }
-            if !sent && out.contains("\x1b]133;B\x1b\\") {
-                session.io().write_input(input)?;
-                sent = true;
-            }
-        }
-        drop(session);
-        let _ = std::fs::remove_dir_all(&app);
-        Ok(out)
-    }
-
-    #[cfg(unix)]
-    fn prompt_data(out: &str, at: usize) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-        let start = at + "\x1b]6973;prompt;".len();
-        let len = out[start..]
-            .find("\x1b\\")
-            .ok_or("unterminated prompt data")?;
-        Ok(serde_json::from_str(&out[start..start + len])?)
-    }
-
-    #[cfg(unix)]
-    fn assert_prompt_marks(out: &str) -> Result<(), Box<dyn std::error::Error>> {
-        for mark in [
-            "\x1b]133;A\x1b\\",
-            "\x1b]133;B\x1b\\",
-            "\x1b]133;C\x1b\\",
-            "\x1b]133;D;1\x1b\\",
-            "\x1b]7;file://",
-        ] {
-            assert!(out.contains(mark), "missing {mark:?} in {out:?}");
-        }
-        let first = prompt_data(out, out.find("\x1b]6973;prompt;").ok_or("no prompt data")?)?;
-        for key in [
-            "cwd",
-            "status",
-            "duration_ms",
-            "jobs",
-            "venv",
-            "user",
-            "host",
-            "git",
-        ] {
-            assert!(first.get(key).is_some(), "prompt data lacks {key}: {first}");
-        }
-        let last = prompt_data(out, out.rfind("\x1b]6973;prompt;").ok_or("no prompt data")?)?;
-        assert_eq!(last["status"], 1, "the prompt after `false`: {last}");
-        Ok(())
-    }
-
-    /// Starts `shell` (with Penta's integration when `integrated`), runs `sleep 1`, types
-    /// `typed_ahead` while it runs, calls `between`, and once the prompt is back runs
-    /// `echo OK_$((1+1))`. Returns what the terminal showed after the prompt came back.
-    #[cfg(unix)]
-    async fn typeahead_run(
-        label: &str,
-        shell: &str,
-        integrated: bool,
-        typed_ahead: &[u8],
-        between: impl Fn(&PtyIo),
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        let app = std::env::temp_dir().join(format!(
-            "penta-pty-typeahead-{label}-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&app)?;
-        let mut cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
-        cfg.shell = Some(ShellLaunch {
-            program: PathBuf::from(shell),
-            args: Vec::new(),
-        });
-        if integrated {
-            cfg.integration_dir = Some(install_shell_integration(&app)?);
-        }
-        let (session, mut rx) = PtySession::spawn(&cfg, EventBus::new())?;
-        let io = session.io().clone();
-        let mut out = String::new();
-        let mut stage = 0;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        let mut back_at = 0;
-        while tokio::time::Instant::now() < deadline && stage < 4 {
-            if let Ok(Some(chunk)) =
-                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
-            {
-                out.push_str(&String::from_utf8_lossy(&chunk));
-            }
-            let at_prompt = io.shell_in_foreground() == Some(true);
-            match stage {
-                0 if at_prompt && (!integrated || out.contains("\x1b]133;B\x1b\\")) => {
-                    io.write_input(b"sleep 1\n")?;
-                    stage = 1;
-                }
-                1 if io.shell_in_foreground() == Some(false) => {
-                    io.write_input(typed_ahead)?;
-                    between(&io);
-                    stage = 2;
-                }
-                2 if at_prompt => {
-                    // The hook's one-second wait for an answer is over by now if it is coming.
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                    back_at = out.len();
-                    io.write_input(b"echo OK_$((1+1))\n")?;
-                    stage = 3;
-                }
-                3 if out[back_at..].contains("OK_2") => stage = 4,
-                _ => {}
-            }
-        }
-        drop(session);
-        let _ = std::fs::remove_dir_all(&app);
-        assert_eq!(stage, 4, "the run did not finish: {out:?}");
-        Ok(out[back_at..].to_string())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn the_terminal_throws_away_typeahead_when_asked_even_for_a_plain_sh()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let flag = std::env::temp_dir().join(format!("penta-pty-ran-sh-{}", std::process::id()));
-        let _ = std::fs::remove_file(&flag);
-        let typed = format!("touch {}\nbogus", flag.display());
-        let _ = typeahead_run("flush", "/bin/sh", false, typed.as_bytes(), |io| {
-            assert!(io.discard_pending_input());
-        })
-        .await?;
-        assert!(!flag.exists(), "typed-ahead input ran after the flush");
-        // The control: without the flush, the same input does run.
-        let control = format!("touch {}\n", flag.display());
-        let _ = typeahead_run("keep", "/bin/sh", false, control.as_bytes(), |_| {}).await?;
-        assert!(
-            flag.exists(),
-            "the control run did not run the typed-ahead input"
-        );
-        let _ = std::fs::remove_file(&flag);
-        Ok(())
-    }
-
-    /// One run per shell: a complete line and a partial one typed while `sleep 1` runs.
-    #[cfg(unix)]
-    async fn hook_drops_typeahead(
-        label: &str,
-        shell: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let flag =
-            std::env::temp_dir().join(format!("penta-pty-ran-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_file(&flag);
-        let typed = format!("touch {}\npartial", flag.display());
-        let shown = typeahead_run(label, shell, true, typed.as_bytes(), |_| {}).await?;
-        assert!(
-            !flag.exists(),
-            "typed-ahead input ran after the {label} hook"
-        );
-        assert!(
-            !shown.contains("partialecho") && !shown.contains("not found"),
-            "the partial line stayed on the command line: {shown:?}"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn the_zsh_hook_drops_typeahead_and_keeps_the_exit_status()
-    -> Result<(), Box<dyn std::error::Error>> {
-        if !Path::new("/bin/zsh").exists() {
-            return Ok(());
-        }
-        hook_drops_typeahead("zsh", "/bin/zsh").await?;
-        let out = integrated_output("zsh-status", "/bin/zsh", None, b"false\n", |out| {
-            out.contains("\x1b]133;D;1\x1b\\")
-        })
-        .await?;
-        assert!(
-            out.contains("\x1b]133;D;1\x1b\\"),
-            "the exit status was lost: {out:?}"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn requests_without_the_sessions_token_are_left_alone_and_the_real_one_still_works()
-    -> Result<(), Box<dyn std::error::Error>> {
-        if !Path::new("/bin/zsh").exists() {
-            return Ok(());
-        }
-        // A file that holds the old, tokenless request and one with a wrong token, shown at once.
-        let input = b"printf '\\033]6973;drain\\033\\\\\\033]6973;drain;deadbeef\\033\\\\\\n' > asks.txt; cat asks.txt; cat asks.txt; echo OK_$((1+1))\n";
-        let out = integrated_output("zsh-cat", "/bin/zsh", None, input, |out| {
-            out.contains("OK_2")
-        })
-        .await?;
-        assert!(out.contains("OK_2"), "{out:?}");
-        assert!(
-            !out.contains("not found"),
-            "output of a file reached the line editor: {out:?}"
-        );
-        let _ = std::fs::remove_file(std::env::temp_dir().join("asks.txt"));
-        Ok(())
-    }
-
-    /// The user's startup files, and what they start, must not inherit the drain secret, while
-    /// the hook keeps it for itself.
-    #[cfg(unix)]
-    async fn user_files_never_see_the_drain_token(
-        label: &str,
-        shell: &str,
-        rc_files: &[&str],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let home =
-            std::env::temp_dir().join(format!("penta-pty-token-{label}-{}", std::process::id()));
-        std::fs::create_dir_all(&home)?;
-        let rc = "env | grep PENTA_DRAIN > \"$HOME/rc-env.txt\"\n\
-                  ( env > \"$HOME/child-env.txt\" ) &\n\
-                  wait\n";
-        for name in rc_files {
-            std::fs::write(home.join(name), rc)?;
-        }
-        let out = integrated_output(
-            label,
-            shell,
-            Some(&home),
-            b"echo S_${PENTA_DRAIN:+yes}_E C$(env | grep -c '^PENTA_DRAIN=')C\n",
-            |out| out.contains("C0C") || out.contains("C1C"),
-        )
-        .await?;
-        let seen = std::fs::read_to_string(home.join("rc-env.txt"))?;
-        let child = std::fs::read_to_string(home.join("child-env.txt"))?;
-        let _ = std::fs::remove_dir_all(&home);
-        assert!(
-            seen.is_empty(),
-            "a user startup file saw the token: {seen:?}"
-        );
-        assert!(
-            !child.contains("PENTA_DRAIN"),
-            "a process started by a user startup file inherited the token"
-        );
-        assert!(out.contains("S_yes_E"), "the hook lost the token: {out:?}");
-        assert!(
-            out.contains("C0C"),
-            "the session still exports the token: {out:?}"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn zsh_user_files_never_see_the_drain_token() -> Result<(), Box<dyn std::error::Error>> {
-        if !Path::new("/bin/zsh").exists() {
-            return Ok(());
-        }
-        user_files_never_see_the_drain_token("zsh-token", "/bin/zsh", &[".zshenv", ".zshrc"]).await
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn bash_user_files_never_see_the_drain_token() -> Result<(), Box<dyn std::error::Error>> {
-        if !Path::new("/bin/bash").exists() {
-            return Ok(());
-        }
-        user_files_never_see_the_drain_token(
-            "bash-token",
-            "/bin/bash",
-            &[".bashrc", ".bash_profile"],
-        )
-        .await
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn the_bash_hook_drops_typeahead() -> Result<(), Box<dyn std::error::Error>> {
-        if !Path::new("/bin/bash").exists() {
-            return Ok(());
-        }
-        hook_drops_typeahead("bash", "/bin/bash").await
-    }
-
-    #[test]
-    fn only_a_drain_request_with_the_sessions_token_is_found_even_when_split() {
-        let request = drain_request("abc123");
-        let mut d = DrainRequests::new(Some("abc123"));
-        let (a, b) = request.split_at(7);
-        assert!(!d.seen_in(b"output"));
-        assert!(!d.seen_in(a));
-        assert!(d.seen_in(b));
-        assert!(!d.seen_in(b"more output"));
-        assert!(!d.seen_in(&request[..request.len() - 1]));
-        // The old request, another session's token and a shell without a hook all go unheard.
-        assert!(!d.seen_in(b"\x1b]6973;drain\x1b\\"));
-        assert!(!d.seen_in(&drain_request("abc124")));
-        assert!(!DrainRequests::new(None).seen_in(&request));
-    }
-
     #[test]
     fn the_shells_character_set_is_utf8_whatever_the_user_set() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
@@ -1603,106 +1451,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn zsh_integration_reports_prompts_commands_and_exit_status()
-    -> Result<(), Box<dyn std::error::Error>> {
-        if !Path::new("/bin/zsh").exists() {
-            return Ok(());
-        }
-        let out = integrated_output("zsh", "/bin/zsh", None, b"false\n", |out| {
-            out.matches("\x1b]133;A\x1b\\").count() >= 2
-        })
-        .await?;
-        assert_prompt_marks(&out)
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn bash_integration_reports_prompts_commands_and_exit_status()
-    -> Result<(), Box<dyn std::error::Error>> {
-        if !Path::new("/bin/bash").exists() {
-            return Ok(());
-        }
-        let out = integrated_output("bash", "/bin/bash", None, b"false\n", |out| {
-            out.matches("\x1b]133;A\x1b\\").count() >= 2
-        })
-        .await?;
-        assert_prompt_marks(&out)
-    }
-
-    /// A `.zshenv` that picks a ZDOTDIR only when none is set (`${ZDOTDIR:-...}`) must see it
-    /// unset, as a shell started outside Penta would, so the files there load.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn zsh_integration_follows_a_zdotdir_chosen_in_zshenv()
-    -> Result<(), Box<dyn std::error::Error>> {
-        if !Path::new("/bin/zsh").exists() {
-            return Ok(());
-        }
-        let home = std::env::temp_dir().join(format!("penta-pty-zdotdir-{}", std::process::id()));
-        let config = home.join(".config/zsh");
-        std::fs::create_dir_all(&config)?;
-        std::fs::write(
-            home.join(".zshenv"),
-            "export ZDOTDIR=${ZDOTDIR:-$HOME/.config/zsh}\n",
-        )?;
-        std::fs::write(
-            config.join(".zshrc"),
-            "alias penta_cfg_alias='echo PENTA_ALIAS_LOADED'\n",
-        )?;
-        let out = integrated_output(
-            "zdotdir",
-            "/bin/zsh",
-            Some(&home),
-            b"penta_cfg_alias; echo \"zd=[$ZDOTDIR]\"\n",
-            |out| out.matches("\x1b]133;A\x1b\\").count() >= 2,
-        )
-        .await?;
-        let _ = std::fs::remove_dir_all(&home);
-        assert!(out.contains("PENTA_ALIAS_LOADED"), "{out:?}");
-        assert!(
-            out.contains(&format!("zd=[{}]", config.display())),
-            "the user's ZDOTDIR is back for the session: {out:?}"
-        );
-        Ok(())
-    }
-
-    /// macOS's /etc/zshrc derives HISTFILE from ZDOTDIR while it still points at the integration
-    /// folder; the history must stay in the user's own file all the same.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn zsh_integration_keeps_history_in_the_users_file()
-    -> Result<(), Box<dyn std::error::Error>> {
-        if !Path::new("/bin/zsh").exists() {
-            return Ok(());
-        }
-        let home = std::env::temp_dir().join(format!("penta-pty-histfile-{}", std::process::id()));
-        std::fs::create_dir_all(&home)?;
-        let out = integrated_output(
-            "histfile",
-            "/bin/zsh",
-            Some(&home),
-            b"echo \"hf=[$HISTFILE]\"\n",
-            |out| out.matches("\x1b]133;A\x1b\\").count() >= 2,
-        )
-        .await?;
-        let _ = std::fs::remove_dir_all(&home);
-        assert!(
-            !out.contains("shell-integration/zsh/.zsh_history"),
-            "{out:?}"
-        );
-        let system_sets_it = std::fs::read_to_string("/etc/zshrc")
-            .is_ok_and(|rc| rc.contains("HISTFILE=${ZDOTDIR:-$HOME}"));
-        if system_sets_it {
-            assert!(
-                out.contains(&format!("hf=[{}/.zsh_history]", home.display())),
-                "{out:?}"
-            );
-        }
-        Ok(())
-    }
-
     /// A background job started by the startup files keeps the probe's output pipe open after
     /// the shell exits; the probe still answers, well before the job ends.
     #[cfg(unix)]
@@ -1755,6 +1503,71 @@ mod tests {
             Err(PtyError::UnsafeCommand(_))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn a_pasted_command_shows_what_the_shell_receives() {
+        let refused = [
+            ("tab", "ls\t-l", 3, '\t'),
+            ("bidi override", "echo \u{202E}evil", 6, '\u{202E}'),
+            ("bidi isolate", "echo \u{2066}x", 6, '\u{2066}'),
+            ("zero width space", "ec\u{200B}ho", 3, '\u{200B}'),
+            ("zero width joiner", "a\u{200D}b", 2, '\u{200D}'),
+            ("word joiner", "a\u{2060}b", 2, '\u{2060}'),
+            ("soft hyphen", "a\u{00AD}b", 2, '\u{00AD}'),
+            ("tag character", "ls \u{E0041}", 4, '\u{E0041}'),
+            ("tag cancel", "ls\u{E007F}", 3, '\u{E007F}'),
+            ("variation selector", "x\u{FE0F}", 2, '\u{FE0F}'),
+            (
+                "variation selector supplement",
+                "x\u{E0100}",
+                2,
+                '\u{E0100}',
+            ),
+            ("grapheme joiner", "a\u{034F}b", 2, '\u{034F}'),
+            ("hangul filler", "a\u{3164}b", 2, '\u{3164}'),
+            ("halfwidth hangul filler", "a\u{FFA0}", 2, '\u{FFA0}'),
+            ("hangul choseong filler", "a\u{115F}", 2, '\u{115F}'),
+            ("blank braille", "a\u{2800}", 2, '\u{2800}'),
+            ("no-break space", "a\u{00A0}b", 2, '\u{00A0}'),
+            ("ideographic space", "a\u{3000}b", 2, '\u{3000}'),
+            ("byte order mark", "\u{FEFF}ls", 1, '\u{FEFF}'),
+            ("private use", "a\u{E000}", 2, '\u{E000}'),
+            ("noncharacter", "a\u{FFFF}", 2, '\u{FFFF}'),
+            ("delete", "a\u{7F}", 2, '\u{7F}'),
+            ("c1 control", "a\u{9B}", 2, '\u{9B}'),
+            ("line separator", "a\u{2028}", 2, '\u{2028}'),
+        ];
+        for (what, text, at, c) in refused {
+            assert_eq!(first_unreviewable_char(text), Some((at, c)), "{what}");
+            let Err(PtyError::UnsafeCommand(message)) = validate_command_for_review(text) else {
+                panic!("{what}: not refused");
+            };
+            assert!(
+                message.contains(&format!("U+{:04X} at position {at}", u32::from(c))),
+                "{what}: {message}"
+            );
+        }
+        for text in [
+            "echo hello && ls -la | grep 'x y' > /tmp/out",
+            "echo caf\u{e9} na\u{ef}ve \u{fc}ber",
+            "echo e\u{301}",
+            "echo \u{4f60}\u{597d}\u{3001}\u{4e16}\u{754c}",
+            "echo \u{1F600} \u{1F680}",
+            "echo \u{2192} \u{20AC} \u{2022} \u{FFFD}",
+        ] {
+            assert_eq!(first_unreviewable_char(text), None, "{text}");
+            assert_eq!(validate_command_for_review(text).ok(), Some(text));
+        }
+        // An emoji with its variation selector or joiner is refused: the selector is invisible.
+        assert_eq!(
+            first_unreviewable_char("\u{2764}\u{FE0F}"),
+            Some((2, '\u{FE0F}'))
+        );
+        assert_eq!(
+            first_unreviewable_char("\u{1F468}\u{200D}\u{1F469}"),
+            Some((2, '\u{200D}'))
+        );
     }
 
     #[tokio::test]

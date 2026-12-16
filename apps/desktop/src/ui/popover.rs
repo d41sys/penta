@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use weft::kit::Dropdown;
 use weft::motion::{Motion, Transition};
 use weft::{Act, Align, Cross, Cx, El, Placement, Role, Side, col, el, overlay, row};
 
@@ -29,6 +30,8 @@ type Press = Rc<dyn Fn(&mut App, &mut Act)>;
 /// Runs of the view, a short step apart, a resize asks for under an open panel.
 const SETTLE_RUNS: u8 = 4;
 const SETTLE_STEP: f32 = 0.05;
+/// Runs after a menu opens: the trigger's spring back from its press is settled by then.
+const OPEN_RUNS: u8 = 12;
 
 /// A panel's last build: the window size, and the runs it still asks for.
 type Built = ((f32, f32), u8);
@@ -57,6 +60,62 @@ fn settle_after_resize(cx: &Cx, key: &str) {
     if again {
         let _ = cx.phase(SETTLE_STEP);
     }
+}
+
+thread_local! {
+    /// Each menu's last build: whether it was open, and the runs it still asks for.
+    static OPENED: RefCell<HashMap<String, (bool, u8)>> = RefCell::new(HashMap::new());
+}
+
+/// Asks for more runs of the view just after the menu or list `key` opens. Weft places the
+/// list against its trigger as it is drawn in the frame the press lands in: still sunk, so a
+/// fraction of a pixel up and to the left of where the trigger rests a moment later. Weft
+/// places it again only when something runs the view, which until now was the first hover of
+/// the pointer on the list, and the rows stepped under it. A few runs a step apart, the last
+/// after the trigger is back, place it where it stays. Call it from the build of every menu or
+/// list with its `key` and whether it is `open`.
+pub(super) fn settle_open(cx: &Cx, key: &str, open: bool) {
+    let again = OPENED.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let was = seen.get(key).copied().unwrap_or((false, 0));
+        let left = match (open, was) {
+            (false, _) => 0,
+            (true, (false, _)) => OPEN_RUNS,
+            (true, (true, left)) => left.saturating_sub(1),
+        };
+        seen.insert(key.to_string(), (open, left));
+        left > 0
+    });
+    if again {
+        let _ = cx.phase(SETTLE_STEP);
+    }
+}
+
+/// A [`Dropdown`] whose trigger is the app's own element `trigger`, named `label` for tools,
+/// `open` or not: the one way to build one outside the kit, which asks for the runs of the view
+/// that place it where it stays ([`settle_open`]).
+pub fn dropdown(
+    cx: &Cx,
+    key: &str,
+    label: impl Into<String>,
+    trigger: El<App>,
+    open: bool,
+) -> Dropdown<App> {
+    settle_open(cx, key, open);
+    Dropdown::custom(key, label, trigger).open(open)
+}
+
+/// The surface of everything that floats over a pane (a panel, a select's list): raised, one
+/// line round it, the island's corner, the high shadow, clipped so nothing inside is drawn
+/// outside it, fading in and out.
+pub(super) fn floating(t: &weft::Theme, el: El<App>) -> El<App> {
+    el.radius(Tokens::of(t).radius.island)
+        .fill(t.colors.raised)
+        .border(1.0, t.colors.line)
+        .shadow(t.shadows.high)
+        .clip()
+        .enter(Transition::fade(Motion::ease(t.motion.fast)).scale(0.97))
+        .exit(Transition::fade(Motion::ease(t.motion.fast)))
 }
 
 /// A panel hung under `anchor`; see the module.
@@ -169,19 +228,12 @@ impl PopoverPanel {
                     .margin(WINDOW_MARGIN),
             )
             .w(self.width)
-            .radius(tk.radius.island)
-            .fill(t.colors.raised)
-            .border(1.0, t.colors.line)
-            .shadow(t.shadows.high)
-            .clip()
-            // A press on another control closes the panel and reaches the control.
-            .press_through(true)
-            .enter(Transition::fade(Motion::ease(t.motion.fast)).scale(0.97))
-            .exit(Transition::fade(Motion::ease(t.motion.fast)));
+            .press_through(true);
+        panel = floating(t, panel);
         if let Some(close) = self.close {
             let done = Rc::clone(&close);
             foot = foot.child(
-                button(cx, &format!("{key}-done"), "Done", Kind::Quiet)
+                button(cx, &format!("{key}-done"), "Done", Kind::Primary)
                     .on_press(move |s: &mut App, a| done(s, a))
                     .build(cx),
             );

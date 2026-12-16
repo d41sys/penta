@@ -31,6 +31,16 @@ settle
 press findings-edit-save
 tick 400
 settle
+== evidence-bind-open
+press findings-bind
+tick 100
+focus findings-bind-tid:input
+type 1
+settle
+== evidence-bound
+press findings-bind-dialog-primary
+tick 500
+settle
 == second-issue
 press findings-new
 tick 100
@@ -87,7 +97,57 @@ settle
 press findings-edit-cancel
 tick 100
 press findings-tabs:1
-tick 200
+tick 500
+settle
+== queue-exploited
+press findings-queue-move-exploited
+tick 400
+settle
+== queue-reopened
+press findings-queue-move-reopen
+tick 400
+settle
+== queue-not-exploitable
+press findings-queue-move-not-exploitable
+tick 400
+settle
+== queue-filter-open
+press findings-queue-lane
+tick 100
+settle
+== queue-filter-not-exploitable
+press findings-queue-lane:list:3
+tick 300
+settle
+== queue-filter-empty
+press findings-queue-lane
+tick 100
+press findings-queue-lane:list:2
+tick 300
+settle
+== queue-all
+press findings-queue-lane
+tick 100
+press findings-queue-lane:list:0
+tick 300
+settle
+== queue-class-open
+press findings-queue-class
+tick 100
+settle
+== queue-class-injection
+press findings-queue-class:list:3
+tick 300
+settle
+== queue-class-empty
+press findings-queue-class
+tick 100
+press findings-queue-class:list:7
+tick 300
+settle
+== queue-class-all
+press findings-queue-show-all
+tick 300
 settle
 == passive
 press findings-tabs:2
@@ -119,7 +179,17 @@ settle
 press findings-tabs:4
 tick 400
 settle
+== export-saved
+press findings-export-save
+tick 400
+settle
+== export-overwrite
+press findings-export-save
+tick 400
+settle
 == export-json
+press findings-overwrite-dialog-dismiss
+tick 100
 press findings-export-format
 tick 100
 press findings-export-format:list:3

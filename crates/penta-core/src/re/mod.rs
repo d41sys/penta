@@ -20,8 +20,11 @@ pub mod decompile;
 pub mod disasm;
 pub mod loader;
 pub mod project;
+#[cfg(any(test, feature = "samples"))]
+pub mod samples;
+pub mod security;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -31,8 +34,9 @@ pub use analysis::{
     Block, Control, FunctionSource, MAX_RE_ANALYSIS_BYTES, MAX_RE_FUNCTIONS, MAX_RE_STRINGS,
     MAX_RE_XREFS, ReString, Stage, Xref, XrefKind,
 };
-pub use loader::{Arch, Export, FatSlice, Format, Import, Section, Segment};
+pub use loader::{Arch, Export, FatSlice, Format, Import, Section, Segment, Symbol, SymbolKind};
 pub use project::{MAX_RE_PROJECT_BYTES, Project, project_path, validate_name};
+pub use security::{MAX_RE_ENTITLEMENT_BYTES, Protection, Signature, SignatureKind};
 
 use analysis::Function;
 use decompile::Resolve;
@@ -44,8 +48,12 @@ pub fn content_hash(file: &[u8]) -> String {
     blake3::hash(file).to_hex().to_string()
 }
 
-/// Largest binary accepted (64 MiB).
-pub const MAX_RE_BINARY_BYTES: usize = 64 * 1024 * 1024;
+/// Largest binary accepted (256 MiB).
+pub const MAX_RE_BINARY_BYTES: usize = 256 * 1024 * 1024;
+/// Most blocks the whole-file entropy map has.
+pub const MAX_RE_ENTROPY_BLOCKS: usize = 256;
+/// How many times the file's size the section and segment entropy readings may read in all.
+pub const MAX_RE_ENTROPY_PASSES: usize = 4;
 /// Largest address range one disassembly request covers.
 pub const MAX_RE_RANGE_BYTES: u64 = 64 * 1024;
 /// Most search hits collected for one search.
@@ -104,6 +112,10 @@ pub struct Summary {
     pub strings: usize,
     pub xrefs: usize,
     pub libraries: Vec<String>,
+    /// The mitigations the container records (PIE, NX, canary, RELRO, signature and so on).
+    pub protections: Vec<Protection>,
+    /// The fat slice analysed, an index into `fat_slices`.
+    pub selected_slice: Option<usize>,
     /// What the analysis could not do, in words.
     pub notes: Vec<String>,
 }
@@ -207,12 +219,29 @@ pub struct Binary {
     stub_names: BTreeMap<u64, usize>,
     slot_names: BTreeMap<u64, usize>,
     symbol_names: BTreeMap<u64, String>,
+    /// Shannon entropy of each section's file bytes, in thousandths of a bit per byte, in the
+    /// order of the image's sections.
+    section_entropy: Vec<u32>,
+    /// The same for each segment.
+    segment_entropy: Vec<u32>,
+    /// The same for [`MAX_RE_ENTROPY_BLOCKS`] equal blocks of the whole file.
+    entropy_map: Vec<u16>,
     notes: Vec<String>,
 }
 
 impl Binary {
     /// Load and analyse `file`. `ctl` reports progress and can cancel.
     pub fn analyze(file: Vec<u8>, ctl: &Control) -> Result<Self, ReError> {
+        Self::analyze_slice(file, None, ctl)
+    }
+
+    /// [`Self::analyze`], reading slice `slice` of a Mach-O universal file (an index into
+    /// [`Summary::fat_slices`]) instead of the default one.
+    pub fn analyze_slice(
+        file: Vec<u8>,
+        slice: Option<usize>,
+        ctl: &Control,
+    ) -> Result<Self, ReError> {
         if file.len() > MAX_RE_BINARY_BYTES {
             return Err(ReError::TooLarge {
                 actual: file.len(),
@@ -222,13 +251,14 @@ impl Binary {
         ctl.set(Stage::Loading, 0, 1);
         ctl.charge(file.capacity() as u64)?;
         let blake3 = content_hash(&file);
-        let mut image = loader::load(&file, ctl)?;
+        let mut image = loader::load_slice(&file, slice, ctl)?;
         ctl.charge(image.footprint() as u64)?;
         ctl.check()?;
         let discovery = analysis::discover(&mut image, &file, ctl)?;
         let (mut by_from, xrefs_capped) = analysis::xrefs(&image, &discovery.functions, ctl)?;
         let (strings, capped) = analysis::strings(&image, &file, ctl)?;
-        let mut notes = discovery.notes;
+        let mut notes = std::mem::take(&mut image.notes);
+        notes.extend(discovery.notes);
         if xrefs_capped {
             notes.push(format!(
                 "more than {MAX_RE_XREFS} references: later ones are not listed"
@@ -278,6 +308,55 @@ impl Binary {
         for s in &image.symbols {
             symbol_names.entry(s.addr).or_insert_with(|| s.name.clone());
         }
+        ctl.check()?;
+        // A range is read once however many sections name it, and all of them together read no
+        // more than `MAX_RE_ENTROPY_PASSES` times the file: sections may repeat and overlap
+        // without limit.
+        let (section_entropy, segment_entropy, unread) = {
+            let mut left = file.len().saturating_mul(MAX_RE_ENTROPY_PASSES);
+            let mut read: HashMap<(u64, u64), u32> = HashMap::new();
+            let mut unread = 0usize;
+            let mut entropy_of = |file_offset: u64, file_size: u64| {
+                if let Some(&known) = read.get(&(file_offset, file_size)) {
+                    return known;
+                }
+                let bytes = usize::try_from(file_offset)
+                    .ok()
+                    .zip(usize::try_from(file_size).ok())
+                    .and_then(|(off, len)| image.slice(&file).get(off..off.checked_add(len)?));
+                let entropy = match bytes {
+                    Some(bytes) if bytes.len() <= left => {
+                        left -= bytes.len();
+                        entropy_milli(bytes)
+                    }
+                    Some(_) => {
+                        unread += 1;
+                        0
+                    }
+                    None => 0,
+                };
+                read.insert((file_offset, file_size), entropy);
+                entropy
+            };
+            let sections: Vec<u32> = image
+                .sections
+                .iter()
+                .map(|s| entropy_of(s.file_offset, s.file_size))
+                .collect();
+            let segments: Vec<u32> = image
+                .segments
+                .iter()
+                .map(|s| entropy_of(s.file_offset, s.file_size))
+                .collect();
+            (sections, segments, unread)
+        };
+        if unread > 0 {
+            notes.push(format!(
+                "entropy is not measured for {unread} section or segment ranges: together they \
+                 name more than {MAX_RE_ENTROPY_PASSES} times the file"
+            ));
+        }
+        let entropy_map = entropy_blocks(&file);
         ctl.set(Stage::Strings, 1, 1);
         Ok(Self {
             file,
@@ -290,6 +369,9 @@ impl Binary {
             stub_names,
             slot_names,
             symbol_names,
+            section_entropy,
+            segment_entropy,
+            entropy_map,
             notes,
         })
     }
@@ -343,6 +425,8 @@ impl Binary {
             + self.image.footprint()
             + self.blake3.capacity()
             + code
+            + (self.section_entropy.capacity() + self.segment_entropy.capacity()) * size_of::<u32>()
+            + self.entropy_map.capacity() * size_of::<u16>()
             + self.by_to.capacity() * size_of::<u32>()
             + self.by_from.capacity() * size_of::<Xref>()
             + strings
@@ -379,6 +463,8 @@ impl Binary {
             strings: self.strings.len(),
             xrefs: self.by_to.len(),
             libraries: i.libraries.iter().take(256).cloned().collect(),
+            protections: i.protections.clone(),
+            selected_slice: i.selected_slice,
             notes: self.notes.clone(),
         }
     }
@@ -794,6 +880,97 @@ impl Binary {
         page_slice(&self.image.sections, q, &self.blake3)
     }
 
+    /// Every defined symbol, in the order the container lists them.
+    #[must_use]
+    pub fn symbol_table(&self) -> &[Symbol] {
+        &self.image.symbols
+    }
+
+    /// Every import.
+    #[must_use]
+    pub fn import_table(&self) -> &[Import] {
+        &self.image.imports
+    }
+
+    /// Every export.
+    #[must_use]
+    pub fn export_table(&self) -> &[Export] {
+        &self.image.exports
+    }
+
+    /// Every string found, by address.
+    #[must_use]
+    pub fn string_table(&self) -> &[ReString] {
+        &self.strings
+    }
+
+    /// How many references point at `addr`.
+    #[must_use]
+    pub fn reference_count(&self, addr: u64) -> usize {
+        self.count_to(addr)
+    }
+
+    /// The Mach-O code signature, when the file has one this tool could read. Read, never
+    /// verified.
+    #[must_use]
+    pub fn signature(&self) -> Option<&Signature> {
+        self.image.signature.as_ref()
+    }
+
+    /// The Shannon entropy of each section's file bytes, in thousandths of a bit per byte
+    /// (8000 is random), in the order of [`Self::sections`].
+    #[must_use]
+    pub fn section_entropy(&self) -> &[u32] {
+        &self.section_entropy
+    }
+
+    /// The same for each segment, in the order of [`Self::segments`].
+    #[must_use]
+    pub fn segment_entropy(&self) -> &[u32] {
+        &self.segment_entropy
+    }
+
+    /// The entropy, in the same unit, of up to [`MAX_RE_ENTROPY_BLOCKS`] equal blocks of the
+    /// whole file.
+    #[must_use]
+    pub fn entropy_map(&self) -> &[u16] {
+        &self.entropy_map
+    }
+
+    /// The whole file's length (a fat file's other slices included).
+    #[must_use]
+    pub fn file_len(&self) -> u64 {
+        self.file.len() as u64
+    }
+
+    /// Where the analysed slice starts in the file: add it to a section's or segment's
+    /// `file_offset` (which counts from the slice) to get a file offset.
+    #[must_use]
+    pub fn slice_start(&self) -> u64 {
+        self.image.slice_start as u64
+    }
+
+    /// The file offset of the byte at `addr`, when the file backs it.
+    #[must_use]
+    pub fn file_offset_of(&self, addr: u64) -> Option<u64> {
+        self.image
+            .file_offset_of(addr)
+            .map(|(off, _)| off + self.image.slice_start as u64)
+    }
+
+    /// The file's bytes from `offset`, at most `len`, borrowed: shorter at the end of the
+    /// file and empty past it.
+    #[must_use]
+    pub fn file_bytes(&self, offset: u64, len: usize) -> &[u8] {
+        let Ok(start) = usize::try_from(offset) else {
+            return &[];
+        };
+        let Some(rest) = self.file.get(start..) else {
+            return &[];
+        };
+        &rest[..rest.len().min(len)]
+    }
+
     pub fn segments(&self, q: PagedReQuery) -> Result<PagedReResult<Segment>, ReError> {
         page_slice(&self.image.segments, q, &self.blake3)
     }
@@ -1056,6 +1233,22 @@ fn page_vec<T>(
         items,
         binary_blake3: blake3.to_string(),
     })
+}
+
+/// Entropy of `bytes` in thousandths of a bit per byte.
+fn entropy_milli(bytes: &[u8]) -> u32 {
+    (crate::static_re::shannon_entropy(bytes) * 1000.0).round() as u32
+}
+
+/// The entropy of up to [`MAX_RE_ENTROPY_BLOCKS`] equal blocks of `file`, at least 1 KiB each.
+fn entropy_blocks(file: &[u8]) -> Vec<u16> {
+    if file.is_empty() {
+        return Vec::new();
+    }
+    let size = file.len().div_ceil(MAX_RE_ENTROPY_BLOCKS).max(1024);
+    file.chunks(size)
+        .map(|c| u16::try_from(entropy_milli(c)).unwrap_or(u16::MAX))
+        .collect()
 }
 
 fn page_slice<T: Clone>(

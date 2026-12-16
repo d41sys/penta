@@ -4,7 +4,7 @@
 
 use weft::{Cx, El, Theme, col, row};
 
-use super::model::{DURATION_BOUNDS_MS, TrafficStats, utc_stamp};
+use super::model::{DURATION_BOUNDS_MS, TrafficStats};
 use crate::App;
 use crate::ui::chart::{self, Group};
 use crate::ui::{self, Size, Tokens, text as role};
@@ -47,7 +47,7 @@ fn duration_label(bin: usize) -> String {
 
 /// A bin's start: to the minute, or to the second when the bins are shorter than a minute.
 fn bin_stamp(start: i64, bin_ms: i64) -> String {
-    let minute = utc_stamp(start);
+    let minute = ui::utc_stamp(start);
     if bin_ms > 0 && bin_ms < 60_000 {
         format!("{minute}:{:02}", start.div_euclid(1000).rem_euclid(60))
     } else {
@@ -178,20 +178,7 @@ pub fn view(cx: &Cx, size: Size, s: &TrafficStats) -> El<App> {
         ),
     ];
     let per_line = if size == Size::Compact { 1 } else { 2 };
-    let mut out = col().key("dashboard-charts").w_full().gap(tk.gap);
-    let mut cards = cards.into_iter().peekable();
-    while cards.peek().is_some() {
-        let mut line = row().w_full().gap(tk.gap);
-        for _ in 0..per_line {
-            line = line.child(
-                cards
-                    .next()
-                    .map_or_else(|| weft::el().w(0.0).grow(1.0), |c| c.w(0.0).grow(1.0)),
-            );
-        }
-        out = out.child(line);
-    }
-    out
+    chart::tiles(cx, "dashboard-charts", cards, per_line)
 }
 
 #[cfg(test)]

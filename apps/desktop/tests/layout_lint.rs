@@ -15,7 +15,7 @@
 //! The rules, numbered as `local://penta-weft-hallmark.md` § 6:
 //! 1. `control-size`: a control is 32 high in a pane body, 28 in the top bar and an island
 //!    header; a control in a row is centred on the row within 0.5 px.
-//! 2. `type`: a text's size is on the scale (11, 12, 13, 15, 17, 22) and its weight is 400 or 600.
+//! 2. `type`: a text's size is on the scale (11, 12, 13, 15, 17, 22) and its weight is 400 or 600 (500 is only looked for inside a tab, a button, a toggle or a tag: a width cannot tell it from 400 elsewhere).
 //! 3. `spacing`: gaps between siblings, and a row's leading inset, are on the scale
 //!    (0, 2, 4, 8, 12, 16, 24, 40).
 //! 4. `inset`: what starts within 28 px of a region's left edge (the island's inside edge, or a
@@ -51,7 +51,7 @@
 //! § 6's rule 7 (copy: middle dots, eyebrows) is waived: the owner keeps React's words.
 //!
 //! Rules 1 to 7 are 0 for every pane. Rules 8 to 11 are 0 too, except what `tests/layout_lint.allow`
-//! lists for a pane still waiting for its restyle: `<pane> <lines|surfaces|source> <8-11>
+//! lists for a pane still waiting for its restyle: `<pane> <lines|surfaces|source> <8-12>
 //! <count>`, the findings it has in that look today (`source` is the scan of its source). The
 //! found count must equal the listed one, so a count goes down and never up: more fails, fewer
 //! fails with the line to write, and a clean one fails until its line is deleted. A run of one
@@ -64,13 +64,15 @@ mod common;
 #[path = "common/fill.rs"]
 mod fill;
 mod net;
+#[path = "common/panes.rs"]
+mod pane_seed;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use common::{T0, app, seed_history};
-use penta_core::{BlobStore, TrafficTool, WebSocketFrameRecord, WorkspaceStore};
+use penta_core::WorkspaceStore;
 use serde_json::Value;
 use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 
@@ -80,7 +82,10 @@ use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 const TYPE_SCALE: [f32; 6] = [11.0, 12.0, 13.0, 15.0, 17.0, 22.0];
 /// The line heights `ui::text` gives its roles, px.
 const ROLE_LINES: [f32; 6] = [14.0, 16.0, 18.0, 20.0, 24.0, 28.0];
+/// The weights text is set in: regular and semibold.
 const WEIGHTS: [u16; 2] = [400, 600];
+/// The weight of the words of a tab (`ui::tab_words`) and of weft's own buttons, toggles and tags.
+const TAB_WEIGHT: u16 = 500;
 const SPACE_SCALE: [f32; 8] = [0.0, 2.0, 4.0, 8.0, 12.0, 16.0, 24.0, 40.0];
 const INSET: f32 = 16.0;
 /// The width of a well's line in Lines (`ui::part`'s `LINE`).
@@ -212,28 +217,11 @@ impl Shot {
 /// The seeded workspace a case runs over: History's exchanges and two Repeater tabs, with the
 /// Appearance › Parts look saved the way Settings saves it.
 fn workspace(case: &str, look: Look) -> PathBuf {
-    let folder = seed_history(&format!("lint-{case}-{}", look.id()));
-    seed_ws(&folder);
+    // One folder per process: two runs at once must not wipe each other's workspace and trees.
+    let folder = seed_history(&format!("lint-{case}-{}-{}", look.id(), std::process::id()));
+    pane_seed::seed_panes(&folder);
     let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
-    let tab = |id: &str, name: &str, raw: &str| {
-        serde_json::json!({
-            "id": id, "name": name, "target": "https://shop.example", "raw": raw,
-            "redirectMode": "never", "autoContentLength": true, "http2": false,
-            "history": { "cursor": -1, "entries": [] },
-        })
-    };
-    let tabs = serde_json::json!({
-        "version": 2,
-        "activeTabId": "rep-1",
-        "tabs": [
-            tab("rep-1", "Request 1", "GET /api/products?q=apple HTTP/1.1\nHost: shop.example\nAccept: application/json\n\n"),
-            tab("rep-2", "Request 2", "POST /rest/user/login HTTP/1.1\nHost: shop.example\nContent-Type: application/json\n\n{\"email\":\"alice@shop.example\"}\n"),
-        ],
-    });
-    store
-        .set_kv("repeater_tabs_v2", &tabs.to_string(), T0)
-        .unwrap();
     // The proxy on a port of the case's own: the default one may be the owner's running app's.
     let listener = format!(
         r#"{{"bind_address":"127.0.0.1","port":{}}}"#,
@@ -248,61 +236,6 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         )
         .unwrap();
     folder
-}
-
-/// One `wss://` connection (#1) with three frames (#1-#3, #2 noted and highlighted) and one
-/// frame (#4) that belongs to no connection, for the WebSockets pages. Only the lint seeds it,
-/// so the script snapshots stay as they are.
-fn seed_ws(folder: &Path) {
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
-    let store = WorkspaceStore::open(&layout.db_file).unwrap();
-    let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
-    let conn = store
-        .open_ws_connection(&penta_core::store::NewWsConnection {
-            traffic_id: None,
-            url: "wss://shop.example/socket".to_string(),
-            tool: TrafficTool::Proxy,
-            source_connection_id: None,
-            opened_ms: T0,
-            request_headers_json: r#"[["Host","shop.example"]]"#.to_string(),
-        })
-        .unwrap();
-    let frames: [(Option<i64>, &str, &str); 4] = [
-        (
-            Some(conn),
-            "client_to_server",
-            r#"{"op":"hello","user":"alice"}"#,
-        ),
-        (
-            Some(conn),
-            "server_to_client",
-            r#"{"op":"welcome","id":42}"#,
-        ),
-        (Some(conn), "client_to_server", r#"{"op":"cart","items":3}"#),
-        (None, "server_to_client", "legacy frame"),
-    ];
-    for (i, (connection_id, direction, payload)) in frames.into_iter().enumerate() {
-        let hash = blobs
-            .put(payload.as_bytes(), &penta_core::blobs::pin())
-            .unwrap();
-        store
-            .record_ws_frame(&WebSocketFrameRecord {
-                id: 0,
-                traffic_id: None,
-                timestamp_ms: T0 + 1_000 * i as i64,
-                direction: direction.to_string(),
-                opcode: "text".to_string(),
-                payload_preview: payload.to_string(),
-                payload_blob_hash: Some(hash),
-                connection_id,
-                payload_len: Some(payload.len() as i64),
-                edited: i == 2,
-            })
-            .unwrap();
-    }
-    store
-        .patch_ws_frame_annotations(&[2], Some("welcome id"), Some("yellow"), T0)
-        .unwrap();
 }
 
 fn run_case(case: &'static Case, look: Look) -> Vec<Shot> {
@@ -329,6 +262,31 @@ fn run(
         for kv in ["blue_incidents_v1", "remote_mcp_servers_json"] {
             store.set_kv(kv, "{ not json", T0).unwrap();
         }
+        // Policy & GRC: a chosen framework whose saved posture does not parse.
+        store.set_kv("grc.active", "nist_csf_2", T0).unwrap();
+        store
+            .set_kv("grc.posture.nist_csf_2", "{ not json", T0)
+            .unwrap();
+        // A vault row with no key file to open it: the vault reads "Unreadable".
+        store
+            .upsert_vault_secret_row(&penta_core::VaultSecretRow {
+                canonical_key: "engagement/api/token".into(),
+                env: "engagement".into(),
+                folder: "api".into(),
+                name: "token".into(),
+                sealed_record_json: "{}".into(),
+                updated_at_ms: T0,
+            })
+            .unwrap();
+        // A repository whose configuration includes another file, as a CI checkout's does: the
+        // Files panel says why it shows no git marks.
+        let git = folder.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(
+            git.join("config"),
+            "[includeIf \"gitdir:/\"]\n\tpath = elsewhere\n",
+        )
+        .unwrap();
     }
     let dir = folder.parent().unwrap().join("trees");
     if dir.exists() {
@@ -372,8 +330,19 @@ fn run(
     }
     let path = dir.join(format!("{case}.weft"));
     std::fs::write(&path, script).unwrap();
-    let out = app(&folder)
-        .env("HOME", &home)
+    let mut command = app(&folder);
+    command.env("HOME", &home);
+    if slot.starts_with("pane-terminal") {
+        // The terminal's pages replay recorded sessions: a shell's speed is no part of a layout.
+        command.env(
+            "PENTA_TERMINAL_REPLAY",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/layout_pages/terminal-replay"
+            ),
+        );
+    }
+    let out = command
         .args(["--script", &path.display().to_string()])
         .output()
         .expect("the app starts");
@@ -432,6 +401,25 @@ fn panes() -> Vec<(String, String)> {
 /// absolute path of `tests/fixtures`: a page never names a path of the machine it was written on.
 fn pane_pages(id: &str) -> Vec<(String, String)> {
     let mut pages = vec![(String::new(), String::new())];
+    let files = std::iter::once(id).chain(
+        SUB_PAGES
+            .iter()
+            .filter(|(pane, _)| *pane == id)
+            .map(|(_, sub)| *sub),
+    );
+    for name in files {
+        pages_of(name, &mut pages);
+    }
+    pages
+}
+
+/// Panes that host another surface: the pages of `.1` (`tests/layout_pages/<.1>.pages`) are
+/// walked in the pane `.0` after its own, each file's first page opening its sub-tab.
+const SUB_PAGES: [(&str, &str); 1] = [("dynamic-re", "protocols")];
+
+/// Adds the pages of `tests/layout_pages/<name>.pages` to `pages`.
+fn pages_of(name: &str, pages: &mut Vec<(String, String)>) {
+    let id = name;
     let file = Path::new("tests/layout_pages").join(format!("{id}.pages"));
     let steps = std::fs::read_to_string(file).unwrap_or_default();
     assert!(
@@ -454,10 +442,14 @@ fn pane_pages(id: &str) -> Vec<(String, String)> {
     } else {
         steps
     };
+    let mut open = false;
     for line in steps.lines() {
         match line.strip_prefix("== ") {
-            Some(name) => pages.push((name.trim().to_string(), String::new())),
-            None if pages.len() > 1 => {
+            Some(name) => {
+                open = true;
+                pages.push((name.trim().to_string(), String::new()));
+            }
+            None if open => {
                 let steps = &mut pages.last_mut().unwrap().1;
                 steps.push_str(line);
                 steps.push('\n');
@@ -465,7 +457,6 @@ fn pane_pages(id: &str) -> Vec<(String, String)> {
             None => {}
         }
     }
-    pages
 }
 
 /// Opens `title` from the command palette, walks the pages of `id` (a pane, or `shell` for the
@@ -575,6 +566,8 @@ struct Node {
     placeholder: Option<String>,
     value: Option<String>,
     multiline: bool,
+    /// It reads pressed or not (a toggle or a chip): the kit sets its words medium.
+    toggle: bool,
     overlay: bool,
     leaving: bool,
     /// The scroll's (max_x, max_y), for a scroll view.
@@ -597,6 +590,7 @@ impl Node {
             placeholder: s("placeholder"),
             value: s("value"),
             multiline: v.get("multiline").and_then(Value::as_bool) == Some(true),
+            toggle: v.get("checked").is_some_and(|c| !c.is_null()),
             overlay: v.get("overlay").and_then(Value::as_bool) == Some(true),
             leaving: v.get("leaving").and_then(Value::as_bool) == Some(true),
             scroll: v.get("scroll").map(|sc| (f(sc, "max_x"), f(sc, "max_y"))),
@@ -741,8 +735,9 @@ impl Typer {
         out
     }
 
-    /// The face whose glyphs are exactly `b` wide, on the scale first.
-    fn identify(&mut self, s: &str, b: Rect) -> Ident {
+    /// The face whose glyphs are exactly `b` wide, on the scale first; `medium` (inside a tab)
+    /// also tries the tab weight.
+    fn identify(&mut self, s: &str, b: Rect, medium: bool) -> Ident {
         if s.contains('\n') {
             return Ident::Unknown;
         }
@@ -750,11 +745,14 @@ impl Typer {
         // A box up to a pixel wider than a scale face's glyphs was given their width rounded up.
         let mut stretched = false;
         for size in TYPE_SCALE {
-            for weight in WEIGHTS {
+            for weight in WEIGHTS.into_iter().chain([TAB_WEIGHT]) {
                 for mono in [false, true] {
                     for tabular in [false, true] {
                         let face = Face { size, weight, mono };
                         let (nw, nh) = self.measure(s, face, tabular, 0.0);
+                        if weight == TAB_WEIGHT && !medium {
+                            continue;
+                        }
                         if line_ok(b.h, nh, size) && (-0.35..=1.0).contains(&(b.w - nw)) {
                             return Ident::Known(face);
                         }
@@ -867,10 +865,11 @@ enum Rule {
     Fill,
     Segment,
     Alone,
+    Card,
 }
 
 impl Rule {
-    const ALL: [Rule; 11] = [
+    const ALL: [Rule; 12] = [
         Rule::ControlSize,
         Rule::Type,
         Rule::Spacing,
@@ -882,6 +881,7 @@ impl Rule {
         Rule::Fill,
         Rule::Segment,
         Rule::Alone,
+        Rule::Card,
     ];
 
     fn name(self) -> &'static str {
@@ -897,6 +897,7 @@ impl Rule {
             Rule::Fill => "9 fill",
             Rule::Segment => "10 segment",
             Rule::Alone => "11 alone",
+            Rule::Card => "12 card",
         }
     }
 
@@ -907,12 +908,13 @@ impl Rule {
             .map_or(0, |i| i as u8 + 1)
     }
 
-    /// Rules 8 to 11 have a baseline; rules 1 to 7 are 0 for every pane, always.
+    /// Rules 8 to 12 have a baseline; rules 1 to 7 are 0 for every pane, always.
     fn baselined(self) -> bool {
         self.number() >= 8
     }
 }
 
+#[derive(Debug)]
 struct Finding {
     owner: String,
     place: String,
@@ -948,6 +950,10 @@ struct Ctx {
     tip_dist: Option<u8>,
     overlay: bool,
     in_cell: bool,
+    /// Inside a tab: its close button is 24 px.
+    in_tab: bool,
+    /// Inside a tab, a button or a tag: the kit's own words there are medium weight.
+    medium: bool,
     /// The grid cell a node is in.
     cell: Option<Rect>,
     /// Inside a kit component's parts: its spacing is the kit's.
@@ -1110,6 +1116,12 @@ impl Lint<'_> {
         if n.tooltip.is_some() {
             ctx.tip = true;
         }
+        if n.role == "tab" {
+            ctx.in_tab = true;
+        }
+        if n.role == "tab" || n.control() || n.toggle || pill(n) {
+            ctx.medium = true;
+        }
         if n.role == "cell" || n.role == "columnheader" {
             ctx.in_cell = true;
             ctx.cell = Some(n.b);
@@ -1207,7 +1219,7 @@ impl Lint<'_> {
         let ident = if ctx.in_select || fills_cell || ctx.tip_dist.is_some_and(|d| d <= 1) {
             Ident::Unknown
         } else {
-            self.typer.identify(t, n.b)
+            self.typer.identify(t, n.b, ctx.medium)
         };
         match ident {
             Ident::Known(face) => {
@@ -1222,7 +1234,9 @@ impl Lint<'_> {
                             if face.mono { "mono" } else { "sans" }
                         ),
                     );
-                } else if !WEIGHTS.contains(&face.weight) {
+                } else if !WEIGHTS.contains(&face.weight)
+                    && !(face.weight == TAB_WEIGHT && ctx.medium)
+                {
                     self.report(
                         ctx,
                         Rule::Type,
@@ -1330,7 +1344,9 @@ impl Lint<'_> {
 
     // Rule 1.
     fn control(&mut self, n: &Node, ctx: &Ctx) {
-        if ctx.overlay || ctx.in_cell {
+        // A tab's close button is the tab's own part, 24 px; every other control in a tab is
+        // measured.
+        if ctx.overlay || ctx.in_cell || (ctx.in_tab && n.key.ends_with("-close")) {
             return;
         }
         let want = match ctx.zone {
@@ -1340,6 +1356,10 @@ impl Lint<'_> {
         };
         // Switches, checkboxes and multi-line fields have heights of their own.
         if matches!(n.role.as_str(), "switch" | "checkbox" | "slider") || n.multiline {
+            return;
+        }
+        // A tab strip is as high as the strip it is in: its tabs end on the strip's rule.
+        if n.role == "tablist" {
             return;
         }
         // A part of a field (its input, a toggle in it) is as high as the field's frame.
@@ -1571,7 +1591,7 @@ impl Lint<'_> {
     }
 
     fn content_width(&mut self, label: &Node, words: &str) -> f32 {
-        match self.typer.identify(words, label.b) {
+        match self.typer.identify(words, label.b, false) {
             Ident::Known(..) => label.b.w,
             Ident::Unknown => self.typer.narrowest(words, label.b.h).unwrap_or(label.b.w),
         }
@@ -1631,6 +1651,8 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
         tip_dist: None,
         overlay: false,
         in_cell: false,
+        in_tab: false,
+        medium: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -1638,19 +1660,41 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
     };
     let mut centred = Vec::new();
     collect_centred(body, &mut centred);
+    let mut continued = Vec::new();
+    collect_continued(body, &mut continued);
+    let mut cut_tabs = Vec::new();
+    collect_cut_tabs(body, body.b, &mut cut_tabs);
+    // Only what is inside a cut tab (its own words and close button).
+    let mut in_cut_tab = Vec::new();
+    for tab in cut_tabs {
+        collect_all(tab, &mut in_cut_tab);
+    }
     for (shown, leaf, _) in leaves {
-        // What is centred lands where its width puts it, not on the inset.
-        if centred.iter().any(|c| std::ptr::eq(*c, leaf)) {
+        // What is centred lands where its width puts it, not on the inset; a run that starts
+        // where the one before it ends is the same line of text going on.
+        if centred.iter().any(|c| std::ptr::eq(*c, leaf))
+            || continued.iter().any(|c| std::ptr::eq(*c, leaf))
+        {
             continue;
         }
         let b = leaf.b;
+        // Something a sideways scroll has cut on the left is scrolled content, not laid out
+        // there.
+        if shown.x > b.x + EPS || in_cut_tab.iter().any(|p| std::ptr::eq(*p, leaf)) {
+            continue;
+        }
         for (edge, top, bottom) in &edges {
             // A leaf a scroll view cuts is in the region its shown part is in.
             if shown.cy() < *top || shown.cy() > *bottom {
                 continue;
             }
             let off = b.x - edge;
-            if !(-EPS..28.0).contains(&off) {
+            // Up to 28: a region's words 12 in a well that is itself 16 in are double padding.
+            if !(-EPS..29.0).contains(&off) {
+                continue;
+            }
+            // An icon 28 in is an indent among rows, not words in a padded well.
+            if leaf.role == "image" && off >= 28.0 - EPS {
                 continue;
             }
             // A well and a pan-and-zoom canvas may fill their region edge to edge.
@@ -1670,6 +1714,49 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
                 );
             }
         }
+    }
+}
+
+/// The text runs of a row that start where the run before them ends, on its line: one line of
+/// text in several colours (a terminal row).
+fn collect_continued<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+    if !n.vertical_kids() {
+        let kids: Vec<&Node> = n.kids.iter().filter(|k| !k.b.empty()).collect();
+        for p in kids.windows(2) {
+            if p[1].kids.is_empty()
+                && (p[0].b.right() - p[1].b.x).abs() <= EPS
+                && (p[0].b.y - p[1].b.y).abs() <= EPS
+            {
+                out.push(p[1]);
+            }
+        }
+    }
+    for k in &n.kids {
+        collect_continued(k, out);
+    }
+}
+
+/// The tabs a sideways scroll has cut on the left: what is left of one in view is scrolled
+/// content, not laid out at the region's edge.
+fn collect_cut_tabs<'a>(n: &'a Node, clip: Rect, out: &mut Vec<&'a Node>) {
+    if n.role == "tab" && n.b.x < clip.x - EPS && n.b.right() > clip.x {
+        out.push(n);
+    }
+    let clip = if n.scroll.is_some() {
+        clip.clip(&n.b)
+    } else {
+        clip
+    };
+    for k in &n.kids {
+        collect_cut_tabs(k, clip, out);
+    }
+}
+
+/// `n` and everything under it.
+fn collect_all<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+    out.push(n);
+    for k in &n.kids {
+        collect_all(k, out);
     }
 }
 
@@ -1793,6 +1880,8 @@ fn lint_shot(typer: &mut Typer, shot: &Shot) -> Vec<Finding> {
         tip_dist: None,
         overlay: false,
         in_cell: false,
+        in_tab: false,
+        medium: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -1819,6 +1908,9 @@ fn lint_shot(typer: &mut Typer, shot: &Shot) -> Vec<Finding> {
     for (scope, owner) in scopes {
         rules(&mut lint, scope, &owner);
         part_rules(&mut lint, scope, &owner);
+        if shot.look == Look::Lines {
+            cards(&mut lint, scope, &owner);
+        }
     }
     lint.out
 }
@@ -1898,6 +1990,8 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
         tip_dist: None,
         overlay: false,
         in_cell: false,
+        in_tab: false,
+        medium: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -1951,7 +2045,7 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
                 }
             }
         }
-        if lint.look == Look::Surfaces && n.key.ends_with(":rule") {
+        if lint.look == Look::Surfaces && n.key.ends_with(":divider") && n.b.w.min(n.b.h) <= 1.5 {
             lint.report(ctx, Rule::Parts, n, "a line between surfaces".to_string());
         }
         for k in &n.kids {
@@ -2138,6 +2232,261 @@ fn unrounded_fills(src: &str) -> Vec<usize> {
     out
 }
 
+/// Where the source draws a filled or bordered box with a radius that has a key: the file and
+/// line, the key's literal start, and whether the key goes on past it (a `format!` key).
+struct CardKey {
+    place: String,
+    key: String,
+    prefix: bool,
+}
+
+/// Every keyed box the panes, the shell and the kit draw with a fill or a border and a radius
+/// (in either look: which look draws it is not told by the source).
+static CARD_KEYS: LazyLock<Vec<CardKey>> = LazyLock::new(|| {
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    for dir in ["src/panes", "src/shell", "src/ui"] {
+        files(Path::new(dir), &mut all);
+    }
+    let mut out = Vec::new();
+    for path in all {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let live = src.split("#[cfg(test)]").next().unwrap_or("");
+        for (line, key, prefix) in card_chains(live) {
+            out.push(CardKey {
+                place: format!("{}:{line}", path.display()),
+                key,
+                prefix,
+            });
+        }
+    }
+    out
+});
+
+/// The keyed builder chains of `src` that give a fill or a border and a radius above 0: the
+/// line of the radius, the key's literal start and whether it goes on (`format!("{k}-x")` is
+/// the empty start, so it is no key). A chain is the same parenthesis group and the same
+/// statement, as in [`unrounded_fills`], with the same limits: a key or a radius given by a
+/// helper the chain is passed to, or by the caller it is returned to, is not seen.
+fn card_chains(src: &str) -> Vec<(usize, String, bool)> {
+    let orig: Vec<char> = src.chars().collect();
+    let mut c = orig.clone();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '/' && c.get(i + 1) == Some(&'/') {
+            while i < c.len() && c[i] != '\n' {
+                c[i] = ' ';
+                i += 1;
+            }
+        } else if c[i] == '"' {
+            i += 1;
+            while i < c.len() && c[i] != '"' {
+                if c[i] == '\\' && i + 1 < c.len() {
+                    c[i] = ' ';
+                    i += 1;
+                }
+                if c[i] != '\n' {
+                    c[i] = ' ';
+                }
+                i += 1;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    let starts = |at: usize, pat: &str| {
+        pat.chars()
+            .enumerate()
+            .all(|(k, ch)| c.get(at + k) == Some(&ch))
+    };
+    #[derive(Default)]
+    struct Chain {
+        key: Option<usize>,
+        fill: bool,
+        radius: Option<usize>,
+    }
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    let mut groups = 0;
+    let mut chains: HashMap<(usize, usize), Chain> = HashMap::new();
+    for (at, &ch) in c.iter().enumerate() {
+        let top = stack.last().copied().unwrap_or((0, 0));
+        match ch {
+            '(' | '[' | '{' => {
+                groups += 1;
+                stack.push((groups, 0));
+            }
+            ')' | ']' | '}' => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            ';' => {
+                if let Some(t) = stack.last_mut() {
+                    t.1 += 1;
+                }
+            }
+            '.' if starts(at, ".key(") => chains.entry(top).or_default().key = Some(at + 5),
+            '.' if starts(at, ".fill(") || starts(at, ".border(") => {
+                chains.entry(top).or_default().fill = true
+            }
+            '.' if starts(at, ".radius(") && !starts(at, ".radius(0.0)") => {
+                chains.entry(top).or_default().radius = Some(at)
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for chain in chains.into_values() {
+        let (Some(key), true, Some(radius)) = (chain.key, chain.fill, chain.radius) else {
+            continue;
+        };
+        // The key's words: `"abc"`, `&format!("abc{x}")`, `format!("abc")`.
+        let mut at = key;
+        while orig
+            .get(at)
+            .is_some_and(|ch| ch.is_whitespace() || *ch == '&')
+        {
+            at += 1;
+        }
+        let rest: String = orig[at..orig.len().min(at + 8)].iter().collect();
+        if rest.starts_with("format!(") {
+            at += "format!(".len();
+        }
+        if orig.get(at) != Some(&'"') {
+            continue;
+        }
+        let mut word = String::new();
+        let mut prefix = false;
+        for ch in &orig[at + 1..] {
+            match ch {
+                '"' => break,
+                '{' => {
+                    prefix = true;
+                    break;
+                }
+                _ => word.push(*ch),
+            }
+        }
+        if word.is_empty() {
+            continue;
+        }
+        let line = orig[..radius].iter().filter(|ch| **ch == '\n').count() + 1;
+        out.push((line, word, prefix));
+    }
+    out.sort();
+    out
+}
+
+/// The room a box has inside its region on each side (left, top, right, bottom), and on how
+/// many sides it is more than a hairline's.
+fn room_round(b: &Rect, region: &Rect) -> ([f32; 4], usize) {
+    let gaps = [
+        b.x - region.x,
+        b.y - region.y,
+        region.right() - b.right(),
+        region.bottom() - b.bottom(),
+    ];
+    (gaps, gaps.iter().filter(|g| **g > 1.5).count())
+}
+
+/// What the kit calls what it frames as a box: a part's well, a group of settings rows, a card.
+const CARD_SUFFIXES: [&str; 3] = ["-well", "-group", "-card"];
+
+/// The least a box is to be a card: wider than 160 px and taller than 96.
+const CARD_MIN: (f32, f32) = (160.0, 96.0);
+
+/// Rule 12, Lines only: a keyed box the source fills or outlines with a radius, large, with room
+/// round it on two sides or more inside its region, is a card; Lines has parts flush to their
+/// region and told apart by a hairline. A control (a field, a button, a chip), a floating
+/// thing (a popover, a menu, a dialog) and what is in one are not looked at.
+fn cards(lint: &mut Lint, scope: &Node, owner: &str) {
+    if scope.overlay {
+        return;
+    }
+    fn walk<'a>(lint: &mut Lint, n: &'a Node, up: &mut Vec<&'a Node>, ctx: &Ctx) {
+        if n.leaving || n.overlay || n.b.empty() {
+            return;
+        }
+        if n.b.w > CARD_MIN.0 && n.b.h > CARD_MIN.1 && !n.control() && !n.multiline {
+            let hit = CARD_KEYS
+                .iter()
+                .find(|k| {
+                    if k.prefix {
+                        n.key.starts_with(&k.key)
+                    } else {
+                        n.key == k.key
+                    }
+                })
+                .map(|k| k.place.as_str())
+                .or_else(|| {
+                    // The kit keys what it frames: a well, a settings group, a card.
+                    CARD_SUFFIXES
+                        .iter()
+                        .any(|s| n.key.ends_with(s))
+                        .then_some("the kit")
+                });
+            // The region: the nearest box that is bigger than this one.
+            let region = up.iter().rev().find(|a| {
+                a.b.x < n.b.x - EPS
+                    || a.b.y < n.b.y - EPS
+                    || a.b.right() > n.b.right() + EPS
+                    || a.b.bottom() > n.b.bottom() + EPS
+            });
+            if let (Some(hit), Some(region)) = (hit, region) {
+                let (gaps, room) = room_round(&n.b, &region.b);
+                if room >= 2 {
+                    lint.report(
+                        ctx,
+                        Rule::Card,
+                        n,
+                        format!(
+                            "{} draws a filled, rounded box {:.0}x{:.0} inset in `{}` (room {:.0}/{:.0}/{:.0}/{:.0}): a part is flush in Lines",
+                            hit, n.b.w, n.b.h, region.key, gaps[0], gaps[1], gaps[2], gaps[3]
+                        ),
+                    );
+                }
+            }
+        }
+        up.push(n);
+        for k in &n.kids {
+            walk(lint, k, up, ctx);
+        }
+        up.pop();
+    }
+    let ctx = Ctx {
+        owner: owner.to_string(),
+        zone: Zone::Body,
+        clip: scope.b,
+        clip_by: String::new(),
+        in_control: None,
+        tip: false,
+        tip_dist: None,
+        overlay: false,
+        in_cell: false,
+        in_tab: false,
+        medium: false,
+        cell: None,
+        in_kit: false,
+        in_select: false,
+        frame: None,
+    };
+    walk(lint, scope, &mut Vec::new(), &ctx);
+}
+
 /// A rule: a box with nothing in it, at most 1.5 px high and 24 px wide.
 fn hline(n: &Node) -> bool {
     n.kids.is_empty()
@@ -2210,6 +2559,8 @@ fn rules(lint: &mut Lint, scope: &Node, owner: &str) {
         tip_dist: None,
         overlay: false,
         in_cell: false,
+        in_tab: false,
+        medium: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -2263,7 +2614,7 @@ fn title_above(lint: &mut Lint, n: &Node, y: f32) -> Option<String> {
     if near
         && n.role == "text"
         && let Some(t) = n.text.as_deref().filter(|t| !t.trim().is_empty())
-        && let Ident::Known(face) = lint.typer.identify(t, n.b)
+        && let Ident::Known(face) = lint.typer.identify(t, n.b, false)
         && face.size >= 15.0
         && face.weight >= 600
     {
@@ -2340,6 +2691,8 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
                     tip_dist: None,
                     overlay: false,
                     in_cell: false,
+                    in_tab: false,
+                    medium: false,
                     cell: None,
                     in_kit: false,
                     in_select: false,
@@ -2353,7 +2706,8 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
 
 /// What shows: each text, picture and control, cut to the scroll views and the island it is in.
 fn collect_seen<'a>(n: &'a Node, clip: Rect, owner: &str, out: &mut Vec<(Rect, &'a Node, String)>) {
-    if n.overlay || n.leaving || n.b.empty() {
+    // A tab's hover copy of its words sits exactly over the words it replaces.
+    if n.overlay || n.leaving || n.b.empty() || n.key.starts_with("tab-ink:") {
         return;
     }
     let owner = n
@@ -2418,7 +2772,7 @@ struct Entry {
     count: usize,
 }
 
-/// The baseline. It holds counts for rules 8 to 11 only: rules 1 to 7 are 0 for every pane,
+/// The baseline. It holds counts for rules 8 to 12 only: rules 1 to 7 are 0 for every pane,
 /// with no baseline. A line that is not four words, names an unknown look or rule, has a count
 /// that is not a number above 0, or repeats another, is an error.
 fn parse_baseline(text: &str) -> Result<Vec<Entry>, String> {
@@ -2430,7 +2784,7 @@ fn parse_baseline(text: &str) -> Result<Vec<Entry>, String> {
         let bad = |why: &str| format!("tests/layout_lint.allow: `{line}`: {why}");
         let words: Vec<&str> = line.split_whitespace().collect();
         let [pane, look, rule, count] = words[..] else {
-            return Err(bad("want `<pane> <lines|surfaces|source> <8-11> <count>`"));
+            return Err(bad("want `<pane> <lines|surfaces|source> <8-12> <count>`"));
         };
         let scope = match look {
             "lines" => Scope::Look(Look::Lines),
@@ -2443,7 +2797,7 @@ fn parse_baseline(text: &str) -> Result<Vec<Entry>, String> {
             .ok()
             .and_then(|n| Rule::ALL.into_iter().find(|r| r.number() == n))
             .filter(|r| r.baselined())
-            .ok_or_else(|| bad("only rules 8 to 11 have a baseline"))?;
+            .ok_or_else(|| bad("only rules 8 to 12 have a baseline"))?;
         let count: usize = count
             .parse()
             .ok()
@@ -2466,7 +2820,7 @@ fn parse_baseline(text: &str) -> Result<Vec<Entry>, String> {
 }
 
 /// What is wrong with `owner`'s `found` against the baseline `allow`, run in `looks`: any
-/// finding of rule 1 to 7; and for each pane, look and rule from 8 to 11, a count that is not
+/// finding of rule 1 to 7; and for each pane, look and rule from 8 to 12, a count that is not
 /// the listed one (an unlisted one is 0). It must match both ways, so the baseline goes down
 /// when a pane does and never up. A run of one look compares only that look's lines (and the
 /// source's). A run of a few of a pane's cases (`exact` false) sees only part of what the full
@@ -2737,6 +3091,43 @@ fn trees() {
 mod baseline {
     use super::*;
 
+    #[test]
+    fn a_box_inset_on_two_sides_is_room_and_a_flush_one_is_not() {
+        let region = Rect {
+            x: 0.0,
+            y: 40.0,
+            w: 800.0,
+            h: 500.0,
+        };
+        let inset = Rect {
+            x: 16.0,
+            y: 56.0,
+            w: 768.0,
+            h: 400.0,
+        };
+        let flush = Rect {
+            x: 0.0,
+            y: 40.0,
+            w: 800.0,
+            h: 400.0,
+        };
+        assert_eq!(room_round(&inset, &region).1, 4);
+        // Flush on the left, top and right, with the foot of the region below it: one side.
+        assert_eq!(room_round(&flush, &region).1, 1);
+    }
+
+    #[test]
+    fn a_keyed_chain_with_a_fill_and_a_radius_is_a_card_and_the_rest_is_not() {
+        let src = "fn a() {\n    col().key(\"card-a\").fill(color::well(t)).radius(8.0);\n    col().key(format!(\"card-{i}-x\")).border(1.0, c).radius(r);\n    col().key(\"square\").fill(c).radius(0.0);\n    col().key(\"bare\").radius(8.0);\n    col().fill(c).radius(8.0);\n    col().key(format!(\"{k}-w\")).fill(c).radius(8.0);\n    // col().key(\"gone\").fill(c).radius(8.0);\n}\n";
+        assert_eq!(
+            card_chains(src),
+            vec![
+                (2, "card-a".to_string(), false),
+                (3, "card-".to_string(), true)
+            ]
+        );
+    }
+
     fn found(rule: Rule, look: Option<Look>, n: usize) -> Vec<Finding> {
         (0..n)
             .map(|i| Finding {
@@ -2811,13 +3202,13 @@ mod baseline {
             "p lines x 3",
             "p sideways 8 3",
             "p lines 8 3 extra",
-            "p lines 12 3",
+            "p lines 13 3",
             "p lines 8 3\np lines 8 4",
         ] {
             assert!(parse_baseline(bad).is_err(), "{bad}");
             assert_eq!(judge("p", &[], &BOTH, bad, true).len(), 1, "{bad}");
         }
-        assert!(parse_baseline("# a note\n\np source 9 2\n").is_ok());
+        assert!(parse_baseline("# a note\n\np source 9 2\np lines 12 1\n").is_ok());
     }
 
     #[test]
@@ -2841,5 +3232,156 @@ mod baseline {
         let commented =
             "fn a() {\n    // .fill(color::well(t))\n    let s = \".fill(color::well(t))\";\n}";
         assert!(unrounded_fills(commented).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod rules_self {
+    use super::*;
+    use serde_json::json;
+
+    fn ctx(zone: Zone, in_tab: bool) -> Ctx {
+        Ctx {
+            owner: "p".to_string(),
+            zone,
+            clip: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 2000.0,
+                h: 2000.0,
+            },
+            clip_by: "window".to_string(),
+            in_control: None,
+            tip: false,
+            tip_dist: None,
+            overlay: false,
+            in_cell: false,
+            in_tab,
+            medium: in_tab,
+            cell: None,
+            in_kit: false,
+            in_select: false,
+            frame: None,
+        }
+    }
+
+    fn b(x: f32, y: f32, w: f32, h: f32) -> Value {
+        json!({ "x": x, "y": y, "w": w, "h": h })
+    }
+
+    fn with_lint<T>(f: impl FnOnce(&mut Lint) -> T) -> (T, Vec<Finding>) {
+        let mut typer = Typer::new();
+        let lines = single_lines(&mut typer);
+        let mut lint = Lint {
+            typer: &mut typer,
+            lines,
+            place: "1280x800 light t".to_string(),
+            window: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 2000.0,
+                h: 2000.0,
+            },
+            look: Look::Lines,
+            out: Vec::new(),
+        };
+        let r = f(&mut lint);
+        (r, lint.out)
+    }
+
+    fn words_at(weight: u16, in_tab: bool) -> Vec<Finding> {
+        with_lint(|lint| {
+            let face = Face {
+                size: 13.0,
+                weight,
+                mono: false,
+            };
+            let (w, h) = lint.typer.measure("Request", face, false, 0.0);
+            let n = Node::from(&json!({
+                "role": "text", "text": "Request", "bounds": b(16.0, 10.0, w, h)
+            }));
+            lint.text(&n, &ctx(Zone::Body, in_tab));
+        })
+        .1
+    }
+
+    #[test]
+    fn medium_weight_words_are_only_looked_for_where_the_kit_sets_them() {
+        let mut typer = Typer::new();
+        let face = Face {
+            size: 13.0,
+            weight: 500,
+            mono: false,
+        };
+        let (w, h) = typer.measure("Request", face, false, 0.0);
+        let at = Rect {
+            x: 16.0,
+            y: 10.0,
+            w,
+            h,
+        };
+        assert!(matches!(typer.identify("Request", at, true), Ident::Known(f) if f.weight == 500));
+        assert!(
+            !matches!(typer.identify("Request", at, false), Ident::Known(f) if f.weight == 500),
+            "outside a tab, button, toggle or tag a width cannot say 500"
+        );
+        assert!(!WEIGHTS.contains(&500), "rule 2 allows 400 and 600 only");
+        assert_eq!(words_at(500, true).len(), 0);
+        assert_eq!(words_at(400, false).len() + words_at(600, false).len(), 0);
+    }
+
+    #[test]
+    fn a_control_in_a_tab_is_measured_unless_it_is_the_close_button() {
+        let measured = |key: &str| {
+            with_lint(|lint| {
+                let n = Node::from(&json!({
+                    "role": "button", "key": key, "bounds": b(100.0, 0.0, 24.0, 24.0)
+                }));
+                lint.control(&n, &ctx(Zone::Body, true));
+            })
+            .1
+        };
+        assert!(measured("t-tab-1-close").is_empty());
+        let out = measured("t-tab-1-pin");
+        assert!(
+            out.len() == 1 && out[0].rule == Rule::ControlSize,
+            "{out:?}"
+        );
+    }
+
+    /// A body 800 wide with one sideways-scrolling strip holding a tab scrolled out on the
+    /// left (its close button at 17.5 px) and a stray word at 5 px.
+    fn inset_findings(stray_at: f32, cut_tab: bool) -> Vec<Finding> {
+        let text = |t: &str, x: f32| json!({ "role": "text", "text": t, "bounds": b(x, 10.0, 40.0, 16.0) });
+        let tab_x = if cut_tab { -100.0 } else { 100.0 };
+        let tab_inner = if cut_tab { 17.5 } else { 116.0 };
+        let strip = json!({
+            "role": "generic", "key": "strip", "scroll": { "max_x": 300.0, "max_y": 0.0 },
+            "bounds": b(0.0, 0.0, 800.0, 40.0),
+            "children": [
+                { "role": "tab", "key": "tab", "bounds": b(tab_x, 0.0, 200.0, 40.0),
+                  "children": [text("close", tab_inner)] },
+                text("stray", stray_at),
+            ]
+        });
+        let body = Node::from(&json!({
+            "role": "generic", "key": "shell-island-t-body", "bounds": b(0.0, 0.0, 800.0, 400.0),
+            "children": [strip]
+        }));
+        with_lint(|lint| insets(lint, &body, "t")).1
+    }
+
+    #[test]
+    fn the_inset_rule_skips_only_what_a_sideways_scroll_cut_on_the_left() {
+        // Nothing cut: both a tab's words at 17.5 and a stray word at 5 are findings.
+        let out = inset_findings(5.0, false);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].detail.contains("5.0 px"), "{out:?}");
+        // The cut tab's own words are skipped; the stray word in the same scroll view is not.
+        let out = inset_findings(5.0, true);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].detail.contains("5.0 px"), "{out:?}");
+        // With nothing stray, the cut tab alone is clean; an uncut tab's words at 17.5 are not.
+        assert!(inset_findings(16.0, true).is_empty());
     }
 }

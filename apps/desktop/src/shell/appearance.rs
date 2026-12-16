@@ -37,15 +37,6 @@ impl ThemePref {
     }
 }
 
-/// React's `appearance.layout`: floating islands, or flush panes with no gap, corner or edge.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Layout {
-    #[default]
-    Islands,
-    Flush,
-}
-
 /// React's `appearance.tabsPosition`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -209,15 +200,14 @@ pub const CORNERS: [(CornerStyle, &str); 3] = [
 pub struct Appearance {
     pub theme: ThemePref,
     pub look: Look,
-    pub layout: Layout,
     pub tabs: TabsPlace,
     /// The status bar along the window's bottom edge.
     pub status_bar: bool,
     /// Which widgets the status bar shows.
     pub footer: FooterWidgets,
-    /// The gutter between two panes, px (`Layout::Islands`).
+    /// The gutter between two panes, px (the Surfaces look).
     pub pane_gap: u8,
-    /// The room between the panes and the window's edge, px (`Layout::Islands`).
+    /// The room between the panes and the window's edge, px (the Surfaces look).
     pub edge_gap: u8,
     pub pane_headers: PaneHeaders,
     /// Fade the panes that do not hold the focus, while a tab has several.
@@ -236,7 +226,6 @@ impl Default for Appearance {
         Appearance {
             theme: ThemePref::System,
             look: Look::default(),
-            layout: Layout::Islands,
             tabs: TabsPlace::Top,
             status_bar: true,
             footer: FooterWidgets::default(),
@@ -261,8 +250,6 @@ struct Saved {
     theme: ThemePref,
     #[serde(deserialize_with = "or_default")]
     accent: Option<String>,
-    #[serde(deserialize_with = "or_default")]
-    layout: Layout,
     #[serde(deserialize_with = "or_default")]
     density: Option<String>,
     #[serde(deserialize_with = "or_default")]
@@ -349,7 +336,6 @@ impl Appearance {
                 }),
                 parts: saved.parts,
             },
-            layout: saved.layout,
             tabs: saved.tabs_position,
             status_bar: saved.status_bar.unwrap_or(true),
             footer: saved.footer,
@@ -374,7 +360,6 @@ impl Appearance {
         let saved = Saved {
             theme: self.theme,
             accent: Some(self.look.accent.id().to_string()),
-            layout: self.layout,
             density: Some(density_id(self.look.density).to_string()),
             corners: Some(corners_id(self.look.corners).to_string()),
             ui_font_size: (self.look.font_size != BASE_FONT_SIZE).then_some(self.look.font_size),
@@ -416,8 +401,10 @@ impl Appearance {
         }
     }
 
+    /// Whether the panes sit flush, parted by hairlines and with no gap, corner or edge: the
+    /// Lines look. The Surfaces look has islands.
     pub fn flush(self) -> bool {
-        self.layout == Layout::Flush
+        self.look.parts == Parts::Lines
     }
 }
 
@@ -452,8 +439,8 @@ mod tests {
         let d = Appearance::default();
         assert_eq!(old.theme, ThemePref::Dark);
         assert!(
-            !old.status_bar && old.layout == Layout::Flush,
-            "what it had is kept"
+            !old.status_bar,
+            "what it had is kept, and the old layout key is ignored"
         );
         assert_eq!(
             (
@@ -498,7 +485,6 @@ mod tests {
         a.look.corners = CornerStyle::Soft;
         a.look.font_size = 15.0;
         a.look.parts = Parts::Surfaces;
-        a.layout = Layout::Flush;
         a.tabs = TabsPlace::Side;
         a.status_bar = false;
         assert_eq!(Appearance::parse(&a.to_json()), a);
@@ -527,7 +513,6 @@ mod tests {
         );
         assert_eq!(a.theme, ThemePref::System);
         assert_eq!(a.look.accent, Accent::Rose);
-        assert_eq!(a.layout, Layout::Islands);
         assert_eq!(a.look.density, Density::Compact);
         assert_eq!(a.look.font_size, BASE_FONT_SIZE);
         assert_eq!(a.tabs, TabsPlace::Side);

@@ -25,9 +25,9 @@ use crate::backend::workspace_catalog::{WorkspaceCatalog, desktop_config_path};
 use crate::host::Host;
 use crate::panes::{
     Pane, agent, authz, bench, blue_crypto, code_review, collaborator, comparer, dashboard,
-    decoder, dynamic_re, extensions, findings, graph, history, intercept, intruder, issues,
-    match_replace, notes, organizer, poc, policy_grc, privacy, protect, repeater, reverse, scans,
-    scope, sequencer, sessions, settings, sitemap, terminal, tools, websockets, workflows,
+    decoder, dynamic_re, extensions, files, findings, graph, history, intercept, intruder, issues,
+    match_replace, note, notes, organizer, poc, policy_grc, privacy, protect, repeater, reverse,
+    scans, scope, sequencer, sessions, settings, sitemap, terminal, tools, websockets, workflows,
 };
 use crate::shell::appearance::Appearance;
 
@@ -78,6 +78,8 @@ pub struct App {
     pub tools: tools::State,
     pub extensions: extensions::State,
     pub notes: notes::State,
+    pub files: files::State,
+    pub note: note::State,
     pub terminal: terminal::State,
     /// The Settings pane.
     pub scope: settings::State,
@@ -158,6 +160,8 @@ impl App {
             tools: tools::State::default(),
             extensions: extensions::State::default(),
             notes: notes::State::default(),
+            files: files::State::default(),
+            note: note::State::default(),
             terminal: terminal::State::default(),
             scope: settings::State::default(),
             code_review: code_review::State::default(),
@@ -280,6 +284,7 @@ impl App {
         }
         panes::repeater::flush_and_wait(self);
         panes::organizer::flush_pending(self);
+        panes::note::flush_pending(self);
         panes::extensions::stop_running_jobs(&self.extensions);
         if let Some(old_host) = self.host.take() {
             agent::shutdown(&mut self.agent, &old_host);
@@ -293,6 +298,7 @@ impl App {
         }
         panes::repeater::flush_and_wait(self);
         panes::organizer::flush_pending(self);
+        panes::note::flush_pending(self);
         let new_host = match Host::open(&folder) {
             Ok(host) => Arc::new(host),
             Err(err) => {
@@ -428,6 +434,11 @@ impl App {
         self.tools = tools::State::default();
         self.extensions = extensions::State::default();
         self.notes = notes::State::default();
+        // The panel's width and visibility belong to the window, not the workspace.
+        let panel = (self.files.panel_open, self.files.panel_w);
+        self.files = files::State::default();
+        files::restore_panel(self, panel.0, panel.1);
+        self.note = note::State::default();
         self.terminal = terminal::State::default();
         self.scope = settings::State::default();
         self.code_review = code_review::State::default();
@@ -537,6 +548,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
         .h_full()
         .fill(t.colors.page)
         .children(toasts)
+        .children(panes::protect::vault_clock(app))
         .child(top)
         .child(stage)
         .children(footer)
@@ -784,6 +796,9 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     ui.send(move |app: &mut App, act| {
         app.ui = Some(handle);
         shell::footer::refresh(app);
+        if let Some((open, w)) = app.host.as_ref().and_then(|h| h.saved_files_panel()) {
+            panes::files::restore_panel(app, open, w);
+        }
         if app.shell.appearance.restore_tabs && app.restore_tabs() {
             app.opened_active(act);
         } else {

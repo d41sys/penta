@@ -38,6 +38,7 @@ pub use organizer::{
 };
 mod code_review;
 mod issues;
+mod review;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
 };
@@ -692,6 +693,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         traffic_query::MIGRATION_0026_NAME,
         traffic_query::MIGRATION_0026_SQL,
     ),
+    (review::MIGRATION_0027_NAME, review::MIGRATION_0027_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -4666,6 +4668,63 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Compare-and-swap one sealed Vault secret row: write `row` only if the stored
+    /// `sealed_record_json` still equals `expected` (`None` = the row must not exist yet).
+    /// Returns `false`, writing nothing, when the row changed (or appeared, or vanished) meanwhile.
+    pub fn swap_vault_secret_row(
+        &self,
+        expected: Option<&str>,
+        row: &VaultSecretRow,
+    ) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = match expected {
+            None => conn.execute(
+                "INSERT INTO vault_secrets (canonical_key, env, folder, name, sealed_record_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(canonical_key) DO NOTHING",
+                params![
+                    row.canonical_key,
+                    row.env,
+                    row.folder,
+                    row.name,
+                    row.sealed_record_json,
+                    row.updated_at_ms
+                ],
+            )?,
+            Some(old) => conn.execute(
+                "UPDATE vault_secrets SET env = ?2, folder = ?3, name = ?4,
+                   sealed_record_json = ?5, updated_at_ms = ?6
+                 WHERE canonical_key = ?1 AND sealed_record_json = ?7",
+                params![
+                    row.canonical_key,
+                    row.env,
+                    row.folder,
+                    row.name,
+                    row.sealed_record_json,
+                    row.updated_at_ms,
+                    old
+                ],
+            )?,
+        };
+        Ok(changed == 1)
+    }
+
+    /// Remove one sealed Vault secret row (the whole record, every version).
+    pub fn delete_vault_secret_row(&self, canonical_key: &str) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "DELETE FROM vault_secrets WHERE canonical_key = ?1",
+            params![canonical_key],
+        )?;
+        Ok(())
+    }
+
     pub fn list_vault_secret_rows(&self) -> Result<Vec<VaultSecretRow>, StoreError> {
         let conn = self
             .conn
@@ -6226,5 +6285,44 @@ mod hardening_unit_tests {
         assert_eq!(clamp_query_limit(MAX_QUERY_LIMIT), MAX_QUERY_LIMIT_I64);
         assert_eq!(clamp_query_limit(MAX_QUERY_LIMIT + 1), MAX_QUERY_LIMIT_I64);
         assert_eq!(clamp_query_limit(usize::MAX), MAX_QUERY_LIMIT_I64);
+    }
+}
+
+#[cfg(test)]
+mod vault_row_tests {
+    use super::*;
+
+    fn row(key: &str) -> VaultSecretRow {
+        VaultSecretRow {
+            canonical_key: key.to_string(),
+            env: "engagement".to_string(),
+            folder: String::new(),
+            name: key.to_string(),
+            sealed_record_json: "{}".to_string(),
+            updated_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn deleting_a_vault_row_removes_only_that_row_and_keeps_the_store_sound()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let dir = std::env::temp_dir().join(format!("penta-vault-rows-{}", std::process::id()));
+        let blobs = crate::blobs::BlobStore::open(&dir)?;
+        store.upsert_vault_secret_row(&row("a"))?;
+        store.upsert_vault_secret_row(&row("b"))?;
+        store.delete_vault_secret_row("a")?;
+        let left: Vec<String> = store
+            .list_vault_secret_rows()?
+            .into_iter()
+            .map(|r| r.canonical_key)
+            .collect();
+        assert_eq!(left, ["b"]);
+        // A key that is not there is not an error: the delete is idempotent.
+        store.delete_vault_secret_row("a")?;
+        let report = store.verify_workspace_integrity(&blobs)?;
+        std::fs::remove_dir_all(&dir)?;
+        assert!(report.missing_or_corrupt.is_empty());
+        Ok(())
     }
 }

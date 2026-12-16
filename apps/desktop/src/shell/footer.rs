@@ -241,6 +241,65 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                 .tooltip(format!("Git branch {branch}")),
         ));
     }
+    // Following the terminal: its folder, branch and last command.
+    let terminal = app
+        .shell
+        .active_tab()
+        .filter(|tab| tab.focus == crate::panes::Pane::Terminal)
+        .and_then(|_| crate::panes::terminal::footer_info(app));
+    if let Some(info) = terminal {
+        if let Some(dir) = info.directory.filter(|_| widgets.path) {
+            bar = bar.child(
+                item(
+                    "shell-footer-terminal-dir",
+                    Builtin::SquareTerminal,
+                    text::caption(t, dir.as_str())
+                        .max_lines(1)
+                        .shrink(1.0)
+                        .min_w(0.0)
+                        .tooltip(dir.as_str()),
+                )
+                .shrink(1.0)
+                .min_w(0.0),
+            );
+        }
+        if let Some(branch) = info.branch.filter(|_| widgets.branch) {
+            let words = if info.dirty {
+                format!("{branch}*")
+            } else {
+                branch
+            };
+            bar = bar.child(item(
+                "shell-footer-terminal-branch",
+                Builtin::GitFork,
+                text::caption(t, words.as_str()).tooltip(format!("Git branch {words}")),
+            ));
+        }
+        if let Some(cmd) = info.last_command {
+            let (glyph, ink, state) = match (info.running, info.last_status) {
+                (true, _) => (Builtin::Play, t.colors.text_muted, "running".to_string()),
+                (false, Some(0)) => (Builtin::CircleCheck, t.colors.success, "exit 0".to_string()),
+                (false, Some(n)) => (Builtin::CircleX, t.colors.danger, format!("exit {n}")),
+                (false, None) => (Builtin::Play, t.colors.text_muted, "ended".to_string()),
+            };
+            bar = bar.child(
+                row()
+                    .key("shell-footer-terminal-command")
+                    .shrink(1.0)
+                    .min_w(0.0)
+                    .gap(space::XS)
+                    .align(Align::Center)
+                    .child(icon(glyph).size(tk.text.caption.line).color(ink).el())
+                    .child(
+                        text::caption(t, format!("{cmd} · {state}"))
+                            .max_lines(1)
+                            .shrink(1.0)
+                            .min_w(0.0)
+                            .tooltip(format!("{cmd} ({state})")),
+                    ),
+            );
+        }
+    }
     bar = bar.child(el().grow(1.0));
     if let Some((used, all)) = status.memory.filter(|_| widgets.memory) {
         let words = format!("{} of {} GB", gib(used), gib(all));

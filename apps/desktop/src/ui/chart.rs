@@ -8,7 +8,7 @@
 use weft::{Align, Color, Cx, El, Path, Point, Rect, col, el, path, row};
 
 use crate::App;
-use crate::ui::{self, Tokens, space, text as role};
+use crate::ui::{self, Parts, Tokens, space, text as role};
 
 /// One piece of a stacked bar: a name for the tooltip, a value, its ink.
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +91,39 @@ impl Group {
             format!("{tip} ({})", self.note)
         }
     }
+}
+
+/// `cells` (parts) in a grid, `per_line` to a line. Lines: the cells touch and a hairline
+/// separates them, one vertical between columns and one horizontal between lines, no gap.
+/// Surfaces: the kit's gap (`Tokens::gap`) between the cells, each its own surface (a bento). Both come from
+/// this one description.
+pub fn tiles(cx: &Cx, key: &str, cells: Vec<El<App>>, per_line: usize) -> El<App> {
+    let t = cx.theme();
+    let lines = Tokens::of(t).parts == Parts::Lines;
+    let gap = if lines { 0.0 } else { Tokens::of(t).gap };
+    let per_line = per_line.max(1);
+    let mut out = col().key(key).w_full().gap(gap);
+    let mut cells = cells.into_iter().peekable();
+    let mut line_no = 0;
+    while cells.peek().is_some() {
+        if lines && line_no > 0 {
+            out = out.child(ui::divider(t).key(format!("{key}-rule-h{line_no}")));
+        }
+        let mut line = row().w_full().gap(gap);
+        for i in 0..per_line {
+            if lines && i > 0 {
+                line = line.child(ui::vdivider(t).key(format!("{key}-rule-v{line_no}-{i}")));
+            }
+            line = line.child(
+                cells
+                    .next()
+                    .map_or_else(|| el().w(0.0).grow(1.0), |c| c.w(0.0).grow(1.0)),
+            );
+        }
+        out = out.child(line);
+        line_no += 1;
+    }
+    out
 }
 
 /// `12345` as `12,345`.
@@ -444,5 +477,76 @@ mod tests {
             w > value_w(&t, &groups[..2]),
             "the widest value sets the column"
         );
+    }
+
+    mod geometry {
+        #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+        use weft::Runtime;
+
+        use super::super::*;
+        use crate::backend::workspace_catalog::create_workspace_dir;
+        use crate::shell::appearance::Appearance;
+
+        const SIZE: (f32, f32) = (900.0, 600.0);
+
+        fn view(_app: &App, cx: &Cx) -> El<App> {
+            let t = cx.theme();
+            let cells = (0..4)
+                .map(|i| {
+                    ui::part(format!("c{i}"))
+                        .title("Chart")
+                        .body([el().h(60.0)])
+                        .build(t)
+                })
+                .collect();
+            tiles(cx, "grid", cells, 2).h_full()
+        }
+
+        fn window(parts: Parts) -> (tempfile::TempDir, Runtime<App>) {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+            let mut rt = Runtime::new(App::new(&dir, true), view, SIZE, 1.0, false);
+            rt.set_fonts(crate::ui::fonts());
+            let mut a = Appearance::default();
+            a.look.parts = parts;
+            let (light, dark) = a.themes();
+            rt.set_themes(light, dark);
+            rt.advance(0.1);
+            (temp, rt)
+        }
+
+        #[test]
+        fn in_lines_the_cells_touch_a_hairline_between_and_span_the_width() {
+            let (_d, mut rt) = window(Parts::Lines);
+            let r = |rt: &mut Runtime<App>, k: &str| rt.rect_of(k).unwrap();
+            let (a, b, c) = (r(&mut rt, "c0"), r(&mut rt, "c1"), r(&mut rt, "c2"));
+            let v = r(&mut rt, "grid-rule-v0-1");
+            let h = r(&mut rt, "grid-rule-h1");
+            assert_eq!(a.x, 0.0);
+            assert_eq!(
+                a.x + a.w,
+                v.x,
+                "the first cell ends where the hairline begins"
+            );
+            assert_eq!(v.x + v.w, b.x, "the second begins where it ends");
+            assert_eq!(v.w, 1.0);
+            assert_eq!(b.x + b.w, SIZE.0, "the cells span the pane");
+            assert_eq!(a.y + a.h, h.y);
+            assert_eq!(h.y + h.h, c.y);
+            assert_eq!(h.h, 1.0);
+        }
+
+        #[test]
+        fn in_surfaces_the_cells_keep_the_kits_gap_and_draw_no_hairline() {
+            let (_d, mut rt) = window(Parts::Surfaces);
+            let r = |rt: &mut Runtime<App>, k: &str| rt.rect_of(k).unwrap();
+            let (a, b, c) = (r(&mut rt, "c0"), r(&mut rt, "c1"), r(&mut rt, "c2"));
+            let gap = Tokens::of(rt.theme()).gap;
+            assert!((b.x - (a.x + a.w) - gap).abs() < 0.01);
+            assert!((c.y - (a.y + a.h) - gap).abs() < 0.01);
+            assert!(rt.rect_of("grid-rule-v0-1").is_none());
+            assert!(rt.rect_of("grid-rule-h1").is_none());
+        }
     }
 }

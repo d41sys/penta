@@ -23,11 +23,16 @@ expect decoder-output x > 500
 expect decoder-steps y > 300
 
 # No steps: Add step opens the chain.
+# The y values below follow from the pane body (y 130, h 648). The rows split gives its first
+# side 0.42 of the body less its 1 px bar: 271 px (Input and Output), then the bar (y 401), so
+# the Steps part starts at 402, its strip is 40 and its body starts at 442. A step block sits 8 px
+# into that body (450), a block is 68 px high plus the 8 px gap and the 1 px rule (85 px a step),
+# and Add step is 8 px under the last block. An empty chain is one 16 px line, then 8 px.
 press decoder-clear-steps
 tick 100
 settle
 expect decoder-chain-empty w > 100
-expect decoder-add-step y = 476
+expect decoder-add-step y = 474
 
 # Three steps, Add step under the last one each time.
 press decoder-add-step
@@ -35,22 +40,22 @@ tick 100
 press decoder-add-step:list:4
 tick 100
 settle
-expect decoder-step-block-0 y = 452
-expect decoder-add-step y = 528
+expect decoder-step-block-0 y = 450
+expect decoder-add-step y = 526
 press decoder-add-step
 tick 100
 press decoder-add-step:list:18
 tick 100
 settle
-expect decoder-step-block-1 y = 537
-expect decoder-add-step y = 613
+expect decoder-step-block-1 y = 535
+expect decoder-add-step y = 611
 press decoder-add-step
 tick 100
 press decoder-add-step:list:28
 tick 100
 settle
-expect decoder-step-block-2 y = 622
-expect decoder-add-step y = 698
+expect decoder-step-block-2 y = 620
+expect decoder-add-step y = 696
 expect decoder-add-step h = 32
 
 # The step actions are buttons with names.
@@ -65,13 +70,13 @@ expect decoder-step-down-2 disabled = true
 press decoder-remove-step-2
 tick 100
 settle
-expect decoder-add-step y = 613
+expect decoder-add-step y = 611
 
 # Moving a step keeps the button where it was.
 press decoder-step-down-0
 tick 100
 settle
-expect decoder-add-step y = 613
+expect decoder-add-step y = 611
 
 # 5 KB of binary out of a step stays inside the pane: a line or two, not the whole value.
 press decoder-clear-steps
@@ -90,7 +95,7 @@ expect decoder-step-block-0 w < 1262
 expect decoder-trace-step-0 w < 1262
 expect decoder-trace-step-0 h < 40
 expect decoder-step-block-0 h = 68
-expect decoder-add-step y = 528
+expect decoder-add-step y = 526
 expect decoder-output-strip w < 700
 
 # Open, the whole output shows under the step, still inside the pane.
@@ -99,11 +104,11 @@ tick 100
 settle
 expect decoder-step-full-0 w < 1262
 expect decoder-step-full-0 h < 200
-expect decoder-add-step y > 528
+expect decoder-add-step y > 532
 press decoder-step-expand-0
 tick 100
 settle
-expect decoder-add-step y = 528
+expect decoder-add-step y = 526
 
 # The JWT Workbench: a token decodes into editable header and claims, and its signature verifies
 # with the right secret and not the wrong one.

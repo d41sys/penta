@@ -532,29 +532,26 @@ fn rule_form(app: &App, cx: &Cx, fm: ff::Form) -> El<App> {
     ));
 
     let editing = f.editing.is_some();
-    let mut buttons = vec![
-        ui::button(
-            cx,
-            "intercept-rule-submit",
-            if editing { "Save rule" } else { "Add rule" },
-            Kind::Primary,
-        )
-        .icon(if editing {
-            Builtin::Check
-        } else {
-            Builtin::Plus
-        })
-        .disabled(f.saving.is_some())
-        .on_press(|s: &mut App, _| submit(s))
-        .build(cx),
-    ];
+    let saving = f.saving.is_some();
+    let mut buttons = ui::button_row("intercept-rule-actions").button(
+        "intercept-rule-submit",
+        if editing { "Save rule" } else { "Add rule" },
+        Kind::Primary,
+        move |b| {
+            b.icon(if editing {
+                Builtin::Check
+            } else {
+                Builtin::Plus
+            })
+            .disabled(saving)
+            .on_press(|s: &mut App, _| submit(s))
+        },
+    );
     if editing {
-        buttons.push(
-            ui::button(cx, "intercept-rule-cancel", "Cancel", Kind::Quiet)
-                .icon(Builtin::Close)
+        buttons = buttons.button("intercept-rule-cancel", "Cancel", Kind::Quiet, |b| {
+            b.icon(Builtin::Close)
                 .on_press(|s: &mut App, _| reset_form(s))
-                .build(cx),
-        );
+        });
     }
     if !app
         .intercept
@@ -562,15 +559,19 @@ fn rule_form(app: &App, cx: &Cx, fm: ff::Form) -> El<App> {
         .iter()
         .any(|r| r.id == STATIC_FILES_RULE_ID)
     {
-        buttons.push(
-            ui::button(cx, "intercept-rule-static", "Restore static-files rule", Kind::Quiet)
-                .icon(Builtin::Plus)
-                .on_press(|s: &mut App, _| {
+        buttons = buttons.button(
+            "intercept-rule-static",
+            "Restore static-files rule",
+            Kind::Quiet,
+            |b| {
+                b.icon(Builtin::Plus).on_press(|s: &mut App, _| {
                     let next = with_static_files_rule(&s.intercept.rules);
                     save(s, next, nothing);
                 })
-                .build(cx)
-                .tooltip("Put the default rule that passes images, fonts, scripts, styles and media back on top"),
+            },
+        )
+        .tooltip(
+            "Put the default rule that passes images, fonts, scripts, styles and media back on top",
         );
     }
     col()
@@ -582,7 +583,7 @@ fn rule_form(app: &App, cx: &Cx, fm: ff::Form) -> El<App> {
                 .key("intercept-rule-form-title"),
         )
         .children(lines)
-        .child(ui::controls(cx, buttons))
+        .child(buttons.build(cx))
 }
 
 /// One rule: its switch, what it does and matches, then move, edit and delete.

@@ -398,7 +398,10 @@ pub const OWASP_TOP10_UNMAPPED_CWES: &[u32] = &[
     // CWE too late for the 2021 lists).
     1059, 1385, 1336, //
     // Protection mechanism failure (missing security headers).
-    693,
+    693, //
+    // Certificate expiry and revocation checks: children of CWE-295, which OWASP lists under
+    // A07, but not themselves in any 2021 list.
+    298, 299,
 ];
 
 /// The OWASP Top 10 (2021) category of `cwe`, from OWASP's published CWE lists

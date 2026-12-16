@@ -50,6 +50,7 @@ pub mod show;
 pub mod socks5;
 pub mod suite;
 pub mod templates;
+pub mod tls_assess;
 pub mod tls_profile;
 pub mod traffic_schema;
 mod upstream_tls;
@@ -144,8 +145,10 @@ pub use crypto_audit::{
     MAX_SOURCE_AUDIT_BYTES, MAX_TIMING_SAMPLES, MIN_HMAC_SHA256_KEY_BYTES,
     MIN_TIMING_SAMPLES_PER_CLASS, NonceSample, OAuthFlowSample, TimingAnalysisReport,
     WELCH_SIGNIFICANCE_THRESHOLD, analyze_timing_side_channel, audit_key_zeroization_source,
-    audit_oauth_oidc_flow, audit_saml_assertion, detect_nonce_iv_reuse, run_crypto_test_vectors,
+    audit_oauth_oidc_flow, audit_saml_assertion, detect_nonce_iv_reuse, observe_exchange_crypto,
+    run_crypto_test_vectors,
 };
+pub use crypto_audit::{MAX_OBSERVED_BODY_BYTES, TrafficCryptoKind, TrafficCryptoObservation};
 pub use decoder::{
     DecoderBytes, DecoderPipelineResult, DecoderStep, DecoderStepOutput, JwtAuditFinding,
     JwtInspectionResult, SmartDecodeResult, inspect_jwt, run_decoder_pipeline, smart_decode,
@@ -237,6 +240,12 @@ pub use suite::{
 pub use templates::{
     AuditTemplate, TemplateEvalResult, TemplateMatcher, evaluate_yaml_template,
     parse_yaml_template, sample_audit_template_yaml,
+};
+pub use tls_assess::{
+    CertFacts, GRADING_RULES, GradeStep, GroupResult, Negotiated, NotTested, Probe, ProtocolResult,
+    SuiteResult, TlsAssessError, TlsAssessLimits, TlsAssessment, TlsFinding, TlsGrade, Trust,
+    assess_tls, assess_tls_with, cert_facts, name_matches, standard_not_tested, target_key,
+    weak_signature,
 };
 pub use tls_profile::{
     BrowserTlsProfile, MAX_CLIENT_HELLO_BYTES, ParsedClientHello, PinnedTlsConnection,

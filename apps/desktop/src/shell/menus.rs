@@ -5,9 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-use weft::kit::{
-    Avatar, ContextMenuModel, Dialog, Dropdown, DropdownModel, OptionHeading, OptionRow, Tone,
-};
+use weft::kit::{Avatar, ContextMenuModel, Dialog, DropdownModel, OptionHeading, OptionRow, Tone};
 use weft::{Act, Align, Builtin, Cx, El, Role, col, icon, row};
 
 use super::{icons, palette, workspace::WorkspaceKind};
@@ -314,12 +312,18 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
         .max_h((h - AVATAR_KEEP).max(200.0))
         .fade_scroll_y(cx, "shell-avatar-menu", ui::Surface::Raised)
         .child(rows);
-    Dropdown::custom("shell-avatar", format!("Account: {}", me.name), trigger)
-        .rows(rows)
-        .bind(&app.shell.chrome.avatar, |s: &mut App| {
-            &mut s.shell.chrome.avatar
-        })
-        .build(cx)
+    ui::dropdown(
+        cx,
+        "shell-avatar",
+        format!("Account: {}", me.name),
+        trigger,
+        app.shell.chrome.avatar.is_open(),
+    )
+    .rows(rows)
+    .bind(&app.shell.chrome.avatar, |s: &mut App| {
+        &mut s.shell.chrome.avatar
+    })
+    .build(cx)
 }
 
 /// The workspace button: its icon and the workspace's name. It opens the palette on its

@@ -24,6 +24,15 @@ pub(super) struct TerminalPrefs {
     pub shell: String,
     /// Rows of scrollback a new terminal keeps.
     pub scrollback: usize,
+    /// Penta draws the prompt's context (directory, branch, last status) above the prompt.
+    #[serde(default = "yes")]
+    pub native_prompt: bool,
+    /// Selecting text in a terminal copies it.
+    pub copy_on_select: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for TerminalPrefs {
@@ -31,6 +40,8 @@ impl Default for TerminalPrefs {
         TerminalPrefs {
             shell: String::new(),
             scrollback: crate::panes::terminal::SCROLLBACK_ROWS,
+            native_prompt: true,
+            copy_on_select: false,
         }
     }
 }

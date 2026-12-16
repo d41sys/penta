@@ -5,12 +5,16 @@
 use std::rc::Rc;
 
 use weft::kit::{
-    Button, ButtonSize, ButtonVariant, Dropdown, IconButton, InputSize, Kbd, KbdVariant,
-    MenuOption, Segment, SegmentTrack, Select as KitSelect, Tag, TagSize, TextInput, Toggle, Tone,
+    Button, ButtonSize, ButtonVariant, IconButton, InputSize, Kbd, KbdVariant, MenuOption,
+    OptionRow, Segment, SegmentTrack, Select as KitSelect, Tag, TagSize, TextInput, Toggle, Tone,
 };
-use weft::{Act, Align, Cx, El, Icon, Justify, KeyEvent, Role, Theme, col, icon, row};
+use weft::{
+    Act, Align, Builtin, Cross, Cx, El, Icon, Justify, KeyEvent, Placement, Role, Side, Theme, col,
+    icon, overlay, row,
+};
 
 use super::Size;
+use super::scroll::FadeScroll;
 use super::text;
 use super::tokens::{Tokens, color};
 use crate::App;
@@ -148,6 +152,33 @@ pub fn pill_close_button(
         .child(icon(glyph).size(icon_sz).color(t.colors.text_muted).el())
 }
 
+/// The wrap-lines glyph: a line, a line that turns back on itself, and a short one.
+fn wrap_icon() -> Icon {
+    static ICON: std::sync::LazyLock<Icon> = std::sync::LazyLock::new(|| {
+        Icon::from_svg(
+            "penta-wrap-lines",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><g fill=\"none\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"1.5\"><path d=\"M3 6H21\"/><path d=\"M3 12H16.5C18.43 12 20 13.57 20 15.5C20 17.43 18.43 19 16.5 19H12\"/><path d=\"M14.5 16.5L12 19L14.5 21.5\"/><path d=\"M3 18H8\"/></g></svg>",
+        )
+        .unwrap_or_else(|_| Builtin::AlignLeft.icon())
+    });
+    ICON.clone()
+}
+
+/// The one Wrap toggle: an icon button named and tooltipped "Wrap lines", pressed while `on`,
+/// asking `set` for the other state when pressed. A reader of long lines has this and no other
+/// Wrap control.
+pub fn wrap_toggle(
+    cx: &Cx,
+    key: &str,
+    on: bool,
+    set: impl Fn(&mut App, &mut Act, bool) + 'static,
+) -> El<App> {
+    icon_button(cx, key, "Wrap lines", wrap_icon())
+        .selected(on)
+        .on_press(move |s: &mut App, a| set(s, a, !on))
+        .build(cx)
+}
+
 /// A filter chip that is on or off, as high as the controls beside it. Chain
 /// `.on_change(..)`, then `.build(cx)`.
 pub fn chip_toggle(cx: &Cx, key: &str, label: &str, on: bool) -> Toggle<App> {
@@ -160,7 +191,7 @@ pub fn chip_toggle(cx: &Cx, key: &str, label: &str, on: bool) -> Toggle<App> {
 /// Label it with [`super::form`] (`row`, `field`) rather than `TextInput::prefix`, which
 /// shrinks the inner input below `control_h` and uses an off-scale 11.5 px prefix label.
 pub fn field(cx: &Cx, key: &str, label: &str, value: impl Into<String>) -> TextInput<App> {
-    TextInput::new(key, label, text::sanitize_display(value)).size(input_size(cx.theme()))
+    TextInput::new(key, label, text::strip_bom(value)).size(input_size(cx.theme()))
 }
 
 /// A state or a count beside other words, 20 px.
@@ -252,27 +283,31 @@ impl Select {
     pub fn build(self, cx: &Cx) -> El<App> {
         let t = cx.theme();
         let tk = Tokens::of(t);
-        let mut kit = KitSelect::new(self.key.as_str(), self.label.as_str())
-            .selected(self.selected)
-            .open(self.open);
+        // The kit's select draws the trigger only: its own list is not capped to the window or
+        // scrolled, so the list is built here ([`options_list`]).
+        let mut kit =
+            KitSelect::new(self.key.as_str(), self.label.as_str()).selected(self.selected);
         for o in &self.options {
             kit = kit.option(o.as_str());
         }
-        let on_open = self.on_open.clone();
-        kit = kit.on_open(move |s: &mut App, open| {
-            if let Some(f) = &on_open {
-                f(s, open);
+        let open = self.open;
+        super::popover::settle_open(cx, &self.key, open);
+        let on_open = self.on_open;
+        let opens = on_open.clone();
+        kit = kit.on_open(move |s: &mut App, want| {
+            if let Some(f) = &opens {
+                f(s, want);
             }
         });
-        let close = self.on_open;
-        let choose = self.on_choose;
-        kit = kit.on_choose(move |s: &mut App, i| {
-            if let Some(f) = &close {
-                f(s, false);
-            }
-            if let Some(f) = &choose {
-                f(s, i);
-            }
+        let list = open.then(|| {
+            options_list(
+                cx,
+                &self.key,
+                &self.options,
+                self.selected,
+                on_open,
+                self.on_choose,
+            )
         });
         // An invisible column of every option sets the width: as wide as the longest.
         let mut sizer = col()
@@ -294,9 +329,96 @@ impl Select {
             // `max_w` is given at the 13 px scale; a larger UI font size widens it with the words.
             .max_w(self.max_w * (t.text.sm.size / super::tokens::BODY_SIZE).max(1.0))
             .align(Align::Stretch)
-            .child(kit.build(cx).h(tk.control_h).min_w(0.0))
+            .child(kit.build(cx).expanded(open).h(tk.control_h).min_w(0.0))
+            .children(list)
             .child(sizer)
     }
+}
+
+/// A select's open list: an overlay against the trigger `key`, as wide as it, on the side with
+/// the room (Weft flips it and caps it to the room that side leaves), whose rows scroll inside
+/// it. The chosen row has the focus when it opens, the arrow keys move the focus (a focus
+/// is scrolled into view), and a press outside or Escape closes it.
+fn options_list(
+    cx: &Cx,
+    key: &str,
+    options: &[String],
+    selected: Option<usize>,
+    on_open: Option<Open>,
+    on_choose: Option<Choose>,
+) -> El<App> {
+    let t = cx.theme();
+    let list_key = format!("{key}:list");
+    let dismiss = on_open.clone();
+    let mut rows = col()
+        .w_full()
+        .shrink(1.0)
+        .min_h(0.0)
+        .pad(super::space::XS)
+        .role(Role::ListBox)
+        .label(key)
+        .arrow_nav(weft::Nav::Vertical)
+        .fade_scroll_y(cx, &format!("{list_key}-scroll"), super::Surface::Raised);
+    for (i, label) in options.iter().enumerate() {
+        let chosen = selected == Some(i);
+        let row_key = format!("{list_key}:{i}");
+        let (hover_key, choose, close) = (row_key.clone(), on_choose.clone(), on_open.clone());
+        rows = rows.child(
+            OptionRow::new(row_key, label.as_str())
+                .selected(chosen)
+                .check(chosen)
+                .lead_slot(true)
+                .in_menu(true)
+                .highlighted(chosen)
+                .focusable(true)
+                .on_hover(move |_, a, over| {
+                    // The arrow keys go on from the row the pointer is on.
+                    if over {
+                        a.focus(hover_key.as_str());
+                    }
+                    a.view_unchanged();
+                })
+                .on_press(move |s: &mut App, _| {
+                    if let Some(f) = &close {
+                        f(s, false);
+                    }
+                    if let Some(f) = &choose {
+                        f(s, i);
+                    }
+                })
+                .build(cx),
+        );
+    }
+    let mut list = overlay()
+        .key(list_key.as_str())
+        .anchor(key)
+        .placement(
+            Placement::default()
+                .side(Side::Bottom)
+                .cross(Cross::Start)
+                .gap(4.0),
+        )
+        .match_anchor_width()
+        .hover_group()
+        .on_dismiss(move |s: &mut App| {
+            if let Some(f) = &dismiss {
+                f(s, false);
+            }
+        });
+    if let Some(i) = selected {
+        list = list.initial_focus(format!("{list_key}:{i}"));
+    }
+    // The overlay lays out as a row whose width is the anchor's at least: the column inside it
+    // grows to take it and, short of height, gives way (as `popover_panel`'s does) so its rows
+    // scroll.
+    super::popover::floating(t, list).child(
+        col()
+            .grow(1.0)
+            .shrink(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(rows),
+    )
 }
 
 /// Segments that hug their words; in a compact pane it may fold into a select.
@@ -377,9 +499,8 @@ impl Segmented {
                         })
                 })
                 .collect();
-            return Dropdown::custom(self.key.as_str(), self.label.as_str(), trigger)
+            return super::popover::dropdown(cx, &self.key, self.label.as_str(), trigger, open)
                 .items(items)
-                .open(open)
                 .on_open(move |s, o| on_open(s, o))
                 .build(cx);
         }
@@ -445,6 +566,106 @@ impl Segmented {
     }
 }
 
+/// The accessible name of a [`ButtonRow`]: a screen reader says it when it enters the group.
+pub const BUTTON_GROUP: &str = "Actions";
+
+/// A button of a [`ButtonRow`]: its kind, key, words, what else to chain on it, its tooltip.
+type Item = (
+    Kind,
+    String,
+    String,
+    Box<dyn FnOnce(Button<App>) -> Button<App>>,
+    Option<String>,
+);
+
+/// A group of text buttons side by side: at most one is [`Kind::Primary`] and it always comes
+/// last (rightmost); the others keep the order they were added in. A destructive one is
+/// [`Kind::Danger`] and counts as the primary when there is no other; the rest [`Kind::Quiet`] or [`Kind::Ghost`]. Built by [`button_row`].
+pub struct ButtonRow {
+    key: String,
+    items: Vec<Item>,
+    end: bool,
+}
+
+/// A [`ButtonRow`] keyed `key`.
+pub fn button_row(key: &str) -> ButtonRow {
+    ButtonRow {
+        key: key.to_string(),
+        items: Vec::new(),
+        end: false,
+    }
+}
+
+impl ButtonRow {
+    /// A button keyed `key` and worded `label`; `more` chains `.on_press(..)`, `.icon(..)`,
+    /// `.disabled(..)` on it.
+    pub fn button(
+        mut self,
+        key: &str,
+        label: &str,
+        kind: Kind,
+        more: impl FnOnce(Button<App>) -> Button<App> + 'static,
+    ) -> Self {
+        self.items.push((
+            kind,
+            key.to_string(),
+            label.to_string(),
+            Box::new(more),
+            None,
+        ));
+        self
+    }
+
+    /// The tooltip of the button added last.
+    pub fn tooltip(mut self, words: impl Into<String>) -> Self {
+        if let Some(item) = self.items.last_mut() {
+            item.4 = Some(words.into());
+        }
+        self
+    }
+
+    /// The row's buttons against the end of its line (a footer, a run bar), not the start.
+    pub fn at_end(mut self) -> Self {
+        self.end = true;
+        self
+    }
+
+    /// The row, keyed `<key>`. A group of two or more with no primary, or with two, is a mistake in the caller and panics in debug.
+    pub fn build(mut self, cx: &Cx) -> El<App> {
+        // A destructive action is the row's primary when it has no other.
+        let count = |k: Kind| self.items.iter().filter(|i| i.0 == k).count();
+        let (primaries, dangers) = (count(Kind::Primary), count(Kind::Danger));
+        debug_assert!(
+            self.items.len() < 2 || primaries == 1 || (primaries == 0 && dangers == 1),
+            "{}: a group of {} buttons has one primary, not {primaries}",
+            self.key,
+            self.items.len()
+        );
+        self.items.sort_by_key(|i| i.0 == Kind::Primary);
+        let items =
+            std::mem::take(&mut self.items)
+                .into_iter()
+                .map(|(kind, key, label, more, tip)| {
+                    let b = more(button(cx, &key, &label, kind)).build(cx);
+                    match tip {
+                        Some(tip) => b.tooltip(tip),
+                        None => b,
+                    }
+                });
+        let row = row()
+            .key(self.key)
+            .role(Role::Group)
+            .label(BUTTON_GROUP)
+            .gap(Tokens::of(cx.theme()).gap)
+            .align(Align::Center);
+        if self.end {
+            row.w_full().child(weft::el().grow(1.0)).children(items)
+        } else {
+            row.children(items)
+        }
+    }
+}
+
 /// A row of controls left to right at the gap, centred on one line.
 pub fn controls(cx: &Cx, items: impl IntoIterator<Item = El<App>>) -> El<App> {
     row()
@@ -507,5 +728,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    thread_local! {
+        static WRAP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn wrap_view(_: &App, cx: &Cx) -> El<App> {
+        col().child(wrap_toggle(cx, "t-wrap", WRAP.get(), |_, _, _| {}))
+    }
+
+    #[test]
+    fn the_wrap_toggle_is_an_icon_named_wrap_lines_that_reads_pressed_while_on() {
+        use crate::ui::Parts;
+        use crate::ui::testing::{node, window};
+        let mut seen = Vec::new();
+        for on in [false, true] {
+            WRAP.set(on);
+            let (_dir, mut rt) = window(wrap_view, (300.0, 100.0), true, Parts::Lines);
+            let n = node(&mut rt, "t-wrap").expect("the toggle");
+            assert_eq!(n["label"], "Wrap lines");
+            assert_eq!(n["tooltip"], "Wrap lines");
+            assert!(n.get("text").is_none(), "icon only: {n}");
+            seen.push(n);
+        }
+        assert_ne!(seen[0], seen[1], "pressed is told");
+    }
+
+    fn row_view(_: &App, cx: &Cx) -> El<App> {
+        col().w_full().child(
+            button_row("acts")
+                .button("act-delete", "Reset", Kind::Quiet, |b| b)
+                .tooltip("Back to the saved values")
+                .button("act-save", "Save", Kind::Primary, |b| b)
+                .button("act-cancel", "Cancel", Kind::Ghost, |b| b)
+                .at_end()
+                .build(cx),
+        )
+    }
+
+    #[test]
+    fn a_button_row_puts_its_one_primary_last_at_the_end_of_the_line() {
+        use crate::ui::Parts;
+        use crate::ui::testing::window;
+        let (_dir, mut rt) = window(row_view, (500.0, 100.0), true, Parts::Lines);
+        let at = |rt: &mut Runtime<App>, k: &str| rt.rect_of(k).expect(k);
+        let (del, save, cancel) = (
+            at(&mut rt, "act-delete"),
+            at(&mut rt, "act-save"),
+            at(&mut rt, "act-cancel"),
+        );
+        assert!(
+            del.x < cancel.x && cancel.x < save.x,
+            "{del:?} {cancel:?} {save:?}"
+        );
+        let row = at(&mut rt, "acts");
+        assert!(
+            (save.x + save.w - (row.x + row.w)).abs() < 0.01,
+            "at the end"
+        );
+        let reset = crate::ui::testing::node(&mut rt, "act-delete").expect("the button");
+        assert_eq!(reset["tooltip"], "Back to the saved values");
     }
 }

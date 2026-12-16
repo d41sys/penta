@@ -1,18 +1,16 @@
-//! The parts every agent chat is made of (Autonomous, ACP, Mentor, Side question): a centred
+//! The parts every agent transcript is made of (the chat and the side question): a centred
 //! message column, the operator's turns as quiet bubbles on the right, the agent's as
-//! Markdown across the column, tool calls folded into one-line rows, and the composer
-//! pinned under it all.
+//! Markdown across the column, and tool calls folded into one-line rows.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
 use weft::kit::Tone;
 use weft::md::Markdown;
 use weft::{Align, Builtin, Cx, El, Justify, Role, col, el, icon, row, wrap_row};
 
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind, Tokens, color, space, text};
+use crate::ui::{self, FadeScroll, Kind, Parts, Tokens, color, space, text};
 
 thread_local! {
     /// The widest the message column gets, set for each view pass by [`set_column`].
@@ -26,11 +24,9 @@ pub fn set_column(px: f32) {
     COLUMN_MAX.with(|c| c.set(px));
 }
 
-fn column_max() -> f32 {
+pub fn column_max() -> f32 {
     COLUMN_MAX.with(Cell::get)
 }
-/// The most lines the composer grows to before it scrolls.
-const COMPOSER_MAX_ROWS: u32 = 8;
 /// The tallest a tool call's input or output gets before it scrolls.
 const TOOL_DETAIL_MAX_H: f32 = 240.0;
 
@@ -104,19 +100,19 @@ pub fn empty_chat(
     key: &str,
     width: f32,
     line: &str,
-    prompts: &[&'static str],
+    prompts: &[impl AsRef<str>],
     fill: fn(&mut App, String),
 ) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let mut list = col().key(format!("{key}-prompts")).w_full().gap(space::SM);
     for (i, prompt) in prompts.iter().enumerate() {
-        let words = *prompt;
+        let words: String = prompt.as_ref().to_string();
         list = list.child(
             row()
                 .key(format!("{key}-prompt-{i}"))
                 .role(Role::ListItem)
-                .label(words)
+                .label(words.clone())
                 .focusable()
                 .focus_ring(t.colors.focus_ring)
                 .w_full()
@@ -126,7 +122,10 @@ pub fn empty_chat(
                 .align(Align::Center)
                 .radius(tk.radius.control)
                 .hover_fill(color::hover(t))
-                .on_press(move |app: &mut App| fill(app, words.to_string()))
+                .on_press({
+                    let words = words.clone();
+                    move |app: &mut App| fill(app, words.clone())
+                })
                 .child(
                     icon(Builtin::ArrowUpRight)
                         .size(tk.icon)
@@ -150,7 +149,8 @@ pub fn empty_chat(
         .child(list)
 }
 
-/// An operator turn: a quiet bubble on the right, with `meta` (a goal, skills) under it.
+/// An operator turn: a quiet bubble on the right, with `meta` (a goal, what went with it)
+/// under it, and a Copy.
 pub fn user_turn(cx: &Cx, key: &str, width: f32, words: &str, meta: Vec<String>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -176,7 +176,12 @@ pub fn user_turn(cx: &Cx, key: &str, width: f32, words: &str, meta: Vec<String>)
         }
         bubble_col = bubble_col.child(chips);
     }
-    bubble_col
+    bubble_col.child(copy_message(
+        cx,
+        &format!("{key}-copy"),
+        words,
+        "Copy message",
+    ))
 }
 
 /// An agent turn: its Markdown across the column (code in wells with Copy), and a Copy for
@@ -191,16 +196,20 @@ pub fn assistant_turn(cx: &Cx, md: &MdCache, key: &str, source: &str) -> El<App>
 
 /// A Copy under a finished reply.
 pub fn copy_reply(cx: &Cx, key: &str, words: &str) -> El<App> {
+    row()
+        .w_full()
+        .child(copy_message(cx, key, words, "Copy reply"))
+}
+
+fn copy_message(cx: &Cx, key: &str, words: &str, tip: &'static str) -> El<App> {
     let words = words.to_string();
-    row().w_full().child(
-        ui::icon_button(cx, key, "Copy reply", Builtin::Copy)
-            .on_press(move |app: &mut App, act| {
-                act.copy(words.clone());
-                app.toast(Tone::Success, "Copied reply.");
-            })
-            .build(cx)
-            .tooltip("Copy reply"),
-    )
+    ui::icon_button(cx, key, tip, Builtin::Copy)
+        .on_press(move |app: &mut App, act| {
+            act.copy(words.clone());
+            app.toast(Tone::Success, "Copied.");
+        })
+        .build(cx)
+        .tooltip(tip)
 }
 
 /// A quiet line of progress: "Working…", "Waiting for your approval".
@@ -224,11 +233,9 @@ pub fn status_line(cx: &Cx, key: &str, words: &str) -> El<App> {
 /// A note in the transcript that is not a message (a cancelled turn, the proxy is off).
 pub fn notice(cx: &Cx, key: &str, words: &str) -> El<App> {
     let t = cx.theme();
-    el().key(key).w_full().child(
-        text::caption(t, words.to_string())
-            .min_w(0.0)
-            .align_self(Align::Start),
-    )
+    el().key(key)
+        .w_full()
+        .child(text::body(t, words.to_string()).color(t.colors.text_muted))
 }
 
 /// What went wrong with a turn, and Retry when it can be run again.
@@ -238,7 +245,24 @@ pub fn error_turn(cx: &Cx, key: &str, words: &str, retry: Option<El<App>>) -> El
         .key(key)
         .w_full()
         .gap(space::SM)
-        .child(weft::kit::Banner::callout(format!("{key}-banner"), Tone::Danger, words).build(cx))
+        .child(if tk.parts == Parts::Lines {
+            // Lines: an icon and words in a row, not a box.
+            let t = cx.theme();
+            row()
+                .key(format!("{key}-banner"))
+                .w_full()
+                .gap(space::SM)
+                .child(
+                    icon(Builtin::CircleAlert)
+                        .size(tk.icon)
+                        .color(t.colors.danger)
+                        .el()
+                        .shrink(0.0),
+                )
+                .child(text::body(t, words.to_string()).color(t.colors.text_muted))
+        } else {
+            weft::kit::Banner::callout(format!("{key}-banner"), Tone::Danger, words).build(cx)
+        })
         .children(retry.map(|r| row().gap(tk.gap).child(r)))
 }
 
@@ -257,6 +281,8 @@ pub struct ToolRow<'a> {
     pub name: &'a str,
     pub target: String,
     pub status: &'a str,
+    /// What it came to, in a few words; empty while it has no result.
+    pub summary: String,
     pub tone: Tone,
     pub details: Vec<(&'static str, String)>,
 }
@@ -308,6 +334,13 @@ pub fn tool_row(app: &App, cx: &Cx, r: ToolRow<'_>) -> El<App> {
                 .shrink(1.0),
         )
         .child(el().grow(1.0))
+        .children((!r.summary.is_empty()).then(|| {
+            text::caption(t, r.summary.clone())
+                .max_lines(1)
+                .tooltip(r.summary.clone())
+                .min_w(0.0)
+                .shrink(2.0)
+        }))
         .child(
             text::caption(t, r.status.to_string())
                 .color(ink)
@@ -339,134 +372,4 @@ pub fn tool_row(app: &App, cx: &Cx, r: ToolRow<'_>) -> El<App> {
         }
     }
     block
-}
-
-/// The composer, pinned under the transcript in the same column: the message well that grows
-/// to a limit, then a row of quiet controls and the one action (Send, or Stop while a turn
-/// runs). `chips` (attached context) sit over the well.
-pub struct Composer {
-    pub key: &'static str,
-    pub label: &'static str,
-    pub value: String,
-    pub placeholder: &'static str,
-    pub on_change: fn(&mut App, String),
-    pub on_send: fn(&mut App),
-    pub controls: Vec<El<App>>,
-    pub action: El<App>,
-    pub chips: Option<El<App>>,
-}
-
-pub fn composer(cx: &Cx, width: f32, c: Composer) -> El<App> {
-    let tk = Tokens::of(cx.theme());
-    let on_change = c.on_change;
-    let on_send = c.on_send;
-    let area = ui::text_area(c.key, c.label, c.value)
-        .placeholder(c.placeholder)
-        .min_height(2.0 * tk.control_h)
-        .on_change(move |app: &mut App, _, v| on_change(app, v))
-        .on_submit(move |app: &mut App, _| on_send(app))
-        .build(cx)
-        .submit_on_enter(true)
-        .max_rows(COMPOSER_MAX_ROWS);
-    col()
-        .key(format!("{}-composer", c.key))
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(side_pad(cx, width), tk.block)
-        .gap(space::SM)
-        .children(c.chips)
-        .child(area)
-        .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .children(c.controls)
-                .child(el().grow(1.0))
-                .child(c.action),
-        )
-}
-
-/// Send, the one accent action of a chat.
-pub fn send_button(cx: &Cx, key: &str, enabled: bool, send: fn(&mut App)) -> El<App> {
-    ui::button(cx, key, "Send", Kind::Primary)
-        .icon(Builtin::ArrowUp)
-        .disabled(!enabled)
-        .on_press(move |app: &mut App, _| send(app))
-        .build(cx)
-}
-
-/// Stop, in Send's place while a turn runs.
-pub fn stop_button(cx: &Cx, key: &str, stop: impl Fn(&mut App) + 'static) -> El<App> {
-    ui::button(cx, key, "Stop", Kind::Quiet)
-        .icon(Builtin::Stop)
-        .on_press(move |app: &mut App, _| stop(app))
-        .build(cx)
-}
-
-/// A side list of chats beside the transcript (or over it in a compact pane).
-pub fn chat_list(cx: &Cx, key: &str, rows: Vec<El<App>>) -> El<App> {
-    let tk = Tokens::of(cx.theme());
-    col()
-        .key(key)
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .fade_scroll_y(cx, &format!("{key}-scroll"), ui::Surface::Island)
-        .pad_xy(0.0, space::SM)
-        .gap(space::XXS)
-        .children(rows)
-        .child(el().h(tk.block).shrink(0.0))
-}
-
-/// A chat in [`chat_list`]: its title over a caption, tinted when open, with `trailing`
-/// (Delete) at the end.
-pub fn chat_row(
-    cx: &Cx,
-    key: String,
-    title: &str,
-    caption: String,
-    chosen: bool,
-    choose: Rc<dyn Fn(&mut App)>,
-    trailing: El<App>,
-) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    row()
-        .key(key)
-        .role(Role::Option)
-        .label(title.to_string())
-        .selected(chosen)
-        .focusable()
-        .focus_ring(t.colors.focus_ring)
-        .w_full()
-        .min_h(tk.row_h)
-        .pad_xy(tk.inset, space::XS)
-        .gap(space::SM)
-        .align(Align::Center)
-        .fill(if chosen {
-            color::selection(t)
-        } else {
-            weft::Color::TRANSPARENT
-        })
-        .hover_fill(if chosen {
-            color::selection(t)
-        } else {
-            color::hover(t)
-        })
-        .on_press(move |app: &mut App| choose(app))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(space::XXS)
-                .child(
-                    text::body_strong(t, title.to_string())
-                        .max_lines(1)
-                        .tooltip(title.to_string())
-                        .min_w(0.0),
-                )
-                .child(text::caption(t, caption)),
-        )
-        .child(trailing)
 }

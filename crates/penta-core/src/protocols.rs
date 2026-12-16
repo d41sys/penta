@@ -10,6 +10,14 @@ use std::collections::{BTreeSet, HashSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod capture;
+pub mod fields;
+pub mod framing;
+pub mod fuzz;
+
+#[cfg(test)]
+mod flow_tests;
+
 /// Maximum accepted raw capture size (16 MiB).
 pub const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of packets, frames, or GATT entries dissected per capture.
@@ -76,6 +84,44 @@ pub struct ProtocolCaptureReport {
     pub protocols_seen: Vec<String>,
     pub findings: Vec<ProtocolFinding>,
     pub truncated: bool,
+}
+
+/// The bytes a pasted capture stands for: hex (spaces, colons, commas, `0x` prefixes and
+/// `#` or `//` comments allowed), else base64.
+pub fn text_to_bytes(text: &str) -> Result<Vec<u8>, ProtocolError> {
+    use base64::Engine as _;
+    let mut cleaned = String::new();
+    let mut hex_ok = true;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        for token in line.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':')) {
+            let t = token
+                .strip_prefix("0x")
+                .or_else(|| token.strip_prefix("0X"))
+                .unwrap_or(token);
+            hex_ok &= t.bytes().all(|b| b.is_ascii_hexdigit());
+            cleaned.push_str(t);
+        }
+    }
+    if cleaned.is_empty() {
+        return Err(ProtocolError::Malformed("the pasted text is empty".into()));
+    }
+    if hex_ok
+        && cleaned.len().is_multiple_of(2)
+        && let Some(bytes) = decode_hex_bytes(&cleaned)
+    {
+        return Ok(bytes);
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(text.split_whitespace().collect::<String>())
+        .map_err(|_| {
+            ProtocolError::Malformed(
+                "the text is neither hex (an even number of digits) nor base64".into(),
+            )
+        })
 }
 
 /// Dissect a raw protocol capture in the specified [`CaptureFormat`].

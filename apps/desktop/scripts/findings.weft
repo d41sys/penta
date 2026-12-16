@@ -1,0 +1,101 @@
+# The exploitation queue over the findings tests/scripts.rs `findings` seeds: a high candidate
+# (F-xss) and a medium candidate (F-idor), each with exchange #1 bound as evidence. Every move
+# is a real button; the row changes at once; closing the tab and opening it again shows the
+# stored state.
+size 1280 800
+a11y on
+settle
+key 4 cmd
+tick 300
+settle
+press findings-tabs:1
+tick 300
+settle
+expect findings-queue-row-F-xss w > 100
+expect findings-queue-row-F-idor w > 100
+expect findings-queue-state-F-xss text = Candidate
+expect findings-queue-state-F-idor text = Candidate
+
+# A candidate offers both ways out, and not Reopen.
+press findings-queue-row-F-xss
+tick 300
+settle
+expect findings-queue-move-exploited w > 20
+expect findings-queue-move-not-exploitable w > 20
+expect-missing findings-queue-move-reopen
+
+# Mark exploited: the row says so at once, and offers Reopen only.
+press findings-queue-move-exploited
+tick 300
+settle
+expect findings-queue-state-F-xss text = Exploited
+expect findings-queue-state-F-idor text = Candidate
+expect findings-queue-move-reopen w > 20
+expect-missing findings-queue-move-exploited
+expect-missing findings-queue-move-not-exploitable
+
+# Mark the other one not exploitable.
+press findings-queue-row-F-idor
+tick 300
+settle
+press findings-queue-move-not-exploitable
+tick 300
+settle
+expect findings-queue-state-F-idor text = Not exploitable
+expect findings-queue-move-reopen w > 20
+expect-missing findings-queue-move-exploited
+
+# The state filter keeps one state.
+press findings-queue-lane
+tick 100
+press findings-queue-lane:list:2
+tick 300
+settle
+expect findings-queue-row-F-xss w > 100
+expect-missing findings-queue-row-F-idor
+press findings-queue-lane
+tick 100
+press findings-queue-lane:list:0
+tick 300
+settle
+expect findings-queue-row-F-idor w > 100
+
+# Close the pane and open it again: the stored states come back.
+key w cmd
+tick 300
+settle
+key 4 cmd
+tick 300
+settle
+press findings-tabs:1
+tick 300
+settle
+expect findings-queue-state-F-xss text = Exploited
+expect findings-queue-state-F-idor text = Not exploitable
+
+# Reopen puts the chosen item back with the candidates.
+press findings-queue-row-F-idor
+tick 300
+settle
+press findings-queue-move-reopen
+tick 300
+settle
+expect findings-queue-state-F-idor text = Candidate
+expect findings-queue-move-exploited w > 20
+
+# Passive alerts: the table, the chosen alert over its exchange, and Promote, which turns the
+# alert into a finding at once.
+press findings-tabs:2
+tick 300
+settle
+expect findings-passive-row-1 w > 100
+expect findings-promote-1 w > 20
+press findings-passive-row-1
+tick 300
+settle
+expect findings-alert-promote w > 20
+press findings-promote-1
+tick 400
+settle
+expect-missing findings-promote-1
+expect-missing findings-alert-promote

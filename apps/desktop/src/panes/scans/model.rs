@@ -549,14 +549,6 @@ pub fn format_param_location(loc: ParamLocation) -> &'static str {
     }
 }
 
-pub fn format_time_ms(time_ms: i64) -> String {
-    let total_secs = (time_ms.max(0) / 1000) % 86_400;
-    let h = total_secs / 3600;
-    let m = (total_secs % 3600) / 60;
-    let s = total_secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
-}
-
 /// How far the work got: full only once it finished; a stopped or failed task keeps the share
 /// it reached.
 pub fn progress_fraction(task: &ScanTaskSummary) -> f64 {

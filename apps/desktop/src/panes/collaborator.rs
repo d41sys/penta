@@ -48,19 +48,6 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn format_time(ms: i64) -> String {
-    if ms <= 0 {
-        return "—".to_string();
-    }
-    let secs = ms.div_euclid(1000).rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60
-    )
-}
-
 // ---- Persisted models & DTOs --------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1674,29 +1661,29 @@ fn payload_part(app: &App, cx: &Cx) -> El<App> {
         .pad_xy(tk.inset, space::SM)
         .child(url.w(0.0).grow(1.0).min_w(0.0))
         .child(
-            ui::button(cx, "collaborator-copy", "Copy", Kind::Quiet)
-                .icon(Builtin::Copy)
-                .disabled(target.is_none())
-                .on_press(move |app: &mut App, act| {
-                    if let Some(url) = copy_url.clone() {
-                        copy_text(app, act, url, "payload URL");
+            ui::button_row("collaborator-payload-actions")
+                .button("collaborator-copy", "Copy", Kind::Quiet, {
+                    let none = target.is_none();
+                    move |b| {
+                        b.icon(Builtin::Copy)
+                            .disabled(none)
+                            .on_press(move |app: &mut App, act| {
+                                if let Some(url) = copy_url.clone() {
+                                    copy_text(app, act, url, "payload URL");
+                                }
+                            })
+                    }
+                })
+                .button("collaborator-gen-btn", "Generate payload", Kind::Primary, {
+                    let busy = s.busy;
+                    move |b| {
+                        b.icon(Builtin::Plus)
+                            .disabled(busy)
+                            .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
                     }
                 })
                 .build(cx)
                 .shrink(0.0),
-        )
-        .child(
-            ui::button(
-                cx,
-                "collaborator-gen-btn",
-                "Generate payload",
-                Kind::Primary,
-            )
-            .icon(Builtin::Plus)
-            .disabled(s.busy)
-            .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
-            .build(cx)
-            .shrink(0.0),
         );
     ui::part("collaborator-payload")
         .bar(strip)
@@ -2366,27 +2353,24 @@ fn confirm(
             .title("Open the listener to other machines?")
             .build(cx),
         )
-        .child(ui::controls(
-            cx,
-            [
-                ui::button(
-                    cx,
-                    &format!("collaborator-confirm-{which}-allow"),
-                    "Allow",
-                    Kind::Danger,
-                )
-                .on_press(move |app: &mut App, _| allow(app))
-                .build(cx),
-                ui::button(
-                    cx,
+        .child(
+            // Allow opens the listener to the network: it is the group's main action but
+            // stays the danger colour, never a primary, and comes last.
+            ui::button_row(&format!("collaborator-confirm-{which}-actions"))
+                .button(
                     &format!("collaborator-confirm-{which}-cancel"),
                     "Cancel",
                     Kind::Ghost,
+                    move |b| b.on_press(move |app: &mut App, _| cancel(app)),
                 )
-                .on_press(move |app: &mut App, _| cancel(app))
+                .button(
+                    &format!("collaborator-confirm-{which}-allow"),
+                    "Allow",
+                    Kind::Danger,
+                    move |b| b.on_press(move |app: &mut App, _| allow(app)),
+                )
                 .build(cx),
-            ],
-        ))
+        )
 }
 
 /// What the interaction asked for, in one line: the request, the lookup or the mail, with
@@ -2673,7 +2657,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
                 .cloned()
                 .unwrap_or_default();
             let cells = [
-                grid::mono(&ink, format_time(hit.record.timestamp_ms), ink.muted),
+                grid::mono(&ink, ui::clock_or(hit.record.timestamp_ms, "—"), ink.muted),
                 grid::words(&ink, Proto::of(hit).name(), ink.body),
                 grid::mono(
                     &ink,
@@ -2733,7 +2717,7 @@ fn interaction_detail(
             cx,
             "collaborator-d-time",
             "Time",
-            &format_time(hit.record.timestamp_ms),
+            &ui::clock_or(hit.record.timestamp_ms, "—"),
         ))
         .child(fact(
             cx,
@@ -2933,7 +2917,9 @@ fn payloads_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
             cells.push(grid::figure(&ink, item.hits.to_string()));
             cells.push(grid::figure(
                 &ink,
-                item.last_hit_ms.map(format_time).unwrap_or_default(),
+                item.last_hit_ms
+                    .map(|ms| ui::clock_or(ms, "—"))
+                    .unwrap_or_default(),
             ));
             table
                 .row(

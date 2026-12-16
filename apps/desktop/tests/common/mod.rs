@@ -158,6 +158,8 @@ pub fn seed(test: &str) -> PathBuf {
 pub fn app(folder: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_penta-weft"));
     cmd.env("PENTA_WEFT_WORKSPACE", folder);
+    // Which tools the Tools pane lists as installed: a fixed table, not this machine's PATH.
+    cmd.env("PENTA_TOOLS_ON_PATH", "httpx,nmap,lldb,sample,log");
     cmd
 }
 

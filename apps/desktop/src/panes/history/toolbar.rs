@@ -4,7 +4,7 @@
 //! acts on one exchange is in its message menu; Send to Repeater is also in the island's
 //! header.
 
-use weft::kit::{AlertDialog, MenuOption};
+use weft::kit::MenuOption;
 use weft::{
     Act, Align, Builtin, Cross, Cx, El, Placement, Side, Theme, col, overlay, row, wrap_row,
 };
@@ -107,11 +107,11 @@ fn search_field(app: &App, cx: &Cx, log: Log, w: f32, wide: bool) -> El<App> {
 fn count(app: &App, cx: &Cx, log: Log) -> (El<App>, f32) {
     let t = cx.theme();
     let total = log.of(app).total;
-    let words = if total == 1 {
-        "1 exchange".to_string()
-    } else {
-        format!("{total} exchanges")
-    };
+    let words = ui::count_label(
+        usize::try_from(total).unwrap_or(usize::MAX),
+        "exchange",
+        "exchanges",
+    );
     let w = ui::data_w(Tokens::of(t).text.label.size, &words);
     let el = ui::text::figure(t, words)
         .key(log.key("count"))
@@ -361,15 +361,15 @@ pub(super) fn httpql_block(app: &App, cx: &Cx, log: Log) -> El<App> {
                 .w(control_w(t, "Expression name", false)),
             )
             .child(
-                ui::button(cx, &log.key("httpql-save"), "Save", Kind::Quiet)
-                    .disabled(!can_save)
-                    .on_press(move |s: &mut App, _| a::save_expression(s, log))
-                    .build(cx),
-            )
-            .child(
-                ui::button(cx, &log.key("httpql-delete"), "Delete", Kind::Ghost)
-                    .disabled(!can_delete)
-                    .on_press(move |s: &mut App, _| a::delete_expression(s, log))
+                ui::button_row(&log.key("httpql-actions"))
+                    .button(&log.key("httpql-delete"), "Delete", Kind::Ghost, move |b| {
+                        b.disabled(!can_delete)
+                            .on_press(move |s: &mut App, _| a::delete_expression(s, log))
+                    })
+                    .button(&log.key("httpql-save"), "Save", Kind::Primary, move |b| {
+                        b.disabled(!can_save)
+                            .on_press(move |s: &mut App, _| a::save_expression(s, log))
+                    })
                     .build(cx),
             ),
     )
@@ -381,6 +381,8 @@ pub(super) fn preset_row(app: &App, cx: &Cx, log: Log) -> El<App> {
     let h = log.of(app);
     let presets_label = "Saved filters…";
     let name = h.preset_name.trim();
+    let can_delete = h.presets.iter().any(|p| p.name == name);
+    let nameless = name.is_empty();
     group(cx)
         .child(
             ui::select(&log.key("presets"), presets_label)
@@ -407,15 +409,15 @@ pub(super) fn preset_row(app: &App, cx: &Cx, log: Log) -> El<App> {
             .w(control_w(t, "Filter name", false)),
         )
         .child(
-            ui::button(cx, &log.key("preset-save"), "Save", Kind::Quiet)
-                .disabled(name.is_empty())
-                .on_press(move |s: &mut App, _| a::save_preset(s, log))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, &log.key("preset-delete"), "Delete", Kind::Ghost)
-                .disabled(!h.presets.iter().any(|p| p.name == name))
-                .on_press(move |s: &mut App, _| a::delete_preset(s, log))
+            ui::button_row(&log.key("preset-actions"))
+                .button(&log.key("preset-delete"), "Delete", Kind::Ghost, move |b| {
+                    b.disabled(!can_delete)
+                        .on_press(move |s: &mut App, _| a::delete_preset(s, log))
+                })
+                .button(&log.key("preset-save"), "Save", Kind::Primary, move |b| {
+                    b.disabled(nameless)
+                        .on_press(move |s: &mut App, _| a::save_preset(s, log))
+                })
                 .build(cx),
         )
 }
@@ -588,41 +590,39 @@ pub fn overlays(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
     if log.of(app).confirm_delete.len() > 1 {
         let n = log.of(app).confirm_delete.len();
         out.extend(
-            AlertDialog::new(
-                log.key("delete-confirm"),
-                format!("Delete {n} items?"),
-                format!(
-                    "This deletes {n} recorded exchanges from this workspace. It cannot be undone."
-                ),
-            )
-            .labels("Cancel", "Delete")
-            .destructive(true)
-            .on_cancel(move |s: &mut App, _| log.of_mut(s).confirm_delete.clear())
-            .on_confirm(move |s: &mut App, _| {
-                let ids = std::mem::take(&mut log.of_mut(s).confirm_delete);
-                a::delete(s, log, ids);
-            })
-            .build(cx),
+            ui::dialog(log.key("delete-confirm"), format!("Delete {n} items?"))
+                .field(ui::text::body(
+                    cx.theme(),
+                    format!(
+                        "This deletes {n} recorded exchanges from this workspace. It cannot be undone."
+                    ),
+                ))
+                .primary("Delete", move |s: &mut App, _| {
+                    let ids = std::mem::take(&mut log.of_mut(s).confirm_delete);
+                    a::delete(s, log, ids);
+                })
+                .danger(true)
+                .on_dismiss(move |s: &mut App, _| log.of_mut(s).confirm_delete.clear())
+                .build(cx),
         );
     }
     if log.of(app).confirm_purge_all {
         out.extend(
-            AlertDialog::new(
-                log.key("purge-confirm"),
-                "Purge all traffic?",
-                format!(
-                    "This deletes all {} recorded exchanges of this workspace. It cannot be undone.",
-                    log.of(app).total
-                ),
-            )
-            .labels("Cancel", "Purge All")
-            .destructive(true)
-            .on_cancel(move |s: &mut App, _| log.of_mut(s).confirm_purge_all = false)
-            .on_confirm(move |s: &mut App, _| {
-                log.of_mut(s).confirm_purge_all = false;
-                a::purge(s, log, None);
-            })
-            .build(cx),
+            ui::dialog(log.key("purge-confirm"), "Purge all traffic?")
+                .field(ui::text::body(
+                    cx.theme(),
+                    format!(
+                        "This deletes all {} recorded exchanges of this workspace. It cannot be undone.",
+                        log.of(app).total
+                    ),
+                ))
+                .primary("Purge All", move |s: &mut App, _| {
+                    log.of_mut(s).confirm_purge_all = false;
+                    a::purge(s, log, None);
+                })
+                .danger(true)
+                .on_dismiss(move |s: &mut App, _| log.of_mut(s).confirm_purge_all = false)
+                .build(cx),
         );
     }
     out

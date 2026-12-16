@@ -52,10 +52,11 @@ pub use pam::{
 pub use pki::{CertTemplate, IssuedCertBundle, IssuedCertRecord, PkiError, PrivatePkiCa};
 pub use privacy_lineage::{
     ConsentBasis, LinddunCategory, LinddunCategorySummary, MAX_LINEAGE_JSON_BYTES,
-    MAX_SURFACE_ITEMS, PiiCategory, PiiLineageFlow, PrivacyFinding, PrivacyLineageError,
+    MAX_SURFACE_ITEMS, PiiCategory, PiiLineageFlow, PiiMatch, PrivacyFinding, PrivacyLineageError,
     PrivacyLineageInput, PrivacyLineageReport, PrivacySeverity, PrivacySurfaceInput, SchemaColumn,
     SchemaKind, SchemaTable, TrafficDirection, analyze_privacy_lineage,
-    analyze_privacy_lineage_json, parse_privacy_lineage_input_json, sanitize_mermaid_label,
+    analyze_privacy_lineage_json, find_pii_matches, parse_privacy_lineage_input_json,
+    sanitize_mermaid_label,
 };
 pub use scanner::{
     FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner, iban_mod97_valid,

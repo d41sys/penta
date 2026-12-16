@@ -12,6 +12,7 @@ pub mod decoder;
 pub mod dynamic_re;
 pub mod editor;
 pub mod extensions;
+pub mod files;
 mod filter_form;
 pub mod findings;
 pub mod graph;
@@ -22,12 +23,14 @@ pub mod issues;
 pub mod logger;
 pub mod match_replace;
 pub mod message;
+pub mod note;
 pub mod notes;
 pub mod organizer;
 pub mod poc;
 pub mod policy_grc;
 pub mod privacy;
 pub mod protect;
+pub mod protocols;
 mod refresh;
 pub mod repeater;
 pub mod reverse;
@@ -85,6 +88,8 @@ pub enum Pane {
     Scope,
     Issues,
     Reverse,
+    File,
+    Note,
 }
 
 /// Tools that share one header: a pane of a group shows the group's title and its members as
@@ -134,7 +139,7 @@ impl Group {
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 35] = [
+    pub const ALL: [Pane; 37] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -170,6 +175,8 @@ impl Pane {
         Pane::Scope,
         Pane::Issues,
         Pane::Reverse,
+        Pane::File,
+        Pane::Note,
     ];
 
     /// Stable id: element keys (`shell-island-<id>`) and palette command ids.
@@ -210,6 +217,8 @@ impl Pane {
             Pane::Scope => "scope",
             Pane::Issues => "issues",
             Pane::Reverse => "reverse",
+            Pane::File => "file",
+            Pane::Note => "note",
         }
     }
 
@@ -236,10 +245,10 @@ impl Pane {
             Pane::Graph => "Attack Graph",
             Pane::Workflows => "Workflows & Suites",
             Pane::Protect => "Protect & Vault",
-            Pane::Agent => "Agent & Mentor",
+            Pane::Agent => "Agent",
             Pane::Tools => "Tools & Guides",
             Pane::Extensions => "Extensions",
-            Pane::Notes => "Notes & Files",
+            Pane::Notes => "Knowledge & playbooks",
             Pane::Terminal => "Terminal",
             Pane::CodeReview => "Code Review",
             Pane::Bench => "Bench & Eval",
@@ -250,6 +259,8 @@ impl Pane {
             Pane::Scope => "Scope",
             Pane::Issues => "Issues",
             Pane::Reverse => "Reverse Engineering",
+            Pane::File => "File",
+            Pane::Note => "Note",
         }
     }
 
@@ -291,6 +302,8 @@ impl Pane {
             Pane::Scope => icons::target(),
             Pane::Issues => Builtin::Bug.icon(),
             Pane::Reverse => Builtin::Cube.icon(),
+            Pane::File => Builtin::File.icon(),
+            Pane::Note => Builtin::PenLine.icon(),
         }
     }
 
@@ -388,7 +401,6 @@ pub fn subtabs(app: &App, pane: Pane) -> Vec<SubTab> {
         return tabs;
     }
     match pane {
-        Pane::Agent => agent::subtabs(app),
         Pane::Authz => authz::subtabs(app),
         Pane::Bench => bench::subtabs(app),
         Pane::BlueCrypto => blue_crypto::subtabs(app),
@@ -416,6 +428,8 @@ pub fn subtabs(app: &App, pane: Pane) -> Vec<SubTab> {
         Pane::Sessions => sessions::subtabs(app),
         Pane::Terminal => terminal::subtabs(app),
         Pane::Reverse => reverse::subtabs(app),
+        Pane::File => files::subtabs(app),
+        Pane::Note => note::subtabs(app),
         // Members of a group: the group's members are their header's tabs.
         Pane::History
         | Pane::Intercept
@@ -423,7 +437,8 @@ pub fn subtabs(app: &App, pane: Pane) -> Vec<SubTab> {
         | Pane::MatchReplace
         | Pane::SiteMap
         | Pane::Scope
-        | Pane::Issues => Vec::new(),
+        | Pane::Issues
+        | Pane::Agent => Vec::new(),
     }
 }
 
@@ -467,6 +482,8 @@ pub fn header_actions(app: &App, cx: &Cx, pane: Pane) -> Vec<El<App>> {
         Pane::Scope => scope::header_actions(app, cx),
         Pane::Issues => issues::header_actions(app, cx),
         Pane::Reverse => reverse::header_actions(app, cx),
+        Pane::File => files::header_actions(app, cx),
+        Pane::Note => note::header_actions(app, cx),
     }
 }
 
@@ -479,7 +496,6 @@ pub fn select_subtab(app: &mut App, act: &mut Act, pane: Pane, index: usize) {
         return;
     }
     match pane {
-        Pane::Agent => agent::select_section(app, index),
         Pane::Authz => authz::select_section(app, index),
         Pane::Bench => bench::select_section(app, index),
         Pane::BlueCrypto => blue_crypto::select_section(app, index),
@@ -507,13 +523,16 @@ pub fn select_subtab(app: &mut App, act: &mut Act, pane: Pane, index: usize) {
         Pane::Sessions => sessions::select_section(app, index),
         Pane::Terminal => terminal::select_section(app, index),
         Pane::Reverse => reverse::select_section(app, index),
+        Pane::File => files::select_section(app, index),
+        Pane::Note => note::select_section(app, index),
         Pane::History
         | Pane::Intercept
         | Pane::WebSockets
         | Pane::MatchReplace
         | Pane::SiteMap
         | Pane::Scope
-        | Pane::Issues => {}
+        | Pane::Issues
+        | Pane::Agent => {}
     }
 }
 
@@ -555,6 +574,8 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::Scope => scope::view(app, cx),
         Pane::Issues => issues::view(app, cx),
         Pane::Reverse => reverse::view(app, cx),
+        Pane::File => files::view(app, cx),
+        Pane::Note => note::view(app, cx),
     }
 }
 
@@ -596,6 +617,8 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::Scope => scope::opened(app, act),
         Pane::Issues => issues::opened(app, act),
         Pane::Reverse => reverse::opened(app, act),
+        Pane::File => files::opened(app, act),
+        Pane::Note => note::opened(app, act),
     }
 }
 
@@ -634,5 +657,9 @@ pub fn on_file_choice(app: &mut App, act: &mut Act, choice: &FileChoice) {
         protect::on_file_choice(app, act, choice);
     } else if choice.tag.starts_with("reverse-") {
         reverse::on_file_choice(app, act, choice);
+    } else if choice.tag.starts_with("protocols-") {
+        protocols::on_file_choice(app, act, choice);
+    } else if choice.tag.starts_with("grc-") {
+        policy_grc::on_file_choice(app, act, choice);
     }
 }

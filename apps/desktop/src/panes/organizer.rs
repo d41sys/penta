@@ -174,19 +174,6 @@ pub fn split_item_url(url: &str) -> (String, String) {
     }
 }
 
-fn format_time(ms: i64) -> String {
-    if ms <= 0 {
-        return "—".to_string();
-    }
-    let secs = ms.div_euclid(1000).rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60
-    )
-}
-
 fn format_len(len: Option<i64>) -> String {
     match len {
         None => "—".to_string(),
@@ -1868,13 +1855,7 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
     let ink = grid::Ink::of(t);
     let selected_id = o.selected_id;
 
-    let mut head = row()
-        .role(Role::Row)
-        .w_full()
-        .min_w(min_w)
-        .h(ink.row_h)
-        .fill(ui::color::island(t))
-        .align(Align::Center);
+    let mut head_cells = Vec::with_capacity(cols.len());
     for (d, &(ci, w)) in cols.iter().enumerate() {
         let c = &ORG_COLS[ci];
         let active = o.sort.column == c.sort;
@@ -1906,16 +1887,9 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
                     .shrink(0.0),
                 );
         }
-        head = head.child(cell);
+        head_cells.push(cell);
     }
-    head = head.child(
-        el().absolute()
-            .left(0.0)
-            .right(0.0)
-            .bottom(0.0)
-            .h(1.0)
-            .fill(ink.line),
-    );
+    let head = grid::head_row(&ink, min_w, head_cells);
 
     let count = sorted.len();
     let cols_body = Rc::clone(&cols);
@@ -1935,7 +1909,11 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
             let (host, path) = split_item_url(&item.url);
             let cells = cols_body.iter().enumerate().map(|(d, &(ci, w))| {
                 let inner = match ORG_COLS[ci].id {
-                    "time" => Some(grid::data(&ink, format_time(item.created_ms), ink.muted)),
+                    "time" => Some(grid::data(
+                        &ink,
+                        ui::clock_or(item.created_ms, "—"),
+                        ink.muted,
+                    )),
                     "tool" => Some(grid::data(&ink, item.tool.clone(), ink.body)),
                     "method" => Some(grid::data(
                         &ink,

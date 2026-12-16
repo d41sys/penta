@@ -1583,8 +1583,15 @@ fn open_workspace_vault(
         let key_path = layout.root.join(".penta-vault.key.enc");
         let sealer =
             EncryptedFileKeySealer::from_env(&key_path, env_var).map_err(|e| e.to_string())?;
-        SecretVault::load_or_create_with_sealer(&workspace_id, &sealer, store)
-            .map_err(|e| e.to_string())
+        let vault = SecretVault::load_or_create_with_sealer(&workspace_id, &sealer, store)
+            .map_err(|e| e.to_string());
+        if let Some(why) = sealer.take_upgrade_failure() {
+            eprintln!(
+                "warning: could not re-seal {} with the current key derivation ({why}); the old file is unchanged and still opens",
+                sealer.key_file_path().display()
+            );
+        }
+        vault
     } else {
         SecretVault::load_or_create_with_os_keychain(&workspace_id, store)
             .map_err(|e| e.to_string())
@@ -3095,7 +3102,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
             WorkflowCommands::Bench => {
-                let report = run_regression_benchmark().await;
+                let report = run_regression_benchmark()
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
                 println!("{text}");
                 if !report.all_passed {
@@ -3229,7 +3238,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Bench { action } => match action {
             BenchCommands::Run => {
-                let report = run_regression_benchmark().await;
+                let report = run_regression_benchmark()
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
                 println!("{text}");
                 if !report.all_passed {

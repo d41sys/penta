@@ -1,3 +1,6 @@
+== asset-empty
+tick 200
+settle
 == filter-open
 press graph-filter
 tick 100
@@ -31,6 +34,8 @@ type Search reflects input
 press graph-hyp-add
 tick 300
 settle
+tick 10000
+settle
 == hypothesis-closed
 focus graph-hyp-note:input
 type Reflected value is HTML-escaped in every context
@@ -51,6 +56,8 @@ tick 100
 press graph-ingest-run
 tick 600
 settle
+tick 10000
+settle
 == ingest-nmap-done
 press graph-ingest-kind
 tick 100
@@ -68,6 +75,8 @@ press graph-ingest-sample
 press graph-ingest-run
 tick 600
 settle
+tick 10000
+settle
 == asset-filled
 press graph-tabs:0
 tick 300
@@ -76,13 +85,38 @@ settle
 press graph-asset-view-node-0
 tick 100
 settle
+== asset-legend-collapsed
+press graph-asset-view-legend-toggle
+tick 100
+settle
+== asset-legend-open
+press graph-asset-view-legend-toggle
+tick 100
+settle
+== asset-node-closed
+press graph-detail-close
+tick 100
+settle
 == asset-zoomed
 press graph-asset-view:in
 press graph-asset-view:in
 tick 100
 settle
+== asset-overview
+press graph-asset-view:out
+press graph-asset-view:out
+press graph-asset-view:out
+press graph-asset-view:out
+press graph-asset-view:out
+press graph-asset-view:out
+tick 100
+settle
 == asset-fit
-press graph-asset-view:reset
+press graph-asset-view:fit
+tick 100
+settle
+== asset-node-list
+press graph-nodes
 tick 100
 settle
 == asset-filter-open
@@ -91,6 +125,8 @@ tick 100
 settle
 == asset-dsl
 key Escape
+press graph-nodes
+tick 100
 tick 100
 focus graph-dsl-query:input
 type method=GET

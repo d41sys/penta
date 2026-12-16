@@ -262,16 +262,6 @@ pub(super) fn is_insecure_alg(alg: &str) -> bool {
     lower.is_empty() || lower == "none" || lower == "missing"
 }
 
-/// `high` as `High`.
-pub(super) fn sentence(word: &str) -> String {
-    let mut c = word.chars();
-    c.next().map_or_else(String::new, |f| {
-        f.to_uppercase()
-            .chain(c.flat_map(char::to_lowercase))
-            .collect()
-    })
-}
-
 /// A token's three dot-separated parts, whatever they hold.
 fn token_parts(raw: &str) -> Option<[&str; 3]> {
     let mut parts = strip_bearer(raw).split('.');
@@ -608,6 +598,7 @@ fn parts_ink(t: &weft::Theme) -> [weft::Color; 3] {
 /// The header and the claims as JSON to edit, side by side where there is room.
 fn decoded_parts(w: &Workbench, size: Size, width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
+    let tk = Tokens::of(t);
     let editable = w.result.is_ok() || w.is_empty();
     let side = |key: &str, title: &str, text: &str, error: &Option<String>, side: Side| {
         let body = if editable {
@@ -624,13 +615,13 @@ fn decoded_parts(w: &Workbench, size: Size, width: f32, cx: &Cx) -> El<App> {
                     ui::text::label(t, err.clone())
                         .key(format!("{key}-error"))
                         .color(t.colors.danger)
-                        .pad_xy(space::MD, space::SM)
+                        .pad_xy(tk.inset, space::SM)
                         .max_lines(3),
                 );
             }
             c
         } else {
-            col().w_full().grow(1.0).pad_xy(space::MD, space::MD).child(
+            col().w_full().grow(1.0).pad_xy(tk.inset, space::MD).child(
                 muted_label(
                     t,
                     "The token does not decode, so there is nothing to edit yet.",
@@ -709,7 +700,11 @@ fn checks_section(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
             size,
             &f.code,
             &f.message,
-            ui::tag(cx, sentence(&f.severity), severity_tone(&f.severity)),
+            ui::tag(
+                cx,
+                ui::text::capitalize(&f.severity.to_lowercase()),
+                ui::tool::severity_tone(&f.severity),
+            ),
         ));
     }
     let flagged = res.findings.len();
@@ -728,14 +723,6 @@ fn checks_section(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
         Some(&description),
         rows,
     )
-}
-
-fn severity_tone(severity: &str) -> Tone {
-    match severity.to_ascii_lowercase().as_str() {
-        "critical" | "high" => Tone::Danger,
-        "medium" => Tone::Warning,
-        _ => Tone::Neutral,
-    }
 }
 
 /// The algorithm, the key or secret, whether the signature verifies, signing with the key, and

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use penta_core::{EventKind, FindingRecord, PassiveAlertRecord, WorkspaceEvent};
 use penta_proxy::issue_defs::{self, IssueDef, Severity};
-use weft::kit::{Choice, Tone};
+use weft::kit::Choice;
 use weft::{Act, Align, Builtin, Cx, El, col, row};
 
 use crate::App;
@@ -283,15 +283,6 @@ fn definitions(
         if reversed { natural.reverse() } else { natural }
     });
     defs
-}
-
-fn severity_tone(sev: Option<Severity>) -> Tone {
-    match sev {
-        Some(Severity::Critical | Severity::High) => Tone::Danger,
-        Some(Severity::Medium) => Tone::Warning,
-        Some(Severity::Low) => Tone::Accent,
-        Some(Severity::Info) | None => Tone::Neutral,
-    }
 }
 
 fn severity_words(sev: Option<Severity>) -> &'static str {
@@ -649,7 +640,7 @@ fn found(app: &App, cx: &Cx) -> El<App> {
                         Some(ui::tag(
                             cx,
                             severity_words(g.severity),
-                            severity_tone(g.severity),
+                            ui::tool::severity_tone(severity_words(g.severity)),
                         )),
                         Some(grid::figure(&ink, g.hosts().to_string())),
                         Some(grid::figure(&ink, g.instances.len().to_string())),
@@ -689,7 +680,11 @@ fn group_detail(cx: &Cx, g: &IssueGroup<'_>, width: f32) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
     let mut lead = vec![
-        ui::tag(cx, severity_words(g.severity), severity_tone(g.severity)),
+        ui::tag(
+            cx,
+            severity_words(g.severity),
+            ui::tool::severity_tone(severity_words(g.severity)),
+        ),
         ui::text::data_muted(t, g.key.clone())
             .min_w(0.0)
             .shrink(1.0),
@@ -736,7 +731,7 @@ fn group_detail(cx: &Cx, g: &IssueGroup<'_>, width: f32) -> El<App> {
                         Some(ui::tag(
                             cx,
                             severity_words(r.severity),
-                            severity_tone(r.severity),
+                            ui::tool::severity_tone(severity_words(r.severity)),
                         )),
                         Some(grid::mono(&ink, host, ink.body)),
                         Some(grid::mono(&ink, place, ink.body)),
@@ -808,7 +803,11 @@ fn definitions_view(app: &App, cx: &Cx) -> El<App> {
                     d.id == chosen.id,
                     vec![
                         Some(grid::words(&ink, d.name, ink.body)),
-                        Some(ui::tag(cx, sev.label(), severity_tone(Some(sev)))),
+                        Some(ui::tag(
+                            cx,
+                            sev.label(),
+                            ui::tool::severity_tone(sev.label()),
+                        )),
                         Some(grid::words(&ink, d.kind.label(), ink.muted)),
                         Some(grid::mono(&ink, d.id, ink.muted)),
                     ],
@@ -859,7 +858,11 @@ fn definition_detail(cx: &Cx, def: &'static IssueDef, typical: (Severity, bool))
             row()
                 .gap(tk.gap)
                 .align(Align::Center)
-                .child(ui::tag(cx, sev.label(), severity_tone(Some(sev))))
+                .child(ui::tag(
+                    cx,
+                    sev.label(),
+                    ui::tool::severity_tone(sev.label()),
+                ))
                 .child(ui::text::caption(
                     t,
                     if raised {

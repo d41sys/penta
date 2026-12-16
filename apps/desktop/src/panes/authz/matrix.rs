@@ -558,21 +558,14 @@ fn results_part(
                 .child(request.head()),
         )
         .children((!identity_cols.is_empty()).then(|| {
-            let names = row()
-                .min_w(identities.min_w())
-                .h(ink.row_h)
-                .children(columns.iter().enumerate().map(|(ci, name)| {
+            let names = grid::head_row(
+                &ink,
+                identities.min_w(),
+                columns.iter().enumerate().map(|(ci, name)| {
                     grid::header_cell(&ink, ci, 140.0, name, false).key(format!("authz-head-{ci}"))
-                }))
-                .child(
-                    el().absolute()
-                        .left(0.0)
-                        .right(0.0)
-                        .bottom(0.0)
-                        .h(1.0)
-                        .fill(ink.line),
-                )
-                .translate(-x, 0.0);
+                }),
+            )
+            .translate(-x, 0.0);
             col().w(0.0).grow(1.0).clip().child(names)
         }));
 

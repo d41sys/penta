@@ -1,36 +1,64 @@
+== idle-prompt
+tick 100
+settle
+expect terminal-checking w > 0
+== blocks
+press terminal-session:1
+tick 100
+settle
+expect terminal-block-1-status w > 0
+== refused
+expect terminal-block-2-refused w > 0
+== program-output
+expect terminal-block-3-status w > 0
+== find
+key f cmd
+tick 100
+settle
+expect find-bar w > 0
+type hello
+tick 300
+settle
+expect terminal-lines w > 0
+== folded
+key Escape
+tick 100
+settle
+press terminal-session:2
+tick 100
+settle
+hover terminal-block-1-bar
+press terminal-block-1-fold
+tick 300
+settle
+expect terminal-block-1-folded w > 0
+== unchecked
+press terminal-session:3
+tick 100
+settle
+expect terminal-checking w > 0
 == second-shell
 press terminal-new-shell
-tick 500
+tick 100
 settle
 == session-two
 press terminal-session:0
 tick 100
 settle
-== echo
-focus terminal-console:input:input
-type echo hello
-key Enter
-tick 500
-settle
-== blocked
-focus terminal-console:input:input
-type rm -rf /
-key Enter
-tick 300
-settle
-== program-output
-focus terminal-console:input:input
-type printf '\033[1;31mred\033[0m \033[42;30m on green \033[0m \033[38;5;208morange\033[0m \033[7minverse\033[0m\n'
-key Enter
-tick 500
-settle
 == exited
-focus terminal-console:input:input
-type clear; printf 'Session complete\n'; exit
-key Enter
-tick 500
+press terminal-session:4
+tick 100
 settle
+expect terminal-exited w > 0
 == closed-all
+press terminal-close-tab
+tick 100
+press terminal-close-tab
+tick 100
+press terminal-close-tab
+tick 100
+press terminal-close-tab
+tick 100
 press terminal-close-tab
 tick 100
 press terminal-close-tab

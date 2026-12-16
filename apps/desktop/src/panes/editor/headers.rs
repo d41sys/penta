@@ -33,6 +33,8 @@ pub struct Look {
     pub value: Color,
     pub muted: Color,
     pub line: Color,
+    /// The header row's fill.
+    pub head: Color,
     pub inset: f32,
     pub gap: f32,
     /// A row's height: the grid's, which is a control's, so a cell is a control high.
@@ -49,6 +51,7 @@ impl Look {
             value: t.colors.text_body,
             muted: t.colors.text_muted,
             line: color::hairline(t),
+            head: color::head(t),
             // A table in a well starts clear of the well's own inset and line.
             inset: tk.inset + space::SM,
             gap: tk.gap,
@@ -101,7 +104,9 @@ fn frame(look: &Look, name_w: f32, height: Height, name: El<App>, value: El<App>
         Height::Fixed => row().h(look.row_h),
         Height::Wrapped | Height::Grown => row().min_h(look.row_h),
     };
+    // No shrink: a list squeezes its rows to the heights it last measured.
     base.w_full()
+        .shrink(0.0)
         .align(if height == Height::Wrapped {
             Align::Start
         } else {
@@ -144,6 +149,7 @@ pub fn head(look: &Look, key: &str, name_w: f32, wrap: bool) -> El<App> {
         word("Name", format!("{key}-n")),
         word("Value", format!("{key}-v")),
     )
+    .fill(look.head)
 }
 
 /// A read-only row. `name` takes `name_color` (the key colour for a header, the start line's

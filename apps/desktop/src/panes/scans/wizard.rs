@@ -537,14 +537,19 @@ fn run_bar(cx: &Cx, blocked: bool) -> El<App> {
         .align(Align::Center)
         .child(weft::el().grow(1.0))
         .child(
-            ui::button(cx, "scans-wizard-cancel", "Cancel", Kind::Ghost)
-                .on_press(|app: &mut App, _| app.scans.wizard_open = false)
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "scans-wizard-start", "Start scan", Kind::Primary)
-                .disabled(blocked)
-                .on_press(|app: &mut App, _| super::start_from_wizard(app))
+            ui::button_row("scans-wizard-actions")
+                .button("scans-wizard-cancel", "Cancel", Kind::Ghost, |b| {
+                    b.on_press(|app: &mut App, _| app.scans.wizard_open = false)
+                })
+                .button(
+                    "scans-wizard-start",
+                    "Start scan",
+                    Kind::Primary,
+                    move |b| {
+                        b.disabled(blocked)
+                            .on_press(|app: &mut App, _| super::start_from_wizard(app))
+                    },
+                )
                 .build(cx),
         )
 }

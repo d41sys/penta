@@ -1,93 +1,174 @@
-== can-dissected
-press dynamic-re-proto-dissect
+== program-filled
+focus dynamic-re-opt-program-input:input
+type ./hello
 tick 100
 settle
-== proto-more
-press dynamic-re-toolbar-more
+expect dynamic-re-cmd-preview w > 100
+expect dynamic-re-run w > 50
+== capability-chosen
+press dynamic-re-cap-dtruss
 tick 100
 settle
-== ble
-press dynamic-re-toolbar-more:menu:1
+expect dynamic-re-cap-detail w > 100
+== capability-not-supported
+press dynamic-re-cap-dyld-insert
 tick 100
 settle
-== modbus
-press dynamic-re-toolbar-more
-tick 100
-settle
-press dynamic-re-toolbar-more:menu:2
-tick 100
-settle
-== pcap
-press dynamic-re-toolbar-more
-tick 100
-settle
-press dynamic-re-toolbar-more:menu:3
-tick 100
-settle
-== proto-error
-focus dynamic-re-proto-input:area
+expect dynamic-re-cap-detail w > 100
+== problem-to-fix
+focus dynamic-re-opt-program-input:input
 key a cmd
-type zz
-press dynamic-re-proto-dissect
+type -x
 tick 100
 settle
-== proto-empty
-press dynamic-re-proto-format
+expect dynamic-re-run-problem w > 100
+== lldb-attach
+press dynamic-re-session-row-select
+tick 100
+press dynamic-re-session-row-select:list:1
 tick 100
 settle
-press dynamic-re-proto-format:list:0
+expect dynamic-re-opt-process w > 100
+== frida-trace-tool-absent
+press dynamic-re-session-row-select
+tick 100
+press dynamic-re-session-row-select:list:2
 tick 100
 settle
-== crash
+expect dynamic-re-run-problem w > 100
+expect dynamic-re-opt-functions w > 100
+== frida-script
+press dynamic-re-session-row-select
+tick 100
+press dynamic-re-session-row-select:list:3
+tick 100
+settle
+expect dynamic-re-opt-script w > 100
+== dtruss-root
+press dynamic-re-session-row-select
+tick 100
+press dynamic-re-session-row-select:list:4
+tick 100
+settle
+expect dynamic-re-run-root w > 100
+== dtrace-probe
+press dynamic-re-session-row-select
+tick 100
+press dynamic-re-session-row-select:list:5
+tick 100
+settle
+expect dynamic-re-opt-probe w > 100
+== sample
+press dynamic-re-session-row-select
+tick 100
+press dynamic-re-session-row-select:list:6
+tick 100
+settle
+focus dynamic-re-opt-process-input:input
+type Safari
+tick 100
+settle
+expect dynamic-re-run w > 50
+== fs-usage-root
+press dynamic-re-session-row-select
+tick 100
+press dynamic-re-session-row-select:list:7
+tick 100
+settle
+expect dynamic-re-opt-fsmode w > 100
+== log-stream
+press dynamic-re-session-row-select
+tick 100
+press dynamic-re-session-row-select:list:8
+tick 100
+settle
+expect dynamic-re-opt-predicate w > 100
+== results-empty
 press dynamic-re-tabs:1
+tick 100
+settle
+expect dynamic-re-results-empty w > 100
+== results-pasted
+focus dynamic-re-results-text:area
+type 6045 ms  open(path="/etc/hosts", oflag=0x0)
+press dynamic-re-results-parse
+tick 300
+settle
+expect dynamic-re-call-0 w > 100
+== results-chosen
+press dynamic-re-call-0
+tick 100
+settle
+expect dynamic-re-call-detail w > 100
+== results-strings
+press dynamic-re-results-mode:1
+tick 100
+settle
+expect dynamic-re-string-0 w > 100
+== results-filter-no-match
+press dynamic-re-results-mode:0
+focus dynamic-re-results-filter:input
+type zzz
+tick 300
+settle
+== results-unrecognised
+focus dynamic-re-results-filter:input
+key a cmd
+key Backspace
+focus dynamic-re-results-text:area
+key a cmd
+type nothing here
+press dynamic-re-results-parse
+tick 300
+settle
+expect dynamic-re-results-none w > 100
+== crash
+press dynamic-re-tabs:2
+tick 100
+settle
+expect dynamic-re-crash-empty w > 100
+== crash-example-loaded
+press dynamic-re-crash-example
+tick 100
+press dynamic-re-crash-example:list:0
 tick 100
 settle
 == crash-parsed
 press dynamic-re-crash-parse
-tick 100
+tick 300
 settle
+expect dynamic-re-crash-row-0 w > 100
+expect dynamic-re-crash-frames w > 100
 == crash-promoted
 press dynamic-re-crash-promote
 tick 300
 settle
+expect dynamic-re-crash-promoted-banner w > 120
 == crash-error
 focus dynamic-re-crash-input:area
 key a cmd
 type nothing here
 press dynamic-re-crash-parse
-tick 100
+tick 300
 settle
+expect dynamic-re-crash-error w > 100
 == observer
-press dynamic-re-tabs:2
+press dynamic-re-tabs:3
 tick 100
 settle
+expect dynamic-re-observer-empty w > 100
 == observer-rendered
 press dynamic-re-observer-render
 tick 100
 settle
+expect dynamic-re-observer-editor:area w > 100
 == observer-error
 focus dynamic-re-observer-symbol:input
 type a;b
 press dynamic-re-observer-render
 tick 100
 settle
-== debugger
-press dynamic-re-tabs:3
-press dynamic-re-debugger-build
-tick 100
-settle
-== debugger-error
-focus dynamic-re-debugger-timeout:input
-key a cmd
-type 0
-press dynamic-re-debugger-build
-tick 100
-settle
-== fuzzer
-press dynamic-re-tabs:4
-press dynamic-re-fuzzer-build
-tick 100
-settle
+expect dynamic-re-observer-error w > 100
 == firmware
 press dynamic-re-tabs:5
 tick 100
@@ -96,7 +177,9 @@ settle
 press dynamic-re-fw-check-fw-fs-integrity
 tick 100
 settle
+expect dynamic-re-firmware-detail w > 100
 == toolchain
 press dynamic-re-tabs:6
-tick 100
+tick 300
 settle
+expect dynamic-re-w15-node-0 w > 100

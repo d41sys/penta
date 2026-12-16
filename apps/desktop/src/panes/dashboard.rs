@@ -8,8 +8,6 @@ mod charts;
 mod host;
 mod model;
 
-pub(crate) use model::utc_stamp;
-
 use penta_agent::lesson_gate::{LessonStage, StagedLesson};
 use penta_core::{
     CommandAuditRecord, EventKind, LlmTurnRecord, RsiLessonRecord, TaskGoalRecord, WorkspaceEvent,
@@ -769,23 +767,12 @@ fn grid_head<'a>(
     cells: impl IntoIterator<Item = (&'a str, f32, bool)>,
 ) -> El<App> {
     let ink = grid::Ink::of(t);
-    let mut head = row()
-        .role(Role::Row)
-        .w_full()
-        .h(ink.row_h)
-        .shrink(0.0)
-        .align(Align::Center);
-    for (d, (label, w, numeric)) in cells.into_iter().enumerate() {
-        head = head.child(grid::header_cell(&ink, d, w, label, numeric));
-    }
-    head.child(
-        el().absolute()
-            .left(0.0)
-            .right(0.0)
-            .bottom(0.0)
-            .h(1.0)
-            .fill(ink.line),
-    )
+    let cells: Vec<_> = cells
+        .into_iter()
+        .enumerate()
+        .map(|(d, (label, w, numeric))| grid::header_cell(&ink, d, w, label, numeric))
+        .collect();
+    grid::head_row(&ink, 0.0, cells)
 }
 
 fn severity_bar(t: &weft::Theme, share: f32, ink: Color) -> El<App> {
@@ -1133,7 +1120,7 @@ fn remediation_region(cx: &Cx, m: &RemediationMetrics, width: f32) -> El<App> {
         ],
     )];
     for w in &m.weeks {
-        let day: String = utc_stamp(w.start_ms).chars().take(10).collect();
+        let day: String = ui::utc_stamp(w.start_ms).chars().take(10).collect();
         let bars = col()
             .w_full()
             .gap(space::XS)
@@ -1394,7 +1381,7 @@ fn logs_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         );
         for e in entries.iter().take(500) {
             let mut cells = vec![
-                grid::data(&ink, utc_stamp(e.at_ms), ink.muted),
+                grid::data(&ink, ui::utc_stamp(e.at_ms), ink.muted),
                 ui::tag(cx, e.level.label(), level_tone(e.level)),
                 role::label(t, e.stream.label()).color(t.colors.text_body),
             ];
@@ -1466,39 +1453,33 @@ fn logs_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .child(content)
 }
 
-/// A labelled value of a detail: the label, then the value in mono.
-fn fact(t: &weft::Theme, label: &str, value: String) -> El<App> {
-    row()
-        .w_full()
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(role::label(t, label).w(112.0).shrink(0.0))
-        .child(role::data(t, value.clone()).tooltip(value).min_w(0.0))
-}
-
 /// The chosen log line in full: its facts, then what the record holds.
 fn log_detail(app: &App, cx: &Cx, entry: &LogEntry) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let d = &app.dashboard;
     let mut facts = vec![
-        fact(t, "Time", utc_stamp(entry.at_ms)),
-        fact(t, "Stream", entry.stream.label().to_string()),
-        fact(t, "Level", entry.level.label().to_string()),
-        fact(t, "Source", entry.source.clone()),
+        ui::form::fact(t, "Time", ui::utc_stamp(entry.at_ms)),
+        ui::form::fact(t, "Stream", entry.stream.label().to_string()),
+        ui::form::fact(t, "Level", entry.level.label().to_string()),
+        ui::form::fact(t, "Source", entry.source.clone()),
     ];
     let mut body: Option<String> = None;
     let raw_id = entry.id.split_once('-').map_or("", |(_, id)| id);
     match entry.stream {
         LogStream::Telemetry => {
             if let Some(turn) = d.telemetry.iter().find(|x| x.id.to_string() == raw_id) {
-                facts.push(fact(t, "Session", turn.session_id.clone()));
-                facts.push(fact(
+                facts.push(ui::form::fact(t, "Session", turn.session_id.clone()));
+                facts.push(ui::form::fact(
                     t,
                     "Tokens",
                     format!("{} in, {} out", turn.prompt_tokens, turn.completion_tokens),
                 ));
-                facts.push(fact(t, "Cost", format_usd(estimate_turn_cost_usd(turn))));
+                facts.push(ui::form::fact(
+                    t,
+                    "Cost",
+                    format_usd(estimate_turn_cost_usd(turn)),
+                ));
                 body = Some(format!(
                     "Request\n{}\n\nResponse\n{}",
                     turn.request_json, turn.response_json
@@ -1507,8 +1488,8 @@ fn log_detail(app: &App, cx: &Cx, entry: &LogEntry) -> El<App> {
         }
         LogStream::Audits => {
             if let Some(a) = d.audits.iter().find(|x| x.id.to_string() == raw_id) {
-                facts.push(fact(t, "Risk", format!("{}/100", a.risk_score)));
-                facts.push(fact(t, "Decision", a.decision.clone()));
+                facts.push(ui::form::fact(t, "Risk", format!("{}/100", a.risk_score)));
+                facts.push(ui::form::fact(t, "Decision", a.decision.clone()));
                 let mut text = a.command.clone();
                 if !a.risk_reasons.is_empty() {
                     text.push_str("\n\n");
@@ -1519,7 +1500,7 @@ fn log_detail(app: &App, cx: &Cx, entry: &LogEntry) -> El<App> {
         }
         LogStream::Events => {
             if let Some(ev) = d.events.iter().find(|x| x.id.to_string() == raw_id) {
-                facts.push(fact(
+                facts.push(ui::form::fact(
                     t,
                     "Kind",
                     model::event_kind_label(ev.kind).to_string(),
@@ -1679,30 +1660,32 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .gap(space::SM)
                 .align(Align::Center)
                 .child(el().grow(1.0))
-                .children(d.editing_goal_id.is_some().then(|| {
-                    ui::button(cx, "dashboard-goal-cancel", "Cancel", Kind::Ghost)
-                        .on_press(|app: &mut App, _| {
-                            app.dashboard.editing_goal_id = None;
-                            app.dashboard.goal_title.clear();
-                            app.dashboard.goal_constraint.clear();
-                            app.dashboard.goal_proof_note.clear();
-                        })
+                .child({
+                    let mut actions = ui::button_row("dashboard-goal-actions");
+                    if d.editing_goal_id.is_some() {
+                        actions =
+                            actions.button("dashboard-goal-cancel", "Cancel", Kind::Ghost, |b| {
+                                b.on_press(|app: &mut App, _| {
+                                    app.dashboard.editing_goal_id = None;
+                                    app.dashboard.goal_title.clear();
+                                    app.dashboard.goal_constraint.clear();
+                                    app.dashboard.goal_proof_note.clear();
+                                })
+                            });
+                    }
+                    actions
+                        .button(
+                            "dashboard-goal-save",
+                            if d.editing_goal_id.is_some() {
+                                "Update goal"
+                            } else {
+                                "Add goal"
+                            },
+                            Kind::Primary,
+                            |b| b.on_press(|app: &mut App, _| save_goal(app)),
+                        )
                         .build(cx)
-                }))
-                .child(
-                    ui::button(
-                        cx,
-                        "dashboard-goal-save",
-                        if d.editing_goal_id.is_some() {
-                            "Update goal"
-                        } else {
-                            "Add goal"
-                        },
-                        Kind::Primary,
-                    )
-                    .on_press(|app: &mut App, _| save_goal(app))
-                    .build(cx),
-                ),
+                }),
         );
     let mut goal_rows = vec![goal_editor];
     if d.goals.is_empty() {
@@ -2069,30 +2052,32 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .gap(space::SM)
                 .align(Align::Center)
                 .child(el().grow(1.0))
-                .children(d.editing_lesson_id.is_some().then(|| {
-                    ui::button(cx, "dashboard-lesson-cancel", "Cancel", Kind::Ghost)
-                        .on_press(|app: &mut App, _| {
-                            app.dashboard.editing_lesson_id = None;
-                            app.dashboard.lesson_title.clear();
-                            app.dashboard.lesson_body.clear();
-                            app.dashboard.lesson_category.clear();
-                        })
+                .child({
+                    let mut actions = ui::button_row("dashboard-lesson-actions");
+                    if d.editing_lesson_id.is_some() {
+                        actions =
+                            actions.button("dashboard-lesson-cancel", "Cancel", Kind::Ghost, |b| {
+                                b.on_press(|app: &mut App, _| {
+                                    app.dashboard.editing_lesson_id = None;
+                                    app.dashboard.lesson_title.clear();
+                                    app.dashboard.lesson_body.clear();
+                                    app.dashboard.lesson_category.clear();
+                                })
+                            });
+                    }
+                    actions
+                        .button(
+                            "dashboard-lesson-save",
+                            if d.editing_lesson_id.is_some() {
+                                "Update lesson"
+                            } else {
+                                "Save lesson"
+                            },
+                            Kind::Primary,
+                            |b| b.on_press(|app: &mut App, _| save_lesson(app)),
+                        )
                         .build(cx)
-                }))
-                .child(
-                    ui::button(
-                        cx,
-                        "dashboard-lesson-save",
-                        if d.editing_lesson_id.is_some() {
-                            "Update lesson"
-                        } else {
-                            "Save lesson"
-                        },
-                        Kind::Quiet,
-                    )
-                    .on_press(|app: &mut App, _| save_lesson(app))
-                    .build(cx),
-                ),
+                }),
         );
     let mut lesson_rows = vec![lesson_editor];
     if d.lessons.is_empty() {

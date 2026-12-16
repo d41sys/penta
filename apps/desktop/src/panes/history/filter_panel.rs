@@ -14,9 +14,7 @@ use super::filter::{
 use super::toolbar::{FILTER_W, control_w, httpql_block, preset_row, set_panel};
 use super::{Log, Panel};
 use crate::App;
-use crate::panes::filter_form::{
-    self as form, Form, check_w, checks, chip_w, chips, grid, line, sentence,
-};
+use crate::panes::filter_form::{self as form, Form, check_w, checks, chip_w, chips, grid, line};
 use crate::theme;
 use crate::ui::{self, Kind, Tokens, space};
 
@@ -205,7 +203,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
         FILTER_TOOLS
             .into_iter()
             .map(|tool| {
-                let label = sentence(tool_name(tool));
+                let label = ui::text::capitalize(tool_name(tool));
                 (
                     chip(
                         cx,
@@ -228,7 +226,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
         theme::HIGHLIGHTS
             .into_iter()
             .map(|name| {
-                let label = sentence(name);
+                let label = ui::text::capitalize(name);
                 (
                     chip(
                         cx,
@@ -339,6 +337,9 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
     let changed = h.filter_opened.as_ref().is_some_and(|o| o != f);
     let group = |rows: Vec<El<App>>| col().w_full().gap(tk.block).children(rows);
 
+    // Filters apply as they are set, so the footer group's one primary is Done (the panel puts
+    // it last). Clear all and Revert are plain: neither is the main action, and Clear all
+    // never becomes the primary.
     ui::popover_panel(&log.key("filter-panel"), &log.key("chip-filter"), "Filter")
         .width(panel_w)
         .child(
@@ -385,18 +386,19 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                 .key(log.key("f-count"))
                 .color(t.colors.text_muted),
         )
-        .foot(
-            ui::button(cx, &log.key("f-show-all"), "Clear all", Kind::Ghost)
-                .disabled(active == 0)
-                .on_press(move |s: &mut App, _| a::reset_filter(s, log))
-                .build(cx),
-        )
-        .foot(
-            ui::button(cx, &log.key("f-revert"), "Revert", Kind::Ghost)
-                .disabled(!changed)
-                .on_press(move |s: &mut App, _| a::revert_filter(s, log))
-                .build(cx),
-        )
+        .foot(ui::controls(
+            cx,
+            [
+                ui::button(cx, &log.key("f-show-all"), "Clear all", Kind::Ghost)
+                    .disabled(active == 0)
+                    .on_press(move |s: &mut App, _| a::reset_filter(s, log))
+                    .build(cx),
+                ui::button(cx, &log.key("f-revert"), "Revert", Kind::Ghost)
+                    .disabled(!changed)
+                    .on_press(move |s: &mut App, _| a::revert_filter(s, log))
+                    .build(cx),
+            ],
+        ))
         .on_close(move |s: &mut App, _| set_panel(s, log, Panel::None, false))
         .build(cx)
 }

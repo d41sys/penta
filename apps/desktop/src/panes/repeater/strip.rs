@@ -22,9 +22,7 @@ pub(super) fn tab_strip(app: &App, cx: &Cx) -> El<App> {
     let r = &app.repeater;
     let many = r.tabs.len() > 1;
     let mut tabs = row()
-        .role(weft::Role::TabList)
-        .label("Repeater tabs")
-        .h(tk.control_h)
+        .h_full()
         .shrink(0.0)
         .gap(space::XS)
         .align(Align::Center);
@@ -58,39 +56,43 @@ pub(super) fn tab_strip(app: &App, cx: &Cx) -> El<App> {
         tabs = tabs.child(
             el().key(MARK)
                 .absolute()
-                .left(at - tk.inset)
+                .left(at)
                 .top(0.0)
                 .w(1.0)
                 .h(1.0)
                 .a11y_hidden(true),
         );
     }
-    row()
-        .key("repeater-tab-strip")
-        .w_full()
-        .shrink(0.0)
-        .h(tk.control_h + 2.0 * space::XS)
-        .align(Align::Center)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .h_full()
-                .pad_xy(tk.inset, 0.0)
-                .align(Align::Center)
-                .fade_scroll_x(cx, SCROLL, ui::Surface::Island)
-                .on_scroll_with(|s: &mut App, act: &mut Act, st: ScrollState| {
-                    let fades = ui::track(SCROLL, &st);
-                    let moved = s.repeater.strip.read(&st);
-                    if !fades && !moved {
-                        act.view_unchanged();
-                    }
-                })
-                .on_wheel_with(|s: &mut App, act: &mut Act, ev: WheelEvent| {
-                    s.repeater.strip.wheel(act, &ev);
-                })
-                .child(tabs),
-        )
+    // The kit strip: the tabs over one full-width rule (`repeater-tab-strip-rule`); the row
+    // that scrolls sideways is ours.
+    ui::tab_strip(
+        cx,
+        "repeater-tab-strip",
+        "Repeater tabs",
+        strip_h(&tk) - 1.0,
+        [row()
+            .w_full()
+            .min_w(0.0)
+            .h_full()
+            .align(Align::Stretch)
+            .fade_scroll_x(cx, SCROLL, ui::Surface::Island)
+            .on_scroll_with(|s: &mut App, act: &mut Act, st: ScrollState| {
+                let fades = ui::track(SCROLL, &st);
+                let moved = s.repeater.strip.read(&st);
+                if !fades && !moved {
+                    act.view_unchanged();
+                }
+            })
+            .on_wheel_with(|s: &mut App, act: &mut Act, ev: WheelEvent| {
+                s.repeater.strip.wheel(act, &ev);
+            })
+            .child(tabs)],
+    )
+}
+
+/// The strip's height with its rule: what the pane's other parts leave out.
+pub(super) fn strip_h(tk: &Tokens) -> f32 {
+    tk.control_h + 2.0 * space::XS + 1.0
 }
 
 /// A group's send modes, in its menu's order.
@@ -171,27 +173,16 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
     let method = method_of(&tab.text);
     let key = format!("repeater-tab-{}", tab.id);
     let gap = space::SM;
-    let mut pill = row()
-        .key(key.clone())
-        .role(weft::Role::Tab)
-        .label(tab.name.clone())
-        .selected(active)
-        .h(tk.control_h)
-        .shrink(0.0)
+    let mut pill = ui::tab_cell(cx, &key, &tab.name, active)
         .gap(gap)
-        .align(Align::Center)
         .pad_edges(weft::Edges {
             top: 0.0,
             right: if many { space::XS } else { space::MD },
             bottom: 0.0,
-            left: space::MD,
+            // The strip pads the pane inset: the first tab's words start on it.
+            left: if at == 0 { 0.0 } else { space::MD },
         })
-        .radius(tk.radius.control)
-        .hover_fill(ui::color::hover(t))
         .child(ui::text::method(t, method));
-    if active {
-        pill = pill.fill(ui::color::selection(t));
-    }
     let renaming = r
         .renaming
         .as_ref()
@@ -215,11 +206,7 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
                     }
                 }),
         ),
-        None => pill.child(ui::text::label(t, tab.name.clone()).color(if active {
-            t.colors.text_strong
-        } else {
-            t.colors.text_muted
-        })),
+        None => pill.child(ui::tab_words(t, &tab.name, active)),
     };
     if many {
         let id = tab.id.clone();
@@ -363,7 +350,12 @@ fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
         .shrink(0.0)
         .gap(space::SM)
         .align(Align::Center)
-        .pad_xy(space::SM, 0.0)
+        .pad_edges(weft::Edges {
+            top: 0.0,
+            right: space::SM,
+            bottom: 0.0,
+            left: space::SM,
+        })
         .radius(tk.radius.control)
         .hover_fill(ui::color::hover(t))
         .child(el().w(dot).h(dot).radius(dot / 2.0).fill(color));

@@ -146,23 +146,29 @@ pub mod form;
 pub mod grid;
 mod held;
 mod layout;
+pub mod listing;
 mod options;
 pub mod part;
 #[cfg(test)]
 mod perf;
 mod popover;
+#[cfg(test)]
+mod popups;
 mod scroll;
 mod split;
 mod tabs;
+#[cfg(test)]
+mod testing;
 pub mod text;
+mod time;
 pub mod tokens;
 pub mod tool;
 mod wells;
 
 pub use checks::{checkbox, radio_group, switch};
 pub use controls::{
-    IconBtn, Kind, button, chip_toggle, chrome_button, controls, field, icon_button, key_hint,
-    pill_close_button, segmented, select, tag,
+    IconBtn, Kind, button, button_row, chip_toggle, chrome_button, controls, field, icon_button,
+    key_hint, pill_close_button, segmented, select, tag, wrap_toggle,
 };
 pub use dialog::dialog;
 pub use held::{Held, memo_block};
@@ -173,10 +179,11 @@ pub use layout::{
 };
 pub use options::option_list;
 pub use part::part;
-pub use popover::{Column, popover_panel, table_settings};
+pub use popover::{Column, dropdown, popover_panel, table_settings};
 pub use scroll::{FadeScroll, Surface, fades_over, overflows_y, track, wheel};
-pub use split::{Axis, Split, SplitState, Splits, split};
-pub use tabs::subtab_bar;
+pub use split::{Axis, DIVIDER, Split, SplitState, Splits, split};
+pub use tabs::{subtab_bar, tab_cell, tab_strip, tab_words};
+pub use time::{clock, clock_or, utc_stamp};
 pub use tokens::{Parts, Tokens, color, space};
 pub use wells::{
     Marks, bounded_text_area, code_view, line_ranges, marked_spans, marks_version, text_area,

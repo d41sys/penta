@@ -113,7 +113,7 @@ pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
         ));
     }
     region
-        .child(head("intercept-hooks-head", cx, &ink, &columns(&ink, size)))
+        .child(head("intercept-hooks-head", &ink, &columns(&ink, size)))
         .child(
             col()
                 .w_full()
@@ -142,7 +142,7 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
         return empty(
             "intercept-hook-script-empty",
             "No hook selected",
-            "Select a hook above to read its script.",
+            "Select a hook to read its script.",
             cx,
             None,
         );

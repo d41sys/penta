@@ -1,98 +1,280 @@
-== lineage-more
-press privacy-lineage-bar-more
+== lineage-empty
+press privacy-inv-view:1
 tick 100
 settle
-== lineage-clean
-press privacy-lineage-bar-more:menu:1
+== lineage-analysed
+press privacy-lineage-sample
 tick 100
 settle
-== lineage-run
-press privacy-lineage-bar-more
-tick 100
-settle
-press privacy-lineage-bar-more:menu:0
-tick 100
-settle
-press privacy-lineage-run
-tick 100
-settle
+expect privacy-lineage-metrics w > 100
 == lineage-finding-picked
 press privacy-finding-1
 tick 100
 settle
-== trackers
+== lineage-hardened
+press privacy-lineage-bar-more
+tick 100
+settle
+press privacy-lineage-bar-more:menu:1
+tick 100
+settle
+== traffic-empty
 press privacy-tabs:1
 tick 100
 settle
-== trackers-clean
-press privacy-trackers-bar-more
+== scanned
+press privacy-scan-empty
+tick 300
+settle
+expect privacy-pii-grid w > 300
+== row-chosen
+press privacy-pii-row-0
+tick 400
+settle
+expect privacy-detail w > 300
+== value-revealed
+press privacy-reveal
 tick 100
 settle
-press privacy-trackers-bar-more:menu:1
+expect privacy-hide role = button
+== filter-open
+press privacy-filter
 tick 100
 settle
-== trackers-run
-press privacy-trackers-bar-more
+== type-off
+press privacy-type-email
 tick 100
 settle
-press privacy-trackers-bar-more:menu:0
+== filter-closed
+key Escape
 tick 100
 settle
-press privacy-preconsent-run
+== ignored-on-host
+press privacy-filter
 tick 100
 settle
-== trackers-view-open
-press privacy-trackers-view
+press privacy-type-email
 tick 100
 settle
-== erasure
-press privacy-trackers-view:list:1
+key Escape
+tick 100
+press privacy-pii-row-0
+tick 400
+settle
+press privacy-ignore-host
 tick 100
 settle
-== erasure-method-open
-press privacy-dsar-method
+== more-open
+press privacy-pii-bar-more
 tick 100
 settle
-== dsar-run
-press privacy-dsar-method:list:0
+== window-open
+key Escape
+tick 100
+press privacy-window
 tick 100
 settle
-press privacy-dsar-run
+== window-chosen
+press privacy-window:list:2
 tick 100
 settle
-== exports
+== scan-again
+press privacy-scan
+tick 300
+settle
+== preconsent-empty
+press privacy-traffic-view:1
+tick 100
+settle
+== preconsent-audited
+press privacy-preconsent-sample
+tick 100
+settle
+expect privacy-preconsent-metrics w > 100
+== preconsent-finding
+press privacy-preconsent-finding-1
+tick 100
+settle
+== matches-back
+press privacy-traffic-view:0
+tick 100
+settle
+== requests-empty
 press privacy-tabs:2
 tick 100
 settle
-== exports-fmt-open
-press privacy-export-fmt
+== new-request-open
+press privacy-req-new-empty
 tick 100
 settle
-== exports-fmt1
-press privacy-export-fmt:list:1
+== new-request-kind-open
+press privacy-new-kind
 tick 100
 settle
-== exports-fmt2
-press privacy-export-fmt
+== new-request-erasure
+press privacy-new-kind:list:1
+tick 100
+focus privacy-new-subject:input
+type CASE-1042
 tick 100
 settle
-press privacy-export-fmt:list:2
+== new-request-bad-reference
+focus privacy-new-subject:input
+key a cmd
+type jane.doe@mail.test
+press privacy-new-primary
 tick 100
 settle
-== exports-fmt3
-press privacy-export-fmt
+== request-created
+focus privacy-new-subject:input
+key a cmd
+type CASE-1042
+press privacy-new-primary
+tick 200
+settle
+expect privacy-req-detail w > 200
+== request-advance-blocked
+press privacy-req-advance
+tick 100
+press privacy-req-advance
+tick 100
+press privacy-req-advance
+tick 100
+press privacy-req-advance
 tick 100
 settle
-press privacy-export-fmt:list:3
+expect privacy-req-error w > 100
+== request-identity-checked
+press privacy-req-identity
+tick 100
+press privacy-req-advance
 tick 100
 settle
-== exports-run
-press privacy-export-bar-more
+== request-extension
+focus privacy-req-reason:input
+type Complex request, many systems involved
+press privacy-req-extend
 tick 100
 settle
-press privacy-export-bar-more:menu:0
+== erasure-check-form
+focus privacy-check-url:input
+type http://127.0.0.1:9/erase
+focus privacy-check-verify:area
+type http://127.0.0.1:9/profile
+focus privacy-check-canary:input
+type made-up-canary-marker
 tick 100
 settle
-press privacy-export-run
+== erasure-check-asked
+press privacy-check-run
+tick 100
+settle
+expect privacy-check-dialog-primary role = button
+== erasure-check-run
+press privacy-check-dialog-primary
+tick 300
+settle
+expect privacy-check-error w > 100
+== delete-asked
+press privacy-req-delete
+tick 100
+settle
+== delete-kept
+press privacy-req-delete-dialog-dismiss
+tick 100
+settle
+== second-request
+press privacy-req-new
+tick 100
+focus privacy-new-subject:input
+type CASE-1043
+press privacy-new-primary
+tick 200
+settle
+== exports-records
+press privacy-tabs:3
+tick 100
+settle
+== exports-format-open
+press privacy-export-format
+tick 100
+settle
+== exports-requests-csv
+press privacy-export-format:list:2
+tick 100
+settle
+expect privacy-export-preview w > 100
+== exports-pack-empty
+press privacy-export-format
+tick 100
+press privacy-export-format:list:4
+tick 100
+settle
+== exports-pack-rendered
+press privacy-pack-sample
+tick 100
+settle
+expect privacy-export-controls w > 100
+== exports-pack-html
+press privacy-export-format
+tick 100
+press privacy-export-format:list:7
+tick 100
+settle
+== exports-saved
+press privacy-export-save
+tick 1500
+settle
+== exports-overwrite-asked
+press privacy-export-save
+tick 1500
+settle
+expect privacy-overwrite-dialog-primary role = button
+== exports-overwrite-dismissed
+press privacy-overwrite-dialog-dismiss
+tick 100
+settle
+== traffic-nothing-in-window
+press privacy-tabs:1
+tick 100
+settle
+== demo-loaded
+press privacy-demo-load
+tick 100
+settle
+expect privacy-demo w > 100
+== demo-row-chosen
+press privacy-pii-row-0
+tick 200
+settle
+== demo-inventory-annotated
+press privacy-tabs:0
+tick 100
+press privacy-inv-view:0
+tick 100
+settle
+press privacy-tabs:0
+tick 100
+press privacy-inv-row-0
+tick 100
+settle
+focus privacy-inv-purpose:input
+type Checkout
+tick 100
+settle
+== inventory-basis-open
+press privacy-inv-basis
+tick 100
+settle
+== inventory-basis-set
+press privacy-inv-basis:list:1
+tick 100
+settle
+== demo-requests
+press privacy-tabs:2
+tick 100
+settle
+== demo-cleared
+press privacy-demo-clear
 tick 100
 settle

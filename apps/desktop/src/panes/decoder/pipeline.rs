@@ -196,7 +196,7 @@ fn output_part(app: &App, room: f32, cx: &Cx) -> El<App> {
             .key("decoder-output-empty")
             .w_full()
             .grow(1.0)
-            .pad_xy(space::MD, space::MD)
+            .pad_xy(Tokens::of(t).inset, space::MD)
             .child(muted_label(
                 t,
                 "The output appears here as you edit the input or the steps.",
