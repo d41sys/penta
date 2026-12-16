@@ -7,6 +7,7 @@ pub mod diff;
 pub mod distiller;
 pub mod engine;
 pub mod spec;
+pub mod stride;
 
 pub use bench::{BenchmarkCheckResult, BenchmarkReport, run_regression_benchmark};
 pub use catalog::{builtin_workflows, find_builtin_workflow};
@@ -32,4 +33,11 @@ pub use engine::{
 pub use spec::{
     SuiteId, WorkflowMode, WorkflowNodeKind, WorkflowNodeSpec, WorkflowSafety, WorkflowSpec,
     WorkflowSpecError,
+};
+pub use stride::{
+    ArchitectureComponent, AtlasThreatItem, ComponentKind, DataFlow, MAX_ARCHITECTURE_COMPONENTS,
+    MAX_ARCHITECTURE_FLOWS, MAX_MERMAID_LABEL_CHARS, StrideCategory, StrideError, StrideThreatItem,
+    SystemArchitectureInput, ThreatModelReport, ThreatSeverity, W14_WORKFLOW_ID, W14_WORKFLOW_SLUG,
+    generate_stride_atlas_threat_model, sanitize_mermaid_id, sanitize_mermaid_label,
+    w14_workflow_spec,
 };
