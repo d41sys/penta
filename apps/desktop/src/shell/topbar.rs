@@ -2,7 +2,7 @@
 //! and icon tools on the right: held intercepts, the proxy and its certificate, the testing
 //! browser, find and replace, the command palette, notifications and Settings.
 
-use weft::kit::{ContextMenu, Dropdown, MenuOption, Tone};
+use weft::kit::{ContextMenu, MenuOption, Tone};
 use weft::{
     Act, Align, Color, ContextEvent, Cross, Cx, Edges, El, Icon, Justify, KeyEvent, Role, Side,
     col, el, icon, row, text_field,
@@ -899,10 +899,12 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
         None => ("Proxy off".to_string(), None),
     };
     out = out.child(
-        Dropdown::custom(
+        ui::dropdown(
+            cx,
             "shell-proxy",
             proxy_label.as_str(),
             tool(cx, "shell-proxy", &proxy_label, icons::radio(), proxy_ink),
+            app.shell.ca_menu.is_open(),
         )
         .items(proxy_items(app))
         .bind(&app.shell.ca_menu, |s: &mut App| &mut s.shell.ca_menu)
@@ -961,11 +963,17 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
         );
     }
     out.child(
-        Dropdown::custom("shell-bell", "Notifications", bell)
-            .rows(notifications(app, cx))
-            .bind(&app.shell.bell, |s: &mut App| &mut s.shell.bell)
-            .placement(Side::Bottom, Cross::End)
-            .build(cx),
+        ui::dropdown(
+            cx,
+            "shell-bell",
+            "Notifications",
+            bell,
+            app.shell.bell.is_open(),
+        )
+        .rows(notifications(app, cx))
+        .bind(&app.shell.bell, |s: &mut App| &mut s.shell.bell)
+        .placement(Side::Bottom, Cross::End)
+        .build(cx),
     )
     .child(
         tool(

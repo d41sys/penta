@@ -633,7 +633,7 @@ fn skill_editor_part(cx: &Cx, st: &State) -> El<App> {
             )
             .fill()
             .on_change(|s: &mut App, _, v| {
-                s.notes.skill_draft = ui::text::sanitize_display(v);
+                s.notes.skill_draft = ui::text::strip_bom(v);
                 s.notes.skill_md.set(&s.notes.skill_draft);
             })
             .build(cx),

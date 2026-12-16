@@ -1050,6 +1050,7 @@ fn footer(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let s = &app.target_scope;
     let dirty = s.dirty();
+    let saving = s.saving;
     let status = if dirty {
         ui::tag(cx, "Unsaved changes", Tone::Warning).key("scope-dirty")
     } else {
@@ -1066,16 +1067,15 @@ fn footer(app: &App, cx: &Cx) -> El<App> {
         .child(status)
         .child(weft::el().grow(1.0))
         .child(
-            ui::button(cx, "scope-revert", "Revert", Kind::Ghost)
-                .disabled(!dirty)
-                .on_press(|s: &mut App, _| revert(s))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "scope-save", "Save scope", Kind::Primary)
-                .disabled(!dirty)
-                .loading(s.saving)
-                .on_press(|s: &mut App, _| save(s))
+            ui::button_row("scope-actions")
+                .button("scope-revert", "Revert", Kind::Ghost, move |b| {
+                    b.disabled(!dirty).on_press(|s: &mut App, _| revert(s))
+                })
+                .button("scope-save", "Save scope", Kind::Primary, move |b| {
+                    b.disabled(!dirty)
+                        .loading(saving)
+                        .on_press(|s: &mut App, _| save(s))
+                })
                 .build(cx),
         )
 }

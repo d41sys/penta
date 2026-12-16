@@ -21,6 +21,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
+sigma-rust.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -28,6 +29,7 @@ url.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 rcgen.workspace = true
 
 [lints]

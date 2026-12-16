@@ -1184,13 +1184,14 @@ pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         );
     }
     if reading {
-        actions.push(
-            ui::chip_toggle(cx, "websockets-frame-wrap", "Wrap", s.wrap)
-                .on_change(|s: &mut App, _, on| set_wrap(s, on))
-                .build(cx)
-                .shrink(0.0)
-                .tooltip("Wrap long lines"),
-        );
+        actions.push(ui::wrap_toggle(
+            cx,
+            "websockets-frame-wrap",
+            s.wrap,
+            |s: &mut App, _, on| {
+                set_wrap(s, on);
+            },
+        ));
         if let Some(detail) = &s.detail {
             let text = payload_text(detail);
             actions.push(

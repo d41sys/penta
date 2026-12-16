@@ -1,31 +1,33 @@
-//! What the Reverse Engineering pane draws: the toolbar, the four states and each section.
+//! What the Reverse Engineering pane draws: the empty, busy and error states, and the three
+//! parts of an open binary (summary over navigator beside main view), with the Open and
+//! Rename/Comment popovers.
 
-use penta_core::re::{Arch, Format, Stage, XrefInfo, XrefKind};
-use weft::{Act, Align, Builtin, Cursor, Cx, El, OpenOptions, col, el, row};
+use std::path::Path;
 
+use penta_core::re::{Stage, XrefInfo, XrefKind};
+use weft::{
+    Act, Align, Builtin, Cursor, Cx, DropAction, DropPayload, DropPhase, El, OpenOptions, col, el,
+    row,
+};
+
+use super::summary::{bytes_words, hex};
 use super::{
-    Doc, FILE_TAG, LIST_ROWS, LISTING_PAGE, Load, Panel, Tab, cancel, choose_string, go,
-    go_to_listing, open_edit, open_path, poll_progress, retry, save_edit, set_cursor,
-    set_function_query, toggle_open_panel,
+    Doc, FILE_TAG, FileEntry, LISTING_PAGE, Load, Panel, Tab, cancel, go, go_to_listing,
+    hex as hex_tab, nav, on_drop, open, open_edit, poll_progress, retry, save_edit, set_cursor,
+    summary, toggle_open_panel,
 };
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Tokens, grid, space};
+use crate::ui::{self, FadeScroll, Kind, Surface, Tokens, grid, space, text};
 
-const TOOLBAR: &str = "reverse-toolbar";
-const FUNCTIONS_SPLIT: &str = "reverse-functions-split";
-const CODE_SPLIT: &str = "reverse-code-split";
-const STRINGS_SPLIT: &str = "reverse-strings-split";
-const PANEL_W: f32 = 440.0;
-/// How often a running analysis's progress is read.
+const SPLIT_ROWS: &str = "reverse-split-rows";
+const SPLIT_COLS: &str = "reverse-split-cols";
+const PANEL_W: f32 = 480.0;
 const PROGRESS_TICK: f32 = 0.2;
-/// Reference rows the references region shows before it scrolls.
+/// References shown at a time under the code; the rest scroll.
 const XREF_ROWS_SHOWN: f32 = 5.0;
-
-const FUNCTION_COLS: [grid::Col<'static>; 2] = [
-    grid::Col::fill("Function", 120.0),
-    grid::Col::text("Address", 112.0).drops(1),
-];
+/// Files the Open popover lists at a time.
+const FILES_SHOWN: usize = 200;
 
 const LISTING_COLS: [grid::Col<'static>; 4] = [
     grid::Col::text("Address", 112.0),
@@ -33,57 +35,13 @@ const LISTING_COLS: [grid::Col<'static>; 4] = [
     grid::Col::fill("Instruction", 200.0),
     grid::Col::text("Comment", 200.0).drops(1),
 ];
-
 const XREF_COLS: [grid::Col<'static>; 3] = [
     grid::Col::fill("From", 140.0),
     grid::Col::text("Address", 112.0),
     grid::Col::text("Kind", 72.0).drops(1),
 ];
-
-const STRING_COLS: [grid::Col<'static>; 3] = [
-    grid::Col::text("Address", 112.0).drops(1),
-    grid::Col::fill("String", 160.0),
-    grid::Col::num("Uses", 56.0),
-];
-
-const SYMBOL_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::text("Kind", 80.0),
-    grid::Col::fill("Name", 160.0),
-    grid::Col::text("Library", 200.0).drops(1),
-    grid::Col::text("Address", 112.0).drops(2),
-];
-
-const SECTION_COLS: [grid::Col<'static>; 5] = [
-    grid::Col::fill("Name", 140.0),
-    grid::Col::text("Address", 112.0),
-    grid::Col::num("Size", 88.0),
-    grid::Col::num("File offset", 104.0).drops(1),
-    grid::Col::text("Access", 72.0),
-];
-
 const FILE_COLS: [grid::Col<'static>; 2] =
     [grid::Col::fill("File", 200.0), grid::Col::num("Size", 88.0)];
-
-fn hex(addr: u64) -> String {
-    format!("0x{addr:x}")
-}
-
-fn format_words(f: Format) -> &'static str {
-    match f {
-        Format::Elf => "ELF",
-        Format::MachO => "Mach-O",
-        Format::Pe => "PE",
-    }
-}
-
-fn arch_words(a: Arch) -> &'static str {
-    match a {
-        Arch::X86_64 => "x86-64",
-        Arch::X86 => "x86",
-        Arch::Aarch64 => "AArch64",
-        Arch::Other => "Not disassembled",
-    }
-}
 
 fn kind_words(k: XrefKind) -> &'static str {
     match k {
@@ -94,33 +52,33 @@ fn kind_words(k: XrefKind) -> &'static str {
     }
 }
 
-fn bytes_words(n: u64) -> String {
-    match n {
-        n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / f64::from(1u32 << 20)),
-        n if n >= 1 << 10 => format!("{:.1} KiB", n as f64 / 1024.0),
-        n => format!("{n} B"),
-    }
-}
-
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::Reverse);
     let s = &app.reverse;
-    let mut pane = col().key("reverse-pane").w_full().h_full();
+    let mut pane = col()
+        .key("reverse-pane")
+        .w_full()
+        .h_full()
+        .accepts_drop(|p| matches!(p, DropPayload::Files(_)).then_some(DropAction::Copy))
+        .on_drop(|app: &mut App, ev| {
+            if ev.phase == DropPhase::Drop {
+                on_drop(app, &ev.paths);
+            }
+        });
     let body = if app.host.is_none() {
         ui::empty_state(
             cx,
             "reverse-no-workspace",
             "No workspace is open",
-            Some("Open a workspace to read the binaries in its folder."),
+            Some("Open a workspace to keep names and comments for the binaries you read."),
             None,
         )
     } else {
         match (&s.load, &s.doc) {
             (Load::Running { path, progress, .. }, _) => loading(cx, path, *progress),
-            (Load::Failed { path, message }, _) => ui::error_state(
+            (Load::Failed { path, message, .. }, _) => ui::error_state(
                 cx,
                 "reverse-error",
-                &format!("{path} could not be opened: {message}"),
+                &format!("{} could not be opened: {message}", path.display()),
                 |app: &mut App, _| retry(app),
             ),
             (Load::Idle, None) => ui::empty_state(
@@ -128,7 +86,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 "reverse-empty",
                 "No binary open",
                 Some(
-                    "Open an executable or library from this workspace folder to read its functions, code, strings and references.",
+                    "Choose an executable, library or object file, or drop one here. It is read, never run.",
                 ),
                 Some(
                     ui::button(cx, "reverse-empty-open", "Open binary", Kind::Primary)
@@ -137,16 +95,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                         .build(cx),
                 ),
             ),
-            (Load::Idle, Some(doc)) => {
-                pane = pane.child(toolbar(app, cx, doc, width));
-                match s.tab {
-                    Tab::Listing => code_tab(app, cx, doc, true),
-                    Tab::Decompiler => code_tab(app, cx, doc, false),
-                    Tab::Strings => strings_tab(app, cx, doc),
-                    Tab::Symbols => symbols_tab(app, cx, doc),
-                    Tab::Sections => sections_tab(cx, doc),
-                }
-            }
+            (Load::Idle, Some(doc)) => parts(app, cx, doc),
         }
     };
     pane = pane.child(body);
@@ -157,7 +106,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     }
 }
 
-fn loading(cx: &Cx, path: &str, (stage, done, total): (Stage, u64, u64)) -> El<App> {
+fn loading(cx: &Cx, path: &Path, (stage, done, total): (Stage, u64, u64)) -> El<App> {
     let words = match stage {
         Stage::Loading => "Reading the file",
         Stage::Functions => "Finding functions",
@@ -169,6 +118,10 @@ fn loading(cx: &Cx, path: &str, (stage, done, total): (Stage, u64, u64)) -> El<A
     } else {
         format!("{words}…")
     };
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     col()
         .key("reverse-loading")
         .w_full()
@@ -177,7 +130,7 @@ fn loading(cx: &Cx, path: &str, (stage, done, total): (Stage, u64, u64)) -> El<A
         .child(ui::empty_state(
             cx,
             "reverse-loading-state",
-            &format!("Analysing {path}"),
+            &format!("Analysing {name}"),
             Some(&progress),
             Some(
                 ui::button(cx, "reverse-cancel", "Cancel", Kind::Quiet)
@@ -191,215 +144,176 @@ fn loading(cx: &Cx, path: &str, (stage, done, total): (Stage, u64, u64)) -> El<A
         )
 }
 
-// ---- Toolbar --------------------------------------------------------------------------------
+// ---- The three parts -----------------------------------------------------------------------
 
-fn toolbar(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
+/// The summary over the navigator beside the main view.
+fn parts(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
+    let s = &app.reverse;
+    let (w, h) = crate::shell::pane_body_size(app, cx, Pane::Reverse)
+        .unwrap_or((app.pane_width(cx, Pane::Reverse), 600.0));
+    let rows = ui::split(
+        SPLIT_ROWS,
+        "Resize the file summary",
+        &s.splits.get(SPLIT_ROWS),
+        (w, h),
+    )
+    .axis(ui::Axis::Vertical)
+    .min(120.0, 240.0)
+    .initial_px(200.0)
+    .bounds(0.1, 0.5);
+    let below = rows.layout().second;
+    let cols = ui::split(
+        SPLIT_COLS,
+        "Resize the navigator",
+        &s.splits.get(SPLIT_COLS),
+        below,
+    )
+    .min(320.0, 360.0)
+    .initial_px(400.0)
+    .bounds(0.2, 0.6);
+    let layout = cols.layout();
+    let nav = nav::part(app, cx, doc, layout.first.0);
+    let main = main_part(app, cx, doc, layout.second.0);
+    let lower = cols.build(cx, nav, main, |app| app.reverse.splits.at(SPLIT_COLS));
+    rows.build(cx, summary::part(cx, doc), lower, |app| {
+        app.reverse.splits.at(SPLIT_ROWS)
+    })
+    .grow(1.0)
+    .h(0.0)
+}
+
+/// The main part: the code, the bytes or the headers, under its title and actions.
+fn main_part(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
+    let s = &app.reverse;
     let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.reverse;
-    let code = matches!(s.tab, Tab::Listing | Tab::Decompiler);
-    let rename_w = ui::control_w(t, "Rename", true);
-    let comment_w = ui::control_w(t, "Comment", true);
-    let ends = if code {
-        rename_w + comment_w + 2.0 * tk.gap
-    } else {
-        0.0
-    };
-    let search_w = (width - 2.0 * tk.inset - ends - tk.gap)
-        .min(ui::control_w(t, "Search name or library", true).max(240.0))
-        .max(120.0);
-    let search = match s.tab {
-        Tab::Listing | Tab::Decompiler => Some(
-            ui::field(
-                cx,
-                "reverse-function-search",
-                "Search functions",
-                s.function_query.clone(),
-            )
-            .placeholder("Search name or address")
-            .on_change(|app: &mut App, _, v| set_function_query(app, v)),
-        ),
-        Tab::Strings => Some(
-            ui::field(
-                cx,
-                "reverse-string-search",
-                "Search strings",
-                s.string_query.clone(),
-            )
-            .placeholder("Search strings")
-            .on_change(|app: &mut App, _, v| app.reverse.string_query = v),
-        ),
-        Tab::Symbols => Some(
-            ui::field(
-                cx,
-                "reverse-symbol-search",
-                "Search imports and exports",
-                s.symbol_query.clone(),
-            )
-            .placeholder("Search name or library")
-            .on_change(|app: &mut App, _, v| app.reverse.symbol_query = v),
-        ),
-        Tab::Sections => None,
-    };
-    let start = match search {
-        Some(field) => Item::new(
-            field
-                .leading_icon(Builtin::Search)
-                .clearable(true)
-                .build(cx)
-                .w(search_w),
-            search_w,
-        ),
-        None => {
-            let words = ui::count_label(doc.sections.len(), "section", "sections");
-            let w = ui::text_w(tk.text.body.size, &words);
-            Item::new(ui::text::body(t, words).max_lines(1), w)
-        }
-    };
-    let mut bar = ui::toolbar(TOOLBAR, width).start(start);
-    if code {
-        let none = s.cursor.is_none();
-        let rename = ui::button(cx, "reverse-rename", "Rename", Kind::Quiet)
-            .icon(Builtin::Pencil)
-            .disabled(none)
-            .on_press(|app: &mut App, _| {
-                let on = app.reverse.panel != Panel::Rename;
-                open_edit(app, Panel::Rename, on);
-            })
-            .build(cx);
-        let comment = ui::button(cx, "reverse-comment", "Comment", Kind::Quiet)
-            .icon(Builtin::PenLine)
-            .disabled(none)
-            .on_press(|app: &mut App, _| {
-                let on = app.reverse.panel != Panel::Comment;
-                open_edit(app, Panel::Comment, on);
-            })
-            .build(cx);
-        bar = bar
-            .end(Item::new(rename, rename_w))
-            .end(Item::new(comment, comment_w));
-    }
-    bar.build(app, cx)
-}
-
-// ---- Listing and Decompiler -----------------------------------------------------------------
-
-fn code_tab(app: &App, cx: &Cx, doc: &Doc, listing: bool) -> El<App> {
-    let s = &app.reverse;
-    let split = ui::split(
-        FUNCTIONS_SPLIT,
-        "Resize the function list",
-        &s.splits.get(FUNCTIONS_SPLIT),
-        (
-            app.pane_width(cx, Pane::Reverse),
-            app.below_toolbar(cx, Pane::Reverse),
-        ),
-    )
-    .min(200.0, 400.0)
-    .initial_px(260.0)
-    .bounds(0.15, 0.5);
-    let layout = split.layout();
-    let functions = function_list(app, cx, layout.first.0);
-    let (w, h) = layout.second;
-    let detail = if listing {
-        let inner = ui::split(
-            CODE_SPLIT,
-            "Resize the listing and the pseudo-C",
-            &s.splits.get(CODE_SPLIT),
-            (w, h),
-        )
-        .min(360.0, 240.0)
-        .initial(0.58)
-        .stack(w < 640.0);
-        let inner_layout = inner.layout();
-        let left = col()
-            .key("reverse-listing-side")
-            .w_full()
-            .h_full()
-            .child(listing_view(app, cx, doc, inner_layout.first.0))
-            .child(xrefs_region(app, cx, doc, inner_layout.first.0));
-        inner
-            .build(cx, left, decompiled_view(app, cx), |app| {
-                app.reverse.splits.at(CODE_SPLIT)
-            })
-            .grow(1.0)
-            .h(0.0)
-    } else {
-        col()
-            .key("reverse-decompiler-side")
-            .w_full()
-            .h_full()
-            .child(decompiled_view(app, cx))
-            .child(xrefs_region(app, cx, doc, w))
-    };
-    split
-        .build(cx, functions, detail, |app| {
-            app.reverse.splits.at(FUNCTIONS_SPLIT)
-        })
-        .grow(1.0)
-        .h(0.0)
-}
-
-fn function_list(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let s = &app.reverse;
-    if s.function_rows.is_empty() {
-        return ui::empty_state(
-            cx,
-            "reverse-functions-none",
-            "No functions match",
-            Some("Search by name or by address in hex."),
-            Some(
-                ui::button(cx, "reverse-functions-clear", "Clear search", Kind::Quiet)
-                    .on_press(|app: &mut App, _| set_function_query(app, String::new()))
+    let mut part = ui::part("reverse-main");
+    match s.tab {
+        Tab::Listing | Tab::PseudoC => {
+            let place = s
+                .function
+                .as_ref()
+                .map(|f| {
+                    doc.bin
+                        .name_of(&doc.project, f.start)
+                        .unwrap_or_else(|| hex(f.start))
+                })
+                .map(|n| super::data::demangle(&n).into_owned());
+            let words = if s.tab == Tab::Listing {
+                "Listing"
+            } else {
+                "Pseudo-C"
+            };
+            part = part.title(match place {
+                Some(p) => format!("{words}: {p}"),
+                None => words.to_string(),
+            });
+            let none = s.cursor.is_none();
+            part = part.actions([
+                ui::icon_button(cx, "reverse-rename", "Rename", Builtin::Pencil)
+                    .disabled(none)
+                    .on_press(|app: &mut App, _| {
+                        let on = app.reverse.panel != Panel::Rename;
+                        open_edit(app, Panel::Rename, on);
+                    })
                     .build(cx),
-            ),
-        );
-    }
-    let ink = grid::Ink::of(cx.theme());
-    let table = grid::Table::new(&ink, &FUNCTION_COLS).fit(width);
-    let current = s.function.as_ref().map(|f| f.start);
-    let rows = s
-        .function_rows
-        .iter()
-        .enumerate()
-        .map(|(i, (addr, name, _))| {
-            let addr = *addr;
-            table
-                .row(
-                    current == Some(addr),
-                    vec![
-                        Some(grid::mono(&ink, name.clone(), ink.body)),
-                        Some(grid::data(&ink, hex(addr), ink.muted)),
-                    ],
+                ui::icon_button(cx, "reverse-comment", "Comment", Builtin::PenLine)
+                    .disabled(none)
+                    .on_press(|app: &mut App, _| {
+                        let on = app.reverse.panel != Panel::Comment;
+                        open_edit(app, Panel::Comment, on);
+                    })
+                    .build(cx),
+            ]);
+            let code = if !doc.summary.arch.disassembles() {
+                ui::empty_state(
+                    cx,
+                    "reverse-code-none",
+                    &format!("No disassembly for {}", doc.summary.machine),
+                    Some(
+                        "The engine disassembles x86, x86-64 and AArch64. The Hex and Headers tabs and the lists still read this file.",
+                    ),
+                    None,
                 )
-                .key(format!("reverse-function-{i}"))
-                .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| go(app, addr, true))
-        })
-        .collect();
-    let note = if s.function_total > s.function_rows.len() {
-        format!(
-            "{} of {} functions. Search to find the others.",
-            s.function_rows.len(),
-            s.function_total
-        )
-    } else {
-        ui::count_label(s.function_total, "function", "functions")
-    };
-    table.list(
-        cx,
-        "reverse-functions",
-        "reverse-functions-scroll",
-        rows,
-        Some(note),
-    )
+            } else if s.tab == Tab::Listing {
+                listing_view(app, cx, doc, width)
+            } else {
+                decompiled_view(app, cx)
+            };
+            let mut body = vec![col().w_full().grow(1.0).h(0.0).min_h(120.0).child(code)];
+            if doc.summary.arch.disassembles() {
+                let place = s
+                    .cursor
+                    .map(|a| doc.bin.name_of(&doc.project, a).unwrap_or_else(|| hex(a)))
+                    .unwrap_or_default();
+                body.push(xrefs(
+                    cx,
+                    // A short window gives the code the room.
+                    if crate::shell::pane_body_size(app, cx, Pane::Reverse)
+                        .is_some_and(|(_, h)| h < 700.0)
+                    {
+                        1.0
+                    } else {
+                        XREF_ROWS_SHOWN
+                    },
+                    "reverse-xrefs",
+                    &place,
+                    &s.xrefs,
+                    s.xrefs_total,
+                    width,
+                ));
+            }
+            part.body(body).build(t)
+        }
+        Tab::Hex => {
+            let mut body = vec![col().w_full().grow(1.0).h(0.0).child(hex_tab::view(
+                s,
+                cx,
+                doc,
+                crate::shell::pane_body_size(app, cx, Pane::Reverse).map_or(0.0, |(w, _)| w),
+            ))];
+            if s.chosen_string.is_some() && s.tab == Tab::Hex {
+                let place = s
+                    .chosen_string
+                    .and_then(|r| doc.string_rows.get(r))
+                    .and_then(|&i| doc.bin.string_table().get(i as usize))
+                    .map(|st| hex(st.addr))
+                    .unwrap_or_default();
+                body.push(xrefs(
+                    cx,
+                    2.0,
+                    "reverse-string-xrefs",
+                    &place,
+                    &s.string_xrefs,
+                    s.string_xrefs.len(),
+                    width,
+                ));
+            }
+            part.title("Hex").body(body).build(t)
+        }
+        Tab::Headers => part
+            .title("Headers")
+            .body([summary::headers(cx, doc).grow(1.0).h(0.0).fade_scroll_y(
+                cx,
+                "reverse-headers-scroll",
+                Surface::Island,
+            )])
+            .build(t),
+    }
 }
+
+// ---- Listing, pseudo-C, references ---------------------------------------------------------
 
 fn listing_view(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
     let t = cx.theme();
     let s = &app.reverse;
     let Some(f) = &s.function else {
-        return ui::empty_state(cx, "reverse-listing-none", "No function chosen", None, None);
+        return ui::empty_state(
+            cx,
+            "reverse-listing-none",
+            "No function chosen",
+            Some("Choose a function in the navigator."),
+            None,
+        );
     };
     if let Some(e) = &f.listing_error {
         return ui::empty_state(
@@ -489,27 +403,26 @@ fn listing_view(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
         let pages = total.div_ceil(LISTING_PAGE);
         out = out.child(ui::strip(cx, "reverse-listing-pages").child(ui::strip_head(
             cx,
-            vec![ui::text::caption(
+            vec![text::caption(
                 t,
                 format!("Lines {}–{} of {total}", first + 1, last),
             )],
             vec![
-                    ui::button(cx, "reverse-listing-earlier", "Earlier", Kind::Ghost)
-                        .icon(Builtin::ChevronUp)
-                        .disabled(page == 0)
-                        .on_press(|app: &mut App, _| {
-                            app.reverse.listing_page = app.reverse.listing_page.saturating_sub(1);
-                        })
-                        .build(cx),
-                    ui::button(cx, "reverse-listing-later", "Later", Kind::Ghost)
-                        .icon(Builtin::ChevronDown)
-                        .disabled(page + 1 >= pages)
-                        .on_press(move |app: &mut App, _| {
-                            app.reverse.listing_page =
-                                (app.reverse.listing_page + 1).min(pages - 1);
-                        })
-                        .build(cx),
-                ],
+                ui::button(cx, "reverse-listing-earlier", "Earlier", Kind::Ghost)
+                    .icon(Builtin::ChevronUp)
+                    .disabled(page == 0)
+                    .on_press(|app: &mut App, _| {
+                        app.reverse.listing_page = app.reverse.listing_page.saturating_sub(1);
+                    })
+                    .build(cx),
+                ui::button(cx, "reverse-listing-later", "Later", Kind::Ghost)
+                    .icon(Builtin::ChevronDown)
+                    .disabled(page + 1 >= pages)
+                    .on_press(move |app: &mut App, _| {
+                        app.reverse.listing_page = (app.reverse.listing_page + 1).min(pages - 1);
+                    })
+                    .build(cx),
+            ],
         )));
     }
     out
@@ -521,7 +434,7 @@ fn decompiled_view(app: &App, cx: &Cx) -> El<App> {
             cx,
             "reverse-decompiled-none",
             "No function chosen",
-            None,
+            Some("Choose a function in the navigator."),
             None,
         );
     };
@@ -549,407 +462,104 @@ fn decompiled_view(app: &App, cx: &Cx) -> El<App> {
         )
 }
 
-/// The references to the cursor's address.
-fn xrefs_region(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
+/// The references to an address under the code or the bytes: a strip with its place and count,
+/// then the table of them.
+fn xrefs(
+    cx: &Cx,
+    rows: f32,
+    key: &str,
+    place: &str,
+    items: &[XrefInfo],
+    total: usize,
+    width: f32,
+) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let s = &app.reverse;
     let ink = grid::Ink::of(t);
-    let place = s
-        .cursor
-        .map(|a| doc.bin.name_of(&doc.project, a).unwrap_or_else(|| hex(a)))
-        .unwrap_or_default();
-    let body = if s.xrefs.is_empty() {
+    let head = ui::strip(cx, &format!("{key}-head")).child(ui::strip_head(
+        cx,
+        vec![text::body_strong(t, format!("References to {place}")).max_lines(1)],
+        vec![text::caption(
+            t,
+            ui::count_label(total, "reference", "references"),
+        )],
+    ));
+    let body = if items.is_empty() {
         col()
             .w_full()
             .grow(1.0)
             .h(0.0)
             .pad_xy(tk.inset, tk.block)
-            .child(ui::text::caption(
+            .child(text::caption(
                 t,
                 "Nothing in the code refers to this address.",
             ))
     } else {
-        let note = (s.xrefs_total > s.xrefs.len())
-            .then(|| format!("{} of {} references", s.xrefs.len(), s.xrefs_total));
-        xref_table(cx, &ink, "reverse-xrefs", &s.xrefs, width, note)
-    };
-    ui::region(
-        cx,
-        "reverse-xrefs-region",
-        &format!("References to {place}"),
-        vec![ui::text::caption(
-            t,
-            ui::count_label(s.xrefs_total, "reference", "references"),
-        )],
-        body,
-    )
-    .w_full()
-    .h(tk.control_h + (XREF_ROWS_SHOWN + 1.0) * tk.row_h)
-    .shrink(0.0)
-}
-
-fn xref_table(
-    cx: &Cx,
-    ink: &grid::Ink,
-    key: &str,
-    xrefs: &[XrefInfo],
-    width: f32,
-    note: Option<String>,
-) -> El<App> {
-    let table = grid::Table::new(ink, &XREF_COLS).fit(width);
-    let rows = xrefs
-        .iter()
-        .enumerate()
-        .map(|(i, x)| {
-            let from = x.from;
-            let place = match (&x.from_name, x.from_function) {
-                (Some(name), Some(start)) if from > start => format!("{name}+0x{:x}", from - start),
-                (Some(name), _) => name.clone(),
-                _ => hex(from),
-            };
-            table
-                .row(
-                    false,
-                    vec![
-                        Some(grid::mono(ink, place, ink.body)),
-                        Some(grid::data(ink, hex(from), ink.muted)),
-                        Some(grid::words(ink, kind_words(x.kind), ink.muted)),
-                    ],
-                )
-                .key(format!("{key}-{i}"))
-                .cursor(Cursor::Pointer)
-                .tooltip("Show in the listing")
-                .on_press(move |app: &mut App| go_to_listing(app, from))
-        })
-        .collect();
-    table.list(cx, key, &format!("{key}-scroll"), rows, note)
-}
-
-// ---- Strings --------------------------------------------------------------------------------
-
-fn strings_tab(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
-    let t = cx.theme();
-    let s = &app.reverse;
-    let needle = s.string_query.trim().to_ascii_lowercase();
-    let mut total = 0usize;
-    let mut shown = Vec::new();
-    for st in &doc.strings {
-        if needle.is_empty() || st.value.to_ascii_lowercase().contains(&needle) {
-            if shown.len() < LIST_ROWS {
-                shown.push(st);
-            }
-            total += 1;
-        }
-    }
-    if shown.is_empty() {
-        return if doc.strings.is_empty() {
-            ui::empty_state(
-                cx,
-                "reverse-strings-empty",
-                "No strings found",
-                Some("Strings are runs of four or more readable characters outside the code."),
-                None,
-            )
-        } else {
-            ui::empty_state(
-                cx,
-                "reverse-strings-none",
-                "No strings match",
-                Some("Nothing found in the binary contains this text."),
-                Some(
-                    ui::button(cx, "reverse-strings-clear", "Clear search", Kind::Quiet)
-                        .on_press(|app: &mut App, _| app.reverse.string_query.clear())
-                        .build(cx),
-                ),
-            )
-        };
-    }
-    let ink = grid::Ink::of(t);
-    let split = ui::split(
-        STRINGS_SPLIT,
-        "Resize the strings and their references",
-        &s.splits.get(STRINGS_SPLIT),
-        (
-            app.pane_width(cx, Pane::Reverse),
-            app.below_toolbar(cx, Pane::Reverse),
-        ),
-    )
-    .list_detail(320.0, 320.0);
-    let layout = split.layout();
-    let table = grid::Table::new(&ink, &STRING_COLS).fit(layout.first.0);
-    let rows = shown
-        .iter()
-        .enumerate()
-        .map(|(i, st)| {
-            let addr = st.addr;
-            table
-                .row(
-                    s.chosen_string == Some(addr),
-                    vec![
-                        Some(grid::data(&ink, hex(addr), ink.muted)),
-                        Some(grid::mono(&ink, st.value.clone(), ink.body)),
-                        Some(grid::figure(&ink, st.xrefs.to_string())),
-                    ],
-                )
-                .key(format!("reverse-string-{i}"))
-                .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| choose_string(app, addr))
-        })
-        .collect();
-    let note = if total > shown.len() {
-        format!(
-            "{} of {total} strings. Search to find the others.",
-            shown.len()
-        )
-    } else {
-        ui::count_label(total, "string", "strings")
-    };
-    let list = table.list(
-        cx,
-        "reverse-strings",
-        "reverse-strings-scroll",
-        rows,
-        Some(note),
-    );
-    let chosen = s
-        .chosen_string
-        .and_then(|a| doc.strings.iter().find(|st| st.addr == a));
-    let detail = match chosen {
-        None => ui::empty_state(
-            cx,
-            "reverse-string-unchosen",
-            "Choose a string",
-            Some("The code that uses it is listed here."),
-            None,
-        ),
-        Some(st) if s.string_xrefs.is_empty() => ui::empty_state(
-            cx,
-            "reverse-string-unused",
-            "Nothing refers to this string",
-            Some(&format!(
-                "No instruction the analysis found uses {}.",
-                hex(st.addr)
-            )),
-            None,
-        ),
-        Some(st) => {
-            let head = ui::strip(cx, "reverse-string-head")
-                .child(ui::text::data(t, st.value.clone()).max_lines(3))
-                .child(ui::text::caption(
-                    t,
-                    format!(
-                        "{}, {}, {}",
-                        hex(st.addr),
-                        bytes_words(st.len),
-                        if st.utf16 { "UTF-16" } else { "ASCII" }
-                    ),
-                ));
-            col()
-                .key("reverse-string-detail")
-                .w_full()
-                .h_full()
-                .child(head)
-                .child(xref_table(
-                    cx,
-                    &ink,
-                    "reverse-string-xrefs",
-                    &s.string_xrefs,
-                    layout.second.0,
-                    None,
-                ))
-        }
-    };
-    split
-        .build(cx, list, detail, |app| app.reverse.splits.at(STRINGS_SPLIT))
-        .grow(1.0)
-        .h(0.0)
-}
-
-// ---- Imports and exports --------------------------------------------------------------------
-
-fn symbols_tab(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
-    let t = cx.theme();
-    let s = &app.reverse;
-    let needle = s.symbol_query.trim().to_ascii_lowercase();
-    let mut total = 0usize;
-    let mut shown = Vec::new();
-    for sym in &doc.symbols {
-        let hit = needle.is_empty()
-            || sym.name.to_ascii_lowercase().contains(&needle)
-            || sym
-                .library
-                .as_ref()
-                .is_some_and(|l| l.to_ascii_lowercase().contains(&needle));
-        if hit {
-            if shown.len() < LIST_ROWS {
-                shown.push(sym);
-            }
-            total += 1;
-        }
-    }
-    if shown.is_empty() {
-        return if doc.symbols.is_empty() {
-            ui::empty_state(
-                cx,
-                "reverse-symbols-empty",
-                "No imports or exports",
-                Some("This binary names no functions it takes from libraries or offers to others."),
-                None,
-            )
-        } else {
-            ui::empty_state(
-                cx,
-                "reverse-symbols-none",
-                "Nothing matches",
-                Some("No import or export has this name or library."),
-                Some(
-                    ui::button(cx, "reverse-symbols-clear", "Clear search", Kind::Quiet)
-                        .on_press(|app: &mut App, _| app.reverse.symbol_query.clear())
-                        .build(cx),
-                ),
-            )
-        };
-    }
-    let ink = grid::Ink::of(t);
-    let table = grid::Table::new(&ink, &SYMBOL_COLS).fit(app.pane_width(cx, Pane::Reverse));
-    let rows = shown
-        .iter()
-        .enumerate()
-        .map(|(i, sym)| {
-            let place = sym.addr.or(sym.slot);
-            let reachable = sym.addr.filter(|&a| doc.bin.function_of(a).is_some());
-            let r = table
-                .row(
-                    false,
-                    vec![
-                        Some(grid::words(
-                            &ink,
-                            if sym.export { "Export" } else { "Import" },
-                            ink.muted,
-                        )),
-                        Some(grid::mono(&ink, sym.name.clone(), ink.body)),
-                        Some(grid::mono(
-                            &ink,
-                            sym.library.clone().unwrap_or_default(),
-                            ink.muted,
-                        )),
-                        place.map(|a| grid::data(&ink, hex(a), ink.muted)),
-                    ],
-                )
-                .key(format!("reverse-symbol-{i}"));
-            match reachable {
-                Some(a) => r
+        let table = grid::Table::new(&ink, &XREF_COLS).fit(width);
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let from = x.from;
+                let place = match (&x.from_name, x.from_function) {
+                    (Some(name), Some(start)) if from > start => {
+                        format!("{name}+0x{:x}", from - start)
+                    }
+                    (Some(name), _) => name.clone(),
+                    _ => hex(from),
+                };
+                table
+                    .row(
+                        false,
+                        vec![
+                            Some(grid::mono(&ink, place, ink.body)),
+                            Some(grid::data(&ink, hex(from), ink.muted)),
+                            Some(grid::words(&ink, kind_words(x.kind), ink.muted)),
+                        ],
+                    )
+                    .key(format!("{key}-{i}"))
                     .cursor(Cursor::Pointer)
                     .tooltip("Show in the listing")
-                    .on_press(move |app: &mut App| go_to_listing(app, a)),
-                None => r,
-            }
-        })
-        .collect();
-    let imports = doc.symbols.iter().filter(|s| !s.export).count();
-    let note = format!(
-        "{}, {}{}",
-        ui::count_label(imports, "import", "imports"),
-        ui::count_label(doc.symbols.len() - imports, "export", "exports"),
-        if total > shown.len() {
-            format!(
-                ". {} of {total} shown; search to find the others.",
-                shown.len()
-            )
-        } else {
-            String::new()
-        }
-    );
-    table.list(
-        cx,
-        "reverse-symbols",
-        "reverse-symbols-scroll",
-        rows,
-        Some(note),
-    )
-}
-
-// ---- Sections -------------------------------------------------------------------------------
-
-fn sections_tab(cx: &Cx, doc: &Doc) -> El<App> {
-    let t = cx.theme();
-    let sum = &doc.summary;
-    let ink = grid::Ink::of(t);
-    let mut facts = vec![
-        format_words(sum.format).to_string(),
-        format!("{} ({})", sum.machine, arch_words(sum.arch)),
-        format!("{}-bit", sum.bits),
-        bytes_words(sum.size),
-    ];
-    if let Some(e) = sum.entry {
-        facts.push(format!("entry {}", hex(e)));
-    }
-    let mut head = ui::strip(cx, "reverse-summary")
-        .child(ui::text::heading(t, doc.path.clone()).max_lines(2))
-        .child(ui::text::body(t, facts.join(", ")))
-        .child(ui::text::data_muted(t, format!("BLAKE3 {}", sum.binary_blake3)).max_lines(2));
-    if !sum.libraries.is_empty() {
-        head = head.child(
-            ui::text::caption(t, format!("Libraries: {}", sum.libraries.join(", "))).max_lines(3),
-        );
-    }
-    if sum.fat_slices.len() > 1 {
-        let slices: Vec<&str> = sum.fat_slices.iter().map(|s| s.arch.as_str()).collect();
-        head = head.child(ui::text::caption(
-            t,
-            format!(
-                "Universal binary with {}; this view reads {}.",
-                slices.join(", "),
-                sum.machine
-            ),
-        ));
-    }
-    for note in &sum.notes {
-        head = head.child(ui::text::caption(t, note.clone()).color(t.colors.warning));
-    }
-    let table = grid::Table::new(&ink, &SECTION_COLS);
-    let rows = doc
-        .sections
-        .iter()
-        .enumerate()
-        .map(|(i, sec)| {
-            let access = format!(
-                "{}{}{}",
-                if sec.readable { 'r' } else { '-' },
-                if sec.writable { 'w' } else { '-' },
-                if sec.executable { 'x' } else { '-' }
-            );
-            table
-                .row(
-                    false,
-                    vec![
-                        Some(grid::mono(&ink, sec.name.clone(), ink.body)),
-                        Some(grid::data(&ink, hex(sec.addr), ink.muted)),
-                        Some(grid::figure(&ink, bytes_words(sec.size))),
-                        Some(grid::figure(&ink, hex(sec.file_offset))),
-                        Some(grid::data(&ink, access, ink.body)),
-                    ],
-                )
-                .key(format!("reverse-section-{i}"))
-        })
-        .collect();
+                    .on_press(move |app: &mut App| go_to_listing(app, from))
+            })
+            .collect();
+        let note = (total > items.len()).then(|| format!("{} of {total} references", items.len()));
+        table.list(cx, key, &format!("{key}-scroll"), rows, note)
+    };
     col()
-        .key("reverse-sections")
+        .key(format!("{key}-region"))
         .w_full()
-        .grow(1.0)
-        .h(0.0)
+        .h(tk.control_h + tk.block * 2.0 + (rows + 1.0) * tk.row_h)
+        .shrink(0.0)
         .child(head)
-        .child(table.list(
-            cx,
-            "reverse-section-list",
-            "reverse-section-scroll",
-            rows,
-            Some(ui::count_label(doc.sections.len(), "section", "sections")),
-        ))
+        .child(body)
 }
 
-// ---- Popovers -------------------------------------------------------------------------------
+// ---- Popovers ------------------------------------------------------------------------------
+
+fn file_lines(
+    ink: &grid::Ink,
+    prefix: &str,
+    files: &[&FileEntry],
+    open_at: fn(&FileEntry) -> std::path::PathBuf,
+) -> Vec<grid::Line<App>> {
+    files
+        .iter()
+        .take(FILES_SHOWN)
+        .enumerate()
+        .map(|(i, f)| {
+            let path = open_at(f);
+            grid::Line::new(
+                format!("{prefix}-{i}"),
+                vec![
+                    grid::mono(ink, f.shown.clone(), ink.body),
+                    grid::figure(ink, bytes_words(f.bytes)),
+                ],
+            )
+            .chosen(false, move |app: &mut App| open(app, path.clone(), None))
+        })
+        .collect()
+}
 
 fn open_panel(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
@@ -967,58 +577,86 @@ fn open_panel(app: &App, cx: &Cx) -> El<App> {
     .on_change(|app: &mut App, _, v| app.reverse.file_query = v)
     .build(cx)
     .w_full();
-    let list = match &s.files {
-        Some(Ok(files)) if files.is_empty() => ui::text::caption(
+    let needle = s.file_query.trim().to_ascii_lowercase();
+    let matches = |shown: &str| needle.is_empty() || shown.to_ascii_lowercase().contains(&needle);
+    let table = grid::Table::new(&ink, &FILE_COLS).fit(PANEL_W);
+    let mut panel = ui::popover_panel("reverse-open-panel", "reverse-open", "Open binary")
+        .width(PANEL_W)
+        .child(text::caption(
             t,
-            "This workspace folder has no files yet. Copy a binary into it, or choose one below.",
-        ),
+            "Any file you can read. It is read only and never run.",
+        ))
+        .child(
+            row().w_full().child(
+                ui::button(cx, "reverse-open-choose", "Choose file…", Kind::Primary)
+                    .icon(Builtin::File)
+                    .on_press(|_: &mut App, act: &mut Act| {
+                        act.open_panel(FILE_TAG, OpenOptions::new().title("Open binary"));
+                    })
+                    .build(cx),
+            ),
+        );
+    let recent: Vec<FileEntry> = s
+        .recent
+        .iter()
+        .filter(|p| matches(p))
+        .map(|p| FileEntry {
+            shown: p.clone(),
+            path: p.into(),
+            bytes: 0,
+        })
+        .collect();
+    if !recent.is_empty() {
+        let lines = recent
+            .iter()
+            .take(FILES_SHOWN)
+            .enumerate()
+            .map(|(i, f)| {
+                let path = f.path.clone();
+                grid::Line::new(
+                    format!("reverse-recent-{i}"),
+                    vec![grid::mono(&ink, f.shown.clone(), ink.body)],
+                )
+                .chosen(false, move |app: &mut App| open(app, path.clone(), None))
+            })
+            .collect::<Vec<_>>();
+        let one = [grid::Col::fill("Recent", 200.0)];
+        panel = panel.child(
+            grid::Table::new(&ink, &one)
+                .fit(PANEL_W)
+                .block("reverse-open-recent", lines),
+        );
+    }
+    let workspace = match &s.files {
         Some(Ok(files)) => {
-            let needle = s.file_query.trim().to_ascii_lowercase();
-            let lines: Vec<grid::Line<App>> = files
-                .iter()
-                .filter(|f| needle.is_empty() || f.path.to_ascii_lowercase().contains(&needle))
-                .enumerate()
-                .map(|(i, f)| {
-                    let path = f.path.clone();
-                    grid::Line::new(
-                        format!("reverse-open-file-{i}"),
-                        vec![
-                            grid::mono(&ink, f.path.clone(), ink.body),
-                            grid::figure(&ink, bytes_words(f.bytes)),
-                        ],
-                    )
-                    .chosen(false, move |app: &mut App| open_path(app, path.clone()))
-                })
-                .collect();
-            if lines.is_empty() {
-                ui::text::caption(t, "No file matches this search.")
+            let shown: Vec<&FileEntry> = files.iter().filter(|f| matches(&f.shown)).collect();
+            if files.is_empty() {
+                text::caption(t, "The workspace folder has no files yet.")
+            } else if shown.is_empty() {
+                text::caption(t, "No file matches this search.")
             } else {
-                grid::Table::new(&ink, &FILE_COLS)
-                    .fit(PANEL_W)
-                    .block("reverse-open-files", lines)
+                let more = shown.len().saturating_sub(FILES_SHOWN);
+                let block = table.block(
+                    "reverse-open-files",
+                    file_lines(&ink, "reverse-open-file", &shown, |f| f.path.clone()),
+                );
+                if more > 0 {
+                    col().w_full().child(block).child(text::caption(
+                        t,
+                        format!("{more} more. Search to find them."),
+                    ))
+                } else {
+                    block
+                }
             }
         }
-        Some(Err(e)) => {
-            ui::text::caption(t, format!("The workspace folder could not be listed. {e}"))
-                .color(t.colors.danger)
-        }
-        None => ui::text::caption(t, "Reading the workspace folder…"),
+        Some(Err(e)) => text::caption(t, format!("The workspace folder could not be listed. {e}"))
+            .color(t.colors.danger),
+        None => text::caption(t, "Reading the workspace folder…"),
     };
-    let choose = ui::button(cx, "reverse-open-choose", "Choose file…", Kind::Quiet)
-        .icon(Builtin::File)
-        .on_press(|_: &mut App, act: &mut Act| {
-            act.open_panel(FILE_TAG, OpenOptions::new().title("Open binary"));
-        })
-        .build(cx);
-    ui::popover_panel("reverse-open-panel", "reverse-open", "Open binary")
-        .width(PANEL_W)
-        .child(ui::text::caption(
-            t,
-            "Binaries are read from this workspace folder only.",
-        ))
+    panel
         .child(search)
-        .child(list)
-        .child(row().w_full().child(choose))
+        .child(workspace)
         .on_close(|app: &mut App, _| toggle_open_panel(app, false))
         .build(cx)
 }
@@ -1061,14 +699,14 @@ fn edit_panel(app: &App, cx: &Cx) -> El<App> {
         if rename { "Rename" } else { "Comment" },
     )
     .width(PANEL_W)
-    .child(ui::text::caption(
+    .child(text::caption(
         t,
         format!("At {at}. Saved in this workspace folder."),
     ))
     .child(control);
     if let Some(e) = &s.edit_error {
         panel = panel.child(
-            ui::text::caption(t, e.clone())
+            text::caption(t, e.clone())
                 .color(t.colors.danger)
                 .w_full()
                 .max_lines(4),

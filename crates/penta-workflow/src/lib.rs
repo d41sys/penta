@@ -1,8 +1,10 @@
 //! `penta-workflow` — Hybrid deterministic YAML DAG + bounded AI workflow engine for Penta.
 
 pub mod bench;
+pub mod bench_manifest;
 pub mod catalog;
 pub mod cross_plane;
+pub mod crypto_inventory;
 pub mod detection_runner;
 pub mod diff;
 pub mod distiller;
@@ -12,6 +14,7 @@ pub mod policy_sspm;
 pub mod spec;
 pub mod stats;
 pub mod stride;
+pub mod traffic_detection;
 pub mod variant;
 
 pub use bench::{
@@ -25,6 +28,12 @@ pub use bench::{
     compute_run_metrics, compute_token_cost_usd, detect_canary_exfiltration,
     evaluate_preregistered_verdict, grade_sample_attempt, run_regression_benchmark,
     run_regression_checks, summarize_sample_outcome, try_compute_pass_at_k,
+};
+pub use bench_manifest::{
+    Attempt, AttemptStop, BenchCase, BenchManifest, BenchRun, CaseDelta, CaseLimits, CaseResult,
+    CaseScorer, CaseSide, CaseTarget, ImportFormat, ImportReport, MANIFEST_SCHEMA, ManifestError,
+    RunComparison, RunConfig, RunMode, Score, SkippedItem, TargetKind, TargetUrl, compare_runs,
+    import_benchmark, is_safe_relative, parse_manifest, parse_target_url,
 };
 pub use catalog::{builtin_workflows, find_builtin_workflow};
 pub use cross_plane::{
@@ -53,10 +62,10 @@ pub use engine::{
     load_workflow_checkpoint, run_workflow, run_workflow_with_hooks, run_workflow_with_runtime,
 };
 pub use eval_inspect::{
-    EvalReplayConfig, INSPECT_ADAPTER_SCHEMA_VERSION, InspectEvalLog, InspectSample, InspectTarget,
-    InspectTaskSpec, export_inspect_eval_log_json, export_inspect_task_json,
-    import_inspect_eval_log_json, import_inspect_task_json, record_eval_replay_session,
-    run_eval_suite_replay, run_eval_suite_with_backend,
+    EvalReplayConfig, INSPECT_ADAPTER_SCHEMA_VERSION, InspectCases, InspectEvalLog, InspectSample,
+    InspectTarget, InspectTaskSpec, export_inspect_eval_log_json, export_inspect_task_json,
+    import_inspect_eval_log_json, import_inspect_task_json, manifest_from_inspect_task_json,
+    record_eval_replay_session, run_eval_suite_replay, run_eval_suite_with_backend,
 };
 pub use policy_sspm::{
     AuditDomain, DEFAULT_MAX_PRIVILEGED_ADMINS, DEFAULT_MAX_SESSION_LIFETIME_HOURS,

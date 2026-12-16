@@ -680,20 +680,23 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .pad_xy(0.0, tk.block)
             .gap(tk.gap)
             .child(el().grow(1.0))
-            .children((st.mcp_adding && !st.mcp_servers.is_empty()).then(|| {
-                ui::button(cx, "tools-mcp-add-cancel", "Cancel", Kind::Quiet)
-                    .on_press(|app: &mut App, _| app.tools.mcp_adding = false)
-                    .build(cx)
-            }))
-            .child(
-                ui::button(cx, "tools-mcp-add-btn", "Add server", Kind::Primary)
-                    .disabled(st.mcp_url.trim().is_empty())
-                    .on_press(|app, _| {
-                        add_mcp_server(app);
-                        app.tools.mcp_adding = false;
+            .child({
+                let mut actions = ui::button_row("tools-mcp-add-group");
+                if st.mcp_adding && !st.mcp_servers.is_empty() {
+                    actions = actions.button("tools-mcp-add-cancel", "Cancel", Kind::Quiet, |b| {
+                        b.on_press(|app: &mut App, _| app.tools.mcp_adding = false)
+                    });
+                }
+                let off = st.mcp_url.trim().is_empty();
+                actions
+                    .button("tools-mcp-add-btn", "Add server", Kind::Primary, move |b| {
+                        b.disabled(off).on_press(|app: &mut App, _| {
+                            add_mcp_server(app);
+                            app.tools.mcp_adding = false;
+                        })
                     })
-                    .build(cx),
-            ),
+                    .build(cx)
+            }),
     ];
     let page = col()
         .key("tools-mcp-add")

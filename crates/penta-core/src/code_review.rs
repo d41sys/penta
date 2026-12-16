@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::str::FromStr;
 
 use cap_std::ambient_authority;
@@ -377,8 +376,10 @@ impl ConfinedRepo {
         Ok(out)
     }
 
-    /// Run `git diff --no-ext-diff --no-textconv --no-color --unified=3 <base>..<head> --` safely
-    /// against this repository and parse the output into a structured [`CodeReviewDiff`].
+    /// Run `git diff <base>..<head>` through the hardened runner of [`crate::git_marks`] (empty
+    /// environment, no external diff or text conversion, the repository's configuration checked
+    /// first) against this repository, paths relative to its root, and parse the output into a
+    /// structured [`CodeReviewDiff`].
     pub fn git_diff(
         &self,
         base_ref: &str,
@@ -386,61 +387,12 @@ impl ConfinedRepo {
     ) -> Result<CodeReviewDiff, CodeReviewError> {
         validate_git_ref(base_ref)?;
         validate_git_ref(head_ref)?;
-        let range = format!("{base_ref}..{head_ref}");
-        let git_cwd = normalize_git_cwd_path(&self.root_path);
-
-        let mut child = Command::new("git")
-            .arg("-c")
-            .arg("core.quotepath=false")
-            .arg("-c")
-            .arg("core.fsmonitor=false")
-            .arg("-C")
-            .arg(&git_cwd)
-            .arg("diff")
-            .arg("--no-ext-diff")
-            .arg("--no-textconv")
-            .arg("--no-color")
-            .arg("--unified=3")
-            .arg(&range)
-            .arg("--")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(CodeReviewError::Io(io::Error::other(
-                "failed to capture git diff stdout",
-            )));
+        let run = crate::git_marks::GitRun {
+            cap: MAX_DIFF_BYTES,
+            timeout: std::time::Duration::from_secs(30),
+            ..crate::git_marks::GitRun::default()
         };
-
-        let mut buf = Vec::new();
-        let mut limited = stdout.take(u64::try_from(MAX_DIFF_BYTES).unwrap_or(u64::MAX) + 1);
-        limited.read_to_end(&mut buf)?;
-
-        if buf.len() > MAX_DIFF_BYTES {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(CodeReviewError::DiffTooLarge {
-                limit: MAX_DIFF_BYTES,
-            });
-        }
-
-        let mut stderr_buf = Vec::new();
-        if let Some(stderr) = child.stderr.take() {
-            stderr.take(64 * 1024).read_to_end(&mut stderr_buf)?;
-        }
-
-        let status = child.wait()?;
-        if !status.success() {
-            return Err(CodeReviewError::GitCommandFailed {
-                status: status.code(),
-                stderr: String::from_utf8_lossy(&stderr_buf).trim().to_string(),
-            });
-        }
-
+        let buf = crate::git_marks::diff(self, base_ref, head_ref, &run)?;
         let raw_diff = String::from_utf8_lossy(&buf);
         parse_unified_diff(&raw_diff, Some(base_ref), Some(head_ref))
     }

@@ -1,11 +1,11 @@
-== repo-error
+== folder-error
 focus code-review-repo-path:input
 key a cmd
 type /nonexistent/penta-layout-lint
 press code-review-open-repo
 tick 500
 settle
-== repo-opened
+== folder-opened
 focus code-review-repo-path:input
 key a cmd
 type {fixtures}/review-repo
@@ -14,22 +14,117 @@ tick 500
 settle
 tick 500
 settle
-== file-open
-press code-review-file-row-0
-tick 300
-settle
-tick 300
-settle
 == files-filtered-empty
 focus code-review-file-filter:input
 type zzzz-no-such-file
 tick 100
 settle
-== diff
+== scanned
 focus code-review-file-filter:input
 key a cmd
 key Backspace
+press code-review-scan
+tick 500
+settle
+tick 500
+settle
+== tree-file-open
+press code-review-tree-1
+tick 300
+settle
+tick 300
+settle
+== findings-list
+press code-review-left-view:1
+tick 100
+settle
+== finding-open
+press code-review-find-0
+tick 300
+settle
+tick 300
+settle
+== finding-step
+press code-review-step-1
+tick 100
+settle
+== finding-dismiss-dialog
+press code-review-dismiss
+tick 200
+settle
+== finding-dismissed
+press code-review-dismiss-dialog-primary
+tick 200
+settle
+tick 200
+settle
+== finding-confirmed
+press code-review-find-1
+press code-review-confirm
+tick 200
+settle
+== state-filter
+press code-review-state-filter
+tick 100
+settle
+== lines-selected
+press code-review-left-view:0
+press code-review-tree-1
+tick 300
+settle
+press code-review-vnum-3
+tick 100
+settle
+== agent-dialog
+press code-review-agent-open
+tick 300
+settle
+tick 300
+settle
+== agent-closed
+press code-review-agent-dialog-dismiss
+tick 100
+settle
+== sarif-export
+press code-review-export
+tick 200
+settle
+== sarif-export-error
+focus code-review-sarif-path:input
+key a cmd
+type ../outside.sarif
+press code-review-sarif-dialog-primary
+tick 200
+settle
+== sarif-import
+press code-review-sarif-dialog-dismiss
+press code-review-import
+tick 200
+settle
+== sarif-import-error
+focus code-review-sarif-path:input
+type missing.sarif
+press code-review-sarif-dialog-primary
+tick 200
+settle
+== range
+press code-review-sarif-dialog-dismiss
+press code-review-source:1
+tick 200
+settle
+== range-error
+press code-review-open-repo
+tick 500
+settle
+== diff
 press code-review-tabs:1
+tick 100
+settle
+== diff-sample
+press code-review-toolbar-more
+tick 100
+settle
+press code-review-toolbar-more:menu:1
 tick 100
 settle
 == diff-file
@@ -39,7 +134,6 @@ settle
 == diff-more
 press code-review-toolbar-more
 tick 100
-settle
 == diff-paste
 press code-review-toolbar-more:menu:0
 tick 200
@@ -53,13 +147,6 @@ tick 100
 settle
 == diff-error
 press code-review-diff-cancel
-tick 100
-settle
-== diff-sample
-press code-review-toolbar-more
-tick 100
-settle
-press code-review-toolbar-more:menu:1
 tick 100
 settle
 == hotspots
@@ -96,45 +183,72 @@ settle
 press code-review-hs-category:list:1
 tick 100
 settle
-== variants
+== rules-builtin
 press code-review-tabs:3
 tick 100
 settle
-== variants-run
-press code-review-extract-routes
-tick 500
-settle
-press code-review-variant-generate
+== rule-chosen
+press code-review-rule-2
 tick 100
 settle
-press code-review-sweep-variants
-tick 500
+== rules-variant
+press code-review-rules-view:1
+tick 100
 settle
-tick 1000
+== variant-no-rule-error
+press code-review-run-opengrep
+tick 100
 settle
 == rule-dialog
 press code-review-variant-edit
 tick 200
 settle
-== triage
-press code-review-variant-cancel
+== variant-generated
+focus code-review-variant-id:input
+type F-1
+focus code-review-variant-title:input
+type Sample
+focus code-review-variant-file:input
+type server.js
+focus code-review-variant-line:input
+type 4
+focus code-review-variant-snippet:area
+type db.query(x)
+press code-review-variant-dialog-generate
+tick 200
+settle
+== variant-opengrep
+press code-review-run-opengrep
+tick 800
+settle
+tick 800
+settle
+== rules-routes
+press code-review-rules-view:2
+tick 100
+settle
+== routes-extracted
+press code-review-extract-routes
+tick 500
+settle
+== intake
 press code-review-tabs:4
 tick 100
 settle
-== triage-built
+== intake-built
+press code-review-toolbar-more
+tick 100
+press code-review-toolbar-more:menu:0
+tick 100
+settle
 press code-review-build-triage
 tick 100
 settle
-== triage-markdown
+== intake-markdown
 press code-review-triage-view:1
 tick 100
 settle
-== triage-more
-press code-review-toolbar-more
-tick 100
-settle
-== triage-error
-press code-review-toolbar-more
+== intake-error
 press code-review-triage-view:0
 focus code-review-triage-json:area
 key a cmd
@@ -147,6 +261,11 @@ press code-review-tabs:5
 tick 100
 settle
 == threat-generated
+press code-review-toolbar-more
+tick 100
+press code-review-toolbar-more:menu:0
+tick 100
+settle
 press code-review-generate-threat-model
 tick 100
 settle

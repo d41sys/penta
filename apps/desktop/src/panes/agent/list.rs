@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use weft::kit::{Dropdown, MenuOption};
+use weft::kit::MenuOption;
 use weft::{Align, Builtin, Color, Cx, El, Role, col, row};
 
 use super::autonomous::{delete_chat, new_chat, pin_chat, rename_chat, select_chat};
@@ -88,13 +88,14 @@ fn chat_row(app: &App, cx: &Cx, row_data: &ChatRow, now: i64, compact: bool) -> 
         busy => busy.label().to_string(),
     };
     let menu_key = format!("agent-chat-menu-{id}");
-    let menu = Dropdown::custom(
-        menu_key.as_str(),
+    let menu = ui::dropdown(
+        cx,
+        &menu_key,
         "Chat actions",
         ui::icon_button(cx, &menu_key, "Chat actions", Builtin::Dots).build(cx),
+        app.agent.autonomous.list.menu == Some(id),
     )
     .items(menu_items(row_data))
-    .open(app.agent.autonomous.list.menu == Some(id))
     .on_open(move |app: &mut App, open| {
         app.agent.autonomous.list.menu = open.then_some(id);
     })

@@ -1,0 +1,1012 @@
+//! What the Review section does: reads the saved findings of a folder or a range, scans it,
+//! imports and exports SARIF, runs Opengrep, opens a file, and records what the reviewer
+//! decides about a finding. Reads, scans and writes run off the UI thread; a result is applied
+//! only if nothing changed what it was made for in the meantime.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use penta_core::review::{
+    self as engine, DismissReason, MAX_SARIF_BYTES, ReviewFinding, Triage, TriageState,
+};
+use penta_core::{FileChangeKind, FindingRecord};
+use penta_policy::WorkspaceRoot;
+
+use super::state::{Item, Job, Load, Modal, Source, Summary};
+use super::syntax;
+use super::*;
+
+/// The most bytes of a file the viewer reads, and the most lines it shows.
+pub(super) const MAX_VIEW_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const MAX_VIEW_LINES: usize = 50_000;
+/// The most files a folder is listed to (the confined listing's own bound is lower or equal).
+const MAX_LIST_FILES: usize = 10_000;
+/// The default name of an exported report.
+pub(super) const DEFAULT_SARIF: &str = "penta-review.sarif";
+/// The longest triage note kept, in characters (the store's own limit is 16 KiB of bytes).
+pub(super) const MAX_NOTE_CHARS: usize = 4000;
+
+/// The folder under review: the one that was opened, else the one typed.
+pub(super) fn root_of(st: &State) -> Option<PathBuf> {
+    st.opened_repo_root.clone().or_else(|| {
+        let t = st.repo_path.trim();
+        (!t.is_empty()).then(|| PathBuf::from(t))
+    })
+}
+
+/// The range being reviewed, when the source is one.
+fn range_of(st: &State) -> Result<Option<(String, String)>, String> {
+    if st.review.source == Source::Folder {
+        return Ok(None);
+    }
+    let (b, h) = (
+        st.diff_base_ref.trim().to_string(),
+        st.diff_head_ref.trim().to_string(),
+    );
+    if b.is_empty() || h.is_empty() {
+        return Err("Enter both ends of the range: a base and a head.".to_string());
+    }
+    Ok(Some((b, h)))
+}
+
+/// Everything a read or a scan brings back.
+pub(super) struct Loaded {
+    pub(super) root: PathBuf,
+    pub(super) scope: String,
+    pub(super) files: Vec<String>,
+    pub(super) items: Vec<Item>,
+    pub(super) triage: HashMap<String, Triage>,
+    pub(super) excluded: HashSet<String>,
+    pub(super) summary: Option<Summary>,
+}
+
+/// Reads the folder's (or the range's) files and the findings kept for it, scanning first when
+/// `scan`. Run off the UI thread.
+pub(super) fn load_blocking(
+    root: &Path,
+    range: Option<(String, String)>,
+    store: Option<&penta_core::WorkspaceStore>,
+    scan: bool,
+    cancel: &AtomicBool,
+    now_ms: i64,
+) -> Result<Loaded, String> {
+    let repo = ConfinedRepo::open(root).map_err(|e| e.to_string())?;
+    let root = repo.root_path().to_path_buf();
+    let root_key = root.display().to_string();
+    let (files, diff) = match &range {
+        None => (
+            repo.list_files(MAX_LIST_FILES).map_err(|e| e.to_string())?,
+            None,
+        ),
+        Some((base, head)) => {
+            let diff = repo.git_diff(base, head).map_err(|e| e.to_string())?;
+            let files = diff
+                .files
+                .iter()
+                .filter(|f| !f.is_binary && f.change_kind != FileChangeKind::Deleted)
+                .map(|f| f.path.clone())
+                .collect();
+            (files, Some(diff))
+        }
+    };
+    let scope = match &range {
+        None => root_key.clone(),
+        Some((b, h)) => format!("{root_key}#{b}..{h}"),
+    };
+    let mut summary = None;
+    if scan {
+        let report = engine::scan_files(&repo, &files, cancel);
+        let mut found = report.findings;
+        let mut notes = Vec::new();
+        if let Some(d) = &diff {
+            engine::mark_in_diff(&mut found, &engine::changed_lines(d));
+            found.extend(engine::removed_guard_findings(d));
+            notes.push(
+                "The files are scanned as they are in the folder now, not as they were at the head."
+                    .to_string(),
+            );
+        }
+        if report.cancelled {
+            return Err("The scan was cancelled.".to_string());
+        }
+        let fixed = match store {
+            Some(s) => s
+                .save_review_scan(&scope, "builtin", &found, now_ms)
+                .map_err(|e| e.to_string())?,
+            None => 0,
+        };
+        summary = Some(Summary {
+            scanned: report.scanned,
+            skipped_total: report.skipped_total,
+            skipped: report.skipped,
+            truncated: report.truncated,
+            fixed,
+            changed_files: diff.as_ref().map(|d| d.files.len()),
+            notes,
+        });
+    }
+    let (items, triage, excluded) = match store {
+        Some(s) => (
+            s.list_review_findings(&scope, true)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|(f, fixed)| Item { f, fixed })
+                .collect(),
+            s.list_review_triage(&root_key).map_err(|e| e.to_string())?,
+            s.list_review_excluded_files(&root_key)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .collect(),
+        ),
+        None => (Vec::new(), HashMap::new(), HashSet::new()),
+    };
+    Ok(Loaded {
+        root,
+        scope,
+        files,
+        items,
+        triage,
+        excluded,
+        summary,
+    })
+}
+
+/// Puts a read or a scan into the section. `keep_summary` leaves the last scan's summary
+/// (a plain read, a triage change).
+pub(super) fn apply(app: &mut App, loaded: Loaded) {
+    let st = &mut app.code_review;
+    st.opened_repo_root = Some(loaded.root);
+    if let Some(sum) = loaded.summary {
+        st.review.summary = Some(sum);
+    }
+    st.review.scope = loaded.scope;
+    st.review
+        .apply(loaded.files, loaded.items, loaded.triage, loaded.excluded);
+}
+
+/// Reads what is kept for the folder or range, and its files (no scan).
+pub(super) fn load_action(app: &mut App) {
+    start(app, false);
+}
+
+/// Scans the folder or range with the built-in rules.
+pub(super) fn scan_action(app: &mut App) {
+    start(app, true);
+}
+
+fn start(app: &mut App, scan: bool) {
+    if app.code_review.review.job.is_some() {
+        return;
+    }
+    let Some(root) = root_of(&app.code_review) else {
+        app.code_review.review.error =
+            Some("Enter the folder to review, or open one from Files.".to_string());
+        return;
+    };
+    let range = match range_of(&app.code_review) {
+        Ok(r) => r,
+        Err(e) => {
+            app.code_review.review.error = Some(e);
+            return;
+        }
+    };
+    let store = app.host.as_ref().map(|h| h.store.clone());
+    let r = &mut app.code_review.review;
+    r.gen_ += 1;
+    let gen_ = r.gen_;
+    r.job = Some(if scan { Job::Scan } else { Job::Load });
+    r.error = None;
+    let now = now_ms();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                load_blocking(
+                    &root,
+                    range,
+                    store.as_ref(),
+                    scan,
+                    &AtomicBool::new(false),
+                    now,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, act, res| {
+            if app.code_review.review.gen_ != gen_ {
+                return;
+            }
+            app.code_review.review.job = None;
+            match res {
+                Ok(loaded) => {
+                    let (n, fixed) = (
+                        loaded.items.iter().filter(|i| !i.fixed).count(),
+                        loaded.summary.as_ref().map_or(0, |s| s.fixed),
+                    );
+                    apply(app, loaded);
+                    if scan {
+                        app.toast(
+                            Tone::Success,
+                            format!(
+                                "Scan done: {}{}.",
+                                ui::count_label(n, "finding", "findings"),
+                                if fixed > 0 {
+                                    format!(", {fixed} no longer reported")
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                        );
+                    }
+                    if let Some((file, line)) = app.code_review.review.pending_file.take() {
+                        open_file(app, act, file, line);
+                    }
+                }
+                Err(e) => {
+                    app.code_review.review.pending_file = None;
+                    app.code_review.review.error = Some(e);
+                }
+            }
+        },
+    );
+}
+
+/// The source changed (Folder or Range): what was shown is not what is reviewed now.
+pub(super) fn set_source(app: &mut App, source: Source) {
+    let r = &mut app.code_review.review;
+    if r.source == source {
+        return;
+    }
+    r.source = source;
+    reset_view(app);
+    load_action(app);
+}
+
+/// Forgets the selection and the open file, ahead of reading another folder or range.
+pub(super) fn reset_view(app: &mut App) {
+    let r = &mut app.code_review.review;
+    r.gen_ += 1;
+    r.job = None;
+    r.selected = None;
+    r.step = None;
+    r.viewer = Default::default();
+    r.error = None;
+    r.summary = None;
+}
+
+/// Opens `file` in the viewer with `line` in view: at once when it is shown, else once read.
+pub(super) fn open_file(app: &mut App, act: &mut Act, file: String, line: Option<u32>) {
+    let v = &app.code_review.review.viewer;
+    if v.file.as_deref() == Some(file.as_str()) && v.load == Load::Ready {
+        if let Some(line) = line {
+            scroll_to_line(app, act, line);
+        }
+        return;
+    }
+    let Some(root) = root_of(&app.code_review) else {
+        return;
+    };
+    let r = &mut app.code_review.review;
+    r.viewer.gen_ += 1;
+    let gen_ = r.viewer.gen_;
+    r.viewer.file = Some(file.clone());
+    r.viewer.load = Load::Loading;
+    r.viewer.doc = None;
+    r.viewer.pending = line;
+    r.viewer.selection = None;
+    r.rebuild_rows();
+    app.code_review.ann_file_path = file.clone();
+    let path = file.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || read_doc(&root, &path))
+                .await
+                .map_err(|e| e.to_string())?
+        },
+        move |app, act, res| {
+            let r = &mut app.code_review.review;
+            if r.viewer.gen_ != gen_ {
+                return;
+            }
+            match res {
+                Ok(doc) => {
+                    r.viewer.doc = Some(Arc::new(doc));
+                    r.viewer.load = Load::Ready;
+                    r.rebuild_rows();
+                    if let Some(line) = app.code_review.review.viewer.pending.take() {
+                        scroll_to_line(app, act, line);
+                    }
+                }
+                Err(e) => {
+                    r.viewer.load = Load::Failed(e);
+                    r.viewer.pending = None;
+                    r.rebuild_rows();
+                }
+            }
+        },
+    );
+}
+
+/// Reads `file` under `root` for the viewer, coloured. Run off the UI thread.
+pub(super) fn read_doc(root: &Path, file: &str) -> Result<Doc, String> {
+    let repo = ConfinedRepo::open(root).map_err(|e| e.to_string())?;
+    let bytes = repo
+        .read_file_bytes_with_limit(file, MAX_VIEW_BYTES)
+        .map_err(|e| match e {
+            penta_core::CodeReviewError::FileTooLarge { .. } => format!(
+                "{file} is larger than {} MiB, which is more than the viewer shows.",
+                MAX_VIEW_BYTES / (1024 * 1024)
+            ),
+            other => other.to_string(),
+        })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("{file} is not UTF-8 text, so it is not shown."))?;
+    let mut text = ui::text::sanitize_display(text);
+    let mut cut = false;
+    if let Some((at, _)) = text.match_indices('\n').nth(MAX_VIEW_LINES) {
+        text.truncate(at);
+        cut = true;
+    }
+    let runs = syntax::highlight(file, &text);
+    Ok(Doc::new(file.to_string(), text, runs, cut))
+}
+
+/// Brings `line` of the open file into the middle of the viewer.
+pub(super) fn scroll_to_line(app: &App, act: &mut Act, line: u32) {
+    let v = &app.code_review.review.viewer;
+    if let Some(&row) = v.line_row.get(line.saturating_sub(1) as usize) {
+        act.scroll_center_row(viewer::LIST_KEY, row as usize);
+    }
+}
+
+// ---- Choosing -----------------------------------------------------------------------------
+
+/// Chooses finding `fingerprint`: its file opens with its line in view.
+pub(super) fn select_finding(app: &mut App, act: &mut Act, fingerprint: String) {
+    let r = &mut app.code_review.review;
+    let Some((file, line)) = r.item(&fingerprint).map(|i| (i.f.file.clone(), i.f.line)) else {
+        return;
+    };
+    r.selected = Some(fingerprint);
+    r.step = None;
+    r.rebuild_rows();
+    open_file(app, act, file, Some(line));
+}
+
+/// Goes to step `step` of the chosen finding's trace, in whatever file it is.
+pub(super) fn select_step(app: &mut App, act: &mut Act, step: usize) {
+    let r = &mut app.code_review.review;
+    let Some(t) = r
+        .selected_item()
+        .and_then(|i| i.f.trace.get(step))
+        .map(|t| (t.file.clone(), t.line))
+    else {
+        return;
+    };
+    r.step = Some(step);
+    r.rebuild_rows();
+    open_file(app, act, t.0, Some(t.1));
+}
+
+/// Opens or folds a folder of the tree.
+pub(super) fn toggle_fold(app: &mut App, path: &str) {
+    let r = &mut app.code_review.review;
+    if !r.folds.remove(path) {
+        r.folds.insert(path.to_string());
+    }
+    r.rebuild_tree();
+}
+
+/// The filters or the text filter changed.
+pub(super) fn refilter(app: &mut App) {
+    app.code_review.review.refresh();
+}
+
+// ---- Deciding -----------------------------------------------------------------------------
+
+/// Records what the reviewer decided about `fingerprint`; the screen follows at once, the store
+/// next. A failed write is said in the pane.
+pub(super) fn set_triage(
+    app: &mut App,
+    fingerprint: &str,
+    state: TriageState,
+    reason: Option<DismissReason>,
+    note: &str,
+) {
+    let Some(root) = root_of(&app.code_review) else {
+        return;
+    };
+    let r = &mut app.code_review.review;
+    let linked = r.linked(fingerprint).map(str::to_string);
+    let note: String = note.chars().take(MAX_NOTE_CHARS).collect();
+    let triage = Triage {
+        state,
+        reason: (state == TriageState::Dismissed)
+            .then_some(reason)
+            .flatten(),
+        note,
+        linked_finding_id: linked,
+        updated_at_ms: now_ms(),
+    };
+    r.triage.insert(fingerprint.to_string(), triage.clone());
+    r.refresh();
+    persist(app, root, fingerprint.to_string(), triage);
+}
+
+fn persist(app: &mut App, root: PathBuf, fingerprint: String, triage: Triage) {
+    let Some(store) = app.host.as_ref().map(|h| h.store.clone()) else {
+        return;
+    };
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .set_review_triage(&root.display().to_string(), &fingerprint, &triage)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res: Result<(), String>| {
+            if let Err(e) = res {
+                app.code_review.review.error = Some(format!("The decision was not saved: {e}"));
+            }
+        },
+    );
+}
+
+pub(super) fn confirm(app: &mut App, fingerprint: &str) {
+    let (note, reason) = existing(app, fingerprint);
+    set_triage(app, fingerprint, TriageState::Confirmed, reason, &note);
+}
+
+pub(super) fn reopen(app: &mut App, fingerprint: &str) {
+    set_triage(app, fingerprint, TriageState::Open, None, "");
+}
+
+fn existing(app: &App, fingerprint: &str) -> (String, Option<DismissReason>) {
+    app.code_review
+        .review
+        .triage
+        .get(fingerprint)
+        .map_or((String::new(), None), |t| (t.note.clone(), t.reason))
+}
+
+/// Opens the dismiss dialog on `fingerprint`.
+pub(super) fn ask_dismiss(app: &mut App, fingerprint: &str) {
+    let (note, reason) = existing(app, fingerprint);
+    let r = &mut app.code_review.review;
+    r.reason = reason
+        .and_then(|x| DismissReason::ALL.iter().position(|y| *y == x))
+        .unwrap_or(0);
+    r.reason_open = false;
+    r.note = note;
+    r.note_error = None;
+    r.dialog = Some(Modal::Dismiss(fingerprint.to_string()));
+}
+
+pub(super) fn submit_dismiss(app: &mut App) {
+    let Some(Modal::Dismiss(fp)) = app.code_review.review.dialog.clone() else {
+        return;
+    };
+    let (reason, note) = {
+        let r = &app.code_review.review;
+        (r.reason(), r.note.clone())
+    };
+    if note.chars().count() > MAX_NOTE_CHARS {
+        app.code_review.review.note_error = Some(format!(
+            "The note is longer than {MAX_NOTE_CHARS} characters."
+        ));
+        return;
+    }
+    set_triage(app, &fp, TriageState::Dismissed, Some(reason), &note);
+    app.code_review.review.dialog = None;
+}
+
+// ---- Linking a Penta finding --------------------------------------------------------------
+
+/// The id the Penta finding made from `fingerprint` has: the same finding always gets the same.
+pub(super) fn penta_finding_id(fingerprint: &str) -> String {
+    format!("CR-{}", fingerprint.chars().take(12).collect::<String>())
+}
+
+/// A Penta finding for `f`.
+pub(super) fn penta_finding(f: &ReviewFinding, at_ms: i64) -> FindingRecord {
+    let title = engine::rule_info(&f.rule_id).map_or(f.rule_id.as_str(), |r| r.title);
+    let mut summary = format!("{}\n\n{}:{}:{}", f.message, f.file, f.line, f.col);
+    for (i, s) in f.trace.iter().enumerate() {
+        summary.push_str(&format!("\n{}. {}:{} {}", i + 1, s.file, s.line, s.message));
+    }
+    FindingRecord {
+        id: penta_finding_id(&f.fingerprint),
+        title: format!("{title} in {}:{}", f.file, f.line),
+        severity: match f.level {
+            engine::Level::Error => "high",
+            engine::Level::Warning => "medium",
+            engine::Level::Note => "low",
+        }
+        .to_string(),
+        vuln_class: f.cwe.clone().unwrap_or_else(|| f.rule_id.clone()),
+        status: "candidate".to_string(),
+        asset_id: None,
+        traffic_id: None,
+        summary,
+        poc_script: None,
+        created_at_ms: at_ms,
+    }
+}
+
+/// Creates the Penta finding for `fingerprint` (once: pressing again finds it made) and links it.
+pub(super) fn create_penta_finding(app: &mut App, fingerprint: &str) {
+    let Some(item) = app.code_review.review.item(fingerprint).cloned() else {
+        return;
+    };
+    let Some(store) = app.host.as_ref().map(|h| h.store.clone()) else {
+        return;
+    };
+    let record = penta_finding(&item.f, now_ms());
+    let fp = fingerprint.to_string();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                // A finding already made (and perhaps since edited) is kept as it is.
+                if store
+                    .get_finding(&record.id)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    store.upsert_finding(&record).map_err(|e| e.to_string())?;
+                }
+                Ok::<_, String>(record.id)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, _, res| match res {
+            Ok(id) => {
+                link(app, &fp, &id);
+                app.toast(Tone::Success, format!("Finding {id} is in Findings."));
+            }
+            Err(e) => {
+                app.code_review.review.error = Some(format!("The finding was not made: {e}"));
+            }
+        },
+    );
+}
+
+/// Records that `fingerprint` is the Penta finding `id`.
+pub(super) fn link(app: &mut App, fingerprint: &str, id: &str) {
+    let Some(root) = root_of(&app.code_review) else {
+        return;
+    };
+    let r = &mut app.code_review.review;
+    let mut triage = r
+        .triage
+        .get(fingerprint)
+        .cloned()
+        .unwrap_or_else(|| Triage::open(now_ms()));
+    triage.linked_finding_id = Some(id.to_string());
+    triage.updated_at_ms = now_ms();
+    r.triage.insert(fingerprint.to_string(), triage.clone());
+    r.refresh();
+    persist(app, root, fingerprint.to_string(), triage);
+}
+
+/// Opens the Link dialog: the Penta findings to choose from.
+pub(super) fn ask_link(app: &mut App, fingerprint: &str) {
+    let Some(store) = app.host.as_ref().map(|h| h.store.clone()) else {
+        return;
+    };
+    let r = &mut app.code_review.review;
+    r.dialog = Some(Modal::Link(fingerprint.to_string()));
+    r.link_choices.clear();
+    r.link_pick = None;
+    r.link_open = false;
+    r.note_error = None;
+    let fp = fingerprint.to_string();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || store.list_findings().map_err(|e| e.to_string()))
+                .await
+                .map_err(|e| e.to_string())?
+        },
+        move |app, _, res| {
+            let r = &mut app.code_review.review;
+            if r.dialog != Some(Modal::Link(fp)) {
+                return;
+            }
+            match res {
+                Ok(all) => {
+                    r.link_choices = all
+                        .into_iter()
+                        .take(500)
+                        .map(|f| {
+                            let words = format!("{} · {}", f.id, truncate_chars(&f.title, 60));
+                            (f.id, words)
+                        })
+                        .collect();
+                }
+                Err(e) => r.note_error = Some(e),
+            }
+        },
+    );
+}
+
+pub(super) fn submit_link(app: &mut App) {
+    let Some(Modal::Link(fp)) = app.code_review.review.dialog.clone() else {
+        return;
+    };
+    let pick = {
+        let r = &app.code_review.review;
+        r.link_pick
+            .and_then(|i| r.link_choices.get(i))
+            .map(|c| c.0.clone())
+    };
+    match pick {
+        Some(id) => {
+            link(app, &fp, &id);
+            app.code_review.review.dialog = None;
+        }
+        None => app.code_review.review.note_error = Some("Choose a finding to link.".to_string()),
+    }
+}
+
+// ---- Keeping a file from the model --------------------------------------------------------
+
+pub(super) fn toggle_excluded(app: &mut App, file: &str) {
+    let Some(root) = root_of(&app.code_review) else {
+        return;
+    };
+    let Some(store) = app.host.as_ref().map(|h| h.store.clone()) else {
+        return;
+    };
+    // A file whose name says it holds secrets is kept from the model whatever is chosen.
+    let r = &mut app.code_review.review;
+    let now_excluded = !r.excluded.contains(file);
+    if now_excluded {
+        r.excluded.insert(file.to_string());
+    } else {
+        r.excluded.remove(file);
+    }
+    r.viewer.rev = r.viewer.rev.wrapping_add(1);
+    let file = file.to_string();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .set_review_file_excluded(&root.display().to_string(), &file, now_excluded)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res: Result<(), String>| {
+            if let Err(e) = res {
+                app.code_review.review.error = Some(format!("The mark was not saved: {e}"));
+            }
+        },
+    );
+}
+
+// ---- SARIF --------------------------------------------------------------------------------
+
+pub(super) fn ask_import(app: &mut App) {
+    let r = &mut app.code_review.review;
+    r.sarif_error = None;
+    if r.sarif_path.trim().is_empty() {
+        r.sarif_path = String::new();
+    }
+    r.dialog = Some(Modal::ImportSarif);
+}
+
+pub(super) fn ask_export(app: &mut App) {
+    let r = &mut app.code_review.review;
+    r.sarif_error = None;
+    if r.sarif_path.trim().is_empty() {
+        r.sarif_path = DEFAULT_SARIF.to_string();
+    }
+    r.dialog = Some(Modal::ExportSarif);
+}
+
+/// Imports the SARIF file named in the dialog (a path inside the folder under review).
+pub(super) fn import_action(app: &mut App) {
+    let Some(root) = root_of(&app.code_review) else {
+        app.code_review.review.sarif_error = Some("Open a folder first.".to_string());
+        return;
+    };
+    let rel = app.code_review.review.sarif_path.trim().to_string();
+    if rel.is_empty() {
+        app.code_review.review.sarif_error =
+            Some("Enter the report's path in the folder.".to_string());
+        return;
+    }
+    if app.code_review.review.job.is_some() {
+        return;
+    }
+    let store = app.host.as_ref().map(|h| h.store.clone());
+    let scope = app.code_review.review.scope.clone();
+    let range = match range_of(&app.code_review) {
+        Ok(r) => r,
+        Err(e) => {
+            app.code_review.review.sarif_error = Some(e);
+            return;
+        }
+    };
+    let r = &mut app.code_review.review;
+    r.job = Some(Job::Import);
+    r.sarif_error = None;
+    r.gen_ += 1;
+    let gen_ = r.gen_;
+    let now = now_ms();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let jail = WorkspaceRoot::open(&root).map_err(|e| e.to_string())?;
+                let bytes = jail
+                    .read_bytes(&rel, MAX_SARIF_BYTES as u64)
+                    .map_err(|e| format!("{rel}: {e}"))?;
+                let text =
+                    String::from_utf8(bytes).map_err(|_| format!("{rel} is not UTF-8 text."))?;
+                let import = engine::parse_sarif(&text, Some(&root)).map_err(|e| e.to_string())?;
+                let loaded = persist_import(
+                    &root,
+                    range,
+                    store.as_ref(),
+                    &scope,
+                    &format!("sarif:{}", import.tool),
+                    &import,
+                    now,
+                )?;
+                Ok::<_, String>((loaded, import.tool, import.left_out))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, _, res| {
+            if app.code_review.review.gen_ != gen_ {
+                return;
+            }
+            app.code_review.review.job = None;
+            match res {
+                Ok((loaded, tool, left_out)) => {
+                    let n = loaded.items.iter().filter(|i| !i.fixed).count();
+                    apply(app, loaded);
+                    let r = &mut app.code_review.review;
+                    r.dialog = None;
+                    if left_out > 0
+                        && let Some(sum) = r.summary.as_mut()
+                    {
+                        sum.notes.push(format!(
+                            "{left_out} results of {tool} had no usable place and were left out."
+                        ));
+                    }
+                    app.toast(
+                        Tone::Success,
+                        format!("Imported the report of {tool}: {n} findings in all."),
+                    );
+                }
+                Err(e) => app.code_review.review.sarif_error = Some(e),
+            }
+        },
+    );
+}
+
+/// Keeps an imported report's findings as the source `source_key`, with fingerprints that are
+/// that source's own, and reads the whole section back. The report's suppressions are shown,
+/// never applied as a decision.
+fn persist_import(
+    root: &Path,
+    range: Option<(String, String)>,
+    store: Option<&penta_core::WorkspaceStore>,
+    scope: &str,
+    source_key: &str,
+    import: &engine::SarifImport,
+    now: i64,
+) -> Result<Loaded, String> {
+    // The report's own words never decide what we hold: its results are told apart by the
+    // file they came from, and its suppressions are shown as what it says, not applied.
+    let mut findings = import.findings.clone();
+    for f in &mut findings {
+        engine::qualify_fingerprint(source_key, f);
+    }
+    let root_key = root.display().to_string();
+    let scope = if scope.is_empty() { &root_key } else { scope };
+    if let Some(store) = store {
+        store
+            .save_review_scan(scope, source_key, &findings, now)
+            .map_err(|e| e.to_string())?;
+    }
+    load_blocking(root, range, store, false, &AtomicBool::new(false), now)
+}
+
+/// Writes the report of the findings that are still reported to the path in the dialog.
+pub(super) fn export_action(app: &mut App) {
+    let Some(root) = root_of(&app.code_review) else {
+        app.code_review.review.sarif_error = Some("Open a folder first.".to_string());
+        return;
+    };
+    let rel = app.code_review.review.sarif_path.trim().to_string();
+    if rel.is_empty() {
+        app.code_review.review.sarif_error = Some("Enter where to write the report.".to_string());
+        return;
+    }
+    let r = &mut app.code_review.review;
+    let findings: Vec<ReviewFinding> = r
+        .items
+        .iter()
+        .filter(|i| !i.fixed)
+        .map(|i| i.f.clone())
+        .collect();
+    let triage = r.triage.clone();
+    r.job = Some(Job::Export);
+    r.sarif_error = None;
+    r.gen_ += 1;
+    let gen_ = r.gen_;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let text = engine::export_sarif(&findings, &triage);
+                let jail = WorkspaceRoot::open(&root).map_err(|e| e.to_string())?;
+                jail.write_bytes_atomic(&rel, text.as_bytes())
+                    .map_err(|e| format!("{rel}: {e}"))?;
+                Ok::<_, String>((rel, findings.len()))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, _, res| {
+            if app.code_review.review.gen_ != gen_ {
+                return;
+            }
+            app.code_review.review.job = None;
+            match res {
+                Ok((rel, n)) => {
+                    app.code_review.review.dialog = None;
+                    app.toast(
+                        Tone::Success,
+                        format!(
+                            "Wrote {} to {rel}.",
+                            ui::count_label(n, "finding", "findings")
+                        ),
+                    );
+                }
+                Err(e) => app.code_review.review.sarif_error = Some(e),
+            }
+        },
+    );
+}
+
+// ---- Opengrep -----------------------------------------------------------------------------
+
+/// Runs the rule in the Rules section with Opengrep or Semgrep, if either is installed, and
+/// adds what it reports to the findings.
+pub(super) fn run_opengrep_action(app: &mut App) {
+    let Some(rule) = app
+        .code_review
+        .generated_rule
+        .as_ref()
+        .map(|r| r.yaml.clone())
+    else {
+        app.code_review.variant_error =
+            Some("Generate a rule first: it is the rule the tool runs.".to_string());
+        return;
+    };
+    let Some(root) = root_of(&app.code_review) else {
+        app.code_review.variant_error = Some("Open a folder first.".to_string());
+        return;
+    };
+    if app.code_review.review.job.is_some() {
+        return;
+    }
+    let store = app.host.as_ref().map(|h| h.store.clone());
+    let range = match range_of(&app.code_review) {
+        Ok(r) => r,
+        Err(e) => {
+            app.code_review.variant_error = Some(e);
+            return;
+        }
+    };
+    let scope = app.code_review.review.scope.clone();
+    let r = &mut app.code_review.review;
+    r.job = Some(Job::Opengrep);
+    r.opengrep_hint = None;
+    app.code_review.variant_error = None;
+    app.code_review.review.gen_ += 1;
+    let gen_ = app.code_review.review.gen_;
+    let now = now_ms();
+    let data_dir = app.host.as_ref().map(|h| h.workspace_dir.clone());
+    app.spawn(
+        async move {
+            let found = tokio::task::spawn_blocking(opengrep::find)
+                .await
+                .map_err(|e| e.to_string())?;
+            let Some((name, program)) = found else {
+                return Err(opengrep::INSTALL_HINT.to_string());
+            };
+            let canon = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let deny = opengrep::denied_folders(&canon, data_dir.as_deref());
+            let import = opengrep::run(&program, &canon, &rule, &deny).await?;
+            let n = import.findings.len();
+            let loaded = tokio::task::spawn_blocking(move || {
+                persist_import(
+                    &canon,
+                    range,
+                    store.as_ref(),
+                    &scope,
+                    "opengrep",
+                    &import,
+                    now,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok((loaded, name, n))
+        },
+        move |app, _, res| {
+            if app.code_review.review.gen_ != gen_ {
+                return;
+            }
+            app.code_review.review.job = None;
+            match res {
+                Ok((loaded, name, n)) => {
+                    apply(app, loaded);
+                    app.toast(
+                        Tone::Success,
+                        format!(
+                            "{name} reported {}.",
+                            ui::count_label(n, "finding", "findings")
+                        ),
+                    );
+                }
+                Err(e) => {
+                    app.code_review.variant_error = Some(e.clone());
+                    app.code_review.review.opengrep_hint = Some(e);
+                }
+            }
+        },
+    );
+}
+
+/// Keeps `findings` as the whole of what the source `source_key` reports for this folder or
+/// range, and reads the section back.
+pub(super) fn save_source(app: &mut App, source_key: &'static str, findings: Vec<ReviewFinding>) {
+    let Some(root) = root_of(&app.code_review) else {
+        return;
+    };
+    let Some(store) = app.host.as_ref().map(|h| h.store.clone()) else {
+        return;
+    };
+    let range = range_of(&app.code_review).ok().flatten();
+    let scope = app.code_review.review.scope.clone();
+    let now = now_ms();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let scope = if scope.is_empty() {
+                    root.display().to_string()
+                } else {
+                    scope
+                };
+                store
+                    .save_review_scan(&scope, source_key, &findings, now)
+                    .map_err(|e| e.to_string())?;
+                load_blocking(
+                    &root,
+                    range,
+                    Some(&store),
+                    false,
+                    &AtomicBool::new(false),
+                    now,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| match res {
+            Ok(loaded) => apply(app, loaded),
+            Err(e) => app.code_review.review.error = Some(e),
+        },
+    );
+}

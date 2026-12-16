@@ -767,23 +767,12 @@ fn grid_head<'a>(
     cells: impl IntoIterator<Item = (&'a str, f32, bool)>,
 ) -> El<App> {
     let ink = grid::Ink::of(t);
-    let mut head = row()
-        .role(Role::Row)
-        .w_full()
-        .h(ink.row_h)
-        .shrink(0.0)
-        .align(Align::Center);
-    for (d, (label, w, numeric)) in cells.into_iter().enumerate() {
-        head = head.child(grid::header_cell(&ink, d, w, label, numeric));
-    }
-    head.child(
-        el().absolute()
-            .left(0.0)
-            .right(0.0)
-            .bottom(0.0)
-            .h(1.0)
-            .fill(ink.line),
-    )
+    let cells: Vec<_> = cells
+        .into_iter()
+        .enumerate()
+        .map(|(d, (label, w, numeric))| grid::header_cell(&ink, d, w, label, numeric))
+        .collect();
+    grid::head_row(&ink, 0.0, cells)
 }
 
 fn severity_bar(t: &weft::Theme, share: f32, ink: Color) -> El<App> {
@@ -1671,30 +1660,32 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .gap(space::SM)
                 .align(Align::Center)
                 .child(el().grow(1.0))
-                .children(d.editing_goal_id.is_some().then(|| {
-                    ui::button(cx, "dashboard-goal-cancel", "Cancel", Kind::Ghost)
-                        .on_press(|app: &mut App, _| {
-                            app.dashboard.editing_goal_id = None;
-                            app.dashboard.goal_title.clear();
-                            app.dashboard.goal_constraint.clear();
-                            app.dashboard.goal_proof_note.clear();
-                        })
+                .child({
+                    let mut actions = ui::button_row("dashboard-goal-actions");
+                    if d.editing_goal_id.is_some() {
+                        actions =
+                            actions.button("dashboard-goal-cancel", "Cancel", Kind::Ghost, |b| {
+                                b.on_press(|app: &mut App, _| {
+                                    app.dashboard.editing_goal_id = None;
+                                    app.dashboard.goal_title.clear();
+                                    app.dashboard.goal_constraint.clear();
+                                    app.dashboard.goal_proof_note.clear();
+                                })
+                            });
+                    }
+                    actions
+                        .button(
+                            "dashboard-goal-save",
+                            if d.editing_goal_id.is_some() {
+                                "Update goal"
+                            } else {
+                                "Add goal"
+                            },
+                            Kind::Primary,
+                            |b| b.on_press(|app: &mut App, _| save_goal(app)),
+                        )
                         .build(cx)
-                }))
-                .child(
-                    ui::button(
-                        cx,
-                        "dashboard-goal-save",
-                        if d.editing_goal_id.is_some() {
-                            "Update goal"
-                        } else {
-                            "Add goal"
-                        },
-                        Kind::Primary,
-                    )
-                    .on_press(|app: &mut App, _| save_goal(app))
-                    .build(cx),
-                ),
+                }),
         );
     let mut goal_rows = vec![goal_editor];
     if d.goals.is_empty() {
@@ -2061,30 +2052,32 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .gap(space::SM)
                 .align(Align::Center)
                 .child(el().grow(1.0))
-                .children(d.editing_lesson_id.is_some().then(|| {
-                    ui::button(cx, "dashboard-lesson-cancel", "Cancel", Kind::Ghost)
-                        .on_press(|app: &mut App, _| {
-                            app.dashboard.editing_lesson_id = None;
-                            app.dashboard.lesson_title.clear();
-                            app.dashboard.lesson_body.clear();
-                            app.dashboard.lesson_category.clear();
-                        })
+                .child({
+                    let mut actions = ui::button_row("dashboard-lesson-actions");
+                    if d.editing_lesson_id.is_some() {
+                        actions =
+                            actions.button("dashboard-lesson-cancel", "Cancel", Kind::Ghost, |b| {
+                                b.on_press(|app: &mut App, _| {
+                                    app.dashboard.editing_lesson_id = None;
+                                    app.dashboard.lesson_title.clear();
+                                    app.dashboard.lesson_body.clear();
+                                    app.dashboard.lesson_category.clear();
+                                })
+                            });
+                    }
+                    actions
+                        .button(
+                            "dashboard-lesson-save",
+                            if d.editing_lesson_id.is_some() {
+                                "Update lesson"
+                            } else {
+                                "Save lesson"
+                            },
+                            Kind::Primary,
+                            |b| b.on_press(|app: &mut App, _| save_lesson(app)),
+                        )
                         .build(cx)
-                }))
-                .child(
-                    ui::button(
-                        cx,
-                        "dashboard-lesson-save",
-                        if d.editing_lesson_id.is_some() {
-                            "Update lesson"
-                        } else {
-                            "Save lesson"
-                        },
-                        Kind::Quiet,
-                    )
-                    .on_press(|app: &mut App, _| save_lesson(app))
-                    .build(cx),
-                ),
+                }),
         );
     let mut lesson_rows = vec![lesson_editor];
     if d.lessons.is_empty() {

@@ -583,16 +583,19 @@ fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
                     )
                     .child(el().grow(1.0))
                     .child(
-                        ui::button(cx, "settings-prov-cancel", "Cancel", Kind::Ghost)
-                            .on_press(|app: &mut App, _| {
-                                app.scope.agent_page.reset_provider_editor();
+                        ui::button_row("settings-prov-actions")
+                            .button("settings-prov-cancel", "Cancel", Kind::Ghost, |b| {
+                                b.on_press(|app: &mut App, _| {
+                                    app.scope.agent_page.reset_provider_editor();
+                                })
                             })
-                            .build(cx),
-                    )
-                    .child(
-                        ui::button(cx, "settings-prov-save", "Save provider", Kind::Primary)
-                            .loading(s.saving)
-                            .on_press(|app: &mut App, _| save_provider_form(app))
+                            .button("settings-prov-save", "Save provider", Kind::Primary, {
+                                let saving = s.saving;
+                                move |b| {
+                                    b.loading(saving)
+                                        .on_press(|app: &mut App, _| save_provider_form(app))
+                                }
+                            })
                             .build(cx),
                     ),
             );
@@ -885,25 +888,23 @@ fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
                     .w_full(),
             )
             .child(
-                controls(cx)
-                    .child(el().grow(1.0))
-                    .child(
-                        ui::button(cx, "settings-acp-cancel", "Cancel", Kind::Ghost)
-                            .on_press(|app: &mut App, _| {
+                controls(cx).child(el().grow(1.0)).child(
+                    ui::button_row("settings-acp-actions")
+                        .button("settings-acp-cancel", "Cancel", Kind::Ghost, |b| {
+                            b.on_press(|app: &mut App, _| {
                                 app.scope.agent_page.acp_form_open = false;
                             })
-                            .build(cx),
-                    )
-                    .child(
-                        ui::button(cx, "settings-acp-save", "Add agent", Kind::Primary)
-                            .on_press(|app: &mut App, _| {
+                        })
+                        .button("settings-acp-save", "Add agent", Kind::Primary, |b| {
+                            b.on_press(|app: &mut App, _| {
                                 let name = app.scope.agent_page.acp_name.clone();
                                 let cmd = app.scope.agent_page.acp_command.clone();
                                 let model = app.scope.agent_page.acp_model.clone();
                                 add_acp_agent(app, name.clone(), name, cmd, model);
                             })
-                            .build(cx),
-                    ),
+                        })
+                        .build(cx),
+                ),
             );
         body = body.child(form);
     } else {

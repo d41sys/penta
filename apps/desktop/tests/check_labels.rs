@@ -13,6 +13,8 @@ mod common;
 #[path = "common/fill.rs"]
 mod fill;
 mod net;
+#[path = "common/panes.rs"]
+mod pane_seed;
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -118,34 +120,10 @@ fn walk(n: &Value, inside: Option<&str>, at: &str, seen: &mut Seen) {
     }
 }
 
-/// Two Repeater tabs, as the layout lint seeds them, for the pages that press them.
-fn seed_repeater(folder: &Path) {
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
-    let store = penta_core::WorkspaceStore::open(&layout.db_file).unwrap();
-    let tab = |id: &str, name: &str, raw: &str| {
-        serde_json::json!({
-            "id": id, "name": name, "target": "https://shop.example", "raw": raw,
-            "redirectMode": "never", "autoContentLength": true, "http2": false,
-            "history": { "cursor": -1, "entries": [] },
-        })
-    };
-    let tabs = serde_json::json!({
-        "version": 2,
-        "activeTabId": "rep-1",
-        "tabs": [
-            tab("rep-1", "Request 1", "GET /api/products?q=apple HTTP/1.1\nHost: shop.example\n\n"),
-            tab("rep-2", "Request 2", "POST /rest/user/login HTTP/1.1\nHost: shop.example\n\n{}\n"),
-        ],
-    });
-    store
-        .set_kv("repeater_tabs_v2", &tabs.to_string(), common::T0)
-        .unwrap();
-}
-
 /// Opens `title`, walks `id`'s pages and reads each page's tree.
 fn trees(id: &str, title: &str) -> Result<Vec<(String, Value)>, String> {
     let folder = seed_history(&format!("check-labels-{id}"));
-    seed_repeater(&folder);
+    pane_seed::seed_panes(&folder);
     let dir = folder.parent().unwrap().join("trees");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

@@ -1,4 +1,4 @@
-# Dynamic RE & Protocols (W15) smoke & interaction script.
+# Dynamic RE & Protocols smoke & interaction script.
 size 1280 800
 a11y on
 settle
@@ -7,95 +7,92 @@ settle
 key k cmd
 tick 100
 settle
-type Dynamic RE & Protocols
+type Dynamic RE
 tick 100
 key Enter
 tick 200
 settle
 expect shell-island-dynamic-re w > 300
 expect dynamic-re-root w > 300
-expect dynamic-re-proto-body w > 300
+expect dynamic-re-caps w > 300
+expect dynamic-re-cap-lldb-launch w > 200
+expect dynamic-re-cap-endpoint-security w > 200
 
-# Protocols: CAN bus, then the BLE GATT, Modbus TCP and PCAP hex samples from More
-press dynamic-re-proto-dissect
+# Sessions: the builder makes the command; the tools are looked up first
+press dynamic-re-cap-dtruss
 tick 100
 settle
-expect dynamic-re-proto-metrics w > 120
-expect dynamic-re-proto-finding-0 w > 200
-
-press dynamic-re-toolbar-more
-tick 100
-press dynamic-re-toolbar-more:menu:1
+expect dynamic-re-cap-detail w > 100
+focus dynamic-re-opt-program-input:input
+type ./hello
 tick 100
 settle
-expect dynamic-re-proto-finding-0 w > 200
-
-press dynamic-re-toolbar-more
+expect dynamic-re-cmd-preview w > 100
+press dynamic-re-session-row-select
 tick 100
-press dynamic-re-toolbar-more:menu:2
-tick 100
-settle
-expect dynamic-re-proto-finding-0 w > 200
-
-press dynamic-re-toolbar-more
-tick 100
-press dynamic-re-toolbar-more:menu:3
+press dynamic-re-session-row-select:list:4
 tick 100
 settle
-expect dynamic-re-proto-finding-0 w > 200
+expect dynamic-re-run-root w > 100
 
-# Crash triage and promote to finding
+# Results: pasted output becomes a table
 press dynamic-re-tabs:1
 tick 100
 settle
-expect dynamic-re-crash-body w > 300
-press dynamic-re-crash-parse
+expect dynamic-re-results-empty w > 100
+focus dynamic-re-results-text:area
+type 6045 ms  open(path="/etc/hosts", oflag=0x0)
+press dynamic-re-results-parse
+tick 300
+settle
+expect dynamic-re-call-0 w > 100
+press dynamic-re-results-mode:1
 tick 100
 settle
-expect dynamic-re-crash-badges w > 200
-expect dynamic-re-crash-fingerprint w > 120
-expect dynamic-re-crash-frames w > 200
-press dynamic-re-crash-promote
-tick 150
-settle
-expect dynamic-re-crash-promoted-banner w > 120
+expect dynamic-re-string-0 w > 100
 
-# Observer, debugger and fuzzer: each form's Run fills its output well
+# Crash triage and promote to finding
 press dynamic-re-tabs:2
 tick 100
 settle
-expect dynamic-re-observer-body w > 300
-press dynamic-re-observer-render
+expect dynamic-re-crash-empty w > 100
+press dynamic-re-crash-example
 tick 100
+press dynamic-re-crash-example:list:0
+tick 100
+press dynamic-re-crash-parse
+tick 300
 settle
-expect dynamic-re-observer-preview w > 200
+expect dynamic-re-crash-row-0 w > 100
+expect dynamic-re-crash-badges w > 200
+expect dynamic-re-crash-frames w > 200
+press dynamic-re-crash-promote
+tick 300
+settle
+expect dynamic-re-crash-promoted-banner w > 120
 
+# Observer: a template becomes an editable script
 press dynamic-re-tabs:3
 tick 100
 settle
-press dynamic-re-debugger-build
+press dynamic-re-observer-render
 tick 100
 settle
-expect dynamic-re-debugger-preview w > 200
+expect dynamic-re-observer-editor:area w > 200
 
+# Protocols
 press dynamic-re-tabs:4
 tick 100
 settle
-press dynamic-re-fuzzer-build
-tick 100
-settle
-expect dynamic-re-fuzzer-preview w > 200
 
-# Firmware checklist, then the Track 3 plugins and the W15 workflow
+# Firmware checklist, then the plugins and the workflow
 press dynamic-re-tabs:5
 tick 100
 settle
 expect dynamic-re-fw-check-fw-fs-integrity w > 200
-
 press dynamic-re-tabs:6
-tick 100
+tick 300
 settle
-expect dynamic-re-plugin-frida w > 200
 expect dynamic-re-w15-node-0 w > 200
 
 # Narrow resize + dark theme smoke check

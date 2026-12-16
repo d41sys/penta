@@ -38,7 +38,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use weft::kit::{Banner, Dropdown, MenuOption, Tone};
+use weft::kit::{Banner, MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, ImageFit, Picture, col};
 
 use crate::App;
@@ -771,9 +771,8 @@ pub fn edit_dropdown(app: &App, cx: &Cx, key: &str, items: Vec<MenuOption<App>>)
         .icon(Builtin::ChevronDown)
         .build(cx);
     let shut = key.to_string();
-    Dropdown::custom(key, "Edit", trigger)
+    ui::dropdown(cx, key, "Edit", trigger, open)
         .items(items)
-        .open(open)
         .on_open(move |s: &mut App, o| s.shell.overflow = o.then(|| shut.clone()))
         .build(cx)
 }

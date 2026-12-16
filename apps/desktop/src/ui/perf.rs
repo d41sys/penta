@@ -30,7 +30,7 @@ const PHASES: [&str; 9] = [
     "advance", "view", "rows", "place", "solve", "collect", "settle", "targets", "paint",
 ];
 /// The window the surfaces are measured in.
-const WINDOW: (f32, f32) = (1280.0, 800.0);
+pub(super) const WINDOW: (f32, f32) = (1280.0, 800.0);
 
 // ---- The workspace -----------------------------------------------------------------------
 
@@ -50,7 +50,7 @@ const SEGMENTS: [&str; 8] = [
 /// `n` exchanges over 60 hosts with paths of one to four segments and a query, then one whose
 /// response is a `big`-byte JSON document, newest id last. Bodies are a few lines so the store
 /// stays small; the big one is for the message editor.
-fn seed_store(dir: &Path, n: usize, big: usize) {
+pub(super) fn seed_store(dir: &Path, n: usize, big: usize) {
     let layout = WorkspaceLayout::from_root(dir);
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
@@ -1284,6 +1284,21 @@ fn live_traffic_runs_one_view_a_frame_and_shapes_only_new_rows() {
 fn a_code_editor_scrolls_without_running_the_view() {
     let mut b = bench(10, 0);
     b.open(Pane::Privacy);
+    b.press("privacy-inv-view:1");
+    // The editor starts empty: a long document gives it something to scroll.
+    assert!(b.rt.focus("privacy-lineage-editor:input"));
+    b.settle();
+    let doc = format!(
+        "[{}]",
+        (0..200)
+            .map(|i| format!("{{\"surface\": \"service-{i}\", \"fields\": [\"email\"]}}"))
+            .collect::<Vec<_>>()
+            .join(",\n")
+    );
+    b.tick(|rt| {
+        assert!(rt.ime_insert(&doc, None));
+    });
+    b.settle();
     let run = b.scroll("privacy-lineage-input-code-scroll", STEP, FRAMES);
     assert_cheap("a code editor", &run);
 }

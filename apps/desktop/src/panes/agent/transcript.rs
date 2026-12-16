@@ -310,6 +310,11 @@ fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) 
             resolve_tool_call(app, chat_id, id.clone(), decision);
         }
     };
+    let (reject, always, approve) = (
+        decide(ToolCallDecision::Reject),
+        decide(ToolCallDecision::ApproveAlways),
+        decide(ToolCallDecision::Approve),
+    );
     let id_input = call_id.to_string();
     let redirect = app
         .agent
@@ -324,23 +329,25 @@ fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) 
         .gap(tk.gap)
         .align(Align::Center)
         .child(
-            ui::button(cx, &format!("agent-approve-{idx}"), "Allow", Kind::Primary)
-                .on_press(decide(ToolCallDecision::Approve))
-                .build(cx),
-        )
-        .child(
-            ui::button(
-                cx,
-                &format!("agent-always-{idx}"),
-                "Always allow",
-                Kind::Quiet,
-            )
-            .on_press(decide(ToolCallDecision::ApproveAlways))
-            .build(cx),
-        )
-        .child(
-            ui::button(cx, &format!("agent-reject-{idx}"), "Deny", Kind::Danger)
-                .on_press(decide(ToolCallDecision::Reject))
+            ui::button_row(&format!("agent-gate-{idx}-actions"))
+                .button(
+                    &format!("agent-reject-{idx}"),
+                    "Deny",
+                    Kind::Danger,
+                    move |b| b.on_press(reject),
+                )
+                .button(
+                    &format!("agent-always-{idx}"),
+                    "Always allow",
+                    Kind::Quiet,
+                    move |b| b.on_press(always),
+                )
+                .button(
+                    &format!("agent-approve-{idx}"),
+                    "Allow",
+                    Kind::Primary,
+                    move |b| b.on_press(approve),
+                )
                 .build(cx),
         )
         .child(
@@ -367,27 +374,39 @@ fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) 
 fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let mut actions = wrap_row().w_full().gap(tk.gap).align(Align::Center);
+    let mut group = ui::button_row("agent-acp-perm-actions");
+    let mut primary_taken = false;
     for (idx, opt) in perm.options.iter().enumerate() {
         let key = perm.key.clone();
         let opt_id = Some(opt.option_id.clone());
         let kind = match opt.kind.as_str() {
-            "allow_once" => Kind::Primary,
+            // The agent may offer several "allow once" options: only the first is the primary.
+            "allow_once" if !primary_taken => {
+                primary_taken = true;
+                Kind::Primary
+            }
             "reject_once" | "reject_always" => Kind::Danger,
             _ => Kind::Quiet,
         };
-        actions = actions.child(
-            ui::button(cx, &format!("agent-acp-perm-opt-{idx}"), &opt.name, kind)
-                .on_press(move |app: &mut App, _| {
+        group = group.button(
+            &format!("agent-acp-perm-opt-{idx}"),
+            &opt.name,
+            kind,
+            move |b| {
+                b.on_press(move |app: &mut App, _| {
                     respond_permission(app, key.clone(), opt_id.clone());
                 })
-                .build(cx),
+            },
         );
     }
     let cancel_key = perm.key.clone();
-    actions = actions.child(
-        ui::button(cx, "agent-acp-perm-cancel", "Deny", Kind::Ghost)
-            .on_press(move |app: &mut App, _| respond_permission(app, cancel_key.clone(), None))
+    let actions = wrap_row().w_full().gap(tk.gap).align(Align::Center).child(
+        group
+            .button("agent-acp-perm-cancel", "Deny", Kind::Ghost, move |b| {
+                b.on_press(move |app: &mut App, _| {
+                    respond_permission(app, cancel_key.clone(), None)
+                })
+            })
             .build(cx),
     );
     let mut block = col()

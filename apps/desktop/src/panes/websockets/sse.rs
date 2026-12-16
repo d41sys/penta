@@ -132,7 +132,7 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .key("intercept-sse")
         .w_full()
         .h_full()
-        .child(head("intercept-sse-head", cx, &ink, &cols(&ink, size)))
+        .child(head("intercept-sse-head", &ink, &cols(&ink, size)))
         .child(
             col()
                 .w_full()

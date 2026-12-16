@@ -18,12 +18,20 @@ yaxpeax-arch.workspace = true
 petgraph.workspace = true
 rusqlite.workspace = true
 regex.workspace = true
+tree-sitter.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-python.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[features]
+# Builders for small ELF, Mach-O and PE executables, for other crates' tests.
+samples = []
 
 [lints]
 workspace = true

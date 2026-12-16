@@ -531,13 +531,13 @@ fn rename_bar(cx: &Cx, draft: &str) -> El<App> {
                 .grow(1.0),
         )
         .child(
-            ui::button(cx, "scans-rename-save", "Save", Kind::Primary)
-                .on_press(|app: &mut App, _| super::commit_rename(app))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "scans-rename-cancel", "Cancel", Kind::Ghost)
-                .on_press(|app: &mut App, _| app.scans.renaming = None)
+            ui::button_row("scans-rename-actions")
+                .button("scans-rename-cancel", "Cancel", Kind::Ghost, |b| {
+                    b.on_press(|app: &mut App, _| app.scans.renaming = None)
+                })
+                .button("scans-rename-save", "Save", Kind::Primary, |b| {
+                    b.on_press(|app: &mut App, _| super::commit_rename(app))
+                })
                 .build(cx),
         )
 }

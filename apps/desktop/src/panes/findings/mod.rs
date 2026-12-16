@@ -25,7 +25,6 @@ mod model;
 mod passive;
 mod queue;
 mod sla;
-mod table;
 #[cfg(test)]
 mod tests;
 
@@ -50,12 +49,15 @@ use crate::ui::{self, Size};
 use edit::Draft;
 use issues::{DEFAULT_COLS, NCOLS};
 
+use crate::ui::listing::{self as table, Cache};
 pub(crate) use model::{
     DAY_MS, IssueRow, Mttr, WeekCount, load_issue_rows, mttr_by_severity, weekly_trend,
 };
 use model::{ExportFormat, FindingsTab, RedactedExport, lane_label, triage_label};
 pub(crate) use sla::mttr_days;
-use table::{Cache, Listing};
+
+/// The rows a table lists: places in the pane's issues.
+type Listing = table::Listing<usize>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenMenu {
@@ -110,8 +112,8 @@ pub struct State {
     /// How many of `issues` the queue lists, whatever its filters.
     queue_total: usize,
     /// The rows each table lists, held until what they are made from changes.
-    issue_list: Cache,
-    queue_list: Cache,
+    issue_list: Cache<usize>,
+    queue_list: Cache<usize>,
     passive_alerts: Vec<PassiveAlertRecord>,
     coverage: Vec<CoverageEntryRecord>,
     /// The recorded exchanges the issues point at, by id.
@@ -357,7 +359,6 @@ impl State {
         ));
         self.issue_list.get(stamp, || {
             Listing::new(
-                &self.issues,
                 model::filter_issues(
                     &self.issues,
                     &self.severities,
@@ -365,6 +366,7 @@ impl State {
                     &self.lanes,
                     &self.issues_search,
                 ),
+                |&at| self.issues[at].finding.id.clone(),
             )
         })
     }
@@ -374,12 +376,12 @@ impl State {
         let stamp = table::stamp((self.issues_rev, self.queue_lane, self.queue_class));
         self.queue_list.get(stamp, || {
             Listing::new(
-                &self.issues,
                 model::queue_rows(
                     &self.issues,
                     QUEUE_LANES[self.queue_lane],
                     self.queue_class.checked_sub(1),
                 ),
+                |&at| self.issues[at].finding.id.clone(),
             )
         })
     }
@@ -391,7 +393,7 @@ impl State {
             .queue_selected
             .as_deref()
             .and_then(|id| self.issue_at.get(id))
-            .filter(|&&at| rows.lists(at));
+            .filter(|&&at| rows.lists(&at));
         let at = picked.or_else(|| rows.rows.first())?;
         Some(&*self.issues[*at])
     }

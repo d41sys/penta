@@ -53,6 +53,11 @@ portable-pty = "0.9"
 mlua = { version = "0.10", features = ["luau", "vendored", "serialize"] }
 clap = { version = "4", features = ["derive"] }
 regex = "1"
+# Built-in code review rules: intra-function taint on JS/TS and Python syntax trees (MIT).
+tree-sitter = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-python = "0.25"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = "1"
 brotli-decompressor = "5"
@@ -64,6 +69,8 @@ cvss = { version = "3.0", features = ["v4", "serde"] }
 keyring = "4.2"
 time = "0.3"
 x509-parser = "0.18"
+# Sigma rule parsing and evaluation for the Crypto and Blue Ops detection tests (MIT or Apache-2.0).
+sigma-rust = "0.7"
 proptest = "1"
 shell-words = "1.1"
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }

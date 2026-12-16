@@ -1,128 +1,130 @@
-== tool-select-open
-press blue-crypto-tool-select
+== tls-demo
+press blue-crypto-tls-demo
 tick 100
 settle
-== saml
-press blue-crypto-tool-select:list:1
+expect blue-crypto-tls-result w > 100
+== tls-suites
+press blue-crypto-tls-section:1
 tick 100
 settle
-== samples-more
-press blue-crypto-input-bar-more
+== tls-certificates
+press blue-crypto-tls-section:2
 tick 100
 settle
-== saml-hardened
-press blue-crypto-input-bar-more:menu:1
+== tls-findings
+press blue-crypto-tls-section:3
 tick 100
 settle
-== nonce-timing
-press blue-crypto-tool-select
+== tls-grade
+press blue-crypto-tls-section:4
 tick 100
 settle
-press blue-crypto-tool-select:list:2
+== tls-error-over-result
+press blue-crypto-tls-run
 tick 100
 settle
-== zeroize-kat
-press blue-crypto-tool-select
-tick 100
-settle
-press blue-crypto-tool-select:list:3
-tick 100
-settle
-press blue-crypto-run-kat
-tick 100
-settle
-== finding-picked
-press blue-crypto-finding-1
-tick 100
-settle
-== detection
+== inventory
 press blue-crypto-tabs:1
+tick 300
+settle
+expect blue-crypto-inv-root w > 100
+== inventory-demo
+press blue-crypto-inv-demo
 tick 100
 settle
-== detection-engine-open
-press blue-crypto-det-engine
+expect blue-crypto-inv-grid w > 100
+== inventory-row-chosen
+press blue-crypto-inv-row-0
 tick 100
 settle
-== detection-yara
-press blue-crypto-det-engine:list:0
+== inventory-weak-only
+press blue-crypto-inv-show:1
 tick 100
 settle
-== detection-run
-press blue-crypto-det-engine
-tick 100
-settle
-press blue-crypto-det-engine:list:2
-tick 100
-settle
-press blue-crypto-det-run
-tick 100
-settle
-== detection-format-open
-press blue-crypto-det-export-fmt
-tick 100
-settle
-== detection-spl
-press blue-crypto-det-export-fmt:list:2
-tick 100
-settle
-== cti
+== detection-empty
 press blue-crypto-tabs:2
 tick 100
 settle
-== cti-correlated
-press blue-crypto-cti-sample-toggle
+== detection-demo
+press blue-crypto-det-demo
+tick 400
+settle
+== detection-cases
+press blue-crypto-det-view:1
 tick 100
 settle
-== cti-view-open
-press blue-crypto-cti-view
+== detection-fields
+press blue-crypto-det-view:2
 tick 100
 settle
-== audit-log
-press blue-crypto-cti-view:list:1
+== detection-yara
+press blue-crypto-det-lang:1
 tick 100
 settle
-== audit-entra
-press blue-crypto-audit-src
+== detection-yara-demo
+press blue-crypto-det-subset-demo
 tick 100
 settle
-press blue-crypto-audit-src:list:1
+== detection-falco
+press blue-crypto-det-lang:2
 tick 100
 settle
-== purple
-press blue-crypto-cti-view
-tick 100
-settle
-press blue-crypto-cti-view:list:2
-tick 100
-settle
-press blue-crypto-purple-run
-tick 100
-settle
-== tabletop
+== audit-empty
 press blue-crypto-tabs:3
 tick 100
 settle
-== tabletop-choice
-press blue-crypto-tt-choice-0
+== audit-demo
+press blue-crypto-audit-empty-demo
 tick 100
 settle
-== tabletop-step
-press blue-crypto-tt-submit
+expect blue-crypto-finding-0 w > 100
+== audit-finding-picked
+press blue-crypto-finding-1
 tick 100
 settle
-== tabletop-aar
-press blue-crypto-tt-submit
+== audit-tool-open
+press blue-crypto-tool-select
 tick 100
 settle
-press blue-crypto-tt-submit
+== audit-nonce-timing
+press blue-crypto-tool-select:list:2
 tick 100
 settle
-press blue-crypto-tt-submit
+press blue-crypto-input-bar-more
+press blue-crypto-input-bar-more:menu:0
 tick 100
 settle
-press blue-crypto-tt-submit
+== audit-kat
+press blue-crypto-run-kat
 tick 100
 settle
-press blue-crypto-tt-finalize
+== cti-empty
+press blue-crypto-tabs:4
+tick 100
+settle
+== cti-demo
+press blue-crypto-cti-idle-demo
+tick 100
+settle
+== cti-audit-log
+press blue-crypto-cti-view
+press blue-crypto-cti-view:list:1
+tick 100
+settle
+== cti-audit-demo
+press blue-crypto-audit-idle-demo
+tick 100
+settle
+== cti-purple
+press blue-crypto-cti-view
+press blue-crypto-cti-view:list:2
+tick 100
+settle
+== cti-purple-demo
+press blue-crypto-purple-idle-demo
+tick 100
+settle
+== tabletop
+press blue-crypto-tabs:5
 tick 100
 settle

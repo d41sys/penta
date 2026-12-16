@@ -1214,55 +1214,60 @@ fn plugin_detail(app: &App, cx: &Cx, size: Size, d: &Detail) -> El<App> {
     let running = plugins::is_running(&st.plugins, d.id);
 
     // Install, update and remove, in the part's strip.
-    let mut actions: Vec<El<App>> = Vec::new();
+    // One primary: Update when there is one, else Install; Remove is plain.
+    let mut group = ui::button_row("extensions-detail-actions");
     if let Some(bundle) = &d.bundle {
         let (id, dir) = (d.id.to_string(), bundle.clone());
-        actions.push(
-            ui::button(cx, "extensions-detail-install", "Install", Kind::Primary)
-                .icon(Builtin::Download)
-                .disabled(
-                    busy || app.host.is_none()
-                        || bundle.is_none()
-                        || permissions::unreadable(d.perms),
-                )
+        let kind = if d.update.is_some() {
+            Kind::Quiet
+        } else {
+            Kind::Primary
+        };
+        let off =
+            busy || app.host.is_none() || bundle.is_none() || permissions::unreadable(d.perms);
+        group = group.button("extensions-detail-install", "Install", kind, move |b| {
+            b.icon(Builtin::Download)
+                .disabled(off)
                 .on_press(move |app: &mut App, _| {
                     plugins::install_from_store(app, id.clone(), dir.clone());
                 })
-                .build(cx),
-        );
+        });
     }
     if let Some(a) = d.update {
         let (id, dir) = (d.id.to_string(), a.plugin.bundle_dir.clone());
-        actions.push(
-            ui::button(
-                cx,
-                "extensions-detail-update",
-                &format!("Update to {}", a.plugin.version),
-                Kind::Primary,
-            )
-            .icon(Builtin::Download)
-            .disabled(
-                busy || app.host.is_none()
-                    || dir.is_none()
-                    || running
-                    || permissions::unreadable(&a.permissions),
-            )
-            .on_press(move |app: &mut App, _| {
-                plugins::install_from_store(app, id.clone(), dir.clone());
-            })
-            .build(cx),
+        let off = busy
+            || app.host.is_none()
+            || dir.is_none()
+            || running
+            || permissions::unreadable(&a.permissions);
+        group = group.button(
+            "extensions-detail-update",
+            &format!("Update to {}", a.plugin.version),
+            Kind::Primary,
+            move |b| {
+                b.icon(Builtin::Download)
+                    .disabled(off)
+                    .on_press(move |app: &mut App, _| {
+                        plugins::install_from_store(app, id.clone(), dir.clone());
+                    })
+            },
         );
     }
     if d.installed.is_some() {
         let id = d.id.to_string();
-        actions.push(
-            ui::button(cx, "extensions-detail-remove", "Remove", Kind::Ghost)
-                .icon(Builtin::Trash)
-                .disabled(busy || app.host.is_none() || running)
-                .on_press(move |app: &mut App, _| plugins::request_remove(app, id.clone()))
-                .build(cx),
+        let off = busy || app.host.is_none() || running;
+        group = group.button(
+            "extensions-detail-remove",
+            "Remove",
+            Kind::Ghost,
+            move |b| {
+                b.icon(Builtin::Trash)
+                    .disabled(off)
+                    .on_press(move |app: &mut App, _| plugins::request_remove(app, id.clone()))
+            },
         );
     }
+    let actions = vec![group.build(cx)];
     let status = match (work, failed) {
         (Some(w), _) => Some((w.words().to_string(), Tone::Neutral)),
         (None, Some(_)) => Some(("Failed".to_string(), Tone::Danger)),

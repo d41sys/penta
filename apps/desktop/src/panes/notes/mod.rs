@@ -438,7 +438,7 @@ pub(crate) fn find_target(app: &App) -> Option<(&str, &'static str, crate::shell
             st.skill_draft.as_str(),
             "notes-skill-textarea:area",
             |s, v| {
-                s.notes.skill_draft = ui::text::sanitize_display(v);
+                s.notes.skill_draft = ui::text::strip_bom(v);
                 s.notes.skill_md.set(&s.notes.skill_draft);
             },
         )),

@@ -1,9 +1,9 @@
-# Policy & GRC (W19) smoke & interaction script.
+# Policy & GRC: choose a framework, set a control's status, link evidence, see the gap, export.
 size 1280 800
 a11y on
 settle
 
-# Open Policy & GRC via Command Palette
+# Open Policy & GRC from the command palette: a new workspace has chosen no framework.
 key k cmd
 tick 100
 settle
@@ -14,134 +14,177 @@ tick 200
 settle
 expect shell-island-policy-grc w > 300
 expect policy-grc-root w > 300
-expect policy-grc-policy-body w > 300
+expect policy-grc-no-framework w > 200
 
-# Tab 1: Policy and SSPM: posture score, CIS/NIST/SOC2 findings, filters & BLAKE3 receipt
-expect policy-grc-policy-metrics w > 200
-expect policy-grc-finding-0 w > 200
+# Choose NIST SP 800-53: its catalogue lists, and with nothing assessed every control is a gap.
+press policy-grc-framework
+tick 100
+settle
+press policy-grc-framework:list:1
+tick 500
+settle
+expect policy-grc-controls-grid w > 200
+expect policy-grc-control-AC-2 w > 100
+expect policy-grc-count text contains 1014
 
-press policy-grc-policy-bar-more
+# A control's detail: its requirement and its form.
+press policy-grc-control-AC-2
 tick 100
 settle
-press policy-grc-policy-bar-more:menu:1
-tick 100
-settle
-expect policy-grc-policy-clean w > 200
+expect policy-grc-detail w > 200
+expect policy-grc-requirement w > 100
 
-press policy-grc-policy-bar-more
+# Set its status (the Gaps page below shows it took).
+press policy-grc-status
 tick 100
 settle
-press policy-grc-policy-bar-more:menu:0
-tick 100
+press policy-grc-status:list:1
+tick 300
 settle
-expect policy-grc-finding-0 w > 200
+expect policy-grc-owner w > 100
 
-press policy-grc-domain-filter
+# Owner and note are saved with the status.
+focus policy-grc-owner:input
+type Platform security
 tick 100
 settle
-press policy-grc-domain-filter:list:2
-tick 100
-settle
-expect policy-grc-finding-0 w > 200
-
-press policy-grc-domain-filter
-tick 100
-settle
-press policy-grc-domain-filter:list:0
+focus policy-grc-note:area
+type Accounts come from the identity provider.
 tick 100
 settle
 
-press policy-grc-audit-run
-tick 100
-settle
-expect policy-grc-finding-0 w > 200
-
-# Tab 2: Abuse control: fail-closed ScopePolicy check against default workspace
-press policy-grc-tabs:1
-tick 100
-settle
-expect policy-grc-ace-body w > 300
-expect policy-grc-ace-empty w > 200
-
-press policy-grc-ace-run
+# The search finds a control by its id.
+focus policy-grc-search:input
+type AC-2
 tick 200
 settle
-expect policy-grc-ace-error w > 200
+expect policy-grc-control-AC-2 w > 100
+expect-missing policy-grc-control-AC-1
 
-# Tab 3: Compliance and maturity: control-drift diff, TPRM questionnaire, SAMM & NIST CSF 2.0
+# Evidence: link a History exchange to the control.
+press policy-grc-tabs:1
+tick 400
+settle
+expect policy-grc-evidence-target w > 100
+press policy-grc-source:2
+tick 400
+settle
+expect policy-grc-evidence-grid w > 200
+press policy-grc-candidate-traffic:1
+tick 100
+settle
+press policy-grc-link
+tick 400
+settle
+expect policy-grc-candidate-traffic:1 w > 100
+
+# The link shows in the control's own evidence list.
+press policy-grc-tabs:0
+tick 300
+settle
+expect policy-grc-ev-0 w > 100
+
+# A file that is not in the workspace is refused.
+press policy-grc-tabs:1
+tick 300
+settle
+press policy-grc-source:3
+tick 200
+settle
+focus policy-grc-file-path:input
+type reports/not-there.pdf
+press policy-grc-link
+tick 300
+settle
+expect policy-grc-file-error w > 100
+
+# Gaps: AC-2 is implemented, so it is not among the "Not assessed" gaps, and it is not a gap
+# for want of evidence either.
 press policy-grc-tabs:2
+tick 300
+settle
+expect policy-grc-gaps-grid w > 200
+expect policy-grc-gap-AC-1 w > 100
+expect-missing policy-grc-gap-AC-2
+press policy-grc-gap-kind
 tick 100
 settle
-expect policy-grc-cm-body w > 300
-expect policy-grc-drift-metrics w > 200
-expect policy-grc-drift-item-0 w > 200
-expect policy-grc-tprm-metrics w > 200
-expect policy-grc-tprm-ans-0 w > 200
-expect policy-grc-maturity-metrics w > 200
-expect policy-grc-maturity-gap-0 w > 200
-
-press policy-grc-cm-run
+press policy-grc-gap-kind:list:1
+tick 300
+settle
+expect policy-grc-gap-AC-1 w > 100
+press policy-grc-gap-kind
 tick 100
 settle
-expect policy-grc-drift-metrics w > 200
-
-press policy-grc-cm-export
-tick 100
+press policy-grc-gap-kind:list:0
+tick 300
 settle
-expect policy-grc-export-body w > 300
-expect policy-grc-export-panel w > 200
+expect policy-grc-gaps-grid w > 200
 
-# Tab 4: Attestation and export: Markdown, HTML, Board GRC HTML, redaction gate & W19 DAG
+# Export: the preview shows what the pane holds; the format changes it.
 press policy-grc-tabs:3
+tick 500
+settle
+expect policy-grc-export-preview w > 200
+press policy-grc-export-format
 tick 100
 settle
-expect policy-grc-export-body w > 300
-expect policy-grc-export-metrics w > 200
-expect policy-grc-export-panel w > 200
-expect policy-grc-retest-register w > 200
-expect policy-grc-w19-dag w > 200
+press policy-grc-export-format:list:2
+tick 400
+settle
+expect policy-grc-export-preview w > 200
+press policy-grc-export-save
+tick 500
+settle
+expect-missing policy-grc-overwrite-dialog
+press policy-grc-export-save
+tick 500
+settle
+expect policy-grc-overwrite-dialog-primary w > 50
+press policy-grc-overwrite-dialog-dismiss
+tick 200
+settle
 
-press policy-grc-export-fmt
-tick 100
+# Checks keeps the tools the pane had before: audit, abuse control, drift, attestation.
+press policy-grc-tabs:4
+tick 300
 settle
-press policy-grc-export-fmt:list:1
-tick 100
+expect policy-grc-checks w > 300
+press policy-grc-policy-demo
+tick 400
 settle
-expect policy-grc-export-panel w > 200
+expect policy-grc-finding-1 w > 100
+press policy-grc-check-tool:1
+tick 200
+settle
+expect policy-grc-ace-demo w > 50
+press policy-grc-check-tool:2
+tick 200
+settle
+press policy-grc-check-tool:3
+tick 200
+settle
 
-press policy-grc-export-fmt
+# Import dialog: opens from the Controls toolbar and closes without importing.
+press policy-grc-tabs:0
+tick 200
+settle
+press policy-grc-import
 tick 100
 settle
-press policy-grc-export-fmt:list:2
+expect policy-grc-import-dialog w > 200
+press policy-grc-import-dialog-dismiss
 tick 100
 settle
-expect policy-grc-export-panel w > 200
+expect-missing policy-grc-import-dialog
 
-press policy-grc-export-bar-more
-tick 100
-settle
-press policy-grc-export-bar-more:menu:1
-tick 100
-settle
-expect policy-grc-export-panel w > 200
-
-press policy-grc-export-bar-more
-tick 100
-settle
-press policy-grc-export-bar-more:menu:0
-tick 100
-settle
-press policy-grc-export-run
-tick 100
-settle
-expect policy-grc-export-panel w > 200
-
-# Narrow resize + dark theme smoke check
+# A narrow window and the dark theme.
 size 900 600
 dark on
 tick 100
 settle
 expect shell-island-policy-grc w > 300
+expect policy-grc-controls-grid w > 100
 dark off
 size 1280 800
 settle

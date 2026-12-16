@@ -459,37 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn in_lines_a_side_by_side_detail_panel_has_its_top_left_corner_round_and_outlined() {
-        let (_dir, mut rt) = window(Parts::Lines);
-        let corner = rt.rect_of("sp:corner").expect("the panel's outline");
-        let (list, panel) = (rt.rect_of("sa").unwrap(), rt.rect_of("sb").unwrap());
-        // It starts on the divider, a row above the panel's content, and takes no room.
-        assert_eq!(corner.x, list.x + list.w);
-        assert_eq!(
-            corner.y + 1.0,
-            panel.y,
-            "the panel leaves its top row for the line"
-        );
-        assert_eq!(panel.x, rt.rect_of("sp:divider").unwrap().right());
-        let rect = format!("rect: {corner:?}");
-        let cmds: Vec<String> = rt.frame().cmds.iter().map(|c| format!("{c:?}")).collect();
-        let border = cmds
-            .iter()
-            .find(|c| c.starts_with("Border {") && c.contains(&rect))
-            .expect("the outline is drawn");
-        let radius = Tokens::of(&Appearance::default().themes().0).radius.panel;
-        assert!(radius > 0.0);
-        assert!(
-            border.contains(&format!("tl: {radius:?}"))
-                && border.contains("tr: 0.0")
-                && border.contains("br: 0.0")
-                && border.contains("bl: 0.0"),
-            "{border}"
-        );
-    }
-
-    #[test]
-    fn the_panel_outline_never_takes_the_pointer_from_what_is_in_the_panel() {
+    fn the_dividers_grab_zone_never_takes_the_pointer_from_what_is_in_the_panel() {
         for parts in Parts::ALL {
             let (_dir, mut rt) = window_of(parts, live_view);
             rt.advance(0.1);
@@ -516,14 +486,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn surfaces_and_stacked_splits_have_no_outline_corner() {
-        let (_dir, mut rt) = window(Parts::Surfaces);
-        assert!(rt.rect_of("sp:corner").is_none());
-        let (_dir, mut rt) = window_of(Parts::Lines, stacked_view);
-        assert!(rt.rect_of("st:corner").is_none());
     }
 
     #[test]

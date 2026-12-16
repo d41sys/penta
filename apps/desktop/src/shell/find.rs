@@ -765,15 +765,15 @@ pub fn bar(app: &App, cx: &Cx, pane: Pane) -> Option<El<App>> {
             .children(lead())
             .child(field)
             .child(
-                ui::button(cx, "find-replace-one", "Replace", Kind::Quiet)
-                    .disabled(total == 0)
-                    .on_press(|s: &mut App, a| replace_one(s, a))
-                    .build(cx),
-            )
-            .child(
-                ui::button(cx, "find-replace-all", "Replace all", Kind::Quiet)
-                    .disabled(total == 0)
-                    .on_press(|s: &mut App, a| replace_all(s, a))
+                ui::button_row("find-replace-actions")
+                    .button("find-replace-all", "Replace all", Kind::Quiet, move |b| {
+                        b.disabled(total == 0)
+                            .on_press(|s: &mut App, a| replace_all(s, a))
+                    })
+                    .button("find-replace-one", "Replace", Kind::Primary, move |b| {
+                        b.disabled(total == 0)
+                            .on_press(|s: &mut App, a| replace_one(s, a))
+                    })
                     .build(cx),
             )
     });

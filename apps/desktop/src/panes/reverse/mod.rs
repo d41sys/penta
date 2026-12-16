@@ -1,69 +1,113 @@
-//! Reverse Engineering: a CodeBrowser for one binary from the workspace folder. The engine is
-//! `penta_core::re` (loading, disassembly, functions, references, strings, pseudo-C); this
-//! pane reads the file through `penta_policy::WorkspaceRoot`, analyses it off the UI thread
-//! with progress and cancel, and keeps the names and comments in `re/<blake3>.json` in the
-//! workspace, saved through `penta_plugins::save_re_edit` like the MCP `re_*` tools, so an
-//! edit here keeps the names an agent added there. A function's listing and pseudo-C are
-//! read off the UI thread too.
+//! Reverse Engineering: reads one executable in three parts: the file summary (what it is,
+//! how it is protected), the navigator (functions, sections, symbols, strings) and the main
+//! view (listing, pseudo-C, hex, headers). The engine is `penta_core::re`.
+//!
+//! The file is the one the person chose with the native file panel, dropped on the pane, or
+//! picked from the lists in the Open popover. It is read through
+//! `penta_policy::read_picked_file`: read-only, never a link, a regular file, at most
+//! [`MAX_RE_BINARY_BYTES`] long, never executed. The read, the analysis and every filter run
+//! off the UI thread; a result for an older file or an older search is dropped. The names and
+//! comments live in `re/<blake3>.json` in the workspace's data folder, saved through
+//! `penta_plugins::save_re_edit` like the MCP `re_*` tools.
 
+mod data;
+mod hex;
+mod nav;
+mod summary;
 mod view;
+mod vlist;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use penta_core::re::{
-    Binary, Control, Export, Import, ListingLine, MAX_RE_BINARY_BYTES, Project, ReError, Section,
-    Stage, StringInfo, Summary, XrefInfo,
+    Binary, Control, ListingLine, Project, Section, Segment, Stage, Summary, XrefInfo,
 };
-use penta_core::static_re::{MAX_RE_PAGE_LIMIT, PagedReQuery, PagedReResult};
-use penta_plugins::{ReEdit, load_re_project, save_re_edit};
-use penta_policy::{FsConfinementError, WorkspaceRoot};
+use penta_core::static_re::PagedReQuery;
+use penta_plugins::{ReEdit, save_re_edit};
+use penta_policy::WorkspaceRoot;
 use weft::kit::Tone;
 use weft::{Act, Cx, El, FileChoice};
 
 use crate::App;
-use crate::panes::notes::{WorkspaceFileEntry, list_confined_workspace_files};
-use crate::ui;
+use crate::host::now_ms;
+use crate::panes::notes::list_confined_workspace_files;
+use crate::ui::{self, Held};
+use data::{
+    FnRow, Loaded, StringEnc, SymFilter, SymRef, all_pages, analyse, filter_strings,
+    filter_symbols, list_functions,
+};
 
 pub use view::view;
 
-/// The header's sections.
-const SECTIONS: [&str; 5] = [
-    "Listing",
-    "Decompiler",
-    "Strings",
-    "Imports and exports",
-    "Sections",
-];
+/// The main view's tabs, in the header.
+const TABS: [&str; 4] = ["Listing", "Pseudo-C", "Hex", "Headers"];
 /// Listing lines drawn at a time; the rest are a page away.
 const LISTING_PAGE: usize = 200;
-/// Functions, strings and symbols listed at a time; a search narrows the rest.
-const LIST_ROWS: usize = 200;
 /// References listed for one address.
 const XREF_ROWS: usize = 200;
 /// Addresses kept for Back.
 const MAX_HISTORY: usize = 256;
 /// The native file panel's tag (`panes::on_file_choice`).
 const FILE_TAG: &str = "reverse-open-file";
+/// The workspace's list of files opened, newest first: paths only.
+const RECENT_KEY: &str = "reverse_recent_files";
+/// Files kept in that list.
+const MAX_RECENT: usize = 8;
+/// The bytes one hex window covers.
+const HEX_WINDOW: u64 = 64 * 1024;
+/// Bytes per hex row.
+const HEX_ROW: u64 = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
     #[default]
     Listing,
-    Decompiler,
-    Strings,
-    Symbols,
-    Sections,
+    PseudoC,
+    Hex,
+    Headers,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
-        Tab::Listing,
-        Tab::Decompiler,
-        Tab::Strings,
-        Tab::Symbols,
-        Tab::Sections,
-    ];
+    const ALL: [Tab; 4] = [Tab::Listing, Tab::PseudoC, Tab::Hex, Tab::Headers];
+
+    fn code(self) -> bool {
+        matches!(self, Tab::Listing | Tab::PseudoC)
+    }
+}
+
+/// The navigator's lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Nav {
+    #[default]
+    Functions,
+    Sections,
+    Symbols,
+    Strings,
+}
+
+impl Nav {
+    pub(super) const ALL: [Nav; 4] = [Nav::Functions, Nav::Sections, Nav::Symbols, Nav::Strings];
+
+    pub(super) fn words(self) -> &'static str {
+        match self {
+            Nav::Functions => "Functions",
+            Nav::Sections => "Sections",
+            Nav::Symbols => "Symbols",
+            Nav::Strings => "Strings",
+        }
+    }
+
+    /// The place of the list's search in [`State::seq`], when it has one.
+    fn searched(self) -> Option<usize> {
+        match self {
+            Nav::Functions => Some(0),
+            Nav::Symbols => Some(1),
+            Nav::Strings => Some(2),
+            Nav::Sections => None,
+        }
+    }
 }
 
 /// The open popover.
@@ -82,37 +126,32 @@ enum Load {
     #[default]
     Idle,
     Running {
-        path: String,
+        path: PathBuf,
         control: Arc<Control>,
         progress: (Stage, u64, u64),
     },
     Failed {
-        path: String,
+        path: PathBuf,
+        slice: Option<usize>,
         message: String,
     },
 }
 
-/// An import or an export, as the Imports and exports table lists them.
-#[derive(Clone, Debug)]
-struct Symbol {
-    export: bool,
-    name: String,
-    library: Option<String>,
-    /// Where a press goes: an export's address, an import's stub.
-    addr: Option<u64>,
-    /// An import's slot.
-    slot: Option<u64>,
-}
-
-/// The open binary and everything read from it once.
+/// The open binary and everything read from it once. The lists the navigator draws are held
+/// rows: made when the search changes, never per frame.
 struct Doc {
-    path: String,
+    path: PathBuf,
     bin: Arc<Binary>,
     project: Project,
     summary: Summary,
-    strings: Vec<StringInfo>,
-    symbols: Vec<Symbol>,
     sections: Vec<Section>,
+    segments: Vec<Segment>,
+    symbols: Arc<Vec<SymRef>>,
+    functions: Rc<Held<Vec<FnRow>>>,
+    /// Places in `symbols`.
+    sym_rows: Rc<Held<Vec<u32>>>,
+    /// Places in the engine's string table.
+    string_rows: Rc<Held<Vec<u32>>>,
 }
 
 /// The function in view: its listing and pseudo-C.
@@ -126,9 +165,29 @@ struct Function {
     decompile_error: Option<String>,
 }
 
+/// The hex view's window and what it highlights.
+#[derive(Default)]
+struct Hex {
+    /// The file offset of the window's first row.
+    base: u64,
+    /// The bytes highlighted: offset and length.
+    select: Option<(u64, u64)>,
+    goto: String,
+    goto_error: Option<String>,
+}
+
+/// One file the Open popover lists: how it is shown and where it is.
+#[derive(Clone, Debug)]
+struct FileEntry {
+    shown: String,
+    path: PathBuf,
+    bytes: u64,
+}
+
 #[derive(Default)]
 pub struct State {
     tab: Tab,
+    nav: Nav,
     load: Load,
     doc: Option<Doc>,
     /// The address under the cursor and the function holding it.
@@ -145,32 +204,39 @@ pub struct State {
     xrefs: Vec<XrefInfo>,
     xrefs_total: usize,
     function_query: String,
-    /// The functions the search finds (the first [`LIST_ROWS`]) and how many it finds.
-    function_rows: Vec<(u64, String, u64)>,
-    function_total: usize,
-    string_query: String,
-    chosen_string: Option<u64>,
-    string_xrefs: Vec<XrefInfo>,
     symbol_query: String,
+    string_query: String,
+    sym_filter: SymFilter,
+    string_enc: StringEnc,
+    /// The number of the latest search of each list (functions, symbols, strings).
+    seq: [u64; 3],
+    chosen_section: Option<usize>,
+    /// Places in the held symbol and string rows.
+    chosen_symbol: Option<usize>,
+    chosen_string: Option<usize>,
+    string_xrefs: Vec<XrefInfo>,
+    hex: Hex,
     panel: Panel,
     edit_text: String,
     edit_error: Option<String>,
     /// A name or comment is being written off the UI thread.
     saving: bool,
-    files: Option<Result<Vec<WorkspaceFileEntry>, String>>,
+    files: Option<Result<Vec<FileEntry>, String>>,
+    files_seq: u64,
     file_query: String,
+    recent: Vec<String>,
     splits: ui::Splits,
 }
 
 pub fn opened(_app: &mut App, _act: &mut Act) {}
 
-/// The header's sub-tabs (`panes::subtabs`).
+/// The header's sub-tabs (`panes::subtabs`): the main view's tabs.
 pub fn subtabs(app: &App) -> Vec<super::SubTab> {
     let at = Tab::ALL
         .iter()
         .position(|t| *t == app.reverse.tab)
         .unwrap_or(0);
-    super::sections("reverse-tabs", SECTIONS, at)
+    super::sections("reverse-tabs", TABS, at)
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -183,91 +249,117 @@ pub fn select_section(app: &mut App, index: usize) {
 
 // ---- Opening a binary ----------------------------------------------------------------------
 
-fn workspace_dir(app: &App) -> Option<std::path::PathBuf> {
+fn workspace_dir(app: &App) -> Option<PathBuf> {
     app.host.as_ref().map(|h| h.workspace_dir.clone())
 }
 
-/// Show or hide the Open binary popover; opening it lists the workspace folder's files.
+/// Show or hide the Open binary popover. Opening it reads the recent files and lists the
+/// workspace folder's files off the UI thread.
 fn toggle_open_panel(app: &mut App, on: bool) {
-    let s = &mut app.reverse;
     if !on {
-        if s.panel == Panel::Open {
-            s.panel = Panel::None;
+        if app.reverse.panel == Panel::Open {
+            app.reverse.panel = Panel::None;
         }
         return;
     }
+    let Some(host) = &app.host else { return };
+    let (folder, data_dir) = (host.folder.clone(), host.workspace_dir.clone());
+    let s = &mut app.reverse;
     s.panel = Panel::Open;
     s.file_query.clear();
-    let files = match workspace_dir(app) {
-        Some(dir) => list_confined_workspace_files(&dir).map(|files| {
+    s.files = None;
+    s.files_seq += 1;
+    let seq = s.files_seq;
+    s.recent = host
+        .store
+        .get_kv(RECENT_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || list_files(&folder, &data_dir))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        },
+        move |app, _, files| {
+            if app.reverse.files_seq == seq {
+                app.reverse.files = Some(files);
+            }
+        },
+    );
+}
+
+/// The files of the workspace folder, and of its data folder (`.penta/workspace`, where an
+/// agent saves what it fetched), through the confined listing: no link is listed or entered.
+fn list_files(folder: &Path, data_dir: &Path) -> Result<Vec<FileEntry>, String> {
+    let mut out: Vec<FileEntry> = list_confined_workspace_files(folder)?
+        .into_iter()
+        .map(|f| FileEntry {
+            path: folder.join(&f.path),
+            shown: f.path,
+            bytes: f.bytes,
+        })
+        .collect();
+    if data_dir != folder
+        && let Ok(files) = list_confined_workspace_files(data_dir)
+    {
+        let prefix = data_dir
+            .strip_prefix(folder)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| data_dir.display().to_string());
+        out.extend(
             files
                 .into_iter()
                 .filter(|f| !f.path.starts_with("re/"))
-                .collect()
-        }),
-        None => Err("No workspace is open.".to_string()),
-    };
-    app.reverse.files = Some(files);
+                .map(|f| FileEntry {
+                    path: data_dir.join(&f.path),
+                    shown: format!("{prefix}/{}", f.path),
+                    bytes: f.bytes,
+                }),
+        );
+    }
+    Ok(out)
 }
 
-/// The native file panel answered: a file inside the workspace folder opens; one outside it
-/// is refused, as every read goes through the workspace root.
+/// The native file panel answered with a file to read.
 pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
     if choice.tag != FILE_TAG {
         return;
     }
-    let Some(path) = choice.paths.first() else {
-        return;
-    };
-    let Some(dir) = workspace_dir(app) else {
-        return;
-    };
-    app.reverse.panel = Panel::None;
-    match relative_to(&dir, path) {
-        Some(rel) => open_path(app, rel),
-        None => {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            app.reverse.load = Load::Failed {
-                path: name.clone(),
-                message: format!(
-                    "{name} is outside this workspace folder. Copy it into {} and open it from there.",
-                    dir.display()
-                ),
-            };
-        }
+    if let Some(path) = choice.paths.first() {
+        open(app, path.clone(), None);
     }
 }
 
-/// `path` relative to `dir` with `/` separators, when it lies inside it.
-fn relative_to(dir: &Path, path: &Path) -> Option<String> {
-    let dir = dir.canonicalize().ok()?;
-    let path = path.canonicalize().ok()?;
-    let rel = path.strip_prefix(&dir).ok()?;
-    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
-    let rel = parts?.join("/");
-    (!rel.is_empty()).then_some(rel)
+/// Files were dropped on the pane: the first one is read.
+fn on_drop(app: &mut App, paths: &[PathBuf]) {
+    if let Some(path) = paths.first() {
+        open(app, path.clone(), None);
+    }
 }
 
-/// Read `rel` from the workspace folder and analyse it off the UI thread.
-fn open_path(app: &mut App, rel: String) {
+/// Read `path` and analyse it off the UI thread (slice `slice` of a universal file, or the
+/// default one). What was open stays open until the new one is ready.
+fn open(app: &mut App, path: PathBuf, slice: Option<usize>) {
     let Some(dir) = workspace_dir(app) else {
         return;
     };
+    if let Load::Running { control, .. } = &app.reverse.load {
+        control.cancel();
+    }
     let control = Arc::new(Control::default());
     app.reverse.panel = Panel::None;
     app.reverse.load = Load::Running {
-        path: rel.clone(),
+        path: path.clone(),
         control: control.clone(),
         progress: control.progress(),
     };
-    let ctl = control.clone();
-    let path = rel.clone();
+    let (ctl, read) = (control.clone(), path.clone());
     app.spawn(
         async move {
-            tokio::task::spawn_blocking(move || analyse(&dir, &path, &ctl))
+            tokio::task::spawn_blocking(move || analyse(&dir, &read, slice, &ctl))
                 .await
                 .map_err(|e| e.to_string())?
         },
@@ -280,73 +372,20 @@ fn open_path(app: &mut App, rel: String) {
                 return;
             }
             match result {
-                Ok(doc) => {
+                Ok(loaded) => {
                     app.reverse.load = Load::Idle;
-                    install(app, doc);
+                    install(app, loaded);
                 }
-                Err(message) => app.reverse.load = Load::Failed { path: rel, message },
+                Err(message) => {
+                    app.reverse.load = Load::Failed {
+                        path,
+                        slice,
+                        message,
+                    }
+                }
             }
         },
     );
-}
-
-/// Every page of a paged engine query, in order.
-fn all_pages<T>(
-    mut page: impl FnMut(PagedReQuery) -> Result<PagedReResult<T>, ReError>,
-) -> Result<Vec<T>, ReError> {
-    let mut out = Vec::new();
-    loop {
-        let r = page(PagedReQuery::clamped(out.len(), MAX_RE_PAGE_LIMIT))?;
-        let more = r.has_more && !r.items.is_empty();
-        out.extend(r.items);
-        if !more {
-            return Ok(out);
-        }
-    }
-}
-
-fn analyse(dir: &Path, rel: &str, ctl: &Control) -> Result<Doc, String> {
-    let root = WorkspaceRoot::open(dir).map_err(|e| e.to_string())?;
-    let bytes = root
-        .read_bytes(rel, MAX_RE_BINARY_BYTES as u64)
-        .map_err(|e| match e {
-            FsConfinementError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
-                format!("{rel} no longer exists in the workspace folder.")
-            }
-            other => other.to_string(),
-        })?;
-    let bin = Binary::analyze(bytes, ctl).map_err(|e| e.to_string())?;
-    let project = load_re_project(&root, bin.blake3()).map_err(|e| e.to_string())?;
-    let strings = all_pages(|q| bin.strings(None, q)).map_err(|e| e.to_string())?;
-    let imports: Vec<Import> = all_pages(|q| bin.imports(q)).map_err(|e| e.to_string())?;
-    let exports: Vec<Export> = all_pages(|q| bin.exports(q)).map_err(|e| e.to_string())?;
-    let sections = all_pages(|q| bin.sections(q)).map_err(|e| e.to_string())?;
-    let symbols = imports
-        .into_iter()
-        .map(|i| Symbol {
-            export: false,
-            name: i.name,
-            library: i.library,
-            addr: i.stub,
-            slot: i.slot,
-        })
-        .chain(exports.into_iter().map(|e| Symbol {
-            export: true,
-            name: e.name,
-            library: None,
-            addr: Some(e.addr),
-            slot: None,
-        }))
-        .collect();
-    Ok(Doc {
-        path: rel.to_string(),
-        summary: bin.summary(),
-        bin: Arc::new(bin),
-        project,
-        strings,
-        symbols,
-        sections,
-    })
 }
 
 /// Stop the analysis in flight; what was open before stays open.
@@ -373,36 +412,203 @@ fn poll_progress(app: &mut App, act: &mut Act) {
 }
 
 fn retry(app: &mut App) {
-    if let Load::Failed { path, .. } = &app.reverse.load {
-        let path = path.clone();
-        open_path(app, path);
+    if let Load::Failed { path, slice, .. } = &app.reverse.load {
+        let (path, slice) = (path.clone(), *slice);
+        open(app, path, slice);
     }
 }
 
-fn install(app: &mut App, doc: Doc) {
-    let first = doc
+/// Read the other slice of the universal file in view.
+fn choose_slice(app: &mut App, slice: usize) {
+    let Some(doc) = &app.reverse.doc else { return };
+    if doc.summary.selected_slice == Some(slice) {
+        return;
+    }
+    let path = doc.path.clone();
+    open(app, path, Some(slice));
+}
+
+/// The document the pane keeps of `l`, and the address its listing opens on.
+fn into_doc(l: Loaded) -> (Doc, Option<u64>) {
+    let first = l
         .summary
         .entry
-        .filter(|&e| doc.bin.function_of(e).is_some())
-        .or_else(|| {
-            doc.bin
-                .functions(&doc.project, None, PagedReQuery::clamped(0, 1))
-                .ok()
-                .and_then(|r| r.items.first().map(|f| f.addr))
-        });
+        .filter(|&e| l.bin.function_of(e).is_some())
+        .or_else(|| l.functions.first().map(|f| f.addr));
+    let doc = Doc {
+        path: l.path,
+        summary: l.summary,
+        bin: l.bin,
+        project: l.project,
+        sections: l.sections,
+        segments: l.segments,
+        symbols: Arc::new(l.symbols),
+        functions: Held::new(l.functions),
+        sym_rows: Held::new(l.sym_rows),
+        string_rows: Held::new(l.string_rows),
+    };
+    (doc, first)
+}
+
+fn install(app: &mut App, l: Loaded) {
+    let path = l.path.display().to_string();
+    let (doc, first) = into_doc(l);
     let s = &mut app.reverse;
     *s = State {
         tab: s.tab,
+        nav: s.nav,
         splits: std::mem::take(&mut s.splits),
+        recent: std::mem::take(&mut s.recent),
         doc: Some(doc),
         // Kept so that a function read for the previous binary is not taken for this one's.
         function_seq: s.function_seq,
+        seq: s.seq,
         ..State::default()
     };
-    refilter_functions(app);
+    remember(app, path);
     if let Some(addr) = first {
         go(app, addr, false);
     }
+}
+
+/// Put `path` first in the workspace's list of files opened (paths only, never their bytes).
+fn remember(app: &mut App, path: String) {
+    let Some(host) = &app.host else { return };
+    let store = host.store.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let mut list: Vec<String> = store
+                    .get_kv(RECENT_KEY)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                list.retain(|p| *p != path);
+                list.insert(0, path);
+                list.truncate(MAX_RECENT);
+                if let Ok(json) = serde_json::to_string(&list) {
+                    let _ = store.set_kv(RECENT_KEY, &json, now_ms());
+                }
+            })
+            .await
+        },
+        |_, _, _| {},
+    );
+}
+
+// ---- Searching the navigator's lists -------------------------------------------------------
+
+/// Search the list `nav` again off the UI thread; what is shown stays until the new rows
+/// arrive, and an older search that finishes later is dropped.
+fn refilter(app: &mut App, nav: Nav) {
+    let s = &mut app.reverse;
+    let (Some(doc), Some(at)) = (&s.doc, nav.searched()) else {
+        return;
+    };
+    s.seq[at] += 1;
+    let seq = s.seq[at];
+    let bin = doc.bin.clone();
+    match nav {
+        Nav::Functions => {
+            let project = doc.project.clone();
+            let query = s.function_query.clone();
+            app.spawn(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        list_functions(&bin, &project, &query)
+                            .map(|rows| (bin, rows))
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                },
+                move |app, _, found| {
+                    let s = &mut app.reverse;
+                    let (Ok((bin, rows)), true) = (found, s.seq[at] == seq) else {
+                        return;
+                    };
+                    if let Some(doc) = s.doc.as_mut().filter(|d| Arc::ptr_eq(&d.bin, &bin)) {
+                        doc.functions = Held::new(rows);
+                    }
+                },
+            );
+        }
+        Nav::Symbols => {
+            let (all, kind, query) = (doc.symbols.clone(), s.sym_filter, s.symbol_query.clone());
+            app.spawn(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let rows = filter_symbols(&bin, &all, kind, &query);
+                        (bin, rows)
+                    })
+                    .await
+                },
+                move |app, _, found| {
+                    let s = &mut app.reverse;
+                    let (Ok((bin, rows)), true) = (found, s.seq[at] == seq) else {
+                        return;
+                    };
+                    if let Some(doc) = s.doc.as_mut().filter(|d| Arc::ptr_eq(&d.bin, &bin)) {
+                        doc.sym_rows = Held::new(rows);
+                        s.chosen_symbol = None;
+                    }
+                },
+            );
+        }
+        Nav::Strings => {
+            let (enc, query) = (s.string_enc, s.string_query.clone());
+            app.spawn(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let rows = filter_strings(&bin, enc, &query);
+                        (bin, rows)
+                    })
+                    .await
+                },
+                move |app, _, found| {
+                    let s = &mut app.reverse;
+                    let (Ok((bin, rows)), true) = (found, s.seq[at] == seq) else {
+                        return;
+                    };
+                    if let Some(doc) = s.doc.as_mut().filter(|d| Arc::ptr_eq(&d.bin, &bin)) {
+                        doc.string_rows = Held::new(rows);
+                        s.chosen_string = None;
+                    }
+                },
+            );
+        }
+        Nav::Sections => {}
+    }
+}
+
+fn set_function_query(app: &mut App, query: String) {
+    app.reverse.function_query = query;
+    refilter(app, Nav::Functions);
+}
+
+fn set_symbol_query(app: &mut App, query: String) {
+    app.reverse.symbol_query = query;
+    refilter(app, Nav::Symbols);
+}
+
+fn set_string_query(app: &mut App, query: String) {
+    app.reverse.string_query = query;
+    refilter(app, Nav::Strings);
+}
+
+fn set_sym_filter(app: &mut App, kind: SymFilter) {
+    app.reverse.sym_filter = kind;
+    refilter(app, Nav::Symbols);
+}
+
+fn set_string_enc(app: &mut App, enc: StringEnc) {
+    app.reverse.string_enc = enc;
+    refilter(app, Nav::Strings);
+}
+
+fn set_nav(app: &mut App, nav: Nav) {
+    app.reverse.nav = nav;
 }
 
 // ---- Navigation ----------------------------------------------------------------------------
@@ -413,6 +619,9 @@ fn go(app: &mut App, addr: u64, push: bool) {
     let Some(doc) = &app.reverse.doc else {
         return;
     };
+    if !doc.summary.arch.disassembles() {
+        return;
+    }
     let Some(start) = doc.bin.function_of(addr) else {
         app.toast(
             Tone::Warning,
@@ -452,6 +661,14 @@ fn page_of(f: &Function, addr: u64) -> usize {
 fn go_to_listing(app: &mut App, addr: u64) {
     go(app, addr, true);
     if app.reverse.cursor == Some(addr) {
+        app.reverse.tab = Tab::Listing;
+    }
+}
+
+/// A function of the navigator was chosen: show it in the code view in use.
+fn show_function(app: &mut App, addr: u64) {
+    go(app, addr, true);
+    if app.reverse.cursor == Some(addr) && !app.reverse.tab.code() {
         app.reverse.tab = Tab::Listing;
     }
 }
@@ -565,44 +782,116 @@ fn refresh_xrefs(app: &mut App) {
     }
 }
 
-fn refilter_functions(app: &mut App) {
+// ---- Choosing a section, a string, a symbol ------------------------------------------------
+
+/// Show the file bytes `start..start + len` in the Hex tab, the window opening on them.
+fn show_bytes(app: &mut App, start: u64, len: u64) {
+    let Some(doc) = &app.reverse.doc else { return };
+    let end = doc.bin.file_len();
+    let len = len.max(1).min(end.saturating_sub(start));
     let s = &mut app.reverse;
-    let Some(doc) = &s.doc else { return };
-    let filter = s.function_query.trim();
-    match doc.bin.functions(
-        &doc.project,
-        (!filter.is_empty()).then_some(filter),
-        PagedReQuery::clamped(0, LIST_ROWS),
-    ) {
-        Ok(r) => {
-            s.function_total = r.total;
-            s.function_rows = r
-                .items
-                .into_iter()
-                .map(|f| (f.addr, f.name, f.size))
-                .collect();
-        }
-        Err(_) => {
-            s.function_total = 0;
-            s.function_rows.clear();
-        }
+    s.hex.select = (len > 0).then_some((start, len));
+    // Two rows of context above the selection.
+    s.hex.base = (start & !(HEX_ROW - 1)).saturating_sub(2 * HEX_ROW);
+    s.hex.goto_error = None;
+    s.tab = Tab::Hex;
+}
+
+fn choose_section(app: &mut App, row: usize) {
+    let Some(doc) = &app.reverse.doc else { return };
+    let Some(entry) = nav::section_rows(doc).get(row) else {
+        return;
+    };
+    let at = doc.bin.slice_start();
+    let span = match entry {
+        nav::SectionRow::Segment(i) => doc.segments.get(i).map(|s| (s.file_offset, s.file_size)),
+        nav::SectionRow::Section(i) => doc.sections.get(i).map(|s| (s.file_offset, s.file_size)),
+    };
+    app.reverse.chosen_section = Some(row);
+    if let Some((off, size)) = span.filter(|&(_, size)| size > 0) {
+        show_bytes(app, at + off, size);
     }
 }
 
-fn set_function_query(app: &mut App, query: String) {
-    app.reverse.function_query = query;
-    refilter_functions(app);
-}
-
-fn choose_string(app: &mut App, addr: u64) {
+fn choose_string(app: &mut App, row: usize) {
     let s = &mut app.reverse;
     let Some(doc) = &s.doc else { return };
-    s.chosen_string = Some(addr);
+    let Some(st) = doc
+        .string_rows
+        .get(row)
+        .and_then(|&i| doc.bin.string_table().get(i as usize))
+    else {
+        return;
+    };
+    let (addr, len) = (st.addr, st.len);
+    s.chosen_string = Some(row);
     s.string_xrefs = doc
         .bin
         .xrefs_to(&doc.project, addr, PagedReQuery::clamped(0, XREF_ROWS))
         .map(|r| r.items)
         .unwrap_or_default();
+    if let Some(off) = doc.bin.file_offset_of(addr) {
+        show_bytes(app, off, len);
+    }
+}
+
+fn choose_symbol(app: &mut App, row: usize) {
+    let s = &mut app.reverse;
+    let Some(doc) = &s.doc else { return };
+    let Some(sym) = doc
+        .sym_rows
+        .get(row)
+        .and_then(|&i| doc.symbols.get(i as usize))
+        .and_then(|&r| data::sym_view(&doc.bin, r))
+    else {
+        return;
+    };
+    let (addr, size) = (sym.addr, sym.size);
+    let in_function = addr.filter(|&a| doc.bin.function_of(a).is_some());
+    let offset = addr.and_then(|a| doc.bin.file_offset_of(a));
+    s.chosen_symbol = Some(row);
+    match (in_function, offset) {
+        (Some(a), _) => go_to_listing(app, a),
+        (None, Some(off)) => show_bytes(app, off, size.max(1)),
+        (None, None) => {}
+    }
+}
+
+/// Move the hex window to the offset typed in its field (hex, with or without `0x`).
+fn goto_offset(app: &mut App) {
+    let s = &mut app.reverse;
+    let Some(doc) = &s.doc else { return };
+    let typed = s.hex.goto.trim();
+    let digits = typed
+        .strip_prefix("0x")
+        .or_else(|| typed.strip_prefix("0X"))
+        .unwrap_or(typed);
+    match u64::from_str_radix(digits, 16) {
+        Ok(off) if off < doc.bin.file_len() => {
+            s.hex.base = off & !(HEX_ROW - 1);
+            s.hex.select = Some((off, 1));
+            s.hex.goto_error = None;
+        }
+        Ok(_) => {
+            s.hex.goto_error = Some(format!(
+                "The file ends at 0x{:x}.",
+                doc.bin.file_len().saturating_sub(1)
+            ));
+        }
+        Err(_) => s.hex.goto_error = Some("Type an offset in hex, like 0x1f40.".to_string()),
+    }
+}
+
+/// Move the hex window a window earlier (`-1`) or later (`1`).
+fn hex_window(app: &mut App, direction: i64) {
+    let s = &mut app.reverse;
+    let Some(doc) = &s.doc else { return };
+    let last = doc.bin.file_len().saturating_sub(1) & !(HEX_ROW - 1);
+    s.hex.base = if direction < 0 {
+        s.hex.base.saturating_sub(HEX_WINDOW)
+    } else {
+        s.hex.base.saturating_add(HEX_WINDOW).min(last)
+    };
 }
 
 // ---- Names and comments --------------------------------------------------------------------
@@ -698,20 +987,16 @@ fn edit_saved(app: &mut App, bin: &Arc<Binary>, saved: Result<Project, String>) 
     if let Some(start) = s.function.as_ref().map(|f| f.start) {
         load_function(app, start);
     }
-    refilter_functions(app);
+    refilter(app, Nav::Functions);
     refresh_xrefs(app);
-    if let Some(addr) = app.reverse.chosen_string {
-        choose_string(app, addr);
-    }
 }
 
 /// The island header's actions (`panes::header_actions`): open a binary, Back and Forward.
 pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     let s = &app.reverse;
-    let busy = matches!(s.load, Load::Running { .. });
     vec![
         ui::chrome_button("reverse-open", "Open binary", weft::Builtin::Folder)
-            .disabled(busy || app.host.is_none())
+            .disabled(app.host.is_none())
             .on_press(|app: &mut App, _| {
                 let on = app.reverse.panel != Panel::Open;
                 toggle_open_panel(app, on);
@@ -732,144 +1017,4 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_chosen_file_counts_only_inside_the_workspace_folder() {
-        let base = std::env::temp_dir().join(format!("penta-reverse-rel-{}", std::process::id()));
-        let ws = base.join("ws");
-        std::fs::create_dir_all(ws.join("bin")).unwrap();
-        std::fs::write(ws.join("bin/tool"), b"x").unwrap();
-        std::fs::write(base.join("outside"), b"x").unwrap();
-        assert_eq!(
-            relative_to(&ws, &ws.join("bin/tool")).as_deref(),
-            Some("bin/tool")
-        );
-        assert_eq!(
-            relative_to(&ws, &ws.join("bin/../bin/tool")).as_deref(),
-            Some("bin/tool")
-        );
-        assert_eq!(relative_to(&ws, &base.join("outside")), None);
-        assert_eq!(relative_to(&ws, &ws.join("bin/../../outside")), None);
-        assert_eq!(relative_to(&ws, &ws), None);
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(base.join("outside"), ws.join("link")).unwrap();
-            assert_eq!(relative_to(&ws, &ws.join("link")), None);
-        }
-        std::fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn every_page_is_read_in_order() {
-        let data: Vec<usize> = (0..450).collect();
-        let pages = all_pages(|q| {
-            let end = (q.offset + q.limit).min(data.len());
-            Ok(PagedReResult {
-                total: data.len(),
-                offset: q.offset,
-                limit: q.limit,
-                has_more: end < data.len(),
-                items: data[q.offset..end].to_vec(),
-                binary_blake3: String::new(),
-            })
-        })
-        .unwrap();
-        assert_eq!(pages, data);
-    }
-
-    #[test]
-    fn a_function_read_for_an_older_request_is_dropped() {
-        let mut s = State::default();
-        let shown = |start| Function {
-            start,
-            ..Function::default()
-        };
-        let a = request_function(&mut s, 0x1000);
-        let b = request_function(&mut s, 0x2000);
-        // A arrives after B was asked for: the pane waits for B.
-        function_read(&mut s, a, shown(0x1000));
-        assert!(s.function.is_none());
-        assert_eq!(s.pending_function, Some(0x2000));
-        function_read(&mut s, b, shown(0x2000));
-        assert_eq!(s.function.as_ref().map(|f| f.start), Some(0x2000));
-        assert_eq!(s.pending_function, None);
-    }
-
-    #[test]
-    fn a_rename_here_keeps_the_names_an_agent_saved_since_the_binary_was_opened() {
-        use crate::backend::workspace_catalog::create_workspace_dir;
-        let temp = tempfile::tempdir().unwrap();
-        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reverse/hello");
-        std::fs::copy(&fixture, dir.join("hello")).unwrap();
-        let mut app = App::new(&dir, true);
-        let doc = analyse(&dir, "hello", &Control::default()).unwrap();
-        let blake3 = doc.bin.blake3().to_string();
-        let funcs = doc
-            .bin
-            .functions(&doc.project, None, PagedReQuery::clamped(0, 2))
-            .unwrap()
-            .items;
-        let (agent_addr, here_addr) = (funcs[0].addr, funcs[1].addr);
-        app.reverse.doc = Some(doc);
-
-        // An MCP client names one function after the pane read the project.
-        let root = WorkspaceRoot::open(&dir).unwrap();
-        save_re_edit(&root, &blake3, ReEdit::Rename(agent_addr, "agent_named")).unwrap();
-
-        app.reverse.cursor = Some(here_addr);
-        app.reverse.panel = Panel::Rename;
-        let bin = app.reverse.doc.as_ref().unwrap().bin.clone();
-        let saved = save_on_disk(&dir, &blake3, true, here_addr, "pane_named");
-        edit_saved(&mut app, &bin, saved);
-        assert_eq!(app.reverse.edit_error, None);
-        assert_eq!(app.reverse.panel, Panel::None);
-
-        let on_disk = load_re_project(&root, &blake3).unwrap();
-        assert_eq!(
-            on_disk.names.get(&agent_addr).map(String::as_str),
-            Some("agent_named")
-        );
-        assert_eq!(
-            on_disk.names.get(&here_addr).map(String::as_str),
-            Some("pane_named")
-        );
-        assert_eq!(app.reverse.doc.as_ref().map(|d| &d.project), Some(&on_disk));
-    }
-
-    #[test]
-    fn a_save_that_finishes_after_another_binary_opened_changes_nothing_shown() {
-        use crate::backend::workspace_catalog::create_workspace_dir;
-        let temp = tempfile::tempdir().unwrap();
-        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reverse/hello");
-        std::fs::copy(&fixture, dir.join("hello")).unwrap();
-        let mut app = App::new(&dir, true);
-        let started_on = analyse(&dir, "hello", &Control::default()).unwrap();
-        let blake3 = started_on.bin.blake3().to_string();
-        let addr = started_on
-            .bin
-            .functions(&started_on.project, None, PagedReQuery::clamped(0, 1))
-            .unwrap()
-            .items[0]
-            .addr;
-        let old_bin = started_on.bin.clone();
-        // The save started on one load; the binary was opened again before it finished.
-        app.reverse.doc = Some(analyse(&dir, "hello", &Control::default()).unwrap());
-        app.reverse.panel = Panel::Rename;
-        app.reverse.saving = true;
-        let saved = save_on_disk(&dir, &blake3, true, addr, "late_name");
-        edit_saved(&mut app, &old_bin, saved);
-        assert!(!app.reverse.saving);
-        assert_eq!(app.reverse.panel, Panel::Rename);
-        assert!(
-            app.reverse
-                .doc
-                .as_ref()
-                .is_some_and(|d| d.project.names.is_empty())
-        );
-    }
-}
+mod tests;

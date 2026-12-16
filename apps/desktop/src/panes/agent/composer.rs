@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use weft::kit::{Dropdown, MenuOption};
+use weft::kit::MenuOption;
 use weft::{Act, Align, Builtin, Color, Cross, Cx, El, Shadow, Side, col, el, row, wrap_row};
 
 use super::attach::{self, Item, Load};
@@ -124,9 +124,8 @@ fn picker(
         .trailing_icon(Builtin::ChevronDown)
         .build(cx)
         .tooltip(tip.to_string());
-    Dropdown::custom(key, label, trigger)
+    ui::dropdown(cx, key, label, trigger, open)
         .items(items)
-        .open(open)
         .on_open(move |app: &mut App, open| {
             app.agent.autonomous.composer.open = open.then_some(which);
         })
@@ -422,7 +421,8 @@ pub fn composer(app: &App, cx: &Cx, width: f32) -> El<App> {
         .pad_xy(0.0, tk.gap);
 
     // ---- The foot, left: attach, mode, model, effort -----------------------------------
-    let add = Dropdown::custom(
+    let add = ui::dropdown(
+        cx,
         "agent-add",
         "Attach",
         ui::icon_button(
@@ -433,9 +433,9 @@ pub fn composer(app: &App, cx: &Cx, width: f32) -> El<App> {
         )
         .disabled(acp_chat)
         .build(cx),
+        c.open == Some(Picker::Add),
     )
     .items(add_items(!a.skills.is_empty()))
-    .open(c.open == Some(Picker::Add))
     .on_open(|app: &mut App, open| {
         app.agent.autonomous.composer.open = open.then_some(Picker::Add);
     })

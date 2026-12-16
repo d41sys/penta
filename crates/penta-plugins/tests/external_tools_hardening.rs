@@ -436,6 +436,22 @@ actions:
     Ok(())
 }
 
+#[test]
+fn a_word_zsh_would_expand_is_quoted_so_zsh_and_bash_read_the_same_line() {
+    for word in [
+        "=ls", "=", "~", "~root", "a*", "a?", "[a]", "{a,b}", "a!b", "!!", "^x^y", "#x", "a#b",
+        "$HOME", "`id`", "a;b", "a b", "(a)", "a|b", "a&b", "<a", ">a", "%1", "a\\b",
+    ] {
+        let shown = quote_command("echo", &[word.to_string()]);
+        assert_eq!(shown, format!("echo '{word}'"), "{word}");
+    }
+    // `=` inside a word is plain; so are the usual path and option characters.
+    assert_eq!(
+        quote_command("tool", &["--out=a/b.c:d@e+f,g".to_string()]),
+        "tool --out=a/b.c:d@e+f,g"
+    );
+}
+
 const TIER2: &str = r#"
 runtime:
   tier: 2

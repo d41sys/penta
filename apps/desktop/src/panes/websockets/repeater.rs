@@ -489,7 +489,6 @@ fn log_panel(app: &App, cx: &Cx, size: Size) -> El<App> {
         .h_full()
         .child(head(
             "websockets-rep-table-head",
-            cx,
             &ink,
             &log_cols(&ink, size),
         ))

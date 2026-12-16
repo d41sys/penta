@@ -85,6 +85,18 @@ const HIDDEN_RANGES: &[(u32, u32)] = &[
     (0xF0000, 0x10FFFF),
 ];
 
+/// Whether `c` draws nothing, or nothing a reader can tell from another character: a
+/// character of [`HIDDEN_RANGES`] or a noncharacter. The one definition of "invisible" that
+/// what is shown for review and what the app shows from outside text share.
+#[must_use]
+pub fn is_invisible(c: char) -> bool {
+    let code = u32::from(c);
+    (code & 0xFFFE) == 0xFFFE
+        || HIDDEN_RANGES
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&code))
+}
+
 /// The first character of `command` that may not be pasted for review, with its 1-based
 /// position (in characters). A pasted command may hold printable ASCII, the space, and
 /// non-ASCII letters, digits, punctuation and symbols; control characters, tab, line breaks,
@@ -98,12 +110,7 @@ pub fn first_unreviewable_char(command: &str) -> Option<(usize, char)> {
         let allowed = if c.is_ascii() {
             (0x20..0x7F).contains(&code)
         } else {
-            !c.is_control()
-                && !c.is_whitespace()
-                && (code & 0xFFFE) != 0xFFFE
-                && !HIDDEN_RANGES
-                    .iter()
-                    .any(|&(lo, hi)| (lo..=hi).contains(&code))
+            !c.is_control() && !c.is_whitespace() && !is_invisible(c)
         };
         (!allowed).then_some((at + 1, c))
     })

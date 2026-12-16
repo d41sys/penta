@@ -398,3 +398,17 @@ fn a_config_swapped_before_git_starts_is_not_seen_but_one_changed_while_it_ran_i
         other => panic!("marks must be dropped, got {other:?}"),
     }
 }
+
+#[test]
+fn a_repository_that_borrows_objects_from_elsewhere_is_refused() {
+    let s = Scratch::new("alternates");
+    let dir = repo(&s);
+    assert!(marks_of(&dir).is_ok());
+    let info = dir.join(".git/objects/info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("alternates"), "/elsewhere/objects\n").unwrap();
+    let err = marks_of(&dir).unwrap_err().to_string();
+    assert!(err.contains("another repository"), "{err}");
+    let repo_handle = ConfinedRepo::open(&dir).unwrap();
+    assert!(diff(&repo_handle, "HEAD", "HEAD", &GitRun::default()).is_err());
+}

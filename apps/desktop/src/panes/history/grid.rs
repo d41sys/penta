@@ -596,16 +596,9 @@ fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
         u64::from(dark),
     ]);
     let ink = Ink::of(t);
-    // Sticky over the rows it scrolls past: the island's own surface.
-    let (fill, strong) = (ui::color::island(t), t.colors.text_strong);
+    let strong = t.colors.text_strong;
     memo(format!("{}:head", log.key("grid")), version, move || {
-        let mut head = row()
-            .role(Role::Row)
-            .w_full()
-            .min_w(min_w)
-            .h(ink.row_h)
-            .fill(fill)
-            .align(Align::Center);
+        let mut cells = Vec::with_capacity(cols.len());
         for (d, &(ci, w)) in cols.iter().enumerate() {
             let k = &COLS[ci];
             let on = sorted == Some(ci);
@@ -634,16 +627,9 @@ fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
                     .shrink(0.0),
                 );
             }
-            head = head.child(cell);
+            cells.push(cell);
         }
-        head.child(
-            el().absolute()
-                .left(0.0)
-                .right(0.0)
-                .bottom(0.0)
-                .h(1.0)
-                .fill(ink.line),
-        )
+        grid::head_row(&ink, min_w, cells)
     })
 }
 
@@ -813,7 +799,7 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     .hide_bar_x()
     .hide_bar_y()
     .focusable()
-    .focus_ring(t.colors.focus_ring)
+    .focus_ring(weft::Color::TRANSPARENT)
     .on_key_with(move |s: &mut App, a: &mut Act, ev: &KeyEvent| on_key(s, a, log, ev, row_h))
     .on_scroll_with(move |s: &mut App, a: &mut Act, st: ScrollState| {
         // Scrolling moves what is drawn, not what the view reads, unless a page is read or an

@@ -15,7 +15,7 @@
 //! The rules, numbered as `local://penta-weft-hallmark.md` § 6:
 //! 1. `control-size`: a control is 32 high in a pane body, 28 in the top bar and an island
 //!    header; a control in a row is centred on the row within 0.5 px.
-//! 2. `type`: a text's size is on the scale (11, 12, 13, 15, 17, 22) and its weight is 400 or 600.
+//! 2. `type`: a text's size is on the scale (11, 12, 13, 15, 17, 22) and its weight is 400, 500 or 600.
 //! 3. `spacing`: gaps between siblings, and a row's leading inset, are on the scale
 //!    (0, 2, 4, 8, 12, 16, 24, 40).
 //! 4. `inset`: what starts within 28 px of a region's left edge (the island's inside edge, or a
@@ -64,13 +64,15 @@ mod common;
 #[path = "common/fill.rs"]
 mod fill;
 mod net;
+#[path = "common/panes.rs"]
+mod pane_seed;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use common::{T0, app, seed_history};
-use penta_core::{BlobStore, TrafficTool, WebSocketFrameRecord, WorkspaceStore};
+use penta_core::WorkspaceStore;
 use serde_json::Value;
 use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 
@@ -80,7 +82,7 @@ use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 const TYPE_SCALE: [f32; 6] = [11.0, 12.0, 13.0, 15.0, 17.0, 22.0];
 /// The line heights `ui::text` gives its roles, px.
 const ROLE_LINES: [f32; 6] = [14.0, 16.0, 18.0, 20.0, 24.0, 28.0];
-const WEIGHTS: [u16; 2] = [400, 600];
+const WEIGHTS: [u16; 3] = [400, 500, 600];
 const SPACE_SCALE: [f32; 8] = [0.0, 2.0, 4.0, 8.0, 12.0, 16.0, 24.0, 40.0];
 const INSET: f32 = 16.0;
 /// The width of a well's line in Lines (`ui::part`'s `LINE`).
@@ -212,28 +214,11 @@ impl Shot {
 /// The seeded workspace a case runs over: History's exchanges and two Repeater tabs, with the
 /// Appearance › Parts look saved the way Settings saves it.
 fn workspace(case: &str, look: Look) -> PathBuf {
-    let folder = seed_history(&format!("lint-{case}-{}", look.id()));
-    seed_ws(&folder);
+    // One folder per process: two runs at once must not wipe each other's workspace and trees.
+    let folder = seed_history(&format!("lint-{case}-{}-{}", look.id(), std::process::id()));
+    pane_seed::seed_panes(&folder);
     let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
-    let tab = |id: &str, name: &str, raw: &str| {
-        serde_json::json!({
-            "id": id, "name": name, "target": "https://shop.example", "raw": raw,
-            "redirectMode": "never", "autoContentLength": true, "http2": false,
-            "history": { "cursor": -1, "entries": [] },
-        })
-    };
-    let tabs = serde_json::json!({
-        "version": 2,
-        "activeTabId": "rep-1",
-        "tabs": [
-            tab("rep-1", "Request 1", "GET /api/products?q=apple HTTP/1.1\nHost: shop.example\nAccept: application/json\n\n"),
-            tab("rep-2", "Request 2", "POST /rest/user/login HTTP/1.1\nHost: shop.example\nContent-Type: application/json\n\n{\"email\":\"alice@shop.example\"}\n"),
-        ],
-    });
-    store
-        .set_kv("repeater_tabs_v2", &tabs.to_string(), T0)
-        .unwrap();
     // The proxy on a port of the case's own: the default one may be the owner's running app's.
     let listener = format!(
         r#"{{"bind_address":"127.0.0.1","port":{}}}"#,
@@ -248,61 +233,6 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         )
         .unwrap();
     folder
-}
-
-/// One `wss://` connection (#1) with three frames (#1-#3, #2 noted and highlighted) and one
-/// frame (#4) that belongs to no connection, for the WebSockets pages. Only the lint seeds it,
-/// so the script snapshots stay as they are.
-fn seed_ws(folder: &Path) {
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
-    let store = WorkspaceStore::open(&layout.db_file).unwrap();
-    let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
-    let conn = store
-        .open_ws_connection(&penta_core::store::NewWsConnection {
-            traffic_id: None,
-            url: "wss://shop.example/socket".to_string(),
-            tool: TrafficTool::Proxy,
-            source_connection_id: None,
-            opened_ms: T0,
-            request_headers_json: r#"[["Host","shop.example"]]"#.to_string(),
-        })
-        .unwrap();
-    let frames: [(Option<i64>, &str, &str); 4] = [
-        (
-            Some(conn),
-            "client_to_server",
-            r#"{"op":"hello","user":"alice"}"#,
-        ),
-        (
-            Some(conn),
-            "server_to_client",
-            r#"{"op":"welcome","id":42}"#,
-        ),
-        (Some(conn), "client_to_server", r#"{"op":"cart","items":3}"#),
-        (None, "server_to_client", "legacy frame"),
-    ];
-    for (i, (connection_id, direction, payload)) in frames.into_iter().enumerate() {
-        let hash = blobs
-            .put(payload.as_bytes(), &penta_core::blobs::pin())
-            .unwrap();
-        store
-            .record_ws_frame(&WebSocketFrameRecord {
-                id: 0,
-                traffic_id: None,
-                timestamp_ms: T0 + 1_000 * i as i64,
-                direction: direction.to_string(),
-                opcode: "text".to_string(),
-                payload_preview: payload.to_string(),
-                payload_blob_hash: Some(hash),
-                connection_id,
-                payload_len: Some(payload.len() as i64),
-                edited: i == 2,
-            })
-            .unwrap();
-    }
-    store
-        .patch_ws_frame_annotations(&[2], Some("welcome id"), Some("yellow"), T0)
-        .unwrap();
 }
 
 fn run_case(case: &'static Case, look: Look) -> Vec<Shot> {
@@ -329,6 +259,11 @@ fn run(
         for kv in ["blue_incidents_v1", "remote_mcp_servers_json"] {
             store.set_kv(kv, "{ not json", T0).unwrap();
         }
+        // Policy & GRC: a chosen framework whose saved posture does not parse.
+        store.set_kv("grc.active", "nist_csf_2", T0).unwrap();
+        store
+            .set_kv("grc.posture.nist_csf_2", "{ not json", T0)
+            .unwrap();
         // A vault row with no key file to open it: the vault reads "Unreadable".
         store
             .upsert_vault_secret_row(&penta_core::VaultSecretRow {
@@ -454,6 +389,25 @@ fn panes() -> Vec<(String, String)> {
 /// absolute path of `tests/fixtures`: a page never names a path of the machine it was written on.
 fn pane_pages(id: &str) -> Vec<(String, String)> {
     let mut pages = vec![(String::new(), String::new())];
+    let files = std::iter::once(id).chain(
+        SUB_PAGES
+            .iter()
+            .filter(|(pane, _)| *pane == id)
+            .map(|(_, sub)| *sub),
+    );
+    for name in files {
+        pages_of(name, &mut pages);
+    }
+    pages
+}
+
+/// Panes that host another surface: the pages of `.1` (`tests/layout_pages/<.1>.pages`) are
+/// walked in the pane `.0` after its own, each file's first page opening its sub-tab.
+const SUB_PAGES: [(&str, &str); 1] = [("dynamic-re", "protocols")];
+
+/// Adds the pages of `tests/layout_pages/<name>.pages` to `pages`.
+fn pages_of(name: &str, pages: &mut Vec<(String, String)>) {
+    let id = name;
     let file = Path::new("tests/layout_pages").join(format!("{id}.pages"));
     let steps = std::fs::read_to_string(file).unwrap_or_default();
     assert!(
@@ -476,10 +430,14 @@ fn pane_pages(id: &str) -> Vec<(String, String)> {
     } else {
         steps
     };
+    let mut open = false;
     for line in steps.lines() {
         match line.strip_prefix("== ") {
-            Some(name) => pages.push((name.trim().to_string(), String::new())),
-            None if pages.len() > 1 => {
+            Some(name) => {
+                open = true;
+                pages.push((name.trim().to_string(), String::new()));
+            }
+            None if open => {
                 let steps = &mut pages.last_mut().unwrap().1;
                 steps.push_str(line);
                 steps.push('\n');
@@ -487,7 +445,6 @@ fn pane_pages(id: &str) -> Vec<(String, String)> {
             None => {}
         }
     }
-    pages
 }
 
 /// Opens `title` from the command palette, walks the pages of `id` (a pane, or `shell` for the
@@ -973,6 +930,8 @@ struct Ctx {
     tip_dist: Option<u8>,
     overlay: bool,
     in_cell: bool,
+    /// Inside a tab: its close button is the tab's own part, 24 px.
+    in_tab: bool,
     /// The grid cell a node is in.
     cell: Option<Rect>,
     /// Inside a kit component's parts: its spacing is the kit's.
@@ -1134,6 +1093,9 @@ impl Lint<'_> {
         };
         if n.tooltip.is_some() {
             ctx.tip = true;
+        }
+        if n.role == "tab" {
+            ctx.in_tab = true;
         }
         if n.role == "cell" || n.role == "columnheader" {
             ctx.in_cell = true;
@@ -1355,7 +1317,7 @@ impl Lint<'_> {
 
     // Rule 1.
     fn control(&mut self, n: &Node, ctx: &Ctx) {
-        if ctx.overlay || ctx.in_cell {
+        if ctx.overlay || ctx.in_cell || ctx.in_tab {
             return;
         }
         let want = match ctx.zone {
@@ -1365,6 +1327,10 @@ impl Lint<'_> {
         };
         // Switches, checkboxes and multi-line fields have heights of their own.
         if matches!(n.role.as_str(), "switch" | "checkbox" | "slider") || n.multiline {
+            return;
+        }
+        // A tab strip is as high as the strip it is in: its tabs end on the strip's rule.
+        if n.role == "tablist" {
             return;
         }
         // A part of a field (its input, a toggle in it) is as high as the field's frame.
@@ -1656,6 +1622,7 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
         tip_dist: None,
         overlay: false,
         in_cell: false,
+        in_tab: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -1665,6 +1632,8 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
     collect_centred(body, &mut centred);
     let mut continued = Vec::new();
     collect_continued(body, &mut continued);
+    let mut cut_tabs = Vec::new();
+    collect_cut_tabs(body, body.b, &mut cut_tabs);
     for (shown, leaf, _) in leaves {
         // What is centred lands where its width puts it, not on the inset; a run that starts
         // where the one before it ends is the same line of text going on.
@@ -1674,6 +1643,15 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
             continue;
         }
         let b = leaf.b;
+        // Something a sideways scroll has cut on the left is scrolled content, not laid out
+        // there.
+        if shown.x > b.x + EPS
+            || cut_tabs.iter().any(|t| {
+                b.x >= t.b.x && b.x <= t.b.right() && b.cy() >= t.b.y && b.cy() <= t.b.bottom()
+            })
+        {
+            continue;
+        }
         for (edge, top, bottom) in &edges {
             // A leaf a scroll view cuts is in the region its shown part is in.
             if shown.cy() < *top || shown.cy() > *bottom {
@@ -1724,6 +1702,22 @@ fn collect_continued<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
     }
     for k in &n.kids {
         collect_continued(k, out);
+    }
+}
+
+/// The tabs a sideways scroll has cut on the left: what is left of one in view is scrolled
+/// content, not laid out at the region's edge.
+fn collect_cut_tabs<'a>(n: &'a Node, clip: Rect, out: &mut Vec<&'a Node>) {
+    if n.role == "tab" && n.b.x < clip.x - EPS && n.b.right() > clip.x {
+        out.push(n);
+    }
+    let clip = if n.scroll.is_some() {
+        clip.clip(&n.b)
+    } else {
+        clip
+    };
+    for k in &n.kids {
+        collect_cut_tabs(k, clip, out);
     }
 }
 
@@ -1847,6 +1841,7 @@ fn lint_shot(typer: &mut Typer, shot: &Shot) -> Vec<Finding> {
         tip_dist: None,
         overlay: false,
         in_cell: false,
+        in_tab: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -1955,6 +1950,7 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
         tip_dist: None,
         overlay: false,
         in_cell: false,
+        in_tab: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -2440,6 +2436,7 @@ fn cards(lint: &mut Lint, scope: &Node, owner: &str) {
         tip_dist: None,
         overlay: false,
         in_cell: false,
+        in_tab: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -2520,6 +2517,7 @@ fn rules(lint: &mut Lint, scope: &Node, owner: &str) {
         tip_dist: None,
         overlay: false,
         in_cell: false,
+        in_tab: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -2650,6 +2648,7 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
                     tip_dist: None,
                     overlay: false,
                     in_cell: false,
+                    in_tab: false,
                     cell: None,
                     in_kit: false,
                     in_select: false,
@@ -2663,7 +2662,8 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
 
 /// What shows: each text, picture and control, cut to the scroll views and the island it is in.
 fn collect_seen<'a>(n: &'a Node, clip: Rect, owner: &str, out: &mut Vec<(Rect, &'a Node, String)>) {
-    if n.overlay || n.leaving || n.b.empty() {
+    // A tab's hover copy of its words sits exactly over the words it replaces.
+    if n.overlay || n.leaving || n.b.empty() || n.key.starts_with("tab-ink:") {
         return;
     }
     let owner = n

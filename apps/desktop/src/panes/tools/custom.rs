@@ -923,19 +923,19 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                     .grow(1.0),
                 )
                 .child(
-                    ui::button(cx, "tools-ct-approval-cancel", "Cancel", Kind::Ghost)
-                        .on_press(|app, _| app.tools.ct_pending_approval = None)
+                    ui::button_row("tools-ct-approval-actions")
+                        .button("tools-ct-approval-cancel", "Cancel", Kind::Ghost, |b| {
+                            b.on_press(|app: &mut App, _| app.tools.ct_pending_approval = None)
+                        })
+                        .button(
+                            "tools-ct-approval-run",
+                            "Approve and run",
+                            Kind::Primary,
+                            |b| {
+                                b.on_press(|app: &mut App, _| execute_custom_tool_action(app, true))
+                            },
+                        )
                         .build(cx),
-                )
-                .child(
-                    ui::button(
-                        cx,
-                        "tools-ct-approval-run",
-                        "Approve and run",
-                        Kind::Primary,
-                    )
-                    .on_press(|app, _| execute_custom_tool_action(app, true))
-                    .build(cx),
                 ),
         )
     });

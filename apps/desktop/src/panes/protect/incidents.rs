@@ -610,17 +610,23 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
             .w_full()
             .gap(tk.gap)
             .child(el().grow(1.0))
-            .child(
-                ui::button(cx, "protect-blue-new-cancel", "Cancel", Kind::Quiet)
-                    .on_press(|s: &mut App, _| s.protect.inc_creating = false)
-                    .build(cx),
-            )
-            .child(
-                ui::button(cx, "protect-blue-create", "Create incident", Kind::Primary)
-                    .disabled(st.new_inc_title.trim().is_empty())
-                    .on_press(|s: &mut App, _| create_incident(s))
-                    .build(cx),
-            ),
+            .child({
+                let off = st.new_inc_title.trim().is_empty();
+                ui::button_row("protect-blue-new-group")
+                    .button("protect-blue-new-cancel", "Cancel", Kind::Quiet, |b| {
+                        b.on_press(|s: &mut App, _| s.protect.inc_creating = false)
+                    })
+                    .button(
+                        "protect-blue-create",
+                        "Create incident",
+                        Kind::Primary,
+                        move |b| {
+                            b.disabled(off)
+                                .on_press(|s: &mut App, _| create_incident(s))
+                        },
+                    )
+                    .build(cx)
+            }),
     ];
     col()
         .key("protect-blue-new-form")

@@ -284,7 +284,7 @@ settle
 press history-search-row-more:menu:3
 tick 100
 settle
-press history-purge-confirm:cancel
+press history-purge-confirm-dismiss
 tick 100
 settle
 expect history-count text = 48 exchanges
@@ -362,7 +362,7 @@ settle
 press history-search-row-more:menu:3
 tick 100
 settle
-press history-purge-confirm:cancel
+press history-purge-confirm-dismiss
 tick 100
 settle
 expect history-count text = 37 exchanges

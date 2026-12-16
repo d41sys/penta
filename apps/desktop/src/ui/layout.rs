@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use weft::kit::{Banner, CodeEditor, Dropdown, MenuOption, Tone};
+use weft::kit::{Banner, CodeEditor, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cross, Cx, El, Justify, Role, Side, Theme, col, el, row};
 use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 
@@ -77,6 +77,12 @@ pub fn text_w(size: f32, words: &str) -> f32 {
 /// words so that choosing it (the words go bold) moves nothing.
 pub fn strong_w(size: f32, words: &str) -> f32 {
     measure(words, "system-ui", size, false, super::tokens::SEMIBOLD)
+}
+
+/// How wide one line of medium-weight sans `words` of `size` px is: what a tab keeps for its
+/// words so that choosing it (the words go medium) moves nothing.
+pub fn medium_w(size: f32, words: &str) -> f32 {
+    measure(words, "system-ui", size, false, super::tokens::MEDIUM)
 }
 
 /// How wide one line of mono `words` with tabular figures ([`super::text::data`]) is.
@@ -333,9 +339,8 @@ impl Toolbar {
                 .shrink(0.0);
             let shut = more_key.clone();
             bar = bar.child(
-                Dropdown::custom(more_key.as_str(), "More", trigger)
+                super::dropdown(cx, &more_key, "More", trigger, open)
                     .items(entries)
-                    .open(open)
                     .placement(Side::Bottom, Cross::End)
                     .on_open(move |s: &mut App, o| {
                         s.shell.overflow = o.then(|| shut.clone());

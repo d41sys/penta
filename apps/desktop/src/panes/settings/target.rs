@@ -146,6 +146,7 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
     let t = cx.theme();
     let s = &app.target_scope;
     let dirty = s.dirty();
+    let saving = s.saving();
     Some(page::footer(
         cx,
         row()
@@ -164,13 +165,17 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
                 s.count_words(),
             )),
         vec![
-            ui::button(cx, "settings-scope-revert", "Revert", Kind::Ghost)
-                .disabled(!dirty)
-                .on_press(|s: &mut App, _| scope::revert(s))
-                .build(cx),
-            ui::button(cx, "settings-scope-save", "Save scope", Kind::Primary)
-                .loading(s.saving())
-                .on_press(|s: &mut App, _| scope::save(s))
+            ui::button_row("settings-scope-actions")
+                .button("settings-scope-revert", "Revert", Kind::Ghost, move |b| {
+                    b.disabled(!dirty)
+                        .on_press(|s: &mut App, _| scope::revert(s))
+                })
+                .button(
+                    "settings-scope-save",
+                    "Save scope",
+                    Kind::Primary,
+                    move |b| b.loading(saving).on_press(|s: &mut App, _| scope::save(s)),
+                )
                 .build(cx),
         ],
     ))

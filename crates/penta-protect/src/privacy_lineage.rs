@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::scanner::{FindingCategory, ScanSurface, SecretScanner};
+use crate::scanner::{FindingCategory, ScanSurface, SecretScanner, iban_mod97_valid, luhn_valid};
 
 /// Maximum accepted JSON or aggregate in-memory input payload size (4 MiB).
 pub const MAX_LINEAGE_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -1452,6 +1452,156 @@ fn detect_pii_categories_in_text(
     categories
 }
 
+/// One personal-data value found in text: what it is and where it sits (byte offsets into the
+/// text searched), never the value itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PiiMatch {
+    pub category: PiiCategory,
+    pub start: usize,
+    pub end: usize,
+    /// A checksum (Luhn for a card, ISO 13616 mod-97 for an IBAN) or a value range (a US SSN's
+    /// area number) held; other matches rest on their shape or on a context word alone.
+    pub validated: bool,
+}
+
+fn card_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13}|3[47][0-9]{2}[ -][0-9]{6}[ -][0-9]{5}|[3-6][0-9]{3}[ -][0-9]{4}[ -][0-9]{4}[ -][0-9]{1,4})\b",
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn ssn_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b(?:[0-8][0-9]{2}|9[0-8][0-9])-[0-9]{2}-[0-9]{4}\b").ok())
+        .as_ref()
+}
+
+fn iban_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b").ok())
+        .as_ref()
+}
+
+/// Where personal data sits in `text`, by the detectors of this module's categories (the
+/// ones [`analyze_privacy_lineage`] uses, with the same checksums and placeholder rules), as
+/// at most `limit` matches in text order that do not overlap. `enabled` picks the categories
+/// looked for. Credentials are not personal data and are not searched.
+pub fn find_pii_matches(
+    text: &str,
+    enabled: impl Fn(PiiCategory) -> bool,
+    limit: usize,
+) -> Vec<PiiMatch> {
+    // Most texts hold no digit, '@' or key separator: skip the detectors that need one.
+    let has_digit = text.bytes().any(|b| b.is_ascii_digit());
+    let has_at = text.contains('@');
+    let has_context = text.contains([':', '=']);
+    let mut found: Vec<PiiMatch> = Vec::new();
+    let mut push = |category: PiiCategory, m: regex::Match<'_>, validated: bool| {
+        found.push(PiiMatch {
+            category,
+            start: m.start(),
+            end: m.end(),
+            validated,
+        });
+    };
+    if has_digit
+        && enabled(PiiCategory::CreditCard)
+        && let Some(re) = card_regex()
+    {
+        for m in re.find_iter(text) {
+            let digits: String = m.as_str().chars().filter(char::is_ascii_digit).collect();
+            if luhn_valid(&digits) {
+                push(PiiCategory::CreditCard, m, true);
+            }
+        }
+    }
+    if has_digit
+        && enabled(PiiCategory::Iban)
+        && let Some(re) = iban_regex()
+    {
+        for m in re.find_iter(text) {
+            if iban_mod97_valid(m.as_str()) {
+                push(PiiCategory::Iban, m, true);
+            }
+        }
+    }
+    if has_digit
+        && enabled(PiiCategory::Ssn)
+        && let Some(re) = ssn_regex()
+    {
+        for m in re.find_iter(text) {
+            let v = m.as_str();
+            if !(v.starts_with("000-")
+                || v.starts_with("666-")
+                || v.contains("-00-")
+                || v.ends_with("-0000"))
+            {
+                push(PiiCategory::Ssn, m, true);
+            }
+        }
+    }
+    if has_at
+        && enabled(PiiCategory::Email)
+        && let Some(re) = email_regex()
+    {
+        for m in re.find_iter(text) {
+            if !is_placeholder_email(m.as_str()) {
+                push(PiiCategory::Email, m, false);
+            }
+        }
+    }
+    if has_digit
+        && enabled(PiiCategory::Phone)
+        && let Some(re) = phone_regex()
+    {
+        for m in re.find_iter(text) {
+            push(PiiCategory::Phone, m, false);
+        }
+    }
+    if has_digit
+        && enabled(PiiCategory::IpAddress)
+        && let Some(re) = ipv4_regex()
+    {
+        for m in re.find_iter(text) {
+            if !is_non_pii_ipv4(m.as_str()) {
+                push(PiiCategory::IpAddress, m, false);
+            }
+        }
+    }
+    for (category, re) in [
+        (PiiCategory::Dob, dob_context_regex()),
+        (PiiCategory::MedicalRecord, medical_context_regex()),
+        (PiiCategory::Biometric, biometric_context_regex()),
+    ] {
+        if has_context
+            && enabled(category)
+            && let Some(re) = re
+        {
+            for m in re.find_iter(text) {
+                push(category, m, false);
+            }
+        }
+    }
+    // A checksummed match wins an overlap; then the earlier one.
+    found.sort_by_key(|m| (!m.validated, m.start));
+    let mut kept: Vec<PiiMatch> = Vec::new();
+    for m in found {
+        if kept.len() >= limit {
+            break;
+        }
+        if !kept.iter().any(|k| m.start < k.end && k.start < m.end) {
+            kept.push(m);
+        }
+    }
+    kept.sort_by_key(|m| m.start);
+    kept
+}
+
 fn is_placeholder_email(email: &str) -> bool {
     let lower = email.to_ascii_lowercase();
     lower.ends_with("@example.com")
@@ -2849,5 +2999,37 @@ mod tests {
             "world-readable".to_string()
         ]));
         Ok(())
+    }
+
+    #[test]
+    fn pii_matches_carry_places_and_validation_and_skip_lookalikes() {
+        // Built here so no literal in the source looks like a real card or account.
+        let card = format!("{}{}", "411111111111", "1111");
+        let bad_card = format!("{}{}", "411111111111", "1112");
+        let iban = format!("{}{}", "GB82WEST12345", "698765432");
+        let bad_iban = format!("{}{}", "GB82WEST12345", "698765433");
+        let text = format!(
+            "card={card} other={bad_card} iban={iban} bad={bad_iban} mail=ada@corp.test \
+             skip=a@example.com"
+        );
+        let found = find_pii_matches(&text, |_| true, 50);
+        let kinds: Vec<(PiiCategory, bool)> =
+            found.iter().map(|m| (m.category, m.validated)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (PiiCategory::CreditCard, true),
+                (PiiCategory::Iban, true),
+                (PiiCategory::Email, false)
+            ]
+        );
+        assert_eq!(&text[found[0].start..found[0].end], card);
+        assert_eq!(&text[found[1].start..found[1].end], iban);
+        // A disabled category and the limit both hold.
+        assert!(find_pii_matches(&text, |c| c == PiiCategory::Email, 50).len() == 1);
+        assert_eq!(find_pii_matches(&text, |_| true, 2).len(), 2);
+        // A card with spaces is read through its separators.
+        let spaced = format!("pay {} {} {} {}", "4111", "1111", "1111", "1111");
+        assert_eq!(find_pii_matches(&spaced, |_| true, 5).len(), 1);
     }
 }

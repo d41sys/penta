@@ -7,7 +7,6 @@ use weft::kit::{SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Role, col, el, row};
 
 use crate::App;
-use crate::panes::Pane;
 use crate::panes::filter_form as ff;
 use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, row_of, words};
 use crate::ui::{self, FadeScroll, Kind, Size, Tokens, grid, text as role};
@@ -341,7 +340,7 @@ pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
         return region.child(empty(
             "websockets-rules-empty",
             "No WebSocket rules yet",
-            "Add a rule below to rewrite WebSocket payloads live through the proxy.",
+            "Add a rule with the form to rewrite WebSocket payloads live through the proxy.",
             cx,
             None,
         ));
@@ -364,7 +363,7 @@ pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
     }
     let cols = rule_cols(&ink, size);
     region
-        .child(head("websockets-rules-head", cx, &ink, &cols))
+        .child(head("websockets-rules-head", &ink, &cols))
         .child(
             col()
                 .w_full()
@@ -419,14 +418,10 @@ pub fn editor_title(app: &App) -> &'static str {
 
 /// The editor of the selected rule (a new one when none is): its fields, then Move up, Move
 /// down, Delete, Cancel and Save.
-pub fn editor(app: &App, cx: &Cx) -> El<App> {
+pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let fm = ff::Form::of(
-        cx,
-        app.pane_width(cx, Pane::MatchReplace)
-            .min(super::http::FORM_W),
-    );
+    let fm = ff::Form::of(cx, width.min(super::http::FORM_W));
     let s = &app.match_replace.ws;
     let f = &s.form;
     let dir_idx = DIRECTIONS
@@ -566,28 +561,27 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
                     .build(cx),
             );
     }
-    tools = tools.child(el().grow(1.0));
+    let mut actions = ui::button_row("websockets-rule-actions");
     if at.is_some() {
-        tools = tools.child(
-            ui::button(cx, "websockets-rule-cancel", "Cancel", Kind::Ghost)
-                .on_press(|s: &mut App, _| add_rule(s))
-                .build(cx),
-        );
+        actions = actions.button("websockets-rule-cancel", "Cancel", Kind::Ghost, |b| {
+            b.on_press(|s: &mut App, _| add_rule(s))
+        });
     }
-    tools = tools.child(
-        ui::button(
-            cx,
-            "websockets-rule-submit",
-            if at.is_some() {
-                "Save rule"
-            } else {
-                "Add rule"
-            },
-            Kind::Primary,
-        )
-        .disabled(s.saving)
-        .on_press(|s: &mut App, _| submit_form(s))
-        .build(cx),
+    let saving = s.saving;
+    let submit_label = if at.is_some() {
+        "Save rule"
+    } else {
+        "Add rule"
+    };
+    tools = tools.child(el().grow(1.0)).child(
+        actions
+            .button(
+                "websockets-rule-submit",
+                submit_label,
+                Kind::Primary,
+                move |b| b.disabled(saving).on_press(|s: &mut App, _| submit_form(s)),
+            )
+            .build(cx),
     );
     col()
         .key("websockets-rule-editor")

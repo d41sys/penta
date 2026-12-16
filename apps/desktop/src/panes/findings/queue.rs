@@ -8,11 +8,11 @@ use std::rc::Rc;
 
 use weft::{Align, Builtin, Cursor, Cx, El, col, el, wrap_row};
 
+use super::Listing;
 use super::detail::{can_retest, owasp_words, poc_section, section};
 use super::model::{
     QueueMove, SEVERITIES, class_cell, class_choices, queue_moves, severity_bucket, triage_label,
 };
-use super::table::{self, Listing};
 use super::{
     IssueRow, Master, OpenMenu, evidence, issues_placeholder, lane_label, lane_tone,
     move_queue_item, retest, select_queue_item, set_queue_class, set_queue_lane, show_issue,
@@ -20,6 +20,7 @@ use super::{
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, Message, Part};
+use crate::ui::listing as table;
 use crate::ui::{
     self, FadeScroll, Held, Item, Kind, Size, Tokens, grid, space, text as role, text_w,
 };
@@ -161,7 +162,7 @@ fn table(
             .head()
             .fill(ui::color::island(cx.theme()))
     });
-    let body = if listing.len() == 0 {
+    let body = if listing.is_empty() {
         let show_all = ui::button(cx, "findings-queue-show-all", "Show all", Kind::Quiet)
             .on_press(|app: &mut App, _| {
                 set_queue_lane(app, 0);

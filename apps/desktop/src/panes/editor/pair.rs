@@ -638,11 +638,10 @@ fn header(
     head.extend(actions);
     if wraps {
         head.push(
-            ui::chip_toggle(cx, &format!("{base}-wrap"), "Wrap", state.wrap)
-                .on_change(move |s: &mut App, _, on| set_wrap(s, get, on))
-                .build(cx)
-                .shrink(0.0)
-                .tooltip("Wrap long lines"),
+            ui::wrap_toggle(cx, &format!("{base}-wrap"), state.wrap, move |s, _, on| {
+                set_wrap(s, get, on);
+            })
+            .shrink(0.0),
         );
     }
     if let Some(copy) = copy {

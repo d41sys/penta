@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use super::ReError;
 use super::analysis::Control;
+use super::security::{
+    CANARY_NAMES, Protection, Signature, names_any, parse_signature, signature_rows,
+};
 use crate::static_re::sanitize_re_text;
 
 /// Most sections or segments one image may declare.
@@ -153,6 +156,14 @@ pub struct Image {
     pub libraries: Vec<String>,
     /// Function starts the container lists outright (Mach-O `LC_FUNCTION_STARTS`).
     pub function_starts: Vec<u64>,
+    /// The mitigations the container records, in the order shown.
+    pub protections: Vec<Protection>,
+    /// The Mach-O code signature, when there is one this tool could read.
+    pub signature: Option<Signature>,
+    /// The fat slice analysed (an index into `fat_slices`).
+    pub selected_slice: Option<usize>,
+    /// Things the loader could not read but went on without.
+    pub notes: Vec<String>,
     /// Address lookups over the sections and segments, built once by [`load`].
     index: Index,
 }
@@ -513,18 +524,28 @@ impl Steps<'_> {
 
 /// Load an image from `file`, choosing the format from its magic bytes. `ctl` cancels it.
 pub fn load(file: &[u8], ctl: &Control) -> Result<Image, ReError> {
+    load_slice(file, None, ctl)
+}
+
+/// [`load`], analysing slice `slice` of a Mach-O fat file instead of the default one.
+pub fn load_slice(file: &[u8], slice: Option<usize>, ctl: &Control) -> Result<Image, ReError> {
     ctl.check()?;
     let mut st = Steps { ctl, n: 0 };
-    let mut image = parse(file, &mut st)?;
+    let mut image = parse(file, slice, &mut st)?;
     image.finish()?;
     Ok(image)
 }
 
-fn parse(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
+fn parse(file: &[u8], slice: Option<usize>, st: &mut Steps<'_>) -> Result<Image, ReError> {
+    if slice.is_some() && !matches!(file, [0xca, 0xfe, 0xba, 0xbe | 0xbf, ..]) {
+        return Err(ReError::Unsupported(
+            "this file is not a Mach-O universal file: it has no slices to choose from".to_string(),
+        ));
+    }
     match file {
         [0x7f, b'E', b'L', b'F', ..] => parse_elf(file, st),
         [b'M', b'Z', ..] => parse_pe(file, st),
-        [0xca, 0xfe, 0xba, 0xbe, ..] | [0xca, 0xfe, 0xba, 0xbf, ..] => parse_fat(file, st),
+        [0xca, 0xfe, 0xba, 0xbe, ..] | [0xca, 0xfe, 0xba, 0xbf, ..] => parse_fat(file, slice, st),
         [0xce, 0xfa, 0xed, 0xfe, ..]
         | [0xcf, 0xfa, 0xed, 0xfe, ..]
         | [0xfe, 0xed, 0xfa, 0xce, ..]
@@ -540,9 +561,9 @@ fn parse(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct Rd<'a> {
-    b: &'a [u8],
-    be: bool,
+pub(super) struct Rd<'a> {
+    pub(super) b: &'a [u8],
+    pub(super) be: bool,
 }
 
 fn short(what: &str) -> ReError {
@@ -550,25 +571,25 @@ fn short(what: &str) -> ReError {
 }
 
 impl<'a> Rd<'a> {
-    fn bytes(&self, off: u64, len: u64, what: &str) -> Result<&'a [u8], ReError> {
+    pub(super) fn bytes(&self, off: u64, len: u64, what: &str) -> Result<&'a [u8], ReError> {
         let start = usize::try_from(off).map_err(|_| short(what))?;
         let len = usize::try_from(len).map_err(|_| short(what))?;
         let end = start.checked_add(len).ok_or_else(|| short(what))?;
         self.b.get(start..end).ok_or_else(|| short(what))
     }
 
-    fn arr<const N: usize>(&self, off: u64, what: &str) -> Result<[u8; N], ReError> {
+    pub(super) fn arr<const N: usize>(&self, off: u64, what: &str) -> Result<[u8; N], ReError> {
         let s = self.bytes(off, N as u64, what)?;
         let mut out = [0_u8; N];
         out.copy_from_slice(s);
         Ok(out)
     }
 
-    fn u8(&self, off: u64, what: &str) -> Result<u8, ReError> {
+    pub(super) fn u8(&self, off: u64, what: &str) -> Result<u8, ReError> {
         Ok(self.arr::<1>(off, what)?[0])
     }
 
-    fn u16(&self, off: u64, what: &str) -> Result<u16, ReError> {
+    pub(super) fn u16(&self, off: u64, what: &str) -> Result<u16, ReError> {
         let a = self.arr::<2>(off, what)?;
         Ok(if self.be {
             u16::from_be_bytes(a)
@@ -577,7 +598,7 @@ impl<'a> Rd<'a> {
         })
     }
 
-    fn u32(&self, off: u64, what: &str) -> Result<u32, ReError> {
+    pub(super) fn u32(&self, off: u64, what: &str) -> Result<u32, ReError> {
         let a = self.arr::<4>(off, what)?;
         Ok(if self.be {
             u32::from_be_bytes(a)
@@ -586,7 +607,7 @@ impl<'a> Rd<'a> {
         })
     }
 
-    fn u64(&self, off: u64, what: &str) -> Result<u64, ReError> {
+    pub(super) fn u64(&self, off: u64, what: &str) -> Result<u64, ReError> {
         let a = self.arr::<8>(off, what)?;
         Ok(if self.be {
             u64::from_be_bytes(a)
@@ -596,7 +617,7 @@ impl<'a> Rd<'a> {
     }
 
     /// A pointer-sized word: 8 bytes when `wide`, else 4.
-    fn word(&self, off: u64, wide: bool, what: &str) -> Result<u64, ReError> {
+    pub(super) fn word(&self, off: u64, wide: bool, what: &str) -> Result<u64, ReError> {
         if wide {
             self.u64(off, what)
         } else {
@@ -605,7 +626,7 @@ impl<'a> Rd<'a> {
     }
 
     /// Check that `count` entries of `size` bytes fit at `off`.
-    fn table(&self, off: u64, count: u64, size: u64, what: &str) -> Result<(), ReError> {
+    pub(super) fn table(&self, off: u64, count: u64, size: u64, what: &str) -> Result<(), ReError> {
         let total = count.checked_mul(size).ok_or_else(|| short(what))?;
         self.bytes(off, total, what).map(|_| ())
     }
@@ -637,7 +658,7 @@ const MAX_RE_NAME_SCAN: usize = MAX_RE_NAME_BYTES * 4;
 
 /// The name bytes an image has taken so far, against [`MAX_RE_NAME_TOTAL_BYTES`].
 #[derive(Default)]
-struct Names {
+pub(super) struct Names {
     used: usize,
 }
 
@@ -654,7 +675,7 @@ impl Names {
     }
 
     /// [`cstr`], charged.
-    fn cstr(&mut self, table: &[u8], off: u64) -> Result<Option<String>, ReError> {
+    pub(super) fn cstr(&mut self, table: &[u8], off: u64) -> Result<Option<String>, ReError> {
         let name = cstr(table, off);
         if let Some(n) = &name {
             self.charge(n)?;
@@ -739,6 +760,10 @@ const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
 const SHT_DYNSYM: u32 = 11;
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 const DT_NEEDED: u64 = 1;
 
 struct ElfShdr {
@@ -815,6 +840,10 @@ fn parse_elf(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
 
     // Program headers.
     let mut segments = Vec::new();
+    let elf_type = r.u16(16, "ELF header")?;
+    let (mut interp, mut relro) = (false, false);
+    let mut stack_flags: Option<u32> = None;
+    let mut dynamic: Option<(u64, u64)> = None;
     if phnum > 0 {
         let min = if wide { 56 } else { 32 };
         if u64::from(phentsize) < min {
@@ -833,6 +862,26 @@ fn parse_elf(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
             let h = add(phoff, i * u64::from(phentsize), "ELF program header")?;
             let kind = r.u32(h, "ELF program header")?;
             if kind != PT_LOAD {
+                let flags_at = if wide { h + 4 } else { h + 24 };
+                match kind {
+                    PT_INTERP => interp = true,
+                    PT_GNU_RELRO => relro = true,
+                    PT_GNU_STACK => stack_flags = Some(r.u32(flags_at, "ELF program header")?),
+                    PT_DYNAMIC => {
+                        dynamic = Some(if wide {
+                            (
+                                r.u64(h + 8, "ELF program header")?,
+                                r.u64(h + 32, "ELF program header")?,
+                            )
+                        } else {
+                            (
+                                u64::from(r.u32(h + 4, "ELF program header")?),
+                                u64::from(r.u32(h + 16, "ELF program header")?),
+                            )
+                        });
+                    }
+                    _ => {}
+                }
                 continue;
             }
             limit(
@@ -1142,6 +1191,25 @@ fn parse_elf(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
         }
     }
 
+    let protections = elf_protections(
+        &r,
+        wide,
+        &ElfFacts {
+            elf_type,
+            interp,
+            relro,
+            stack_flags,
+            dynamic,
+            canary: names_any(
+                imports
+                    .iter()
+                    .map(|i| i.name.as_str())
+                    .chain(symbols.iter().map(|s| s.name.as_str())),
+                &CANARY_NAMES,
+            ),
+        },
+        st,
+    );
     Ok(Image {
         format: Format::Elf,
         arch,
@@ -1160,8 +1228,105 @@ fn parse_elf(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
         exports,
         libraries,
         function_starts: Vec::new(),
+        protections,
+        signature: None,
+        selected_slice: None,
+        notes: Vec::new(),
         index: Index::default(),
     })
+}
+
+/// What the ELF program headers and dynamic table say about mitigations.
+struct ElfFacts {
+    elf_type: u16,
+    interp: bool,
+    relro: bool,
+    stack_flags: Option<u32>,
+    dynamic: Option<(u64, u64)>,
+    canary: bool,
+}
+
+const DT_BIND_NOW: u64 = 24;
+const DT_FLAGS: u64 = 30;
+const DT_FLAGS_1: u64 = 0x6fff_fffb;
+
+/// The mitigations of an ELF image. The dynamic table is read from `PT_DYNAMIC`, a table that
+/// cannot be read counts as having no flags: these rows are advice, never a reason to refuse
+/// the file.
+fn elf_protections(r: &Rd<'_>, wide: bool, f: &ElfFacts, st: &mut Steps<'_>) -> Vec<Protection> {
+    let (mut bind_now, mut pie_flag) = (false, false);
+    if let Some((off, size)) = f.dynamic {
+        let ent: u64 = if wide { 16 } else { 8 };
+        let count = (size / ent).min(MAX_RE_IMPORTS as u64);
+        for i in 0..count {
+            if st.step().is_err() {
+                break;
+            }
+            let e = off.saturating_add(i * ent);
+            let (Ok(tag), Ok(val)) = (
+                r.word(e, wide, "ELF dynamic entry"),
+                r.word(e + if wide { 8 } else { 4 }, wide, "ELF dynamic entry"),
+            ) else {
+                break;
+            };
+            match tag {
+                0 => break,
+                DT_BIND_NOW => bind_now = true,
+                DT_FLAGS if val & 0x8 != 0 => bind_now = true,
+                DT_FLAGS_1 => {
+                    bind_now |= val & 0x1 != 0;
+                    pie_flag = val & 0x0800_0000 != 0;
+                }
+                _ => {}
+            }
+        }
+    }
+    let pie = match f.elf_type {
+        3 if f.interp || pie_flag => Protection::new(
+            "PIE",
+            Some(true),
+            "position-independent executable: loads at a random address",
+        ),
+        3 => Protection::new("PIE", Some(true), "a shared object: loads at any address"),
+        2 => Protection::new("PIE", Some(false), "fixed load address"),
+        _ => Protection::new("PIE", None, "not an executable or a shared object"),
+    };
+    let nx = match f.stack_flags {
+        Some(flags) if flags & 1 == 0 => Protection::new(
+            "NX",
+            Some(true),
+            "the stack is not executable (PT_GNU_STACK)",
+        ),
+        Some(_) => Protection::new("NX", Some(false), "the stack is executable (PT_GNU_STACK)"),
+        None => Protection::new(
+            "NX",
+            Some(false),
+            "no PT_GNU_STACK header: the stack may be executable",
+        ),
+    };
+    let canary = Protection::new(
+        "Stack canary",
+        Some(f.canary),
+        if f.canary {
+            "references __stack_chk_fail or __stack_chk_guard"
+        } else {
+            "no reference to __stack_chk_fail or __stack_chk_guard"
+        },
+    );
+    let relro = match (f.relro, bind_now) {
+        (true, true) => Protection::new(
+            "RELRO",
+            Some(true),
+            "full: the GOT is read-only after binding",
+        ),
+        (true, false) => Protection::new(
+            "RELRO",
+            Some(true),
+            "partial: lazy binding keeps part of the GOT writable",
+        ),
+        (false, _) => Protection::new("RELRO", Some(false), "no PT_GNU_RELRO header"),
+    };
+    vec![pie, nx, canary, relro]
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,7 +1354,7 @@ fn macho_cpu(cpu: u32) -> (Arch, String) {
     }
 }
 
-fn parse_fat(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
+fn parse_fat(file: &[u8], want: Option<usize>, st: &mut Steps<'_>) -> Result<Image, ReError> {
     let r = Rd { b: file, be: true };
     let magic = r.u32(0, "fat header")?;
     let wide = magic == 0xcafe_babf;
@@ -1228,17 +1393,25 @@ fn parse_fat(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
         slices.push(FatSlice { arch, offset, size });
         raw.push((cpu, offset, size));
     }
-    let pick = raw
-        .iter()
-        .find(|s| s.0 == CPU_ARM64)
-        .or_else(|| raw.iter().find(|s| s.0 == CPU_X86_64))
-        .or_else(|| raw.iter().find(|s| s.0 == CPU_X86))
-        .or_else(|| raw.first())
-        .copied()
-        .ok_or_else(|| ReError::Malformed("fat header lists no architectures".to_string()))?;
+    let index = match want {
+        Some(i) if i < raw.len() => i,
+        Some(i) => {
+            return Err(ReError::Unsupported(format!(
+                "this universal file has {} slices; slice {i} does not exist",
+                raw.len()
+            )));
+        }
+        None => [CPU_ARM64, CPU_X86_64, CPU_X86]
+            .iter()
+            .find_map(|cpu| raw.iter().position(|s| s.0 == *cpu))
+            .unwrap_or(0),
+    };
+    let pick = raw[index];
     let start = usize::try_from(pick.1).map_err(|_| short("fat slice"))?;
     let len = usize::try_from(pick.2).map_err(|_| short("fat slice"))?;
-    parse_macho(file, start, len, slices, st)
+    let mut image = parse_macho(file, start, len, slices, st)?;
+    image.selected_slice = Some(index);
+    Ok(image)
 }
 
 #[derive(Clone, Copy)]
@@ -1298,6 +1471,8 @@ fn parse_macho(
     let mut fstarts: Option<(u64, u64)> = None;
     let mut dylibs: Vec<String> = Vec::new();
     let mut names = Names::default();
+    let mut signature_at: Option<(u64, u64)> = None;
+    let mut encrypted = false;
     let mut off = header;
     for _ in 0..ncmds {
         st.step()?;
@@ -1429,6 +1604,16 @@ fn parse_macho(
                 ));
             }
             0x8000_0028 => entryoff = Some(r.u64(off + 8, "Mach-O main command")?),
+            0x1d => {
+                let w = "Mach-O code signature command";
+                signature_at = Some((
+                    u64::from(r.u32(off + 8, w)?),
+                    u64::from(r.u32(off + 12, w)?),
+                ));
+            }
+            0x21 | 0x2c => {
+                encrypted |= r.u32(off + 16, "Mach-O encryption command")? != 0;
+            }
             0x26 => {
                 let w = "Mach-O function starts command";
                 fstarts = Some((
@@ -1623,6 +1808,76 @@ fn parse_macho(
         }
     }
 
+    // Protections and the code signature. A signature that cannot be read is a note, not a
+    // refusal: the rest of the image is still worth reading.
+    let mut notes = Vec::new();
+    let mut signature = None;
+    if let Some((dataoff, datasize)) = signature_at {
+        match r
+            .bytes(dataoff, datasize, "Mach-O code signature")
+            .and_then(|blob| parse_signature(blob, &mut names))
+        {
+            Ok(sig) => signature = sig,
+            Err(e) => notes.push(format!("the code signature could not be read: {e}")),
+        }
+    }
+    let flags = r.u32(24, "Mach-O header")?;
+    let filetype = r.u32(12, "Mach-O header")?;
+    let mut protections = vec![
+        if filetype == 2 {
+            Protection::new(
+                "PIE",
+                Some(flags & 0x20_0000 != 0),
+                if flags & 0x20_0000 != 0 {
+                    "MH_PIE: loads at a random address"
+                } else {
+                    "MH_PIE is not set: fixed load address"
+                },
+            )
+        } else {
+            Protection::new(
+                "PIE",
+                Some(true),
+                "a library or bundle: loads at any address",
+            )
+        },
+        Protection::new(
+            "NX",
+            Some(flags & 0x2_0000 == 0),
+            format!(
+                "the stack is {}executable; the heap is {}executable",
+                if flags & 0x2_0000 == 0 { "not " } else { "" },
+                if flags & 0x100_0000 != 0 { "not " } else { "" },
+            ),
+        ),
+        {
+            let canary = names_any(
+                imports
+                    .iter()
+                    .map(|i| i.name.as_str())
+                    .chain(symbols.iter().map(|s| s.name.as_str())),
+                &CANARY_NAMES,
+            );
+            Protection::new(
+                "Stack canary",
+                Some(canary),
+                if canary {
+                    "references ___stack_chk_fail or ___stack_chk_guard"
+                } else {
+                    "no reference to ___stack_chk_fail or ___stack_chk_guard"
+                },
+            )
+        },
+    ];
+    if encrypted {
+        protections.push(Protection::new(
+            "Encrypted",
+            Some(true),
+            "the image has an encrypted range (cryptid is not 0): its code cannot be read here",
+        ));
+    }
+    signature_rows(signature.as_ref(), &mut protections);
+
     Ok(Image {
         format: Format::MachO,
         arch,
@@ -1641,6 +1896,10 @@ fn parse_macho(
         exports,
         libraries: dylibs,
         function_starts,
+        protections,
+        signature,
+        selected_slice: None,
+        notes,
         index: Index::default(),
     })
 }
@@ -1898,6 +2157,51 @@ fn parse_pe(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
         })
         .collect::<Result<_, ReError>>()?;
 
+    let dll = r.u16(opt + 70, w)?;
+    let characteristics = r.u16(coff + 18, "COFF header")?;
+    let signed = dir(4)?.1 != 0;
+    let flag = |bit: u16| dll & bit != 0;
+    let protections = vec![
+        Protection::new(
+            "ASLR",
+            Some(flag(0x40)),
+            match (flag(0x40), flag(0x20), characteristics & 1 != 0) {
+                (true, true, _) => "dynamic base with high-entropy addresses",
+                (true, false, true) => "dynamic base is set but relocations are stripped",
+                (true, false, false) => "dynamic base: loads at a random address",
+                (false, ..) => "no dynamic base: fixed load address",
+            },
+        ),
+        Protection::new(
+            "NX",
+            Some(flag(0x100)),
+            if flag(0x100) {
+                "DEP compatible (NX_COMPAT)"
+            } else {
+                "not marked DEP compatible"
+            },
+        ),
+        Protection::new(
+            "Control Flow Guard",
+            Some(flag(0x4000)),
+            if flag(0x4000) {
+                "GUARD_CF is set"
+            } else {
+                "GUARD_CF is not set"
+            },
+        ),
+        Protection::new("Stack canary", None, "not checked for PE files"),
+        Protection::new(
+            "Code signature",
+            Some(signed),
+            if signed {
+                "an Authenticode certificate table is present; not verified"
+            } else {
+                "unsigned: no certificate table"
+            },
+        ),
+    ];
+
     Ok(Image {
         format: Format::Pe,
         arch,
@@ -1916,6 +2220,10 @@ fn parse_pe(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
         exports,
         libraries,
         function_starts: Vec::new(),
+        protections,
+        signature: None,
+        selected_slice: None,
+        notes: Vec::new(),
         index: Index::default(),
     })
 }

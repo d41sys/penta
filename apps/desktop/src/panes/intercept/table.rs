@@ -2,7 +2,7 @@
 //! rules, the WebSocket lists): fixed or shared column widths on [`grid`]'s metrics, a head
 //! with the hairline under it, rows with the one selection style.
 
-use weft::{Align, Cx, El, Family, Role, TextAlign, Theme, col, row};
+use weft::{Cx, El, Family, Role, TextAlign, Theme, row};
 
 use crate::App;
 use crate::ui::{self, Tokens, grid, space, text as role, text_w};
@@ -40,18 +40,16 @@ const NUMERIC: [&str; 5] = ["#", "Length", "Sent", "Received", "Version"];
 
 /// A table's head: label cells on the grid's metrics, the hairline under it; a [`NUMERIC`]
 /// title aligns with its figures.
-pub fn head(key: &str, cx: &Cx, ink: &grid::Ink, cols: &[(&str, W)]) -> El<App> {
-    col()
-        .key(key.to_string())
-        .w_full()
-        .shrink(0.0)
-        .child(row().w_full().h(ink.row_h).align(Align::Center).children(
-            cols.iter().enumerate().map(|(i, (label, w))| {
-                let numeric = NUMERIC.contains(label);
-                sized(grid::header_cell(ink, i, px(*w), label, numeric), *w)
-            }),
-        ))
-        .child(ui::divider(cx.theme()))
+pub fn head(key: &str, ink: &grid::Ink, cols: &[(&str, W)]) -> El<App> {
+    grid::head_row(
+        ink,
+        0.0,
+        cols.iter().enumerate().map(|(i, (label, w))| {
+            let numeric = NUMERIC.contains(label);
+            sized(grid::header_cell(ink, i, px(*w), label, numeric), *w)
+        }),
+    )
+    .key(key.to_string())
 }
 
 /// A body cell holding `inner`.

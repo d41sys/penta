@@ -43,6 +43,7 @@ pub(super) fn save_bar(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let s = &app.authz;
     let dirty = s.is_dirty();
+    let saving = s.saving;
     let status = if dirty {
         ui::tag(cx, "Unsaved changes", Tone::Warning).key("authz-dirty")
     } else {
@@ -61,16 +62,16 @@ pub(super) fn save_bar(app: &App, cx: &Cx) -> El<App> {
         .child(status)
         .child(el().grow(1.0))
         .child(
-            ui::button(cx, "authz-revert-settings", "Revert", Kind::Ghost)
-                .disabled(!dirty)
-                .on_press(|app: &mut App, _| revert_settings(app))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "authz-save-settings", "Save", Kind::Primary)
-                .disabled(!dirty || s.saving)
-                .loading(s.saving)
-                .on_press(|app: &mut App, _| save_settings(app))
+            ui::button_row("authz-settings-actions")
+                .button("authz-revert-settings", "Revert", Kind::Ghost, move |b| {
+                    b.disabled(!dirty)
+                        .on_press(|app: &mut App, _| revert_settings(app))
+                })
+                .button("authz-save-settings", "Save", Kind::Primary, move |b| {
+                    b.disabled(!dirty || saving)
+                        .loading(saving)
+                        .on_press(|app: &mut App, _| save_settings(app))
+                })
                 .build(cx),
         )
 }

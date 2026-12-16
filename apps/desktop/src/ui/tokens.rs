@@ -19,8 +19,9 @@ pub mod space {
     pub const XXL: f32 = 40.0;
 }
 
-/// The two weights.
+/// The weights: running text, the chosen tab, titles.
 pub const REGULAR: u16 = 400;
+pub const MEDIUM: u16 = 500;
 pub const SEMIBOLD: u16 = 600;
 
 /// The type scale at the 13 px body: (size, line height) of each role.
@@ -32,9 +33,6 @@ const HEADING: (f32, f32) = (17.0, 24.0);
 const DISPLAY: (f32, f32) = (22.0, 28.0);
 /// The body size the scale is drawn for; the UI font size setting scales from it.
 pub const BODY_SIZE: f32 = BODY.0;
-
-/// The corner of a detail panel beside a list, in px.
-const PANEL_RADIUS: f32 = 8.0;
 
 /// One step of the type scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,8 +58,6 @@ pub struct Radius {
     pub island: f32,
     pub control: f32,
     pub tag: f32,
-    /// The top-left corner of the second side of a side-by-side split in Lines.
-    pub panel: f32,
 }
 
 /// How a window's parts (see [`super::part`]) are told apart: the Appearance › Parts setting.
@@ -213,7 +209,6 @@ impl Tokens {
                 island: t.radii.large,
                 control: t.radii.medium,
                 tag: t.radii.small,
-                panel: PANEL_RADIUS,
             },
             text: Type {
                 caption: step(CAPTION),
@@ -277,6 +272,15 @@ pub mod color {
         match t.scheme {
             Scheme::Dark => Color::hex(0x1B1F29),
             Scheme::Light => Color::hex(0xF4F6F9),
+        }
+    }
+
+    /// A table's header row: a neutral grey a step above the page, under the muted words. A tint,
+    /// so it reads the same on the canvas and on a surface; never the accent.
+    pub fn head(t: &Theme) -> Color {
+        match t.scheme {
+            Scheme::Dark => Color::new(1.0, 1.0, 1.0, 0.06),
+            Scheme::Light => Color::new(0.059, 0.09, 0.165, 0.06),
         }
     }
 

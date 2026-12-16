@@ -50,21 +50,32 @@ generic #shell @0,0,1280,800
       image @16,53,16,16 deco
       text #shell-island-intercept-name @40,52,35.76,18 t="Proxy" tip="Proxy"
       generic @83.76,53,1,16
-      generic #shell-island-intercept-subtabs @92.76,41,392,40 sc=0,0,0,0 end
-       tablist @92.76,47,392,28 lb="Intercept sections"
-        tab #shell-island-proxy-tabs:0 @92.76,47,70,28 lb="Intercept" tab
-         generic @100.84,53,53.85,16
-          text @100.84,53,53.85,16 t="Intercept"
-        tab #shell-island-proxy-tabs:1 @166.76,47,95,28 lb="HTTP History"
-         generic @176.41,53,75.71,16
-          text @176.41,53,75.71,16 t="HTTP History"
-        tab #shell-island-proxy-tabs:2 @265.76,47,90,28 lb="WebSockets"
-         generic @275.61,53,70.31,16
-          text @275.61,53,70.31,16 t="WebSockets"
-        tab #shell-island-proxy-tabs:3 @359.76,47,125,28 lb="Match and replace"
-         generic @369.91,53,104.7,16
-          text @369.91,53,104.7,16 t="Match and replace"
-      generic @492.76,61,743.24,0
+      generic #shell-island-intercept-subtabs @92.76,41,387,40 sc=0,0,0,0 end
+       tablist @92.76,41,387,40 lb="Intercept sections"
+        tab #shell-island-proxy-tabs:0 @92.76,41,69,40 lb="Intercept" tab
+         generic #shell-island-proxy-tabs:0:underline @92.76,79,69,2
+         generic @100.76,53,53,16
+          generic @100.76,53,53,16
+           text @100.94,53,52.65,16 t="Intercept"
+        tab #shell-island-proxy-tabs:1 @165.76,41,94,40 lb="HTTP History"
+         generic @173.76,53,78,16
+          generic @173.76,53,78,16
+           generic @174.91,53,75.71,16
+            text @174.91,53,75.71,16 t="HTTP History"
+            text #"tab-ink:HTTP History" @174.91,53,75.71,16 t="HTTP History"
+        tab #shell-island-proxy-tabs:2 @263.76,41,88,40 lb="WebSockets"
+         generic @271.76,53,72,16
+          generic @271.76,53,72,16
+           generic @272.61,53,70.31,16
+            text @272.61,53,70.31,16 t="WebSockets"
+            text #tab-ink:WebSockets @272.61,53,70.31,16 t="WebSockets"
+        tab #shell-island-proxy-tabs:3 @355.76,41,124,40 lb="Match and replace"
+         generic @363.76,53,108,16
+          generic @363.76,53,108,16
+           generic @365.41,53,104.7,16
+            text @365.41,53,104.7,16 t="Match and replace"
+            text #"tab-ink:Match and replace" @365.41,53,104.7,16 t="Match and replace"
+      generic @487.76,61,748.24,0
       button #intercept-repeater @1244,47,28,28 lb="Send to Repeater" dis tip="Send to Repeater, with your edits"
        image @1251,54,14,14 deco dis
      generic @0,81,1280,1

@@ -779,9 +779,10 @@ fn start_capture(app: &mut App) {
         stopped: false,
     });
 
+    let headless = app.headless();
     let delay = Duration::from_millis(delay_ms);
     let task_host = Arc::clone(&host);
-    host.runtime().spawn(async move {
+    let task = async move {
         let host = task_host;
         let target_host = pace_host(&request.url);
         let mut sent = 0usize;
@@ -912,7 +913,15 @@ fn start_capture(app: &mut App) {
                 set_analysis(&mut app.sequencer, &list);
             }
         });
-    });
+    };
+    // A headless run finishes the whole capture before the handler returns, as `App::spawn`
+    // does: a script's clock is simulated, so a capture that ends in real time would be sampled
+    // at whatever moment it happened to reach.
+    if headless {
+        host.runtime().block_on(task);
+    } else {
+        host.runtime().spawn(task);
+    }
 }
 
 fn stop_capture(app: &mut App) {

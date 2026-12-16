@@ -1,9 +1,9 @@
-# Crypto & Blue Ops (W16-W17) smoke & interaction script.
+# Crypto & Blue Ops smoke and interaction script: the six sub-tabs, on demo data.
 size 1280 800
 a11y on
 settle
 
-# Open Crypto & Blue Ops via Command Palette
+# Open Crypto & Blue Ops via the command palette.
 key k cmd
 tick 100
 settle
@@ -14,141 +14,131 @@ tick 200
 settle
 expect shell-island-blue-crypto w > 300
 expect blue-crypto-root w > 300
+
+# TLS: nothing assessed yet; an empty target is refused; demo data fills the sections.
+expect blue-crypto-tls-empty w > 200
+press blue-crypto-tls-demo
+tick 100
+settle
+expect blue-crypto-tls-result w > 300
+press blue-crypto-tls-section:1
+tick 100
+settle
+expect blue-crypto-tls-grid w > 100
+press blue-crypto-tls-section:2
+tick 100
+settle
+press blue-crypto-tls-section:3
+tick 100
+settle
+press blue-crypto-tls-section:4
+tick 100
+settle
+press blue-crypto-tls-run
+tick 100
+settle
+expect blue-crypto-tls-error w > 100
+
+# Inventory: the workspace has no cryptography to list; demo data lists a made-up server's.
+press blue-crypto-tabs:1
+tick 1000
+settle
+expect blue-crypto-inv-root w > 300
+press blue-crypto-inv-demo
+tick 100
+settle
+expect blue-crypto-inv-grid w > 200
+press blue-crypto-inv-row-0
+tick 100
+settle
+expect blue-crypto-inv-detail w > 100
+press blue-crypto-inv-show:1
+tick 100
+settle
+
+# Detection: Sigma on traffic, then the YARA and Falco subset.
+press blue-crypto-tabs:2
+tick 100
+settle
+expect blue-crypto-det-root w > 300
+press blue-crypto-det-demo
+tick 400
+settle
+press blue-crypto-det-view:1
+tick 100
+settle
+press blue-crypto-det-view:2
+tick 100
+settle
+press blue-crypto-det-lang:1
+tick 100
+settle
+press blue-crypto-det-subset-demo
+tick 100
+settle
+press blue-crypto-det-lang:2
+tick 100
+settle
+
+# Audit tools: OAuth/OIDC, SAML, nonce and timing, zeroization, known-answer tests.
+press blue-crypto-tabs:3
+tick 100
+settle
 expect blue-crypto-audit-body w > 300
-
-# Tab 1: Crypto and protocols: OAuth/OIDC, SAML, nonce and timing, zeroization, NIST/RFC KATs
-expect blue-crypto-metrics w > 200
+press blue-crypto-audit-empty-demo
+tick 100
+settle
 expect blue-crypto-finding-0 w > 200
-expect blue-crypto-kat-panel w > 200
-
 press blue-crypto-tool-select
 tick 100
 settle
 press blue-crypto-tool-select:list:1
 tick 100
 settle
-expect blue-crypto-finding-0 w > 200
-
-press blue-crypto-tool-select
-tick 100
-settle
-press blue-crypto-tool-select:list:2
-tick 100
-settle
-expect blue-crypto-timing-report w > 200
-expect blue-crypto-finding-0 w > 200
-
-press blue-crypto-tool-select
-tick 100
-settle
-press blue-crypto-tool-select:list:3
-tick 100
-settle
-expect blue-crypto-finding-0 w > 200
-
 press blue-crypto-run-kat
 tick 100
 settle
 expect blue-crypto-kat-row-0 w > 200
 
-# Tab 2: Detection as code: YARA, Sigma, Falco unit tests and SIEM query export
-press blue-crypto-tabs:1
-tick 100
-settle
-expect blue-crypto-det-body w > 300
-expect blue-crypto-det-metrics w > 200
-expect blue-crypto-det-case-0 w > 200
-expect blue-crypto-det-pack w > 200
-
-press blue-crypto-det-engine
-tick 100
-settle
-press blue-crypto-det-engine:list:0
-tick 100
-settle
-expect blue-crypto-det-metrics w > 200
-
-press blue-crypto-det-engine
-tick 100
-settle
-press blue-crypto-det-engine:list:2
-tick 100
-settle
-expect blue-crypto-det-metrics w > 200
-
-press blue-crypto-det-run
-tick 100
-settle
-press blue-crypto-det-export-fmt
-tick 100
-settle
-expect blue-crypto-det-export-fmt:list:1 w > 40
-press blue-crypto-det-export-fmt:list:1
-tick 100
-settle
-press blue-crypto-det-export-fmt
-tick 100
-settle
-press blue-crypto-det-export-fmt:list:2
-tick 100
-settle
-
-# Tab 3: CTI and forensics: KEV + STIX correlation, Okta/Entra/GitHub DFIR, purple-team MTTD
-press blue-crypto-tabs:2
+# CTI and forensics: KEV and STIX, audit logs, purple team.
+press blue-crypto-tabs:4
 tick 100
 settle
 expect blue-crypto-cti-body w > 300
-expect blue-crypto-cti-metrics w > 200
-
-press blue-crypto-cti-sample-toggle
+press blue-crypto-cti-idle-demo
 tick 100
 settle
-expect blue-crypto-cti-finding-0 w > 200
-
+expect blue-crypto-cti-metrics w > 200
 press blue-crypto-cti-view
 tick 100
 settle
 press blue-crypto-cti-view:list:1
 tick 100
 settle
-expect blue-crypto-audit-finding-0 w > 200
-
-press blue-crypto-audit-src
-tick 100
-settle
-press blue-crypto-audit-src:list:1
+press blue-crypto-audit-idle-demo
 tick 100
 settle
 expect blue-crypto-audit-finding-0 w > 200
-
-press blue-crypto-audit-src
-tick 100
-settle
-press blue-crypto-audit-src:list:2
-tick 100
-settle
-expect blue-crypto-audit-finding-0 w > 200
-
 press blue-crypto-cti-view
 tick 100
 settle
 press blue-crypto-cti-view:list:2
 tick 100
 settle
-expect blue-crypto-purple-metrics w > 200
-press blue-crypto-purple-run
+press blue-crypto-purple-idle-demo
 tick 100
 settle
-expect blue-crypto-purple-tech-0 w > 200
+expect blue-crypto-purple-metrics w > 200
 
-# Tab 4: IR tabletop (NIST SP 800-61r3): progressive injects, then finalize the AAR
-press blue-crypto-tabs:3
+# IR tabletop: start, answer an inject, then the after-action report.
+press blue-crypto-tabs:5
 tick 100
 settle
 expect blue-crypto-tt-body w > 300
+press blue-crypto-tt-start
+tick 100
+settle
 expect blue-crypto-tt-inject w > 200
-expect blue-crypto-tt-phases w > 200
-
 press blue-crypto-tt-choice-0
 tick 100
 settle
@@ -157,25 +147,7 @@ tick 100
 settle
 expect blue-crypto-tt-eval-0 w > 200
 
-press blue-crypto-tt-submit
-tick 100
-settle
-press blue-crypto-tt-submit
-tick 100
-settle
-press blue-crypto-tt-submit
-tick 100
-settle
-press blue-crypto-tt-submit
-tick 100
-settle
-
-press blue-crypto-tt-finalize
-tick 100
-settle
-expect blue-crypto-tt-aar w > 200
-
-# Narrow resize + dark theme smoke check
+# Narrow resize and dark theme.
 size 900 600
 dark on
 tick 100

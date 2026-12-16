@@ -38,6 +38,7 @@ pub use organizer::{
 };
 mod code_review;
 mod issues;
+mod review;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
 };
@@ -692,6 +693,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         traffic_query::MIGRATION_0026_NAME,
         traffic_query::MIGRATION_0026_SQL,
     ),
+    (review::MIGRATION_0027_NAME, review::MIGRATION_0027_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

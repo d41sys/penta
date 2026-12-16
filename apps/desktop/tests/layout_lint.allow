@@ -3,15 +3,3 @@
 # equal the listed one, so it goes down and never up; a clean line fails until it is deleted.
 # Rules 1 to 7 have no baseline: every pane is at 0. Print the lines a run would write with
 # `cargo test --test layout_lint every_pane -- --nocapture | grep '^baseline:'`.
-blue-crypto lines 8 144
-blue-crypto surfaces 8 144
-code-review lines 8 78
-code-review surfaces 8 78
-dynamic-re lines 8 60
-dynamic-re surfaces 8 60
-policy-grc lines 8 114
-policy-grc surfaces 8 114
-privacy lines 8 108
-privacy surfaces 8 108
-reverse lines 8 300
-reverse surfaces 8 300

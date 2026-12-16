@@ -1,9 +1,9 @@
-# Bench & GenAI Eval (W20) smoke & interaction script.
+# Bench & Eval smoke & interaction script: import a benchmark, open the run dialog, the
+# Compare and Inspect AI tabs.
 size 1280 800
 a11y on
 settle
 
-# Open Bench & Eval via Command Palette
 key k cmd
 tick 100
 settle
@@ -14,52 +14,43 @@ tick 200
 settle
 expect shell-island-bench w > 300
 expect bench-root w > 300
-expect bench-suites-body w > 300
+expect bench-tabs:0 w > 20
 
-# Runs: start a new run from the dialog; the run's figures and receipt show in the detail
+# Runs: the new run dialog says what it needs
 press bench-new-run
+tick 200
+settle
+expect bench-new-run-dialog w > 300
+press bench-new-run-dialog-dismiss
 tick 100
 settle
-expect bench-new-run-body w > 300
-press bench-run-replay
-tick 150
-settle
-expect bench-report-badges w > 200
-expect bench-report-metrics w > 200
 
-# Compare: paired bootstrap, McNemar and the CI gate
+# Cases: an import that fails says why
 press bench-tabs:1
 tick 100
 settle
-expect bench-paired-body w > 300
-press bench-run-compare
-tick 150
+expect bench-import-path w > 100
+focus bench-import-path:input
+type /no/such/benchmark.json
+press bench-import-go
+tick 300
 settle
-expect bench-mcnemar-card w > 200
-expect bench-ci-gate-simulator w > 200
 
-# Inspect AI: tamper detection, export, then the plugins table
+# Compare: nothing to compare yet
 press bench-tabs:2
 tick 100
 settle
-expect bench-inspect-body w > 300
-press bench-toolbar-more
+expect bench-root w > 300
+
+# Inspect AI: the suite's task, then the plugins table
+press bench-tabs:3
 tick 100
 settle
-press bench-toolbar-more:menu:0
-tick 100
-settle
-expect bench-inspect-tamper-alert w > 200
-press bench-inspect-export
-tick 100
-settle
-expect bench-inspect-verified-banner w > 200
+expect bench-root w > 300
 press bench-inspect-view:1
 tick 100
 settle
-expect bench-plugin-promptfoo w > 200
 
-# Narrow resize + dark theme smoke check
 size 900 600
 dark on
 tick 100

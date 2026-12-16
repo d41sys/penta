@@ -30,6 +30,7 @@ pub mod poc;
 pub mod policy_grc;
 pub mod privacy;
 pub mod protect;
+pub mod protocols;
 mod refresh;
 pub mod repeater;
 pub mod reverse;
@@ -656,5 +657,9 @@ pub fn on_file_choice(app: &mut App, act: &mut Act, choice: &FileChoice) {
         protect::on_file_choice(app, act, choice);
     } else if choice.tag.starts_with("reverse-") {
         reverse::on_file_choice(app, act, choice);
+    } else if choice.tag.starts_with("protocols-") {
+        protocols::on_file_choice(app, act, choice);
+    } else if choice.tag.starts_with("grc-") {
+        policy_grc::on_file_choice(app, act, choice);
     }
 }

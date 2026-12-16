@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use weft::kit::{Dropdown, DropdownModel};
+use weft::kit::DropdownModel;
 use weft::{Act, Align, Builtin, Cx, El, Role, col, el, icon, row};
 
 use super::{Axis, icons};
@@ -305,11 +305,16 @@ fn deal<T>(parts: Vec<(usize, T)>, n: usize) -> Vec<Vec<T>> {
 
 /// The + button's dropdown: the tool grid under `trigger`.
 pub(super) fn add(app: &App, cx: &Cx, trigger: El<App>) -> El<App> {
-    Dropdown::custom("shell-add", "Open tab or split", trigger)
-        .panel(grid(app, cx))
-        .open(app.shell.add_menu.is_open())
-        .on_open(|s: &mut App, open| set_open(s, open))
-        .build(cx)
+    ui::dropdown(
+        cx,
+        "shell-add",
+        "Open tab or split",
+        trigger,
+        app.shell.add_menu.is_open(),
+    )
+    .panel(grid(app, cx))
+    .on_open(|s: &mut App, open| set_open(s, open))
+    .build(cx)
 }
 
 fn set_open(app: &mut App, open: bool) {

@@ -35,6 +35,17 @@ vt100 = "0.18"
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 # Toolbars measure their words with the fonts Weft draws them with.
 weft-text = { git = "https://github.com/d41sys/weft.git", rev = "7da572caa10c1e543e61ea5939ff968b798851c4" }
+# Symbol names are shown demangled: Rust (legacy and v0) and Itanium C++ (MIT or Apache-2.0).
+rustc-demangle = "0.1.28"
+cpp_demangle = "0.6.0"
+
+[dev-dependencies]
+# Small ELF, Mach-O and PE executables assembled in code for the Reverse pane's tests.
+penta-core = { path = "../../crates/penta-core", features = ["samples"] }
+# Local TLS servers with certificates made at test time, for the Crypto & Blue Ops pane's tests.
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
+tokio-rustls = "0.26"
 
 [lints.rust]
 unsafe_code = "forbid"

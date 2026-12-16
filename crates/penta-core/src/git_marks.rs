@@ -21,6 +21,8 @@ use crate::code_review::{CodeReviewError, ConfinedRepo, GitMarks};
 const MAX_STATUS_BYTES: usize = 1024 * 1024;
 /// Largest repository configuration read.
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+/// Most of git's own error text kept.
+const MAX_STDERR_BYTES: usize = 4096;
 /// How long git may take.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -92,6 +94,27 @@ pub(crate) fn status(repo: &ConfinedRepo, run: &GitRun) -> Result<GitMarks, Code
     };
 
     let before = read_config(&top_repo)?;
+    let mut cmd = hardened(run, root, &top);
+    cmd.args([
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--ignored=traditional",
+        "--untracked-files=normal",
+        "--ignore-submodules=all",
+        "--",
+        ".",
+    ]);
+    let (raw, truncated) = run_bounded(cmd, run.cap, run.timeout)?;
+    if read_config(&top_repo)? != before {
+        return Err(off("its configuration changed while git ran"));
+    }
+    Ok(parse(&raw, &prefix, truncated))
+}
+
+/// A git command with an empty environment, no system or user configuration and the program-
+/// running settings off, pointed at the repository whose work tree is `top` and run from `root`.
+fn hardened(run: &GitRun, root: &Path, top: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear()
         .env("PATH", &run.path)
@@ -118,27 +141,57 @@ pub(crate) fn status(repo: &ConfinedRepo, run: &GitRun) -> Result<GitMarks, Code
         .arg("-C")
         .arg(root)
         .arg(format!("--git-dir={}", top.join(".git").display()))
-        .arg(format!("--work-tree={}", top.display()))
-        .args([
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--ignored=traditional",
-            "--untracked-files=normal",
-            "--ignore-submodules=all",
-            "--",
-            ".",
-        ]);
+        .arg(format!("--work-tree={}", top.display()));
+    cmd
+}
+
+/// The unified diff of `base..head` for the files under `repo`'s root, paths relative to it.
+/// The caller has validated both refs. The repository's configuration is checked before git
+/// starts and again after, as for [`status`]; no external diff program or text conversion runs.
+/// A diff over `run.cap` bytes is an error, not a cut diff.
+pub(crate) fn diff(
+    repo: &ConfinedRepo,
+    base: &str,
+    head: &str,
+    run: &GitRun,
+) -> Result<Vec<u8>, CodeReviewError> {
+    let root = repo.root_path();
+    let top = repository_top(root)?;
+    let top_repo = ConfinedRepo::open(&top)?;
+    if top.join(".git/commondir").exists() {
+        return Err(off("this repository shares its data with another one"));
+    }
+    let before = read_config(&top_repo)?;
+    let mut cmd = hardened(run, root, &top);
+    cmd.args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--ignore-submodules=all",
+        "--relative",
+        "--unified=3",
+    ])
+    .arg(format!("{base}..{head}"))
+    .args(["--", "."]);
     let (raw, truncated) = run_bounded(cmd, run.cap, run.timeout)?;
     if read_config(&top_repo)? != before {
         return Err(off("its configuration changed while git ran"));
     }
-    Ok(parse(&raw, &prefix, truncated))
+    if truncated {
+        return Err(CodeReviewError::DiffTooLarge { limit: run.cap });
+    }
+    Ok(raw)
 }
 
 /// The repository's configuration, read through the confined reader and checked: an `Err` when
 /// it cannot be read or names anything git would run.
 fn read_config(top_repo: &ConfinedRepo) -> Result<Vec<u8>, CodeReviewError> {
+    // Objects read from another place on disk: the repository is not what it holds.
+    match top_repo.read_file_bytes_with_limit(".git/objects/info/alternates", 1) {
+        Err(CodeReviewError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(off("it borrows objects from another repository")),
+    }
     let config = match top_repo.read_file_bytes_with_limit(".git/config", MAX_CONFIG_BYTES) {
         Ok(bytes) => bytes,
         Err(CodeReviewError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -162,8 +215,24 @@ fn run_bounded(
 ) -> Result<(Vec<u8>, bool), CodeReviewError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
+    // What git says on failure: the first bytes only, the rest is read and dropped so the
+    // child never blocks on a full pipe.
+    let errors = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while let Ok(n) = err.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let room = MAX_STDERR_BYTES.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+            String::from_utf8_lossy(&kept).trim().to_string()
+        })
+    });
     let Some(mut out) = child.stdout.take() else {
         stop(&mut child);
         return Err(CodeReviewError::Io(io::Error::other(
@@ -198,7 +267,7 @@ fn run_bounded(
         stop(&mut child);
         return Err(CodeReviewError::Io(io::Error::new(
             io::ErrorKind::TimedOut,
-            "git status timed out",
+            "git timed out",
         )));
     };
     if let Err(e) = res {
@@ -215,14 +284,16 @@ fn run_bounded(
             Some(status) => {
                 return Err(CodeReviewError::GitCommandFailed {
                     status: status.code(),
-                    stderr: String::new(),
+                    stderr: errors
+                        .and_then(|handle| handle.join().ok())
+                        .unwrap_or_default(),
                 });
             }
             None if started.elapsed() >= timeout => {
                 stop(&mut child);
                 return Err(CodeReviewError::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "git status timed out",
+                    "git timed out",
                 )));
             }
             None => std::thread::sleep(Duration::from_millis(5)),

@@ -1,105 +1,288 @@
-== policy-kind-open
-press policy-grc-input-kind
+== import-open
+press policy-grc-import
 tick 100
 settle
-== policy-sspm-editor
-press policy-grc-input-kind:list:3
+== import-error
+focus policy-grc-import-path:input
+type /nonexistent/catalogue.json
+press policy-grc-import-dialog-primary
+tick 300
+settle
+expect policy-grc-import-error x > -1
+== import-closed
+press policy-grc-import-dialog-dismiss
 tick 100
 settle
-== policy-hardened
-press policy-grc-policy-bar-more
+== framework-open
+press policy-grc-framework
 tick 100
 settle
-press policy-grc-policy-bar-more:menu:1
+== controls
+press policy-grc-framework:list:1
+tick 400
+settle
+expect policy-grc-controls-grid x > -1
+== control-selected
+press policy-grc-control-AC-2
 tick 100
 settle
-== policy-vuln
-press policy-grc-policy-bar-more
+== status-open
+press policy-grc-status
 tick 100
 settle
-press policy-grc-policy-bar-more:menu:0
+== status-implemented
+press policy-grc-status:list:1
+tick 200
+settle
+== detail-filled
+focus policy-grc-owner:input
+type Platform security
+focus policy-grc-review-date:input
+type 2020-01-31
+focus policy-grc-note:area
+type Accounts are created through the identity provider; quarterly review is not scheduled.
 tick 100
 settle
-== policy-domain-open
-press policy-grc-domain-filter
+== date-invalid
+focus policy-grc-review-date:input
+type 5
 tick 100
 settle
-== policy-vuln-sspm
-press policy-grc-domain-filter:list:2
+== family-open
+press policy-grc-family
 tick 100
 settle
-== policy-audit-run
-press policy-grc-domain-filter
+== family-filtered
+press policy-grc-family:list:3
+tick 200
+settle
+== status-filter-open
+press policy-grc-status-filter
 tick 100
 settle
-press policy-grc-domain-filter:list:0
-tick 100
+== status-filter-implemented
+press policy-grc-status-filter:list:2
+tick 200
 settle
-press policy-grc-audit-run
-tick 100
+== search-no-match
+focus policy-grc-search:input
+type zzzz-no-such-control
+tick 200
 settle
-press policy-grc-finding-1
-tick 100
-settle
-== ace
+== evidence-findings
 press policy-grc-tabs:1
+tick 400
+settle
+expect policy-grc-evidence-empty x > -1
+== evidence-history
+press policy-grc-source:2
+tick 400
+settle
+expect policy-grc-evidence-grid x > -1
+== evidence-candidate
+press policy-grc-candidate-traffic:48
 tick 100
 settle
-== ace-scenario-open
-press policy-grc-ace-scenario
+== evidence-linked
+press policy-grc-link
+tick 400
+settle
+== evidence-scans
+press policy-grc-source:1
+tick 300
+settle
+== evidence-files
+press policy-grc-source:3
+tick 200
+settle
+== evidence-file-missing
+focus policy-grc-file-path:input
+type reports/not-there.pdf
+press policy-grc-link
+tick 300
+settle
+expect policy-grc-file-error x > -1
+== control-with-evidence
+press policy-grc-tabs:0
+tick 200
+settle
+expect policy-grc-ev-0 x > -1
+== dangling-file-created
+key b cmd
+tick 200
+settle
+press files-options
+tick 100
+press files-new
+tick 100
+focus files-new-name:input
+type evidence-note.md
+press files-new-dialog-primary
+tick 500
+settle
+key b cmd
+tick 200
+settle
+== dangling-file-linked
+key k cmd
 tick 100
 settle
-== ace-run
-press policy-grc-ace-scenario:list:0
+type Policy & GRC
+tick 100
+key Enter
+tick 300
+settle
+press policy-grc-tabs:1
+tick 300
+settle
+press policy-grc-source:3
+tick 200
+settle
+focus policy-grc-file-path:input
+key a cmd
+type evidence-note.md
+press policy-grc-link
+tick 400
+settle
+press policy-grc-tabs:0
+tick 300
+settle
+expect policy-grc-ev-1 x > -1
+press policy-grc-family
 tick 100
 settle
-press policy-grc-ace-run
+press policy-grc-family:list:0
+tick 200
+settle
+press policy-grc-status-filter
 tick 100
 settle
-== compliance
+press policy-grc-status-filter:list:0
+tick 200
+settle
+focus policy-grc-search:input
+key a cmd
+key Backspace
+tick 200
+settle
+== dangling-file-deleted
+key b cmd
+tick 200
+settle
+press files-row-evidence-note.md
+tick 300
+settle
+press files-preview-delete
+tick 100
+press files-preview-delete
+tick 500
+settle
+key b cmd
+tick 200
+settle
+key k cmd
+tick 100
+settle
+type Policy & GRC
+tick 100
+key Enter
+tick 300
+settle
 press policy-grc-tabs:2
+tick 300
+settle
+press policy-grc-tabs:0
+tick 400
+settle
+expect policy-grc-ev-1-dangling x > -1
+== gaps
+press policy-grc-tabs:2
+tick 300
+settle
+expect policy-grc-gaps-grid x > -1
+== gaps-kind-open
+press policy-grc-gap-kind
 tick 100
 settle
-== compliance-input-open
-press policy-grc-cm-editor-kind
-tick 100
+== gaps-overdue
+press policy-grc-gap-kind:list:5
+tick 300
 settle
-== compliance-run
-press policy-grc-cm-editor-kind:list:2
+== gaps-none
+press policy-grc-gap-kind
 tick 100
-settle
-press policy-grc-cm-run
-tick 100
-settle
-press policy-grc-tprm-ans-1
-tick 100
+press policy-grc-gap-kind:list:4
+tick 300
 settle
 == export
 press policy-grc-tabs:3
+tick 500
+settle
+expect policy-grc-export-preview x > -1
+== export-format-open
+press policy-grc-export-format
 tick 100
 settle
-== export-fmt-open
-press policy-grc-export-fmt
+== export-csv
+press policy-grc-export-format:list:1
+tick 400
+settle
+== export-markdown
+press policy-grc-export-format
+tick 100
+press policy-grc-export-format:list:2
+tick 400
+settle
+== export-saved
+press policy-grc-export-save
+tick 500
+settle
+== export-overwrite
+press policy-grc-export-save
+tick 500
+settle
+expect policy-grc-overwrite-dialog-primary x > -1
+== export-overwritten
+press policy-grc-overwrite-dialog-primary
+tick 500
+settle
+== checks-policy
+press policy-grc-tabs:4
+tick 200
+settle
+== checks-policy-demo
+press policy-grc-policy-demo
+tick 300
+settle
+== checks-policy-finding
+press policy-grc-finding-1
 tick 100
 settle
-== export-html
-press policy-grc-export-fmt:list:1
+== checks-abuse
+press policy-grc-check-tool:1
+tick 200
+settle
+== checks-abuse-demo
+press policy-grc-ace-demo
+tick 200
+settle
+== checks-compliance
+press policy-grc-check-tool:2
+tick 200
+settle
+== checks-compliance-demo
+press policy-grc-cm-demo
+tick 300
+settle
+== checks-compliance-from-workspace
+press policy-grc-cm-bar-more
 tick 100
 settle
-== export-board
-press policy-grc-export-fmt
-tick 100
+== checks-attestation
+press policy-grc-check-tool:3
+tick 200
 settle
-press policy-grc-export-fmt:list:2
-tick 100
-settle
-== export-run
-press policy-grc-export-bar-more
-tick 100
-settle
-press policy-grc-export-bar-more:menu:0
-tick 100
-settle
-press policy-grc-export-run
-tick 100
+== checks-attestation-demo
+press policy-grc-attest-demo
+tick 300
 settle

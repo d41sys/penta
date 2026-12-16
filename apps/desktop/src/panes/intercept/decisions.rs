@@ -190,7 +190,7 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .key("intercept-history")
         .w_full()
         .h_full()
-        .child(head("intercept-history-head", cx, &ink, &cols))
+        .child(head("intercept-history-head", &ink, &cols))
         .child(
             col()
                 .w_full()

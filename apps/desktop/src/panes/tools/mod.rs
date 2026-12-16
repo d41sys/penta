@@ -6,7 +6,7 @@ mod custom;
 mod labs;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod live;
+pub(crate) mod live;
 mod mcp;
 mod plugins;
 mod registry;

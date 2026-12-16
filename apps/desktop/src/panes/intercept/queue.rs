@@ -10,7 +10,7 @@ use penta_proxy::{
     HeldWsFrame, InterceptPhase, InterceptResolution, PendingIntercept, QuickExclusion,
     decode_body_b64, encode_body_b64, path_directory, path_extension,
 };
-use weft::kit::{ContextMenu, Dropdown, MenuOption, Tone};
+use weft::kit::{ContextMenu, MenuOption, Tone};
 use weft::{Act, ContextEvent, Cross, Cx, El, KeyEvent, Role, Side, TextAlign, col, el, list};
 
 use super::table::{W, cell, data, fit, head, note, row_of, words};
@@ -973,7 +973,7 @@ pub fn table(app: &App, cx: &Cx, size: Size) -> El<App> {
         .key("intercept-queue-box")
         .w_full()
         .h_full()
-        .child(head("intercept-queue-head", cx, &ink, &cols))
+        .child(head("intercept-queue-head", &ink, &cols))
         .child(
             ContextMenu::new("intercept-menu", body)
                 .items(menu_items(app, cx))
@@ -1024,12 +1024,17 @@ fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
     let scope = format!("{id}-{}", if request { "request" } else { "response" });
     let action_trigger =
         ui::button(cx, "intercept-action-trigger", "Action", ui::Kind::Quiet).build(cx);
-    let action = Dropdown::custom("intercept-action", "Action", action_trigger)
-        .items(menu_items(app, cx))
-        .open(s.action_open)
-        .placement(Side::Bottom, Cross::End)
-        .on_open(|s: &mut App, open| s.intercept.action_open = open)
-        .build(cx);
+    let action = ui::dropdown(
+        cx,
+        "intercept-action",
+        "Action",
+        action_trigger,
+        s.action_open,
+    )
+    .items(menu_items(app, cx))
+    .placement(Side::Bottom, Cross::End)
+    .on_open(|s: &mut App, open| s.intercept.action_open = open)
+    .build(cx);
     let edit = Half::edit(
         source,
         &scope,

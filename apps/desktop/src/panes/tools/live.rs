@@ -15,7 +15,7 @@ use weft::script::{Options, run};
 use crate::App;
 
 /// A workspace whose Settings › Terminal › Shell is `/bin/sh`, in a folder removed with the guard.
-fn workspace() -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn workspace() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("lab");
     let layout = init_workspace(&folder.join(".penta/workspace"), "lab", &[]).unwrap();
@@ -25,7 +25,7 @@ fn workspace() -> (tempfile::TempDir, PathBuf) {
     (dir, folder)
 }
 
-fn runtime(folder: &Path) -> Runtime<App> {
+pub(crate) fn runtime(folder: &Path) -> Runtime<App> {
     let mut rt = Runtime::new(
         App::new(folder, true),
         crate::view,
@@ -37,11 +37,11 @@ fn runtime(folder: &Path) -> Runtime<App> {
     rt
 }
 
-fn step(rt: &mut Runtime<App>, folder: &Path, source: &str) {
+pub(crate) fn step(rt: &mut Runtime<App>, folder: &Path, source: &str) {
     step_with(rt, folder, source, false);
 }
 
-fn step_with(rt: &mut Runtime<App>, folder: &Path, source: &str, pictures: bool) {
+pub(crate) fn step_with(rt: &mut Runtime<App>, folder: &Path, source: &str, pictures: bool) {
     let mut opts = Options::new("tools-live", folder);
     opts.pictures = pictures;
     if let Err(e) = run(rt, source, &opts) {
@@ -50,7 +50,7 @@ fn step_with(rt: &mut Runtime<App>, folder: &Path, source: &str, pictures: bool)
 }
 
 /// Runs until `done`, at most 10 s.
-fn until(rt: &mut Runtime<App>, what: &str, mut done: impl FnMut(&App) -> bool) {
+pub(crate) fn until(rt: &mut Runtime<App>, what: &str, mut done: impl FnMut(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         rt.run_proxied();
@@ -104,7 +104,7 @@ fn shots(rt: &mut Runtime<App>, folder: &Path, name: &str) {
 }
 
 /// The commands the Terminal has been told wait at its prompt, oldest first.
-fn pasted(app: &App) -> Vec<String> {
+pub(crate) fn pasted(app: &App) -> Vec<String> {
     app.host
         .as_ref()
         .unwrap()

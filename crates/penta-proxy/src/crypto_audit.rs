@@ -1694,6 +1694,239 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+// ---- cryptography seen in captured traffic --------------------------------------------------
+
+/// Most bytes of one body [`observe_exchange_crypto`] reads.
+pub const MAX_OBSERVED_BODY_BYTES: usize = 64 * 1024;
+
+const MAX_OBSERVED_JWTS: usize = 8;
+const MAX_OBSERVED_COOKIES: usize = 16;
+
+/// What kind of cryptographic fact an exchange showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficCryptoKind {
+    /// The `alg` of a JWT in a header, a cookie or a body.
+    JwtAlgorithm,
+    /// The flags of a `Set-Cookie`.
+    CookieFlags,
+    /// A SHA-1 or MD5 digest named by a header or an XML signature.
+    WeakHash,
+}
+
+/// One fact: what, where and, when it is a weakness, why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficCryptoObservation {
+    pub kind: TrafficCryptoKind,
+    /// The algorithm, or the cookie name.
+    pub name: String,
+    /// Where it was seen and what goes with it.
+    pub detail: String,
+    /// Why it is weak; `None` when it is not.
+    pub weak: Option<String>,
+}
+
+fn jwt_regex() -> Option<&'static regex::Regex> {
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*").ok()
+    })
+    .as_ref()
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> impl Iterator<Item = &'a str> {
+    headers
+        .iter()
+        .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn digest_algorithm(value: &str) -> Option<String> {
+    let rest = value.trim().strip_prefix_ignore_case("digest")?;
+    let low = rest.to_ascii_lowercase();
+    let at = low.find("algorithm=");
+    Some(match at {
+        Some(i) => low[i + 10..]
+            .trim_start_matches('"')
+            .split(['"', ',', ' '])
+            .next()
+            .unwrap_or("")
+            .to_string(),
+        // RFC 2617 digest authentication without an algorithm means MD5.
+        None => "md5".to_string(),
+    })
+}
+
+trait StripPrefixIgnoreCase {
+    fn strip_prefix_ignore_case(&self, prefix: &str) -> Option<&str>;
+}
+
+impl StripPrefixIgnoreCase for str {
+    fn strip_prefix_ignore_case(&self, prefix: &str) -> Option<&str> {
+        let head = self.get(..prefix.len())?;
+        head.eq_ignore_ascii_case(prefix)
+            .then(|| &self[prefix.len()..])
+    }
+}
+
+/// The cryptography one exchange shows: the algorithm of each JWT in it, the flags of each
+/// cookie it sets, and the SHA-1 or MD5 digests it names (`Content-MD5`, HTTP Digest
+/// authentication without a stronger algorithm, `X-Hub-Signature: sha1=`, SHA-1 or MD5 in an
+/// XML signature). Reads at most [`MAX_OBSERVED_BODY_BYTES`] of each body, 8 tokens and 16 cookies.
+#[must_use]
+pub fn observe_exchange_crypto(
+    request_headers: &[(String, String)],
+    response_headers: &[(String, String)],
+    request_body: &[u8],
+    response_body: &[u8],
+) -> Vec<TrafficCryptoObservation> {
+    let mut out: Vec<TrafficCryptoObservation> = Vec::new();
+    let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
+    let cap =
+        |b: &[u8]| String::from_utf8_lossy(&b[..b.len().min(MAX_OBSERVED_BODY_BYTES)]).into_owned();
+    let (req_body, resp_body) = (cap(request_body), cap(response_body));
+
+    let places = [
+        (
+            "request header",
+            request_headers
+                .iter()
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "response header",
+            response_headers
+                .iter()
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>(),
+        ),
+        ("request body", vec![req_body.as_str()]),
+        ("response body", vec![resp_body.as_str()]),
+    ];
+    for (place, texts) in &places {
+        for text in texts {
+            for m in jwt_regex().into_iter().flat_map(|re| re.find_iter(text)) {
+                if seen_tokens.len() >= MAX_OBSERVED_JWTS {
+                    break;
+                }
+                if !seen_tokens.insert(m.as_str().to_string()) {
+                    continue;
+                }
+                if let Ok(jwt) = crate::decoder::inspect_jwt(m.as_str()) {
+                    let alg = jwt.algorithm;
+                    let weak = alg
+                        .eq_ignore_ascii_case("none")
+                        .then(|| "alg none: the token has no signature".to_string());
+                    out.push(TrafficCryptoObservation {
+                        kind: TrafficCryptoKind::JwtAlgorithm,
+                        name: alg,
+                        detail: format!("JWT in a {place}"),
+                        weak,
+                    });
+                }
+            }
+        }
+    }
+
+    for raw in header(response_headers, "set-cookie").take(MAX_OBSERVED_COOKIES) {
+        let mut parts = raw.split(';').map(str::trim);
+        let Some(name) = parts
+            .next()
+            .and_then(|p| p.split_once('='))
+            .map(|(n, _)| n.trim())
+        else {
+            continue;
+        };
+        let attrs: Vec<String> = parts.map(str::to_ascii_lowercase).collect();
+        let secure = attrs.iter().any(|a| a == "secure");
+        let http_only = attrs.iter().any(|a| a == "httponly");
+        let same_site = attrs
+            .iter()
+            .find_map(|a| a.strip_prefix("samesite="))
+            .map(str::to_string);
+        let mut gaps = Vec::new();
+        if !secure {
+            gaps.push("no Secure flag");
+        }
+        if !http_only {
+            gaps.push("no HttpOnly flag");
+        }
+        out.push(TrafficCryptoObservation {
+            kind: TrafficCryptoKind::CookieFlags,
+            name: name.to_string(),
+            detail: format!(
+                "Secure {}, HttpOnly {}, SameSite {}",
+                if secure { "yes" } else { "no" },
+                if http_only { "yes" } else { "no" },
+                same_site.as_deref().unwrap_or("not set"),
+            ),
+            weak: (!gaps.is_empty()).then(|| gaps.join(", ")),
+        });
+    }
+
+    let mut weak_hash = |name: &str, detail: &str, why: &str| {
+        out.push(TrafficCryptoObservation {
+            kind: TrafficCryptoKind::WeakHash,
+            name: name.to_string(),
+            detail: detail.to_string(),
+            weak: Some(why.to_string()),
+        });
+    };
+    if header(request_headers, "content-md5").next().is_some()
+        || header(response_headers, "content-md5").next().is_some()
+    {
+        weak_hash(
+            "MD5",
+            "Content-MD5 header",
+            "MD5 collides; use a SHA-256 digest",
+        );
+    }
+    for (place, headers, name) in [
+        ("Authorization header", request_headers, "authorization"),
+        (
+            "WWW-Authenticate header",
+            response_headers,
+            "www-authenticate",
+        ),
+    ] {
+        for v in header(headers, name) {
+            if digest_algorithm(v).is_some_and(|a| a == "md5" || a == "md5-sess") {
+                weak_hash(
+                    "MD5",
+                    &format!("HTTP Digest authentication in the {place}"),
+                    "MD5 collides; use SHA-256",
+                );
+            }
+        }
+    }
+    for headers in [request_headers, response_headers] {
+        if header(headers, "x-hub-signature")
+            .any(|v| v.trim_start().to_ascii_lowercase().starts_with("sha1="))
+        {
+            weak_hash(
+                "HMAC-SHA1",
+                "X-Hub-Signature header",
+                "SHA-1 based signature; use X-Hub-Signature-256",
+            );
+        }
+    }
+    for (place, body) in [("request body", &req_body), ("response body", &resp_body)] {
+        if body.len() <= MAX_SAML_BYTES
+            && body.to_ascii_lowercase().contains("xmldsig")
+            && let Ok(findings) = audit_saml_assertion(body)
+            && findings.iter().any(|f| f.id == "saml-weak-sha1-digest")
+        {
+            weak_hash(
+                "SHA-1",
+                &format!("XML signature in the {place}"),
+                "SHA-1 or MD5 in an XML signature",
+            );
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2021,5 +2254,58 @@ fn decrypt_record(raw: &[u8]) {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn observed_exchange_crypto_names_algorithms_flags_and_weak_hashes() {
+        let token = |header: &str| {
+            format!(
+                "{}.{}.{}",
+                URL_SAFE_NO_PAD.encode(header),
+                URL_SAFE_NO_PAD.encode(r#"{"sub":"u1"}"#),
+                URL_SAFE_NO_PAD.encode("signature-bytes")
+            )
+        };
+        let h = |n: &str, v: String| (n.to_string(), v);
+        let found = observe_exchange_crypto(
+            &[
+                h(
+                    "Authorization",
+                    format!("Bearer {}", token(r#"{"alg":"none"}"#)),
+                ),
+                h(
+                    "Authorization",
+                    "Digest username=\"a\", realm=\"r\"".to_string(),
+                ),
+            ],
+            &[
+                h("Set-Cookie", "sid=abc; Path=/; HttpOnly".to_string()),
+                h(
+                    "Set-Cookie",
+                    "tok=1; Secure; HttpOnly; SameSite=Lax".to_string(),
+                ),
+                h("Content-MD5", "Q2hlY2sgSW50ZWdyaXR5IQ==".to_string()),
+            ],
+            b"",
+            format!(r#"{{"access_token":"{}"}}"#, token(r#"{"alg":"ES256"}"#)).as_bytes(),
+        );
+        let kinds = |k: TrafficCryptoKind| -> Vec<&TrafficCryptoObservation> {
+            found.iter().filter(|o| o.kind == k).collect()
+        };
+        let jwts = kinds(TrafficCryptoKind::JwtAlgorithm);
+        assert_eq!(jwts.len(), 2);
+        assert!(jwts.iter().any(|o| o.name == "none" && o.weak.is_some()));
+        assert!(jwts.iter().any(|o| o.name == "ES256" && o.weak.is_none()));
+        let cookies = kinds(TrafficCryptoKind::CookieFlags);
+        assert_eq!(cookies.len(), 2);
+        assert_eq!(cookies[0].weak.as_deref(), Some("no Secure flag"));
+        assert!(cookies[1].weak.is_none());
+        let hashes = kinds(TrafficCryptoKind::WeakHash);
+        assert_eq!(
+            hashes.len(),
+            2,
+            "Content-MD5 and Digest without algorithm: {hashes:?}"
+        );
+        assert!(observe_exchange_crypto(&[], &[], b"", b"plain text, no tokens").is_empty());
     }
 }

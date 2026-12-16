@@ -108,8 +108,11 @@ impl LoadedPlugin {
 fn fixed_table() -> Option<&'static [String]> {
     #[cfg(test)]
     {
-        static TABLE: std::sync::LazyLock<Vec<String>> =
-            std::sync::LazyLock::new(|| vec!["httpx".to_string(), "nmap".to_string()]);
+        static TABLE: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+            ["httpx", "nmap", "lldb", "sample", "log"]
+                .map(String::from)
+                .to_vec()
+        });
         Some(TABLE.as_slice())
     }
     #[cfg(all(debug_assertions, not(test)))]
@@ -147,25 +150,32 @@ pub fn find_on_path(bin: &str) -> Option<PathBuf> {
             .any(|t| t == trimmed)
             .then(|| PathBuf::from(trimmed));
     }
-    let search = |path_var: &std::ffi::OsStr| -> Option<PathBuf> {
-        for dir in std::env::split_paths(path_var) {
-            let found = dir.join(trimmed);
-            if found.is_file() {
-                return Some(found);
-            }
-            #[cfg(windows)]
-            {
-                let found = dir.join(format!("{trimmed}.exe"));
-                if found.is_file() {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    };
+    let search = |path_var: &std::ffi::OsStr| search_path(path_var, trimmed);
     std::env::var_os("PATH")
         .and_then(|p| search(&p))
         .or_else(|| penta_pty::login_path().and_then(search))
+}
+
+/// The first file named `trimmed` in the absolute folders of `path_var`.
+fn search_path(path_var: &std::ffi::OsStr, trimmed: &str) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        // An empty or relative entry means the folder the app happens to run in.
+        if !dir.is_absolute() {
+            continue;
+        }
+        let found = dir.join(trimmed);
+        if found.is_file() {
+            return Some(found);
+        }
+        #[cfg(windows)]
+        {
+            let found = dir.join(format!("{trimmed}.exe"));
+            if found.is_file() {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 /// Whether `bin` is on the `PATH` (see [`find_on_path`]).
@@ -494,6 +504,24 @@ pub(super) fn load_tools(registry_path: Option<&Path>) -> Loaded {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_absolute_path_entries_are_searched() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("penta-test-tool-xyz");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A relative or empty entry is the folder the app runs in: never searched.
+        let relative = std::path::Path::new("penta-test-tool-xyz");
+        assert!(!relative.is_absolute());
+        let rel = std::env::join_paths(["", ".", "bin"]).unwrap();
+        assert_eq!(search_path(&rel, "penta-test-tool-xyz"), None);
+        let abs = std::env::join_paths(["", dir.path().to_str().unwrap()]).unwrap();
+        assert_eq!(search_path(&abs, "penta-test-tool-xyz"), Some(tool));
+    }
+
     #[test]
     fn registry_loading_reads_repo_registry_and_fallback_builds_suites() {
         let reg_path = resolve_registry_path();

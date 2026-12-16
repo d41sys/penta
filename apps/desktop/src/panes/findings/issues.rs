@@ -11,16 +11,17 @@ use penta_core::FindingLane;
 use weft::kit::{ContextMenu, MenuOption};
 use weft::{Builtin, ContextEvent, Cursor, Cx, El, TextAlign, el};
 
+use super::Listing;
 use super::model::{
     SEVERITIES, TRIAGE_STATES, lane_bucket, lane_label, severity_bucket, triage_label,
 };
-use super::table::{self, Listing};
 use super::{
     IssueRow, Master, Panel, bulk_delete, bulk_lane, bulk_triage, delete_issues, detail, due_of,
     due_words, edit, evidence, export, issues_placeholder, lane_tone, now_ms, retest_selected,
     select_issue, set_lane, set_panel, set_triage,
 };
 use crate::App;
+use crate::ui::listing as table;
 use crate::ui::{self, Held, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
 
 /// A column of the issue table. The title column takes the room the others leave.
@@ -401,7 +402,7 @@ fn table(app: &App, cx: &Cx, listing: Rc<Held<Listing>>, width: f32) -> El<App> 
                 )
         })
     };
-    let body = if listing.len() == 0 {
+    let body = if listing.is_empty() {
         let words = if f.issues.is_empty() {
             (
                 "findings-issues-empty",

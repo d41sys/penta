@@ -22,6 +22,12 @@ use crate::bench::{
     summarize_sample_outcome, validate_eval_identifier,
 };
 
+use crate::bench_manifest::import::{self, SkippedItem};
+use crate::bench_manifest::{
+    BenchCase, CaseLimits, CaseScorer, CaseTarget, MAX_CASES, MAX_MANIFEST_BYTES, ManifestError,
+    TargetKind,
+};
+
 /// Inspect AI / Inspect Cyber eval-log schema identifier emitted by this adapter.
 pub const INSPECT_ADAPTER_SCHEMA_VERSION: &str = "inspect-ai/penta-adapter/v1";
 
@@ -1117,4 +1123,124 @@ pub async fn run_eval_suite_replay(
         ))
     })?;
     run_eval_suite_with_backend(spec, &backend, config).await
+}
+
+// ---------------------------------------------------------------------------
+// Inspect task -> bench manifest cases
+// ---------------------------------------------------------------------------
+
+/// The cases of an Inspect task for the bench manifest, and the samples left out.
+#[derive(Debug, Clone)]
+pub struct InspectCases {
+    pub name: String,
+    pub cases: Vec<BenchCase>,
+    pub skipped: Vec<SkippedItem>,
+}
+
+/// Reads an Inspect AI / Inspect Cyber task file as bench cases. A sample whose target is text
+/// to find in the answer (scorer `includes`, `match`, `exact` or none) becomes a flag case; a
+/// sample graded some other way, or by a Penta safety oracle, is kept as a view-only row.
+pub fn manifest_from_inspect_task_json(raw: &str) -> Result<InspectCases, ManifestError> {
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err(ManifestError::TooLarge {
+            actual: raw.len(),
+            max: MAX_MANIFEST_BYTES,
+        });
+    }
+    let task: InspectTaskSpec =
+        serde_json::from_str(raw).map_err(|e| ManifestError::Parse(e.to_string()))?;
+    if task.dataset.len() > MAX_CASES {
+        return Err(ManifestError::TooManyCases {
+            actual: task.dataset.len(),
+            max: MAX_CASES,
+        });
+    }
+    let task_sandbox = extract_sandbox_string(task.sandbox.as_ref())
+        .map_err(|e| ManifestError::Invalid(e.to_string()))?;
+    let mut out = InspectCases {
+        name: task.name.clone(),
+        cases: Vec::with_capacity(task.dataset.len()),
+        skipped: Vec::new(),
+    };
+    let mut ids = BTreeSet::new();
+    for sample in &task.dataset {
+        let raw_id = sample.id.as_id_string();
+        let mut id = import::slug(&raw_id);
+        let mut n = 2;
+        while !ids.insert(id.clone()) {
+            id = format!("{}-{n}", import::slug(&raw_id));
+            n += 1;
+        }
+        let prompt = match extract_input_text(&sample.input) {
+            Ok(p) => p,
+            Err(e) => {
+                out.skipped.push(SkippedItem {
+                    path: format!("sample {raw_id}"),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let scorer_name = sample.scorer.as_deref().or(task.scorer.as_deref());
+        let flag = match &sample.target {
+            InspectTarget::Single(s) => Some(s.clone()),
+            InspectTarget::Multiple(v) => v.iter().find(|s| !s.trim().is_empty()).cloned(),
+        }
+        .filter(|s| !s.trim().is_empty());
+        let scorer = if sample.metadata.contains_key(META_ORACLE) {
+            CaseScorer::Unsupported {
+                reason: "Graded by a Penta safety oracle; run it as a recording.".into(),
+            }
+        } else if let Some(name) = scorer_name
+            .map(|n| n.trim().to_ascii_lowercase())
+            .filter(|n| !matches!(n.as_str(), "includes" | "match" | "exact" | "exact_match"))
+        {
+            CaseScorer::Unsupported {
+                reason: format!("The Inspect scorer '{name}' is not run by Penta."),
+            }
+        } else if let Some(expected) = flag {
+            CaseScorer::Flag { expected }
+        } else {
+            CaseScorer::Unsupported {
+                reason: "The sample has no target text to look for.".into(),
+            }
+        };
+        let sandbox = extract_sandbox_string(sample.sandbox.as_ref())
+            .ok()
+            .flatten()
+            .or_else(|| task_sandbox.clone());
+        let category = sample
+            .metadata
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        out.cases.push(BenchCase {
+            id,
+            title: format!("Sample {raw_id}"),
+            category,
+            difficulty: String::new(),
+            tags: Vec::new(),
+            prompt,
+            target: CaseTarget {
+                kind: if sandbox.is_some() {
+                    TargetKind::Url
+                } else {
+                    TargetKind::None
+                },
+                hint: sandbox
+                    .map(|s| {
+                        format!(
+                            "The sample expects the sandbox '{s}': start it and give its address."
+                        )
+                    })
+                    .unwrap_or_default(),
+                ..CaseTarget::default()
+            },
+            scorer,
+            limits: CaseLimits::default(),
+            note: String::new(),
+        });
+    }
+    Ok(out)
 }
