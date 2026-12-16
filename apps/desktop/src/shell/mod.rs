@@ -20,6 +20,7 @@ mod launcher;
 pub mod layout_state;
 mod menus;
 mod palette;
+pub mod rendering;
 mod stage;
 pub mod tabs;
 mod topbar;
@@ -494,6 +495,12 @@ pub struct State {
     pub layout_runtime: layout_state::LayoutRuntime,
     /// Layered keyboard shortcut and input preferences.
     pub keyboard_prefs: keymap::KeyboardPrefs,
+    /// Rendering engine and debug overlay preferences.
+    pub rendering_prefs: rendering::RenderingPrefs,
+    /// Structured in-memory application log ring buffer.
+    pub app_logs: penta_core::AppLogRingBuffer,
+    /// Rolling 240-frame performance monitor and Chrome Trace recorder.
+    pub perf_monitor: penta_core::PerformanceMonitor,
 }
 
 impl State {

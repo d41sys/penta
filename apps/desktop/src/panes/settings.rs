@@ -15,9 +15,12 @@ mod general;
 mod hosts;
 mod keyboard;
 mod layout;
+mod logs;
+mod monitoring;
 mod network;
 mod page;
 mod prefs;
+mod rendering;
 mod sessions;
 mod target;
 mod workbench;
@@ -54,6 +57,7 @@ pub enum Section {
     General,
     Appearance,
     Layout,
+    Rendering,
     Sessions,
     Hosts,
     Proxy,
@@ -61,6 +65,8 @@ pub enum Section {
     Agents,
     Terminal,
     Keyboard,
+    Logs,
+    Monitoring,
     Advanced,
 }
 
@@ -78,7 +84,7 @@ struct Spec {
 }
 
 /// The sections, in [`Section`]'s order.
-const SPECS: [Spec; 11] = [
+const SPECS: [Spec; 14] = [
     Spec {
         id: "general",
         label: "General",
@@ -102,6 +108,14 @@ const SPECS: [Spec; 11] = [
         load: layout::load,
         groups: layout::groups,
         actions: layout::actions,
+    },
+    Spec {
+        id: "rendering",
+        label: "Rendering",
+        icon: || weft::Builtin::Sliders.icon(),
+        load: rendering::load,
+        groups: rendering::groups,
+        actions: rendering::actions,
     },
     Spec {
         id: "sessions",
@@ -160,6 +174,22 @@ const SPECS: [Spec; 11] = [
         actions: keyboard::actions,
     },
     Spec {
+        id: "logs",
+        label: "Logs",
+        icon: || weft::Builtin::Info.icon(),
+        load: logs::load,
+        groups: logs::groups,
+        actions: logs::actions,
+    },
+    Spec {
+        id: "monitoring",
+        label: "Monitoring",
+        icon: || weft::Builtin::ChartLine.icon(),
+        load: monitoring::load,
+        groups: monitoring::groups,
+        actions: monitoring::actions,
+    },
+    Spec {
         id: "advanced",
         label: "Advanced",
         icon: || weft::Builtin::Blocks.icon(),
@@ -170,10 +200,11 @@ const SPECS: [Spec; 11] = [
 ];
 
 impl Section {
-    pub const ALL: [Section; 11] = [
+    pub const ALL: [Section; 14] = [
         Section::General,
         Section::Appearance,
         Section::Layout,
+        Section::Rendering,
         Section::Sessions,
         Section::Hosts,
         Section::Proxy,
@@ -181,6 +212,8 @@ impl Section {
         Section::Agents,
         Section::Terminal,
         Section::Keyboard,
+        Section::Logs,
+        Section::Monitoring,
         Section::Advanced,
     ];
 
@@ -249,9 +282,12 @@ pub struct State {
     profile_open: bool,
     workbench: workbench::WorkbenchState,
     layout: layout::LayoutSettingsState,
+    rendering: rendering::RenderingSettingsState,
     sessions: sessions::SessionsSettingsState,
     hosts: hosts::HostsSettingsState,
     keyboard: keyboard::KeyboardState,
+    logs: logs::LogsSettingsState,
+    monitoring: monitoring::MonitoringSettingsState,
     agent_page: agent_page::AgentPageState,
     workspace_page: workspace_page::WorkspacePageState,
 }
