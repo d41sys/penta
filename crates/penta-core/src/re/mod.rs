@@ -24,7 +24,7 @@ pub mod project;
 pub mod samples;
 pub mod security;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -52,6 +52,8 @@ pub fn content_hash(file: &[u8]) -> String {
 pub const MAX_RE_BINARY_BYTES: usize = 256 * 1024 * 1024;
 /// Most blocks the whole-file entropy map has.
 pub const MAX_RE_ENTROPY_BLOCKS: usize = 256;
+/// How many times the file's size the section and segment entropy readings may read in all.
+pub const MAX_RE_ENTROPY_PASSES: usize = 4;
 /// Largest address range one disassembly request covers.
 pub const MAX_RE_RANGE_BYTES: u64 = 64 * 1024;
 /// Most search hits collected for one search.
@@ -307,23 +309,53 @@ impl Binary {
             symbol_names.entry(s.addr).or_insert_with(|| s.name.clone());
         }
         ctl.check()?;
-        let entropy_of = |file_offset: u64, file_size: u64| {
-            usize::try_from(file_offset)
-                .ok()
-                .zip(usize::try_from(file_size).ok())
-                .and_then(|(off, len)| image.slice(&file).get(off..off.checked_add(len)?))
-                .map_or(0, entropy_milli)
+        // A range is read once however many sections name it, and all of them together read no
+        // more than `MAX_RE_ENTROPY_PASSES` times the file: sections may repeat and overlap
+        // without limit.
+        let (section_entropy, segment_entropy, unread) = {
+            let mut left = file.len().saturating_mul(MAX_RE_ENTROPY_PASSES);
+            let mut read: HashMap<(u64, u64), u32> = HashMap::new();
+            let mut unread = 0usize;
+            let mut entropy_of = |file_offset: u64, file_size: u64| {
+                if let Some(&known) = read.get(&(file_offset, file_size)) {
+                    return known;
+                }
+                let bytes = usize::try_from(file_offset)
+                    .ok()
+                    .zip(usize::try_from(file_size).ok())
+                    .and_then(|(off, len)| image.slice(&file).get(off..off.checked_add(len)?));
+                let entropy = match bytes {
+                    Some(bytes) if bytes.len() <= left => {
+                        left -= bytes.len();
+                        entropy_milli(bytes)
+                    }
+                    Some(_) => {
+                        unread += 1;
+                        0
+                    }
+                    None => 0,
+                };
+                read.insert((file_offset, file_size), entropy);
+                entropy
+            };
+            let sections: Vec<u32> = image
+                .sections
+                .iter()
+                .map(|s| entropy_of(s.file_offset, s.file_size))
+                .collect();
+            let segments: Vec<u32> = image
+                .segments
+                .iter()
+                .map(|s| entropy_of(s.file_offset, s.file_size))
+                .collect();
+            (sections, segments, unread)
         };
-        let section_entropy = image
-            .sections
-            .iter()
-            .map(|s| entropy_of(s.file_offset, s.file_size))
-            .collect();
-        let segment_entropy = image
-            .segments
-            .iter()
-            .map(|s| entropy_of(s.file_offset, s.file_size))
-            .collect();
+        if unread > 0 {
+            notes.push(format!(
+                "entropy is not measured for {unread} section or segment ranges: together they \
+                 name more than {MAX_RE_ENTROPY_PASSES} times the file"
+            ));
+        }
         let entropy_map = entropy_blocks(&file);
         ctl.set(Stage::Strings, 1, 1);
         Ok(Self {

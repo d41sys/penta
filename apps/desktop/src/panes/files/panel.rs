@@ -132,7 +132,10 @@ fn filter(st: &State, cx: &Cx) -> El<App> {
                     cx.theme(),
                     "Git marks are off: this repository's config names external programs.",
                 )
-                .max_lines(2),
+                .max_lines(2)
+                .wrap(true)
+                .grow(1.0)
+                .min_w(0.0),
             )
             .tooltip(reason.clone()),
     )

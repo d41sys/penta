@@ -278,6 +278,15 @@ fn run(
                 updated_at_ms: T0,
             })
             .unwrap();
+        // A repository whose configuration includes another file, as a CI checkout's does: the
+        // Files panel says why it shows no git marks.
+        let git = folder.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(
+            git.join("config"),
+            "[includeIf \"gitdir:/\"]\n\tpath = elsewhere\n",
+        )
+        .unwrap();
     }
     let dir = folder.parent().unwrap().join("trees");
     if dir.exists() {

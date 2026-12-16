@@ -775,6 +775,29 @@ fn re_overlapping_sections_are_scanned_once() -> TestResult {
 }
 
 #[test]
+fn re_entropy_reads_of_overlapping_ranges_stop_at_a_few_times_the_file() -> TestResult {
+    // 2000 sections at one address, each a different range of the same 1 MiB: measuring the
+    // entropy of each would read 2 GiB.
+    let size = 1 << 20;
+    let extra: Vec<ExtraSection> = (0..2000usize)
+        .map(|i| (1, 2, 0x100_0000, i, size - i, 0, 0))
+        .collect();
+    let elf = elf_with_extra_sections(&vec![0x41u8; size], &extra);
+    let bin = within(BUDGET, move || analyze(elf)).ok_or("analysis should finish in time")??;
+    let summary = bin.summary();
+    assert_eq!(bin.section_entropy().len(), summary.sections);
+    assert!(
+        summary
+            .notes
+            .iter()
+            .any(|n| n.contains("entropy is not measured")),
+        "{:?}",
+        summary.notes
+    );
+    Ok(())
+}
+
+#[test]
 fn re_sections_that_map_the_file_many_times_over_are_refused() -> TestResult {
     let size = 1 << 20;
     let extra: Vec<ExtraSection> = (0..64u64)

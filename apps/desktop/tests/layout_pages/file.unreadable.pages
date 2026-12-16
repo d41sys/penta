@@ -1,0 +1,22 @@
+== empty
+tick 200
+settle
+
+== git-off-panel
+key b cmd
+tick 300
+settle
+expect files-git-off w > 10
+
+== git-off-file-tab
+press files-options
+tick 100
+press files-new
+tick 100
+focus files-new-name:input
+type reports/summary.md
+tick 100
+press files-new-dialog-primary
+tick 500
+settle
+expect files-git-off w > 10
