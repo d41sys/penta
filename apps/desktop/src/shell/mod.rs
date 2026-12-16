@@ -15,7 +15,9 @@ pub mod host;
 pub mod icons;
 #[cfg(test)]
 mod idle;
+pub mod keymap;
 mod launcher;
+pub mod layout_state;
 mod menus;
 mod palette;
 mod stage;
@@ -31,7 +33,7 @@ use crate::backend::workspace_catalog::RecentWorkspace;
 use crate::panes::Pane;
 use appearance::Appearance;
 
-pub use palette::{palette, shortcut_table, shortcuts};
+pub use palette::{palette, shortcuts};
 pub use stage::{pane_body_size, pane_body_width, stage};
 pub use topbar::{top_bar, traffic_lights};
 pub use workspace::{GateError, GateField, workspace_gate};
@@ -486,6 +488,12 @@ pub struct State {
     pub workspace_create_name: String,
     /// Why the last open or create failed, and the field it is about.
     pub workspace_gate_error: Option<workspace::GateError>,
+    /// Comprehensive layout preferences.
+    pub layout_prefs: layout_state::LayoutPrefs,
+    /// Parked panes, saved layout presets, and pre-mutation rearrangement undo snapshot.
+    pub layout_runtime: layout_state::LayoutRuntime,
+    /// Layered keyboard shortcut and input preferences.
+    pub keyboard_prefs: keymap::KeyboardPrefs,
 }
 
 impl State {
@@ -614,8 +622,108 @@ impl State {
         let tab = &mut self.tabs[at];
         if tab.root.split(focus, axis, pane, id) {
             tab.focus = pane;
+            if self.layout_prefs.balance_splits_automatically {
+                layout_state::equalize_node_ratios(&mut tab.root);
+            }
         }
         true
+    }
+
+    /// Reset all split dividers in the active tab to equal proportions.
+    pub fn equalize_active_splits(&mut self) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return false;
+        };
+        layout_state::equalize_node_ratios(&mut tab.root)
+    }
+
+    /// Park `pane` off-screen without clearing its state; its split collapses.
+    pub fn park_pane(&mut self, pane: Pane) -> bool {
+        if self.tab_of(pane).is_none() {
+            return false;
+        }
+        self.detach(pane);
+        self.layout_runtime.park(pane)
+    }
+
+    /// Deal a parked pane back into the workspace (beside focused pane or as a new tab).
+    pub fn unpark_pane(&mut self, pane: Pane) -> bool {
+        if !self.layout_runtime.unpark(pane) {
+            return false;
+        }
+        match self.layout_prefs.new_pane_placement {
+            layout_state::NewPanePlacement::SplitRight => {
+                if !self.split(Axis::Right, pane) {
+                    self.reveal(pane);
+                }
+            }
+            layout_state::NewPanePlacement::SplitDown => {
+                if !self.split(Axis::Down, pane) {
+                    self.reveal(pane);
+                }
+            }
+            layout_state::NewPanePlacement::NewTab => self.open_in_new_tab(pane),
+            layout_state::NewPanePlacement::WhereItFits => self.reveal(pane),
+        }
+        true
+    }
+
+    /// Capture open tabs and parked panes as a serializable layout snapshot.
+    pub fn capture_layout_snapshot(
+        &self,
+        name: &str,
+        saved_at_ms: i64,
+    ) -> layout_state::LayoutSnapshot {
+        let tab_panes = self
+            .tabs
+            .iter()
+            .map(|t| t.panes().into_iter().map(|p| p.id().to_string()).collect())
+            .collect();
+        let parked_panes = self
+            .layout_runtime
+            .parked
+            .iter()
+            .map(|p| p.id().to_string())
+            .collect();
+        layout_state::LayoutSnapshot {
+            name: name.to_string(),
+            tab_panes,
+            active_tab: self.active,
+            parked_panes,
+            saved_at_ms,
+        }
+    }
+
+    /// Restore a previously captured layout snapshot without closing running services.
+    pub fn restore_layout_snapshot(&mut self, snap: &layout_state::LayoutSnapshot) {
+        if snap.tab_panes.is_empty() {
+            return;
+        }
+        self.tabs.clear();
+        self.groups.clear();
+        self.next_id = 0;
+        for group in &snap.tab_panes {
+            let panes: Vec<Pane> = group
+                .iter()
+                .filter_map(|id| Pane::ALL.iter().copied().find(|p| p.id() == id))
+                .collect();
+            let Some((&first, rest)) = panes.split_first() else {
+                continue;
+            };
+            self.push_tab(first);
+            for &pane in rest {
+                let _ = self.split(Axis::Right, pane);
+            }
+        }
+        if self.tabs.is_empty() {
+            self.push_tab(Pane::History);
+        }
+        self.active = snap.active_tab.min(self.tabs.len().saturating_sub(1));
+        self.layout_runtime.parked = snap
+            .parked_panes
+            .iter()
+            .filter_map(|id| Pane::ALL.iter().copied().find(|p| p.id() == id))
+            .collect();
     }
 
     /// Close `pane`'s island; its tab closes with its last pane.
