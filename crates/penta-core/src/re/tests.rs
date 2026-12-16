@@ -1507,3 +1507,39 @@ fn re_pe_addresses_resolve_in_any_section_order_in_logarithmic_time() -> TestRes
     assert!(took < std::time::Duration::from_secs(1), "{took:?}");
     Ok(())
 }
+
+#[test]
+fn re_workbench_nav_band_call_graph_hex_patches_and_xref_tree() -> TestResult {
+    let (bytes, fx) = elf_x86();
+    let bin = analyze(bytes)?;
+    let proj = Project::new(bin.blake3());
+
+    let band = build_nav_band(&bin, &proj);
+    assert!(!band.is_empty());
+    assert!(band.iter().any(|seg| seg.kind == NavBandKind::Function));
+
+    let cg_main = build_call_graph(&bin, &proj, fx.main);
+    assert_eq!(cg_main.root_addr, fx.main);
+    assert!(cg_main.callees.iter().any(|(a, _)| *a == fx.helper));
+
+    let cg_helper = build_call_graph(&bin, &proj, fx.helper);
+    assert_eq!(cg_helper.root_addr, fx.helper);
+    assert!(cg_helper.callers.iter().any(|(a, _)| *a == fx.main));
+
+    let mut patches = PatchLedger::default();
+    let orig = bin.read_mapped_bytes(fx.main, 1)?[0];
+    let patched_val = orig ^ 0xff;
+    patches.apply_patch(fx.main, orig, patched_val);
+    let rows = read_hex_rows(&bin, &patches, fx.main, 2)?;
+    assert!(!rows.is_empty());
+    let first_row = &rows[0];
+    let off = (fx.main - first_row.addr) as usize;
+    assert_eq!(first_row.bytes[off], patched_val);
+    assert!(first_row.patched_flags[off]);
+
+    let tree = build_xref_tree(&bin, &proj, fx.helper, 3, 64);
+    assert_eq!(tree.addr, fx.helper);
+    assert!(!tree.cycle);
+    assert!(tree.children.iter().any(|c| c.addr == fx.main));
+    Ok(())
+}

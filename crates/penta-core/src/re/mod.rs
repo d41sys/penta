@@ -20,6 +20,8 @@ pub mod decompile;
 pub mod disasm;
 pub mod loader;
 pub mod project;
+pub mod workbench;
+pub mod worker;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,6 +35,15 @@ pub use analysis::{
 };
 pub use loader::{Arch, Export, FatSlice, Format, Import, Section, Segment};
 pub use project::{MAX_RE_PROJECT_BYTES, Project, project_path, validate_name};
+pub use workbench::{
+    AsmToken, AsmTokenKind, CallGraph, HexRow, NavBandKind, NavBandSegment, PatchLedger,
+    ReMutation, ReUndoStack, XrefTreeNode, build_call_graph, build_nav_band, build_xref_tree,
+    eval_address_expr, read_hex_rows, tokenize_instruction,
+};
+pub use worker::{
+    DEFAULT_ORPHAN_SECS, DisasmBackendMode, MAX_WORKER_LINE_BYTES, WORKER_METHODS_V2, WorkerClient,
+    WorkerError, WorkerTransport,
+};
 
 use analysis::Function;
 use decompile::Resolve;
@@ -387,6 +398,19 @@ impl Binary {
     #[must_use]
     pub fn is_mapped(&self, addr: u64) -> bool {
         self.image.is_mapped(addr)
+    }
+
+    /// Read up to `len` file-backed bytes starting at virtual address `addr`.
+    pub fn read_mapped_bytes(&self, addr: u64, len: usize) -> Result<Vec<u8>, ReError> {
+        if len == 0 || (len as u64) > MAX_RE_RANGE_BYTES {
+            return Err(ReError::InvalidQuery(format!(
+                "length must be 1 to {MAX_RE_RANGE_BYTES} bytes"
+            )));
+        }
+        let bytes = self.image.bytes_at(&self.file, addr, len).ok_or_else(|| {
+            ReError::NotFound(format!("{addr:#x} is not backed by bytes in the file"))
+        })?;
+        Ok(bytes.to_vec())
     }
 
     fn view<'a>(&'a self, project: &'a Project) -> View<'a> {
