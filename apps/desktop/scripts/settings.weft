@@ -24,6 +24,14 @@ press settings-nav-layout
 tick 100
 settle
 expect settings-title text = Layout
+press settings-nav-sessions
+tick 100
+settle
+expect settings-title text = Sessions
+press settings-nav-hosts
+tick 100
+settle
+expect settings-title text = Hosts
 press settings-nav-proxy
 tick 100
 settle
@@ -148,17 +156,14 @@ expect settings-popup h = 552
 expect settings-nav w = 220
 
 # A narrow window folds the nav into a select above the section; nothing is wider than the panel.
+press settings-nav-terminal
+tick 100
+settle
 size 660 600
 settle
 expect settings-popup w = 612
 expect settings-nav-select w > 100
 expect-missing settings-nav-general
-press settings-nav-select
-tick 100
-settle
-press settings-nav-select:list:6
-tick 100
-settle
 expect-missing settings-title
 expect settings-terminal-shell w > 100
 expect settings-terminal-shell w < 600

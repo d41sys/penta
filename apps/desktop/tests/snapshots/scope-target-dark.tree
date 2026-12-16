@@ -275,24 +275,30 @@ generic #shell @0,0,900,600
     link #settings-nav-layout @32,154,204,32 lb="Layout" tab
      image @40,162,16,16 deco
      text @64,161,164,18 t="Layout" tip="Layout"
-    link #settings-nav-proxy @32,188,204,32 lb="Proxy and TLS" tab
+    link #settings-nav-sessions @32,188,204,32 lb="Sessions" tab
      image @40,196,16,16 deco
-     text @64,195,164,18 t="Proxy and TLS" tip="Proxy and TLS"
-    link #settings-nav-scope @32,222,204,32 lb="Target scope" tab
+     text @64,195,164,18 t="Sessions" tip="Sessions"
+    link #settings-nav-hosts @32,222,204,32 lb="Hosts" tab
      image @40,230,16,16 deco
-     text @64,229,164,18 t="Target scope" tip="Target scope"
-    link #settings-nav-agents @32,256,204,32 lb="Agents" tab
+     text @64,229,164,18 t="Hosts" tip="Hosts"
+    link #settings-nav-proxy @32,256,204,32 lb="Proxy and TLS" tab
      image @40,264,16,16 deco
-     text @64,263,164,18 t="Agents" tip="Agents"
-    link #settings-nav-terminal @32,290,204,32 lb="Terminal" tab
+     text @64,263,164,18 t="Proxy and TLS" tip="Proxy and TLS"
+    link #settings-nav-scope @32,290,204,32 lb="Target scope" tab
      image @40,298,16,16 deco
-     text @64,297,164,18 t="Terminal" tip="Terminal"
-    link #settings-nav-keyboard @32,324,204,32 lb="Keyboard" tab
+     text @64,297,164,18 t="Target scope" tip="Target scope"
+    link #settings-nav-agents @32,324,204,32 lb="Agents" tab
      image @40,332,16,16 deco
-     text @64,331,164,18 t="Keyboard" tip="Keyboard"
-    link #settings-nav-advanced @32,358,204,32 lb="Advanced" tab
+     text @64,331,164,18 t="Agents" tip="Agents"
+    link #settings-nav-terminal @32,358,204,32 lb="Terminal" tab
      image @40,366,16,16 deco
-     text @64,365,164,18 t="Advanced" tip="Advanced"
+     text @64,365,164,18 t="Terminal" tip="Terminal"
+    link #settings-nav-keyboard @32,392,204,32 lb="Keyboard" tab
+     image @40,400,16,16 deco
+     text @64,399,164,18 t="Keyboard" tip="Keyboard"
+    link #settings-nav-advanced @32,426,204,32 lb="Advanced" tab
+     image @40,434,16,16 deco
+     text @64,433,164,18 t="Advanced" tip="Advanced"
    generic #settings-section @244,24,632,552
     generic #settings-head @244,24,632,60
      text #settings-title @260,42,103.2,24 t="Target scope"
