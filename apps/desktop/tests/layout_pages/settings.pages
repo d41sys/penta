@@ -6,6 +6,10 @@ settle
 press settings-nav-appearance
 tick 100
 settle
+== layout
+press settings-nav-layout
+tick 100
+settle
 == proxy
 press settings-nav-proxy
 tick 100

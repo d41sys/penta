@@ -1,5 +1,4 @@
-//! The Terminal section (the shell a new terminal runs, its scrollback and text size) and the
-//! Keyboard section (every shortcut, found by the Settings search).
+//! The Terminal section: the shell a new terminal runs, its scrollback and text size.
 
 use weft::kit::Tone;
 use weft::{Align, Cx, El, col, row};
@@ -273,27 +272,4 @@ pub(super) fn terminal_actions(app: &App, cx: &Cx) -> Option<El<App>> {
                 .build(cx),
         ],
     ))
-}
-
-/// Every shortcut, found by its name or its keys. They are fixed: the table that registers them
-/// holds one chord each, so there is nothing here to rebind.
-pub(super) fn keyboard_groups(_app: &App, cx: &Cx, _size: Size) -> Vec<Group> {
-    let rows = crate::shell::shortcut_table()
-        .into_iter()
-        .enumerate()
-        .map(|(i, (label, keys))| {
-            Row::inline(
-                cx,
-                &format!("settings-shortcut-{i}"),
-                label,
-                "",
-                ui::key_hint(cx, [keys.as_str()]),
-            )
-            .also(&keys)
-        })
-        .collect();
-    vec![
-        Group::new("Shortcuts", rows)
-            .notes(["Shortcuts are fixed in this version. Search by name or by the keys."]),
-    ]
 }

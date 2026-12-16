@@ -202,6 +202,17 @@ impl Entry {
     }
 }
 
+/// The chord the shortcut table binds for `id`, respecting user overrides or presets when set.
+fn keys_of_app(app: &App, id: &str) -> Option<String> {
+    let kb = &app.shell.keyboard_prefs;
+    if kb.preset != super::keymap::KeymapPreset::Default || kb.overrides.contains_key(id) {
+        let resolved =
+            super::keymap::ResolvedKeymap::resolve(kb, &std::collections::BTreeMap::new());
+        return resolved.chord_for(id);
+    }
+    keys_of(id)
+}
+
 /// The chord the shortcut table binds for `id`, as a menu shows it.
 fn keys_of(id: &str) -> Option<String> {
     TABLE.with(|t| t.label(id))
@@ -506,7 +517,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             icons::settings(),
             Run::Settings,
         )
-        .keys(keys_of("shell-settings"))
+        .keys(keys_of_app(app, "shell-settings"))
         .keywords(["preferences"]),
     );
     for s in Section::ALL {
@@ -1403,17 +1414,6 @@ fn covered(app: &App) -> bool {
         || app.palette.is_open()
 }
 
-/// What each shortcut does and its keys as shown, from the same bindings `shortcuts`
-/// registers: for the Keyboard settings.
-pub fn shortcut_table() -> Vec<(&'static str, String)> {
-    TABLE.with(|table| {
-        bindings()
-            .into_iter()
-            .filter_map(|(_, id, label, _)| table.label(&id).map(|keys| (label, keys)))
-            .collect()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,18 +1427,12 @@ mod tests {
 
     #[test]
     fn the_table_lists_what_the_shortcuts_bind() {
-        let table = shortcut_table();
-        let keys = |label: &str| {
-            table
-                .iter()
-                .find(|(l, _)| *l == label)
-                .map(|(_, k)| k.clone())
-        };
-        assert_eq!(keys("Settings").as_deref(), Some("⌘,"));
-        assert_eq!(keys("Find and replace").as_deref(), Some("⌘F"));
-        assert_eq!(keys("Command palette").as_deref(), Some("⌘K"));
-        assert_eq!(keys("Switch workspace").as_deref(), Some("⇧⌘O"));
-        assert_eq!(keys("HTTP History").as_deref(), Some("⌘1"));
-        assert_eq!(table.len(), bindings().len());
+        TABLE.with(|table| {
+            assert_eq!(table.label("shell-settings").as_deref(), Some("⌘,"));
+            assert_eq!(table.label("shell-find").as_deref(), Some("⌘F"));
+            assert_eq!(table.label("shell-palette").as_deref(), Some("⌘K"));
+            assert_eq!(table.label("shell-workspaces").as_deref(), Some("⇧⌘O"));
+            assert_eq!(table.label("shell-pane-history").as_deref(), Some("⌘1"));
+        });
     }
 }
