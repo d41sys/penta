@@ -10,6 +10,10 @@ settle
 press settings-nav-layout
 tick 100
 settle
+== rendering
+press settings-nav-rendering
+tick 100
+settle
 == sessions
 press settings-nav-sessions
 tick 100
@@ -36,6 +40,14 @@ tick 100
 settle
 == keyboard
 press settings-nav-keyboard
+tick 100
+settle
+== logs
+press settings-nav-logs
+tick 100
+settle
+== monitoring
+press settings-nav-monitoring
 tick 100
 settle
 == advanced
