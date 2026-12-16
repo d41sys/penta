@@ -338,8 +338,7 @@ guide: GUIDE.md
 }
 
 #[test]
-fn all_fourteen_shipped_example_plugins_load_and_validate() -> Result<(), Box<dyn std::error::Error>>
-{
+fn all_shipped_example_plugins_load_and_validate() -> Result<(), Box<dyn std::error::Error>> {
     let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
     let mut loaded_ids = std::collections::BTreeSet::new();
     for entry in fs::read_dir(&examples_dir)? {
@@ -357,10 +356,10 @@ fn all_fourteen_shipped_example_plugins_load_and_validate() -> Result<(), Box<dy
     }
     assert_eq!(
         loaded_ids.len(),
-        14,
-        "expected all 14 shipped plugins to validate"
+        16,
+        "expected all 16 shipped plugins to validate"
     );
-    for required in ["kraftwerk", "floss", "capa"] {
+    for required in ["kraftwerk", "floss", "capa", "promptfoo", "garak", "pyrit"] {
         assert!(
             loaded_ids.contains(required),
             "expected shipped plugin '{required}' to load and validate"

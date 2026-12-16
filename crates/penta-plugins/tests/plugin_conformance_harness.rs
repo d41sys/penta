@@ -101,7 +101,7 @@ fn real_shipped_plugins_and_registry_pass_conformance_deterministically() {
             .filter(|r| !r.passed)
             .collect::<Vec<_>>()
     );
-    assert_eq!(report_a.plugin_reports.len(), 14);
+    assert_eq!(report_a.plugin_reports.len(), 16);
     assert!(report_a.duplicate_ids.is_empty());
     assert!(
         !report_a

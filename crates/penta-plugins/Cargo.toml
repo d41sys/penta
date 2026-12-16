@@ -24,5 +24,8 @@ tokio.workspace = true
 url.workspace = true
 zip.workspace = true
 
+[dev-dependencies]
+penta-protect = { path = "../penta-protect", default-features = false }
+
 [lints]
 workspace = true

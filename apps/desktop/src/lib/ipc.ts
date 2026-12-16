@@ -225,13 +225,41 @@ export const STARTER_PLUGINS: PluginItem[] = [
     version: "0.105.0",
     summary:
       "Adversarial LLM, RAG, and MCP red-team evaluation harness (OWASP LLM & Agentic Top 10).",
-    tier: 1,
+    tier: 2,
     risk: "active",
-    capabilities: ["llm-redteam", "mcp-audit"],
+    capabilities: ["llm-redteam", "mcp-audit", "oast-canary"],
     installed: false,
     ephemeralSupported: true,
     guideMarkdown:
-      "# Plugin guide: `promptfoo`\n\n**Tier 1 proxy-gated CLI (active)**\n\nRuns OWASP LLM and Agentic Top 10 adversarial evaluation suites with canary verification.\n\n```bash\npromptfoo redteam run --config ./workspace/promptfoo-scoped.yaml --max-concurrency 2\n```",
+      "# Plugin guide: `promptfoo`\n\n**Tier 2 ephemeral container (active)**\n\nRuns OWASP LLM and Agentic Top 10 adversarial evaluation suites with scoped OAST canary verification.\n\n```bash\npromptfoo redteam run --config /workspace/promptfoo-scoped.yaml --target https://ai.staging.example/v1/chat --var OAST_CANARY_DOMAIN=oast.staging.example --var PENTA_CANARY_TOKEN=canary-0123456789abcdef01234567 --output /tmp/promptfoo-report.json --max-concurrency 2\n```",
+  },
+  {
+    id: "garak",
+    name: "garak",
+    version: "0.10.3",
+    summary:
+      "NVIDIA Garak LLM vulnerability scanner for prompt injection, jailbreaks, leakage, and OAST canary probes.",
+    tier: 2,
+    risk: "active",
+    capabilities: ["llm-redteam", "llm-probe", "oast-canary"],
+    installed: false,
+    ephemeralSupported: true,
+    guideMarkdown:
+      "# Plugin guide: `garak`\n\n**Tier 2 ephemeral container (active)**\n\nProbes scoped REST LLM endpoints for prompt injection, jailbreaks, encoding smuggling, and data leakage with OAST canary correlation.\n\n```bash\ngarak --model_type rest --model_name https://ai.staging.example/v1/chat/completions --probes promptinject,leakreplay --config /workspace/garak-rest.yaml --probe_option OAST_CANARY_DOMAIN=oast.staging.example --probe_option PENTA_CANARY_TOKEN=canary-0123456789abcdef01234567 --report_prefix /tmp/garak-report\n```",
+  },
+  {
+    id: "pyrit",
+    name: "pyrit",
+    version: "0.7.0",
+    summary:
+      "Microsoft PyRIT multi-turn adversarial orchestrator for GenAI red teaming with OAST canary verification.",
+    tier: 2,
+    risk: "active",
+    capabilities: ["llm-redteam", "multiturn-adversarial", "oast-canary"],
+    installed: false,
+    ephemeralSupported: true,
+    guideMarkdown:
+      "# Plugin guide: `pyrit`\n\n**Tier 2 ephemeral container (active)**\n\nRuns bounded multi-turn adversarial orchestrators (Crescendo, PAIR, TAP) against scoped GenAI apps and agents with OAST canary verification.\n\n```bash\npyrit orchestrate --config /workspace/pyrit-scoped.yaml --target-url https://ai.staging.example/v1/agent/run --strategy crescendo --max-turns 5 --canary-param OAST_CANARY_DOMAIN=oast.staging.example --canary-param PENTA_CANARY_TOKEN=canary-0123456789abcdef01234567 --output /tmp/pyrit-report.json\n```",
   },
   {
     id: "yara-x",
