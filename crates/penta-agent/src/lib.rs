@@ -14,12 +14,14 @@ pub mod llm;
 pub mod mentor;
 pub mod planner;
 pub mod pool;
+pub mod self_debug;
 pub mod side_question;
 pub mod skill_packages;
 pub mod skills;
 pub mod tabletop;
 pub mod vault;
 pub mod verifier;
+pub mod workbench_settings;
 
 pub use acp::{evaluate_acp_permission, redact_acp_payload};
 pub use acp_client::{
@@ -69,6 +71,13 @@ pub use pool::{
     AgentStreamChunk, BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry, MAX_SSE_CHUNKS,
     MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
 };
+pub use self_debug::{
+    ASSISTANT_MEMORY_DIR, AppDiagnosticSnapshot, AssistantMemoryStore, AssistantPrefs,
+    DIAGNOSTIC_ASSISTANT_PREFS_KV, DIAGNOSTIC_SCHEDULE_KV, DiagnosticSchedule, DiagnosticTask,
+    HEARTBEAT_INTERVAL_RANGE_MINS, HEARTBEAT_TASK_ID, MAX_SCHEDULED_TASKS, MAX_SEARCH_MATCHES,
+    MAX_TASK_RUN_HISTORY, MemoryFile, MemoryMatch, ScheduleWhen, SelfDebugError, TaskRunRecord,
+    WriteMode, run_self_diagnostic_report,
+};
 pub use side_question::{
     PooledSideQuestionResponse, SideQuestionExchange, SideQuestionResponse, answer_side_question,
     answer_side_question_with_pool, build_side_question_snapshot,
@@ -89,6 +98,11 @@ pub use tabletop::{
 };
 pub use vault::{AuthRole, CredentialVault, SealedCredential, VaultError};
 pub use verifier::{FindingStage, HttpPocSpec, PocReplayOutcome, VerifyError, verify_http_poc};
+pub use workbench_settings::{
+    AGENT_WORKBENCH_SETTINGS_KV, AgentNotificationPrefs, AgentPlacement, AgentSettingsError,
+    AgentWorkbenchSettings, ChatPresentationPrefs, CustomAgentSpec, MAX_CUSTOM_AGENTS,
+    MAX_MCP_SERVERS, McpServerSpec, McpTransport, THOUGHT_LINES_RANGE,
+};
 
 #[cfg(test)]
 mod tests {

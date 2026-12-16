@@ -11,6 +11,7 @@ mod advanced;
 mod agent_page;
 mod agents;
 mod appearance;
+mod assistant;
 mod general;
 mod hosts;
 mod keyboard;
@@ -63,6 +64,7 @@ pub enum Section {
     Proxy,
     Scope,
     Agents,
+    Assistant,
     Terminal,
     Keyboard,
     Logs,
@@ -84,7 +86,7 @@ struct Spec {
 }
 
 /// The sections, in [`Section`]'s order.
-const SPECS: [Spec; 14] = [
+const SPECS: [Spec; 15] = [
     Spec {
         id: "general",
         label: "General",
@@ -155,7 +157,15 @@ const SPECS: [Spec; 14] = [
         icon: || weft::Builtin::Bot.icon(),
         load: agents::load,
         groups: agents::groups,
-        actions: |_, _| None,
+        actions: agents::actions,
+    },
+    Spec {
+        id: "assistant",
+        label: "Assistant",
+        icon: || weft::Builtin::Shield.icon(),
+        load: assistant::load,
+        groups: assistant::groups,
+        actions: assistant::actions,
     },
     Spec {
         id: "terminal",
@@ -200,7 +210,7 @@ const SPECS: [Spec; 14] = [
 ];
 
 impl Section {
-    pub const ALL: [Section; 14] = [
+    pub const ALL: [Section; 15] = [
         Section::General,
         Section::Appearance,
         Section::Layout,
@@ -210,6 +220,7 @@ impl Section {
         Section::Proxy,
         Section::Scope,
         Section::Agents,
+        Section::Assistant,
         Section::Terminal,
         Section::Keyboard,
         Section::Logs,
@@ -288,6 +299,8 @@ pub struct State {
     keyboard: keyboard::KeyboardState,
     logs: logs::LogsSettingsState,
     monitoring: monitoring::MonitoringSettingsState,
+    agent_wb: agents::AgentWorkbenchUiState,
+    assistant: assistant::AssistantSettingsState,
     agent_page: agent_page::AgentPageState,
     workspace_page: workspace_page::WorkspacePageState,
 }

@@ -34,6 +34,10 @@ settle
 press settings-nav-agents
 tick 100
 settle
+== assistant
+press settings-nav-assistant
+tick 100
+settle
 == terminal
 press settings-nav-terminal
 tick 100
