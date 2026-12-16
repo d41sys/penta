@@ -1,12 +1,16 @@
 //! What the Reverse Engineering pane draws: the toolbar, the four states and each section.
 
-use penta_core::re::{Arch, Format, Stage, XrefInfo, XrefKind};
+use penta_core::re::{
+    Arch, AsmTokenKind, Format, NavBandKind, Stage, XrefInfo, XrefKind, tokenize_instruction,
+};
 use weft::{Act, Align, Builtin, Cursor, Cx, El, OpenOptions, col, el, row};
 
 use super::{
-    Doc, FILE_TAG, LIST_ROWS, LISTING_PAGE, Load, Panel, Tab, cancel, choose_string, go,
-    go_to_listing, open_edit, open_path, poll_progress, retry, save_edit, set_cursor,
-    set_function_query, toggle_open_panel,
+    Doc, FILE_TAG, HEX_ROWS_PER_PAGE, LIST_ROWS, LISTING_PAGE, Load, Panel, Tab, cancel,
+    choose_string, go, go_to_listing, hex_rows_for, jump_to_nav_segment, open_edit,
+    open_jump_panel, open_patch_panel, open_path, poll_progress, redo_mutation, retry,
+    revert_all_patches, save_edit, set_cursor, set_function_query, shift_hex_page, submit_jump,
+    submit_patch, toggle_open_panel, undo_mutation,
 };
 use crate::App;
 use crate::panes::Pane;
@@ -17,6 +21,8 @@ const FUNCTIONS_SPLIT: &str = "reverse-functions-split";
 const CODE_SPLIT: &str = "reverse-code-split";
 const STRINGS_SPLIT: &str = "reverse-strings-split";
 const PANEL_W: f32 = 440.0;
+/// Height of the address-space navigation band strip.
+const NAV_BAND_H: f32 = 28.0;
 /// How often a running analysis's progress is read.
 const PROGRESS_TICK: f32 = 0.2;
 /// Reference rows the references region shows before it scrolls.
@@ -63,6 +69,25 @@ const SECTION_COLS: [grid::Col<'static>; 5] = [
 
 const FILE_COLS: [grid::Col<'static>; 2] =
     [grid::Col::fill("File", 200.0), grid::Col::num("Size", 88.0)];
+
+const CFG_COLS: [grid::Col<'static>; 4] = [
+    grid::Col::text("Block", 112.0),
+    grid::Col::text("End", 112.0).drops(1),
+    grid::Col::num("Size", 72.0),
+    grid::Col::fill("Successors", 160.0),
+];
+
+const CALL_GRAPH_COLS: [grid::Col<'static>; 3] = [
+    grid::Col::text("Relation", 80.0),
+    grid::Col::fill("Function", 160.0),
+    grid::Col::text("Address", 112.0).drops(1),
+];
+
+const HEX_COLS: [grid::Col<'static>; 3] = [
+    grid::Col::text("Address", 112.0),
+    grid::Col::fill("Bytes", 260.0),
+    grid::Col::text("ASCII", 148.0).drops(1),
+];
 
 fn hex(addr: u64) -> String {
     format!("0x{addr:x}")
@@ -139,12 +164,17 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             ),
             (Load::Idle, Some(doc)) => {
                 pane = pane.child(toolbar(app, cx, doc, width));
+                if show_nav_band(app, cx) {
+                    pane = pane.child(nav_band_bar(app, cx, doc));
+                }
                 match s.tab {
                     Tab::Listing => code_tab(app, cx, doc, true),
                     Tab::Decompiler => code_tab(app, cx, doc, false),
                     Tab::Strings => strings_tab(app, cx, doc),
                     Tab::Symbols => symbols_tab(app, cx, doc),
                     Tab::Sections => sections_tab(cx, doc),
+                    Tab::Graph => graph_tab(app, cx, doc),
+                    Tab::Hex => hex_tab(app, cx, doc),
                 }
             }
         }
@@ -154,6 +184,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         Panel::None => pane,
         Panel::Open => pane.child(open_panel(app, cx)),
         Panel::Rename | Panel::Comment => pane.child(edit_panel(app, cx)),
+        Panel::Jump => pane.child(jump_panel(app, cx)),
+        Panel::Patch => pane.child(patch_panel(app, cx)),
     }
 }
 
@@ -191,6 +223,84 @@ fn loading(cx: &Cx, path: &str, (stage, done, total): (Stage, u64, u64)) -> El<A
         )
 }
 
+fn nav_band_bar(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mut track = row()
+        .key("reverse-nav-band-track")
+        .grow(1.0)
+        .h(8.0)
+        .gap(2.0)
+        .align(Align::Center);
+    if doc.nav_band.is_empty() {
+        track = track.child(
+            el().key("reverse-nav-band-empty")
+                .grow(1.0)
+                .h(8.0)
+                .fill(t.colors.sunken)
+                .radius(2.0),
+        );
+    } else {
+        for (i, seg) in doc.nav_band.iter().take(24).enumerate() {
+            let color = match seg.kind {
+                NavBandKind::Function => t.colors.accent,
+                NavBandKind::Code => t.colors.success,
+                NavBandKind::Strings => t.colors.warning,
+                NavBandKind::Data => t.colors.text_muted,
+                NavBandKind::Unexplored => t.colors.sunken,
+            };
+            let span = seg.end.saturating_sub(seg.start).max(1);
+            let weight = (span as f32).ln_1p().max(1.0);
+            let start = seg.start;
+            let end = seg.end;
+            let tip = format!(
+                "{} ({}, {} – {}, {} fn)",
+                seg.name,
+                seg.kind.label(),
+                hex(seg.start),
+                hex(seg.end),
+                seg.function_count
+            );
+            track = track.child(
+                el().key(format!("reverse-nav-seg-{i}"))
+                    .grow(weight)
+                    .h(8.0)
+                    .fill(color)
+                    .radius(2.0)
+                    .cursor(Cursor::Pointer)
+                    .tooltip(tip)
+                    .on_press(move |app: &mut App| jump_to_nav_segment(app, start, end)),
+            );
+        }
+    }
+    let backend_label = format!("Engine: {}", app.reverse.backend.badge_label());
+    row()
+        .key("reverse-nav-band")
+        .w_full()
+        .h(NAV_BAND_H)
+        .shrink(0.0)
+        .pad_xy(tk.inset, 0.0)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(ui::text::caption(t, "Map").shrink(0.0))
+        .child(track)
+        .child(ui::text::caption(t, backend_label).shrink(0.0))
+}
+
+fn show_nav_band(app: &App, cx: &Cx) -> bool {
+    !matches!(app.reverse.tab, Tab::Listing | Tab::Decompiler)
+        || app.below_toolbar(cx, Pane::Reverse) >= 520.0
+}
+
+fn below_nav(app: &App, cx: &Cx) -> f32 {
+    let base = app.below_toolbar(cx, Pane::Reverse);
+    if show_nav_band(app, cx) {
+        (base - NAV_BAND_H).max(120.0)
+    } else {
+        base
+    }
+}
+
 // ---- Toolbar --------------------------------------------------------------------------------
 
 fn toolbar(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
@@ -198,10 +308,21 @@ fn toolbar(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
     let tk = Tokens::of(t);
     let s = &app.reverse;
     let code = matches!(s.tab, Tab::Listing | Tab::Decompiler);
+    let graph = s.tab == Tab::Graph;
+    let hex_tab_active = s.tab == Tab::Hex;
+    let jump_w = ui::control_w(t, "Jump", true);
     let rename_w = ui::control_w(t, "Rename", true);
     let comment_w = ui::control_w(t, "Comment", true);
+    let undo_w = ui::control_w(t, "Undo", true);
+    let redo_w = ui::control_w(t, "Redo", true);
+    let patch_w = ui::control_w(t, "Patch", true);
+    let revert_w = ui::control_w(t, "Revert", true);
     let ends = if code {
-        rename_w + comment_w + 2.0 * tk.gap
+        jump_w + rename_w + comment_w + undo_w + redo_w + 5.0 * tk.gap
+    } else if graph {
+        jump_w + tk.gap
+    } else if hex_tab_active {
+        jump_w + patch_w + revert_w + undo_w + redo_w + 5.0 * tk.gap
     } else {
         0.0
     };
@@ -209,7 +330,7 @@ fn toolbar(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
         .min(ui::control_w(t, "Search name or library", true).max(240.0))
         .max(120.0);
     let search = match s.tab {
-        Tab::Listing | Tab::Decompiler => Some(
+        Tab::Listing | Tab::Decompiler | Tab::Graph => Some(
             ui::field(
                 cx,
                 "reverse-function-search",
@@ -239,7 +360,7 @@ fn toolbar(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
             .placeholder("Search name or library")
             .on_change(|app: &mut App, _, v| app.reverse.symbol_query = v),
         ),
-        Tab::Sections => None,
+        Tab::Sections | Tab::Hex => None,
     };
     let start = match search {
         Some(field) => Item::new(
@@ -250,6 +371,11 @@ fn toolbar(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
                 .w(search_w),
             search_w,
         ),
+        None if hex_tab_active => {
+            let words = ui::count_label(s.patches.len(), "patch", "patches");
+            let w = ui::text_w(tk.text.body.size, &words);
+            Item::new(ui::text::body(t, words).max_lines(1), w)
+        }
         None => {
             let words = ui::count_label(doc.sections.len(), "section", "sections");
             let w = ui::text_w(tk.text.body.size, &words);
@@ -257,6 +383,16 @@ fn toolbar(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
         }
     };
     let mut bar = ui::toolbar(TOOLBAR, width).start(start);
+    if code || graph || hex_tab_active {
+        let jump = ui::button(cx, "reverse-jump", "Jump", Kind::Quiet)
+            .icon(Builtin::Compass)
+            .on_press(|app: &mut App, _| {
+                let on = app.reverse.panel != Panel::Jump;
+                open_jump_panel(app, on);
+            })
+            .build(cx);
+        bar = bar.end(Item::new(jump, jump_w));
+    }
     if code {
         let none = s.cursor.is_none();
         let rename = ui::button(cx, "reverse-rename", "Rename", Kind::Quiet)
@@ -279,6 +415,40 @@ fn toolbar(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
             .end(Item::new(rename, rename_w))
             .end(Item::new(comment, comment_w));
     }
+    if hex_tab_active {
+        let none = s.cursor.is_none();
+        let patch = ui::button(cx, "reverse-patch", "Patch", Kind::Quiet)
+            .icon(Builtin::Wrench)
+            .disabled(none)
+            .on_press(|app: &mut App, _| {
+                let on = app.reverse.panel != Panel::Patch;
+                open_patch_panel(app, on);
+            })
+            .build(cx);
+        let revert = ui::button(cx, "reverse-revert-patches", "Revert", Kind::Quiet)
+            .icon(Builtin::RotateCcw)
+            .disabled(s.patches.is_empty())
+            .on_press(|app: &mut App, _| revert_all_patches(app))
+            .build(cx);
+        bar = bar
+            .end(Item::new(patch, patch_w))
+            .end(Item::new(revert, revert_w));
+    }
+    if code || hex_tab_active {
+        let undo = ui::button(cx, "reverse-undo", "Undo", Kind::Quiet)
+            .icon(Builtin::RotateCcw)
+            .disabled(!s.undo.can_undo())
+            .on_press(|app: &mut App, _| undo_mutation(app))
+            .build(cx);
+        let redo = ui::button(cx, "reverse-redo", "Redo", Kind::Quiet)
+            .icon(Builtin::Refresh)
+            .disabled(!s.undo.can_redo())
+            .on_press(|app: &mut App, _| redo_mutation(app))
+            .build(cx);
+        bar = bar
+            .end(Item::new(undo, undo_w))
+            .end(Item::new(redo, redo_w));
+    }
     bar.build(app, cx)
 }
 
@@ -290,10 +460,7 @@ fn code_tab(app: &App, cx: &Cx, doc: &Doc, listing: bool) -> El<App> {
         FUNCTIONS_SPLIT,
         "Resize the function list",
         &s.splits.get(FUNCTIONS_SPLIT),
-        (
-            app.pane_width(cx, Pane::Reverse),
-            app.below_toolbar(cx, Pane::Reverse),
-        ),
+        (app.pane_width(cx, Pane::Reverse), below_nav(app, cx)),
     )
     .min(200.0, 400.0)
     .initial_px(260.0)
@@ -437,7 +604,16 @@ fn listing_view(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
         let target = line
             .target
             .filter(|&t| t != addr && doc.bin.function_of(t).is_some());
-        let mnemonic = grid::data(&ink, line.mnemonic.clone(), ink.strong)
+        let tokens = tokenize_instruction(&line.mnemonic, &line.operands);
+        let is_branch = tokens
+            .first()
+            .is_some_and(|tok| tok.kind == AsmTokenKind::BranchMnemonic);
+        let mnemonic_color = if is_branch {
+            t.colors.accent
+        } else {
+            ink.strong
+        };
+        let mnemonic = grid::data(&ink, line.mnemonic.clone(), mnemonic_color)
             .w(64.0)
             .grow(0.0)
             .shrink(0.0);
@@ -670,10 +846,7 @@ fn strings_tab(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
         STRINGS_SPLIT,
         "Resize the strings and their references",
         &s.splits.get(STRINGS_SPLIT),
-        (
-            app.pane_width(cx, Pane::Reverse),
-            app.below_toolbar(cx, Pane::Reverse),
-        ),
+        (app.pane_width(cx, Pane::Reverse), below_nav(app, cx)),
     )
     .list_detail(320.0, 320.0);
     let layout = split.layout();
@@ -949,6 +1122,263 @@ fn sections_tab(cx: &Cx, doc: &Doc) -> El<App> {
         ))
 }
 
+// ---- Graph (CFG & Call Graph) ---------------------------------------------------------------
+
+fn graph_tab(app: &App, cx: &Cx, _doc: &Doc) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.reverse;
+    let split = ui::split(
+        FUNCTIONS_SPLIT,
+        "Resize the function list",
+        &s.splits.get(FUNCTIONS_SPLIT),
+        (app.pane_width(cx, Pane::Reverse), below_nav(app, cx)),
+    )
+    .min(200.0, 400.0)
+    .initial_px(260.0)
+    .bounds(0.15, 0.5);
+    let layout = split.layout();
+    let functions = function_list(app, cx, layout.first.0);
+    let width = layout.second.0;
+    let ink = grid::Ink::of(t);
+
+    let detail = match &s.function {
+        None => ui::empty_state(
+            cx,
+            "reverse-graph-none",
+            "No function chosen",
+            Some("Choose a function to inspect its basic blocks and callers/callees."),
+            None,
+        ),
+        Some(f) => {
+            let cfg_body = match &f.graph {
+                None => ui::empty_state(
+                    cx,
+                    "reverse-cfg-empty",
+                    "No control-flow blocks",
+                    Some("No basic blocks were decoded for this function."),
+                    None,
+                ),
+                Some(fg) => {
+                    let table = grid::Table::new(&ink, &CFG_COLS).fit(width);
+                    let rows = fg
+                        .blocks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, b)| {
+                            let start = b.start;
+                            let succs = if b.succs.is_empty() {
+                                "return".to_string()
+                            } else {
+                                b.succs
+                                    .iter()
+                                    .map(|&a| hex(a))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            };
+                            table
+                                .row(
+                                    s.cursor.is_some_and(|c| c >= b.start && c < b.end),
+                                    vec![
+                                        Some(grid::data(&ink, hex(b.start), ink.strong)),
+                                        Some(grid::data(&ink, hex(b.end), ink.muted)),
+                                        Some(grid::figure(
+                                            &ink,
+                                            bytes_words(b.end.saturating_sub(b.start)),
+                                        )),
+                                        Some(grid::mono(&ink, succs, ink.body)),
+                                    ],
+                                )
+                                .key(format!("reverse-cfg-block-{i}"))
+                                .cursor(Cursor::Pointer)
+                                .tooltip("Show block in listing")
+                                .on_press(move |app: &mut App| go_to_listing(app, start))
+                        })
+                        .collect();
+                    let note = if fg.blocks_truncated {
+                        Some(format!("Showing first {} blocks.", fg.blocks.len()))
+                    } else {
+                        Some(ui::count_label(fg.blocks.len(), "block", "blocks"))
+                    };
+                    table.list(cx, "reverse-cfg", "reverse-cfg-scroll", rows, note)
+                }
+            };
+
+            let cg_rows_data: Vec<(&'static str, u64, String)> = match &f.call_graph {
+                Some(cg) => cg
+                    .callers
+                    .iter()
+                    .map(|(a, n)| ("Caller", *a, n.clone()))
+                    .chain(cg.callees.iter().map(|(a, n)| ("Callee", *a, n.clone())))
+                    .collect(),
+                None => Vec::new(),
+            };
+            let cg_count = cg_rows_data.len();
+            let cg_body = if cg_rows_data.is_empty() {
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .h(0.0)
+                    .pad_xy(tk.inset, tk.block)
+                    .child(ui::text::caption(
+                        t,
+                        "No direct callers or callees recorded for this function.",
+                    ))
+            } else {
+                let table = grid::Table::new(&ink, &CALL_GRAPH_COLS).fit(width);
+                let rows = cg_rows_data
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (rel, addr, name))| {
+                        table
+                            .row(
+                                false,
+                                vec![
+                                    Some(grid::words(&ink, rel, ink.muted)),
+                                    Some(grid::mono(&ink, name, ink.body)),
+                                    Some(grid::data(&ink, hex(addr), ink.muted)),
+                                ],
+                            )
+                            .key(format!("reverse-cg-row-{i}"))
+                            .cursor(Cursor::Pointer)
+                            .tooltip("Go to function")
+                            .on_press(move |app: &mut App| go(app, addr, true))
+                    })
+                    .collect();
+                table.list(
+                    cx,
+                    "reverse-call-graph",
+                    "reverse-call-graph-scroll",
+                    rows,
+                    None,
+                )
+            };
+
+            let cg_region = ui::region(
+                cx,
+                "reverse-call-graph-region",
+                "Call graph",
+                vec![ui::text::caption(
+                    t,
+                    ui::count_label(cg_count, "edge", "edges"),
+                )],
+                cg_body,
+            )
+            .w_full()
+            .h(tk.control_h + (XREF_ROWS_SHOWN + 1.0) * tk.row_h)
+            .shrink(0.0);
+
+            col()
+                .key("reverse-graph-detail")
+                .w_full()
+                .h_full()
+                .child(cfg_body)
+                .child(cg_region)
+        }
+    };
+    let left_part = ui::part("reverse-graph-functions")
+        .body([functions])
+        .build(t);
+    let right_part = ui::part("reverse-graph-detail-part")
+        .body([detail])
+        .build(t);
+    split
+        .build(cx, left_part, right_part, |app| {
+            app.reverse.splits.at(FUNCTIONS_SPLIT)
+        })
+        .grow(1.0)
+        .h(0.0)
+}
+
+// ---- Hex Viewer & Byte Patching -------------------------------------------------------------
+
+fn hex_tab(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
+    let t = cx.theme();
+    let s = &app.reverse;
+    let width = app.pane_width(cx, Pane::Reverse);
+    let ink = grid::Ink::of(t);
+    let rows_data = match hex_rows_for(app, doc) {
+        Ok(r) => r,
+        Err(e) => {
+            return ui::empty_state(
+                cx,
+                "reverse-hex-error",
+                "Address is not file-backed",
+                Some(&e),
+                None,
+            );
+        }
+    };
+    if rows_data.is_empty() {
+        return ui::empty_state(
+            cx,
+            "reverse-hex-empty",
+            "No mapped bytes",
+            Some("This binary has no readable file-backed sections."),
+            None,
+        );
+    }
+    let table = grid::Table::new(&ink, &HEX_COLS).fit(width);
+    let first_addr = rows_data.first().map(|r| r.addr).unwrap_or(0);
+    let last_addr = rows_data
+        .last()
+        .map(|r| r.addr.saturating_add(r.bytes.len() as u64))
+        .unwrap_or(first_addr);
+    let rows = rows_data
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let addr = r.addr;
+            let has_patch = r.patched_flags.iter().any(|&f| f);
+            let bytes_color = if has_patch {
+                t.colors.warning
+            } else {
+                ink.body
+            };
+            let selected = s
+                .cursor
+                .is_some_and(|c| c >= r.addr && c < r.addr.saturating_add(16));
+            table
+                .row(
+                    selected,
+                    vec![
+                        Some(grid::data(&ink, hex(addr), ink.muted)),
+                        Some(grid::mono(&ink, r.hex_column.clone(), bytes_color)),
+                        Some(grid::mono(&ink, r.ascii_column.clone(), ink.muted)),
+                    ],
+                )
+                .key(format!("reverse-hex-row-{i}"))
+                .cursor(Cursor::Pointer)
+                .on_press(move |app: &mut App| set_cursor(app, addr))
+        })
+        .collect();
+    let page_bytes = (HEX_ROWS_PER_PAGE * 16) as i64;
+    let footer = ui::strip(cx, "reverse-hex-pages").child(ui::strip_head(
+        cx,
+        vec![ui::text::caption(
+            t,
+            format!("{} – {}", hex(first_addr), hex(last_addr)),
+        )],
+        vec![
+            ui::button(cx, "reverse-hex-earlier", "Earlier", Kind::Ghost)
+                .icon(Builtin::ChevronUp)
+                .on_press(move |app: &mut App, _| shift_hex_page(app, -page_bytes))
+                .build(cx),
+            ui::button(cx, "reverse-hex-later", "Later", Kind::Ghost)
+                .icon(Builtin::ChevronDown)
+                .on_press(move |app: &mut App, _| shift_hex_page(app, page_bytes))
+                .build(cx),
+        ],
+    ));
+    col()
+        .key("reverse-hex")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .child(table.list(cx, "reverse-hex-list", "reverse-hex-scroll", rows, None))
+        .child(footer)
+}
+
 // ---- Popovers -------------------------------------------------------------------------------
 
 fn open_panel(app: &App, cx: &Cx) -> El<App> {
@@ -1088,5 +1518,88 @@ fn edit_panel(app: &App, cx: &Cx) -> El<App> {
             let panel = app.reverse.panel;
             open_edit(app, panel, false);
         })
+        .build(cx)
+}
+
+fn jump_panel(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let s = &app.reverse;
+    let mut panel = ui::popover_panel("reverse-jump-panel", "reverse-jump", "Jump to address")
+        .width(PANEL_W)
+        .child(ui::text::caption(
+            t,
+            "Enter a hex address or expression such as entry + 0x10 or main + 8.",
+        ))
+        .child(ui::form::field(
+            cx,
+            "reverse-jump-expr-field",
+            "Expression",
+            ui::field(cx, "reverse-jump-expr", "Expression", s.jump_expr.clone())
+                .placeholder("0x401000 or main + 0x10")
+                .on_change(|app: &mut App, _, v| app.reverse.jump_expr = v)
+                .on_submit(|app: &mut App, _| submit_jump(app))
+                .build(cx)
+                .w_full(),
+        ));
+    if let Some(e) = &s.jump_error {
+        panel = panel.child(
+            ui::text::caption(t, e.clone())
+                .color(t.colors.danger)
+                .w_full()
+                .max_lines(3),
+        );
+    }
+    panel
+        .child(ui::dialog_footer(
+            cx,
+            vec![
+                ui::button(cx, "reverse-jump-go", "Go", Kind::Primary)
+                    .on_press(|app: &mut App, _| submit_jump(app))
+                    .build(cx),
+            ],
+        ))
+        .on_close(|app: &mut App, _| open_jump_panel(app, false))
+        .build(cx)
+}
+
+fn patch_panel(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let s = &app.reverse;
+    let at = s.cursor.map(hex).unwrap_or_default();
+    let mut panel = ui::popover_panel("reverse-patch-panel", "reverse-patch", "Patch byte")
+        .width(PANEL_W)
+        .child(ui::text::caption(
+            t,
+            format!("Non-destructive in-session patch at {at} (file on disk is unchanged)."),
+        ))
+        .child(ui::form::field(
+            cx,
+            "reverse-patch-byte-field",
+            "Hex byte",
+            ui::field(cx, "reverse-patch-byte", "Hex byte", s.patch_hex.clone())
+                .placeholder("90")
+                .on_change(|app: &mut App, _, v| app.reverse.patch_hex = v)
+                .on_submit(|app: &mut App, _| submit_patch(app))
+                .build(cx)
+                .w_full(),
+        ));
+    if let Some(e) = &s.patch_error {
+        panel = panel.child(
+            ui::text::caption(t, e.clone())
+                .color(t.colors.danger)
+                .w_full()
+                .max_lines(3),
+        );
+    }
+    panel
+        .child(ui::dialog_footer(
+            cx,
+            vec![
+                ui::button(cx, "reverse-patch-apply", "Apply", Kind::Primary)
+                    .on_press(|app: &mut App, _| submit_patch(app))
+                    .build(cx),
+            ],
+        ))
+        .on_close(|app: &mut App, _| open_patch_panel(app, false))
         .build(cx)
 }

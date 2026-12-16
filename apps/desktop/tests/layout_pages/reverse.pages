@@ -110,3 +110,11 @@ press reverse-symbols-clear
 press reverse-tabs:4
 tick 100
 settle
+== graph
+press reverse-tabs:5
+tick 100
+settle
+== hex
+press reverse-tabs:6
+tick 100
+settle

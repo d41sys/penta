@@ -8,12 +8,15 @@
 
 mod view;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use penta_core::re::{
-    Binary, Control, Export, Import, ListingLine, MAX_RE_BINARY_BYTES, Project, ReError, Section,
-    Stage, StringInfo, Summary, XrefInfo,
+    Binary, CallGraph, Control, DisasmBackendMode, Export, FunctionGraph, HexRow, Import,
+    ListingLine, MAX_RE_BINARY_BYTES, NavBandSegment, PatchLedger, Project, ReError, ReMutation,
+    ReUndoStack, Section, Stage, StringInfo, Summary, XrefInfo, build_call_graph, build_nav_band,
+    eval_address_expr, read_hex_rows,
 };
 use penta_core::static_re::{MAX_RE_PAGE_LIMIT, PagedReQuery, PagedReResult};
 use penta_plugins::{ReEdit, load_re_project, save_re_edit};
@@ -28,15 +31,19 @@ use crate::ui;
 pub use view::view;
 
 /// The header's sections.
-const SECTIONS: [&str; 5] = [
+const SECTIONS: [&str; 7] = [
     "Listing",
     "Decompiler",
     "Strings",
     "Imports and exports",
     "Sections",
+    "Graph",
+    "Hex",
 ];
 /// Listing lines drawn at a time; the rest are a page away.
 const LISTING_PAGE: usize = 200;
+/// Hex rows shown per page (32 * 16 = 512 bytes).
+const HEX_ROWS_PER_PAGE: usize = 32;
 /// Functions, strings and symbols listed at a time; a search narrows the rest.
 const LIST_ROWS: usize = 200;
 /// References listed for one address.
@@ -54,15 +61,19 @@ enum Tab {
     Strings,
     Symbols,
     Sections,
+    Graph,
+    Hex,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 7] = [
         Tab::Listing,
         Tab::Decompiler,
         Tab::Strings,
         Tab::Symbols,
         Tab::Sections,
+        Tab::Graph,
+        Tab::Hex,
     ];
 }
 
@@ -74,6 +85,8 @@ enum Panel {
     Open,
     Rename,
     Comment,
+    Jump,
+    Patch,
 }
 
 /// The analysis of the file being opened.
@@ -113,9 +126,10 @@ struct Doc {
     strings: Vec<StringInfo>,
     symbols: Vec<Symbol>,
     sections: Vec<Section>,
+    nav_band: Vec<NavBandSegment>,
 }
 
-/// The function in view: its listing and pseudo-C.
+/// The function in view: its listing, pseudo-C, CFG and call graph.
 #[derive(Default)]
 struct Function {
     start: u64,
@@ -124,6 +138,8 @@ struct Function {
     decompiled: Arc<str>,
     decompiled_version: u64,
     decompile_error: Option<String>,
+    graph: Option<FunctionGraph>,
+    call_graph: Option<CallGraph>,
 }
 
 #[derive(Default)]
@@ -131,8 +147,10 @@ pub struct State {
     tab: Tab,
     load: Load,
     doc: Option<Doc>,
+    backend: DisasmBackendMode,
     /// The address under the cursor and the function holding it.
     cursor: Option<u64>,
+    hex_addr: Option<u64>,
     function: Option<Function>,
     /// The function being read off the UI thread, and the number of the latest request:
     /// a result for an older one is dropped.
@@ -155,6 +173,13 @@ pub struct State {
     panel: Panel,
     edit_text: String,
     edit_error: Option<String>,
+    pending_mutation: Option<ReMutation>,
+    jump_expr: String,
+    jump_error: Option<String>,
+    patch_hex: String,
+    patch_error: Option<String>,
+    patches: PatchLedger,
+    undo: ReUndoStack,
     /// A name or comment is being written off the UI thread.
     saving: bool,
     files: Option<Result<Vec<WorkspaceFileEntry>, String>>,
@@ -338,6 +363,7 @@ fn analyse(dir: &Path, rel: &str, ctl: &Control) -> Result<Doc, String> {
             slot: None,
         }))
         .collect();
+    let nav_band = build_nav_band(&bin, &project);
     Ok(Doc {
         path: rel.to_string(),
         summary: bin.summary(),
@@ -346,6 +372,7 @@ fn analyse(dir: &Path, rel: &str, ctl: &Control) -> Result<Doc, String> {
         strings,
         symbols,
         sections,
+        nav_band,
     })
 }
 
@@ -429,6 +456,7 @@ fn go(app: &mut App, addr: u64, push: bool) {
         s.forward.clear();
     }
     s.cursor = Some(addr);
+    s.hex_addr = Some(addr & !0x0f);
     match &s.function {
         Some(f) if f.start == start => {
             s.listing_page = page_of(f, addr);
@@ -458,6 +486,7 @@ fn go_to_listing(app: &mut App, addr: u64) {
 
 fn set_cursor(app: &mut App, addr: u64) {
     app.reverse.cursor = Some(addr);
+    app.reverse.hex_addr = Some(addr & !0x0f);
     refresh_xrefs(app);
 }
 
@@ -540,6 +569,8 @@ fn read_function(bin: &Binary, project: &Project, start: u64) -> Function {
         }
         Err(e) => f.decompile_error = Some(e.to_string()),
     }
+    f.graph = bin.graph(project, start).ok();
+    f.call_graph = Some(build_call_graph(bin, project, start));
     f
 }
 
@@ -645,6 +676,20 @@ fn save_edit(app: &mut App) {
     };
     let bin = doc.bin.clone();
     let text = s.edit_text.trim().to_string();
+    let after = (!text.is_empty()).then_some(text.clone());
+    s.pending_mutation = Some(if rename {
+        ReMutation::Rename {
+            addr,
+            before: doc.project.names.get(&addr).cloned(),
+            after,
+        }
+    } else {
+        ReMutation::Comment {
+            addr,
+            before: doc.project.comments.get(&addr).cloned(),
+            after,
+        }
+    });
     s.saving = true;
     s.edit_error = None;
     let for_save = bin.clone();
@@ -684,11 +729,18 @@ fn edit_saved(app: &mut App, bin: &Arc<Binary>, saved: Result<Project, String>) 
     let s = &mut app.reverse;
     s.saving = false;
     let Some(doc) = s.doc.as_mut().filter(|d| Arc::ptr_eq(&d.bin, bin)) else {
+        s.pending_mutation = None;
         return;
     };
     match saved {
-        Ok(project) => doc.project = project,
+        Ok(project) => {
+            doc.project = project;
+            if let Some(m) = s.pending_mutation.take() {
+                s.undo.record(m);
+            }
+        }
         Err(e) => {
+            s.pending_mutation = None;
             s.edit_error = Some(e);
             return;
         }
@@ -703,6 +755,279 @@ fn edit_saved(app: &mut App, bin: &Arc<Binary>, saved: Result<Project, String>) 
     if let Some(addr) = app.reverse.chosen_string {
         choose_string(app, addr);
     }
+}
+
+// ---- Navigation band, expression jump, hex patching & undo/redo ----------------------------
+
+fn jump_to_nav_segment(app: &mut App, start: u64, end: u64) {
+    let target_fn = app.reverse.doc.as_ref().and_then(|doc| {
+        doc.bin
+            .functions(&doc.project, None, PagedReQuery::clamped(0, LIST_ROWS))
+            .ok()
+            .and_then(|r| {
+                r.items
+                    .into_iter()
+                    .find(|f| f.addr >= start && f.addr < end)
+                    .map(|f| f.addr)
+            })
+    });
+    if let Some(addr) = target_fn {
+        go(app, addr, true);
+    } else {
+        app.reverse.cursor = Some(start);
+        app.reverse.hex_addr = Some(start & !0x0f);
+        app.reverse.tab = Tab::Hex;
+        refresh_xrefs(app);
+    }
+}
+
+fn open_jump_panel(app: &mut App, on: bool) {
+    let s = &mut app.reverse;
+    if !on {
+        if s.panel == Panel::Jump {
+            s.panel = Panel::None;
+        }
+        return;
+    }
+    s.jump_expr = s.cursor.map(|a| format!("0x{a:x}")).unwrap_or_default();
+    s.jump_error = None;
+    s.panel = Panel::Jump;
+}
+
+fn build_symbol_table(doc: &Doc) -> BTreeMap<String, u64> {
+    let mut syms = BTreeMap::new();
+    syms.insert("base".to_string(), doc.summary.base);
+    if let Some(entry) = doc.summary.entry {
+        syms.insert("entry".to_string(), entry);
+    }
+    for sym in &doc.symbols {
+        if let Some(addr) = sym.addr.or(sym.slot) {
+            syms.entry(sym.name.clone()).or_insert(addr);
+        }
+    }
+    if let Ok(r) = doc
+        .bin
+        .functions(&doc.project, None, PagedReQuery::clamped(0, LIST_ROWS))
+    {
+        for f in r.items {
+            syms.insert(f.name, f.addr);
+        }
+    }
+    for (&addr, name) in &doc.project.names {
+        syms.insert(name.clone(), addr);
+    }
+    syms
+}
+
+fn submit_jump(app: &mut App) {
+    let Some(doc) = &app.reverse.doc else {
+        return;
+    };
+    let expr = app.reverse.jump_expr.trim().to_string();
+    let syms = build_symbol_table(doc);
+    let addr = match eval_address_expr(&expr, &syms) {
+        Ok(a) => a,
+        Err(e) => {
+            app.reverse.jump_error = Some(e);
+            return;
+        }
+    };
+    let in_func = doc.bin.function_of(addr).is_some();
+    let mapped = doc.bin.is_mapped(addr);
+    if in_func {
+        app.reverse.panel = Panel::None;
+        app.reverse.jump_error = None;
+        go(app, addr, true);
+        if matches!(app.reverse.tab, Tab::Strings | Tab::Symbols | Tab::Sections) {
+            app.reverse.tab = Tab::Listing;
+        }
+    } else if mapped {
+        app.reverse.panel = Panel::None;
+        app.reverse.jump_error = None;
+        app.reverse.cursor = Some(addr);
+        app.reverse.hex_addr = Some(addr & !0x0f);
+        app.reverse.tab = Tab::Hex;
+        refresh_xrefs(app);
+    } else {
+        app.reverse.jump_error = Some(format!("0x{addr:x} is outside the loaded binary image."));
+    }
+}
+
+fn open_patch_panel(app: &mut App, on: bool) {
+    let s = &mut app.reverse;
+    if !on {
+        if s.panel == Panel::Patch {
+            s.panel = Panel::None;
+        }
+        return;
+    }
+    let (Some(doc), Some(addr)) = (&s.doc, s.cursor) else {
+        return;
+    };
+    let cur = s.patches.patched_byte(addr).or_else(|| {
+        doc.bin
+            .read_mapped_bytes(addr, 1)
+            .ok()
+            .and_then(|b| b.first().copied())
+    });
+    s.patch_hex = cur.map(|b| format!("{b:02x}")).unwrap_or_default();
+    s.patch_error = None;
+    s.panel = Panel::Patch;
+}
+
+fn submit_patch(app: &mut App) {
+    let s = &mut app.reverse;
+    let (Some(doc), Some(addr)) = (&s.doc, s.cursor) else {
+        return;
+    };
+    let raw = s
+        .patch_hex
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    let new_byte = match u8::from_str_radix(raw, 16) {
+        Ok(b) if !raw.is_empty() && raw.len() <= 2 => b,
+        _ => {
+            s.patch_error = Some("Enter a single byte in hex (00–ff).".to_string());
+            return;
+        }
+    };
+    let orig = match doc.bin.read_mapped_bytes(addr, 1) {
+        Ok(bytes) if !bytes.is_empty() => bytes[0],
+        Ok(_) => {
+            s.patch_error = Some(format!("0x{addr:x} has no file-backed byte."));
+            return;
+        }
+        Err(e) => {
+            s.patch_error = Some(e.to_string());
+            return;
+        }
+    };
+    let before = s.patches.patched_byte(addr).unwrap_or(orig);
+    s.patches.apply_patch(addr, orig, new_byte);
+    s.undo.record(ReMutation::PatchByte {
+        addr,
+        original: orig,
+        before,
+        after: new_byte,
+    });
+    s.panel = Panel::None;
+    s.patch_error = None;
+}
+
+fn revert_all_patches(app: &mut App) {
+    app.reverse.patches.revert_all();
+    app.toast(Tone::Neutral, "Reverted all in-session byte patches.");
+}
+
+fn undo_mutation(app: &mut App) {
+    apply_undo_redo(app, true);
+}
+
+fn redo_mutation(app: &mut App) {
+    apply_undo_redo(app, false);
+}
+
+fn apply_undo_redo(app: &mut App, is_undo: bool) {
+    let dir = workspace_dir(app);
+    let mutation = {
+        let s = &mut app.reverse;
+        let Some(doc) = s.doc.as_mut() else {
+            return;
+        };
+        if is_undo {
+            s.undo.undo(&mut doc.project, &mut s.patches)
+        } else {
+            s.undo.redo(&mut doc.project, &mut s.patches)
+        }
+    };
+    let Some(m) = mutation else {
+        return;
+    };
+    let persist = match &m {
+        ReMutation::Rename {
+            addr,
+            before,
+            after,
+        } => {
+            let target = if is_undo { before } else { after };
+            Some((true, *addr, target.clone().unwrap_or_default()))
+        }
+        ReMutation::Comment {
+            addr,
+            before,
+            after,
+        } => {
+            let target = if is_undo { before } else { after };
+            Some((false, *addr, target.clone().unwrap_or_default()))
+        }
+        ReMutation::PatchByte { .. } => None,
+    };
+    if let (Some(dir), Some((rename, addr, text)), Some(doc)) = (dir, persist, &app.reverse.doc) {
+        let bin = doc.bin.clone();
+        let blake3 = bin.blake3().to_string();
+        app.spawn(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    save_on_disk(&dir, &blake3, rename, addr, &text)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            },
+            move |app, _, saved| {
+                if let Ok(project) = saved
+                    && let Some(doc) = app
+                        .reverse
+                        .doc
+                        .as_mut()
+                        .filter(|d| Arc::ptr_eq(&d.bin, &bin))
+                {
+                    doc.project = project;
+                }
+            },
+        );
+    }
+    if let Some(start) = app.reverse.function.as_ref().map(|f| f.start) {
+        load_function(app, start);
+    }
+    refilter_functions(app);
+    refresh_xrefs(app);
+}
+
+fn hex_anchor(app: &App, doc: &Doc) -> Option<u64> {
+    app.reverse
+        .hex_addr
+        .or(app.reverse.cursor)
+        .or(doc.summary.entry)
+        .or_else(|| {
+            doc.sections
+                .iter()
+                .find(|s| s.file_size > 0)
+                .map(|s| s.addr)
+        })
+}
+
+fn hex_rows_for(app: &App, doc: &Doc) -> Result<Vec<HexRow>, String> {
+    let Some(anchor) = hex_anchor(app, doc) else {
+        return Ok(Vec::new());
+    };
+    read_hex_rows(&doc.bin, &app.reverse.patches, anchor, HEX_ROWS_PER_PAGE)
+        .map_err(|e| e.to_string())
+}
+
+fn shift_hex_page(app: &mut App, delta: i64) {
+    let Some(doc) = &app.reverse.doc else {
+        return;
+    };
+    let Some(cur) = hex_anchor(app, doc) else {
+        return;
+    };
+    let next = if delta >= 0 {
+        cur.saturating_add(delta as u64)
+    } else {
+        cur.saturating_sub(delta.unsigned_abs())
+    };
+    app.reverse.hex_addr = Some(next & !0x0f);
 }
 
 /// The island header's actions (`panes::header_actions`): open a binary, Back and Forward.
@@ -871,5 +1196,69 @@ mod tests {
                 .as_ref()
                 .is_some_and(|d| d.project.names.is_empty())
         );
+    }
+
+    #[test]
+    fn workbench_tabs_jump_expression_and_hex_patch_undo_redo() {
+        use crate::backend::workspace_catalog::create_workspace_dir;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reverse/hello");
+        std::fs::copy(&fixture, dir.join("hello")).unwrap();
+        let mut app = App::new(&dir, true);
+        let doc = analyse(&dir, "hello", &Control::default()).unwrap();
+        assert!(!doc.nav_band.is_empty());
+        let first_fn = doc
+            .bin
+            .functions(&doc.project, None, PagedReQuery::clamped(0, 1))
+            .unwrap()
+            .items[0]
+            .addr;
+        install(&mut app, doc);
+
+        // Selecting appended Graph and Hex tabs preserves 0..=4 indices.
+        select_section(&mut app, 5);
+        assert_eq!(app.reverse.tab, Tab::Graph);
+        select_section(&mut app, 6);
+        assert_eq!(app.reverse.tab, Tab::Hex);
+
+        // Expression jump resolves `entry` or hex+offset arithmetic.
+        app.reverse.jump_expr = format!("0x{first_fn:x} + 0");
+        submit_jump(&mut app);
+        assert_eq!(app.reverse.jump_error, None);
+        assert_eq!(app.reverse.cursor, Some(first_fn));
+
+        // Non-destructive byte patch + undo/redo updates Hex rows.
+        let orig = app
+            .reverse
+            .doc
+            .as_ref()
+            .unwrap()
+            .bin
+            .read_mapped_bytes(first_fn, 1)
+            .unwrap()[0];
+        let replacement = orig ^ 0x55;
+        app.reverse.patch_hex = format!("{replacement:02x}");
+        submit_patch(&mut app);
+        assert_eq!(app.reverse.patch_error, None);
+        assert_eq!(
+            app.reverse.patches.patched_byte(first_fn),
+            Some(replacement)
+        );
+        assert!(app.reverse.undo.can_undo());
+
+        undo_mutation(&mut app);
+        assert_eq!(app.reverse.patches.patched_byte(first_fn), None);
+        assert!(app.reverse.undo.can_redo());
+
+        redo_mutation(&mut app);
+        assert_eq!(
+            app.reverse.patches.patched_byte(first_fn),
+            Some(replacement)
+        );
+
+        let rows = hex_rows_for(&app, app.reverse.doc.as_ref().unwrap()).unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().any(|r| r.patched_flags.iter().any(|&f| f)));
     }
 }
