@@ -593,16 +593,9 @@ pub(super) fn format_bytes(len: Option<i64>) -> String {
     }
 }
 
+/// The UTC time of day to the millisecond.
 pub(super) fn format_clock(ms: i64) -> String {
-    let total_secs = ms.div_euclid(1000).rem_euclid(86_400);
-    let rem_ms = ms.rem_euclid(1000);
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        total_secs / 3600,
-        (total_secs / 60) % 60,
-        total_secs % 60,
-        rem_ms
-    )
+    format!("{}.{:03}", ui::clock(ms), ms.rem_euclid(1000))
 }
 
 /// Classic 16-byte-per-row hex dump: offset, two 8-byte hex groups, printable ASCII.

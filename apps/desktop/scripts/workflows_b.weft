@@ -1,0 +1,24 @@
+# Workflows & Suites, second launch over the same workspace: the run, its cases and the failed
+# case's diff are there, and the budgets it was held to.
+size 1280 800
+a11y on
+settle
+
+key k cmd
+tick 100
+settle
+type Workflows
+tick 100
+key Enter
+tick 200
+settle
+press workflows-tabs:2
+tick 100
+settle
+expect workflows-bench-run-1 w > 100
+expect workflows-bench-case-BENCH-01 w > 100
+expect workflows-bench-case-BENCH-06 w > 100
+expect workflows-bench-differs text contains It missed: result, context.
+expect workflows-bench-row-3 w > 100
+expect workflows-bench-sum-budget text = No
+expect workflows-bench-rerun disabled = false

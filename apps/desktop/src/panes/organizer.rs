@@ -174,19 +174,6 @@ pub fn split_item_url(url: &str) -> (String, String) {
     }
 }
 
-fn format_time(ms: i64) -> String {
-    if ms <= 0 {
-        return "—".to_string();
-    }
-    let secs = ms.div_euclid(1000).rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60
-    )
-}
-
 fn format_len(len: Option<i64>) -> String {
     match len {
         None => "—".to_string(),
@@ -1935,7 +1922,11 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
             let (host, path) = split_item_url(&item.url);
             let cells = cols_body.iter().enumerate().map(|(d, &(ci, w))| {
                 let inner = match ORG_COLS[ci].id {
-                    "time" => Some(grid::data(&ink, format_time(item.created_ms), ink.muted)),
+                    "time" => Some(grid::data(
+                        &ink,
+                        ui::clock_or(item.created_ms, "—"),
+                        ink.muted,
+                    )),
                     "tool" => Some(grid::data(&ink, item.tool.clone(), ink.body)),
                     "method" => Some(grid::data(
                         &ink,

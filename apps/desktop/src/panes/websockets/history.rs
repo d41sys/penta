@@ -568,14 +568,6 @@ fn save_note(app: &mut App, id: i64) {
     patch(app, id, Some(text.trim().to_string()), None);
 }
 
-fn severity_tone(sev: WsSecuritySeverity) -> Tone {
-    match sev {
-        WsSecuritySeverity::Critical | WsSecuritySeverity::High => Tone::Danger,
-        WsSecuritySeverity::Medium => Tone::Warning,
-        WsSecuritySeverity::Low | WsSecuritySeverity::Info => Tone::Neutral,
-    }
-}
-
 fn severity_word(sev: WsSecuritySeverity) -> &'static str {
     match sev {
         WsSecuritySeverity::Critical => "Critical",
@@ -1122,7 +1114,7 @@ fn security(app: &App, cx: &Cx) -> El<App> {
                         .child(ui::tag(
                             cx,
                             severity_word(finding.severity),
-                            severity_tone(finding.severity),
+                            ui::tool::severity_tone(severity_word(finding.severity)),
                         ))
                         .child(
                             role::body_strong(t, finding.title.clone())

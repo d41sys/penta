@@ -1,0 +1,64 @@
+# Attack graph: the canvas, its zoom controls and legend, the node's part, the other tabs.
+size 1280 800
+a11y on
+settle
+
+key k cmd
+tick 100
+settle
+type Attack Graph
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-graph w > 300
+
+# An empty graph says so and points at Ingest.
+expect graph-asset-empty w > 100
+expect graph-asset-empty-ingest w > 50
+
+# Ingest an API schema and a scan; the canvas then draws them.
+press graph-asset-empty-ingest
+tick 200
+settle
+expect graph-ingest-run w > 40
+press graph-ingest-run
+tick 600
+settle
+press graph-tabs:0
+tick 300
+settle
+expect graph-asset-view w > 300
+expect graph-asset-view:fit w > 20
+expect graph-asset-view-legend w > 50
+
+# Choosing a node opens its part; the close button shuts it.
+press graph-asset-view-node-0
+tick 100
+settle
+expect graph-detail w > 200
+expect graph-canvas-split w > 300
+press graph-detail-close
+tick 100
+settle
+expect-missing graph-detail
+
+# The legend folds away and opens again.
+press graph-asset-view-legend-toggle
+tick 100
+settle
+press graph-asset-view-legend-toggle
+tick 100
+settle
+expect graph-asset-view-legend w > 50
+
+# The other tabs.
+press graph-tabs:1
+tick 200
+settle
+expect graph-exploration-empty w > 100
+press graph-tabs:2
+tick 200
+settle
+expect graph-hyp-empty w > 100
+expect graph-hyp-add disabled = true

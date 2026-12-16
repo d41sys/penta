@@ -14,9 +14,7 @@ use super::filter::{
 use super::toolbar::{FILTER_W, control_w, httpql_block, preset_row, set_panel};
 use super::{Log, Panel};
 use crate::App;
-use crate::panes::filter_form::{
-    self as form, Form, check_w, checks, chip_w, chips, grid, line, sentence,
-};
+use crate::panes::filter_form::{self as form, Form, check_w, checks, chip_w, chips, grid, line};
 use crate::theme;
 use crate::ui::{self, Kind, Tokens, space};
 
@@ -205,7 +203,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
         FILTER_TOOLS
             .into_iter()
             .map(|tool| {
-                let label = sentence(tool_name(tool));
+                let label = ui::text::capitalize(tool_name(tool));
                 (
                     chip(
                         cx,
@@ -228,7 +226,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
         theme::HIGHLIGHTS
             .into_iter()
             .map(|name| {
-                let label = sentence(name);
+                let label = ui::text::capitalize(name);
                 (
                     chip(
                         cx,

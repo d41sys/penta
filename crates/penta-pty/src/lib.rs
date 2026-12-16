@@ -53,18 +53,73 @@ pub enum PtyError {
     Io(#[from] std::io::Error),
 }
 
+/// Code points that are default-ignorable or otherwise draw nothing, so a command containing
+/// one reads differently from what the shell receives. Default_Ignorable_Code_Point from
+/// Unicode 16.0 `DerivedCoreProperties.txt` (soft hyphen, combining grapheme joiner, Arabic
+/// letter mark, Hangul fillers, Khmer vowel inherent, Mongolian free variation selectors,
+/// zero-width and bidi controls, invisible operators, variation selectors, BOM, interlinear
+/// and shorthand format controls, musical formatting, tag characters and the variation
+/// selectors supplement), plus the blank Braille pattern U+2800, the object replacement
+/// character, and the noncharacters and private use areas (no font promise what they show).
+const HIDDEN_RANGES: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xE000, 0xF8FF),
+    (0xFDD0, 0xFDEF),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFFC),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+    (0xF0000, 0x10FFFF),
+];
+
+/// The first character of `command` that may not be pasted for review, with its 1-based
+/// position (in characters). A pasted command may hold printable ASCII, the space, and
+/// non-ASCII letters, digits, punctuation and symbols; control characters, tab, line breaks,
+/// every kind of space but the ASCII one, and the invisible characters of [`HIDDEN_RANGES`]
+/// are refused. Emoji are allowed without a variation selector (U+FE0F is refused, and so
+/// is the zero-width joiner that builds sequences): what is shown is then what is sent.
+#[must_use]
+pub fn first_unreviewable_char(command: &str) -> Option<(usize, char)> {
+    command.chars().enumerate().find_map(|(at, c)| {
+        let code = u32::from(c);
+        let allowed = if c.is_ascii() {
+            (0x20..0x7F).contains(&code)
+        } else {
+            !c.is_control()
+                && !c.is_whitespace()
+                && (code & 0xFFFE) != 0xFFFE
+                && !HIDDEN_RANGES
+                    .iter()
+                    .any(|&(lo, hi)| (lo..=hi).contains(&code))
+        };
+        (!allowed).then_some((at + 1, c))
+    })
+}
+
 /// Validate a command before pasting into a live PTY for human review (never auto-executed).
-/// Strips trailing `\r`/`\n` and fails closed if any embedded newline, Unicode line separator,
-/// or control character (other than horizontal tab) remains.
+/// Strips trailing `\r`/`\n`, then fails closed on the first character
+/// [`first_unreviewable_char`] names, with its code point and position in the error.
 pub fn validate_command_for_review(command: &str) -> Result<&str, PtyError> {
     let trimmed = command.trim_end_matches(['\r', '\n']);
-    if trimmed.chars().any(|c| {
-        matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}')
-            || (c.is_control() && c != '\t')
-    }) {
-        return Err(PtyError::UnsafeCommand(
-            "embedded newline or control character forbidden in a command for review".to_string(),
-        ));
+    if let Some((at, c)) = first_unreviewable_char(trimmed) {
+        return Err(PtyError::UnsafeCommand(format!(
+            "U+{:04X} at position {at} cannot be shown as it is sent (control, line break, tab, \
+             space other than the ASCII space, or an invisible character)",
+            u32::from(c)
+        )));
     }
     Ok(trimmed)
 }
@@ -1441,6 +1496,71 @@ mod tests {
             Err(PtyError::UnsafeCommand(_))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn a_pasted_command_shows_what_the_shell_receives() {
+        let refused = [
+            ("tab", "ls\t-l", 3, '\t'),
+            ("bidi override", "echo \u{202E}evil", 6, '\u{202E}'),
+            ("bidi isolate", "echo \u{2066}x", 6, '\u{2066}'),
+            ("zero width space", "ec\u{200B}ho", 3, '\u{200B}'),
+            ("zero width joiner", "a\u{200D}b", 2, '\u{200D}'),
+            ("word joiner", "a\u{2060}b", 2, '\u{2060}'),
+            ("soft hyphen", "a\u{00AD}b", 2, '\u{00AD}'),
+            ("tag character", "ls \u{E0041}", 4, '\u{E0041}'),
+            ("tag cancel", "ls\u{E007F}", 3, '\u{E007F}'),
+            ("variation selector", "x\u{FE0F}", 2, '\u{FE0F}'),
+            (
+                "variation selector supplement",
+                "x\u{E0100}",
+                2,
+                '\u{E0100}',
+            ),
+            ("grapheme joiner", "a\u{034F}b", 2, '\u{034F}'),
+            ("hangul filler", "a\u{3164}b", 2, '\u{3164}'),
+            ("halfwidth hangul filler", "a\u{FFA0}", 2, '\u{FFA0}'),
+            ("hangul choseong filler", "a\u{115F}", 2, '\u{115F}'),
+            ("blank braille", "a\u{2800}", 2, '\u{2800}'),
+            ("no-break space", "a\u{00A0}b", 2, '\u{00A0}'),
+            ("ideographic space", "a\u{3000}b", 2, '\u{3000}'),
+            ("byte order mark", "\u{FEFF}ls", 1, '\u{FEFF}'),
+            ("private use", "a\u{E000}", 2, '\u{E000}'),
+            ("noncharacter", "a\u{FFFF}", 2, '\u{FFFF}'),
+            ("delete", "a\u{7F}", 2, '\u{7F}'),
+            ("c1 control", "a\u{9B}", 2, '\u{9B}'),
+            ("line separator", "a\u{2028}", 2, '\u{2028}'),
+        ];
+        for (what, text, at, c) in refused {
+            assert_eq!(first_unreviewable_char(text), Some((at, c)), "{what}");
+            let Err(PtyError::UnsafeCommand(message)) = validate_command_for_review(text) else {
+                panic!("{what}: not refused");
+            };
+            assert!(
+                message.contains(&format!("U+{:04X} at position {at}", u32::from(c))),
+                "{what}: {message}"
+            );
+        }
+        for text in [
+            "echo hello && ls -la | grep 'x y' > /tmp/out",
+            "echo caf\u{e9} na\u{ef}ve \u{fc}ber",
+            "echo e\u{301}",
+            "echo \u{4f60}\u{597d}\u{3001}\u{4e16}\u{754c}",
+            "echo \u{1F600} \u{1F680}",
+            "echo \u{2192} \u{20AC} \u{2022} \u{FFFD}",
+        ] {
+            assert_eq!(first_unreviewable_char(text), None, "{text}");
+            assert_eq!(validate_command_for_review(text).ok(), Some(text));
+        }
+        // An emoji with its variation selector or joiner is refused: the selector is invisible.
+        assert_eq!(
+            first_unreviewable_char("\u{2764}\u{FE0F}"),
+            Some((2, '\u{FE0F}'))
+        );
+        assert_eq!(
+            first_unreviewable_char("\u{1F468}\u{200D}\u{1F469}"),
+            Some((2, '\u{200D}'))
+        );
     }
 
     #[tokio::test]

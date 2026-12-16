@@ -1010,7 +1010,7 @@ fn validate_ssh_remote_cmd(remote_cmd: &str) -> Result<(), RunnerError> {
     Ok(())
 }
 
-fn validate_oci_image_ref(image: &str) -> Result<(), RunnerError> {
+pub fn validate_oci_image_ref(image: &str) -> Result<(), RunnerError> {
     if image.is_empty()
         || image.starts_with('-')
         || image.chars().any(|c| c.is_whitespace() || c.is_control())

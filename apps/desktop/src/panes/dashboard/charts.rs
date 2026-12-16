@@ -4,7 +4,7 @@
 
 use weft::{Cx, El, Theme, col, row};
 
-use super::model::{DURATION_BOUNDS_MS, TrafficStats, utc_stamp};
+use super::model::{DURATION_BOUNDS_MS, TrafficStats};
 use crate::App;
 use crate::ui::chart::{self, Group};
 use crate::ui::{self, Size, Tokens, text as role};
@@ -47,7 +47,7 @@ fn duration_label(bin: usize) -> String {
 
 /// A bin's start: to the minute, or to the second when the bins are shorter than a minute.
 fn bin_stamp(start: i64, bin_ms: i64) -> String {
-    let minute = utc_stamp(start);
+    let minute = ui::utc_stamp(start);
     if bin_ms > 0 && bin_ms < 60_000 {
         format!("{minute}:{:02}", start.div_euclid(1000).rem_euclid(60))
     } else {

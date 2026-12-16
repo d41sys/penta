@@ -14,9 +14,9 @@ use penta_protect::SecretScanner;
 use penta_proxy::{ReplayRequest, replay_request};
 
 use super::model::{
-    ExportFormat, IssueRow, RedactedExport, TRIAGE_STATES, build_retest_evidence_blob,
-    classify_retest_status, extract_request_from_poc, load_issue_rows,
-    promote_passive_alert_in_store, render_redacted_export,
+    ExportFormat, IssueRow, RedactedExport, TRIAGE_STATES, bind_evidence_in_store,
+    build_retest_evidence_blob, classify_retest_status, load_issue_rows, origin_of, poc_request,
+    promote_passive_alert_in_store, render_redacted_export, retest_request,
     upsert_finding_triage_preserving_fingerprint, validated_report_path,
 };
 use crate::host::{Host, now_ms};
@@ -200,19 +200,7 @@ impl Host {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                let mut rec = FindingEvidenceRecord {
-                    id: 0,
-                    finding_id,
-                    traffic_id,
-                    poe_level,
-                    note,
-                    created_at_ms: now_ms(),
-                };
-                let id = store
-                    .bind_finding_evidence(&rec)
-                    .map_err(|e| e.to_string())?;
-                rec.id = id;
-                Ok(rec)
+                bind_evidence_in_store(&store, finding_id, traffic_id, poe_level, note)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -240,6 +228,7 @@ impl Host {
             let mut headers = HeaderList::new();
             let mut body = Vec::new();
             let mut fallback_req: Option<(String, String)> = None;
+            let mut recorded_origin = None;
 
             if let Some(tid) = finding.traffic_id
                 && let Ok(Some(traffic)) = store.get_traffic_by_id(tid)
@@ -263,32 +252,34 @@ impl Host {
                     TrafficScheme::Unknown => "http",
                 };
                 if !traffic.host.trim().is_empty() {
-                    fallback_req = Some((
-                        traffic.method.clone(),
-                        format!("{scheme}://{}{}", traffic.host, traffic.path),
-                    ));
+                    let url = format!("{scheme}://{}{}", traffic.host, traffic.path);
+                    recorded_origin = origin_of(&url);
+                    fallback_req = Some((traffic.method.clone(), url));
                 }
             }
 
-            let (method, url) = finding
-                .poc_script
-                .as_deref()
-                .and_then(extract_request_from_poc)
-                .or(fallback_req)
-                .ok_or_else(|| {
-                    "Finding has neither a replayable HTTP PoC URL nor a recorded proof exchange."
-                        .to_string()
-                })?;
+            let from_poc = match finding.poc_script.as_deref() {
+                Some(poc) => poc_request(poc)?,
+                None => None,
+            };
+            let (method, url) = from_poc.or(fallback_req).ok_or_else(|| {
+                "Finding has neither a replayable HTTP PoC URL nor a recorded proof exchange."
+                    .to_string()
+            })?;
 
+            // The recorded credentials go only where they were recorded: a PoC that names
+            // another address gets the request without them.
+            let sent = retest_request(recorded_origin.as_ref(), &url, headers, body)?;
+            let left_out = sent.left_out;
             let policy = scope.lock().await.for_operator();
             let req = ReplayRequest {
                 method,
-                url,
-                headers,
-                body,
+                url: sent.url,
+                headers: sent.headers,
+                body: sent.body,
             };
             let ts = now_ms();
-            let (verdict, status_code, summary, evidence_bytes) =
+            let (verdict, status_code, mut summary, evidence_bytes) =
                 match replay_request(&req, &policy, &store, Some(&blobs), Some(&bus)).await {
                     Ok(resp) => {
                         let (verdict_str, summary_str) = classify_retest_status(
@@ -311,6 +302,9 @@ impl Host {
                     ),
                 };
 
+            if let Some(words) = left_out {
+                summary = format!("{summary} {words}");
+            }
             // Pinned from writing the evidence until the retest row names it.
             let pin = penta_core::blobs::pin();
             let evidence_blob_hash = evidence_bytes.and_then(|bytes| blobs.put(&bytes, &pin).ok());
@@ -385,6 +379,19 @@ impl Host {
         }
     }
 
+    /// Whether a report named `file_name` is already saved under the workspace's reports.
+    pub fn findings_report_exists(
+        &self,
+        file_name: String,
+    ) -> impl Future<Output = Result<bool, String>> + Send + 'static {
+        let workspace_dir = self.workspace_dir.clone();
+        async move {
+            tokio::task::spawn_blocking(move || report_exists(&workspace_dir, &file_name))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+    }
+
     /// Save a redacted export report into `<workspace_dir>/reports/<file_name>`.
     pub fn findings_save_report(
         &self,
@@ -428,3 +435,30 @@ pub(super) fn report_content_to_write(
     }
     Ok(safe_content)
 }
+
+/// Whether the report `file_name` is already saved under the workspace's `reports` folder.
+pub(super) fn report_exists(
+    workspace_dir: &std::path::Path,
+    file_name: &str,
+) -> Result<bool, String> {
+    let path = validated_report_path(workspace_dir, file_name)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid report filename".to_string())?;
+    let root = penta_policy::WorkspaceRoot::open(workspace_dir)
+        .map_err(|e| format!("open workspace root: {e}"))?;
+    match root.read_dir(Some(std::path::Path::new("reports")), REPORT_LISTING_CAP) {
+        // A volume that ignores case makes `Report.html` the file `report.html`: when in doubt, ask.
+        Ok(entries) => Ok(entries.iter().any(|e| e.name.eq_ignore_ascii_case(name))),
+        Err(penta_policy::FsConfinementError::Io(e))
+            if e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(format!("list reports: {e}")),
+    }
+}
+
+/// The most entries of the reports folder looked through for a name.
+const REPORT_LISTING_CAP: usize = 100_000;

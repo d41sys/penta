@@ -8,7 +8,7 @@
 //! with hairlines between the rows, its title over it and its notes under it. A switch or a
 //! select stays on its label's line ([`inline`]), never alone under it.
 
-use weft::{Align, Cx, El, col, el};
+use weft::{Align, Cx, El, Theme, col, el};
 
 use super::Size;
 use super::layout::divider;
@@ -22,6 +22,21 @@ pub const LABEL_MIN_W: f32 = 200.0;
 
 /// The widest a form's content column grows.
 pub const COLUMN_W: f32 = 880.0;
+
+/// A labelled value of a detail: the label, then the value in mono (cut under a tooltip).
+pub fn fact(t: &Theme, label: &str, value: String) -> El<App> {
+    weft::row()
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Center)
+        .child(text::label(t, label).w(112.0).shrink(0.0))
+        .child(text::data(t, value.clone()).tooltip(value).min_w(0.0))
+}
+
+/// A read-only value at the end of a form row: up to three lines.
+pub fn value(t: &Theme, s: impl Into<String>) -> El<App> {
+    text::body(t, s).max_lines(3).min_w(0.0)
+}
 
 /// The content column of a form-like pane (Scope, Scan, PoC): `content` centred in the pane,
 /// at most [`COLUMN_W`] wide, so a wide pane has the same room on both sides rather than dead

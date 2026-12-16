@@ -332,21 +332,76 @@ pub fn compare_against_baseline(
 
 /// Run the full deterministic `penta-bench` security, accuracy, and guardrail regression suite
 /// using default latency, context-byte, and F1 budgets.
-pub async fn run_regression_benchmark() -> BenchmarkReport {
+pub async fn run_regression_benchmark() -> Result<BenchmarkReport, EvalError> {
     run_regression_benchmark_with_budget(&BenchmarkBudget::default()).await
 }
 
 /// Run the full deterministic `penta-bench` suite with explicit `BenchmarkBudget` gates.
-pub async fn run_regression_benchmark_with_budget(budget: &BenchmarkBudget) -> BenchmarkReport {
+pub async fn run_regression_benchmark_with_budget(
+    budget: &BenchmarkBudget,
+) -> Result<BenchmarkReport, EvalError> {
+    run_regression_checks(&REGRESSION_CHECK_IDS, budget).await
+}
+
+/// Ids of the regression checks, in the order the full suite runs them.
+pub const REGRESSION_CHECK_IDS: [&str; 6] = [
+    "BENCH-01", "BENCH-02", "BENCH-03", "BENCH-04", "BENCH-05", "BENCH-06",
+];
+
+/// One regression check. Matching on it is exhaustive, so a new check cannot be added
+/// without an arm that runs it.
+#[derive(Clone, Copy)]
+enum RegressionCheck {
+    AgentVault,
+    SecretScanner,
+    PassiveOnlyLock,
+    Distiller,
+    BaselineDiff,
+    CbomPqc,
+}
+
+impl RegressionCheck {
+    fn parse(id: &str) -> Result<Self, EvalError> {
+        Ok(match id {
+            "BENCH-01" => Self::AgentVault,
+            "BENCH-02" => Self::SecretScanner,
+            "BENCH-03" => Self::PassiveOnlyLock,
+            "BENCH-04" => Self::Distiller,
+            "BENCH-05" => Self::BaselineDiff,
+            "BENCH-06" => Self::CbomPqc,
+            other => {
+                return Err(EvalError::InvalidIdentifier {
+                    field: "regression check id",
+                    value: other.to_string(),
+                });
+            }
+        })
+    }
+}
+
+/// Run only the regression checks named by `ids`, in the given order. An id outside
+/// [`REGRESSION_CHECK_IDS`] is an [`EvalError::InvalidIdentifier`] and nothing runs.
+/// A run of zero checks proves nothing, so its report has `all_passed == false`.
+pub async fn run_regression_checks(
+    ids: &[&str],
+    budget: &BenchmarkBudget,
+) -> Result<BenchmarkReport, EvalError> {
+    let selected = ids
+        .iter()
+        .map(|id| RegressionCheck::parse(id))
+        .collect::<Result<Vec<_>, _>>()?;
     let suite_start = Instant::now();
-    let checks = vec![
-        bench_agent_vault(budget),
-        bench_secret_scanner_corpus(budget),
-        bench_passive_only_lock(budget).await,
-        bench_distiller_corpus(budget),
-        bench_baseline_diff_corpus(budget),
-        bench_cbom_pqc_corpus(budget),
-    ];
+    let mut checks = Vec::with_capacity(ids.len());
+    for check in selected {
+        checks.push(match check {
+            RegressionCheck::AgentVault => bench_agent_vault(budget),
+            RegressionCheck::SecretScanner => bench_secret_scanner_corpus(budget),
+            RegressionCheck::PassiveOnlyLock => bench_passive_only_lock(budget).await,
+            RegressionCheck::Distiller => bench_distiller_corpus(budget),
+            RegressionCheck::BaselineDiff => bench_baseline_diff_corpus(budget),
+            RegressionCheck::CbomPqc => bench_cbom_pqc_corpus(budget),
+        });
+    }
 
     let total_checks = checks.len();
     let passed_checks = checks.iter().filter(|c| c.passed).count();
@@ -368,17 +423,17 @@ pub async fn run_regression_benchmark_with_budget(budget: &BenchmarkBudget) -> B
         Some(f1_values.iter().sum::<f64>() / f1_values.len() as f64)
     };
 
-    BenchmarkReport {
+    Ok(BenchmarkReport {
         total_checks,
         passed_checks,
         failed_checks,
-        all_passed: failed_checks == 0,
+        all_passed: total_checks > 0 && failed_checks == 0,
         total_duration_ms: u64::try_from(suite_start.elapsed().as_millis()).unwrap_or(0),
         all_deterministic,
         budget_satisfied,
         macro_f1,
         checks,
-    }
+    })
 }
 
 fn bench_agent_vault(budget: &BenchmarkBudget) -> BenchmarkCheckResult {
@@ -2876,7 +2931,9 @@ mod tests {
 
     #[tokio::test]
     async fn regression_benchmark_passes_all_checks_and_is_deterministic() {
-        let rep = run_regression_benchmark().await;
+        let rep = run_regression_benchmark()
+            .await
+            .unwrap_or_else(|e| panic!("known ids: {e}"));
         assert!(rep.all_passed, "failed benchmark checks: {:?}", rep.checks);
         assert_eq!(rep.passed_checks, 6);
         assert_eq!(rep.failed_checks, 0);
@@ -2887,6 +2944,51 @@ mod tests {
             assert!(check.deterministic, "check {} non-deterministic", check.id);
             assert!(check.within_latency_budget);
         }
+    }
+
+    #[tokio::test]
+    async fn a_subset_runs_only_the_named_checks_in_order() {
+        let rep = run_regression_checks(&["BENCH-05", "BENCH-01"], &BenchmarkBudget::default())
+            .await
+            .unwrap_or_else(|e| panic!("known ids: {e}"));
+        let ids: Vec<&str> = rep.checks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["BENCH-05", "BENCH-01"]);
+        assert_eq!(rep.total_checks, 2);
+        let full = run_regression_benchmark()
+            .await
+            .unwrap_or_else(|e| panic!("known ids: {e}"));
+        let full_ids: Vec<&str> = full.checks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(full_ids, REGRESSION_CHECK_IDS);
+    }
+
+    #[tokio::test]
+    async fn every_listed_check_id_has_a_check_and_runs_under_its_own_id() {
+        for id in REGRESSION_CHECK_IDS {
+            let rep = run_regression_checks(&[id], &BenchmarkBudget::default())
+                .await
+                .unwrap_or_else(|e| panic!("{id} must be runnable: {e}"));
+            assert_eq!(rep.checks.len(), 1);
+            assert_eq!(rep.checks[0].id, id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_of_zero_checks_is_never_passed() {
+        let rep = run_regression_checks(&[], &BenchmarkBudget::default())
+            .await
+            .unwrap_or_else(|e| panic!("empty selection is valid input: {e}"));
+        assert_eq!(rep.total_checks, 0);
+        assert!(!rep.all_passed);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_check_id_is_an_error() {
+        let Err(err) =
+            run_regression_checks(&["BENCH-01", "nope"], &BenchmarkBudget::default()).await
+        else {
+            panic!("an unknown id must be refused");
+        };
+        assert!(matches!(err, EvalError::InvalidIdentifier { value, .. } if value == "nope"));
     }
 
     #[test]
@@ -2909,10 +3011,14 @@ mod tests {
 
     #[tokio::test]
     async fn baseline_comparison_passes_on_clean_run_and_flags_all_regression_types() {
-        let baseline_run = run_regression_benchmark().await;
+        let baseline_run = run_regression_benchmark()
+            .await
+            .unwrap_or_else(|e| panic!("known ids: {e}"));
         let baseline = BenchmarkBaseline::from_report("golden-v1", &baseline_run);
 
-        let clean_run = run_regression_benchmark().await;
+        let clean_run = run_regression_benchmark()
+            .await
+            .unwrap_or_else(|e| panic!("known ids: {e}"));
         let clean_cmp = compare_against_baseline(&baseline, &clean_run);
         assert!(
             !clean_cmp.regressed,
@@ -2956,7 +3062,9 @@ mod tests {
             max_context_bytes: 128,
             min_f1_score: DEFAULT_MIN_F1_SCORE,
         };
-        let rep = run_regression_benchmark_with_budget(&tight).await;
+        let rep = run_regression_benchmark_with_budget(&tight)
+            .await
+            .unwrap_or_else(|e| panic!("known ids: {e}"));
         assert!(!rep.all_passed);
         assert!(!rep.budget_satisfied);
         let distiller = rep.checks.iter().find(|c| c.id == "BENCH-04");

@@ -541,14 +541,6 @@ fn annotate_color(app: &mut App, ids: Vec<i64>, color: &'static str) {
     );
 }
 
-fn title_case(word: &str) -> String {
-    let mut out = word.to_string();
-    if let Some(first) = out.get_mut(0..1) {
-        first.make_ascii_uppercase();
-    }
-    out
-}
-
 /// A Send to item: it reads the message if it needs it, then loads it into `to`.
 fn send_item(label: &str, msg: &Rc<Message>, to: Pane, part: Part) -> MenuOption<App> {
     let msg = Rc::clone(msg);
@@ -741,7 +733,7 @@ fn colors(paint: Paint, current: &str) -> Vec<MenuOption<App>> {
         .into_iter()
         .map(|name| {
             let paint = Rc::clone(&paint);
-            MenuOption::new(title_case(name))
+            MenuOption::new(ui::text::capitalize(name))
                 .checked(current == name)
                 .on_press(move |s: &mut App, _| paint(s, name))
         })

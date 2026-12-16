@@ -107,11 +107,11 @@ fn search_field(app: &App, cx: &Cx, log: Log, w: f32, wide: bool) -> El<App> {
 fn count(app: &App, cx: &Cx, log: Log) -> (El<App>, f32) {
     let t = cx.theme();
     let total = log.of(app).total;
-    let words = if total == 1 {
-        "1 exchange".to_string()
-    } else {
-        format!("{total} exchanges")
-    };
+    let words = ui::count_label(
+        usize::try_from(total).unwrap_or(usize::MAX),
+        "exchange",
+        "exchanges",
+    );
     let w = ui::data_w(Tokens::of(t).text.label.size, &words);
     let el = ui::text::figure(t, words)
         .key(log.key("count"))

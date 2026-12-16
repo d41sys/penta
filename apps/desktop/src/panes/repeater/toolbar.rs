@@ -19,19 +19,13 @@ const TARGET_PAD: f32 = 40.0;
 const TARGET_MIN_W: f32 = 200.0;
 const TARGET_MAX_W: f32 = 420.0;
 
-/// `HH:MM:SS` (UTC) of a millisecond timestamp.
-fn clock(ms: i64) -> String {
-    let secs = ms.div_euclid(1000).rem_euclid(86_400);
-    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-}
-
 /// A send in the history select (`formatRepeaterHistoryEntry`).
 fn history_label(n: usize, sent: &Sent) -> String {
     let outcome = match sent.hops.last() {
         Some(hop) => format!("HTTP {}", hop.status),
         None => "failed".to_string(),
     };
-    format!("#{n} {outcome} at {}", clock(sent.sent_at_ms))
+    format!("#{n} {outcome} at {}", ui::clock(sent.sent_at_ms))
 }
 
 /// About how wide a button of `label` is (an icon adds its box): what a toolbar fits by.

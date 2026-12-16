@@ -329,6 +329,17 @@ fn run(
         for kv in ["blue_incidents_v1", "remote_mcp_servers_json"] {
             store.set_kv(kv, "{ not json", T0).unwrap();
         }
+        // A vault row with no key file to open it: the vault reads "Unreadable".
+        store
+            .upsert_vault_secret_row(&penta_core::VaultSecretRow {
+                canonical_key: "engagement/api/token".into(),
+                env: "engagement".into(),
+                folder: "api".into(),
+                name: "token".into(),
+                sealed_record_json: "{}".into(),
+                updated_at_ms: T0,
+            })
+            .unwrap();
     }
     let dir = folder.parent().unwrap().join("trees");
     if dir.exists() {

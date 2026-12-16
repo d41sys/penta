@@ -48,19 +48,6 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn format_time(ms: i64) -> String {
-    if ms <= 0 {
-        return "—".to_string();
-    }
-    let secs = ms.div_euclid(1000).rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60
-    )
-}
-
 // ---- Persisted models & DTOs --------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2673,7 +2660,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
                 .cloned()
                 .unwrap_or_default();
             let cells = [
-                grid::mono(&ink, format_time(hit.record.timestamp_ms), ink.muted),
+                grid::mono(&ink, ui::clock_or(hit.record.timestamp_ms, "—"), ink.muted),
                 grid::words(&ink, Proto::of(hit).name(), ink.body),
                 grid::mono(
                     &ink,
@@ -2733,7 +2720,7 @@ fn interaction_detail(
             cx,
             "collaborator-d-time",
             "Time",
-            &format_time(hit.record.timestamp_ms),
+            &ui::clock_or(hit.record.timestamp_ms, "—"),
         ))
         .child(fact(
             cx,
@@ -2933,7 +2920,9 @@ fn payloads_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
             cells.push(grid::figure(&ink, item.hits.to_string()));
             cells.push(grid::figure(
                 &ink,
-                item.last_hit_ms.map(format_time).unwrap_or_default(),
+                item.last_hit_ms
+                    .map(|ms| ui::clock_or(ms, "—"))
+                    .unwrap_or_default(),
             ));
             table
                 .row(

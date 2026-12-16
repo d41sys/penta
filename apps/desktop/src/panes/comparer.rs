@@ -1564,7 +1564,7 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         }
         _ => match c.layout {
             LineLayout::Unified => unified_rows(&c.lines, &c.line_marks, cx),
-            LineLayout::SideBySide => line_rows(&c.rows, &c.row_marks, cx),
+            LineLayout::SideBySide => line_rows(&c.rows, &c.row_marks, cx, "comparer"),
         },
     };
     ui::part("comparer-result")
@@ -1732,20 +1732,40 @@ fn mono_words(cx: &Cx, words: String) -> El<App> {
         .selectable()
 }
 
+/// The rows of a side-by-side line diff and the marks of each side of them.
+pub(crate) type SideBySide = (Rc<[SideBySideRow]>, Rc<[(LineMark, LineMark)]>);
+
+/// The line diff of `left` and `right` laid side by side, with the marks [`line_rows`] draws:
+/// what any pane that shows two texts compares builds once and keeps (the rows and marks of a
+/// large diff are not made again on every frame).
+pub(crate) fn side_by_side_of(left: &str, right: &str) -> SideBySide {
+    let masks = DiffMasks::default();
+    let diff = compute_text_diff_masked(left, right, false, &masks);
+    let rows = build_side_by_side_rows(&diff.lines);
+    let marks = row_marks(DiffMode::Lines, &rows, false, &masks);
+    (Rc::from(rows), Rc::from(marks))
+}
+
 /// Text modes: one row per line pair, A left and B right, in one scroll so both sides move
-/// together.
-fn line_rows(rows: &[SideBySideRow], marks: &[(LineMark, LineMark)], cx: &Cx) -> El<App> {
+/// together. Its keys are `<key>-diff`, `<key>-diff-scroll` and `<key>-row-<n>`: Comparer's
+/// is `comparer`, and Workflows' expected and actual use it too.
+pub(crate) fn line_rows(
+    rows: &[SideBySideRow],
+    marks: &[(LineMark, LineMark)],
+    cx: &Cx,
+    key: &str,
+) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let (rem_tint, rem_word) = tints(t, true);
     let (add_tint, add_word) = tints(t, false);
 
     let mut list = col()
-        .key("comparer-diff")
+        .key(format!("{key}-diff"))
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .fade_scroll_y(cx, "comparer-diff-scroll", ui::Surface::Well)
+        .fade_scroll_y(cx, &format!("{key}-diff-scroll"), ui::Surface::Well)
         .pad_xy(0.0, space::SM);
 
     let shown = rows.len().min(MAX_RENDERED_DIFF_LINES);
@@ -1764,7 +1784,7 @@ fn line_rows(rows: &[SideBySideRow], marks: &[(LineMark, LineMark)], cx: &Cx) ->
         };
         list = list.child(
             row()
-                .key(format!("comparer-row-{idx}"))
+                .key(format!("{key}-row-{idx}"))
                 .w_full()
                 .shrink(0.0)
                 .child(side_cell(

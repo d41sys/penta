@@ -1,0 +1,141 @@
+# Tools over the workspace tests/scripts.rs seeds: the registry's tools in a list (search, one
+# filter for category and what is installed), the chosen tool's guide beside its run form, and
+# the command the form makes, which Copy puts on the clipboard. Nothing here depends on which
+# of the tools are installed on the machine.
+size 1280 800
+a11y on
+settle
+key k cmd
+tick 100
+settle
+type Tools
+tick 100
+key Enter
+tick 300
+settle
+expect shell-island-tools w > 300
+tick 500
+settle
+expect tools-plugin-row-httpx w > 100
+expect tools-plugin-row-ffuf w > 100
+expect tools-plugin-row-yara-x w > 100
+
+# The first tool is chosen: its guide and run form are there.
+expect tools-guide w > 100
+expect tools-run w > 100
+expect-a11y tools-plugin-row-httpx states contains selected
+expect tools-run-problem text = Fill in target url.
+expect-missing tools-install
+expect-a11y tools-run-terminal states contains disabled
+expect tools-cmd-preview:input value = ""
+
+# Typing in the search narrows the list.
+focus tools-plugin-search:input
+type ffuf
+tick 100
+settle
+expect tools-plugin-row-ffuf w > 100
+expect-missing tools-plugin-row-httpx
+expect-missing tools-plugin-row-yara-x
+# The chosen tool is gone from the list: no guide or form beside it.
+expect tools-guide-empty w > 100
+expect tools-run-empty w > 100
+key a cmd
+key Backspace
+tick 100
+settle
+expect tools-plugin-row-httpx w > 100
+
+# The category narrows it too, from the one Filter panel.
+press tools-plugin-filter
+tick 100
+settle
+press tools-category-dfir-purple
+tick 100
+settle
+expect tools-plugin-row-yara-x w > 100
+expect tools-plugin-row-capa w > 100
+expect-missing tools-plugin-row-ffuf
+press tools-category-all
+tick 100
+settle
+expect tools-plugin-row-ffuf w > 100
+key Escape
+tick 100
+settle
+
+# Choosing a tool shows its guide and its options as rows.
+press tools-plugin-row-ffuf
+tick 100
+settle
+expect-a11y tools-plugin-row-ffuf states contains selected
+expect tools-guide w > 100
+expect tools-install w > 50
+expect tools-opt-target_url-row w > 100
+expect tools-opt-wordlist-row w > 100
+expect tools-run-problem text = Fill in target url.
+
+# An option changes the command; each fills what is still missing.
+focus tools-opt-target_url:input
+type http://127.0.0.1:3000
+tick 100
+settle
+expect tools-run-problem text = Fill in wordlist.
+focus tools-opt-wordlist:input
+type words.txt
+tick 100
+settle
+expect-missing tools-run-problem
+expect tools-cmd-preview:input value = ffuf -u http://127.0.0.1:3000/FUZZ -w words.txt -mc 200,204,301,302,401,403 -json
+
+# A value with shell metacharacters is one quoted argument.
+focus tools-opt-wordlist:input
+key a cmd
+type my words; id
+tick 100
+settle
+expect tools-cmd-preview:input value = ffuf -u http://127.0.0.1:3000/FUZZ -w 'my words; id' -mc 200,204,301,302,401,403 -json
+
+# Copy puts exactly the previewed command on the clipboard.
+press tools-copy
+expect-clipboard ffuf -u http://127.0.0.1:3000/FUZZ -w 'my words; id' -mc 200,204,301,302,401,403 -json
+
+# Typing a command over the form's is what Run uses until an option changes.
+focus tools-cmd-preview:input
+key a cmd
+type ffuf -h
+tick 100
+settle
+press tools-copy
+expect-clipboard ffuf -h
+focus tools-opt-wordlist:input
+type x
+tick 100
+settle
+expect tools-cmd-preview:input value = ffuf -u http://127.0.0.1:3000/FUZZ -w 'my words; idx' -mc 200,204,301,302,401,403 -json
+
+# The arrows move the choice in the list; a letter goes to the search field.
+press tools-plugin-row-httpx
+key ArrowDown
+tick 100
+settle
+expect-a11y tools-plugin-row-ffuf states contains selected
+key n
+key u
+tick 100
+settle
+expect tools-plugin-search:input value = nu
+expect tools-plugin-row-nuclei w > 100
+expect-missing tools-plugin-row-httpx
+
+# The Authorization of a Remote MCP server is a masked field: the typed token is in no element.
+press tools-subtab:2
+tick 100
+settle
+expect tools-mcp-auth:input masked = true
+focus tools-mcp-auth:input
+type Bearer not-for-the-tree
+tick 100
+settle
+expect tools-mcp-auth:input length = 23
+expect tools-mcp-auth:input value = ""

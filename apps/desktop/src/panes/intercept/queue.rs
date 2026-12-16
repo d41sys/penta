@@ -13,7 +13,6 @@ use penta_proxy::{
 use weft::kit::{ContextMenu, Dropdown, MenuOption, Tone};
 use weft::{Act, ContextEvent, Cross, Cx, El, KeyEvent, Role, Side, TextAlign, col, el, list};
 
-use super::clock;
 use super::table::{W, cell, data, fit, head, note, row_of, words};
 use crate::App;
 use crate::http_text::{RawRequest, parse_request, parse_response, request_text, response_text};
@@ -767,7 +766,7 @@ fn http_cells(cx: &Cx, held: &Held) -> Cells {
     };
     let url = full_target(item);
     Cells {
-        time: clock(item.held_at_ms),
+        time: ui::clock(i64::try_from(item.held_at_ms).unwrap_or_default()),
         kind: "HTTP",
         direction: direction.to_string(),
         method: role::method(cx.theme(), &item.method).tooltip(item.method.clone()),
@@ -781,7 +780,7 @@ fn http_cells(cx: &Cx, held: &Held) -> Cells {
 fn ws_cells(cx: &Cx, ink: &grid::Ink, f: &HeldWsFrame) -> Cells {
     let direction = super::ws::direction_word(f.direction);
     Cells {
-        time: clock(u64::try_from(f.held_at_ms).unwrap_or_default()),
+        time: ui::clock(f.held_at_ms),
         kind: "WS",
         direction: direction.to_string(),
         method: data(ink, f.opcode.as_str(), cx.theme().colors.text_body),

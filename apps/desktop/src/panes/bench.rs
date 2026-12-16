@@ -3101,7 +3101,11 @@ fn plugins_table(app: &App, cx: &Cx) -> El<App> {
                         Some(grid::words(&ink, p.name.clone(), ink.body)),
                         Some(grid::mono(&ink, p.version.clone(), ink.body)),
                         Some(grid::figure(&ink, p.tier.to_string())),
-                        Some(ui::tag(cx, sentence(risk_label(p.risk)), risk_tone(p.risk))),
+                        Some(ui::tag(
+                            cx,
+                            ui::text::capitalize(risk_label(p.risk)),
+                            risk_tone(p.risk),
+                        )),
                         Some(ui::tag(cx, status.to_string(), tone)),
                     ],
                 )
@@ -3147,7 +3151,7 @@ fn workflow_table(app: &App, cx: &Cx) -> El<App> {
                         Some(grid::mono(&ink, node.id.clone(), ink.body)),
                         Some(ui::tag(
                             cx,
-                            sentence(risk_label(node.risk)),
+                            ui::text::capitalize(risk_label(node.risk)),
                             risk_tone(node.risk),
                         )),
                         Some(grid::mono(&ink, next, ink.body)),
@@ -3168,15 +3172,6 @@ fn workflow_table(app: &App, cx: &Cx) -> El<App> {
             wf.standards.join(", ")
         )),
     )
-}
-
-/// `word` with its first letter in capitals.
-fn sentence(word: &str) -> String {
-    let mut chars = word.chars();
-    chars
-        .next()
-        .map(|c| c.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
 }
 
 // ---- Unit Tests ---------------------------------------------------------------------------

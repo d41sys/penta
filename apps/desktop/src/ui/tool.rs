@@ -112,6 +112,17 @@ pub fn tone_ink(t: &Theme, tone: Tone) -> Color {
     }
 }
 
+/// The tone a stored severity reads in: critical and high danger, medium warning, low accent,
+/// anything else (info, unknown) neutral.
+pub fn severity_tone(severity: &str) -> Tone {
+    match severity.trim().to_ascii_lowercase().as_str() {
+        "critical" | "crit" | "high" => Tone::Danger,
+        "medium" | "med" => Tone::Warning,
+        "low" => Tone::Accent,
+        _ => Tone::Neutral,
+    }
+}
+
 /// A summary line: a few figures, each its label then its value in its tone's ink.
 pub fn summary<'a>(
     cx: &Cx,

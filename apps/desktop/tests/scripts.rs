@@ -71,7 +71,10 @@ scripts!(
     decoder,
     settings,
     target,
-    organizer
+    organizer,
+    workflows,
+    tools,
+    graph
 );
 
 #[test]
@@ -123,7 +126,20 @@ const TESTED_WITH_SETUP: &[&str] = &[
     "shell_tabs_b",
     "workspaces",
     "intruder",
+    "findings",
+    "workflows_a",
+    "workflows_b",
 ];
+
+/// The Regression bench keeps its runs in the workspace: `workflows_a` runs the suite with a
+/// budget it fails, then `workflows_b` opens the same workspace and finds the run, its cases and
+/// the failed case's diff.
+#[test]
+fn workflows_runs_persist() {
+    let folder = seed("workflows_persist");
+    run_over(&folder, "workflows_a");
+    run_over(&folder, "workflows_b");
+}
 
 /// The tab strip is saved: `shell_tabs_a` drags tabs about, then `shell_tabs_b` opens the same
 /// workspace again and finds the order, group and active tab it left.
@@ -371,5 +387,89 @@ fn scope() {
         std::fs::read_to_string(&layout.config_file).unwrap(),
         locked,
         "penta.yaml, and its passive-only lock, are untouched"
+    );
+}
+
+/// The exploitation queue over two seeded candidates with exchange #1 bound as evidence:
+/// `scripts/findings.weft` presses the real buttons; afterwards the store holds the lanes the
+/// script left: F-xss exploited, F-idor back with the candidates, and one passive alert promoted.
+#[test]
+fn findings() {
+    use penta_core::{FindingEvidenceRecord, FindingLane, FindingRecord, PassiveAlertRecord};
+
+    let folder = seed_history("findings");
+    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    for (id, title, severity, at) in [
+        ("F-xss", "Stored XSS in reviews", "high", T0),
+        ("F-idor", "IDOR on invoices", "medium", T0 + 1),
+    ] {
+        store
+            .upsert_finding(&FindingRecord {
+                id: id.into(),
+                title: title.into(),
+                severity: severity.into(),
+                vuln_class: "CWE-79".into(),
+                status: "candidate".into(),
+                asset_id: None,
+                traffic_id: Some(1),
+                summary: "Seeded for the queue script.".into(),
+                poc_script: None,
+                created_at_ms: at,
+            })
+            .unwrap();
+        store
+            .bind_finding_evidence(&FindingEvidenceRecord {
+                id: 0,
+                finding_id: id.into(),
+                traffic_id: 1,
+                poe_level: "L1".into(),
+                note: "Seeded".into(),
+                created_at_ms: at,
+            })
+            .unwrap();
+    }
+    for (title, severity) in [
+        ("Missing X-Content-Type-Options", "low"),
+        ("Permissive CORS policy", "medium"),
+    ] {
+        store
+            .record_passive_alert(&PassiveAlertRecord {
+                id: 0,
+                traffic_id: Some(1),
+                rule_id: "header.missing".into(),
+                severity: severity.into(),
+                title: title.into(),
+                host: "shop.example".into(),
+                path: "/".into(),
+                evidence: "Seeded for the queue script.".into(),
+                promoted_finding_id: None,
+                created_at_ms: T0,
+            })
+            .unwrap();
+    }
+    drop(store);
+    run_over(&folder, "findings");
+
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let lane = |id: &str| {
+        store
+            .list_finding_lifecycles()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.finding_id == id)
+            .unwrap()
+            .lane
+    };
+    assert_eq!(lane("F-xss"), FindingLane::Exploited);
+    assert_eq!(lane("F-idor"), FindingLane::Candidate);
+    let alerts = store.list_passive_alerts(10).unwrap();
+    let promoted = alerts
+        .iter()
+        .filter(|a| a.promoted_finding_id.is_some())
+        .count();
+    assert_eq!(
+        promoted, 1,
+        "Promote turned one alert into a finding: {alerts:?}"
     );
 }

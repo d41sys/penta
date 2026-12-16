@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use weft::motion::Motion;
-use weft::{Act, Adjust, Cursor, Cx, DragPhase, El, KeyEvent, Role, col, el, row};
+use weft::{Act, Adjust, Cursor, Cx, DragPhase, Edges, El, KeyEvent, Role, col, el, row};
 
 use super::Size;
 use super::tokens::{Parts, Tokens, color};
@@ -349,7 +349,20 @@ impl Split {
                     s.w(a).grow(0.0)
                 }
             };
-            (fixed(first), second.grow(1.0))
+            let second = second.grow(1.0);
+            // The detail beside a list is a panel with its top-left corner rounded; its first
+            // row of pixels is the outline's top line, drawn under it (see `outline`).
+            let second = if stacked {
+                second
+            } else {
+                second
+                    .radius_corners([Tokens::of(t).radius.panel, 0.0, 0.0, 0.0])
+                    .pad_edges(Edges {
+                        top: RULE,
+                        ..Edges::default()
+                    })
+            };
+            (fixed(first), second)
         } else {
             (first, second)
         };
@@ -402,7 +415,9 @@ impl Split {
         // Lines: the bar is the hairline itself; Surfaces: the gap between two surfaces.
         let thick = gutter();
         let bar = if stacked { bar.h(thick) } else { bar.w(thick) };
-        let bar = if lines {
+        // Side by side in Lines, the outline below draws the line; stacked, the bar is it.
+        let corner = lines && !stacked;
+        let bar = if lines && !corner {
             bar.fill(color::hairline(t))
         } else {
             bar
@@ -504,13 +519,31 @@ impl Split {
             .on_adjust_with(adjust)
             .child(grip);
 
-        if stacked { col() } else { row() }
-            .key(self.key)
+        // The panel's outline: the divider turns the corner and runs along the panel's top
+        // edge. Its right and bottom edges lie outside the split and are clipped. It is under
+        // its siblings (the pointer finds the panel's content first and the outline last), and
+        // the panel leaves its top row free for the line to show.
+        let outline = corner.then(|| {
+            el().key(format!("{}:corner", self.key))
+                .absolute()
+                .a11y_hidden(true)
+                .z_index(-1)
+                .left(a)
+                .top(0.0)
+                .right(-2.0)
+                .bottom(-2.0)
+                .border(RULE, color::hairline(t))
+                .radius_corners([Tokens::of(t).radius.panel, 0.0, 0.0, 0.0])
+        });
+        let root = if stacked { col() } else { row() };
+        let root = if corner { root.clip() } else { root };
+        root.key(self.key)
             .w_full()
             .h_full()
             .child(first)
             .child(bar)
             .child(second)
+            .children(outline)
             .children(grab)
     }
 }

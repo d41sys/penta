@@ -1,0 +1,90 @@
+# Workflows & Suites: the Regression bench runs the suite, keeps each run, shows the failed
+# case's expected beside its actual, and runs only the failed cases again.
+size 1280 800
+a11y on
+settle
+
+key k cmd
+tick 100
+settle
+type Workflows
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-workflows w > 300
+
+press workflows-tabs:2
+tick 100
+settle
+expect workflows-bench-history-empty w > 100
+expect workflows-bench-detail-empty w > 100
+expect workflows-bench-rerun disabled = true
+expect workflows-bench-stop disabled = true
+
+# A run of the whole suite adds a history row and its six cases, all passing.
+press workflows-bench-run
+tick 100
+settle
+expect-missing workflows-bench-running
+expect workflows-bench-run-1 w > 100
+expect workflows-bench-case-BENCH-01 w > 100
+expect workflows-bench-case-BENCH-02 w > 100
+expect workflows-bench-case-BENCH-03 w > 100
+expect workflows-bench-case-BENCH-04 w > 100
+expect workflows-bench-case-BENCH-05 w > 100
+expect workflows-bench-case-BENCH-06 w > 100
+expect workflows-bench-rerun disabled = true
+expect workflows-bench-sum-f1 text = 1.000
+expect workflows-bench-sum-budget text = Yes
+expect workflows-bench-sum-det text = Yes
+
+# A one-byte context cap fails the distiller case: the new run is chosen with that case open,
+# and its diff shows the context line over its cap.
+press workflows-bench-budgets
+tick 100
+settle
+focus workflows-bench-budget-context:input
+key a cmd
+type 1
+tick 100
+settle
+press workflows-bench-budgets-dialog-primary
+tick 100
+settle
+press workflows-bench-run
+tick 100
+settle
+expect workflows-bench-run-2 w > 100
+expect workflows-bench-case-BENCH-04 w > 100
+expect workflows-bench-rerun disabled = false
+expect workflows-bench-sum-budget text = No
+expect workflows-bench-sum-f1 text = 1.000
+expect workflows-bench-differs text contains It missed: result, context.
+expect workflows-bench-notes text contains Context
+expect workflows-bench-notes text contains of 1 B
+expect workflows-bench-row-3 w > 100
+
+# Choosing a passing case of the same run shows its sides alike.
+press workflows-bench-case-BENCH-01
+tick 100
+settle
+expect workflows-bench-differs text contains held to everything
+
+# Running the failed case again runs it alone and adds a third run.
+press workflows-bench-case-BENCH-04
+tick 100
+settle
+press workflows-bench-rerun
+tick 100
+settle
+expect workflows-bench-run-3 w > 100
+expect workflows-bench-case-BENCH-04 w > 100
+expect-missing workflows-bench-case-BENCH-01
+expect-missing workflows-bench-case-BENCH-06
+
+# The first run is still in the history, with its six cases.
+press workflows-bench-run-1
+tick 100
+settle
+expect workflows-bench-case-BENCH-06 w > 100

@@ -4101,12 +4101,14 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "keyring",
+ "libc",
  "penta-core",
  "penta-policy",
  "rand 0.9.5",
  "rcgen",
  "regex",
  "reqwest",
+ "scrypt",
  "serde",
  "serde_json",
  "subtle",
@@ -4192,9 +4194,11 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tokio",
+ "url",
  "vt100",
  "weft",
  "weft-text",
+ "zeroize",
 ]
 
 [[package]]

@@ -548,6 +548,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
         .h_full()
         .fill(t.colors.page)
         .children(toasts)
+        .children(panes::protect::vault_clock(app))
         .child(top)
         .child(stage)
         .children(footer)

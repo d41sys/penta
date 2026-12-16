@@ -21,8 +21,8 @@ use penta_proxy::active::AuditRequest;
 
 use model::{
     DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSpec,
-    ScanTaskSummary, ScanUiEvent, SelectedFinding, TaskFilter, filter_tasks, format_time_ms,
-    issue_total, progress_fraction, upsert_task,
+    ScanTaskSummary, ScanUiEvent, SelectedFinding, TaskFilter, filter_tasks, issue_total,
+    progress_fraction, upsert_task,
 };
 use wizard::WizardState;
 
@@ -498,7 +498,7 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
                 grid::words(&ink, task.kind.short_label(), ink.body),
                 grid::words(&ink, status_text(task), state_color),
                 grid::figure(&ink, issue_total(task).to_string()),
-                grid::figure(&ink, format_time_ms(task.created_at_ms)),
+                grid::figure(&ink, ui::clock(task.created_at_ms)),
             ];
             table
                 .row(s.selected_id == Some(id), cells.into_iter().map(Some))

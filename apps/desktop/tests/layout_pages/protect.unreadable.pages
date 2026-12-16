@@ -1,5 +1,9 @@
+== vault-unreadable
+tick 300
+settle
+expect protect-vault-retry role = button
 == incidents-unreadable
-press protect-tabs:4
+press protect-tabs:5
 tick 100
 settle
 expect protect-blue-reload role = button
@@ -7,8 +11,8 @@ expect protect-blue-reload role = button
 press protect-blue-discard
 tick 100
 settle
-expect protect-blue-discard-confirm role = button
+expect protect-blue-discard-primary role = button
 == incidents-kept
-press protect-blue-discard-cancel
+press protect-blue-discard-dismiss
 tick 100
 settle

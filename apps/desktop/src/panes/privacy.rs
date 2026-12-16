@@ -1142,14 +1142,6 @@ fn dsar_verdict_tone(verdict: DsarVerdict) -> Tone {
     }
 }
 
-/// A lowercase word the product stores (`"source artifact"`), as a sentence-case label.
-fn sentence_case(word: &str) -> String {
-    let mut chars = word.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
-
 fn control_status_label(status: &str) -> &str {
     match status {
         "evidenced" => "Evidenced",
@@ -1512,7 +1504,11 @@ fn findings_table(t: &Theme, r: &PrivacyLineageReport, sel: usize, rw: f32) -> E
                         lineage_severity_label(f.severity),
                         tone_ink(t, lineage_severity_tone(f.severity)),
                     ),
-                    grid::words(&ink, sentence_case(&f.surface.replace('_', " ")), ink.body),
+                    grid::words(
+                        &ink,
+                        ui::text::capitalize(&f.surface.replace('_', " ")),
+                        ink.body,
+                    ),
                     grid::words(&ink, f.title.as_str(), ink.body),
                     grid::mono(&ink, f.location.as_str(), ink.body),
                 ],

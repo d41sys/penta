@@ -45,7 +45,7 @@ pub use manifest::{
     ActionOutputFile, ActionParam, EnvSource, EnvVar, GitSource, HostCwd, HostRuntime,
     IngestTarget, LicenseClass, ManifestError, OutputFormat, ParamKind, PluginAction,
     PluginManifest, PluginRuntime, RequiredTool, Requirement, SkillRuntime, asset_kind_for,
-    classify_license,
+    classify_license, git_host_is_private, is_valid_plugin_id,
 };
 pub use mcp::{
     JsonRpcRequest, JsonRpcResponse, McpError, McpStdioClient, ReEdit, ReProjectError, ReSession,

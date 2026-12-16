@@ -1630,14 +1630,6 @@ fn forensic_severity_label(sev: ForensicSeverity) -> &'static str {
     }
 }
 
-/// A lowercase word the product stores (`"advanced"`), as a sentence-case label (`"Advanced"`).
-fn sentence_case(word: &str) -> String {
-    let mut chars = word.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
-
 // ---- Main View ----------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
@@ -2990,7 +2982,7 @@ fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                     [
                         (
                             "Difficulty",
-                            sentence_case(scenario.difficulty.as_str()),
+                            ui::text::capitalize(scenario.difficulty.as_str()),
                             Tone::Neutral,
                         ),
                         ("Inject", format!("{done} of {total}"), Tone::Neutral),

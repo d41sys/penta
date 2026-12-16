@@ -1,3 +1,68 @@
+== vault-missing
+tick 300
+settle
+expect protect-vault-create role = button
+== vault-create-form
+focus protect-vault-passphrase:input
+type correct horse battery
+focus protect-vault-repeat:input
+type correct horse battery
+tick 100
+settle
+== vault-empty
+press protect-vault-create
+tick 400
+settle
+expect protect-vault-lock role = button
+expect protect-vault-empty w > 0
+== vault-add-dialog
+press protect-vault-add
+tick 200
+settle
+expect protect-vault-add-primary role = button
+== vault-secret-added
+focus protect-vault-add-folder:input
+type api
+focus protect-vault-add-name:input
+type token
+focus protect-vault-add-value:input
+type s3cr3t-value-123
+press protect-vault-add-primary
+tick 400
+settle
+expect protect-vault-row-engagement/api/token w > 0
+== vault-policy
+focus protect-vault-policy-hosts:input
+type api.example.com
+focus protect-vault-policy-methods:input
+type GET, POST
+tick 100
+settle
+expect protect-vault-policy-save role = button
+== vault-revealed
+press protect-vault-reveal-engagement/api/token
+tick 100
+settle
+expect protect-vault-copy-engagement/api/token role = button
+== vault-delete-confirm
+press protect-vault-delete-engagement/api/token
+tick 200
+settle
+expect protect-vault-delete-primary role = button
+== vault-delete-kept
+press protect-vault-delete-dismiss
+tick 200
+settle
+expect protect-vault-row-engagement/api/token w > 0
+== vault-locked
+press protect-vault-lock
+tick 300
+settle
+expect protect-vault-unlock role = button
+== scanner-open
+press protect-tabs:1
+tick 200
+settle
 == secrets-scanned
 press protect-scan-btn
 tick 200
@@ -18,7 +83,7 @@ press protect-scan-btn
 tick 200
 settle
 == honeytokens-empty
-press protect-tabs:1
+press protect-tabs:2
 tick 300
 settle
 == honeytokens-minted
@@ -31,7 +96,7 @@ tick 100
 settle
 == remediation
 key Escape
-press protect-tabs:2
+press protect-tabs:3
 tick 100
 settle
 == remediation-sqli
@@ -39,7 +104,7 @@ press protect-rem-item-sqli
 tick 100
 settle
 == posture
-press protect-tabs:3
+press protect-tabs:4
 tick 100
 settle
 == posture-na
@@ -54,7 +119,7 @@ settle
 expect protect-posture-empty w > 0
 == blue-empty
 press protect-posture-all
-press protect-tabs:4
+press protect-tabs:5
 tick 300
 settle
 == blue-new-form
@@ -79,7 +144,7 @@ press protect-blue-tl-add
 tick 300
 settle
 == re-empty
-press protect-tabs:5
+press protect-tabs:6
 tick 300
 settle
 == re-sample

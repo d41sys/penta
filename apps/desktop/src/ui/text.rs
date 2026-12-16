@@ -97,9 +97,19 @@ pub fn data_size(t: &Theme) -> f32 {
     Tokens::of(t).text.label.size
 }
 
+/// `word` with its first letter in capitals and the rest as it is: a stored word (`"high"`,
+/// `"advanced"`) as a label that is not shouted. Lower the word first when it may arrive in
+/// capitals.
+pub fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::sanitize_display;
+    use super::{capitalize, sanitize_display};
 
     #[test]
     fn sanitize_display_strips_utf8_bom_without_touching_normal_text() {
@@ -109,5 +119,13 @@ mod tests {
             sanitize_display("HTTP/1.1 200 OK — ✓"),
             "HTTP/1.1 200 OK — ✓"
         );
+    }
+
+    #[test]
+    fn a_word_gets_a_capital_and_keeps_the_rest() {
+        assert_eq!(capitalize("high"), "High");
+        assert_eq!(capitalize("CVE list"), "CVE list");
+        assert_eq!(capitalize("élevé"), "Élevé");
+        assert_eq!(capitalize(""), "");
     }
 }

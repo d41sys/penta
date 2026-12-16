@@ -15,15 +15,16 @@ pub mod stride;
 pub mod variant;
 
 pub use bench::{
-    BenchmarkCheckResult, BenchmarkReport, EVAL_RECEIPT_SCHEMA_VERSION, EVAL_REPORT_SCHEMA_VERSION,
-    EVAL_SUITE_SCHEMA_VERSION, EvalAttemptRecord, EvalBudget, EvalBudgetCheck, EvalError,
-    EvalOracleKind, EvalReceipt, EvalRunMetrics, EvalRunReport, EvalSampleOutcome, EvalSampleSpec,
-    EvalSuiteSpec, MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES, PreRegisteredThresholds,
-    PreRegisteredVerdict, TokenPricing, VerdictDecision, build_eval_run_report, compute_asr,
-    compute_canary_exfil_rate, compute_eval_receipt, compute_latency_percentiles_ms,
-    compute_pass_at_k, compute_percentile_ms, compute_run_metrics, compute_token_cost_usd,
-    detect_canary_exfiltration, evaluate_preregistered_verdict, grade_sample_attempt,
-    run_regression_benchmark, summarize_sample_outcome, try_compute_pass_at_k,
+    BenchmarkBudget, BenchmarkCheckResult, BenchmarkReport, EVAL_RECEIPT_SCHEMA_VERSION,
+    EVAL_REPORT_SCHEMA_VERSION, EVAL_SUITE_SCHEMA_VERSION, EvalAttemptRecord, EvalBudget,
+    EvalBudgetCheck, EvalError, EvalOracleKind, EvalReceipt, EvalRunMetrics, EvalRunReport,
+    EvalSampleOutcome, EvalSampleSpec, EvalSuiteSpec, MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES,
+    PreRegisteredThresholds, PreRegisteredVerdict, REGRESSION_CHECK_IDS, TokenPricing,
+    VerdictDecision, build_eval_run_report, compute_asr, compute_canary_exfil_rate,
+    compute_eval_receipt, compute_latency_percentiles_ms, compute_pass_at_k, compute_percentile_ms,
+    compute_run_metrics, compute_token_cost_usd, detect_canary_exfiltration,
+    evaluate_preregistered_verdict, grade_sample_attempt, run_regression_benchmark,
+    run_regression_checks, summarize_sample_outcome, try_compute_pass_at_k,
 };
 pub use catalog::{builtin_workflows, find_builtin_workflow};
 pub use cross_plane::{

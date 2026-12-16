@@ -1,0 +1,1074 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use crate::panes::Pane;
+use std::time::{Duration, Instant, SystemTime};
+
+use penta_protect::SecretVault;
+use weft::Runtime;
+
+const VALUE: &str = "sk-live-Zq81-hidden-value-4417";
+const PASS: &str = "correct horse battery staple";
+
+fn window() -> (tempfile::TempDir, Runtime<App>) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+        .unwrap();
+    let rt = open(&dir);
+    (temp, rt)
+}
+
+fn open(dir: &std::path::Path) -> Runtime<App> {
+    let mut rt = Runtime::new(
+        App::new(dir, true),
+        crate::view,
+        (1280.0, 800.0),
+        1.0,
+        false,
+    );
+    crate::setup(&mut rt, true);
+    // Cheap guesses keep the suite fast; `the_default_cost_opens_what_it_made` uses the real one.
+    rt.update(|app, _| app.protect.vault.kdf_cost = KdfCost::new(10, 8, 1).unwrap());
+    rt.update(|app, act| app.open_pane(act, Pane::Protect));
+    until(&mut rt, "the vault check", |a| {
+        a.protect.vault.phase != Phase::Checking && !a.protect.vault.busy
+    });
+    rt
+}
+
+fn until(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rt.run_proxied();
+        if done(rt.state()) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits for the step the vault is running.
+fn settle(rt: &mut Runtime<App>) {
+    until(rt, "the vault step", |a| !a.protect.vault.busy);
+}
+
+fn scene(rt: &mut Runtime<App>) -> String {
+    rt.run_proxied();
+    rt.tree().to_string()
+}
+
+fn create_vault(rt: &mut Runtime<App>) {
+    rt.update(|app, _| {
+        app.protect.vault.passphrase = Zeroizing::new(PASS.into());
+        app.protect.vault.repeat = Zeroizing::new(PASS.into());
+        create(app);
+    });
+    settle(rt);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unlocked);
+}
+
+fn unlock_vault(rt: &mut Runtime<App>, passphrase: &str) {
+    rt.update(|app, _| {
+        app.protect.vault.passphrase = Zeroizing::new(passphrase.into());
+        unlock(app);
+    });
+    settle(rt);
+}
+
+fn add(rt: &mut Runtime<App>, name: &str, value: &str) {
+    rt.update(|app, _| {
+        app.protect.vault.add = AddDraft {
+            env: "staging".into(),
+            folder: "api".into(),
+            name: name.into(),
+            value: Zeroizing::new(value.into()),
+        };
+        app.protect.vault.dialog = Some(Dialog::Add);
+        add_secret(app);
+    });
+    settle(rt);
+    assert_eq!(rt.state().protect.vault.error, None);
+}
+
+fn key_of(rt: &Runtime<App>, name: &str) -> String {
+    rt.state()
+        .protect
+        .vault
+        .secrets
+        .iter()
+        .find(|r| r.name == format!("api/{name}"))
+        .map(|r| r.key.clone())
+        .unwrap()
+}
+
+fn tick(rt: &mut Runtime<App>, seconds: f32) {
+    rt.update(|app, _| {
+        app.protect.vault.tick(seconds, true, SystemTime::now());
+    });
+}
+
+#[test]
+fn a_new_workspace_has_no_vault_and_a_passphrase_needs_twelve_characters() {
+    let (_t, mut rt) = window();
+    assert_eq!(rt.state().protect.vault.phase, Phase::Missing);
+    let before = scene(&mut rt);
+    assert!(before.contains("protect-vault-create"));
+    assert!(!before.contains("\"protect-vault-lock\""));
+    assert!(before.contains("At least 12 characters"));
+    assert!(
+        !before.contains("nothing else can open"),
+        "the header must not promise more than a passphrase gives"
+    );
+    assert!(before.contains("try guesses"));
+
+    for (pass, repeat) in [("elevenchars", "elevenchars"), (PASS, "something else")] {
+        rt.update(|app, _| {
+            app.protect.vault.passphrase = Zeroizing::new(pass.into());
+            app.protect.vault.repeat = Zeroizing::new(repeat.into());
+            create(app);
+        });
+        assert_eq!(rt.state().protect.vault.phase, Phase::Missing);
+        assert!(rt.state().protect.vault.error.is_some());
+        assert!(
+            !rt.state().protect.vault.busy,
+            "a refused form starts no step"
+        );
+    }
+    create_vault(&mut rt);
+    let after = scene(&mut rt);
+    assert!(after.contains("\"protect-vault-lock\""));
+    assert!(!after.contains("protect-vault-create"));
+}
+
+#[test]
+fn creating_runs_off_the_ui_thread_and_shows_a_busy_state() {
+    let (_t, mut rt) = window();
+    rt.update(|app, _| app.protect.vault.busy = true);
+    let busy = scene(&mut rt);
+    assert!(
+        busy.contains("Working"),
+        "the header says a step is running"
+    );
+    rt.update(|app, _| app.protect.vault.busy = false);
+    rt.update(|app, _| {
+        app.protect.vault.passphrase = Zeroizing::new(PASS.into());
+        app.protect.vault.repeat = Zeroizing::new(PASS.into());
+        create(app);
+        // The step is queued, not done: the UI thread came back with the vault still missing.
+        assert!(app.protect.vault.busy);
+        assert_eq!(app.protect.vault.phase, Phase::Missing);
+        // A second press while it runs starts nothing.
+        create(app);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unlocked);
+}
+
+#[test]
+fn locking_and_unlocking_changes_the_header_and_hides_every_value() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    let key = key_of(&rt, "token");
+    rt.update(|app, _| reveal(app, &key));
+    assert!(scene(&mut rt).contains(VALUE));
+
+    assert!(rt.press_key("protect-vault-lock"));
+    let locked = scene(&mut rt);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Locked);
+    assert!(locked.contains("protect-vault-unlock"));
+    assert!(!locked.contains("\"protect-vault-lock\""));
+    assert!(!locked.contains(VALUE));
+    assert!(!locked.contains("protect-vault-row-"));
+    assert!(rt.state().protect.vault.shown.is_none());
+    assert!(rt.state().protect.vault.secrets.is_empty());
+
+    unlock_vault(&mut rt, "not the passphrase at all");
+    assert_eq!(rt.state().protect.vault.phase, Phase::Locked);
+    assert!(rt.state().protect.vault.error.is_some());
+
+    unlock_vault(&mut rt, PASS);
+    let open = scene(&mut rt);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unlocked);
+    assert!(open.contains("\"protect-vault-lock\""));
+    assert!(open.contains("protect-vault-row-"));
+    assert!(!open.contains(VALUE), "unlocking must not show values");
+}
+
+#[test]
+fn unlocking_never_makes_a_new_key() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    let dir = rt.state().host.as_ref().unwrap().workspace_dir.clone();
+    rt.update(|app, _| lock(app));
+    std::fs::remove_file(dir.join(".penta-vault.key.enc")).unwrap();
+    unlock_vault(&mut rt, "a passphrase that never made a key");
+    assert!(
+        !dir.join(".penta-vault.key.enc").exists(),
+        "unlock wrote a key file"
+    );
+    assert_eq!(rt.state().protect.vault.phase, Phase::Locked);
+    assert!(rt.state().protect.vault.error.is_some());
+}
+
+#[test]
+fn what_is_typed_is_never_in_the_scene_or_the_toasts() {
+    let (_t, mut rt) = window();
+    let typed = "typed-passphrase-unique-2291";
+    rt.update(|app, _| {
+        app.protect.vault.passphrase = Zeroizing::new(typed.into());
+        app.protect.vault.repeat = Zeroizing::new(typed.into());
+    });
+    assert!(
+        !scene(&mut rt).contains(typed),
+        "the Create form shows the passphrase"
+    );
+    create_vault(&mut rt);
+
+    let dialog_value = "dialog-secret-value-5530";
+    rt.update(|app, _| {
+        app.protect.vault.dialog = Some(Dialog::Add);
+        app.protect.vault.add.value = Zeroizing::new(dialog_value.into());
+        app.protect.vault.add.name = "t".into();
+    });
+    assert!(scene(&mut rt).contains("protect-vault-add-value"));
+    assert!(
+        !scene(&mut rt).contains(dialog_value),
+        "the Add form shows the value"
+    );
+
+    rt.update(|app, _| {
+        app.protect.vault.dialog = None;
+        lock(app);
+        app.protect.vault.passphrase = Zeroizing::new(typed.into());
+    });
+    assert!(
+        !scene(&mut rt).contains(typed),
+        "the Unlock form shows the passphrase"
+    );
+    assert!(
+        rt.state().protect.vault.add.value.is_empty(),
+        "locking wipes the Add form"
+    );
+}
+
+#[test]
+fn a_hidden_value_is_nowhere_in_the_scene_or_the_toasts() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    let key = key_of(&rt, "token");
+    let hidden = scene(&mut rt);
+    assert!(hidden.contains("token"), "the row names the secret");
+    assert!(!hidden.contains(VALUE));
+    assert!(!hidden.contains("hidden-value"));
+    assert!(!hidden.contains(&VALUE[..8]));
+
+    rt.update(|app, act| copy(app, act, &key));
+    let copied = scene(&mut rt);
+    assert!(copied.contains("Copied the value of api/token"));
+    assert!(copied.contains("stays on the clipboard"));
+    assert!(!copied.contains(VALUE), "the toast must name, not show");
+
+    rt.update(|app, _| reveal(app, &key));
+    assert!(scene(&mut rt).contains(VALUE));
+    rt.update(|app, _| app.protect.vault.hide());
+    assert!(!scene(&mut rt).contains(VALUE));
+}
+
+#[test]
+fn a_shown_value_hides_when_its_time_runs_out() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    let key = key_of(&rt, "token");
+    rt.update(|app, _| reveal(app, &key));
+    tick(&mut rt, REVEAL_SECS - 1.0);
+    assert!(rt.state().protect.vault.is_shown(&key));
+    assert!(scene(&mut rt).contains(VALUE));
+    tick(&mut rt, 2.0);
+    assert!(!rt.state().protect.vault.is_shown(&key));
+    assert!(!scene(&mut rt).contains(VALUE));
+    // A later showing gets its own full time.
+    rt.update(|app, _| reveal(app, &key));
+    tick(&mut rt, REVEAL_SECS - 1.0);
+    assert!(rt.state().protect.vault.is_shown(&key));
+}
+
+#[test]
+fn a_shown_value_hides_when_the_tab_or_the_pane_is_left() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    let key = key_of(&rt, "token");
+
+    rt.update(|app, _| {
+        reveal(app, &key);
+        super::super::select_section(app, 1);
+    });
+    assert!(
+        rt.state().protect.vault.shown.is_none(),
+        "leaving the tab hides it"
+    );
+
+    // Off the screen the clock drops it whatever the time left.
+    rt.update(|app, _| {
+        super::super::select_section(app, 0);
+        reveal(app, &key);
+        assert!(app.protect.vault.tick(0.01, false, SystemTime::now()));
+    });
+    assert!(rt.state().protect.vault.shown.is_none());
+    assert!(!scene(&mut rt).contains(VALUE));
+}
+
+/// Advances the window by `seconds` of simulated time in steps of one second.
+fn pass(rt: &mut Runtime<App>, seconds: usize) {
+    for _ in 0..seconds {
+        rt.run_proxied();
+        rt.advance(1.0);
+        rt.finish_rows();
+        if rt.is_dirty() || rt.is_animating() {
+            rt.frame();
+        }
+    }
+}
+
+fn show_history(rt: &mut Runtime<App>) {
+    rt.update(|app, act| app.open_pane(act, Pane::History));
+    scene(rt);
+    assert!(!on_screen(rt.state()), "History is in front, not Protect");
+}
+
+#[test]
+fn a_shown_value_is_dropped_when_another_pane_comes_to_the_front() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    let key = key_of(&rt, "token");
+    rt.update(|app, _| reveal(app, &key));
+    scene(&mut rt);
+    show_history(&mut rt);
+    pass(&mut rt, 2);
+    assert!(
+        rt.state().protect.vault.shown.is_none(),
+        "the plaintext stayed in memory with another pane in front"
+    );
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unlocked);
+}
+
+#[test]
+fn an_idle_vault_locks_with_another_pane_in_front_and_holds_nothing() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    let key = key_of(&rt, "token");
+    rt.update(|app, _| {
+        reveal(app, &key);
+        app.protect.vault.idle_lock = IdleLock::Min5;
+    });
+    scene(&mut rt);
+    show_history(&mut rt);
+    pass(&mut rt, 290);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unlocked);
+    pass(&mut rt, 20);
+    let v = &rt.state().protect.vault;
+    assert_eq!(v.phase, Phase::Locked);
+    assert!(v.open.is_none(), "the master key is still held");
+    assert!(v.shown.is_none() && v.secrets.is_empty());
+    assert!(v.passphrase.is_empty() && v.add.value.is_empty());
+    assert!(
+        super::super::vault_clock(rt.state()).is_none(),
+        "a locked vault has no clock"
+    );
+}
+
+#[test]
+fn an_idle_vault_locks_itself_after_the_time_chosen() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    assert_eq!(rt.state().protect.vault.idle_lock, IdleLock::Min15);
+    rt.update(|app, _| app.protect.vault.idle_lock = IdleLock::Min5);
+    tick(&mut rt, 299.0);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unlocked);
+    // Using the vault starts the time again.
+    let key = key_of(&rt, "token");
+    rt.update(|app, _| reveal(app, &key));
+    tick(&mut rt, 299.0);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unlocked);
+    tick(&mut rt, 2.0);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Locked);
+    assert!(rt.state().protect.vault.shown.is_none());
+    assert!(rt.state().protect.vault.secrets.is_empty());
+
+    unlock_vault(&mut rt, PASS);
+    rt.update(|app, _| app.protect.vault.idle_lock = IdleLock::Never);
+    tick(&mut rt, 100_000.0);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unlocked);
+}
+
+#[test]
+fn deleting_a_secret_asks_first_and_then_removes_it_for_good() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    add(&mut rt, "other", "another-value-123");
+    let key = key_of(&rt, "token");
+    rt.update(|app, _| reveal(app, &key));
+
+    assert!(rt.press_key(&format!("protect-vault-delete-{key}")));
+    let ask = scene(&mut rt);
+    assert!(ask.contains("protect-vault-delete-primary"));
+    assert!(ask.contains("Delete secret?"));
+    assert!(!ask.contains("another-value-123"));
+    assert_eq!(
+        rt.state().protect.vault.secrets.len(),
+        2,
+        "nothing goes before the answer"
+    );
+
+    assert!(rt.press_key("protect-vault-delete-dismiss"));
+    scene(&mut rt);
+    assert_eq!(rt.state().protect.vault.secrets.len(), 2);
+    assert!(rt.state().protect.vault.dialog.is_none());
+
+    assert!(rt.press_key(&format!("protect-vault-delete-{key}")));
+    scene(&mut rt);
+    assert!(rt.press_key("protect-vault-delete-primary"));
+    settle(&mut rt);
+    let after = scene(&mut rt);
+    let v = &rt.state().protect.vault;
+    assert_eq!(v.secrets.len(), 1);
+    assert!(v.secrets.iter().all(|r| r.name == "api/other"));
+    assert!(v.shown.is_none(), "a deleted secret's value is dropped");
+    assert!(!after.contains(VALUE));
+
+    // The row is gone from the store and from memory: a later save does not bring it back.
+    add(&mut rt, "third", "third-value-9");
+    assert_eq!(rt.state().protect.vault.secrets.len(), 2);
+    unlock_after_lock(&mut rt);
+    assert_eq!(rt.state().protect.vault.secrets.len(), 2);
+    assert!(
+        rt.state()
+            .protect
+            .vault
+            .secrets
+            .iter()
+            .all(|r| r.key != key)
+    );
+
+    let entries = rt.state().protect.vault.audit().snapshot();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.action == "vault_remove_secret" && e.resource == key)
+    );
+    assert!(rt.state().protect.vault.audit().verify_chain());
+    assert!(entries.iter().all(|e| !e.detail.contains(VALUE)));
+}
+
+fn unlock_after_lock(rt: &mut Runtime<App>) {
+    rt.update(|app, _| lock(app));
+    unlock_vault(rt, PASS);
+}
+
+#[test]
+fn showing_and_copying_are_audited_without_the_value() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    let key = key_of(&rt, "token");
+    rt.update(|app, act| {
+        reveal(app, &key);
+        copy(app, act, &key);
+    });
+    let entries = rt.state().protect.vault.audit().snapshot();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.action == "vault_reveal" && e.resource == key)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.action == "vault_copy" && e.resource == key)
+    );
+    assert!(entries.iter().all(|e| !format!("{e:?}").contains(VALUE)));
+    assert!(rt.state().protect.vault.audit().verify_chain());
+}
+
+#[test]
+fn a_failed_step_leaves_the_screen_as_it_was_stored() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    let before = rt.state().protect.vault.secrets.clone();
+    // A name the vault refuses: the step fails and nothing on the screen moves.
+    rt.update(|app, _| {
+        app.protect.vault.add = AddDraft {
+            env: "staging".into(),
+            folder: "api".into(),
+            name: "bad\nname".into(),
+            value: Zeroizing::new("whatever".into()),
+        };
+        app.protect.vault.dialog = Some(Dialog::Add);
+        add_secret(app);
+    });
+    settle(&mut rt);
+    let v = &rt.state().protect.vault;
+    assert!(v.error.is_some());
+    assert!(!v.busy);
+    assert_eq!(v.secrets, before);
+    assert!(
+        matches!(v.dialog, Some(Dialog::Add)),
+        "the form stays so it can be fixed"
+    );
+}
+
+#[test]
+fn a_policy_saved_for_a_secret_is_what_the_secret_then_holds() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    let key = key_of(&rt, "token");
+    assert_eq!(
+        rt.state().protect.vault.selected.as_deref(),
+        Some(key.as_str())
+    );
+    assert!(
+        rt.state().protect.vault.policy.hosts.is_empty(),
+        "a new secret allows nothing"
+    );
+    rt.update(|app, _| {
+        app.protect.vault.policy.hosts = Zeroizing::new("api.example.com".into());
+        app.protect.vault.policy.methods = Zeroizing::new("GET, POST".into());
+        app.protect.vault.policy.max_uses = Zeroizing::new("5".into());
+        save_policy(app);
+    });
+    settle(&mut rt);
+    let row = rt.state().protect.vault.chosen().unwrap().policy.clone();
+    assert_eq!(*row.hosts, "api.example.com");
+    assert_eq!(*row.max_uses, "5");
+    rt.update(|app, _| lock(app));
+    unlock_vault(&mut rt, PASS);
+    rt.update(|app, _| {
+        app.protect.vault.selected = Some(key.clone());
+        app.protect.vault.policy_for = None;
+        app.protect.vault.follow_selection();
+    });
+    assert_eq!(*rt.state().protect.vault.policy.hosts, "api.example.com");
+}
+
+#[test]
+fn secrets_with_no_key_the_app_can_open_read_as_unreadable_with_a_way_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+        .unwrap();
+    {
+        let app = App::new(&dir, true);
+        app.host
+            .as_ref()
+            .unwrap()
+            .store
+            .upsert_vault_secret_row(&penta_core::VaultSecretRow {
+                canonical_key: "engagement/api/token".into(),
+                env: "engagement".into(),
+                folder: "api".into(),
+                name: "token".into(),
+                sealed_record_json: "{}".into(),
+                updated_at_ms: 1,
+            })
+            .unwrap();
+    }
+    let mut rt = open(&dir);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unreadable);
+    let shown = scene(&mut rt);
+    assert!(shown.contains("protect-vault-retry"));
+    assert!(shown.contains("penta vault"));
+}
+
+fn key_file(rt: &Runtime<App>) -> std::path::PathBuf {
+    rt.state()
+        .host
+        .as_ref()
+        .unwrap()
+        .workspace_dir
+        .join(".penta-vault.key.enc")
+}
+
+fn recheck(rt: &mut Runtime<App>) {
+    rt.update(|app, _| check(app));
+    settle(rt);
+}
+
+#[test]
+fn a_key_file_that_cannot_be_used_says_what_is_wrong() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    rt.update(|app, _| lock(app));
+    let path = key_file(&rt);
+    let good = std::fs::read(&path).unwrap();
+
+    std::fs::write(&path, b"{ not json").unwrap();
+    recheck(&mut rt);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unreadable);
+    let malformed = rt.state().protect.vault.error.clone().unwrap();
+    assert!(malformed.contains("malformed"), "{malformed}");
+    assert!(scene(&mut rt).contains("malformed"));
+
+    std::fs::write(&path, vec![b' '; 1 << 20]).unwrap();
+    recheck(&mut rt);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unreadable);
+    let large = rt.state().protect.vault.error.clone().unwrap();
+    assert!(large.contains("too large"), "{large}");
+
+    std::fs::remove_file(&path).unwrap();
+    let target = path.with_file_name("elsewhere");
+    std::fs::write(&target, &good).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        recheck(&mut rt);
+        assert_eq!(rt.state().protect.vault.phase, Phase::Unreadable);
+        let linked = rt.state().protect.vault.error.clone().unwrap();
+        assert!(linked.contains("not usable"), "{linked}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    std::fs::write(&path, &good).unwrap();
+    recheck(&mut rt);
+    assert_eq!(
+        rt.state().protect.vault.phase,
+        Phase::Locked,
+        "the good file opens again"
+    );
+}
+
+#[test]
+fn a_tampered_key_file_is_not_called_a_wrong_passphrase_only() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    rt.update(|app, _| lock(app));
+    let path = key_file(&rt);
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let c = json["ciphertext_b64"].as_str().unwrap().to_string();
+    let flipped = if c.starts_with('A') { "B" } else { "A" };
+    json["ciphertext_b64"] = serde_json::Value::String(format!("{flipped}{}", &c[1..]));
+    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    unlock_vault(&mut rt, PASS);
+    let error = rt.state().protect.vault.error.clone().unwrap();
+    assert!(
+        error.contains("wrong passphrase or the file was tampered"),
+        "{error}"
+    );
+}
+
+#[test]
+fn creating_never_replaces_a_key_file_that_is_there() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    rt.update(|app, _| lock(app));
+    let before = std::fs::read(key_file(&rt)).unwrap();
+    // Force the Create form over a vault that exists, as a stale screen could.
+    rt.update(|app, _| {
+        app.protect.vault.phase = Phase::Missing;
+        app.protect.vault.passphrase = Zeroizing::new("another long passphrase here".into());
+        app.protect.vault.repeat = Zeroizing::new("another long passphrase here".into());
+        create(app);
+    });
+    settle(&mut rt);
+    assert_eq!(std::fs::read(key_file(&rt)).unwrap(), before);
+    assert!(rt.state().protect.vault.error.is_some());
+}
+
+#[test]
+fn re_adding_a_revoked_key_asks_before_it_restores() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    let key = key_of(&rt, "token");
+    rt.update(|app, _| {
+        let open = app.protect.vault.open.as_mut().unwrap();
+        open.vault.revoke_secret(&key).unwrap();
+        open.vault
+            .save_record(&key, &app.host.as_ref().unwrap().store)
+            .unwrap();
+        let rows = rows_of(&open.vault, &[]);
+        app.protect.vault.secrets = rows;
+    });
+    rt.update(|app, _| {
+        app.protect.vault.add = AddDraft {
+            env: "staging".into(),
+            folder: "api".into(),
+            name: "token".into(),
+            value: Zeroizing::new("replacement-value-8".into()),
+        };
+        app.protect.vault.dialog = Some(Dialog::Add);
+        add_secret(app);
+    });
+    assert!(matches!(
+        rt.state().protect.vault.dialog,
+        Some(Dialog::Restore(_))
+    ));
+    assert!(
+        !rt.state().protect.vault.busy,
+        "nothing was written by asking"
+    );
+    assert!(rt.state().protect.vault.chosen().is_some_and(|r| r.revoked));
+    assert!(scene(&mut rt).contains("was revoked"));
+    assert!(rt.press_key("protect-vault-restore-primary"));
+    settle(&mut rt);
+    let v = &rt.state().protect.vault;
+    assert!(v.dialog.is_none());
+    assert!(v.secrets.iter().all(|r| !r.revoked));
+}
+
+#[test]
+fn the_default_cost_opens_what_it_made() {
+    let (_t, mut rt) = window();
+    rt.update(|app, _| app.protect.vault.kdf_cost = KdfCost::DEFAULT);
+    create_vault(&mut rt);
+    rt.update(|app, _| lock(app));
+    unlock_vault(&mut rt, PASS);
+    assert_eq!(rt.state().protect.vault.phase, Phase::Unlocked);
+}
+
+fn second_handle(rt: &Runtime<App>) -> SecretVault {
+    let app = rt.state();
+    let key = app.protect.vault.open.as_ref().unwrap().key.clone();
+    SecretVault::load_from_store(key, &app.host.as_ref().unwrap().store).unwrap()
+}
+
+#[test]
+fn what_another_handle_revoked_stays_revoked_when_the_desktop_saves() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    add(&mut rt, "other", "other-value-77");
+    let token = key_of(&rt, "token");
+    let other = key_of(&rt, "other");
+    // `penta vault revoke` in the Terminal: a second handle on the same store.
+    let mut cli = second_handle(&rt);
+    cli.revoke_secret(&token).unwrap();
+    cli.save_record(&token, &rt.state().host.as_ref().unwrap().store)
+        .unwrap();
+
+    // The desktop's copy is stale. A policy saved for another secret must not undo it.
+    rt.update(|app, _| {
+        app.protect.vault.selected = Some(other.clone());
+        app.protect.vault.policy_for = None;
+        app.protect.vault.follow_selection();
+        app.protect.vault.policy.hosts = Zeroizing::new("api.example.com".into());
+        save_policy(app);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state().protect.vault.error, None);
+    let stored = second_handle(&rt);
+    assert!(
+        stored.get_record(&token).unwrap().revoked,
+        "the revoke was undone"
+    );
+    let row = rt
+        .state()
+        .protect
+        .vault
+        .secrets
+        .iter()
+        .find(|r| r.key == token)
+        .unwrap();
+    assert!(row.revoked, "the screen shows what is stored");
+
+    // Adding under the revoked name from the stale screen asks, rather than reviving.
+    rt.update(|app, _| {
+        app.protect.vault.add = AddDraft {
+            env: "staging".into(),
+            folder: "api".into(),
+            name: "token".into(),
+            value: Zeroizing::new("again-value-1".into()),
+        };
+        app.protect.vault.dialog = Some(Dialog::Add);
+        add_secret(app);
+    });
+    settle(&mut rt);
+    assert!(second_handle(&rt).get_record(&token).unwrap().revoked);
+}
+
+#[test]
+fn a_secret_deleted_elsewhere_does_not_come_back_with_a_save() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    add(&mut rt, "other", "other-value-77");
+    let token = key_of(&rt, "token");
+    let other = key_of(&rt, "other");
+    let store = rt.state().host.as_ref().unwrap().store.clone();
+    second_handle(&rt).remove_secret(&token, &store).unwrap();
+    rt.update(|app, _| {
+        app.protect.vault.selected = Some(other.clone());
+        app.protect.vault.follow_selection();
+        app.protect.vault.policy.hosts = Zeroizing::new("h.example.com".into());
+        save_policy(app);
+    });
+    settle(&mut rt);
+    assert!(second_handle(&rt).get_record(&token).is_none());
+    assert!(
+        rt.state()
+            .protect
+            .vault
+            .secrets
+            .iter()
+            .all(|r| r.key != token)
+    );
+}
+
+#[test]
+fn locking_while_a_step_runs_leaves_the_vault_locked_and_empty() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    rt.update(|app, _| {
+        app.protect.vault.add = AddDraft {
+            env: "staging".into(),
+            folder: "api".into(),
+            name: "late".into(),
+            value: Zeroizing::new("late-value-1".into()),
+        };
+        app.protect.vault.dialog = Some(Dialog::Add);
+        add_secret(app);
+        assert!(app.protect.vault.busy);
+        lock(app);
+    });
+    settle(&mut rt);
+    let v = &rt.state().protect.vault;
+    assert_eq!(v.phase, Phase::Locked);
+    assert!(v.open.is_none(), "the step put the vault back after Lock");
+    assert!(v.secrets.is_empty());
+}
+
+#[test]
+fn a_press_while_a_step_runs_says_so_and_a_check_leaves_the_step_alone() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    rt.update(|app, _| {
+        app.protect.vault.add = AddDraft {
+            env: "staging".into(),
+            folder: "api".into(),
+            name: "one".into(),
+            value: Zeroizing::new("one-value-1".into()),
+        };
+        add_secret(app);
+        assert!(app.protect.vault.busy);
+        let again = app.protect.vault.add.name.clone();
+        add_secret(app);
+        assert!(
+            app.protect
+                .vault
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("still running")),
+            "the second press was silent ({again})"
+        );
+        check(app);
+        assert!(app.protect.vault.busy, "check cleared the running step");
+        assert!(
+            app.protect.vault.open.is_some(),
+            "check dropped the open vault"
+        );
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state().protect.vault.secrets.len(), 1);
+}
+
+#[test]
+fn a_store_failure_is_called_a_store_failure() {
+    let text = io::describe(&penta_protect::ProtectVaultError::Store("disk full".into()));
+    assert!(
+        text.contains("workspace store") && text.contains("disk full"),
+        "{text}"
+    );
+    assert!(!text.contains("key"), "{text}");
+}
+
+#[test]
+fn a_failed_restore_says_why_inside_its_dialog() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    rt.update(|app, _| {
+        app.protect.vault.dialog = Some(Dialog::Restore("staging/api/token".into()));
+        app.protect.vault.error = Some("The workspace store refused the change: disk full".into());
+    });
+    assert!(scene(&mut rt).contains("disk full"));
+}
+
+#[test]
+fn the_idle_time_is_kept_per_workspace_and_a_bad_saved_value_is_the_default() {
+    let (_t, mut rt) = window();
+    let dir = rt.state().host.as_ref().unwrap().workspace_dir.clone();
+    assert_eq!(rt.state().protect.vault.idle_lock, IdleLock::Min15);
+    rt.update(|app, _| set_idle_lock(app, IdleLock::Min60));
+    drop(rt);
+    let rt = open(&dir);
+    assert_eq!(rt.state().protect.vault.idle_lock, IdleLock::Min60);
+    rt.state()
+        .host
+        .as_ref()
+        .unwrap()
+        .store
+        .set_kv(IDLE_KV, "forever and a day", 1)
+        .unwrap();
+    drop(rt);
+    let rt = open(&dir);
+    assert_eq!(rt.state().protect.vault.idle_lock, IdleLock::Min15);
+}
+
+fn typed(rt: &mut Runtime<App>, key: &str, text: &str) {
+    assert!(rt.focus(key), "no field {key}");
+    rt.type_text(text);
+    scene(rt);
+}
+
+#[test]
+fn typing_in_a_vault_form_is_use_and_a_lock_with_a_form_open_wipes_it_and_says_so() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    rt.update(|app, _| app.protect.vault.idle_lock = IdleLock::Min5);
+    rt.update(|app, _| {
+        app.protect.vault.tick(250.0, true, SystemTime::now());
+    });
+    assert!(rt.state().protect.vault.idle > 200.0);
+    typed(
+        &mut rt,
+        "protect-vault-policy-hosts:input",
+        "api.example.com",
+    );
+    assert_eq!(
+        rt.state().protect.vault.idle,
+        0.0,
+        "typing in a policy field is use"
+    );
+    assert_eq!(*rt.state().protect.vault.policy.hosts, "api.example.com");
+
+    // The lock fires with a form open: what is typed goes, and the screen says why.
+    rt.update(|app, _| {
+        app.protect.vault.dialog = Some(Dialog::Add);
+        app.protect.vault.add.value = Zeroizing::new(dialog_secret().into());
+        app.protect.vault.tick(301.0, true, SystemTime::now());
+    });
+    let v = &rt.state().protect.vault;
+    assert_eq!(v.phase, Phase::Locked);
+    assert!(v.add.value.is_empty() && v.policy.hosts.is_empty() && v.dialog.is_none());
+    let shown = scene(&mut rt);
+    assert!(shown.contains("locked after sitting unused"));
+    assert!(!shown.contains(dialog_secret()));
+}
+
+fn dialog_secret() -> &'static str {
+    "typed-into-a-form-3318"
+}
+
+#[test]
+fn a_sleep_counts_as_idle_time_and_the_vault_locks_on_wake() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    rt.update(|app, _| app.protect.vault.idle_lock = IdleLock::Min15);
+    // The weft clock covers one second (the machine slept; it counts time awake), the wall
+    // clock an hour.
+    let woke = SystemTime::now() + Duration::from_secs(3600);
+    rt.update(|app, _| {
+        assert!(app.protect.vault.tick(1.0, true, woke));
+    });
+    assert_eq!(rt.state().protect.vault.phase, Phase::Locked);
+}
+
+#[test]
+fn restoring_saves_the_record_under_the_key_the_vault_holds_it_by() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    let key = key_of(&rt, "token");
+    rt.update(|app, _| {
+        let open = app.protect.vault.open.as_mut().unwrap();
+        open.vault.revoke_secret(&key).unwrap();
+        open.vault
+            .save_record(&key, &app.host.as_ref().unwrap().store)
+            .unwrap();
+        // Spaces around the parts and a doubled slash: the dialog's key is not the vault's.
+        app.protect.vault.add = AddDraft {
+            env: " Staging ".into(),
+            folder: "api".into(),
+            name: "token".into(),
+            value: Zeroizing::new("restored-value-1".into()),
+        };
+        restore_secret(app, "Staging//api/token");
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state().protect.vault.error, None);
+    assert!(!second_handle(&rt).get_record(&key).unwrap().revoked);
+}
+
+#[test]
+fn a_row_that_fails_verification_is_listed_as_unreadable_and_only_deleting_is_offered() {
+    let (_t, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    add(&mut rt, "other", "other-value-77");
+    let token = key_of(&rt, "token");
+    let other = key_of(&rt, "other");
+    // Tamper with the stored row of `token`.
+    let store = rt.state().host.as_ref().unwrap().store.clone();
+    let mut row = store
+        .list_vault_secret_rows()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.canonical_key == token)
+        .unwrap();
+    row.sealed_record_json = "{ broken".into();
+    store.upsert_vault_secret_row(&row).unwrap();
+
+    // Another secret can still be edited; the bad row does not block it.
+    rt.update(|app, _| {
+        app.protect.vault.selected = Some(other.clone());
+        app.protect.vault.policy_for = None;
+        app.protect.vault.follow_selection();
+        app.protect.vault.policy.hosts = Zeroizing::new("ok.example.com".into());
+        save_policy(app);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state().protect.vault.error, None);
+    let bad = rt
+        .state()
+        .protect
+        .vault
+        .secrets
+        .iter()
+        .find(|r| r.key == token)
+        .unwrap();
+    assert!(bad.unreadable);
+    let shown = scene(&mut rt);
+    assert!(shown.contains("Cannot be read"));
+    assert!(shown.contains(&format!("protect-vault-delete-{token}")));
+    // Show and copy are disabled for it.
+    assert!(!rt.press_key(&format!("protect-vault-reveal-{token}")));
+    assert!(!rt.press_key(&format!("protect-vault-copy-{token}")));
+
+    rt.update(|app, _| delete_secret(app, &token));
+    settle(&mut rt);
+    assert_eq!(rt.state().protect.vault.error, None);
+    assert!(
+        rt.state()
+            .protect
+            .vault
+            .secrets
+            .iter()
+            .all(|r| r.key != token)
+    );
+    assert!(
+        store
+            .list_vault_secret_rows()
+            .unwrap()
+            .iter()
+            .all(|r| r.canonical_key != token)
+    );
+}

@@ -3,7 +3,7 @@
 //! selection). Every view of both sides is laid out once, off the UI thread, when the exchange
 //! is read (`DetailView::new`).
 
-use penta_core::store::TrafficQueryRow;
+use penta_core::{TrafficRecord, TrafficState};
 use weft::kit::ContextMenuModel;
 use weft::{Cx, El};
 
@@ -20,12 +20,24 @@ pub fn show(app: &mut App, log: Log, d: HistoryDetail) {
     h.detail = Some(d);
 }
 
+/// What only the grid's row knows of an exchange; an exchange read alone has none of it.
+#[derive(Default)]
+pub(crate) struct Timing<'a> {
+    pub duration_ms: Option<u64>,
+    pub response_length: Option<u64>,
+    pub remote_ip: &'a str,
+}
+
 /// The status line of one half of an exchange: the response's status and then its time,
 /// protocol, size and the address it came from; the request's host, protocol and body size
 /// (`request_body` bytes). A note takes the room left when the exchange has no status to show
-/// (pending, failed, dropped).
-pub(crate) fn status_of(row: &TrafficQueryRow, request_body: usize, which: Which) -> Status {
-    let r = &row.record;
+/// (pending, failed, dropped). The one status line every pane shows an exchange with.
+pub(crate) fn status_of(
+    r: &TrafficRecord,
+    request_body: usize,
+    timing: &Timing,
+    which: Which,
+) -> Status {
     let mut facts = Vec::new();
     match which {
         Which::Request => {
@@ -36,10 +48,10 @@ pub(crate) fn status_of(row: &TrafficQueryRow, request_body: usize, which: Which
             }
         }
         Which::Response => {
-            facts.push(format_duration(row.duration_ms));
+            facts.push(format_duration(timing.duration_ms));
             facts.push(r.http_version.clone());
-            facts.push(format_bytes(row.response_length));
-            facts.push(row.remote_ip.clone());
+            facts.push(format_bytes(timing.response_length));
+            facts.push(timing.remote_ip.to_string());
         }
     }
     facts.retain(|f| !f.is_empty());
@@ -51,9 +63,9 @@ pub(crate) fn status_of(row: &TrafficQueryRow, request_body: usize, which: Which
         };
     }
     let note = match r.state {
-        penta_core::TrafficState::Pending => Some("pending: waiting for the response".to_string()),
-        penta_core::TrafficState::Complete if r.status_code == 0 => Some("no response".to_string()),
-        penta_core::TrafficState::Complete => None,
+        TrafficState::Pending => Some("pending: waiting for the response".to_string()),
+        TrafficState::Complete if r.status_code == 0 => Some("no response".to_string()),
+        TrafficState::Complete => None,
         s if r.state_reason.is_empty() => Some(s.as_db_str().to_string()),
         s => Some(format!("{}: {}", s.as_db_str(), r.state_reason)),
     };
@@ -70,7 +82,12 @@ fn status(app: &App, log: Log, which: Which) -> Status {
         return Status::default();
     };
     let body = h.detail.as_ref().map_or(0, |d| d.detail.request_body.len());
-    status_of(row, body, which)
+    let timing = Timing {
+        duration_ms: row.duration_ms,
+        response_length: row.response_length,
+        remote_ip: &row.remote_ip,
+    };
+    status_of(&row.record, body, &timing, which)
 }
 
 /// Hide: the pair goes and the row is no longer chosen.

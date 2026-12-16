@@ -33,6 +33,9 @@ const DISPLAY: (f32, f32) = (22.0, 28.0);
 /// The body size the scale is drawn for; the UI font size setting scales from it.
 pub const BODY_SIZE: f32 = BODY.0;
 
+/// The corner of a detail panel beside a list, in px.
+const PANEL_RADIUS: f32 = 8.0;
+
 /// One step of the type scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Step {
@@ -57,6 +60,8 @@ pub struct Radius {
     pub island: f32,
     pub control: f32,
     pub tag: f32,
+    /// The top-left corner of the second side of a side-by-side split in Lines.
+    pub panel: f32,
 }
 
 /// How a window's parts (see [`super::part`]) are told apart: the Appearance › Parts setting.
@@ -208,6 +213,7 @@ impl Tokens {
                 island: t.radii.large,
                 control: t.radii.medium,
                 tag: t.radii.small,
+                panel: PANEL_RADIUS,
             },
             text: Type {
                 caption: step(CAPTION),

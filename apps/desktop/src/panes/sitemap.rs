@@ -20,7 +20,7 @@ use weft::{
 
 use crate::App;
 use crate::host::Host;
-use crate::panes::editor::pair::{self, Half, Pair, Status, Which};
+use crate::panes::editor::pair::{self, Half, Pair, Which};
 use crate::panes::history::HistoryDetail;
 use crate::panes::message::{self, MenuKind, Message};
 use crate::panes::refresh::{Due, Refresh};
@@ -1550,7 +1550,7 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
             "The site map could not be read",
             Some(e),
             Some(
-                ui::button(cx, "sitemap-tree-retry", "Retry", Kind::Quiet)
+                ui::button(cx, "sitemap-tree-retry", "Try again", Kind::Quiet)
                     .on_press(|app: &mut App, _| reload(app))
                     .build(cx),
             ),
@@ -1840,35 +1840,6 @@ fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 // ---- Request and response ----------------------------------------------------------------
 
-/// The status line of one half: the response's status, then its protocol and, when the
-/// exchange has no status to show (pending, failed, dropped), why.
-fn status_of(d: &HistoryDetail, which: Which) -> Status {
-    let r = &d.detail.record;
-    let mut facts = vec![r.http_version.clone()];
-    if which == Which::Request {
-        facts.insert(0, r.host.clone());
-        facts.retain(|f| !f.is_empty());
-        return Status {
-            code: None,
-            facts,
-            note: None,
-        };
-    }
-    facts.retain(|f| !f.is_empty());
-    let note = match r.state {
-        penta_core::TrafficState::Pending => Some("pending: waiting for the response".to_string()),
-        penta_core::TrafficState::Complete if r.status_code == 0 => Some("no response".to_string()),
-        penta_core::TrafficState::Complete => None,
-        s if r.state_reason.is_empty() => Some(s.as_db_str().to_string()),
-        s => Some(format!("{}: {}", s.as_db_str(), r.state_reason)),
-    };
-    Status {
-        code: Some(r.status_code),
-        facts,
-        note,
-    }
-}
-
 /// The shared pair of the chosen request: both halves with Pretty, Headers, Raw and Hex, Wrap,
 /// Copy and Hide.
 fn exchange_pair(app: &App, cx: &Cx, width: f32) -> El<App> {
@@ -1904,9 +1875,14 @@ fn exchange_pair(app: &App, cx: &Cx, width: f32) -> El<App> {
             _ => words,
         };
         let half = match read {
-            Some(d) => {
-                Half::read(&d.view, which, s.exchange_rev, words).status(status_of(d, which))
-            }
+            Some(d) => Half::read(&d.view, which, s.exchange_rev, words).status(
+                history::detail::status_of(
+                    &d.detail.record,
+                    d.detail.request_body.len(),
+                    &history::detail::Timing::default(),
+                    which,
+                ),
+            ),
             None => Half::empty(words),
         };
         match id.filter(|_| model.is_open() && read.is_some()) {

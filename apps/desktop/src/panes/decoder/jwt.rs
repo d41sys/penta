@@ -262,16 +262,6 @@ pub(super) fn is_insecure_alg(alg: &str) -> bool {
     lower.is_empty() || lower == "none" || lower == "missing"
 }
 
-/// `high` as `High`.
-pub(super) fn sentence(word: &str) -> String {
-    let mut c = word.chars();
-    c.next().map_or_else(String::new, |f| {
-        f.to_uppercase()
-            .chain(c.flat_map(char::to_lowercase))
-            .collect()
-    })
-}
-
 /// A token's three dot-separated parts, whatever they hold.
 fn token_parts(raw: &str) -> Option<[&str; 3]> {
     let mut parts = strip_bearer(raw).split('.');
@@ -710,7 +700,11 @@ fn checks_section(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
             size,
             &f.code,
             &f.message,
-            ui::tag(cx, sentence(&f.severity), severity_tone(&f.severity)),
+            ui::tag(
+                cx,
+                ui::text::capitalize(&f.severity.to_lowercase()),
+                ui::tool::severity_tone(&f.severity),
+            ),
         ));
     }
     let flagged = res.findings.len();
@@ -729,14 +723,6 @@ fn checks_section(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
         Some(&description),
         rows,
     )
-}
-
-fn severity_tone(severity: &str) -> Tone {
-    match severity.to_ascii_lowercase().as_str() {
-        "critical" | "high" => Tone::Danger,
-        "medium" => Tone::Warning,
-        _ => Tone::Neutral,
-    }
 }
 
 /// The algorithm, the key or secret, whether the signature verifies, signing with the key, and

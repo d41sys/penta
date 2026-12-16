@@ -1686,15 +1686,7 @@ fn gap_priority_tone(priority: &str) -> Tone {
 
 /// A title-case label the product returns (`"Partially Evidenced"`), in sentence case.
 fn words(label: &str) -> String {
-    sentence_case(&label.to_lowercase())
-}
-
-/// A lowercase word the product stores (`"high"`), as a sentence-case label (`"High"`).
-fn sentence_case(word: &str) -> String {
-    let mut chars = word.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
+    ui::text::capitalize(&label.to_lowercase())
 }
 
 fn retest_status_tone(status: RetestStatus) -> Tone {
@@ -2882,7 +2874,7 @@ fn view_compliance_maturity_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                         vec![
                             grid::words(
                                 &ink,
-                                sentence_case(&gap.priority),
+                                ui::text::capitalize(&gap.priority),
                                 tone_ink(t, gap_priority_tone(&gap.priority)),
                             ),
                             grid::words(&ink, gap.framework.as_str(), ink.body),
@@ -3123,7 +3115,7 @@ fn view_attestation_export_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                     format!("policy-grc-retest-finding-{idx}"),
                     vec![
                         grid::mono(&ink, f.finding_id.as_str(), ink.body),
-                        grid::words(&ink, sentence_case(&f.severity), ink.body),
+                        grid::words(&ink, ui::text::capitalize(&f.severity), ink.body),
                         grid::words(
                             &ink,
                             words(f.retest_status.label()),
@@ -3466,12 +3458,5 @@ mod tests {
         assert!(st.drift_current_snapshot.is_none());
         assert!(st.drift_error.is_some());
         assert!(st.tprm_report.is_some());
-    }
-
-    #[test]
-    fn sentence_case_keeps_the_stored_word_and_capitalises_it() {
-        assert_eq!(sentence_case("high"), "High");
-        assert_eq!(sentence_case(""), "");
-        assert_eq!(sentence_case("élevé"), "Élevé");
     }
 }

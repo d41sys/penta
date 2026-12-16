@@ -276,13 +276,20 @@ impl ActionOutputFile {
     /// The sink of this output, from `ingest_as` and `format`.
     #[must_use]
     pub fn target(&self) -> IngestTarget {
-        match self.ingest_as.as_str() {
-            "finding_candidate" | "sarif" => IngestTarget::Findings,
-            other => match other.strip_prefix("asset_") {
-                Some(kind) => IngestTarget::Assets(kind.to_string()),
-                None => IngestTarget::Artifact,
-            },
-        }
+        ingest_target(&self.ingest_as)
+    }
+}
+
+/// The sink an `ingest_as` value names (`finding_candidate`, `sarif`, `asset_<kind>` or anything
+/// else, which is kept with the run).
+#[must_use]
+pub fn ingest_target(ingest_as: &str) -> IngestTarget {
+    match ingest_as {
+        "finding_candidate" | "sarif" => IngestTarget::Findings,
+        other => match other.strip_prefix("asset_") {
+            Some(kind) => IngestTarget::Assets(kind.to_string()),
+            None => IngestTarget::Artifact,
+        },
     }
 }
 
@@ -671,7 +678,9 @@ fn has_unsupported_archive_ext(url: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
-fn is_valid_plugin_id(id: &str) -> bool {
+/// The one rule for a plugin id: install (the manifest check) and remove share it.
+#[must_use]
+pub fn is_valid_plugin_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
         return false;
@@ -909,6 +918,63 @@ pub fn validate_git_source(src: &GitSource) -> Result<(), String> {
         return Err("source.commit must be a full 40-character lowercase commit hash".to_string());
     }
     Ok(())
+}
+
+/// Whether the host of `url` is a name or address on this machine or a private network:
+/// `localhost` (and `*.localhost`), loopback, unspecified, RFC 1918, link-local and unique-local
+/// literals. A name that merely resolves to such an address is not seen here.
+#[must_use]
+pub fn git_host_is_private(url: &str) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let v4 = |a: Ipv4Addr| {
+        let o = a.octets();
+        a.is_loopback()
+            || a.is_private()
+            || a.is_link_local()
+            || a.is_unspecified()
+            || o[0] == 0
+            // 192.0.0.0/24 (IETF protocol assignments) and 198.18.0.0/15 (benchmarking).
+            || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+            || (o[0] == 198 && o[1] & 0xfe == 18)
+            // 100.64.0.0/10, shared address space (carrier-grade NAT).
+            || (o[0] == 100 && o[1] & 0xc0 == 64)
+    };
+    let v6 = |a: Ipv6Addr| {
+        let s = a.segments();
+        let embedded = |hi: u16, lo: u16| {
+            let [a, b] = hi.to_be_bytes();
+            let [c, d] = lo.to_be_bytes();
+            Ipv4Addr::new(a, b, c, d)
+        };
+        a.is_loopback()
+            || a.is_unspecified()
+            || s[0] & 0xfe00 == 0xfc00
+            || s[0] & 0xffc0 == 0xfe80
+            // fec0::/10 (site-local) and 2001::/32 (Teredo, which embeds an IPv4 address).
+            || s[0] & 0xffc0 == 0xfec0
+            || (s[0] == 0x2001 && s[1] == 0)
+            || a.to_ipv4_mapped().is_some_and(v4)
+            // 64:ff9b::/96 (NAT64) carries an IPv4 address in its last 32 bits.
+            || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && v4(embedded(s[6], s[7])))
+            // 2002::/16 (6to4) carries one right after the prefix.
+            || (s[0] == 0x2002 && v4(embedded(s[1], s[2])))
+    };
+    match Url::parse(url)
+        .ok()
+        .and_then(|u| u.host().map(|h| h.to_owned()))
+    {
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            // A name with no dot only resolves on a local network; so do these suffixes.
+            !d.contains('.')
+                || [".localhost", ".local", ".lan", ".internal", ".home.arpa"]
+                    .iter()
+                    .any(|suffix| d.ends_with(suffix))
+        }
+        Some(url::Host::Ipv4(a)) => v4(a),
+        Some(url::Host::Ipv6(a)) => v6(a),
+        None => false,
+    }
 }
 
 fn is_valid_env_name(name: &str) -> bool {
@@ -1453,6 +1519,58 @@ impl PluginManifest {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn git_hosts_on_this_machine_or_a_private_network_are_named_private() {
+        for url in [
+            "https://localhost/o/r",
+            "https://app.localhost/o/r",
+            "https://127.0.0.1:8443/o/r",
+            "https://10.1.2.3/o/r",
+            "https://172.16.0.9/o/r",
+            "https://192.168.1.1/o/r",
+            "https://169.254.169.254/o/r",
+            "https://0.0.0.0/o/r",
+            "https://[::1]/o/r",
+            "https://[fd12:3456::1]/o/r",
+            "https://[fe80::1]/o/r",
+            "https://[::ffff:10.0.0.1]/o/r",
+            "https://100.64.0.1/o/r",
+            "https://100.127.255.254/o/r",
+            "https://0.1.2.3/o/r",
+            "https://[64:ff9b::a00:1]/o/r",
+            "https://[64:ff9b::7f00:1]/o/r",
+            "https://[2002:c0a8:101::1]/o/r",
+            "https://gitlab/o/r",
+            "https://git.local/o/r",
+            "https://git.corp.lan./o/r",
+            "https://git.internal/o/r",
+            "https://git.home.arpa/o/r",
+            "https://192.0.0.8/o/r",
+            "https://198.18.0.1/o/r",
+            "https://198.19.255.1/o/r",
+            "https://[2001::1]/o/r",
+            "https://[fec0::1]/o/r",
+        ] {
+            assert!(git_host_is_private(url), "{url}");
+        }
+        for url in [
+            "https://github.com/o/r",
+            "https://172.32.0.1/o/r",
+            "https://8.8.8.8/o/r",
+            "https://[2606:4700::1]/o/r",
+            "https://100.128.0.1/o/r",
+            "https://[64:ff9b::808:808]/o/r",
+            "https://[2002:0808:0808::1]/o/r",
+            "https://198.20.0.1/o/r",
+            "https://192.0.2.1/o/r",
+            "https://[2001:db8::1]/o/r",
+            "https://git.example.com/o/r",
+            "https://notlocal.com/o/r",
+        ] {
+            assert!(!git_host_is_private(url), "{url}");
+        }
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};

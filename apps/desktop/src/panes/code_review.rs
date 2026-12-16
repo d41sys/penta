@@ -1519,18 +1519,6 @@ fn shown_caption(total: usize, cap: usize) -> String {
     }
 }
 
-/// A word the product stores in any case ("critical", "HIGH"), as a sentence-case label.
-fn sentence_case(word: &str) -> String {
-    let mut chars = word.chars();
-    match chars.next() {
-        Some(first) => first
-            .to_uppercase()
-            .chain(chars.flat_map(char::to_lowercase))
-            .collect(),
-        None => String::new(),
-    }
-}
-
 /// The annotation form's line fields: a 1-based start, and an end that is the start when left
 /// empty and never before it.
 fn parse_line_range(start: &str, end: &str) -> Result<(u32, u32), &'static str> {
@@ -1605,15 +1593,6 @@ fn severity_to_index(sev: &str) -> usize {
         "low" => 3,
         "info" => 4,
         _ => 2,
-    }
-}
-
-fn severity_tone(sev: &str) -> Tone {
-    match sev.trim().to_ascii_lowercase().as_str() {
-        "critical" | "high" => Tone::Danger,
-        "medium" => Tone::Warning,
-        "low" => Tone::Neutral,
-        _ => Tone::Neutral,
     }
 }
 
@@ -2519,7 +2498,7 @@ fn hotspot_list(app: &App, cx: &Cx) -> El<App> {
                     vec![
                         Some(ui::tag(
                             cx,
-                            sentence_case(sev),
+                            ui::text::capitalize(&sev.to_lowercase()),
                             hotspot_score_tone(hs.score),
                         )),
                         Some(grid::words(
@@ -2575,8 +2554,8 @@ fn annotation_list(app: &App, cx: &Cx) -> El<App> {
                     vec![
                         Some(ui::tag(
                             cx,
-                            sentence_case(&ann.severity),
-                            severity_tone(&ann.severity),
+                            ui::text::capitalize(&ann.severity.to_lowercase()),
+                            ui::tool::severity_tone(&ann.severity),
                         )),
                         Some(grid::words(&ink, ann.category.clone(), ink.body)),
                         Some(grid::mono(
@@ -2643,7 +2622,11 @@ fn finding_detail(app: &App, cx: &Cx) -> El<App> {
                         .child(ui::strip_head(
                             cx,
                             vec![
-                                ui::tag(cx, sentence_case(sev), hotspot_score_tone(hs.score)),
+                                ui::tag(
+                                    cx,
+                                    ui::text::capitalize(&sev.to_lowercase()),
+                                    hotspot_score_tone(hs.score),
+                                ),
                                 ui::text::data(t, format!("{}:{}", hs.file_path, hs.line))
                                     .min_w(0.0)
                                     .shrink(1.0)
@@ -2707,8 +2690,8 @@ fn finding_detail(app: &App, cx: &Cx) -> El<App> {
                         vec![
                             ui::tag(
                                 cx,
-                                sentence_case(&ann.severity),
-                                severity_tone(&ann.severity),
+                                ui::text::capitalize(&ann.severity.to_lowercase()),
+                                ui::tool::severity_tone(&ann.severity),
                             ),
                             ui::text::data(t, loc.clone())
                                 .min_w(0.0)
@@ -2802,7 +2785,7 @@ fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 "Severity",
                 "",
                 ui::select("code-review-ann-severity", "Severity")
-                    .options(SEVERITY_OPTIONS.map(sentence_case))
+                    .options(SEVERITY_OPTIONS.map(ui::text::capitalize))
                     .selected(Some(st.ann_severity_idx))
                     .open(st.ann_severity_open)
                     .on_open(|s, open| s.code_review.ann_severity_open = open)
@@ -3213,7 +3196,7 @@ fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 "Severity",
                 "",
                 ui::select("code-review-variant-sev", "Severity")
-                    .options(SEVERITY_OPTIONS.map(sentence_case))
+                    .options(SEVERITY_OPTIONS.map(ui::text::capitalize))
                     .selected(Some(st.variant_severity_idx))
                     .open(st.variant_severity_open)
                     .on_open(|s, open| s.code_review.variant_severity_open = open)
@@ -3455,7 +3438,7 @@ fn triage_body(app: &App, cx: &Cx) -> El<App> {
                         )),
                         Some(ui::tag(
                             cx,
-                            sentence_case(f.severity.as_str()),
+                            ui::text::capitalize(f.severity.as_str()),
                             triage_severity_tone(f.severity),
                         )),
                         Some(ui::tag(
@@ -3689,7 +3672,7 @@ fn threat_body(app: &App, cx: &Cx) -> El<App> {
                         Some(grid::mono(&ink, item.technique_id.clone(), ink.body)),
                         Some(ui::tag(
                             cx,
-                            sentence_case(item.severity.as_str()),
+                            ui::text::capitalize(item.severity.as_str()),
                             threat_severity_tone(item.severity),
                         )),
                         Some(grid::mono(&ink, item.component_id.clone(), ink.body)),
@@ -3716,7 +3699,7 @@ fn threat_body(app: &App, cx: &Cx) -> El<App> {
                         )),
                         Some(ui::tag(
                             cx,
-                            sentence_case(item.severity.as_str()),
+                            ui::text::capitalize(item.severity.as_str()),
                             threat_severity_tone(item.severity),
                         )),
                         Some(grid::mono(&ink, item.target_id.clone(), ink.body)),
@@ -4039,9 +4022,6 @@ pub async fn get_order(db: &Db, order_id: &str) {
     fn capped_lists_say_how_many_rows_they_draw() {
         assert_eq!(shown_caption(12, MAX_FILE_ROWS), "12 shown");
         assert_eq!(shown_caption(500, MAX_FILE_ROWS), "250 of 500 shown");
-        assert_eq!(sentence_case("CRITICAL"), "Critical");
-        assert_eq!(sentence_case("high"), "High");
-        assert_eq!(sentence_case(""), "");
     }
 
     #[test]

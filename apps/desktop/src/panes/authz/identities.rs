@@ -10,7 +10,7 @@ use super::{
     save_settings,
 };
 use crate::App;
-use crate::panes::filter_form::{Form, chip, chip_w, chips, line, sentence};
+use crate::panes::filter_form::{Form, chip, chip_w, chips, line};
 use crate::theme;
 use crate::ui::{self, FadeScroll, Kind, Size, Tokens, grid, space};
 
@@ -232,7 +232,7 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     let swatches = theme::HIGHLIGHTS
         .iter()
         .map(|&name| {
-            let label = sentence(name);
+            let label = ui::text::capitalize(name);
             let w = chip_w(cx, &label, true);
             (
                 chip(

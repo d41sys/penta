@@ -489,17 +489,6 @@ fn idle(app: &App, cx: &Cx) -> El<App> {
     )
 }
 
-/// `HH:MM:SS` (UTC) of a Unix-millisecond time.
-fn clock(ms: u64) -> String {
-    let secs = ms / 1000;
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600 % 24,
-        secs / 60 % 60,
-        secs % 60
-    )
-}
-
 /// A decision's host and path as recorded: the decision keeps no scheme, so none is guessed
 /// (a path that is already an absolute URL stays as it is).
 fn traffic_url(host: &str, path: &str) -> String {
@@ -595,7 +584,6 @@ mod tests {
         );
         assert_eq!(traffic_url("shop.example:80", "x"), "shop.example:80/x");
         assert_eq!(traffic_url("h:80", "http://h/p"), "http://h/p");
-        assert_eq!(clock(((13 * 60 + 5) * 60 + 9) * 1000 + 999), "13:05:09");
     }
 
     #[test]

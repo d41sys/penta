@@ -1,0 +1,755 @@
+//! What the section buttons do: load the workspace's data, save and run scripts and checks,
+//! start a check run, run the bench.
+
+use super::*;
+
+// ---- Lifecycle & async actions -----------------------------------------------------------
+
+pub fn opened(app: &mut App, _act: &mut Act) {
+    refresh_workspace_data(app);
+}
+
+pub(super) fn refresh_workspace_data(app: &mut App) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    plugins::refresh(app);
+    let store = host.store.clone();
+    let blobs = host.blobs.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                // A store read that fails is reported, not drawn as an empty list.
+                let mut errors = Vec::new();
+                let scripts = or_report(&mut errors, "Luau scripts", load_scripts(&store));
+                let templates = or_report(
+                    &mut errors,
+                    "YAML templates",
+                    store.list_audit_templates().map_err(|e| e.to_string()),
+                );
+                let mut hosts = or_report(
+                    &mut errors,
+                    "Traffic hosts",
+                    store.list_traffic_hosts().map_err(|e| e.to_string()),
+                );
+                hosts.sort();
+                let matches = load_check_matches(&store);
+                let history_rows = store
+                    .query_traffic(
+                        &TrafficQueryFilter::default(),
+                        TrafficSort::default(),
+                        TrafficPage {
+                            offset: 0,
+                            limit: HISTORY_PICKER_LIMIT,
+                        },
+                    )
+                    .map(|p| {
+                        p.rows
+                            .into_iter()
+                            .map(|r| history_choice_from_record(&blobs, r.record))
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|e| e.to_string());
+                let history_rows = or_report(&mut errors, "HTTP history", history_rows);
+                let (_, store_plugins) = crate::panes::tools::load_registry_plugins(
+                    crate::panes::tools::resolve_registry_path().as_deref(),
+                );
+                let registry: Vec<super::catalog::Available> = store_plugins
+                    .into_iter()
+                    .map(super::catalog::Available::load)
+                    .collect();
+                (
+                    scripts,
+                    templates,
+                    hosts,
+                    matches,
+                    history_rows,
+                    registry,
+                    errors,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())
+        },
+        |app, _, res| match res {
+            Ok((scripts, templates, hosts, matches, history_rows, registry, errors)) => {
+                for err in errors {
+                    app.toast(Tone::Danger, format!("Failed to load {err}"));
+                }
+                app.extensions.catalog.registry = registry;
+                app.extensions.scripts = scripts;
+                app.extensions.templates = templates;
+                app.extensions.hosts = hosts;
+                app.extensions.check_matches = matches;
+                app.extensions.history_choices = history_rows;
+                if app.extensions.chosen_templates.is_empty() {
+                    let passive_ids: Vec<String> = app
+                        .extensions
+                        .passive_templates()
+                        .into_iter()
+                        .filter(|t| t.enabled)
+                        .map(|t| t.id.clone())
+                        .collect();
+                    for id in passive_ids {
+                        app.extensions.chosen_templates.insert(id);
+                    }
+                }
+                if app.extensions.script_history_idx > app.extensions.history_choices.len() {
+                    app.extensions.script_history_idx = 0;
+                }
+            }
+            Err(err) => {
+                app.toast(Tone::Danger, format!("Failed to load Extensions: {err}"));
+            }
+        },
+    );
+}
+
+/// The list a store read returned, or an empty one with the failure recorded in `errors`.
+pub(super) fn or_report<T>(
+    errors: &mut Vec<String>,
+    what: &str,
+    res: Result<Vec<T>, String>,
+) -> Vec<T> {
+    res.unwrap_or_else(|e| {
+        errors.push(format!("{what}: {e}"));
+        Vec::new()
+    })
+}
+
+// ---- Luau Script actions -----------------------------------------------------------------
+
+pub(super) fn save_script_action(app: &mut App, as_copy: bool) {
+    let Some(host) = app.host.clone() else {
+        app.toast(Tone::Danger, "Workspace is not open.");
+        return;
+    };
+    let id = if as_copy {
+        None
+    } else {
+        app.extensions.selected_script_id.clone()
+    };
+    let name = if as_copy {
+        format!("{} copy", app.extensions.script_name.trim())
+    } else {
+        app.extensions.script_name.clone()
+    };
+    let source = app.extensions.script_source.clone();
+    // The editor as it is when the save starts: its result may only replace the editor when
+    // nothing has changed since.
+    let sent = SentScript {
+        selected: app.extensions.selected_script_id.clone(),
+        form_name: app.extensions.script_name.clone(),
+        source: source.clone(),
+    };
+    let store = host.store.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let saved = upsert_script(&store, id, &name, source)?;
+                let all = load_scripts(&store)?;
+                Ok::<(ScriptRecord, Vec<ScriptRecord>), String>((saved, all))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, _, res| match res {
+            Ok((saved, all)) => script_saved(app, &sent, saved, all),
+            Err(err) => {
+                app.toast(Tone::Danger, err);
+            }
+        },
+    );
+}
+
+/// A script save finished: the list always takes the stored records; the editor takes the
+/// saved one only when it still shows what was sent.
+fn script_saved(app: &mut App, sent: &SentScript, saved: ScriptRecord, all: Vec<ScriptRecord>) {
+    app.extensions.scripts = all;
+    if sent.still_open(&app.extensions) {
+        app.extensions.select_script(Some(&saved));
+    }
+    app.toast(Tone::Success, format!("Saved script \"{}\".", saved.name));
+}
+
+/// The Luau editor at the moment a save was sent.
+struct SentScript {
+    selected: Option<String>,
+    form_name: String,
+    source: String,
+}
+
+impl SentScript {
+    /// Whether the editor still shows what was sent: the same script chosen, the same name and
+    /// source typed. Only then may the saved record take its place.
+    fn still_open(&self, st: &State) -> bool {
+        st.selected_script_id == self.selected
+            && st.script_name == self.form_name
+            && st.script_source == self.source
+    }
+}
+
+pub(super) fn delete_script_action(app: &mut App) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let Some(id) = app.extensions.selected_script_id.clone() else {
+        return;
+    };
+    let store = host.store.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                delete_script(&store, &id)?;
+                load_scripts(&store)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| match res {
+            Ok(all) => {
+                app.extensions.scripts = all;
+                app.extensions.select_script(None);
+                app.toast(Tone::Neutral, "Deleted script.");
+            }
+            Err(err) => {
+                app.toast(Tone::Danger, format!("Failed to delete script: {err}"));
+            }
+        },
+    );
+}
+
+pub(super) fn run_script_action(app: &mut App) {
+    if app.extensions.script_running {
+        return;
+    }
+    let source = app.extensions.script_source.clone();
+    let entry = {
+        let trimmed = app.extensions.script_entry.trim();
+        if trimmed.is_empty() {
+            "run".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let message = app.extensions.selected_script_message();
+
+    app.extensions.script_running = true;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                let res = run_luau_http_hook(&source, &entry, &message);
+                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                match res {
+                    Ok(val) => {
+                        let pretty = match val {
+                            Value::String(s) => s,
+                            other => serde_json::to_string_pretty(&other)
+                                .unwrap_or_else(|_| other.to_string()),
+                        };
+                        ScriptRunOutput {
+                            output_pretty: pretty,
+                            duration_ms,
+                            failed: false,
+                        }
+                    }
+                    Err(err) => ScriptRunOutput {
+                        output_pretty: err.to_string(),
+                        duration_ms,
+                        failed: true,
+                    },
+                }
+            })
+            .await
+            .unwrap_or_else(|e| ScriptRunOutput {
+                output_pretty: format!("Script runner failed: {e}"),
+                duration_ms: 0,
+                failed: true,
+            })
+        },
+        |app, _, output| {
+            app.extensions.script_running = false;
+            app.extensions.script_output = Some(output);
+        },
+    );
+}
+
+// ---- YAML Template actions ---------------------------------------------------------------
+
+pub(super) fn save_yaml_template_action(app: &mut App) {
+    let Some(host) = app.host.clone() else {
+        app.toast(Tone::Danger, "Workspace is not open.");
+        return;
+    };
+    let yaml_text = app.extensions.yaml_draft.clone();
+    let parsed = match parse_yaml_template(&yaml_text) {
+        Ok(tpl) => tpl,
+        Err(err) => {
+            app.extensions.yaml_validation = Err(err.clone());
+            app.toast(Tone::Danger, format!("Invalid YAML template: {err}"));
+            return;
+        }
+    };
+    let rec = AuditTemplateRecord {
+        id: parsed.id.clone(),
+        name: parsed.name.clone(),
+        severity: parsed.severity.clone(),
+        enabled: app.extensions.yaml_enabled,
+        yaml_text,
+        updated_at_ms: now_ms(),
+    };
+    // The editor as it is when the save starts; the result keeps it chosen only if unchanged.
+    let sent_selected = app.extensions.selected_template_id.clone();
+    let sent_text = rec.yaml_text.clone();
+    let store = host.store.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .upsert_audit_template(&rec)
+                    .map_err(|e| e.to_string())?;
+                let list = store.list_audit_templates().map_err(|e| e.to_string())?;
+                Ok::<(AuditTemplateRecord, Vec<AuditTemplateRecord>), String>((rec, list))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, _, res| match res {
+            Ok((saved, list)) => template_saved(app, &sent_selected, &sent_text, saved, list),
+            Err(err) => {
+                app.toast(Tone::Danger, format!("Failed to save template: {err}"));
+            }
+        },
+    );
+}
+
+/// A check save finished: the list always takes the stored records; the editor keeps the
+/// saved check chosen only when it still shows the text that was sent.
+fn template_saved(
+    app: &mut App,
+    sent_selected: &Option<String>,
+    sent_text: &str,
+    saved: AuditTemplateRecord,
+    list: Vec<AuditTemplateRecord>,
+) {
+    app.extensions.templates = list;
+    if app.extensions.selected_template_id == *sent_selected
+        && app.extensions.yaml_draft == sent_text
+    {
+        app.extensions.selected_template_id = Some(saved.id.clone());
+    }
+    if parse_yaml_template(&saved.yaml_text)
+        .ok()
+        .is_some_and(|t| t.active.is_none())
+        && saved.enabled
+    {
+        app.extensions.chosen_templates.insert(saved.id.clone());
+    }
+    app.toast(Tone::Success, format!("Saved template \"{}\".", saved.name));
+}
+
+/// Turns a saved check on or off and stores it; Check runs offers only the ones that are on.
+pub(super) fn set_template_enabled_action(app: &mut App, id: &str, enabled: bool) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let Some(mut rec) = app
+        .extensions
+        .templates
+        .iter()
+        .find(|t| t.id == id)
+        .cloned()
+    else {
+        return;
+    };
+    rec.enabled = enabled;
+    rec.updated_at_ms = now_ms();
+    let store = host.store.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .upsert_audit_template(&rec)
+                    .map_err(|e| e.to_string())?;
+                let list = store.list_audit_templates().map_err(|e| e.to_string())?;
+                Ok::<(AuditTemplateRecord, Vec<AuditTemplateRecord>), String>((rec, list))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| match res {
+            Ok((saved, list)) => {
+                app.extensions.templates = list;
+                if !saved.enabled {
+                    app.extensions.chosen_templates.remove(&saved.id);
+                }
+                if app.extensions.selected_template_id.as_deref() == Some(saved.id.as_str()) {
+                    app.extensions.yaml_enabled = saved.enabled;
+                }
+            }
+            Err(err) => {
+                app.toast(Tone::Danger, format!("Failed to save the check: {err}"));
+            }
+        },
+    );
+}
+
+pub(super) fn delete_yaml_template_action(app: &mut App, id: String) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let store = host.store.clone();
+    let del_id = id.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .delete_audit_template(&id)
+                    .map_err(|e| e.to_string())?;
+                store.list_audit_templates().map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, _, res| match res {
+            Ok(list) => {
+                app.extensions.templates = list;
+                app.extensions.chosen_templates.remove(&del_id);
+                if app.extensions.selected_template_id.as_deref() == Some(del_id.as_str()) {
+                    app.extensions.selected_template_id = None;
+                }
+                app.toast(Tone::Neutral, "Deleted YAML template.");
+            }
+            Err(err) => {
+                app.toast(Tone::Danger, format!("Failed to delete template: {err}"));
+            }
+        },
+    );
+}
+
+// ---- Check Run actions -------------------------------------------------------------------
+
+pub(super) fn start_check_run_action(app: &mut App) {
+    let Some(host) = app.host.clone() else {
+        app.toast(Tone::Danger, "Workspace is not open.");
+        return;
+    };
+    if app.extensions.check_running {
+        return;
+    }
+    let selected_ids: BTreeSet<String> = app.extensions.chosen_templates.clone();
+    if selected_ids.is_empty() {
+        app.toast(Tone::Warning, "Select at least one passive YAML template.");
+        return;
+    }
+    let mut parsed_passive = Vec::new();
+    for tpl_rec in &app.extensions.templates {
+        if selected_ids.contains(&tpl_rec.id) {
+            match parse_yaml_template(&tpl_rec.yaml_text) {
+                Ok(parsed) if parsed.active.is_none() => parsed_passive.push(parsed),
+                Ok(_) => {}
+                Err(err) => {
+                    app.toast(
+                        Tone::Danger,
+                        format!("Template '{}' parse error: {err}", tpl_rec.name),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    if parsed_passive.is_empty() {
+        app.toast(
+            Tone::Warning,
+            "Selected templates are active checks; select at least one passive template for offline runs.",
+        );
+        return;
+    }
+
+    let limit = app
+        .extensions
+        .check_limit_text
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(1000)
+        .clamp(1, MAX_CHECK_EXCHANGES);
+    let hosts: Vec<String> = app.extensions.chosen_hosts.iter().cloned().collect();
+    let run_id = u64::try_from(now_ms()).unwrap_or(1);
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.extensions.check_running = true;
+    app.extensions.check_cancel = Some(Arc::clone(&cancel));
+
+    let store = host.store.clone();
+    let blobs = host.blobs.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let (new_matches, done, stopped) = evaluate_history_offline(
+                    &store,
+                    &blobs,
+                    &parsed_passive,
+                    &hosts,
+                    limit,
+                    run_id,
+                    &cancel,
+                )?;
+                let matched_count = new_matches.len();
+                let all_matches = append_check_matches(&store, &new_matches)?;
+                Ok::<(CheckRunOutcome, Vec<CheckMatch>), String>((
+                    CheckRunOutcome {
+                        done,
+                        matched: matched_count,
+                        stopped,
+                    },
+                    all_matches,
+                ))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| {
+            app.extensions.check_running = false;
+            app.extensions.check_cancel = None;
+            match res {
+                Ok((outcome, all_matches)) => {
+                    let msg = if outcome.stopped {
+                        format!(
+                            "Check run stopped after {} exchanges ({} matches).",
+                            outcome.done, outcome.matched
+                        )
+                    } else {
+                        format!(
+                            "Checked {} exchanges — {} match(es).",
+                            outcome.done, outcome.matched
+                        )
+                    };
+                    app.extensions.last_run_outcome = Some(outcome);
+                    app.extensions.check_matches = all_matches;
+                    app.toast(Tone::Success, msg);
+                }
+                Err(err) => {
+                    app.toast(Tone::Danger, format!("Check run failed: {err}"));
+                }
+            }
+        },
+    );
+}
+
+pub(super) fn stop_check_run_action(app: &mut App) {
+    if let Some(ref cancel) = app.extensions.check_cancel {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn clear_check_results_action(app: &mut App) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let store = host.store.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || clear_check_matches(&store))
+                .await
+                .map_err(|e| e.to_string())?
+        },
+        |app, _, res| match res {
+            Ok(removed) => {
+                app.extensions.check_matches.clear();
+                app.extensions.last_run_outcome = None;
+                app.toast(
+                    Tone::Neutral,
+                    format!("Cleared {removed} stored check match(es)."),
+                );
+            }
+            Err(err) => {
+                app.toast(Tone::Danger, format!("Failed to clear results: {err}"));
+            }
+        },
+    );
+}
+
+// ---- Active Check Bench actions ----------------------------------------------------------
+
+pub(super) fn run_active_bench_action(app: &mut App) {
+    let Some(host) = app.host.clone() else {
+        app.toast(Tone::Danger, "Workspace is not open.");
+        return;
+    };
+    if app.extensions.bench_busy {
+        return;
+    }
+    let tpl = match parse_yaml_template(&app.extensions.bench_yaml) {
+        Ok(t) => t,
+        Err(err) => {
+            app.extensions.bench_error = Some(format!("Invalid active YAML template: {err}"));
+            return;
+        }
+    };
+    if tpl.active.is_none() {
+        app.extensions.bench_error = Some(
+            "Template has no `active:` section. Load an active sample or pick an active template."
+                .to_string(),
+        );
+        return;
+    }
+    let audit_req = match build_audit_request(
+        &app.extensions.bench_raw_request,
+        &app.extensions.bench_origin,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            app.extensions.bench_error = Some(err);
+            return;
+        }
+    };
+    let extra_headers: Vec<String> = app
+        .extensions
+        .bench_extra_headers
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    app.extensions.bench_busy = true;
+    app.extensions.bench_error = None;
+    app.extensions.bench_report = None;
+
+    app.spawn(
+        async move { run_active_bench_on_host(host, tpl, audit_req, extra_headers).await },
+        |app, _, res| {
+            app.extensions.bench_busy = false;
+            match res {
+                Ok(report) => {
+                    let msg = format!(
+                        "Bench finished: {} request(s), {} issue(s).",
+                        report.requests_sent,
+                        report.issues.len()
+                    );
+                    app.extensions.bench_report = Some(report);
+                    app.toast(Tone::Success, msg);
+                }
+                Err(err) => {
+                    app.extensions.bench_error = Some(err.clone());
+                    app.toast(Tone::Danger, format!("Active bench failed: {err}"));
+                }
+            }
+        },
+    );
+}
+
+pub(super) async fn run_active_bench_on_host(
+    host: Arc<Host>,
+    tpl: AuditTemplate,
+    req: AuditRequest,
+    extra_headers: Vec<String>,
+) -> Result<CustomCheckTestReport, String> {
+    let policy = host.scope.lock().await.for_operator();
+    let pacer = host.pacer.lock().await.clone();
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &host.store,
+        blobs: Some(&host.blobs),
+        bus: Some(&host.bus),
+    };
+    let report =
+        test_custom_check(&tpl, &req, &extra_headers, ctx, &AttackControl::default()).await;
+    match report.error {
+        Some(err) => Err(err),
+        None => Ok(report),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn record(id: &str, name: &str, source: &str) -> ScriptRecord {
+        ScriptRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            source: source.to_string(),
+            updated_at_ms: 1,
+        }
+    }
+
+    fn app() -> (tempfile::TempDir, App) {
+        let ws = tempfile::tempdir().unwrap();
+        let app = App::new(ws.path(), true);
+        (ws, app)
+    }
+
+    #[test]
+    fn a_script_save_does_not_reset_what_was_typed_after_it_was_sent() {
+        let (_ws, mut app) = app();
+        let st = &mut app.extensions;
+        st.selected_script_id = Some("a".into());
+        st.script_name = "first".into();
+        st.script_source = "return 1".into();
+        let sent = SentScript {
+            selected: st.selected_script_id.clone(),
+            form_name: st.script_name.clone(),
+            source: st.script_source.clone(),
+        };
+        // The operator goes on typing while the save is stored.
+        app.extensions.script_source = "return 2".into();
+        let saved = record("a", "first", "return 1");
+        script_saved(&mut app, &sent, saved.clone(), vec![saved]);
+        assert_eq!(app.extensions.script_source, "return 2");
+        assert_eq!(app.extensions.scripts.len(), 1);
+
+        // Another script chosen meanwhile stays chosen.
+        app.extensions.selected_script_id = Some("b".into());
+        app.extensions.script_name = "other".into();
+        let saved = record("a", "first", "return 1");
+        script_saved(&mut app, &sent, saved.clone(), vec![saved]);
+        assert_eq!(app.extensions.selected_script_id.as_deref(), Some("b"));
+        assert_eq!(app.extensions.script_name, "other");
+    }
+
+    #[test]
+    fn a_script_save_that_finds_the_editor_unchanged_shows_the_saved_record() {
+        let (_ws, mut app) = app();
+        app.extensions.selected_script_id = None;
+        app.extensions.script_name = "New Script".into();
+        app.extensions.script_source = "return 1".into();
+        let sent = SentScript {
+            selected: None,
+            form_name: "New Script".into(),
+            source: "return 1".into(),
+        };
+        let saved = record("n1", "New Script", "return 1");
+        script_saved(&mut app, &sent, saved.clone(), vec![saved]);
+        assert_eq!(app.extensions.selected_script_id.as_deref(), Some("n1"));
+    }
+
+    #[test]
+    fn a_check_save_keeps_the_choice_made_while_it_was_stored() {
+        let (_ws, mut app) = app();
+        app.extensions.selected_template_id = Some("other".into());
+        app.extensions.yaml_draft = "id: x".into();
+        let saved = AuditTemplateRecord {
+            id: "x".into(),
+            name: "x".into(),
+            severity: "low".into(),
+            enabled: true,
+            yaml_text: "id: x".into(),
+            updated_at_ms: 1,
+        };
+        // Sent while `x` was chosen; the operator has since chosen `other`.
+        template_saved(
+            &mut app,
+            &Some("x".into()),
+            "id: x",
+            saved.clone(),
+            vec![saved],
+        );
+        assert_eq!(
+            app.extensions.selected_template_id.as_deref(),
+            Some("other")
+        );
+        assert_eq!(app.extensions.templates.len(), 1);
+    }
+}

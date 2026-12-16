@@ -1155,26 +1155,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// A word the product stores in any case ("critical", "HIGH"), as a sentence-case label.
-fn sentence_case(word: &str) -> String {
-    let mut chars = word.chars();
-    match chars.next() {
-        Some(first) => first
-            .to_uppercase()
-            .chain(chars.flat_map(char::to_lowercase))
-            .collect(),
-        None => String::new(),
-    }
-}
-
-fn severity_tone(severity: &str) -> Tone {
-    match severity.trim().to_ascii_lowercase().as_str() {
-        "critical" | "high" => Tone::Danger,
-        "medium" => Tone::Warning,
-        _ => Tone::Neutral,
-    }
-}
-
 fn hardening_severity_tone(sev: HardeningSeverity) -> Tone {
     match sev {
         HardeningSeverity::Critical | HardeningSeverity::High => Tone::Danger,
@@ -1505,8 +1485,8 @@ fn protocol_findings(app: &App, cx: &Cx) -> El<App> {
                     vec![
                         Some(ui::tag(
                             cx,
-                            sentence_case(&f.severity),
-                            severity_tone(&f.severity),
+                            ui::text::capitalize(&f.severity.to_lowercase()),
+                            ui::tool::severity_tone(&f.severity),
                         )),
                         Some(grid::mono(&ink, f.id.clone(), ink.body)),
                         Some(grid::words(&ink, f.title.clone(), ink.body)),
@@ -1674,8 +1654,8 @@ fn crash_body(app: &App, cx: &Cx) -> El<App> {
             vec![
                 ui::tag(
                     cx,
-                    sentence_case(&report.severity),
-                    severity_tone(&report.severity),
+                    ui::text::capitalize(&report.severity.to_lowercase()),
+                    ui::tool::severity_tone(&report.severity),
                 ),
                 ui::text::label(t, format!("{}, {}", report.sanitizer, report.cwe)),
                 ui::text::data_muted(t, report.fingerprint.as_str())
@@ -2192,12 +2172,12 @@ fn view_firmware(app: &App, cx: &Cx) -> El<App> {
                         vec![
                             Some(ui::tag(
                                 cx,
-                                sentence_case(hardening_severity_label(item.severity)),
+                                ui::text::capitalize(hardening_severity_label(item.severity)),
                                 hardening_severity_tone(item.severity),
                             )),
                             Some(grid::words(
                                 &ink,
-                                sentence_case(
+                                ui::text::capitalize(
                                     &hardening_category_label(item.category).replace('-', " "),
                                 ),
                                 ink.body,
@@ -2341,7 +2321,7 @@ fn view_toolchain(app: &App, cx: &Cx) -> El<App> {
                         Some(grid::figure(&ink, p.tier.to_string())),
                         Some(ui::tag(
                             cx,
-                            sentence_case(risk_label(p.risk)),
+                            ui::text::capitalize(risk_label(p.risk)),
                             risk_tone(p.risk),
                         )),
                         Some(ui::tag(cx, status.to_string(), tone)),
@@ -2398,7 +2378,7 @@ fn view_toolchain(app: &App, cx: &Cx) -> El<App> {
                                 Some(grid::mono(&ink, node.id.clone(), ink.body)),
                                 Some(ui::tag(
                                     cx,
-                                    sentence_case(risk_label(node.risk)),
+                                    ui::text::capitalize(risk_label(node.risk)),
                                     risk_tone(node.risk),
                                 )),
                                 Some(grid::mono(&ink, next, ink.body)),
@@ -2756,12 +2736,5 @@ mod tests {
         // A plain `cargo` command is not cargo-fuzz.
         assert_eq!(bin(vec!["cargo".to_string(), "build".to_string()]), None);
         Ok(())
-    }
-
-    #[test]
-    fn severity_tags_are_sentence_case() {
-        assert_eq!(sentence_case("CRITICAL"), "Critical");
-        assert_eq!(sentence_case("high"), "High");
-        assert_eq!(sentence_case(""), "");
     }
 }

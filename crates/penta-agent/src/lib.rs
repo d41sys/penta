@@ -79,7 +79,8 @@ pub use skill_packages::{
 };
 pub use skills::{
     InstalledSkillFolder, PlaybookSkill, install_skill_folder, is_builtin_skill_id,
-    list_playbook_skills, list_skill_files, read_skill_companion, save_playbook_skill,
+    list_playbook_skills, list_skill_files, read_skill_companion, remove_skill_folder,
+    save_playbook_skill,
 };
 pub use tabletop::{
     IrPhase, MAX_TABLETOP_RATIONALE_BYTES, PhaseScoreSummary, RubricCriterion,

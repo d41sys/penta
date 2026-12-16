@@ -388,6 +388,21 @@ pub fn install_skill_folder(
     })
 }
 
+/// Remove the skill folder `skills/<id>` an installed plugin copied there; no folder is fine.
+/// An id no skill can have (install refuses it) has no folder to remove.
+pub fn remove_skill_folder(workspace_dir: &Path, id: &str) -> Result<(), String> {
+    if !is_safe_skill_id(id) {
+        return Ok(());
+    }
+    let canon_ws = std::fs::canonicalize(workspace_dir).map_err(|e| e.to_string())?;
+    let target = canon_ws.join("skills").join(id);
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => remove_confined_dir(&canon_ws, &target),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Remove `dir` when it is a real directory inside `canon_ws/skills` (never a symlink).
 fn remove_confined_dir(canon_ws: &Path, dir: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
@@ -509,6 +524,24 @@ mod tests {
         std::fs::write(src.join("logo.png"), [0u8, 1, 2])?;
         std::fs::write(src.join(".env"), "SECRET=1")?;
         Ok(src)
+    }
+
+    #[test]
+    fn a_skill_folder_removes_once_and_a_second_removal_is_fine()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ws = unique_temp_dir("remove-ws");
+        std::fs::create_dir_all(&ws)?;
+        let src = skill_source("remove-src")?;
+        install_skill_folder(&ws, "security-audit", &src)?;
+        remove_skill_folder(&ws, "security-audit")?;
+        assert!(!ws.join("skills/security-audit").exists());
+        remove_skill_folder(&ws, "security-audit")?;
+        // An id no skill can have names no folder; it is not an error and removes nothing.
+        std::fs::create_dir_all(ws.join("skills/keep"))?;
+        remove_skill_folder(&ws, "foo_bar")?;
+        remove_skill_folder(&ws, "../keep")?;
+        assert!(ws.join("skills/keep").exists());
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,437 @@
+//! The side part of a canvas tab: the chosen node (what it is, its metadata, what it connects
+//! to) with a close button, or, while the node list is open and no node is chosen, the list.
+
+use std::hash::{Hash, Hasher};
+
+use penta_core::GraphEdgeView;
+use weft::kit::Tone;
+use weft::{Align, Builtin, Cursor, Cx, Edges, El, col, memo, row};
+
+use super::actions::{self, send_to_repeater};
+use super::model::{
+    ASSET_GROUPS, EXPLORATION_GROUPS, GraphTab, asset_group, asset_kind_label, exploration_group,
+    exploration_status_label,
+};
+use super::{asset_message, marker};
+use crate::App;
+use crate::ui::{self, FadeScroll, Parts, Surface, Tokens, grid, space, text as role};
+
+/// How many connections the part lists before it says how many more there are.
+const CONNECTIONS_MAX: usize = 24;
+/// The room the metadata block has for a line, and for the block's own padding.
+const META_LINE_H: f32 = 20.0;
+const META_PAD: f32 = 28.0;
+/// The metadata block is at least this high and at most this high; longer text scrolls.
+const META_MIN_H: f32 = 88.0;
+const META_MAX_H: f32 = 240.0;
+
+/// The height of a block of `meta`'s lines.
+fn metadata_h(meta: &str) -> f32 {
+    (meta.lines().count() as f32 * META_LINE_H + META_PAD).clamp(META_MIN_H, META_MAX_H)
+}
+/// How many nodes the list holds; the rest are a search or a filter away.
+const NODE_LIST_MAX: usize = 400;
+
+/// The side part: the chosen node's, or the node list.
+pub fn side(app: &App, cx: &Cx) -> El<App> {
+    match app.graph.selected() {
+        Some(id) => node(app, cx, id),
+        None => list(app, cx),
+    }
+}
+
+fn close_button(cx: &Cx) -> El<App> {
+    ui::icon_button(cx, "graph-detail-close", "Close", Builtin::Close)
+        .on_press(|app: &mut App, act| {
+            actions::close_side(app, act);
+        })
+        .build(cx)
+        .tooltip("Close (Escape)")
+}
+
+/// A page of the part: a column that scrolls. The head sits on the inset; its sections are
+/// strips that run edge to edge.
+fn page(cx: &Cx, key: &str, head: El<App>, sections: Vec<El<App>>) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, key, Surface::Island)
+        .child(
+            col()
+                .w_full()
+                .pad_xy(tk.inset, tk.block)
+                .gap(space::MD)
+                .child(head),
+        )
+        .children(sections)
+}
+
+/// A section of a part's page: the kit's title strip, then `content` under it. `content` sits
+/// on the inset, or is a well that holds itself (see [`held`]).
+pub fn section(cx: &Cx, key: &str, title: &str, count: Option<&str>, content: El<App>) -> El<App> {
+    col()
+        .key(key)
+        .w_full()
+        .shrink(0.0)
+        .child(ui::part::title_strip(
+            cx.theme(),
+            &format!("{key}-strip"),
+            Some(title),
+            count,
+            None,
+            [],
+        ))
+        .child(content)
+}
+
+/// Rows or fields of a section on the inset, with room under the strip and at the foot.
+pub fn on_inset(cx: &Cx, key: &str, content: Vec<El<App>>) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    col()
+        .key(key)
+        .w_full()
+        .pad_xy(tk.inset, tk.block)
+        .gap(space::XS)
+        .children(content)
+}
+
+/// A well in a section: flush under the strip in Lines, a radiused tile held in by the inset
+/// in Surfaces (what [`ui::part::well`] draws either way).
+fn held(cx: &Cx, key: &str, height: f32, content: El<App>) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let well = col()
+        .w_full()
+        .h(height)
+        .shrink(0.0)
+        .child(ui::part::well(t, key, [content]));
+    match tk.parts {
+        Parts::Lines => well,
+        Parts::Surfaces => col()
+            .w_full()
+            .shrink(0.0)
+            .pad_edges(Edges {
+                top: tk.gap,
+                right: tk.inset,
+                bottom: tk.inset,
+                left: tk.inset,
+            })
+            .child(well),
+    }
+}
+
+/// The chosen node's part: its strip holds Send to Repeater (a node with a request) and Close.
+fn node(app: &App, cx: &Cx, id: &str) -> El<App> {
+    let t = cx.theme();
+    let g = &app.graph;
+    let (head, sections, actions) = match g.tab {
+        GraphTab::AssetGraph => asset(app, cx, id),
+        _ => exploration(app, cx, id),
+    }
+    .unwrap_or_else(|| {
+        (
+            role::body(t, "This node is no longer in the graph.").color(t.colors.text_muted),
+            Vec::new(),
+            Vec::new(),
+        )
+    });
+    let mut strip_actions = actions;
+    strip_actions.push(close_button(cx));
+    ui::part("graph-detail")
+        .title("Node")
+        .actions(strip_actions)
+        .body([page(cx, "graph-detail-scroll", head, sections)])
+        .build(t)
+}
+
+/// What a node's page is made of: its head, its sections, and the strip's own actions.
+type NodePage = (El<App>, Vec<El<App>>, Vec<El<App>>);
+
+fn asset(app: &App, cx: &Cx, id: &str) -> Option<NodePage> {
+    let t = cx.theme();
+    let g = &app.graph;
+    let node = g.asset.nodes.iter().find(|n| n.id == id)?;
+    let group = ASSET_GROUPS[asset_group(node.kind)];
+    let head = col()
+        .key("graph-detail-head")
+        .w_full()
+        .gap(space::SM)
+        .child(title_row(cx, marker(t, &group), &node.label))
+        .child(
+            row()
+                .w_full()
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(role::label(t, asset_kind_label(node.kind)).shrink(0.0))
+                .child(
+                    role::data_muted(t, node.id.clone())
+                        .tooltip(node.id.clone())
+                        .min_w(0.0),
+                ),
+        );
+    let actions = asset_message(app, &node.id)
+        .map(|m| {
+            ui::icon_button(cx, "graph-send-repeater", "Send to Repeater", Builtin::Send)
+                .on_press(move |app: &mut App, act| send_to_repeater(app, act, &m))
+                .build(cx)
+        })
+        .into_iter()
+        .collect();
+    let meta = serde_json::to_string_pretty(&node.metadata).unwrap_or_else(|_| "{}".to_string());
+    let metadata = section(
+        cx,
+        "graph-asset-metadata",
+        "Metadata",
+        None,
+        held(
+            cx,
+            "graph-asset-meta-well",
+            metadata_h(&meta),
+            ui::code_view("graph-asset-meta", meta.clone(), ui::text_version(&meta)).build(cx),
+        ),
+    );
+    let connections = connections(cx, "graph-asset-connections", id, &g.asset.edges, |other| {
+        g.asset
+            .nodes
+            .iter()
+            .find(|n| n.id == other)
+            .map(|n| n.label.clone())
+    });
+    Some((head, vec![metadata, connections], actions))
+}
+
+fn exploration(app: &App, cx: &Cx, id: &str) -> Option<NodePage> {
+    let t = cx.theme();
+    let g = &app.graph;
+    let node = g.exploration.nodes.iter().find(|n| n.id == id)?;
+    let group = EXPLORATION_GROUPS[exploration_group(node.kind)];
+    let head = col()
+        .key("graph-detail-head")
+        .w_full()
+        .gap(space::SM)
+        .child(title_row(cx, marker(t, &group), &node.title))
+        .child(
+            row()
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(role::label(t, group.name))
+                .child(ui::tag(
+                    cx,
+                    exploration_status_label(node.status),
+                    Tone::Neutral,
+                )),
+        );
+    let facts = section(
+        cx,
+        "graph-exp-facts",
+        "Details",
+        None,
+        on_inset(
+            cx,
+            "graph-exp-facts-rows",
+            vec![
+                ui::form::fact(t, "Node ID", node.id.clone()),
+                ui::form::fact(
+                    t,
+                    "Asset",
+                    node.asset_anchor
+                        .clone()
+                        .unwrap_or_else(|| "None".to_string()),
+                ),
+            ],
+        ),
+    );
+    let connections = connections(
+        cx,
+        "graph-exp-connections",
+        id,
+        &g.exploration.edges,
+        |other| {
+            g.exploration
+                .nodes
+                .iter()
+                .find(|n| n.id == other)
+                .map(|n| n.title.clone())
+        },
+    );
+    Some((head, vec![facts, connections], Vec::new()))
+}
+
+fn title_row(cx: &Cx, mark: El<App>, title: &str) -> El<App> {
+    row()
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Center)
+        .child(mark)
+        .child(
+            role::title(cx.theme(), title.to_string())
+                .tooltip(title.to_string())
+                .min_w(0.0),
+        )
+}
+
+/// What the chosen node leads to and comes from; pressing one chooses the other end.
+fn connections(
+    cx: &Cx,
+    key: &str,
+    id: &str,
+    edges: &[GraphEdgeView],
+    name_of: impl Fn(&str) -> Option<String>,
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mut rows: Vec<El<App>> = Vec::new();
+    let mut total = 0;
+    for e in edges {
+        let out = if e.source == id {
+            true
+        } else if e.target == id {
+            false
+        } else {
+            continue;
+        };
+        total += 1;
+        if rows.len() == CONNECTIONS_MAX {
+            continue;
+        }
+        let other = if out { &e.target } else { &e.source };
+        let name = name_of(other).unwrap_or_else(|| other.clone());
+        let pick = other.clone();
+        rows.push(
+            row()
+                .key(format!("graph-link-{}", e.id))
+                .w_full()
+                .h(tk.row_h)
+                .pad_xy(tk.inset, 0.0)
+                .gap(space::SM)
+                .align(Align::Center)
+                .cursor(Cursor::Pointer)
+                .hover_fill(ui::color::hover(t))
+                .on_press(move |app: &mut App| actions::choose_node(app, pick.clone()))
+                .child(
+                    role::label(t, if out { "To" } else { "From" })
+                        .w(40.0)
+                        .shrink(0.0),
+                )
+                .child(
+                    role::data(t, name.clone())
+                        .tooltip(name)
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .child(role::data_muted(t, e.relation.clone()).shrink(0.0)),
+        );
+    }
+    let inset = |el: El<App>| el.pad_xy(tk.inset, space::SM);
+    if rows.is_empty() {
+        rows.push(inset(
+            role::label(t, "No connections.").color(t.colors.text_muted),
+        ));
+    } else if total > rows.len() {
+        rows.push(inset(
+            role::caption(t, format!("and {} more", total - rows.len())).color(t.colors.text_muted),
+        ));
+    }
+    let count = (total > 0).then(|| ui::count_label(total, "connection", "connections"));
+    section(
+        cx,
+        key,
+        "Connections",
+        count.as_deref(),
+        col().w_full().pad_xy(0.0, space::XS).children(rows),
+    )
+}
+
+/// The node list: a row for each node on the canvas, pressing one chooses it and brings it to
+/// the middle of the canvas.
+fn list(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let Some(scene) = app.graph.scene() else {
+        return ui::part("graph-detail").title("Nodes").build(t);
+    };
+    let groups: &'static [super::model::Group] = if app.graph.tab == GraphTab::AssetGraph {
+        &ASSET_GROUPS
+    } else {
+        &EXPLORATION_GROUPS
+    };
+    let shown = scene.layout.nodes.len().min(NODE_LIST_MAX);
+    let ink = grid::Ink::of(t);
+    let cols = [
+        grid::Col::text("Kind", 124.0),
+        grid::Col::fill("Name", 160.0),
+    ];
+    let table = grid::Table::new(&ink, &cols);
+    let mut h = std::hash::DefaultHasher::new();
+    (scene.id, cx.is_dark()).hash(&mut h);
+    let theme = t.clone();
+    let rows = {
+        let scene = std::rc::Rc::clone(&scene);
+        memo("graph-node-rows", h.finish(), move || {
+            let ink = grid::Ink::of(&theme);
+            let cols = [
+                grid::Col::text("Kind", 124.0),
+                grid::Col::fill("Name", 160.0),
+            ];
+            let table = grid::Table::new(&ink, &cols);
+            col().w_full().children(
+                scene
+                    .layout
+                    .nodes
+                    .iter()
+                    .take(NODE_LIST_MAX)
+                    .enumerate()
+                    .map(|(i, n)| {
+                        let group = groups[n.group.min(groups.len() - 1)];
+                        let id = n.id.clone();
+                        let kind = row()
+                            .w(0.0)
+                            .grow(1.0)
+                            .gap(space::SM)
+                            .align(Align::Center)
+                            .child(marker(&theme, &group))
+                            .child(grid::words(&ink, group.name, ink.muted));
+                        table
+                            .row(
+                                false,
+                                [
+                                    Some(kind),
+                                    Some(grid::mono(&ink, n.label.clone(), ink.body)),
+                                ],
+                            )
+                            .key(format!("graph-node-list-{i}"))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |app: &mut App| {
+                                actions::choose_node(app, id.clone());
+                            })
+                    }),
+            )
+        })
+    };
+    let note = (scene.layout.nodes.len() > shown).then(|| {
+        format!(
+            "{shown} of {} nodes. Search or filter to narrow the list.",
+            scene.layout.nodes.len()
+        )
+    });
+    let count = ui::count_label(scene.layout.nodes.len(), "node", "nodes");
+    let bar = ui::part::title_strip(
+        t,
+        "graph-detail-strip",
+        Some("Nodes"),
+        Some(&count),
+        None,
+        [close_button(cx)],
+    );
+    ui::part("graph-detail")
+        .bar(bar)
+        .body([table.list(
+            cx,
+            "graph-node-list",
+            "graph-node-list-scroll",
+            vec![rows],
+            note,
+        )])
+        .build(t)
+}

@@ -26,6 +26,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
 tempfile = "3"
+# The vault keeps a shown secret in memory that is wiped when it drops (the version penta-protect uses).
+zeroize = "1"
+url = "2"
 # The Terminal's screen: a VT emulator fed with the PTY's bytes (MIT).
 vt100 = "0.18"
 # The status bar's memory in use and the avatar menu's machine name.
@@ -45,6 +48,12 @@ expect_used = "deny"
 # The terminal's emulator reads every byte a shell prints: unoptimized it parses about 2 MB/s
 # in a dev build, optimized about 7 MB/s.
 [profile.dev.package.vt100]
+opt-level = 3
+
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
 opt-level = 3
 
 # The build to use the app with day to day: optimized, quick to link. A dev build is several

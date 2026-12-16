@@ -155,6 +155,7 @@ mod scroll;
 mod split;
 mod tabs;
 pub mod text;
+mod time;
 pub mod tokens;
 pub mod tool;
 mod wells;
@@ -177,6 +178,7 @@ pub use popover::{Column, popover_panel, table_settings};
 pub use scroll::{FadeScroll, Surface, fades_over, overflows_y, track, wheel};
 pub use split::{Axis, DIVIDER, Split, SplitState, Splits, split};
 pub use tabs::subtab_bar;
+pub use time::{clock, clock_or, utc_stamp};
 pub use tokens::{Parts, Tokens, color, space};
 pub use wells::{
     Marks, bounded_text_area, code_view, line_ranges, marked_spans, marks_version, text_area,
