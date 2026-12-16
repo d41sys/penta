@@ -3,7 +3,7 @@
 //! so it stays in reach). A tab's colour is a mark (its icon and dot), never a fill: fills are
 //! greys ([`fill`], [`hover_fill`]). Dragging moves tabs ([`State::drop_tab`] and its
 //! siblings) and the whole layout is saved and read back ([`State::layout_json`],
-//! [`State::restore_layout`]).
+//! [`State::read_layout`]).
 
 use serde::{Deserialize, Serialize};
 use weft::{Color, Theme};
@@ -430,10 +430,21 @@ impl SavedNode {
 
     /// The tree, with each pane once (`seen` has those already placed) and each split a
     /// fresh id from `id`; `None` when no pane of it reads.
-    fn read(&self, seen: &mut Vec<Pane>, id: &mut impl FnMut() -> u32) -> Option<Node> {
+    fn read(
+        &self,
+        seen: &mut Vec<Pane>,
+        migrated: &mut bool,
+        id: &mut impl FnMut() -> u32,
+    ) -> Option<Node> {
         match self {
             SavedNode::Pane(p) => {
-                let pane = Pane::from_id(p).filter(|p| !seen.contains(p))?;
+                // Logger is a sub-tab of the Dashboard now: a saved Logger pane that takes
+                // the Dashboard's place is a migration, told so the Logger sub-tab is chosen.
+                let old = Pane::from_id(p).is_none() && p == "logger";
+                let pane = Pane::from_id(p)
+                    .or_else(|| old.then_some(Pane::Dashboard))
+                    .filter(|p| !seen.contains(p))?;
+                *migrated |= old;
                 seen.push(pane);
                 Some(Node::Leaf(pane))
             }
@@ -443,8 +454,8 @@ impl SavedNode {
                 first,
                 second,
             } => {
-                let first = first.read(seen, id);
-                let second = second.read(seen, id);
+                let first = first.read(seen, migrated, id);
+                let second = second.read(seen, migrated, id);
                 match (first, second) {
                     (Some(first), Some(second)) => Some(Node::Split(Box::new(SplitNode {
                         id: id(),
@@ -530,12 +541,13 @@ impl State {
         serde_json::to_string(&saved).unwrap_or_default()
     }
 
-    /// Replace the tabs with those of `raw`, as [`State::layout_json`] wrote them. A pane that
-    /// is not known or is already placed is left out, a tab with no pane goes. `false`, and
-    /// nothing changed, when no tab reads.
-    pub(super) fn restore_layout(&mut self, raw: &str) -> bool {
+    /// Replace the tabs with those of `raw`, as [`State::layout_json`] wrote them. A pane that is not known or is already
+    /// placed is left out, a tab with no pane goes. `Some(migrated)`: whether a saved Logger
+    /// pane became the Dashboard (the Logger sub-tab is to be chosen, once); `None`, and nothing
+    /// changed, when no tab reads.
+    fn read_layout(&mut self, raw: &str) -> Option<bool> {
         let Ok(saved) = serde_json::from_str::<Saved>(raw) else {
-            return false;
+            return None;
         };
         // An id is kept when it is sane and its own; a repeated or huge one is made new, so a
         // hand-edited value cannot clash with another or overflow the counter.
@@ -578,9 +590,10 @@ impl State {
         let mut tab_ids: Vec<(u32, u32)> = Vec::new();
         let mut placed: Vec<u32> = Vec::new();
         let mut seen = Vec::new();
+        let mut migrated = false;
         let mut tabs = Vec::new();
         for t in &saved.tabs {
-            let Some(root) = t.root.read(&mut seen, &mut id) else {
+            let Some(root) = t.root.read(&mut seen, &mut migrated, &mut id) else {
                 continue;
             };
             let mut panes = Vec::new();
@@ -609,7 +622,7 @@ impl State {
             });
         }
         if tabs.is_empty() {
-            return false;
+            return None;
         }
         self.active = tab_ids
             .iter()
@@ -646,7 +659,7 @@ impl State {
             }
         }
         self.prune_groups();
-        true
+        Some(migrated)
     }
 }
 
@@ -691,11 +704,17 @@ impl crate::App {
         let Some(raw) = self.host.as_ref().and_then(|h| h.saved_tabs()) else {
             return false;
         };
-        let read = self.shell.restore_layout(&raw);
-        if read {
-            self.shell.saved_layout = raw;
+        let Some(migrated) = self.shell.read_layout(&raw) else {
+            return false;
+        };
+        self.shell.saved_layout = raw;
+        if migrated {
+            // Once: the layout is written again at once with the new pane id, so the next
+            // start finds no Logger in it.
+            crate::panes::dashboard::show_logger(self);
+            self.save_tabs();
         }
-        read
+        true
     }
 }
 
@@ -872,7 +891,7 @@ mod tests {
         let target = s.tabs[1].focus;
         s.merge_tab(s.tabs[3].id, target, Zone::Bottom);
         let mut back = State::default();
-        assert!(back.restore_layout(&s.layout_json()));
+        assert!(back.read_layout(&s.layout_json()).is_some());
         assert_eq!(back.tabs, s.tabs);
         assert_eq!(back.groups, s.groups);
         assert_eq!(back.active, s.active);
@@ -880,8 +899,8 @@ mod tests {
         let fresh = back.next_id();
         assert!(back.tabs.iter().all(|t| t.id < fresh));
         assert!(back.groups.iter().all(|g| g.id < fresh));
-        assert!(!State::default().restore_layout("not json"));
-        assert!(!State::default().restore_layout(r#"{"tabs":[]}"#));
+        assert!(State::default().read_layout("not json").is_none());
+        assert!(State::default().read_layout(r#"{"tabs":[]}"#).is_none());
     }
 
     #[test]
@@ -892,7 +911,7 @@ mod tests {
                 "first":{"pane":"history"},"second":{"pane":"nowhere"}}},"focus":"x","color":"Red","group":null}
         ]}"#;
         let mut s = State::default();
-        assert!(s.restore_layout(raw));
+        assert!(s.read_layout(raw).is_some());
         assert_eq!(s.tabs.len(), 1, "the second tab held only a placed pane");
         assert_eq!(s.tabs[0].color, TabColor::Grey);
         assert_eq!(s.tabs[0].group, None);
@@ -913,7 +932,7 @@ mod tests {
             max = u32::MAX
         );
         let mut s = State::default();
-        assert!(s.restore_layout(&raw));
+        assert!(s.read_layout(&raw).is_some());
         let ids: Vec<u32> = s.tabs.iter().map(|t| t.id).collect();
         assert_eq!(ids.len(), 3);
         let mut unique = ids.clone();
@@ -927,6 +946,40 @@ mod tests {
         assert_eq!(s.active, 0, "the huge active id still names its tab");
         // The counter has room.
         assert!(s.next_id() > *ids.iter().max().unwrap());
+    }
+
+    #[test]
+    fn a_saved_logger_pane_becomes_the_dashboard_once() {
+        let logger = r#"{"active":1,"tabs":[
+            {"id":1,"root":{"pane":"logger"},"focus":"logger","color":"Grey","group":null}]}"#;
+        let mut s = State::default();
+        assert_eq!(
+            s.read_layout(logger),
+            Some(true),
+            "the Logger pane was migrated"
+        );
+        assert_eq!(s.tabs[0].panes(), vec![Pane::Dashboard]);
+        // Saved again, the layout names the Dashboard: reading it migrates nothing, so the
+        // sub-tab the person chose since stays.
+        let saved = s.layout_json();
+        assert!(!saved.contains("logger"));
+        let mut back = State::default();
+        assert_eq!(back.read_layout(&saved), Some(false));
+
+        // Both in one layout: one Dashboard pane, and the Logger is not what placed it when
+        // the Dashboard came first.
+        let both = r#"{"active":1,"tabs":[
+            {"id":1,"root":{"pane":"dashboard"},"focus":"dashboard","color":"Grey","group":null},
+            {"id":2,"root":{"pane":"logger"},"focus":"logger","color":"Grey","group":null}]}"#;
+        let mut s = State::default();
+        assert_eq!(s.read_layout(both), Some(false));
+        let dashboards = s
+            .tabs
+            .iter()
+            .flat_map(Tab::panes)
+            .filter(|p| *p == Pane::Dashboard)
+            .count();
+        assert_eq!(dashboards, 1);
     }
 
     #[test]

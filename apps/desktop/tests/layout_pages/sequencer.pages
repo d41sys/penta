@@ -1,7 +1,16 @@
-== live
+== live-empty
 press sequencer-mode:0
-== samples-few
+== capture-error
+focus sequencer-url:input
+type http://127.0.0.1:9/
+focus sequencer-loc-value:input
+type SESSIONID
+press sequencer-start
+tick 400
+settle
+== manual-empty
 press sequencer-mode:1
+== samples-few
 focus sequencer-samples-input:area
 type a1b2c3
 key Enter
@@ -12,12 +21,53 @@ tick 100
 == analyzed-few
 press sequencer-analyze
 tick 100
-== fips-few
-press sequencer-report-tab:1
-== chars-few
-press sequencer-report-tab:2
-== bits-few
-press sequencer-report-tab:3
+== data-typed
+focus sequencer-samples-input:area
+select-all
+type a4c123b1612dd272d1371c17
+key Enter
+type 149d439536b3216fdaeeb975
+key Enter
+type 729fae923d5a4fd12aabfe22
+key Enter
+type 8f219e9cb0eb53f16947ccf2
+key Enter
+type 5ec84d8dbc74254770f58904
+key Enter
+type dba41ecccc3fc1626e53a130
+key Enter
+type 43b026c48bbf33feff9243a8
+key Enter
+type f506b40928b5b7a767c76fb0
+key Enter
+type 08f86bebb2737f6a6f0fb23c
+key Enter
+type 6f5da2cec255404e4fb44003
+key Enter
+type 4d6608697a8d41bed440e504
+key Enter
+type 54f31af3176813e02ea68ef7
+key Enter
+type 86e4d3cea27d26934b484e73
+key Enter
+type cf575dcad6ba2b0aee0ca923
+key Enter
+type 732881584d8c4fa2815d2802
+key Enter
+type 827283e0ad84173581569969
+tick 100
+== data
+press sequencer-analyze
+tick 100
+settle
+== data-tables
+press sequencer-chars-chart-view:1
+press sequencer-bits-chart-view:1
+tick 100
+settle
+== data-overall
+press sequencer-freq-view:1
+tick 100
 == identical-typed
 focus sequencer-samples-input:area
 select-all
@@ -28,9 +78,10 @@ tick 100
 == identical
 press sequencer-analyze
 tick 100
-== cleared
-press sequencer-clear
 == options
 press sequencer-options
 tick 100
 settle
+== cleared
+key Escape
+press sequencer-clear

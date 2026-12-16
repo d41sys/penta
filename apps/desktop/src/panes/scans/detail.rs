@@ -4,22 +4,17 @@
 use penta_proxy::active::{AuditIssue, Confidence};
 use penta_proxy::api_scan::EndpointFinding;
 use weft::kit::{Banner, ContextMenu, MenuOption, ProgressBar, Tone};
-use weft::{Align, Builtin, ContextEvent, Cx, El, col, row};
+use weft::{Act, Align, Builtin, ContextEvent, Cx, El, col, row};
 
 use super::model::{
     DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSummary,
     SelectedFinding, evidence_snippets, format_param_location, format_time_ms, issue_total,
     progress_fraction, severity_name_from_api, state_tone,
 };
-use super::table::{self, W};
 use crate::App;
+use crate::panes::editor::pair::{Half, Pair, Which};
 use crate::panes::message::{self, MenuKind, Message};
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
-
-fn control_w(t: &weft::Theme, label: &str) -> f32 {
-    let tk = Tokens::of(t);
-    text_w(tk.text.label.size, label) + 2.0 * space::MD + space::XS
-}
+use crate::ui::{self, FadeScroll, Kind, Size, Tokens, grid, space, text as role};
 
 fn confidence_label(c: Confidence) -> &'static str {
     match c {
@@ -40,19 +35,22 @@ fn sentence(word: &str) -> String {
 
 pub fn select_finding(app: &mut App, sel: SelectedFinding, traffic_id: Option<i64>) {
     app.scans.selected_finding = Some(sel);
-    app.scans.proof_detail = None;
+    app.scans.proof = None;
     app.scans.proof_error = None;
     let (Some(host), Some(tid)) = (app.host.clone(), traffic_id) else {
         return;
     };
     // Finding indices repeat across tasks: the proof lands only on the task it was asked for.
     let task_id = app.scans.selected_id;
-    app.spawn(host.traffic_detail(tid), move |app, _, result| {
+    app.spawn(host.history_detail(tid), move |app, _, result| {
         if app.scans.selected_finding != Some(sel) || app.scans.selected_id != task_id {
             return;
         }
         match result {
-            Ok(detail) => app.scans.proof_detail = Some(detail),
+            Ok(detail) => {
+                app.scans.proof_rev = app.scans.proof_rev.wrapping_add(1);
+                app.scans.proof = Some(detail);
+            }
             Err(err) => app.scans.proof_error = Some(err),
         }
     });
@@ -257,10 +255,9 @@ fn request_rows(detail: &ScanTaskDetail) -> (Vec<RequestRow>, String) {
     (rows, summary)
 }
 
+/// The lower area: the chosen scan as a part, and under it the chosen issue when one is.
 pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
-    let width = span.0;
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let s = &app.scans;
     let summary = s.selected_id.and_then(|id| {
         s.tasks
@@ -270,29 +267,121 @@ pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
             .or_else(|| s.detail.as_ref().map(|d| d.summary.clone()))
     });
     let Some(summary) = summary else {
-        return ui::empty_state(
-            cx,
-            "scans-detail-missing",
-            "Scan removed",
-            Some("This scan is no longer in the list."),
-            None,
-        );
+        return ui::part("scans-detail")
+            .title("Scan")
+            .body([ui::empty_state(
+                cx,
+                "scans-detail-missing",
+                "Scan removed",
+                Some("This scan is no longer in the list."),
+                None,
+            )])
+            .build(t);
     };
-    let task_id = summary.id;
-    let detail = s.detail.as_ref().filter(|d| d.summary.id == task_id);
+    let detail = s.detail.as_ref().filter(|d| d.summary.id == summary.id);
+    let scan = scan_part(app, cx, size, &summary, detail, span.0);
+    let (Some(sel), DetailTab::Overview) = (s.selected_finding, s.detail_tab) else {
+        return scan;
+    };
+    let issues: &[AuditIssue] = detail.map_or(&[], |d| d.issues.as_slice());
+    let endpoints: &[EndpointFinding] = detail.map_or(&[], |d| d.endpoint_findings.as_slice());
+    let split = ui::split(
+        "scans-issues-split",
+        "Resize the scan and the selected issue",
+        &s.split_issues,
+        span,
+    )
+    .over(0.5);
+    let finding = finding_area(app, cx, sel, issues, endpoints, size, split.layout().second);
+    split.build(cx, scan, finding, |app| &mut app.scans.split_issues)
+}
 
-    let header = match &s.renaming {
-        Some((rid, draft)) if *rid == task_id => rename_bar(cx, draft),
-        _ => summary_bar(app, cx, &summary, width),
-    };
+/// The scan's controls, at the end of its strip: what applies to its state, then Rename and
+/// Delete.
+fn controls(cx: &Cx, summary: &ScanTaskSummary) -> Vec<El<App>> {
+    let task_id = summary.id;
+    let running = summary.state.is_running();
+    let control =
+        |key: &'static str, label: &'static str, icon: Builtin, action: ScanControlAction| {
+            ui::icon_button(cx, key, label, icon)
+                .on_press(move |app: &mut App, _| super::control_task(app, Some(task_id), action))
+                .build(cx)
+        };
+    let mut out = Vec::new();
+    if summary.state == ScanState::Paused {
+        out.push(control(
+            "scans-task-resume",
+            "Resume",
+            Builtin::Play,
+            ScanControlAction::Resume,
+        ));
+    } else if running {
+        out.push(control(
+            "scans-task-pause",
+            "Pause",
+            Builtin::Pause,
+            ScanControlAction::Pause,
+        ));
+    }
+    if running {
+        out.push(control(
+            "scans-task-stop",
+            "Stop",
+            Builtin::CircleX,
+            ScanControlAction::Stop,
+        ));
+    } else {
+        out.push(
+            ui::icon_button(cx, "scans-task-rerun", "Rerun", Builtin::Refresh)
+                .on_press(move |app: &mut App, _| super::rerun_task(app, task_id))
+                .build(cx),
+        );
+    }
+    let rename_to = summary.name.clone();
+    out.push(
+        ui::icon_button(cx, "scans-task-rename", "Rename", Builtin::Pencil)
+            .on_press(move |app: &mut App, _| {
+                app.scans.renaming = Some((task_id, rename_to.clone()));
+            })
+            .build(cx),
+    );
+    out.push(
+        ui::icon_button(cx, "scans-task-delete", "Delete scan", Builtin::Trash)
+            .on_press(move |app: &mut App, _| super::delete_task(app, task_id))
+            .build(cx),
+    );
+    out
+}
+
+/// The chosen scan: its name, state and controls in the strip, then its progress and the
+/// Issues, Requests and Log of its results.
+fn scan_part(
+    app: &App,
+    cx: &Cx,
+    size: Size,
+    summary: &ScanTaskSummary,
+    detail: Option<&ScanTaskDetail>,
+    width: f32,
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.scans;
+    let task_id = summary.id;
+
+    let strip = ui::part::title_strip(
+        t,
+        "scans-detail-strip",
+        Some(&summary.name),
+        None,
+        Some((
+            format!("{}, {}", summary.kind.label(), summary.state.label()),
+            state_tone(summary.state),
+        )),
+        controls(cx, summary),
+    );
 
     // The progress line: the bar, then the counts as separate words.
-    let frac = progress_fraction(&summary);
-    let counts = [
-        format!("{} pages", summary.pages_crawled),
-        format!("{} found", summary.paths_found),
-        format!("{} requests", summary.requests_sent),
-    ];
+    let frac = progress_fraction(summary);
     let mut progress = row()
         .key("scans-progress-strip")
         .w_full()
@@ -312,11 +401,25 @@ pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
                 .min_w(120.0),
         );
     if size != Size::Compact {
-        for c in counts {
+        for c in [
+            format!("{} pages", summary.pages_crawled),
+            format!("{} found", summary.paths_found),
+            format!("{} requests", summary.requests_sent),
+        ] {
             progress = progress.child(role::label(t, c).color(t.colors.text_muted).shrink(0.0));
         }
     }
-    let mut top = col().w_full().shrink(0.0).child(progress);
+    let mut top = col().w_full().shrink(0.0).pad_xy(0.0, space::XS);
+    top = match &s.renaming {
+        Some((rid, draft)) if *rid == task_id => top.child(rename_bar(cx, draft)),
+        _ => top.child(progress),
+    };
+    let edges = weft::Edges {
+        top: 0.0,
+        right: tk.inset,
+        bottom: space::SM,
+        left: tk.inset,
+    };
     if let Some(url) = summary
         .current_url
         .as_ref()
@@ -325,12 +428,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
         top = top.child(
             row()
                 .w_full()
-                .pad_edges(weft::Edges {
-                    top: 0.0,
-                    right: tk.inset,
-                    bottom: space::SM,
-                    left: tk.inset,
-                })
+                .pad_edges(edges)
                 .gap(tk.gap)
                 .child(role::label(t, "Now").color(t.colors.text_muted).shrink(0.0))
                 .child(
@@ -344,17 +442,12 @@ pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
         top = top.child(
             col()
                 .w_full()
-                .pad_edges(weft::Edges {
-                    top: 0.0,
-                    right: tk.inset,
-                    bottom: space::SM,
-                    left: tk.inset,
-                })
+                .pad_edges(edges)
                 .child(Banner::callout("scans-task-error", Tone::Danger, err.clone()).build(cx)),
         );
     }
 
-    let issues_n = detail.map_or(issue_total(&summary), |d| {
+    let issues_n = detail.map_or(issue_total(summary), |d| {
         d.issues.len() + d.endpoint_findings.len()
     });
     let requests = detail.map(request_rows);
@@ -384,13 +477,19 @@ pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
         app.scans.detail_tabs_open = open;
     })
     .build(cx);
+    let tab_row = row()
+        .key("scans-detail-tab-row")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::XS)
+        .child(tabs);
 
+    let table_w = width;
     let body = match s.detail_tab {
-        DetailTab::Overview => issues_view(app, cx, detail, size, span),
-        DetailTab::Discovered => requests_view(cx, requests),
+        DetailTab::Overview => issues_view(app, cx, detail, table_w),
+        DetailTab::Discovered => requests_view(cx, requests, table_w),
         DetailTab::Log => log_view(cx, detail),
     };
-
     let items = match (&s.menu_msg, &s.menu_url) {
         (Some(m), _) => message::menu(app, cx, m, MenuKind::default()),
         (None, Some(url)) => {
@@ -406,30 +505,16 @@ pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
     };
     let results = ContextMenu::new(
         "scans-message-menu",
-        col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(ui::section_header(
-                cx,
-                "scans-detail-tab-head",
-                "Results",
-                [tabs],
-            ))
-            .child(body),
+        col().w_full().grow(1.0).h(0.0).child(body),
     )
     .items(items)
     .bind(&s.menu, |app: &mut App| &mut app.scans.menu)
     .build(cx);
 
-    col()
-        .key("scans-detail")
-        .w_full()
-        .grow(1.0)
-        .h_full()
-        .child(header)
-        .child(top)
-        .child(results)
+    ui::part("scans-detail")
+        .bar(strip)
+        .body([top, tab_row, results.grow(1.0).h(0.0)])
+        .build(t)
 }
 
 fn rename_bar(cx: &Cx, draft: &str) -> El<App> {
@@ -438,7 +523,7 @@ fn rename_bar(cx: &Cx, draft: &str) -> El<App> {
         .key("scans-rename-bar")
         .w_full()
         .shrink(0.0)
-        .h(tk.control_h + 2.0 * space::SM)
+        .h(tk.control_h)
         .pad_xy(tk.inset, 0.0)
         .gap(tk.gap)
         .align(Align::Center)
@@ -466,117 +551,14 @@ fn rename_bar(cx: &Cx, draft: &str) -> El<App> {
         )
 }
 
-/// The selected scan's one row: its name and state, then its controls.
-fn summary_bar(app: &App, cx: &Cx, summary: &ScanTaskSummary, width: f32) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let task_id = summary.id;
-    let running = summary.state.is_running();
-    let name = summary.name.clone();
-    let name_w = text_w(tk.text.body.size, &name).clamp(72.0, 240.0);
-    let state = format!("{}, {}", summary.kind.label(), summary.state.label());
-    let state_w = text_w(tk.text.label.size, &state);
-    let mut tb = ui::toolbar("scans-detail-toolbar", width)
-        .start(Item::new(
-            role::body_strong(t, name.clone())
-                .tooltip(name.clone())
-                .min_w(0.0)
-                .max_w(240.0),
-            name_w,
-        ))
-        .start(
-            Item::new(
-                role::label(t, state.clone()).color(t.colors.text_muted),
-                state_w,
-            )
-            .fold(5, MenuOption::new(state).disabled(true)),
-        );
-
-    let control = |key: &str, label: &'static str, action: ScanControlAction, kind: Kind| {
-        Item::new(
-            ui::button(cx, key, label, kind)
-                .on_press(move |app: &mut App, _| {
-                    super::control_task(app, Some(task_id), action);
-                })
-                .build(cx),
-            control_w(t, label),
-        )
-        .fold(
-            3,
-            MenuOption::new(label).on_press(move |app, _| {
-                super::control_task(app, Some(task_id), action);
-            }),
-        )
-    };
-    if summary.state == ScanState::Paused {
-        tb = tb.end(control(
-            "scans-task-resume",
-            "Resume",
-            ScanControlAction::Resume,
-            Kind::Quiet,
-        ));
-    } else if running {
-        tb = tb.end(control(
-            "scans-task-pause",
-            "Pause",
-            ScanControlAction::Pause,
-            Kind::Quiet,
-        ));
-    }
-    if running {
-        tb = tb.end(control(
-            "scans-task-stop",
-            "Stop",
-            ScanControlAction::Stop,
-            Kind::Danger,
-        ));
-    } else {
-        tb = tb.end(
-            Item::new(
-                ui::button(cx, "scans-task-rerun", "Rerun", Kind::Quiet)
-                    .on_press(move |app: &mut App, _| super::rerun_task(app, task_id))
-                    .build(cx),
-                control_w(t, "Rerun"),
-            )
-            .fold(
-                3,
-                MenuOption::new("Rerun").on_press(move |app, _| super::rerun_task(app, task_id)),
-            ),
-        );
-    }
-    let rename_to = name.clone();
-    tb.end(Item::new(
-        ui::icon_button(cx, "scans-task-rename", "Rename", Builtin::Pencil)
-            .on_press(move |app: &mut App, _| {
-                app.scans.renaming = Some((task_id, rename_to.clone()));
-            })
-            .build(cx)
-            .tooltip("Rename"),
-        tk.control_h,
-    ))
-    .end(Item::new(
-        ui::icon_button(cx, "scans-task-delete", "Delete scan", Builtin::Trash)
-            .on_press(move |app: &mut App, _| super::delete_task(app, task_id))
-            .build(cx)
-            .tooltip("Delete scan"),
-        tk.control_h,
-    ))
-    .build(app, cx)
-}
-
-fn issues_view(
-    app: &App,
-    cx: &Cx,
-    detail: Option<&ScanTaskDetail>,
-    size: Size,
-    span: (f32, f32),
-) -> El<App> {
+/// The Issues tab: the scan's issues and endpoint findings on the shared table.
+fn issues_view(app: &App, cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) -> El<App> {
     let t = cx.theme();
     let s = &app.scans;
     let issues: &[AuditIssue] = detail.map_or(&[], |d| d.issues.as_slice());
     let endpoints: &[EndpointFinding] = detail.map_or(&[], |d| d.endpoint_findings.as_slice());
     if detail.is_none() {
-        return ui::empty_state(cx, "scans-issues-loading", "Loading the scan…", None, None);
+        return ui::loading_state(cx, "scans-issues-loading", "Reading the scan…");
     }
     if issues.is_empty() && endpoints.is_empty() {
         return ui::empty_state(
@@ -589,15 +571,13 @@ fn issues_view(
     }
 
     let ink = grid::Ink::of(t);
-    let wide = size != Size::Compact;
-    let mut cols = vec![
-        ("Severity", table::fit(&ink, "Critical"), false),
-        ("Issue", W::Grow(1.6), false),
+    let cols = [
+        grid::Col::text("Severity", 96.0),
+        grid::Col::fill("Issue", 180.0),
+        grid::Col::text("Confidence", 120.0).drops(1),
+        grid::Col::fill("Where", 200.0),
     ];
-    if wide {
-        cols.push(("Confidence", table::fit(&ink, "Confidence"), false));
-    }
-    cols.push(("Where", W::Grow(2.0), false));
+    let table = grid::Table::new(&ink, &cols).fit(width);
 
     let sev_color = |sev: &str| match sev.to_ascii_lowercase().as_str() {
         "critical" | "high" => t.colors.danger,
@@ -605,91 +585,50 @@ fn issues_view(
         _ => ink.body,
     };
 
-    let mut rows =
-        col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, "scans-issues-list", ui::Surface::Island);
+    let mut rows = Vec::new();
     for (idx, issue) in issues.iter().enumerate() {
         let sel = SelectedFinding::AuditIssue(idx);
         let proof = issue.traffic_ids.first().copied();
-        let mut cells = vec![
-            table::words(&ink, sentence(&issue.severity), sev_color(&issue.severity)),
-            table::words(&ink, issue.title.clone(), ink.body),
-        ];
-        if wide {
-            cells.push(table::words(
+        let cells = [
+            grid::words(&ink, sentence(&issue.severity), sev_color(&issue.severity)),
+            grid::words(&ink, issue.title.clone(), ink.body),
+            grid::words(&ink, confidence_label(issue.confidence), ink.body),
+            grid::mono(
                 &ink,
-                confidence_label(issue.confidence),
-                ink.body,
-            ));
-        }
-        cells.push(table::data(
-            &ink,
-            format!(
-                "{} {} ({})",
-                issue.method, issue.url, issue.insertion_point.name
+                format!(
+                    "{} {} ({})",
+                    issue.method, issue.url, issue.insertion_point.name
+                ),
+                ink.muted,
             ),
-            ink.muted,
-        ));
-        let row = table::row_of(
-            &ink,
-            format!("scans-issue-{idx}"),
-            s.selected_finding == Some(sel),
-            &cols,
-            cells,
-        )
-        .on_press(move |app: &mut App| select_finding(app, sel, proof));
-        rows = rows.child(row_menu(row, &issue.method, &issue.url, proof));
+        ];
+        let row = table
+            .row(s.selected_finding == Some(sel), cells.into_iter().map(Some))
+            .key(format!("scans-issue-{idx}"))
+            .on_press(move |app: &mut App| select_finding(app, sel, proof));
+        rows.push(row_menu(row, &issue.method, &issue.url, proof));
     }
     for (idx, finding) in endpoints.iter().enumerate() {
         let sel = SelectedFinding::EndpointFinding(idx);
         let sev = severity_name_from_api(finding.severity);
         let proof = finding.traffic_id;
-        let mut cells = vec![
-            table::words(&ink, sentence(&sev), sev_color(&sev)),
-            table::words(&ink, finding.title.clone(), ink.body),
+        let cells = [
+            grid::words(&ink, sentence(&sev), sev_color(&sev)),
+            grid::words(&ink, finding.title.clone(), ink.body),
+            grid::words(&ink, finding.category.clone(), ink.body),
+            grid::mono(
+                &ink,
+                format!("{} {}", finding.method, finding.url),
+                ink.muted,
+            ),
         ];
-        if wide {
-            cells.push(table::words(&ink, finding.category.clone(), ink.body));
-        }
-        cells.push(table::data(
-            &ink,
-            format!("{} {}", finding.method, finding.url),
-            ink.muted,
-        ));
-        let row = table::row_of(
-            &ink,
-            format!("scans-ep-finding-{idx}"),
-            s.selected_finding == Some(sel),
-            &cols,
-            cells,
-        )
-        .on_press(move |app: &mut App| select_finding(app, sel, proof));
-        rows = rows.child(row_menu(row, &finding.method, &finding.url, proof));
+        let row = table
+            .row(s.selected_finding == Some(sel), cells.into_iter().map(Some))
+            .key(format!("scans-ep-finding-{idx}"))
+            .on_press(move |app: &mut App| select_finding(app, sel, proof));
+        rows.push(row_menu(row, &finding.method, &finding.url, proof));
     }
-
-    let list = col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(table::head(cx, &ink, "scans-issues-head", &cols))
-        .child(rows);
-    let Some(sel) = s.selected_finding else {
-        return list;
-    };
-    let split = ui::split(
-        "scans-issues-split",
-        "Resize the issues and the selected issue",
-        &s.split_issues,
-        span,
-    )
-    .axis(ui::Axis::Vertical);
-    let inspector = finding_inspector(app, cx, sel, issues, endpoints, size, split.layout().second);
-    split.build(cx, list, col().child(inspector), |app| {
-        &mut app.scans.split_issues
-    })
+    table.list(cx, "scans-issues-table", "scans-issues-list", rows, None)
 }
 
 /// A labelled line of the inspector: the name muted on the left, the words after it.
@@ -708,7 +647,9 @@ fn fact(cx: &Cx, name: &str, value: El<App>) -> El<App> {
         .child(value.w(0.0).grow(1.0).min_w(0.0))
 }
 
-fn finding_inspector(
+/// The chosen issue: its words as a part, beside its proof exchange on the shared pair when it
+/// has one.
+fn finding_area(
     app: &App,
     cx: &Cx,
     sel: SelectedFinding,
@@ -719,7 +660,6 @@ fn finding_inspector(
 ) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let s = &app.scans;
 
     let mut facts = col()
         .key("scans-finding-meta")
@@ -727,10 +667,19 @@ fn finding_inspector(
         .shrink(0.0)
         .pad_xy(tk.inset, tk.block)
         .gap(space::XS);
-    let (proof, method, url) = match sel {
+    let (title, proof, method, url) = match sel {
         SelectedFinding::AuditIssue(idx) => {
             let Some(issue) = issues.get(idx) else {
-                return ui::empty_state(cx, "scans-inspector-none", "Issue gone", None, None);
+                return ui::part("scans-finding")
+                    .title("Issue")
+                    .body([ui::empty_state(
+                        cx,
+                        "scans-inspector-none",
+                        "Issue gone",
+                        None,
+                        None,
+                    )])
+                    .build(t);
             };
             facts = facts
                 .child(role::body_strong(t, issue.title.clone()))
@@ -742,9 +691,9 @@ fn finding_inspector(
                     role::data(t, issue.payload.clone()).tooltip(issue.payload.clone()),
                 ));
             }
-            if let Some(d) = &s.proof_detail {
+            if let Some(d) = &app.scans.proof {
                 for (before, matched, after) in
-                    evidence_snippets(&d.response_text, &issue.evidence, 60)
+                    evidence_snippets(&d.detail.response_text, &issue.evidence, 60)
                 {
                     let snip = format!("{before}[{matched}]{after}");
                     facts = facts.child(fact(
@@ -768,6 +717,7 @@ fn finding_inspector(
                 facts = facts.child(fact(cx, "Finding", role::body(t, fid.clone())));
             }
             (
+                "Issue",
                 issue.traffic_ids.first().copied(),
                 issue.method.clone(),
                 issue.url.clone(),
@@ -775,7 +725,16 @@ fn finding_inspector(
         }
         SelectedFinding::EndpointFinding(idx) => {
             let Some(f) = endpoints.get(idx) else {
-                return ui::empty_state(cx, "scans-inspector-ep-none", "Finding gone", None, None);
+                return ui::part("scans-finding")
+                    .title("Finding")
+                    .body([ui::empty_state(
+                        cx,
+                        "scans-inspector-ep-none",
+                        "Finding gone",
+                        None,
+                        None,
+                    )])
+                    .build(t);
             };
             facts = facts
                 .child(role::body_strong(t, f.title.clone()))
@@ -804,72 +763,110 @@ fn finding_inspector(
             if let Some(fid) = &f.finding_id {
                 facts = facts.child(fact(cx, "Finding", role::body(t, fid.clone())));
             }
-            (f.traffic_id, f.method.clone(), f.url.clone())
+            ("Finding", f.traffic_id, f.method.clone(), f.url.clone())
         }
     };
 
-    let exchange = if let Some(err) = &s.proof_error {
-        col().w_full().grow(1.0).pad(tk.inset).child(
-            Banner::callout("scans-proof-err", Tone::Danger, err.clone())
-                .title("The proof exchange could not be read")
-                .build(cx),
-        )
-    } else if let Some(id) = proof {
-        let msg = match &s.proof_detail {
-            Some(d) => Message::from_detail(d, "Scans"),
-            None => recorded(&method, &url, id),
-        };
-        let (req, resp) = match &s.proof_detail {
-            Some(d) => (d.request_text.clone(), d.response_text.clone()),
-            None => ("Loading…".to_string(), "Loading…".to_string()),
-        };
-        let half = |key: &str, title: &str, text: String| {
-            let version = ui::text_version(&text);
-            with_menu(
-                col()
-                    .w_full()
-                    .h_full()
-                    .child(ui::section_header(cx, &format!("{key}-head"), title, []))
-                    .child(ui::code_view(format!("{key}-{id}"), text, version).build(cx)),
-                msg.clone(),
-            )
-        };
-        ui::split(
-            "scans-proof-split",
-            "Resize the request and the response",
-            &s.split_proof,
-            span,
-        )
-        .stack(size == Size::Compact)
-        .build(
-            cx,
-            half("scans-proof-req", "Request", req),
-            half("scans-proof-resp", "Response", resp),
-            |app| &mut app.scans.split_proof,
-        )
-    } else {
-        ui::empty_state(
-            cx,
-            "scans-proof-none",
-            "No proof exchange",
-            Some("This finding was not recorded with a request."),
-            None,
-        )
-    };
-
-    col()
+    let scroll = col()
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(facts)
-        .child(col().w_full().grow(1.0).h(0.0).child(exchange))
+        .fade_scroll_y(cx, "scans-finding-scroll", ui::Surface::Island)
+        .child(facts);
+    let Some(id) = proof else {
+        return ui::part("scans-finding")
+            .title(title)
+            .body([
+                scroll,
+                role::label(
+                    t,
+                    "This one was not recorded with a request, so there is no exchange to show.",
+                )
+                .color(t.colors.text_muted)
+                .max_lines(3)
+                .key("scans-proof-none")
+                .pad_xy(tk.inset, tk.block),
+            ])
+            .build(t);
+    };
+    let facts = ui::part("scans-finding")
+        .title(title)
+        .body([scroll])
+        .build(t);
+    let split = ui::split(
+        "scans-proof-split",
+        "Resize the issue and its exchange",
+        &app.scans.split_proof,
+        span,
+    )
+    .stack(size == Size::Compact)
+    .initial(0.34)
+    .min(280.0, 360.0);
+    let pair_w = split.layout().second.0;
+    split.build(
+        cx,
+        facts,
+        proof_pair(app, cx, id, &method, &url, pair_w),
+        |app| &mut app.scans.split_proof,
+    )
 }
 
-fn requests_view(cx: &Cx, requests: Option<(Vec<RequestRow>, String)>) -> El<App> {
+/// The issue's proof exchange: its request as sent and the response it got.
+fn proof_pair(app: &App, cx: &Cx, id: i64, method: &str, url: &str, width: f32) -> El<App> {
+    let s = &app.scans;
+    let shown = s.proof.as_ref().filter(|d| d.detail.record.id == id);
+    let failed = s
+        .proof_error
+        .as_ref()
+        .map(|e| format!("The exchange could not be read: {e}. Choose the issue again to retry."));
+    let msg = match shown {
+        Some(d) => Message::from_detail(&d.detail, "Scans"),
+        None => recorded(method, url, id),
+    };
+    let half = |which: Which| {
+        let (words, model, get): (&str, _, fn(&mut App) -> &mut weft::kit::ContextMenuModel) =
+            match which {
+                Which::Request => ("Reading the request…", &s.proof_request_menu, |app| {
+                    &mut app.scans.proof_request_menu
+                }),
+                Which::Response => ("Reading the response…", &s.proof_response_menu, |app| {
+                    &mut app.scans.proof_response_menu
+                }),
+            };
+        let words = failed.as_deref().unwrap_or(words);
+        let half = match shown {
+            Some(d) => Half::read(&d.view, which, s.proof_rev, words),
+            None => Half::empty(words),
+        };
+        let items = if model.is_open() {
+            message::menu(app, cx, &msg, MenuKind::default())
+        } else {
+            Vec::new()
+        };
+        half.menu(model, get, items)
+    };
+    Pair::new("scans-proof", &s.pair, |app| &mut app.scans.pair)
+        .width(width)
+        .hide(hide_finding)
+        .request(half(Which::Request))
+        .response(half(Which::Response))
+        .build(cx)
+}
+
+/// Hide: the issue and its exchange go.
+fn hide_finding(app: &mut App, _: &mut Act) {
+    let s = &mut app.scans;
+    s.selected_finding = None;
+    s.proof = None;
+    s.proof_error = None;
+}
+
+/// The Requests tab: what the scan found, as requests the tools can load.
+fn requests_view(cx: &Cx, requests: Option<(Vec<RequestRow>, String)>, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let Some((rows, summary)) = requests else {
-        return ui::empty_state(cx, "scans-disc-loading", "Loading the scan…", None, None);
+        return ui::loading_state(cx, "scans-disc-loading", "Reading the scan…");
     };
     if rows.is_empty() {
         return ui::empty_state(
@@ -882,32 +879,28 @@ fn requests_view(cx: &Cx, requests: Option<(Vec<RequestRow>, String)>) -> El<App
     }
     let ink = grid::Ink::of(t);
     let cols = [
-        ("Method", table::fit(&ink, "OPTIONS"), false),
-        ("URL", W::Grow(2.4), false),
-        ("Status", table::fit(&ink, "Status"), true),
-        ("Found as", W::Grow(1.4), false),
+        grid::Col::text("Method", 88.0),
+        grid::Col::fill("URL", 240.0),
+        grid::Col::num("Status", 80.0),
+        grid::Col::fill("Found as", 160.0),
     ];
-    let mut list =
-        col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, "scans-disc-list", ui::Surface::Island);
-    for (idx, r) in rows.iter().enumerate() {
-        let row = table::row_of(
-            &ink,
-            format!("scans-req-{idx}"),
-            false,
-            &cols,
-            vec![
-                table::data(&ink, r.method.clone(), ink.body),
-                table::data(&ink, r.url.clone(), ink.body),
-                table::figure(&ink, r.status.clone()),
-                table::words(&ink, r.note.clone(), ink.muted),
-            ],
-        );
-        list = list.child(row_menu(row, &r.method, &r.url, r.record));
-    }
+    let table = grid::Table::new(&ink, &cols).fit(width);
+    let lines: Vec<El<App>> = rows
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let cells = [
+                grid::mono(&ink, r.method.clone(), ink.body),
+                grid::mono(&ink, r.url.clone(), ink.body),
+                grid::figure(&ink, r.status.clone()),
+                grid::words(&ink, r.note.clone(), ink.muted),
+            ];
+            let line = table
+                .row(false, cells.into_iter().map(Some))
+                .key(format!("scans-req-{idx}"));
+            row_menu(line, &r.method, &r.url, r.record)
+        })
+        .collect();
     let mut out = col().w_full().grow(1.0).h(0.0);
     if !summary.is_empty() {
         out = out.child(
@@ -925,10 +918,10 @@ fn requests_view(cx: &Cx, requests: Option<(Vec<RequestRow>, String)>) -> El<App
                 ),
         );
     }
-    out.child(table::head(cx, &ink, "scans-disc-head", &cols))
-        .child(list)
+    out.child(table.list(cx, "scans-disc-table", "scans-disc-list", lines, None))
 }
 
+/// The Log tab: what the scan did, as the code view shows text.
 fn log_view(cx: &Cx, detail: Option<&ScanTaskDetail>) -> El<App> {
     let Some(lines) = detail.map(|d| &d.log).filter(|l| !l.is_empty()) else {
         return ui::empty_state(
@@ -952,5 +945,20 @@ fn log_view(cx: &Cx, detail: Option<&ScanTaskDetail>) -> El<App> {
         .collect::<Vec<_>>()
         .join("\n");
     let version = ui::text_version(&text);
-    ui::code_view("scans-live-log", text, version).build(cx)
+    let tk = Tokens::of(cx.theme());
+    col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .pad_edges(weft::Edges {
+            top: 0.0,
+            right: tk.inset,
+            bottom: tk.inset,
+            left: tk.inset,
+        })
+        .child(ui::part::well(
+            cx.theme(),
+            "scans-log-well",
+            [ui::code_view("scans-live-log", text, version).build(cx)],
+        ))
 }

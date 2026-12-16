@@ -128,6 +128,14 @@ pub fn has_hooks(app: &App) -> bool {
     !app.match_replace.script.hooks.is_empty()
 }
 
+/// The editor's title: the shown hook's phase.
+pub fn editor_title(app: &App) -> String {
+    shown(&app.match_replace.script).map_or_else(
+        || "Script".to_string(),
+        |hook| format!("Luau script, {} phase", hook.phase),
+    )
+}
+
 /// The selected hook's script.
 pub fn editor(app: &App, cx: &Cx) -> El<App> {
     let Some(hook) = shown(&app.match_replace.script) else {
@@ -143,13 +151,8 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
         .key("intercept-hook-script-box")
         .role(Role::Region)
         .w_full()
-        .h_full()
-        .child(ui::section_header(
-            cx,
-            "intercept-hook-script-head",
-            &format!("Luau script, {} phase", hook.phase),
-            None,
-        ))
+        .grow(1.0)
+        .h(0.0)
         .child(ui::code_editor(
             cx,
             "intercept-hook-script",

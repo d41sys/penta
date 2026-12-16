@@ -67,9 +67,13 @@ press intruder-add-marker
 press intruder-mode
 tick 100
 press intruder-mode:list:0
+focus intruder-target:input
+key a cmd
+type http://127.0.0.1:{free1}
 press intruder-start
 tick 1000
 settle
+expect intruder-row-1 w > 0
 == run-select
 press intruder-row-1
 tick 100
@@ -129,7 +133,58 @@ type http://127.0.0.1:{echo}
 press intruder-start
 tick 1000
 settle
+expect intruder-row-1 w > 0
 == chain-stopped-select
 press intruder-row-1
+tick 100
+settle
+== auto-nothing-to-mark
+press intruder-tabs:0
+focus intruder-template-code:input
+select-all
+type GET /api/invoices/101 HTTP/1.1
+key Enter
+type Host: 127.0.0.1:3000
+key Enter
+key Enter
+press intruder-auto-marker
+tick 100
+settle
+== auto-marked
+focus intruder-template-code:input
+select-all
+type POST /login?next=home HTTP/1.1
+key Enter
+type Cookie: sid=abc
+key Enter
+key Enter
+type user=alice&pass=pw
+press intruder-auto-marker
+tick 100
+settle
+== template-invalid
+focus intruder-template-code:input
+select-all
+type oops
+tick 100
+settle
+== payloads-preview
+press intruder-tabs:1
+press intruder-payload-type
+tick 100
+press intruder-payload-type:list:0
+tick 100
+focus intruder-payload-add:input
+type admin
+press intruder-payload-add-button
+tick 100
+settle
+== redirects-open
+press intruder-tabs:2
+press intruder-redirect
+tick 100
+settle
+== results-after-run
+press intruder-tabs:3
 tick 100
 settle

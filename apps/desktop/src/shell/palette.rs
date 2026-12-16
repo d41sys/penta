@@ -88,6 +88,8 @@ impl Scope {
 #[derive(Clone, Debug, PartialEq)]
 enum Run {
     Pane(Pane),
+    /// Analytics & Logs with its Logger sub-tab chosen.
+    Logger,
     Tool(Tool),
     /// A row that is already what is open: it only closes the palette.
     Stay,
@@ -241,6 +243,20 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                 );
             }
         }
+    }
+    // The Logger is a sub-tab of Analytics & Logs, found by its own name.
+    if query {
+        out.push(
+            Entry::new(
+                Scope::Panes,
+                "logger",
+                "Logger",
+                Pane::Dashboard.icon(),
+                Run::Logger,
+            )
+            .keywords(["logs", "stream", "all tools"])
+            .meta(Pane::Dashboard.title()),
+        );
     }
     out.push(
         Entry::new(
@@ -512,6 +528,10 @@ impl App {
         self.palette.close();
         match run {
             Run::Pane(p) => self.open_pane(act, p),
+            Run::Logger => {
+                crate::panes::dashboard::show_logger(self);
+                self.open_pane(act, Pane::Dashboard);
+            }
             Run::Tool(tool) => {
                 let pane = tool.pane(&self.shell.chrome.last_member);
                 self.open_pane(act, pane);
@@ -566,7 +586,6 @@ pub(super) fn pane_keywords(p: Pane) -> &'static [&'static str] {
         Pane::Decoder => &["encode", "base64", "jwt", "hash"],
         Pane::Comparer => &["diff", "compare"],
         Pane::Sequencer => &["entropy", "tokens", "fips", "randomness"],
-        Pane::Logger => &["stream", "all tools"],
         Pane::Organizer => &["collections", "bookmarks", "triage"],
         Pane::Sessions => &["macros", "cookies", "auth"],
         Pane::Authz => &["bola", "idor", "rbac", "roles", "matrix"],
@@ -581,6 +600,8 @@ pub(super) fn pane_keywords(p: Pane) -> &'static [&'static str] {
             "rsi",
             "telemetry",
             "analytics",
+            "logger",
+            "logs",
         ],
         Pane::Findings => &["issues", "vulns", "retest", "sarif", "export"],
         Pane::Graph => &["dual graph", "assets", "exploration", "hypotheses"],

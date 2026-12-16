@@ -85,16 +85,15 @@ generic #shell @0,0,1280,800
          text @280.47,98,29.52,16 t="Drop" dis
         button #intercept-forward-all @329.99,90,90.43,32 lb="Forward all" dis
          text @341.99,98,66.43,16 t="Forward all" dis
-        generic @428.42,106,549.36,0
-        radiogroup #intercept-mode @985.78,90,144,32 lb="Queue view"
-         radio #intercept-mode:0 @989.78,94,56,24 lb="Held" ck tab
-          generic #intercept-mode:pill:0 @989.78,94,56,24
-          text @1003.14,98,29.28,16 t="Held"
-         radio #intercept-mode:1 @1046.78,94,79,24 lb="Handled" ck=false tab
-          text @1061,98,50.56,16 t="Handled"
-        button #intercept-rules-open @1137.78,90,77.22,32 lb="Rules" tab tip="What Intercept holds, and the rules that choose"
-         image @1149.78,99,14,14 deco
-         text @1169.78,98,33.22,16 t="Rules"
+        generic @428.42,106,594.58,0
+        radiogroup #intercept-mode @1031,90,144,32 lb="Queue view"
+         radio #intercept-mode:0 @1035,94,56,24 lb="Held" ck tab
+          generic #intercept-mode:pill:0 @1035,94,56,24
+          text @1048.36,98,29.28,16 t="Held"
+         radio #intercept-mode:1 @1092,94,79,24 lb="Handled" ck=false tab
+          text @1106.22,98,50.56,16 t="Handled"
+        button #intercept-rules-open @1183,90,32,32 lb="Intercept rules" ck=false tab tip="Intercept rules"
+         image @1192,99,14,14 deco
         generic @1223,90,32,32
          button #intercept-toolbar-more @1223,90,32,32 lb="More" tab tip="More"
           image @1232,99,14,14 deco

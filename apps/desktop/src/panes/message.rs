@@ -33,7 +33,7 @@ use crate::host::{Detail, record_url};
 use crate::panes::organizer::OrganizerItemDetail;
 use crate::panes::poc::PocTab;
 use crate::panes::{
-    Pane, comparer, decoder, findings, history, intruder, logger, organizer, poc, repeater, scans,
+    Pane, comparer, decoder, findings, history, intruder, organizer, poc, repeater, scans,
     sequencer, settings,
 };
 use crate::theme;
@@ -535,7 +535,6 @@ fn annotate_color(app: &mut App, ids: Vec<i64>, color: &'static str) {
         move |app, _, result| match result {
             Ok(()) => {
                 history::annotated(app, &what);
-                logger::annotated(app, &what);
             }
             Err(e) => app.toast(Tone::Danger, format!("Highlight not saved: {e}")),
         },

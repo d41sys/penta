@@ -21,7 +21,7 @@ use penta_core::{EventKind, WorkspaceEvent};
 use penta_proxy::{
     InterceptController, InterceptDecision, InterceptPhase, InterceptRule, QuickExclusion,
 };
-use weft::kit::{CodeEditor, ContextMenuModel, MenuOption, Tone};
+use weft::kit::{ContextMenuModel, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cx, El, Role, col, row};
 
 use crate::App;
@@ -54,6 +54,9 @@ pub enum Tab {
 /// The table's share of the body when nothing was dragged (`.icp-queue`).
 const SPLIT: f32 = 0.38;
 
+/// The Rules button, which the rules panel hangs under.
+const RULES_KEY: &str = "intercept-rules-open";
+
 pub struct State {
     /// Messages and frames the proxy holds; the Proxy header shows the count.
     pub held: usize,
@@ -68,14 +71,12 @@ pub struct State {
     /// `queue_full_forwarded` as last seen: a rise is toasted once.
     queue_full_seen: u64,
     rule_form: rules::Form,
-    /// The Rules dialog is open.
+    /// The Rules panel is open.
     rules_open: bool,
     /// The editor shows the selected frame rather than the selected HTTP message.
     ws_focus: bool,
-    /// The editor's view of a held HTTP message.
-    view: queue::View,
-    /// The view menu of a compact pane is open.
-    view_open: bool,
+    /// The shared message pair's views and Inspector state for the shown message.
+    pair: crate::panes::editor::pair::State,
     /// The held message's Action menu is open.
     action_open: bool,
     /// The table's share of the body, as last dragged.
@@ -104,8 +105,7 @@ impl Default for State {
             rule_form: rules::Form::default(),
             rules_open: false,
             ws_focus: false,
-            view: queue::View::default(),
-            view_open: false,
+            pair: raw_pair(),
             action_open: false,
             split: ui::SplitState::new(SPLIT),
             menu: ContextMenuModel::new(),
@@ -116,6 +116,14 @@ impl Default for State {
             generation: 0,
         }
     }
+}
+
+/// The pair's state with both halves on Raw: a held message is read as it goes on the wire.
+fn raw_pair() -> crate::panes::editor::pair::State {
+    let mut pair = crate::panes::editor::pair::State::default();
+    pair.request = crate::panes::editor::view::Mode::Raw;
+    pair.response = crate::panes::editor::view::Mode::Raw;
+    pair
 }
 
 impl State {
@@ -177,6 +185,7 @@ pub fn refresh_frames(app: &mut App) {
 }
 
 pub fn opened(app: &mut App, act: &mut Act) {
+    crate::panes::editor::pair::load_wrap(app, |s| &mut s.intercept.pair);
     refresh(app);
     ws::refresh(app);
     if app.intercept.tab == Tab::Queue {
@@ -255,7 +264,11 @@ fn set_tab(app: &mut App, act: &mut Act, tab: Tab) {
     }
 }
 
-fn open_rules(app: &mut App) {
+fn set_rules_open(app: &mut App, open: bool) {
+    if !open {
+        rules::close(app);
+        return;
+    }
     app.intercept.rules_open = true;
     refresh(app);
     ws::refresh(app);
@@ -328,11 +341,15 @@ fn action_bar(app: &App, cx: &Cx, width: f32) -> El<App> {
             set_tab(s, a, if i == 1 { Tab::History } else { Tab::Queue });
         })
         .build(cx);
-    let rules = ui::button(cx, "intercept-rules-open", "Rules", Kind::Quiet)
-        .icon(Builtin::Sliders)
-        .on_press(|s: &mut App, _| open_rules(s))
+    let panel = rules::panel(app, cx);
+    let rules_on = panel.is_some();
+    let rules = ui::icon_button(cx, RULES_KEY, "Intercept rules", Builtin::Sliders)
+        .selected(rules_on)
+        .expanded(rules_on)
+        .on_press(move |s: &mut App, _| set_rules_open(s, !rules_on))
         .build(cx)
-        .tooltip("What Intercept holds, and the rules that choose");
+        .shrink(0.0)
+        .children(panel);
 
     let fixed = [
         switch_w,
@@ -340,7 +357,7 @@ fn action_bar(app: &App, cx: &Cx, width: f32) -> El<App> {
         control_w(t, "Drop", true),
         control_w(t, "Forward all", false),
         segmented_w(t, &modes),
-        control_w(t, "Rules", true),
+        tk.control_h,
         tk.control_h,
     ];
     let used: f32 = fixed.iter().sum::<f32>() + tk.gap * (fixed.len() + 1) as f32;
@@ -390,10 +407,7 @@ fn action_bar(app: &App, cx: &Cx, width: f32) -> El<App> {
                 }),
             ),
         )
-        .end(Item::new(rules, fixed[5]).fold(
-            1,
-            MenuOption::new("Rules").on_press(|s: &mut App, _| open_rules(s)),
-        ));
+        .end(Item::new(rules, fixed[5]));
     let request = shown_http
         && s.queue
             .selected_held()
@@ -475,14 +489,6 @@ fn idle(app: &App, cx: &Cx) -> El<App> {
     )
 }
 
-/// A raw message as React's `CodeEditor` shows it: `lang` colouring, line numbers and a Copy
-/// button; read-only until it is given an `on_change`. Place it with [`ui::code_editor`].
-fn code(key: &str, label: String, source: &str, lang: &str) -> CodeEditor<App> {
-    CodeEditor::new(key.to_string(), label, source)
-        .language(lang)
-        .read_only(true)
-}
-
 /// `HH:MM:SS` (UTC) of a Unix-millisecond time.
 fn clock(ms: u64) -> String {
     let secs = ms / 1000;
@@ -546,8 +552,11 @@ fn body(app: &App, cx: &Cx, size: Size) -> El<App> {
     .axis(ui::Axis::Vertical)
     .build(
         cx,
-        queue::table(app, cx, size),
-        queue::editor(app, cx, size),
+        ui::part("intercept-held")
+            .title("Held")
+            .body([queue::table(app, cx, size)])
+            .build(cx.theme()),
+        queue::editor(app, cx),
         |s| &mut s.intercept.split,
     )
 }
@@ -572,7 +581,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 .h(0.0)
                 .child(body(app, cx, size)),
         )
-        .children(rules::dialog(app, cx))
 }
 
 #[cfg(test)]
@@ -588,5 +596,46 @@ mod tests {
         assert_eq!(traffic_url("shop.example:80", "x"), "shop.example:80/x");
         assert_eq!(traffic_url("h:80", "http://h/p"), "http://h/p");
         assert_eq!(clock(((13 * 60 + 5) * 60 + 9) * 1000 + 999), "13:05:09");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn the_rules_panel_hangs_from_its_button_and_stays_in_the_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut rt = weft::Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        let mut opts = weft::script::Options::new("intercept-rules-panel", temp.path());
+        opts.pictures = false;
+        // The page the layout lint calls `rule-edit`: a saved rule being edited, which makes the
+        // form taller than the window.
+        let setup = "size 1280 800\nkey 2 cmd\ntick 100\nsettle\n\
+             press intercept-start-proxy\ntick 300\nsettle\n\
+             press intercept-rules-open\ntick 100\nsettle\n\
+             focus intercept-rule-host:input\ntype api.example\n\
+             press intercept-rule-submit\ntick 200\nsettle\n\
+             press intercept-rule-2-edit\ntick 100\nsettle";
+        weft::script::run(&mut rt, setup, &opts).unwrap();
+        for (w, h) in [(1280.0_f32, 800.0_f32), (900.0, 600.0)] {
+            weft::script::run(&mut rt, &format!("key Escape\nsize {w} {h}\ntick 100\nsettle\npress intercept-rules-open\ntick 100\nsettle"), &opts).unwrap();
+            let panel = rt.rect_of("intercept-rules-panel").expect("the panel");
+            let button = rt.rect_of("intercept-rules-open").expect("the button");
+            assert!(
+                (panel.x + panel.w - (button.x + button.w)).abs() <= 8.0,
+                "right edges: panel {panel:?}, button {button:?} at {w}x{h}"
+            );
+            assert!(
+                panel.y >= button.y + button.h && panel.y + panel.h <= h - 16.0,
+                "panel {panel:?} is not between its button and the window's bottom at {w}x{h}"
+            );
+        }
     }
 }

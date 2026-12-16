@@ -168,8 +168,20 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             script::has_hooks(app).then(|| script::editor(app, cx)),
         ),
     };
+    let title = match s.mode {
+        Mode::Http => http::editor_title(app).to_string(),
+        Mode::WebSocket => ws::editor_title(app).to_string(),
+        Mode::Script => script::editor_title(app),
+    };
+    let list = ui::part("match-replace-rules")
+        .title(match s.mode {
+            Mode::Script => "Hooks",
+            _ => "Rules",
+        })
+        .body([first])
+        .build(cx.theme());
     let body = match second {
-        None => first,
+        None => list,
         Some(second) => ui::split(
             "match-replace-split",
             "Resize rules and editor",
@@ -177,7 +189,15 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             (width, app.below_toolbar(cx, Pane::MatchReplace)),
         )
         .axis(ui::Axis::Vertical)
-        .build(cx, first, second, |s| &mut s.match_replace.split),
+        .build(
+            cx,
+            list,
+            ui::part("match-replace-editor")
+                .title(title)
+                .body([second])
+                .build(cx.theme()),
+            |s| &mut s.match_replace.split,
+        ),
     };
     col()
         .key("match-replace-pane")

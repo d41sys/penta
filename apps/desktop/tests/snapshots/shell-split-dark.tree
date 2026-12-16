@@ -100,16 +100,15 @@ generic #shell @0,0,1512,949 hov
            text @280.47,98,29.52,16 t="Drop" dis
           button #intercept-forward-all @329.99,90,90.43,32 lb="Forward all" dis
            text @341.99,98,66.43,16 t="Forward all" dis
-          generic @428.42,106,29.36,0
-          radiogroup #intercept-mode @465.78,90,144,32 lb="Queue view"
-           radio #intercept-mode:0 @469.78,94,56,24 lb="Held" ck tab
-            generic #intercept-mode:pill:0 @469.78,94,56,24
-            text @483.14,98,29.28,16 t="Held"
-           radio #intercept-mode:1 @526.78,94,79,24 lb="Handled" ck=false tab
-            text @541,98,50.56,16 t="Handled"
-          button #intercept-rules-open @617.78,90,77.22,32 lb="Rules" tab tip="What Intercept holds, and the rules that choose"
-           image @629.78,99,14,14 deco
-           text @649.78,98,33.22,16 t="Rules"
+          generic @428.42,106,74.58,0
+          radiogroup #intercept-mode @511,90,144,32 lb="Queue view"
+           radio #intercept-mode:0 @515,94,56,24 lb="Held" ck tab
+            generic #intercept-mode:pill:0 @515,94,56,24
+            text @528.36,98,29.28,16 t="Held"
+           radio #intercept-mode:1 @572,94,79,24 lb="Handled" ck=false tab
+            text @586.22,98,50.56,16 t="Handled"
+          button #intercept-rules-open @663,90,32,32 lb="Intercept rules" ck=false tab tip="Intercept rules"
+           image @672,99,14,14 deco
           generic @703,90,32,32
            button #intercept-toolbar-more @703,90,32,32 lb="More" tab tip="More"
             image @712,99,14,14 deco
@@ -154,57 +153,74 @@ generic #shell @0,0,1512,949 hov
              text @789,94,22.25,16 t="GET"
              text @819.25,94,55.21,16 t="Request 1"
          toolbar #repeater-toolbar @761,122,742,48
-          generic #repeater-target @777,130,324,32 tip="Origin a request line with a path is sent to"
-           textbox #repeater-target:input @787,131,304,30 lb="Replay target URL" v="http://127.0.0.1:3000" ph="https://example.com:8443" sel=[21,21] caret=21 tab sc=0,0,0,0 end
-          button #repeater-send @1109,130,74.98,32 lb="Send" tab tip="Send the request through the scope policy (⌘↵)"
-           image @1121,139,14,14 deco
-           text @1141,138,30.98,16 t="Send"
-          button #repeater-back @1191.98,130,32,32 lb="Previous send" dis tip="Previous send"
-           image @1200.98,139,14,14 deco dis
-          generic @1231.98,130,124.03,32
-           combobox #repeater-history @1231.98,130,124.03,32 lb="No sends yet" tab
-            generic #repeater-history:body @1245.98,131,74.03,30
-             text @1245.98,138.5,74.03,15 t="No sends yet"
-            generic #repeater-history:chevron @1324.01,132,28,28
-             image @1331.01,139,14,14 deco
-           generic @1231.98,162,124.03,0
-            text @1245.98,162,74.03,16 t="No sends yet"
-          button #repeater-forward @1364.01,130,32,32 lb="Next send" dis tip="Next send"
-           image @1373.01,139,14,14 deco dis
-          generic @1404.01,146,2.99,0
-          button #repeater-settings @1415,130,32,32 lb="Request settings" ck=false tab tip="Redirects, cookies, unpacking, HTTP/2, Content-Length, race size, probe"
+          generic #repeater-target @777,130,200,32 tip="Origin a request line with a path is sent to"
+           textbox #repeater-target:input @787,131,180,30 lb="Replay target URL" v="http://127.0.0.1:3000" ph="https://example.com:8443" sel=[21,21] caret=21 tab sc=0,0,0,0 end
+          button #repeater-send @985,130,74.98,32 lb="Send" tab tip="Send the request through the scope policy (⌘↵)"
+           image @997,139,14,14 deco
+           text @1017,138,30.98,16 t="Send"
+          button #repeater-back @1067.98,130,32,32 lb="Previous send" dis tip="Previous send"
+           image @1076.98,139,14,14 deco dis
+          generic @1107.98,130,124.03,32
+           combobox #repeater-history @1107.98,130,124.03,32 lb="No sends yet" tab
+            generic #repeater-history:body @1121.98,131,74.03,30
+             text @1121.98,138.5,74.03,15 t="No sends yet"
+            generic #repeater-history:chevron @1200.01,132,28,28
+             image @1207.01,139,14,14 deco
+           generic @1107.98,162,124.03,0
+            text @1121.98,162,74.03,16 t="No sends yet"
+          button #repeater-forward @1240.01,130,32,32 lb="Next send" dis tip="Next send"
+           image @1249.01,139,14,14 deco dis
+          generic @1280.01,146,126.99,0
+          button #repeater-settings @1415,130,32,32 lb="Request settings" ck=false tab tip="Redirects, connection, Content-Length, race, probe, session cookies and macros"
            image @1424,139,14,14 deco
           generic @1455,130,32,32
            button #repeater-toolbar-more @1455,130,32,32 lb="More" tab tip="More"
             image @1464,139,14,14 deco
-         generic @761,170,742,1
-         generic @761,171,742,747
-          generic #repeater-split @761,171,742,747
-           generic @761,171,366,747
-            generic #repeater-request-side @761,171,366,747
-             generic #repeater-request-head @761,171,366,40
-              heading @777,182,51.85,18 t="Request"
-              generic @836.85,191,159.3,0
-              generic @1004.15,175,106.85,32
-               button #repeater-request-view @1004.15,175,106.85,32 lb="Request editor view" tab
-                text @1016.15,183,62.85,16 t="Raw HTTP"
-                image @1085,184,14,14 deco
-             generic @761,211,366,707
-              textbox #repeater-raw:area @761,211,366,707 lb="Raw HTTP request" v="GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n" sel=[37,37] caret=37 multi tab sc=0,0,0,0 end
-           splitter #repeater-split:divider @1127,171,10,747 lb="Resize request and response" tab
-            generic #repeater-split:rule @1132,171,1,747
-            generic @1130.5,530.5,3,28
-           generic @1137,171,366,747
-            generic #repeater-response-side @1137,171,366,747
-             generic #repeater-response-head @1137,171,366,40
-              heading @1153,182,61.77,18 t="Response"
-              generic @1222.77,191,175.74,0
-              generic @1406.51,175,80.49,32
-               button #repeater-response-view @1406.51,175,80.49,32 lb="Response view" tab
-                text @1418.51,183,36.49,16 t="Pretty"
-                image @1461,184,14,14 deco
-             generic #repeater-response @1137,211,366,707
-              text #repeater-response-empty @1153,223,334,18 t="Press Send (⌘↵) to see the response here."
+         generic #repeater-pair @761,170,742,748
+          generic #repeater-pair-body @761,170,742,748
+           generic #repeater-pair-well @777,186,710,716
+            generic #repeater-pair-scroll @778,187,708,714 sc=0,0,0,0 end
+             generic #repeater-halves @778,187,708,345
+              generic #repeater-request @778,187,708,172
+               generic #repeater-request-strip @778,187,708,40
+                heading @794,198,51.85,18 t="Request"
+                generic @853.85,207,2.35,0
+                generic #repeater-request-facts @864.2,207,234.85,0 tip=""
+                radiogroup #repeater-request-mode @1107.05,191,259,32 lb="Request view"
+                 radio #repeater-request-mode:0 @1111.05,195,65,24 lb="Pretty" ck=false tab
+                  text @1125.3,199,36.49,16 t="Pretty"
+                 radio #repeater-request-mode:1 @1177.05,195,79,24 lb="Headers" ck=false tab
+                  text @1191.17,199,50.76,16 t="Headers"
+                 radio #repeater-request-mode:2 @1257.05,195,53,24 lb="Raw" ck tab
+                  generic #repeater-request-mode:pill:2 @1257.05,195,53,24
+                  text @1270.31,199,26.48,16 t="Raw"
+                 radio #repeater-request-mode:3 @1311.05,195,51,24 lb="Hex" ck=false tab
+                  text @1324.84,199,23.41,16 t="Hex"
+                button #repeater-request-wrap @1374.05,191,55.95,32 lb="Wrap" ck=false tab tip="Wrap long lines"
+                 text @1386.05,199,31.95,16 t="Wrap"
+                button #repeater-request-copy @1438,191,32,32 lb="Copy request" tab tip="Copy request"
+                 image @1447,200,14,14 deco
+               textbox #repeater-request-edit:area @778,227,708,132 lb="Request text" v="GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n" sel=[37,37] caret=37 multi tab sc=0,0,0,0 end
+              generic #repeater-rule @778,359,708,1
+              generic #repeater-response @778,360,708,172
+               generic #repeater-response-strip @778,360,708,40
+                heading @794,371,61.77,18 t="Response"
+                generic @863.77,380,2.65,0
+                generic #repeater-response-facts @874.41,380,264.63,0 tip=""
+                radiogroup #repeater-response-mode @1147.05,364,259,32 lb="Response view"
+                 radio #repeater-response-mode:0 @1151.05,368,65,24 lb="Pretty" ck tab
+                  generic #repeater-response-mode:pill:0 @1151.05,368,65,24
+                  text @1164.14,372,38.82,16 t="Pretty"
+                 radio #repeater-response-mode:1 @1217.05,368,79,24 lb="Headers" ck=false tab
+                  text @1231.17,372,50.76,16 t="Headers"
+                 radio #repeater-response-mode:2 @1297.05,368,53,24 lb="Raw" ck=false tab
+                  text @1310.95,372,25.19,16 t="Raw"
+                 radio #repeater-response-mode:3 @1351.05,368,51,24 lb="Hex" ck=false tab
+                  text @1364.84,372,23.41,16 t="Hex"
+                button #repeater-response-wrap @1414.05,364,55.95,32 lb="Wrap" ck=false tab tip="Wrap long lines"
+                 text @1426.05,372,31.95,16 t="Wrap"
+               generic #repeater-response-view @778,400,708,132
+                text #repeater-response-view-empty @794,457,676,18 t="Press Send (⌘↵) to see the response here."
  status #shell-footer @0,927,1512,22 lb="Status bar"
   generic #shell-footer-path @16,931,90.05,14
    image @16,931,14,14 deco

@@ -103,6 +103,7 @@ pub fn seed_from_connection(
                     (s.opcode, s.payload_mode, s.message) = composer_seed(&opcode, &payload);
                 }
                 app.websockets.history.view = DetailView::Resend;
+                app.websockets.history.open = true;
             }
             Err(e) => app.toast(Tone::Danger, e),
         },

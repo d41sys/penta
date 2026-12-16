@@ -61,6 +61,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/fill.rs"]
+mod fill;
 mod net;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -81,6 +83,8 @@ const ROLE_LINES: [f32; 6] = [14.0, 16.0, 18.0, 20.0, 24.0, 28.0];
 const WEIGHTS: [u16; 2] = [400, 600];
 const SPACE_SCALE: [f32; 8] = [0.0, 2.0, 4.0, 8.0, 12.0, 16.0, 24.0, 40.0];
 const INSET: f32 = 16.0;
+/// The width of a well's line in Lines (`ui::part`'s `LINE`).
+const WELL_LINE: f32 = 1.0;
 const CONTROL_H: f32 = 32.0;
 const CHROME_CONTROL_H: f32 = 28.0;
 /// A segment's room each side of its label.
@@ -437,6 +441,7 @@ fn pane_pages(id: &str) -> Vec<(String, String)> {
     let steps = if steps.contains('{') {
         steps
             .replace("{echo}", &ECHO.to_string())
+            .replace("{jwt}", &fill::lab_jwt())
             .replace("{free1}", &net::free_port().to_string())
             .replace("{free2}", &net::free_port().to_string())
             .replace(
@@ -1651,7 +1656,12 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
             // A well and a pan-and-zoom canvas may fill their region edge to edge.
             let flush_well =
                 (leaf.multiline || code_editor(leaf) || canvas(leaf)) && off.abs() <= EPS;
-            if !flush_well && (off - INSET).abs() > EPS {
+            // A well in Lines is held in by the inset and its own 1 px line: its text area or
+            // editor starts inside that line.
+            let in_a_line = (leaf.multiline || code_editor(leaf))
+                && lint.look == Look::Lines
+                && (off - INSET - WELL_LINE).abs() <= EPS;
+            if !flush_well && !in_a_line && (off - INSET).abs() > EPS {
                 lint.report(
                     &ctx,
                     Rule::Inset,
@@ -1854,10 +1864,18 @@ fn is_part(n: &Node) -> bool {
     !n.key.is_empty() && n.kids.iter().any(|k| k.key == format!("{}-body", n.key))
 }
 
-/// The part `n` is or opens with: through wrappers that hold one thing, to a depth of five.
+/// The part `n` is or opens with: through wrappers that hold one thing, to a depth of five. A
+/// nested split (three regions: one beside two) counts when both its sides do; the gutter round
+/// it is the split's own, a rule in Lines and the gap in Surfaces.
 fn opening_part(n: &Node) -> Option<&Node> {
     if is_part(n) {
         return Some(n);
+    }
+    for (i, bar) in n.kids.iter().enumerate() {
+        if bar.role == "splitter" && bar.key.ends_with(":divider") {
+            let side = |j: Option<usize>| j.and_then(|j| n.kids.get(j)).and_then(opening_part);
+            return (side(i.checked_sub(1)).is_some() && side(Some(i + 1)).is_some()).then_some(n);
+        }
     }
     let kids: Vec<&Node> = n.kids.iter().filter(|k| !k.b.nothing()).collect();
     match kids.as_slice() {
@@ -2137,37 +2155,49 @@ struct Drawn {
     content: Vec<Rect>,
 }
 
-fn collect_rules(n: &Node, anchor: &str, root: bool, out: &mut Drawn) {
+fn collect_rules(n: &Node, anchor: &str, root: bool, clip: Rect, out: &mut Drawn) {
     if n.leaving || n.b.empty() && !n.kids.is_empty() || (n.overlay && !root) {
         return;
     }
+    // What a scroll view cuts is not drawn: a rule scrolled out of its body is not a rule.
+    let clip = if n.scroll.is_some() {
+        clip.clip(&n.b)
+    } else {
+        clip
+    };
+    let shown = n.b.clip(&clip);
     if code_editor(n) || markdown(n) || canvas(n) {
-        out.content.push(n.b);
+        if !shown.empty() {
+            out.content.push(shown);
+        }
         return;
     }
     let anchor = if n.key.is_empty() { anchor } else { &n.key };
     if hline(n) {
-        out.rules
-            .push((n.b, format!("{anchor}/rule@y{:.0}", n.b.y)));
+        if !shown.empty() {
+            out.rules
+                .push((n.b, format!("{anchor}/rule@y{:.0}", n.b.y)));
+        }
         return;
     }
-    if n.content()
+    if (n.content()
         || matches!(
             n.role.as_str(),
             "menuitem" | "row" | "cell" | "gridcell" | "listitem" | "option" | "tab" | "image"
-        )
+        ))
+        && !shown.empty()
     {
-        out.content.push(n.b);
+        out.content.push(shown);
     }
     for k in &n.kids {
-        collect_rules(k, anchor, false, out);
+        collect_rules(k, anchor, false, clip, out);
     }
 }
 
 /// Rule 7. See the module comment.
 fn rules(lint: &mut Lint, scope: &Node, owner: &str) {
     let mut seen = Drawn::default();
-    collect_rules(scope, &scope.key, true, &mut seen);
+    collect_rules(scope, &scope.key, true, scope.b, &mut seen);
     let mut sorted: Vec<&(Rect, String)> = seen.rules.iter().collect();
     sorted.sort_by(|a, b| a.0.y.total_cmp(&b.0.y).then(a.0.x.total_cmp(&b.0.x)));
     let ctx = Ctx {

@@ -1,0 +1,80 @@
+# Intruder against the practice lab (tests/scripts.rs, `intruder`, which fills in {lab}, the port
+# of a running lab): Auto marks the values of a request, a Pitchfork attack sends two payload
+# sets, and each result row shows its own request and response in the shared pair.
+size 1280 800
+a11y on
+settle
+key k cmd
+tick 100
+settle
+type Intruder
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-intruder w > 300
+
+focus intruder-target:input
+select-all
+type http://127.0.0.1:{lab}
+focus intruder-template-code:input
+select-all
+type GET /search?q=a&x=b HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{lab}
+key Enter
+key Enter
+tick 100
+press intruder-auto-marker
+tick 100
+settle
+expect intruder-summary label contains 2 positions
+
+# Pitchfork: the first set feeds the first position, the second set the second.
+press intruder-mode
+tick 100
+press intruder-mode:list:2
+tick 100
+settle
+press intruder-tabs:1
+tick 100
+focus intruder-payload-list-0:area
+select-all
+type alpha
+key Enter
+type beta
+press intruder-payload-set:1
+tick 100
+focus intruder-payload-list-1:area
+select-all
+type one
+key Enter
+type two
+tick 100
+settle
+
+press intruder-tabs:0
+press intruder-start
+tick 1000
+settle
+press intruder-tabs:3
+tick 100
+settle
+expect intruder-results-count label = 3 of 3
+
+press intruder-row-1
+tick 300
+settle
+expect intruder-request-t0 text = GET /search?q=alpha&x=one HTTP/1.1
+expect intruder-response-status label contains 200
+press intruder-row-2
+tick 300
+settle
+expect intruder-request-t0 text = GET /search?q=beta&x=two HTTP/1.1
+expect intruder-response-status label contains 200
+
+# Hide closes the pair and chooses nothing.
+press intruder-hide
+tick 100
+settle
+expect-missing intruder-request-t0

@@ -212,6 +212,9 @@ pub struct State {
     launching: bool,
     /// Save is writing the page into the workspace.
     saving: bool,
+    /// The options' share beside the page, and the code's over its preview.
+    split_main: ui::SplitState,
+    split_output: ui::SplitState,
 }
 
 impl Default for State {
@@ -256,12 +259,16 @@ impl Default for State {
             edited_html: [None, None],
             launching: false,
             saving: false,
+            split_main: ui::SplitState::default(),
+            split_output: ui::SplitState::default(),
         }
     }
 }
 
 impl State {
-    fn current_csrf(&self) -> Option<Result<CsrfPoc, String>> {
+    /// The request and the page the CSRF inputs make, or why they make none; `None` while
+    /// there is nothing to build from.
+    fn csrf_parts(&self) -> Option<Result<(CsrfRequest, CsrfPoc), String>> {
         let req_res = match self.input_mode {
             CsrfInputMode::Raw => {
                 if self.raw_text.trim().is_empty() {
@@ -281,7 +288,14 @@ impl State {
                 )
             }
         };
-        Some(req_res.and_then(|req| build_csrf_poc(&req, &self.csrf_opts)))
+        Some(req_res.and_then(|req| {
+            let poc = build_csrf_poc(&req, &self.csrf_opts)?;
+            Ok((req, poc))
+        }))
+    }
+
+    fn current_csrf(&self) -> Option<Result<CsrfPoc, String>> {
+        self.csrf_parts().map(|parts| parts.map(|(_, poc)| poc))
     }
 
     fn generated_html(&self) -> String {
@@ -1407,71 +1421,45 @@ fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
 
 // ---- View ----------------------------------------------------------------------------------
 
-/// The island header's actions: what to do with the generated page.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    let p = &app.poc;
-    let html = p.effective_html();
-    let has_html = !html.trim().is_empty();
-    vec![
-        ui::chrome_button("poc-copy", "Copy HTML", Builtin::Copy)
-            .disabled(!has_html)
-            .on_press(move |app: &mut App, act| {
-                act.copy(html.clone());
-                app.toast(Tone::Success, "Copied the PoC HTML.");
-            })
-            .build(cx)
-            .tooltip("Copy HTML"),
-        ui::chrome_button("poc-save", "Save HTML", Builtin::Save)
-            .disabled(!has_html || p.saving)
-            .on_press(|app: &mut App, _| save_html(app))
-            .build(cx)
-            .tooltip("Save to the workspace's pocs folder"),
-        ui::chrome_button("poc-open-browser", "Open in browser", Builtin::ExternalLink)
-            .disabled(!has_html || p.launching)
-            .on_press(|app: &mut App, _| open_in_testing_browser(app))
-            .build(cx)
-            .tooltip(if p.launching {
-                "Opening…"
-            } else {
-                "Open in the testing browser"
-            }),
-    ]
+/// The island header's actions: none; the page's actions sit in its own parts.
+pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
+    Vec::new()
 }
 
+/// The options part's share of the pane until the divider is moved, and the least it keeps
+/// beside the page (a label, a select and the form's insets); a narrower pane stacks them.
+const CONFIG_W: f32 = 560.0;
+const CONFIG_MIN_W: f32 = 480.0;
+
+/// The width of a field beside its label, and of the control that stands for one.
+const FIELD_W: f32 = 264.0;
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let width = app.pane_width(cx, Pane::Poc);
-    let size = Size::of(width);
-
-    let body = if size == Size::Compact {
-        col()
-            .grow(1.0)
-            .h(0.0)
-            .child(col().grow(1.0).h(0.0).child(config_pane(app, cx)))
-            .child(ui::divider(t))
-            .child(col().grow(1.0).h(0.0).child(preview_pane(app, cx)))
-    } else {
-        let left_w = if size == Size::Wide { 440.0 } else { 360.0 };
-        row()
-            .grow(1.0)
-            .h(0.0)
-            .child(
-                col()
-                    .w(left_w)
-                    .shrink(0.0)
-                    .h_full()
-                    .child(config_pane(app, cx)),
-            )
-            .child(ui::vdivider(t))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h_full()
-                    .child(preview_pane(app, cx)),
-            )
-    };
-
+    let p = &app.poc;
+    let (width, height) = crate::shell::pane_body_size(app, cx, Pane::Poc).unwrap_or((0.0, 0.0));
+    let main = ui::split(
+        "poc-split",
+        "Resize the options and the page",
+        &p.split_main,
+        (width, height),
+    )
+    .min(CONFIG_MIN_W, 340.0)
+    .initial_px(CONFIG_W)
+    .stack(Size::of(width) == Size::Compact);
+    let layout = main.layout();
+    let output = ui::split(
+        "poc-output-split",
+        "Resize the code and its preview",
+        &p.split_output,
+        layout.second,
+    )
+    .over(0.6);
+    let page = output.build(cx, code_part(app, cx), preview_part(app, cx), |app| {
+        &mut app.poc.split_output
+    });
+    let body = main.build(cx, config_part(app, cx, layout.first.0), page, |app| {
+        &mut app.poc.split_main
+    });
     col().key("poc-pane").w_full().h_full().child(body)
 }
 
@@ -1523,31 +1511,92 @@ fn history_select(app: &App, cx: &Cx) -> El<App> {
     .build(cx)
 }
 
-/// The left column's scrolling form, inset like every page.
-fn form_page(cx: &Cx, key: &'static str, sections: Vec<El<App>>) -> El<App> {
-    let tk = Tokens::of(cx.theme());
-    col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .fade_scroll_y(cx, key, ui::Surface::Island)
-        .pad_xy(tk.inset, space::LG)
-        .child(ui::form::sections(&format!("{key}-sections"), sections))
-}
-
-fn config_pane(app: &App, cx: &Cx) -> El<App> {
-    match app.poc.tab {
-        PocTab::Csrf => csrf_config_pane(app, cx),
-        PocTab::Clickjack => clickjack_config_pane(app, cx),
+/// A control that stands for a field: the whole row under its words in a narrow part, a fixed
+/// width beside them otherwise.
+fn sized(size: Size, control: El<App>) -> El<App> {
+    if size == Size::Compact {
+        control.w_full()
+    } else {
+        control.w(FIELD_W)
     }
 }
 
-/// Every option row stacks its label over the control: the column is narrow at every width.
-const ROW: Size = Size::Compact;
+/// The options: the groups of the chosen tab, scrolling, under the part's strip.
+fn config_part(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    // A row keeps its words beside its control from the width a label and a field share.
+    let size = if width >= CONFIG_W - 40.0 {
+        Size::Regular
+    } else {
+        Size::Compact
+    };
+    let (title, key, groups) = match app.poc.tab {
+        PocTab::Csrf => (
+            "CSRF request",
+            "poc-csrf-scroll",
+            csrf_groups(app, cx, size),
+        ),
+        PocTab::Clickjack => (
+            "Clickjacking page",
+            "poc-cj-scroll",
+            clickjack_groups(app, cx, size),
+        ),
+    };
+    ui::part("poc-config")
+        .title(title)
+        .body([col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, key, ui::Surface::Island)
+            .pad_xy(tk.inset, space::LG)
+            .child(ui::form::sections(&format!("{key}-sections"), groups))])
+        .build(cx.theme())
+}
 
-fn csrf_config_pane(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The Output group: what to do with the page once it is generated.
+fn output_group(app: &App, cx: &Cx, key: &str, size: Size) -> El<App> {
+    let p = &app.poc;
+    let has_html = !p.effective_html().trim().is_empty();
+    ui::form::section(
+        cx,
+        key,
+        "Output",
+        None,
+        [
+            ui::form::inline(
+                cx,
+                &format!("{key}-open-row"),
+                "Open in the testing browser",
+                "Serves the page on its own loopback origin, so the browser treats it as another site.",
+                ui::button(cx, "poc-open-browser", "Open in browser", Kind::Quiet)
+                    .icon(Builtin::ExternalLink)
+                    .disabled(!has_html)
+                    .loading(p.launching)
+                    .on_press(|app: &mut App, _| open_in_testing_browser(app))
+                    .build(cx),
+            ),
+            ui::form::row(
+                cx,
+                &format!("{key}-regenerate-row"),
+                size,
+                "Hand edits",
+                if p.edit().is_some() {
+                    "The code was edited by hand. Regenerate drops the edits and rebuilds it from the options."
+                } else {
+                    "The code follows the options. Edit it and it stops following them."
+                },
+                ui::button(cx, "poc-regenerate", "Regenerate", Kind::Ghost)
+                    .icon(Builtin::Refresh)
+                    .disabled(p.edit().is_none())
+                    .on_press(|app: &mut App, _| app.poc.set_edit(None))
+                    .build(cx),
+            ),
+        ],
+    )
+}
+
+fn csrf_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
     let p = &app.poc;
 
     const INPUT_MODES: [&str; 2] = ["Raw", "Fields"];
@@ -1573,15 +1622,20 @@ fn csrf_config_pane(app: &App, cx: &Cx) -> El<App> {
         .build(cx);
 
     let mut source = vec![
-        ui::form::row(
+        ui::form::inline(
             cx,
             "poc-csrf-from-history",
-            ROW,
             "From History",
             "Or send a request here from any tool's message menu.",
             history_select(app, cx),
         ),
-        ui::form::row(cx, "poc-csrf-input-row", ROW, "Enter as", "", input_seg),
+        ui::form::inline(
+            cx,
+            "poc-csrf-input-row",
+            "Enter as",
+            "The request as raw text, or as its parts.",
+            input_seg,
+        ),
     ];
     match p.input_mode {
         CsrfInputMode::Raw => source.push(ui::form::stacked(
@@ -1600,10 +1654,9 @@ fn csrf_config_pane(app: &App, cx: &Cx) -> El<App> {
                 .build(cx),
         )),
         CsrfInputMode::Structured => source.extend([
-            ui::form::row(
+            ui::form::inline(
                 cx,
                 "poc-csrf-method-field",
-                ROW,
                 "Method",
                 "",
                 ui::select("poc-csrf-method", "HTTP method")
@@ -1621,17 +1674,19 @@ fn csrf_config_pane(app: &App, cx: &Cx) -> El<App> {
             ui::form::row(
                 cx,
                 "poc-csrf-url-field",
-                ROW,
+                size,
                 "URL",
                 "",
-                ui::field(cx, "poc-csrf-url", "Target URL", &p.target_url)
-                    .placeholder("https://app.example.test/account/email")
-                    .on_change(|app: &mut App, _, val| {
-                        app.poc.target_url = val;
-                        app.poc.set_edit(None);
-                    })
-                    .build(cx)
-                    .w_full(),
+                sized(
+                    size,
+                    ui::field(cx, "poc-csrf-url", "Target URL", &p.target_url)
+                        .placeholder("https://app.example.test/account/email")
+                        .on_change(|app: &mut App, _, val| {
+                            app.poc.target_url = val;
+                            app.poc.set_edit(None);
+                        })
+                        .build(cx),
+                ),
             ),
             ui::form::stacked(
                 cx,
@@ -1676,11 +1731,10 @@ fn csrf_config_pane(app: &App, cx: &Cx) -> El<App> {
             })
             .build(cx)
     };
-    let mut options = vec![
-        ui::form::row(
+    let options = vec![
+        ui::form::inline(
             cx,
             "poc-csrf-technique-field",
-            ROW,
             "Technique",
             "Auto picks the form or script the request's content type needs.",
             ui::select("poc-csrf-technique", "CSRF technique")
@@ -1698,22 +1752,23 @@ fn csrf_config_pane(app: &App, cx: &Cx) -> El<App> {
         ui::form::row(
             cx,
             "poc-csrf-title-field",
-            ROW,
+            size,
             "Page title",
             "",
-            ui::field(cx, "poc-csrf-title", "Page title", &p.csrf_opts.page_title)
-                .placeholder("CSRF PoC")
-                .on_change(|app: &mut App, _, val| {
-                    app.poc.csrf_opts.page_title = val;
-                    app.poc.set_edit(None);
-                })
-                .build(cx)
-                .w_full(),
+            sized(
+                size,
+                ui::field(cx, "poc-csrf-title", "Page title", &p.csrf_opts.page_title)
+                    .placeholder("CSRF PoC")
+                    .on_change(|app: &mut App, _, val| {
+                        app.poc.csrf_opts.page_title = val;
+                        app.poc.set_edit(None);
+                    })
+                    .build(cx),
+            ),
         ),
-        ui::form::row(
+        ui::form::inline(
             cx,
             "poc-csrf-autosubmit-row",
-            ROW,
             "Submit on load",
             "The page sends the request as soon as it opens.",
             switch(
@@ -1723,10 +1778,9 @@ fn csrf_config_pane(app: &App, cx: &Cx) -> El<App> {
                 |o, v| o.auto_submit = v,
             ),
         ),
-        ui::form::row(
+        ui::form::inline(
             cx,
             "poc-csrf-submit-btn-row",
-            ROW,
             "Submit button",
             "Show a button that sends it by hand.",
             switch(
@@ -1737,34 +1791,12 @@ fn csrf_config_pane(app: &App, cx: &Cx) -> El<App> {
             ),
         ),
     ];
-    match p.current_csrf() {
-        Some(Err(err)) => options.push(
-            col()
-                .w_full()
-                .pad_xy(0.0, tk.block)
-                .child(Banner::new("poc-csrf-error", Tone::Danger, err).build(cx)),
-        ),
-        Some(Ok(poc)) => {
-            for (idx, note) in poc.notes.iter().enumerate() {
-                options.push(
-                    col().w_full().pad_xy(0.0, tk.block).child(
-                        Banner::new(format!("poc-csrf-note-{idx}"), Tone::Warning, note.as_str())
-                            .build(cx),
-                    ),
-                );
-            }
-        }
-        None => {}
-    }
 
-    form_page(
-        cx,
-        "poc-csrf-scroll",
-        vec![
-            ui::form::section(cx, "poc-csrf-source", "Source request", None, source),
-            ui::form::section(cx, "poc-csrf-options", "Options", None, options),
-        ],
-    )
+    vec![
+        ui::form::section(cx, "poc-csrf-source", "Source request", None, source),
+        ui::form::section(cx, "poc-csrf-options", "Options", None, options),
+        output_group(app, cx, "poc-csrf-output", size),
+    ]
 }
 
 /// A whole-pixel field of the clickjacking form, capped at 4000.
@@ -1772,15 +1804,15 @@ fn px_row(
     cx: &Cx,
     key: &'static str,
     label: &'static str,
+    help: &'static str,
     value: &str,
     set: fn(&mut State, String, Option<u32>),
 ) -> El<App> {
-    ui::form::row(
+    ui::form::inline(
         cx,
         &format!("{key}-field"),
-        ROW,
         label,
-        "",
+        help,
         ui::field(cx, key, label, value)
             .on_change(move |app: &mut App, _, val: String| {
                 let n = val.trim().parse::<u32>().ok().map(|n| n.min(4000));
@@ -1797,17 +1829,14 @@ fn px_row(
 /// The width of a pixel field.
 const PX_W: f32 = 96.0;
 
-fn clickjack_config_pane(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+fn clickjack_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
     let p = &app.poc;
     let cj = &p.clickjack;
 
-    let mut source = vec![
-        ui::form::row(
+    let source = vec![
+        ui::form::inline(
             cx,
             "poc-cj-from-history",
-            ROW,
             "From History",
             "Its response's framing headers are checked too.",
             history_select(app, cx),
@@ -1815,48 +1844,24 @@ fn clickjack_config_pane(app: &App, cx: &Cx) -> El<App> {
         ui::form::row(
             cx,
             "poc-cj-url-field",
-            ROW,
+            size,
             "Target URL",
             "The page framed under the decoy.",
-            ui::field(cx, "poc-cj-url", "Target URL", &cj.target_url)
-                .placeholder("https://app.example.test/settings")
-                .on_change(|app: &mut App, _, val| {
-                    app.poc.clickjack.target_url = val;
-                    app.poc.set_edit(None);
-                })
-                .build(cx)
-                .w_full(),
+            sized(
+                size,
+                ui::field(cx, "poc-cj-url", "Target URL", &cj.target_url)
+                    .placeholder("https://app.example.test/settings")
+                    .on_change(|app: &mut App, _, val| {
+                        app.poc.clickjack.target_url = val;
+                        app.poc.set_edit(None);
+                    })
+                    .build(cx),
+            ),
         ),
     ];
-    if let Some(verdict) = &p.verdict {
-        let (label, color) = match verdict.kind {
-            FramingKind::Blocked => ("Framing blocked", t.colors.success),
-            FramingKind::Partial => ("Framing partly blocked", t.colors.warning),
-            FramingKind::Unprotected => ("Framing allowed", t.colors.danger),
-        };
-        source.push(
-            col()
-                .key("poc-cj-verdict")
-                .w_full()
-                .pad_xy(0.0, tk.block)
-                .gap(space::XXS)
-                .child(role::body_strong(t, label).color(color))
-                .child(
-                    role::body(
-                        t,
-                        format!(
-                            "{}. Open the PoC to see what the browser does.",
-                            verdict.reason
-                        ),
-                    )
-                    .color(t.colors.text_muted),
-                ),
-        );
-    }
 
     let opacity = row()
-        .w_full()
-        .gap(tk.gap)
+        .gap(space::SM)
         .align(Align::Center)
         .child(
             Slider::new("poc-cj-opacity-slider", "Overlay opacity")
@@ -1898,15 +1903,16 @@ fn clickjack_config_pane(app: &App, cx: &Cx) -> El<App> {
         ui::form::row(
             cx,
             "poc-cj-opacity-row",
-            ROW,
+            size,
             "Overlay opacity",
             "0 hides the framed page; 1 shows it fully.",
-            opacity,
+            sized(size, opacity),
         ),
         px_row(
             cx,
             "poc-cj-width",
             "Frame width",
+            "Pixels, up to 4000.",
             &p.width_text,
             |s, v, n| {
                 s.width_text = v;
@@ -1919,6 +1925,7 @@ fn clickjack_config_pane(app: &App, cx: &Cx) -> El<App> {
             cx,
             "poc-cj-height",
             "Frame height",
+            "Pixels, up to 4000.",
             &p.height_text,
             |s, v, n| {
                 s.height_text = v;
@@ -1927,80 +1934,111 @@ fn clickjack_config_pane(app: &App, cx: &Cx) -> El<App> {
                 }
             },
         ),
-        px_row(cx, "poc-cj-x", "Decoy left", &p.decoy_x_text, |s, v, n| {
-            s.decoy_x_text = v;
-            if let Some(n) = n {
-                s.clickjack.decoy_x = n;
-            }
-        }),
-        px_row(cx, "poc-cj-y", "Decoy top", &p.decoy_y_text, |s, v, n| {
-            s.decoy_y_text = v;
-            if let Some(n) = n {
-                s.clickjack.decoy_y = n;
-            }
-        }),
+        px_row(
+            cx,
+            "poc-cj-x",
+            "Decoy left",
+            "Distance from the page's left edge.",
+            &p.decoy_x_text,
+            |s, v, n| {
+                s.decoy_x_text = v;
+                if let Some(n) = n {
+                    s.clickjack.decoy_x = n;
+                }
+            },
+        ),
+        px_row(
+            cx,
+            "poc-cj-y",
+            "Decoy top",
+            "Distance from the page's top edge.",
+            &p.decoy_y_text,
+            |s, v, n| {
+                s.decoy_y_text = v;
+                if let Some(n) = n {
+                    s.clickjack.decoy_y = n;
+                }
+            },
+        ),
         ui::form::row(
             cx,
             "poc-cj-decoy-field",
-            ROW,
+            size,
             "Decoy label",
-            "",
-            ui::field(cx, "poc-cj-decoy", "Decoy button label", &cj.decoy_text)
-                .placeholder("Click here")
-                .on_change(|app: &mut App, _, val| {
-                    app.poc.clickjack.decoy_text = val;
-                    app.poc.set_edit(None);
-                })
-                .build(cx)
-                .w_full(),
+            "The words on the button the victim thinks they press.",
+            sized(
+                size,
+                ui::field(cx, "poc-cj-decoy", "Decoy button label", &cj.decoy_text)
+                    .placeholder("Click here")
+                    .on_change(|app: &mut App, _, val| {
+                        app.poc.clickjack.decoy_text = val;
+                        app.poc.set_edit(None);
+                    })
+                    .build(cx),
+            ),
         ),
         ui::form::row(
             cx,
             "poc-cj-title-field",
-            ROW,
+            size,
             "Page title",
             "",
-            ui::field(cx, "poc-cj-title", "Page title", &cj.page_title)
-                .placeholder("Clickjacking PoC")
-                .on_change(|app: &mut App, _, val| {
-                    app.poc.clickjack.page_title = val;
-                    app.poc.set_edit(None);
-                })
-                .build(cx)
-                .w_full(),
+            sized(
+                size,
+                ui::field(cx, "poc-cj-title", "Page title", &cj.page_title)
+                    .placeholder("Clickjacking PoC")
+                    .on_change(|app: &mut App, _, val| {
+                        app.poc.clickjack.page_title = val;
+                        app.poc.set_edit(None);
+                    })
+                    .build(cx),
+            ),
         ),
     ];
 
-    form_page(
-        cx,
-        "poc-cj-scroll",
-        vec![
-            ui::form::section(cx, "poc-cj-source", "Target", None, source),
-            ui::form::section(cx, "poc-cj-options", "Overlay", None, options),
-        ],
-    )
+    vec![
+        ui::form::section(cx, "poc-cj-source", "Target", None, source),
+        ui::form::section(cx, "poc-cj-options", "Options", None, options),
+        output_group(app, cx, "poc-cj-output", size),
+    ]
 }
 
-fn preview_pane(app: &App, cx: &Cx) -> El<App> {
+/// The generated page as code: editable, with Copy and Save in the strip.
+fn code_part(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let p = &app.poc;
     let html = p.effective_html();
+    let has_html = !html.trim().is_empty();
 
-    let mut trailing = Vec::new();
+    let mut actions = Vec::new();
     if p.edit().is_some() {
-        trailing.push(role::label(t, "Edited by hand").color(t.colors.text_muted));
-        trailing.push(
-            ui::button(cx, "poc-regenerate", "Regenerate", Kind::Ghost)
-                .icon(Builtin::Refresh)
-                .on_press(|app: &mut App, _| app.poc.set_edit(None))
-                .build(cx)
-                .tooltip("Drop the hand edits and rebuild from the options"),
-        );
-    } else if !html.is_empty() {
-        trailing.push(role::data(t, format_size(html.len())).color(t.colors.text_muted));
+        actions.push(role::label(t, "Edited by hand").color(t.colors.text_muted));
+    } else if has_html {
+        actions.push(role::data(t, format_size(html.len())).color(t.colors.text_muted));
     }
-
-    let body = if html.is_empty() && p.edit().is_none() {
+    let copied = html.clone();
+    actions.push(
+        ui::icon_button(cx, "poc-copy", "Copy HTML", Builtin::Copy)
+            .disabled(!has_html)
+            .on_press(move |app: &mut App, act| {
+                act.copy(copied.clone());
+                app.toast(Tone::Success, "Copied the PoC HTML.");
+            })
+            .build(cx),
+    );
+    actions.push(
+        ui::icon_button(
+            cx,
+            "poc-save",
+            "Save HTML to the workspace's pocs folder",
+            Builtin::Save,
+        )
+        .disabled(!has_html || p.saving)
+        .on_press(|app: &mut App, _| save_html(app))
+        .build(cx),
+    );
+    let part = ui::part("poc-code").title("Generated PoC").actions(actions);
+    if !has_html && p.edit().is_none() {
         let msg = match p.tab {
             PocTab::Csrf => {
                 "Paste a request, fill in the fields, or pick one from History. The page appears here."
@@ -2009,27 +2047,173 @@ fn preview_pane(app: &App, cx: &Cx) -> El<App> {
                 "Enter a target URL or pick an exchange from History. The page appears here."
             }
         };
-        ui::empty_state(cx, "poc-preview-empty", "No page yet", Some(msg), None)
-    } else {
-        let editor = CodeEditor::new("poc-html-editor", "Generated PoC HTML", html)
-            .language("html")
-            .on_change(|app: &mut App, _, next| {
-                app.poc.set_edit(Some(next));
-            });
-        ui::code_editor(cx, "poc-html-editor", editor)
-    };
-
-    col()
-        .w_full()
-        .h_full()
-        .child(ui::section_header(
-            cx,
-            "poc-preview-head",
-            "Generated HTML",
-            trailing,
-        ))
-        .child(body)
+        return part
+            .body([ui::empty_state(
+                cx,
+                "poc-code-empty",
+                "No page yet",
+                Some(msg),
+                None,
+            )])
+            .build(t);
+    }
+    let editor = CodeEditor::new("poc-html-editor", "Generated PoC HTML", html)
+        .language("html")
+        .on_change(|app: &mut App, _, next| {
+            app.poc.set_edit(Some(next));
+        });
+    part.well(ui::code_editor(cx, "poc-html-editor", editor))
+        .build(t)
 }
+
+/// What the page does, in words and figures read from the options, and what is wrong with them.
+fn preview_part(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let p = &app.poc;
+    let part = ui::part("poc-preview").title("Preview");
+
+    let fact = |key: &str, name: &str, value: String| {
+        row()
+            .key(key)
+            .w_full()
+            .h(tk.row_h)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                role::label(t, name)
+                    .color(t.colors.text_muted)
+                    .w(FACT_W)
+                    .shrink(0.0),
+            )
+            .child(
+                role::data(t, value.clone())
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .tooltip(value),
+            )
+    };
+    let notice = |banner: Banner<App>| col().w_full().pad_xy(0.0, tk.block).child(banner.build(cx));
+    let mut rows: Vec<El<App>> = Vec::new();
+    match p.tab {
+        PocTab::Csrf => match p.csrf_parts() {
+            None => {}
+            Some(Err(err)) => {
+                rows.push(notice(Banner::new("poc-csrf-error", Tone::Danger, err)));
+            }
+            Some(Ok((req, poc))) => {
+                rows.push(fact("poc-preview-method", "Method", req.method.clone()));
+                rows.push(fact("poc-preview-target", "Sent to", req.url.clone()));
+                rows.push(fact(
+                    "poc-preview-technique",
+                    "Technique",
+                    TECHNIQUE_LABELS[poc.technique.index()].to_string(),
+                ));
+                let sends = match (p.csrf_opts.auto_submit, p.csrf_opts.include_submit_button) {
+                    (true, true) => "When it opens, or by its button",
+                    (true, false) => "When it opens",
+                    (false, true) => "By its button",
+                    (false, false) => "Never: turn on a submit button or Submit on load",
+                };
+                rows.push(fact(
+                    "poc-preview-sends",
+                    "Sends the request",
+                    sends.to_string(),
+                ));
+                rows.push(fact(
+                    "poc-preview-size",
+                    "Page size",
+                    format_size(p.effective_html().len()),
+                ));
+                for (idx, note) in poc.notes.iter().enumerate() {
+                    rows.push(notice(Banner::new(
+                        format!("poc-csrf-note-{idx}"),
+                        Tone::Warning,
+                        note.as_str(),
+                    )));
+                }
+            }
+        },
+        PocTab::Clickjack => {
+            let cj = &p.clickjack;
+            if !cj.target_url.trim().is_empty() {
+                rows.push(fact(
+                    "poc-preview-framed",
+                    "Framed page",
+                    cj.target_url.clone(),
+                ));
+                rows.push(fact(
+                    "poc-preview-frame",
+                    "Frame",
+                    format!("{} by {} px", cj.width, cj.height),
+                ));
+                rows.push(fact(
+                    "poc-preview-decoy",
+                    "Decoy button",
+                    format!("\"{}\" at {}, {} px", cj.decoy_text, cj.decoy_x, cj.decoy_y),
+                ));
+                rows.push(fact(
+                    "poc-preview-opacity",
+                    "Framed page shows at",
+                    format!("{:.0}%", cj.opacity * 100.0),
+                ));
+            }
+            if let Some(verdict) = &p.verdict {
+                let (label, color) = match verdict.kind {
+                    FramingKind::Blocked => ("Framing blocked", t.colors.success),
+                    FramingKind::Partial => ("Framing partly blocked", t.colors.warning),
+                    FramingKind::Unprotected => ("Framing allowed", t.colors.danger),
+                };
+                rows.insert(
+                    0,
+                    col()
+                        .key("poc-cj-verdict")
+                        .w_full()
+                        .pad_xy(0.0, tk.block)
+                        .gap(space::XXS)
+                        .child(role::body_strong(t, label).color(color))
+                        .child(
+                            role::body(
+                                t,
+                                format!(
+                                    "{}. Open the PoC to see what the browser does.",
+                                    verdict.reason
+                                ),
+                            )
+                            .color(t.colors.text_muted),
+                        ),
+                );
+            }
+        }
+    }
+    if rows.is_empty() {
+        let msg = match p.tab {
+            PocTab::Csrf => "Enter a request. What the page does is described here.",
+            PocTab::Clickjack => "Enter a target URL. What the page frames is described here.",
+        };
+        return part
+            .body([ui::empty_state(
+                cx,
+                "poc-preview-empty",
+                "Nothing to preview",
+                Some(msg),
+                None,
+            )])
+            .build(t);
+    }
+    part.body([col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "poc-preview-scroll", ui::Surface::Island)
+        .pad_xy(tk.inset, tk.block)
+        .child(ui::form::rows(cx, "poc-preview-rows", rows))])
+        .build(t)
+}
+
+/// The width of a fact's name in the preview.
+const FACT_W: f32 = 168.0;
 
 /// A byte count as the preview's header says it.
 fn format_size(bytes: usize) -> String {

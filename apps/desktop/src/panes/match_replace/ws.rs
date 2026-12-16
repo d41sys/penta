@@ -4,11 +4,13 @@
 
 use penta_proxy::{WsMatchKind, WsRewriteRule, WsRuleDirection};
 use weft::kit::{SwitchSize, Tone};
-use weft::{Align, Builtin, Cx, El, Role, col, el, row, wrap_row};
+use weft::{Align, Builtin, Cx, El, Role, col, el, row};
 
 use crate::App;
+use crate::panes::Pane;
+use crate::panes::filter_form as ff;
 use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, row_of, words};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, text as role};
+use crate::ui::{self, FadeScroll, Kind, Size, Tokens, grid, text as role};
 
 const DIRECTIONS: &[(WsRuleDirection, &str)] = &[
     (WsRuleDirection::ClientToServer, "Client → server"),
@@ -383,29 +385,36 @@ pub fn add_rule(app: &mut App) {
     app.match_replace.ws.form = RuleForm::default();
 }
 
-/// The narrowest an editor field is drawn.
-const FIELD_W: f32 = 200.0;
-
 fn input(
     cx: &Cx,
+    fm: ff::Form,
     key: &str,
     label: &str,
     value: &str,
     placeholder: &str,
     set: fn(&mut RuleForm, String),
 ) -> El<App> {
-    form::field(
+    ff::line(
         cx,
-        &format!("{key}-field"),
+        fm,
+        &format!("{key}-row"),
         label,
         ui::field(cx, key, label, value.to_string())
             .placeholder(placeholder.to_string())
             .on_change(move |s: &mut App, _, v| set(&mut s.match_replace.ws.form, v))
             .on_submit(|s: &mut App, _| submit_form(s))
             .build(cx)
-            .w(FIELD_W),
+            .w_full(),
     )
-    .w(FIELD_W)
+}
+
+/// The editor's title: a new rule or the saved one being changed.
+pub fn editor_title(app: &App) -> &'static str {
+    if app.match_replace.ws.form.editing.is_some() {
+        "Edit rule"
+    } else {
+        "New rule"
+    }
 }
 
 /// The editor of the selected rule (a new one when none is): its fields, then Move up, Move
@@ -413,6 +422,11 @@ fn input(
 pub fn editor(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
+    let fm = ff::Form::of(
+        cx,
+        app.pane_width(cx, Pane::MatchReplace)
+            .min(super::http::FORM_W),
+    );
     let s = &app.match_replace.ws;
     let f = &s.form;
     let dir_idx = DIRECTIONS
@@ -448,9 +462,16 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
         "Replacement"
     };
     let fields = [
-        form::field(cx, "websockets-rule-kind-field", "Type", kind_select).w(FIELD_W),
+        ff::line(
+            cx,
+            fm,
+            "websockets-rule-kind-row",
+            "Type",
+            row().child(kind_select),
+        ),
         input(
             cx,
+            fm,
             "websockets-rule-pattern",
             "Match",
             &f.pattern,
@@ -459,49 +480,54 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
         ),
         input(
             cx,
+            fm,
             "websockets-rule-replacement",
             "Replace with",
             &f.replacement,
             repl_placeholder,
             |f, v| f.replacement = v,
         ),
-        form::field(cx, "websockets-rule-dir-field", "Scope", dir_select).w(FIELD_W),
+        ff::line(
+            cx,
+            fm,
+            "websockets-rule-dir-row",
+            "Scope",
+            row().child(dir_select),
+        ),
         input(
             cx,
+            fm,
             "websockets-rule-comment",
             "Note",
             &f.comment,
             "Optional note",
             |f, v| f.comment = v,
         ),
-        form::field(
+        ff::line(
             cx,
-            "websockets-rule-in-scope-field",
+            fm,
+            "websockets-rule-in-scope-row",
             "Items",
-            row().h(tk.control_h).align(Align::Center).child(
-                ui::checkbox("websockets-rule-in-scope", "Only in-scope items")
-                    .state(f.in_scope_only)
-                    .on_change(|s: &mut App, _, c| {
-                        s.match_replace.ws.form.in_scope_only = c.is_on();
-                    })
-                    .build(cx)
-                    .tooltip(super::http::IN_SCOPE_HINT),
-            ),
-        )
-        .w(FIELD_W),
+            ff::check(
+                cx,
+                "websockets-rule-in-scope",
+                "Only in-scope items",
+                f.in_scope_only,
+                |s| {
+                    let f = &mut s.match_replace.ws.form;
+                    f.in_scope_only = !f.in_scope_only;
+                },
+            )
+            .tooltip(super::http::IN_SCOPE_HINT),
+        ),
     ];
     let mut body = col()
         .key("websockets-rule-form")
         .w_full()
+        .max_w(super::http::FORM_W)
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
-        .child(
-            wrap_row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::End)
-                .children(fields),
-        );
+        .child(col().w_full().gap(tk.gap).children(fields));
     if let Some(err) = &f.error {
         body = body.child(
             role::label(t, err.clone())
@@ -566,7 +592,8 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
     col()
         .key("websockets-rule-editor")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .h(0.0)
         .fade_scroll_y(cx, "websockets-rule-editor-scroll", ui::Surface::Island)
         .child(body.child(tools))
 }

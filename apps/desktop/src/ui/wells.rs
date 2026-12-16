@@ -334,8 +334,8 @@ impl CodeView {
             .map_or(0.0, |r| super::data_w(tk.text.label.size, &text[r.clone()]));
         let (size, lh) = (tk.text.label.size, tk.text.label.line);
         let ink = t.colors.text_body;
-        // A block is framed: its line takes a pixel of the inset, so the words start at it.
-        let inset = if self.max_h.is_some() {
+        // A block in Lines is framed: its line takes a pixel of the inset, so the words start at it.
+        let inset = if self.max_h.is_some() && tk.parts == super::tokens::Parts::Lines {
             tk.inset - super::part::LINE
         } else {
             tk.inset

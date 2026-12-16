@@ -1,57 +1,82 @@
-== added
-press decoder-add-step
-== op-open
-press decoder-step-op-0
-tick 100
-settle
-== hmac
-press decoder-step-op-0:list:24
-settle
-== reordered
-press decoder-add-step
-press decoder-step-op-1
-tick 100
-press decoder-step-op-1:list:0
-press decoder-step-down-0
-== hex-input
-press decoder-input-view:1
-== hex-error
-focus decoder-input:area
-select-all
-type zz 4
-tick 100
-== smart
-press decoder-input-view:0
-focus decoder-input:area
-select-all
-type eyJyb2xlIjoiYXVkaXRvciJ9
-press decoder-smart
-tick 100
-== step-error
-press decoder-clear-steps
-focus decoder-input:area
-select-all
-type not base64 !!
-press decoder-add-step
-tick 100
-== empty-chain
+== pipeline-empty
 press decoder-clear-steps
 focus decoder-input:area
 select-all
 key Backspace
-== jwt
-press decoder-tab:1
-== jwt-forge
-press decoder-jwt-forge
 tick 100
 settle
-== jwt-resign
-focus decoder-jwt-resign-secret:input
-type secret
-press decoder-jwt-resign-btn
+== pipeline-three-steps
+focus decoder-input:area
+type {"role":"auditor","scope":"lab"}
+press decoder-add-step
 tick 100
-== jwt-invalid
+press decoder-add-step:list:4
+tick 100
+press decoder-add-step
+tick 100
+press decoder-add-step:list:18
+tick 100
+press decoder-add-step
+tick 100
+press decoder-add-step:list:28
+tick 100
+settle
+== pipeline-step-open
+press decoder-step-expand-2
+tick 100
+settle
+== pipeline-binary
+press decoder-clear-steps
+press decoder-input-view:1
+focus decoder-input:area
+select-all
+type 1f8b08000000000000ff6360646266616563e7e0e4e2e6e1e5e3171014121611151397909492969195935750545256515553d7d0d4d2d6d1d5d33730343236313533b7b0b4b2b6b1b5b37770747276717573f7f0f4f2f6f1f5f30f080c0a0e090d0b8f888c8a8e898d8b4f484c4a4e494d4bcfc8cccacec9cdcb2f282c2a2e292d2bafa8acaaaea9adab6f686c6a6e696d6befe8eceaeee9edeb9f3071d2e42953a74d9f3173d6ec3973e7cd5fb070d1e2254b972d5fb172d5ea356bd7addfb071d3e62d5bb76ddfb173d7ee3d7bf7ed3f70f0d0e123478f1d3f71f2d4e93367cf9dbf70f1d2e52b57af5dbf71f3d6ed3b77efdd7ff0f0d1e3274f9f3d7ff1f2d5eb376fdfbdfff0f1d3e72f5fbf7dfff1f3d7ef3f7ffffd6718f5ffa8ff47fd3feaff51ff8ffa7fd4ffa3fe1ff5ffa8ff47fd3feaff51ff8ffa7fd4ffa3fe1ff5ffa8ff87b1ff01cb22026700140000
+press decoder-add-step
+tick 100
+press decoder-add-step:list:19
+tick 100
+settle
+== jwt-empty
+press decoder-tab:1
+tick 100
+settle
+== jwt-valid
 focus decoder-jwt-input:area
+type {jwt}
+tick 100
+settle
+== jwt-invalid
 select-all
 type not-a-jwt
 tick 100
+settle
+== jwt-verified
+select-all
+type {jwt}
+focus decoder-jwt-pasted-key:area
+type lab-secret
+tick 100
+settle
+== jwt-failed
+select-all
+type not-the-secret
+tick 100
+settle
+== jwt-helpers
+press decoder-jwt-none-btn
+press decoder-jwt-confusion-btn
+focus decoder-jwt-resign-secret:input
+type other-secret
+press decoder-jwt-resign-btn
+tick 100
+settle
+== pipeline-narrow
+press decoder-tab:0
+tick 100
+settle
+press shell-add
+tick 100
+settle
+press shell-add:right-proxy
+tick 200
+settle

@@ -24,7 +24,10 @@ use crate::payloads::{
     GrepMiss, MAX_RECURSIVE_GREP_BYTES, PayloadProcessor, PayloadSet, PayloadSource,
     RecursiveGrepRule, build_payload_lists, build_payloads, uses_base,
 };
-use crate::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
+use crate::replay::{
+    FollowRules, MAX_REDIRECT_HOPS, NextHop, RedirectMode, RedirectStop, ReplayOptions,
+    ReplayRequest, ReplayResponse, next_hop, replay_with_options,
+};
 use crate::suite::ToolSource;
 
 /// Hard ceiling on requests one attack may generate.
@@ -97,7 +100,8 @@ pub struct IntruderRow {
     /// Whether any of this row's payloads appear in the response.
     #[serde(default)]
     pub reflected: bool,
-    /// Why the recursive-grep chain this row's request belongs to ended after it.
+    /// Why the recursive-grep chain this row's request belongs to ended after it, or why its
+    /// redirects were not followed to the end.
     #[serde(default)]
     pub chain_stop: Option<String>,
 }
@@ -180,6 +184,10 @@ pub struct ResourcePool {
     /// Statuses that double the wait between requests (up to 10 s) until they stop.
     #[serde(default)]
     pub throttle_statuses: Vec<u16>,
+    /// Whether a request that gets a redirect goes on to its target; the row then holds the
+    /// last response of the chain (at most [`MAX_REDIRECT_HOPS`] redirects).
+    #[serde(default)]
+    pub redirects: RedirectMode,
 }
 
 fn one_worker() -> usize {
@@ -194,6 +202,7 @@ impl Default for ResourcePool {
             jitter_ms: 0,
             retries: 0,
             throttle_statuses: Vec::new(),
+            redirects: RedirectMode::Never,
         }
     }
 }
@@ -1277,6 +1286,13 @@ struct AttackShared<'a> {
     baseline: Mutex<Option<(u16, usize)>>,
     throttle_ms: AtomicU64,
     sent: AtomicUsize,
+    /// The most requests the attack may put on the wire, redirect hops included.
+    ceiling: usize,
+    /// How many redirect hops may be sent in all. Concurrent sends reserve the payload requests
+    /// first, so this is what the ceiling leaves over; a recursive-grep chain sends one request
+    /// at a time and is held to `ceiling` through `sent` alone.
+    hop_cap: usize,
+    hops: AtomicUsize,
 }
 
 fn jitter_ms(max: u64) -> u64 {
@@ -1298,6 +1314,115 @@ async fn send_one(
     send_one_keeping(shared, index, item).await.0
 }
 
+/// The host a request goes to, for the pacer.
+fn host_of(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(ToString::to_string))
+        .unwrap_or_default()
+}
+
+/// What every request on the wire waits for first: the pool's delay, jitter and throttle, then
+/// the egress pacer's token for the request's host.
+async fn pace(shared: &AttackShared<'_>, host: &str) {
+    let wait = shared.pool.delay_ms
+        + jitter_ms(shared.pool.jitter_ms)
+        + shared.throttle_ms.load(Ordering::Relaxed);
+    if wait > 0 {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    if !host.is_empty() {
+        shared.ctx.pacer.acquire(host).await;
+    }
+}
+
+/// Follows the redirects of `first` (the answer to `req`) as the pool's mode allows. Every hop
+/// is paced like a payload request and counts against the sent counter and the attack's
+/// request ceiling, so the count is what went on the wire. A hop that fails, or a ceiling that
+/// is reached, ends the chain at the last response with a note; the hops already sent are not
+/// repeated.
+async fn follow_redirects(
+    shared: &AttackShared<'_>,
+    req: &ReplayRequest,
+    first: ReplayResponse,
+) -> (ReplayResponse, Option<String>) {
+    let ctx = shared.ctx;
+    let rules = FollowRules {
+        mode: shared.pool.redirects,
+        max_hops: MAX_REDIRECT_HOPS,
+        cookies: ReplayOptions::default().redirect_cookies,
+    };
+    let (mut current, mut response) = (req.clone(), first);
+    let mut hops = 0;
+    loop {
+        hops += 1;
+        let next = match next_hop(
+            &current,
+            response.status_code,
+            &response.headers,
+            rules,
+            ctx.policy,
+            hops,
+        ) {
+            NextHop::Follow(next) => next,
+            NextHop::Stop(RedirectStop::HopLimit) => {
+                let note = format!("Stopped after {MAX_REDIRECT_HOPS} redirects.");
+                return (response, Some(note));
+            }
+            NextHop::Stop(RedirectStop::CrossHost) => {
+                let note = "Redirect not followed: it goes to another site.";
+                return (response, Some(note.to_string()));
+            }
+            NextHop::Stop(RedirectStop::OutOfScope) => {
+                let note = "Redirect not followed: its target is out of scope.";
+                return (response, Some(note.to_string()));
+            }
+            NextHop::Stop(RedirectStop::InvalidLocation) => {
+                let note = "Redirect not followed: its Location is not a usable address.";
+                return (response, Some(note.to_string()));
+            }
+            NextHop::Stop(_) => return (response, None),
+        };
+        let reserved = shared
+            .hops
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |hops| {
+                (hops < shared.hop_cap).then_some(hops + 1)
+            })
+            .and_then(|_| {
+                shared
+                    .sent
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |sent| {
+                        (sent < shared.ceiling).then_some(sent + 1)
+                    })
+            });
+        if reserved.is_err() {
+            let note = "Redirect not followed: the attack's request limit is reached.";
+            return (response, Some(note.to_string()));
+        }
+        let host = host_of(&next.url);
+        pace(shared, &host).await;
+        let options = ReplayOptions {
+            blobs: ctx.blobs,
+            bus: ctx.bus,
+            tool_source: ToolSource::Intruder,
+            ..ReplayOptions::default()
+        };
+        match replay_with_options(&next, ctx.policy, ctx.store, options).await {
+            Ok(answer) => {
+                if !host.is_empty() {
+                    ctx.pacer.record_status(&host, answer.status_code);
+                }
+                current = next;
+                response = answer;
+            }
+            Err(err) => {
+                let note = format!("Redirect to {} failed: {err}", next.url);
+                return (response, Some(note));
+            }
+        }
+    }
+}
+
 /// [`send_one`], also handing back the response.
 async fn send_one_keeping(
     shared: &AttackShared<'_>,
@@ -1317,19 +1442,8 @@ async fn send_one_keeping(
     {
         return (IntruderRow::failed(index, payloads, url, reason), None);
     }
-    let wait = shared.pool.delay_ms
-        + jitter_ms(shared.pool.jitter_ms)
-        + shared.throttle_ms.load(Ordering::Relaxed);
-    if wait > 0 {
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-    }
-    let host = Url::parse(&url)
-        .ok()
-        .and_then(|u| u.host_str().map(ToString::to_string))
-        .unwrap_or_default();
-    if !host.is_empty() {
-        ctx.pacer.acquire(&host).await;
-    }
+    let host = host_of(&url);
+    pace(shared, &host).await;
     shared.sent.fetch_add(1, Ordering::Relaxed);
     let req = ReplayRequest {
         method,
@@ -1361,6 +1475,12 @@ async fn send_one_keeping(
     if !host.is_empty() {
         ctx.pacer.record_status(&host, resp.status_code);
     }
+    // Only the first request is retried: a retry would send the whole chain again.
+    let (resp, chain_note) = if shared.pool.redirects == RedirectMode::Never {
+        (resp, None)
+    } else {
+        follow_redirects(shared, &req, resp).await
+    };
     let throttled = shared.pool.throttle_statuses.contains(&resp.status_code);
     let current = shared.throttle_ms.load(Ordering::Relaxed);
     let next = if throttled {
@@ -1392,7 +1512,7 @@ async fn send_one_keeping(
         matches,
         extracts,
         reflected,
-        chain_stop: None,
+        chain_stop: chain_note,
     };
     (row, Some(resp))
 }
@@ -1450,6 +1570,8 @@ where
     }
 
     let pause_on_match = attack.grep.pause_on_match;
+    let ceiling =
+        cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS) + usize::from(attack.send_baseline);
     let shared = AttackShared {
         ctx,
         pool: &attack.pool,
@@ -1457,6 +1579,13 @@ where
         baseline: Mutex::new(None),
         throttle_ms: AtomicU64::new(0),
         sent: AtomicUsize::new(0),
+        ceiling,
+        hop_cap: if chain.is_some() {
+            ceiling
+        } else {
+            ceiling.saturating_sub(items.len() + usize::from(attack.send_baseline))
+        },
+        hops: AtomicUsize::new(0),
     };
     let mut rows = Vec::with_capacity(items.len() + 1);
     let mut record = |row: IntruderRow, rows: &mut Vec<IntruderRow>| {
@@ -1539,7 +1668,11 @@ where
                     Err(reason) => Some(reason),
                 };
                 let ended = end.is_some();
-                row.chain_stop = end.map(|reason| format!("{} stopped: {reason}.", run.name));
+                let stopped = end.map(|reason| format!("{} stopped: {reason}.", run.name));
+                row.chain_stop = match (row.chain_stop.take(), stopped) {
+                    (Some(redirect), Some(chain)) => Some(format!("{redirect} {chain}")),
+                    (redirect, chain) => redirect.or(chain),
+                };
                 record(row, &mut rows);
                 if ended {
                     break;

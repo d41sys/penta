@@ -13,13 +13,14 @@ use penta_proxy::{
 use weft::kit::{ContextMenu, Dropdown, MenuOption, Tone};
 use weft::{Act, ContextEvent, Cross, Cx, El, KeyEvent, Role, Side, TextAlign, col, el, list};
 
+use super::clock;
 use super::table::{W, cell, data, fit, head, note, row_of, words};
-use super::{clock, code};
 use crate::App;
 use crate::http_text::{RawRequest, parse_request, parse_response, request_text, response_text};
+use crate::panes::Pane;
+use crate::panes::editor::pair::{Half, Pair};
 use crate::panes::message::{self, MenuKind, Message};
 use crate::panes::websockets::{PayloadViewMode, format_bytes};
-use crate::panes::{Pane, editor};
 use crate::ui::{self, FadeScroll, Size, grid, text as role};
 
 /// A held message and its editor text, made once when it arrives.
@@ -40,8 +41,6 @@ pub struct State {
     pub selected: Option<u64>,
     /// Edits of held messages, kept while another one is shown, until it is resolved.
     drafts: HashMap<u64, String>,
-    /// The Inspector view's new rows and last refused edit.
-    inspector: editor::InspectorState,
     /// A forward, drop, quick exclusion or bulk action is in flight.
     pub busy: bool,
 }
@@ -268,13 +267,44 @@ pub fn resolution_for(
     }
 }
 
+/// The bytes of an edited text `body` of the held `held`: the editor hands every line end back as
+/// LF and never shows the tail of a long body, so what the edit left as it was (the common end of
+/// the two) goes out as the held bytes, CRs and all; only the part the edit touched is the new text.
+fn keep_line_ends(held: &str, body: &str) -> Vec<u8> {
+    let lf = held.replace("\r\n", "\n").replace('\r', "\n");
+    let mut same = body
+        .bytes()
+        .rev()
+        .zip(lf.bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !body.is_char_boundary(body.len() - same) {
+        same -= 1;
+    }
+    // Walk the held bytes back over as many LF-normalised bytes (a CRLF counts one).
+    let held = held.as_bytes();
+    let mut from = held.len();
+    for _ in 0..same {
+        from -= 1;
+        if held[from] == b'\n' && from > 0 && held[from - 1] == b'\r' {
+            from -= 1;
+        }
+    }
+    let mut bytes = body.as_bytes()[..body.len() - same].to_vec();
+    bytes.extend_from_slice(&held[from..]);
+    bytes
+}
+
 /// The edited body, base64, or `None` to send the held bytes unchanged.
 fn edited_body(item: &PendingIntercept, body: &str) -> Result<Option<String>, String> {
     match &item.body_text {
         None if body.is_empty() => Ok(None),
         None => Err("This body is binary; edit only the start line and headers.".to_string()),
-        Some(held) if body == held || body == held.replace("\r\n", "\n") => Ok(None),
-        Some(_) => Ok(Some(encode_body_b64(body.as_bytes()))),
+        Some(held) if body == held => Ok(None),
+        Some(held) => {
+            let kept = keep_line_ends(held, body);
+            Ok((kept != held.as_bytes()).then(|| encode_body_b64(&kept)))
+        }
     }
 }
 
@@ -937,112 +967,51 @@ pub fn table(app: &App, cx: &Cx, size: Size) -> El<App> {
         )
 }
 
-/// The editor's views of a held HTTP message.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum View {
-    #[default]
-    Raw,
-    Pretty,
-    /// The message editor's Inspector over the held message, editing it.
-    Inspector,
-    Hex,
-    /// A held response's request, as it went upstream.
-    Sent,
-}
-
-const VIEWS: [(View, &str); 5] = [
-    (View::Raw, "Raw"),
-    (View::Pretty, "Pretty"),
-    (View::Inspector, "Inspector"),
-    (View::Hex, "Hex"),
-    (View::Sent, "Request"),
-];
-
-/// `text` with its body indented when the body is JSON; as it is otherwise.
-fn pretty(text: &str) -> String {
-    let split = text
-        .find("\r\n\r\n")
-        .map(|at| (at, 4))
-        .or_else(|| text.find("\n\n").map(|at| (at, 2)));
-    let Some((at, sep)) = split else {
-        return text.to_string();
-    };
-    match crate::panes::repeater::message::pretty_json(&text[at + sep..]) {
-        Some(body) => format!("{}\n\n{body}", &text[..at]),
-        None => text.to_string(),
+/// What the editor of a held message tells under its header: a refused target, a binary body.
+fn editor_notes(cx: &Cx, held: &Held, draft: Option<&String>) -> Option<El<App>> {
+    let c = &cx.theme().colors;
+    let mut notes = Vec::new();
+    if let Some(e) = draft.and_then(|d| target_error(&held.item, d)) {
+        notes.push(note(cx, "intercept-target-error", e, c.danger).role(Role::Alert));
     }
+    let crs = held
+        .item
+        .body_text
+        .as_deref()
+        .is_some_and(|b| b.contains('\r'));
+    if crs && draft.is_some_and(|d| *d != held.text) {
+        notes.push(note(
+            cx,
+            "intercept-eol-note",
+            "Line-ending changes are not applied here. Use Repeater to send exact bytes."
+                .to_string(),
+            c.text_muted,
+        ));
+    }
+    if held.item.body_text.is_none() {
+        notes.push(note(
+            cx,
+            "intercept-binary-note",
+            format!(
+                "Binary body, {} bytes. Edit only the start line and headers; the bytes are forwarded unchanged.",
+                held.bytes
+            ),
+            c.text_muted,
+        ));
+    }
+    (!notes.is_empty()).then(|| col().key("intercept-notes").w_full().children(notes))
 }
 
-/// The Inspector over held message `id` (`source`, the draft if edited): a held request's
-/// tables, or a held response's headers, each edit becoming the draft as a raw edit would.
-fn inspector_view(app: &App, cx: &Cx, id: u64, request: bool, source: &str) -> El<App> {
-    let msg = if request {
-        Message {
-            request: source.to_string(),
-            ..Message::default()
-        }
-    } else {
-        Message {
-            response: Some(source.to_string()),
-            ..Message::default()
-        }
-    };
-    let edits = editor::Edits::new(&app.intercept.queue.inspector, |s: &mut App| {
-        &mut s.intercept.queue.inspector
-    });
-    let edits = if request {
-        edits.on_request(move |s: &mut App, _, t| set_draft(s, id, t))
-    } else {
-        edits.on_response(move |s: &mut App, _, t| set_draft(s, id, t))
-    };
-    editor::inspector(cx, "intercept-inspector", &msg, None, Some(edits))
-}
-
-fn read_only(cx: &Cx, key: &str, text: String) -> El<App> {
-    let version = ui::text_version(&text);
-    col()
-        .key(format!("{key}-box"))
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(ui::code_view(key.to_string(), text, version).build(cx))
-}
-
-fn http_editor(app: &App, cx: &Cx, size: Size, held: &Held) -> El<App> {
-    let t = cx.theme();
-    let c = &t.colors;
+/// The held message in the shared pair: its editable half (Raw coloured as HTTP, Headers as
+/// the Inspector) and, for a held response, the request it answers beside it.
+fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
     let s = &app.intercept;
     let item = &held.item;
     let id = item.id;
     let draft = s.queue.drafts.get(&id);
     let request = item.phase == InterceptPhase::Request;
-    let views: Vec<(View, &str)> = VIEWS
-        .into_iter()
-        .filter(|(v, _)| *v != View::Sent || held.sent.is_some())
-        .collect();
-    let view = if views.iter().any(|(v, _)| *v == s.view) {
-        s.view
-    } else {
-        View::Raw
-    };
-    let at = views.iter().position(|(v, _)| *v == view);
-    let picks: Vec<View> = views.iter().map(|(v, _)| *v).collect();
-    let tabs = ui::segmented(
-        "intercept-view",
-        "Message view",
-        views.iter().map(|(_, l)| *l),
-    )
-    .selected(at)
-    .on_select(move |s: &mut App, _, i| {
-        s.intercept.view_open = false;
-        if let Some(&v) = picks.get(i) {
-            s.intercept.view = v;
-        }
-    })
-    .fold(size, s.view_open, |s: &mut App, open| {
-        s.intercept.view_open = open;
-    })
-    .build(cx);
+    let source = draft.unwrap_or(&held.text);
+    let scope = format!("{id}-{}", if request { "request" } else { "response" });
     let action_trigger =
         ui::button(cx, "intercept-action-trigger", "Action", ui::Kind::Quiet).build(cx);
     let action = Dropdown::custom("intercept-action", "Action", action_trigger)
@@ -1051,104 +1020,49 @@ fn http_editor(app: &App, cx: &Cx, size: Size, held: &Held) -> El<App> {
         .placement(Side::Bottom, Cross::End)
         .on_open(|s: &mut App, open| s.intercept.action_open = open)
         .build(cx);
-    let mut trailing = vec![action, tabs];
-    if view == View::Sent && item.request.as_ref().is_some_and(|r| r.was_held) {
-        trailing.insert(
-            0,
-            ui::tag(cx, "Held by you", Tone::Neutral).key("intercept-held-by-you"),
-        );
+    let edit = Half::edit(
+        source,
+        &scope,
+        move |s: &mut App, _, text| set_draft(s, id, text),
+        |app| find_held(app).unwrap_or_default().to_string(),
+    )
+    .highlight("http")
+    .actions([action])
+    .overlay(editor_notes(cx, held, draft));
+    let mut pair = Pair::new("intercept", &s.pair, |s| &mut s.intercept.pair)
+        .width(app.pane_width(cx, Pane::Intercept));
+    if request {
+        pair = pair.request(edit);
+    } else {
+        if let Some(sent) = &held.sent {
+            let title = if item.request.as_ref().is_some_and(|r| r.was_held) {
+                "Request, held by you"
+            } else {
+                "Request, as sent"
+            };
+            pair = pair.request(
+                Half::text(sent, |app| {
+                    app.intercept
+                        .queue
+                        .selected_held()
+                        .and_then(|h| h.sent.clone())
+                        .unwrap_or_default()
+                })
+                .title(title),
+            );
+        }
+        pair = pair.response(edit);
     }
-    let title = if request { "Request" } else { "Response" };
-    let source = draft.unwrap_or(&held.text);
-    let body = match view {
-        View::Raw => {
-            let phase = if request { "request" } else { "response" };
-            let scope = format!("{id}-{phase}");
-            let held_text = ui::bounded::shown("intercept-editor", &scope, source);
-            let mut raw = col().key("intercept-editor-text").w_full().grow(1.0).h(0.0);
-            if let Some(total) = held_text.capped {
-                raw = raw.child(ui::bounded::strip(
-                    cx,
-                    "intercept-editor",
-                    &scope,
-                    total,
-                    Some(|app| find_held(app).map(str::to_string)),
-                ));
-            }
-            raw = raw.child(ui::code_editor(
-                cx,
-                "intercept-editor",
-                code(
-                    "intercept-editor",
-                    format!("Raw intercepted {phase} {id}"),
-                    held_text.head,
-                    "http",
-                )
-                .read_only(false)
-                .on_change(move |s: &mut App, _, text: String| {
-                    set_draft(s, id, ui::bounded::merged("intercept-editor", &scope, text))
-                }),
-            ));
-            if let Some(e) = draft.and_then(|d| target_error(item, d)) {
-                raw = raw.child(note(cx, "intercept-target-error", e, c.danger).role(Role::Alert));
-            }
-            if item.body_text.is_none() {
-                raw = raw.child(note(
-                    cx,
-                    "intercept-binary-note",
-                    format!(
-                        "Binary body, {} bytes. Edit only the start line and headers; the bytes are forwarded unchanged.",
-                        held.bytes
-                    ),
-                    c.text_muted,
-                ));
-            }
-            raw
-        }
-        View::Pretty => read_only(cx, "intercept-pretty", pretty(source)),
-        View::Inspector => inspector_view(app, cx, id, request, source),
-        View::Hex => {
-            let mut bytes = source.as_bytes().to_vec();
-            if item.body_text.is_none() {
-                bytes.extend(decode_body_b64(&item.body_b64).unwrap_or_default());
-            }
-            read_only(
-                cx,
-                "intercept-hex",
-                crate::panes::repeater::message::hex_lines(&bytes).join("\n"),
-            )
-        }
-        View::Sent => ui::code_editor(
-            cx,
-            "intercept-sent-request",
-            code(
-                "intercept-sent-request",
-                format!("Request {id} as it was sent"),
-                held.sent.as_deref().unwrap_or_default(),
-                "http",
-            ),
-        ),
-    };
-    col()
-        .key("intercept-message")
-        .w_full()
-        .h_full()
-        .child(ui::section_header(
-            cx,
-            "intercept-editor-head",
-            title,
-            trailing,
-        ))
-        .child(body)
+    pair.build(cx)
 }
 
-fn ws_editor(app: &App, cx: &Cx, size: Size, frame: &HeldWsFrame) -> El<App> {
+/// The held frame's payload as Text or Hex, in a part.
+fn ws_editor(app: &App, cx: &Cx, frame: &HeldWsFrame) -> El<App> {
     let id = frame.id;
     let hex = app.intercept.ws.draft_mode(id) == PayloadViewMode::Hex;
     let tabs = ui::segmented("intercept-ws-view", "Payload encoding", ["Text", "Hex"])
         .selected(Some(usize::from(hex)))
         .on_select(move |s: &mut App, _, i| {
-            s.intercept.view_open = false;
             let mode = if i == 1 {
                 PayloadViewMode::Hex
             } else {
@@ -1156,36 +1070,35 @@ fn ws_editor(app: &App, cx: &Cx, size: Size, frame: &HeldWsFrame) -> El<App> {
             };
             super::ws::switch_mode(s, id, mode);
         })
-        .fold(size, app.intercept.view_open, |s: &mut App, open| {
-            s.intercept.view_open = open;
-        })
         .build(cx);
-    col()
-        .key("intercept-message")
-        .w_full()
-        .h_full()
-        .child(ui::section_header(
-            cx,
-            "intercept-editor-head",
-            "Frame",
-            [tabs],
-        ))
-        .child(super::ws::editor(app, cx, frame))
+    ui::part("intercept-ws")
+        .title("Frame")
+        .actions([tabs])
+        .well(super::ws::editor(app, cx, frame))
+        .build(cx.theme())
 }
 
-/// The editor of the shown message: its compact row of views over the message.
-pub fn editor(app: &App, cx: &Cx, size: Size) -> El<App> {
+/// The editor of the shown message.
+pub fn editor(app: &App, cx: &Cx) -> El<App> {
     let s = &app.intercept;
     match shown(s) {
         Some(Entry::Http(_)) => match s.queue.selected_held() {
-            Some(held) => http_editor(app, cx, size, held),
+            Some(held) => http_editor(app, cx, held),
             None => el(),
         },
         Some(Entry::Ws(_)) => match s.ws.selected_frame() {
-            Some(frame) => ws_editor(app, cx, size, frame),
+            Some(frame) => ws_editor(app, cx, frame),
             None => el(),
         },
         None => el(),
+    }
+}
+
+/// The key of the shown held message's Raw editor, for find and replace.
+pub(crate) fn find_field(app: &App) -> &'static str {
+    match app.intercept.queue.selected_held().map(|h| h.item.phase) {
+        Some(InterceptPhase::Response) => "intercept-response-edit:input",
+        _ => "intercept-request-edit:input",
     }
 }
 
@@ -1271,6 +1184,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_edit_keeps_the_held_line_ends_it_did_not_touch() {
+        let held = "a\r\nb\rc\r\n";
+        assert_eq!(keep_line_ends(held, "a\nb\nc\n"), held.as_bytes());
+        assert_eq!(keep_line_ends(held, "X\nb\nc\n"), b"X\r\nb\rc\r\n");
+        assert_eq!(keep_line_ends(held, "a\nb\nY\n"), b"a\nb\nY\r\n");
+    }
     #[test]
     fn unedited_text_forwards_unchanged() {
         let item = held(

@@ -7,6 +7,8 @@
 //! workspace's key-value table instead.
 
 use penta_core::TrafficTool;
+
+use super::Log;
 use penta_core::store::{MimeClass, TrafficQueryFilter, TrafficSearch};
 use serde::{Deserialize, Serialize};
 
@@ -306,18 +308,29 @@ fn workspace_part(workspace: &str) -> &str {
     }
 }
 
-pub fn presets_key(workspace: &str) -> String {
-    format!("penta.history.presets.{}", workspace_part(workspace))
-}
-
-pub fn expressions_key(workspace: &str) -> String {
+pub fn presets_key(log: Log, workspace: &str) -> String {
     format!(
-        "penta.traffic.filterExpressions.{}",
+        "penta.{}.presets.{}",
+        log.setting(),
         workspace_part(workspace)
     )
 }
 
-pub const COLUMNS_KEY: &str = "penta.history.columns";
+/// History keeps React's name for its saved expressions.
+pub fn expressions_key(log: Log, workspace: &str) -> String {
+    let name = match log {
+        Log::History => "traffic",
+        Log::Logger => "logger",
+    };
+    format!(
+        "penta.{name}.filterExpressions.{}",
+        workspace_part(workspace)
+    )
+}
+
+pub fn columns_key(log: Log) -> String {
+    format!("penta.{}.columns", log.setting())
+}
 
 /// `loadPresets`: entries without a name are dropped; a filter field that cannot be read takes
 /// its default.

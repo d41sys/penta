@@ -1,0 +1,95 @@
+# Organizer notes over the workspace tests/scripts.rs seeds: a three-line note typed into an
+# item is kept when another item is chosen and chosen again, and when the tab is closed and
+# the pane opened again (the note is read from the store each time).
+size 1280 800
+a11y on
+settle
+key k cmd
+tick 100
+settle
+type Organizer
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-organizer w > 300
+
+# Nothing stashed yet: the table says how to send an item here.
+expect organizer-items-empty w > 100
+expect organizer-detail-empty w > 100
+
+# Two items: the newest exchange, then a manual one. The second is the one shown.
+press organizer-stash-latest
+tick 300
+settle
+press organizer-toolbar-more
+tick 100
+press organizer-toolbar-more:menu:0
+tick 100
+press organizer-manual-save
+tick 300
+settle
+expect organizer-item-1 w > 100
+expect organizer-item-2 w > 100
+expect organizer-notes-input:area w > 200
+expect organizer-notes-input:area value = ""
+
+# Item 1 takes a three-line note.
+press organizer-item-1
+tick 300
+settle
+focus organizer-notes-input:area
+type first line
+key Enter
+type second line
+key Enter
+type third line
+tick 300
+settle
+expect organizer-notes-status text = Saved
+expect organizer-notes-input:area value contains first line
+expect organizer-notes-input:area value contains third line
+
+# Another item shows its own (empty) note; coming back shows the three lines.
+press organizer-item-2
+tick 300
+settle
+expect organizer-notes-input:area value = ""
+press organizer-item-1
+tick 300
+settle
+expect organizer-notes-input:area value contains first line
+expect organizer-notes-input:area value contains second line
+expect organizer-notes-input:area value contains third line
+
+# An edit followed at once by another item is written to the item it was typed in.
+focus organizer-notes-input:area
+select-all
+type edited note
+press organizer-item-2
+tick 300
+settle
+press organizer-item-1
+tick 300
+settle
+expect organizer-notes-input:area value = edited note
+
+# The tab closed and the pane opened again, the store read from scratch.
+key w cmd
+tick 200
+settle
+expect-missing shell-island-organizer
+key k cmd
+tick 100
+settle
+type Organizer
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-organizer w > 300
+press organizer-item-1
+tick 300
+settle
+expect organizer-notes-input:area value = edited note
+expect organizer-item-1 w > 100

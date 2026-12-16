@@ -5,17 +5,17 @@ mod detail;
 mod host;
 pub(crate) use host::ScanRegistry;
 mod model;
-pub(crate) mod table;
 mod wizard;
 
 use weft::kit::{ContextMenuModel, MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
-use crate::host::Detail;
 use crate::panes::Pane;
+use crate::panes::editor::pair;
+use crate::panes::history::HistoryDetail;
 use crate::panes::message::Message;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
+use crate::ui::{self, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
 
 use penta_proxy::active::AuditRequest;
 
@@ -34,8 +34,14 @@ pub struct State {
     pub detail_tab: DetailTab,
     pub detail_tabs_open: bool,
     pub selected_finding: Option<SelectedFinding>,
-    pub proof_detail: Option<Detail>,
+    /// The chosen issue's proof exchange, read from History, and its revision.
+    pub proof: Option<HistoryDetail>,
+    pub proof_rev: u64,
     pub proof_error: Option<String>,
+    /// The proof's shared pair, and the message menus of its two halves.
+    pub pair: pair::State,
+    pub proof_request_menu: ContextMenuModel,
+    pub proof_response_menu: ContextMenuModel,
     pub filter: TaskFilter,
     /// The Filter popover is open.
     pub filter_open: bool,
@@ -48,14 +54,15 @@ pub struct State {
     pub menu_msg: Option<Message>,
     /// A row with no recorded exchange: its menu only copies this URL.
     pub menu_url: Option<String>,
-    /// The scans table's share over the detail, the issues list's over the inspector, and
-    /// the proof request's beside its response.
+    /// The scans table's share over the detail, the scan's over the chosen issue, and the
+    /// issue's beside its proof exchange.
     pub split_list: ui::SplitState,
     pub split_issues: ui::SplitState,
     pub split_proof: ui::SplitState,
 }
 
 pub fn opened(app: &mut App, _act: &mut Act) {
+    pair::load_wrap(app, |app| &mut app.scans.pair);
     refresh_tasks(app);
     wizard::refresh_oast_status(app);
 }
@@ -70,7 +77,7 @@ pub fn refresh_tasks(app: &mut App) {
         if app.scans.detail.is_none() {
             app.scans.selected_id = None;
             app.scans.selected_finding = None;
-            app.scans.proof_detail = None;
+            app.scans.proof = None;
             app.scans.proof_error = None;
         }
     }
@@ -95,7 +102,7 @@ pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
                 app.scans.selected_id = None;
                 app.scans.detail = None;
                 app.scans.selected_finding = None;
-                app.scans.proof_detail = None;
+                app.scans.proof = None;
                 app.scans.proof_error = None;
             }
             if app
@@ -116,7 +123,7 @@ pub fn select_task(app: &mut App, task_id: u64) {
     if app.scans.selected_id != Some(task_id) {
         app.scans.selected_id = Some(task_id);
         app.scans.selected_finding = None;
-        app.scans.proof_detail = None;
+        app.scans.proof = None;
         app.scans.proof_error = None;
     }
     if let Some(host) = app.host.as_ref() {
@@ -258,7 +265,7 @@ pub fn delete_task(app: &mut App, task_id: u64) {
         app.scans.selected_id = None;
         app.scans.detail = None;
         app.scans.selected_finding = None;
-        app.scans.proof_detail = None;
+        app.scans.proof = None;
         app.scans.proof_error = None;
     }
 }
@@ -309,7 +316,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let s = &app.scans;
 
     let body = if s.wizard_open {
-        wizard::view(app, cx, size)
+        wizard::view(app, cx, width)
     } else if s.tasks.is_empty() {
         ui::empty_state(
             cx,
@@ -326,27 +333,25 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             ),
         )
     } else {
-        let list = col()
-            .w_full()
-            .h_full()
-            .child(toolbar(app, cx, width))
-            .child(task_table(app, cx, size));
-        if s.selected_id.is_some() {
-            let height = crate::shell::pane_body_size(app, cx, Pane::Scans).map_or(0.0, |(_, h)| h);
+        let results = results_part(app, cx, width, false);
+        let body = if s.selected_id.is_some() {
             let split = ui::split(
                 "scans-split",
                 "Resize the scans list and the scan",
                 &s.split_list,
-                (width, height),
+                app.body_span(cx, Pane::Scans),
             )
-            .axis(ui::Axis::Vertical);
+            .over(0.36);
             let detail = detail::view(app, cx, size, split.layout().second);
-            split.build(cx, list, col().child(detail), |app| {
-                &mut app.scans.split_list
-            })
+            split.build(cx, results, detail, |app| &mut app.scans.split_list)
         } else {
-            list
-        }
+            results
+        };
+        col()
+            .w_full()
+            .h_full()
+            .child(toolbar(app, cx, width))
+            .child(body.w_full().grow(1.0).h(0.0))
     };
 
     col().key("scans-pane").w_full().h_full().child(body)
@@ -450,69 +455,68 @@ fn status_text(task: &ScanTaskSummary) -> String {
     }
 }
 
-fn task_table(app: &App, cx: &Cx, size: Size) -> El<App> {
+/// The scans, as a part on the shared table. `block` draws it as tall as its rows, for a page
+/// that scrolls as a whole.
+pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<App> {
     let t = cx.theme();
     let s = &app.scans;
+    let part = ui::part("scans-results").title("Scans");
     let visible = filter_tasks(&s.tasks, &s.filter_query, s.filter);
     if visible.is_empty() {
-        return ui::empty_state(
-            cx,
-            "scans-list-none",
-            "No matching scans",
-            Some("Clear the search or set the status filter to All."),
-            None,
-        );
+        return part
+            .body([ui::empty_state(
+                cx,
+                "scans-list-none",
+                "No matching scans",
+                Some("Clear the search or set the status filter to All."),
+                None,
+            )])
+            .build(t);
     }
     let ink = grid::Ink::of(t);
-    let wide = size != Size::Compact;
-    let mut cols = vec![("Scan", table::W::Grow(1.4), false)];
-    if wide {
-        cols.push(("Target", table::W::Grow(1.6), false));
-    }
-    cols.push(("Profile", table::fit(&ink, "Browser crawl+audit"), false));
-    cols.push(("Status", table::fit(&ink, "Discovering 100%"), false));
-    cols.push(("Findings", table::fit(&ink, "Findings"), true));
-    if wide {
-        cols.push(("Started", table::fit(&ink, "00:00:00"), true));
-    }
-
-    let mut rows =
+    let cols = [
+        grid::Col::fill("Scan", 160.0),
+        grid::Col::fill("Target", 180.0).drops(2),
+        grid::Col::text("Profile", 160.0),
+        grid::Col::text("Status", 150.0),
+        grid::Col::num("Findings", 88.0),
+        grid::Col::num("Started", 88.0).drops(1),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(width);
+    let rows: Vec<El<App>> = visible
+        .iter()
+        .map(|task| {
+            let id = task.id;
+            let state_color = match task.state {
+                ScanState::Failed => t.colors.danger,
+                ScanState::Finished | ScanState::Stopped => ink.muted,
+                _ => ink.body,
+            };
+            let cells = [
+                grid::words(&ink, task.name.clone(), ink.body),
+                grid::mono(&ink, task.target.clone(), ink.body),
+                grid::words(&ink, task.kind.short_label(), ink.body),
+                grid::words(&ink, status_text(task), state_color),
+                grid::figure(&ink, issue_total(task).to_string()),
+                grid::figure(&ink, format_time_ms(task.created_at_ms)),
+            ];
+            table
+                .row(s.selected_id == Some(id), cells.into_iter().map(Some))
+                .key(format!("scans-task-{id}"))
+                .on_press(move |app: &mut App| select_task(app, id))
+        })
+        .collect();
+    let list = if block {
         col()
+            .key("scans-task-list")
             .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, "scans-task-rows", ui::Surface::Island);
-    for task in &visible {
-        let id = task.id;
-        let selected = s.selected_id == Some(id);
-        let state_color = match task.state {
-            ScanState::Failed => t.colors.danger,
-            ScanState::Finished | ScanState::Stopped => ink.muted,
-            _ => ink.body,
-        };
-        let mut cells = vec![table::words(&ink, task.name.clone(), ink.body)];
-        if wide {
-            cells.push(table::data(&ink, task.target.clone(), ink.body));
-        }
-        cells.push(table::words(&ink, task.kind.short_label(), ink.body));
-        cells.push(table::words(&ink, status_text(task), state_color));
-        cells.push(table::figure(&ink, issue_total(task).to_string()));
-        if wide {
-            cells.push(table::figure(&ink, format_time_ms(task.created_at_ms)));
-        }
-        rows = rows.child(
-            table::row_of(&ink, format!("scans-task-{id}"), selected, &cols, cells)
-                .on_press(move |app: &mut App| select_task(app, id)),
-        );
-    }
-
-    col()
-        .key("scans-task-list")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(table::head(cx, &ink, "scans-task-head", &cols))
-        .child(rows)
+            .shrink(0.0)
+            .child(table.head())
+            .children(rows)
+    } else {
+        table.list(cx, "scans-task-list", "scans-task-rows", rows, None)
+    };
+    part.body([list]).build(t)
 }
 
 #[cfg(test)]

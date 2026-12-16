@@ -6,15 +6,14 @@
 use penta_core::TrafficTool;
 use weft::{Align, Cx, El, col};
 
-use super::Panel;
 use super::actions::{self as a, set_filter};
 use super::filter::{
     FILTER_TOOLS, HistoryFilter, MIME_CLASSES, STATIC_EXTENSIONS, WRITE_METHODS, mime_label,
     toggle_in, tool_name,
 };
-use super::toolbar::{FILTER_KEY, FILTER_W, control_w, httpql_block, preset_row, set_panel};
+use super::toolbar::{FILTER_W, control_w, httpql_block, preset_row, set_panel};
+use super::{Log, Panel};
 use crate::App;
-use crate::panes::Pane;
 use crate::panes::filter_form::{
     self as form, Form, check_w, checks, chip_w, chips, grid, line, sentence,
 };
@@ -24,33 +23,35 @@ use crate::ui::{self, Kind, Tokens, space};
 /// A checkbox of the form that changes the filter.
 fn check(
     cx: &Cx,
+    log: Log,
     key: &str,
     label: &str,
     on: bool,
     f: impl Fn(&mut HistoryFilter) + 'static,
 ) -> El<App> {
-    form::check(cx, key, label, on, move |s| set_filter(s, &f))
+    form::check(cx, key, label, on, move |s| set_filter(s, log, &f))
 }
 
 /// A chip of a set that changes the filter.
 fn chip(
     cx: &Cx,
+    log: Log,
     key: String,
     label: &str,
     swatch: Option<weft::Color>,
     on: bool,
     f: impl Fn(&mut HistoryFilter) + 'static,
 ) -> El<App> {
-    form::chip(cx, key, label, swatch, on, move |s| set_filter(s, &f))
+    form::chip(cx, key, label, swatch, on, move |s| set_filter(s, log, &f))
 }
 
 /// The Filter panel: what the quick chips set and the rest of the filter.
-pub fn build(app: &App, cx: &Cx) -> El<App> {
+pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let h = &app.history;
+    let h = log.of(app);
     let f = &h.filter;
-    let panel_w = FILTER_W.min(app.pane_width(cx, Pane::History));
+    let panel_w = FILTER_W.min(app.pane_width(cx, log.pane()));
     let form = Form::of(cx, panel_w);
 
     // Show: five independent options, one to a line.
@@ -61,7 +62,8 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
             (
                 check(
                     cx,
-                    "history-f-scope",
+                    log,
+                    &log.key("f-scope"),
                     "In scope only",
                     f.in_scope_only,
                     |f| f.in_scope_only = !f.in_scope_only,
@@ -71,7 +73,8 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
             (
                 check(
                     cx,
-                    "history-f-response",
+                    log,
+                    &log.key("f-response"),
                     "Hide items without response",
                     f.hide_without_response,
                     |f| f.hide_without_response = !f.hide_without_response,
@@ -79,15 +82,21 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
                 0.0,
             ),
             (
-                check(cx, "history-f-404", "Hide 404s", f.hide_not_found, |f| {
-                    f.hide_not_found = !f.hide_not_found
-                }),
+                check(
+                    cx,
+                    log,
+                    &log.key("f-404"),
+                    "Hide 404s",
+                    f.hide_not_found,
+                    |f| f.hide_not_found = !f.hide_not_found,
+                ),
                 0.0,
             ),
             (
                 check(
                     cx,
-                    "history-f-params",
+                    log,
+                    &log.key("f-params"),
                     "Only with parameters",
                     f.only_with_params,
                     |f| f.only_with_params = !f.only_with_params,
@@ -95,9 +104,14 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
                 0.0,
             ),
             (
-                check(cx, "history-f-note", "Only with notes", f.has_note, |f| {
-                    f.has_note = !f.has_note
-                }),
+                check(
+                    cx,
+                    log,
+                    &log.key("f-note"),
+                    "Only with notes",
+                    f.has_note,
+                    |f| f.has_note = !f.has_note,
+                ),
                 0.0,
             ),
         ],
@@ -113,7 +127,8 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
                 (
                     chip(
                         cx,
-                        format!("history-f-{c}xx"),
+                        log,
+                        log.key(&format!("f-{c}xx")),
                         &label,
                         None,
                         f.status_classes.contains(&c),
@@ -131,13 +146,20 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
         cx,
         form,
         vec![(
-            check(cx, "history-f-write", &write_label, write_only, move |f| {
-                f.methods = if write_only {
-                    Vec::new()
-                } else {
-                    WRITE_METHODS.map(str::to_string).to_vec()
-                }
-            }),
+            check(
+                cx,
+                log,
+                &log.key("f-write"),
+                &write_label,
+                write_only,
+                move |f| {
+                    f.methods = if write_only {
+                        Vec::new()
+                    } else {
+                        WRITE_METHODS.map(str::to_string).to_vec()
+                    }
+                },
+            ),
             0.0,
         )],
         1,
@@ -153,7 +175,8 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
                 (
                     chip(
                         cx,
-                        format!("history-f-mime-{}", m.as_db_str()),
+                        log,
+                        log.key(&format!("f-mime-{}", m.as_db_str())),
                         label,
                         None,
                         f.mime_shown(m),
@@ -170,9 +193,9 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
         .align(Align::Start)
         .child(mime)
         .child(
-            ui::button(cx, "history-f-hide-all", "Hide all", Kind::Ghost)
+            ui::button(cx, &log.key("f-hide-all"), "Hide all", Kind::Ghost)
                 .disabled(f.hide_all_mime)
-                .on_press(|s: &mut App, _| set_filter(s, HistoryFilter::hide_all))
+                .on_press(move |s: &mut App, _| set_filter(s, log, HistoryFilter::hide_all))
                 .build(cx),
         );
 
@@ -186,7 +209,8 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
                 (
                     chip(
                         cx,
-                        format!("history-f-tool-{}", tool_name(tool)),
+                        log,
+                        log.key(&format!("f-tool-{}", tool_name(tool))),
                         &label,
                         None,
                         f.tools.contains(&tool),
@@ -208,7 +232,8 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
                 (
                     chip(
                         cx,
-                        format!("history-f-color-{name}"),
+                        log,
+                        log.key(&format!("f-color-{name}")),
                         &label,
                         theme::highlight_color(t, name),
                         f.colors.iter().any(|c| c == name),
@@ -232,7 +257,7 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
             label,
             ui::field(cx, key, &format!("{label} extensions"), value)
                 .placeholder(placeholder)
-                .on_change(move |s: &mut App, _, v| set_filter(s, |f| set(f, v)))
+                .on_change(move |s: &mut App, _, v| set_filter(s, log, |f| set(f, v)))
                 .build(cx)
                 .w_full(),
         )
@@ -248,14 +273,14 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
             tk.gap,
             vec![
                 field(
-                    "history-f-show",
+                    &log.key("f-show"),
                     "Show only",
                     "html, php",
                     &f.show_extensions,
                     |f, v| f.show_extensions = v,
                 ),
                 field(
-                    "history-f-hide",
+                    &log.key("f-hide"),
                     "Hide",
                     "png, css",
                     &f.hide_extensions,
@@ -265,7 +290,8 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
         ))
         .child(check(
             cx,
-            "history-f-static",
+            log,
+            &log.key("f-static"),
             "Hide static files",
             hide_static,
             move |f| {
@@ -277,23 +303,28 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
             },
         ));
 
-    let search_opts = [
-        ("history-f-regex", "Regex", f.search_regex),
-        ("history-f-case", "Case-sensitive", f.search_case_sensitive),
-        ("history-f-negate", "Negative match", f.search_negate),
+    type Toggle = fn(&mut HistoryFilter);
+    let search_opts: [(&str, &str, bool, Toggle); 3] = [
+        ("f-regex", "Regex", f.search_regex, |f| {
+            f.search_regex = !f.search_regex
+        }),
+        ("f-case", "Case-sensitive", f.search_case_sensitive, |f| {
+            f.search_case_sensitive = !f.search_case_sensitive
+        }),
+        ("f-negate", "Negative match", f.search_negate, |f| {
+            f.search_negate = !f.search_negate
+        }),
     ];
     let search = checks(
         cx,
         form,
         search_opts
             .into_iter()
-            .map(|(key, label, on)| {
-                let toggle: fn(&mut HistoryFilter) = match key {
-                    "history-f-regex" => |f| f.search_regex = !f.search_regex,
-                    "history-f-case" => |f| f.search_case_sensitive = !f.search_case_sensitive,
-                    _ => |f| f.search_negate = !f.search_negate,
-                };
-                (check(cx, key, label, on, toggle), check_w(cx, label))
+            .map(|(key, label, on, toggle)| {
+                (
+                    check(cx, log, &log.key(key), label, on, toggle),
+                    check_w(cx, label),
+                )
             })
             .collect(),
         3,
@@ -308,7 +339,7 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
     let changed = h.filter_opened.as_ref().is_some_and(|o| o != f);
     let group = |rows: Vec<El<App>>| col().w_full().gap(tk.block).children(rows);
 
-    ui::popover_panel("history-filter-panel", FILTER_KEY, "Filter")
+    ui::popover_panel(&log.key("filter-panel"), &log.key("chip-filter"), "Filter")
         .width(panel_w)
         .child(
             col()
@@ -317,55 +348,55 @@ pub fn build(app: &App, cx: &Cx) -> El<App> {
                 .child(group(vec![line(
                     cx,
                     form,
-                    "history-f-row-show",
+                    &log.key("f-row-show"),
                     "Show",
                     show,
                 )]))
                 .child(group(vec![
-                    line(cx, form, "history-f-row-status", "Status", status),
-                    line(cx, form, "history-f-row-method", "Method", method),
-                    line(cx, form, "history-f-row-mime", "MIME type", mime),
-                    line(cx, form, "history-f-row-tool", "Tool", tools),
-                    line(cx, form, "history-f-row-color", "Highlight", colors),
+                    line(cx, form, &log.key("f-row-status"), "Status", status),
+                    line(cx, form, &log.key("f-row-method"), "Method", method),
+                    line(cx, form, &log.key("f-row-mime"), "MIME type", mime),
+                    line(cx, form, &log.key("f-row-tool"), "Tool", tools),
+                    line(cx, form, &log.key("f-row-color"), "Highlight", colors),
                 ]))
                 .child(group(vec![
-                    line(cx, form, "history-f-row-ext", "Extensions", extensions),
-                    line(cx, form, "history-f-row-search", "Search", search),
+                    line(cx, form, &log.key("f-row-ext"), "Extensions", extensions),
+                    line(cx, form, &log.key("f-row-search"), "Search", search),
                 ]))
                 .child(group(vec![
                     line(
                         cx,
                         form,
-                        "history-f-row-httpql",
+                        &log.key("f-row-httpql"),
                         "HTTPQL",
-                        httpql_block(app, cx),
+                        httpql_block(app, cx, log),
                     ),
                     line(
                         cx,
                         form,
-                        "history-f-row-saved",
+                        &log.key("f-row-saved"),
                         "Saved filters",
-                        preset_row(app, cx),
+                        preset_row(app, cx, log),
                     ),
                 ])),
         )
         .foot(
             ui::text::body(t, count)
-                .key("history-f-count")
+                .key(log.key("f-count"))
                 .color(t.colors.text_muted),
         )
         .foot(
-            ui::button(cx, "history-f-show-all", "Clear all", Kind::Ghost)
+            ui::button(cx, &log.key("f-show-all"), "Clear all", Kind::Ghost)
                 .disabled(active == 0)
-                .on_press(|s: &mut App, _| a::reset_filter(s))
+                .on_press(move |s: &mut App, _| a::reset_filter(s, log))
                 .build(cx),
         )
         .foot(
-            ui::button(cx, "history-f-revert", "Revert", Kind::Ghost)
+            ui::button(cx, &log.key("f-revert"), "Revert", Kind::Ghost)
                 .disabled(!changed)
-                .on_press(|s: &mut App, _| a::revert_filter(s))
+                .on_press(move |s: &mut App, _| a::revert_filter(s, log))
                 .build(cx),
         )
-        .on_close(|s: &mut App, _| set_panel(s, Panel::None, false))
+        .on_close(move |s: &mut App, _| set_panel(s, log, Panel::None, false))
         .build(cx)
 }

@@ -84,7 +84,6 @@ fn pane_category(pane: Pane) -> Category {
         | Pane::MatchReplace
         | Pane::Repeater
         | Pane::Intruder
-        | Pane::Logger
         | Pane::Organizer => Category::Traffic,
         Pane::SiteMap
         | Pane::Scope
@@ -524,6 +523,14 @@ mod tests {
     fn categories_are_dealt_to_the_shortest_column() {
         let cols = deal(vec![(6, 'a'), (10, 'b'), (5, 'c'), (9, 'd'), (6, 'e')], 4);
         assert_eq!(cols, vec![vec!['a'], vec!['b'], vec!['c', 'e'], vec!['d']]);
+    }
+
+    #[test]
+    fn logger_and_logs_find_analytics_and_logs() {
+        let dashboard = Tool::Pane(Pane::Dashboard);
+        for word in ["logger", "logs", "dashboard"] {
+            assert!(dashboard.matches(word), "{word} finds Analytics & Logs");
+        }
     }
 
     #[test]

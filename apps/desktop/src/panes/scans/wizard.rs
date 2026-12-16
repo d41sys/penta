@@ -475,13 +475,16 @@ pub fn refresh_oast_status(app: &mut App) {
     });
 }
 
-pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The new-scan page: its sections in one centred column, the run bar at the foot of that
+/// column, and the scans so far below the form.
+pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let tk = Tokens::of(cx.theme());
     let w = &app.scans.wizard;
     let problem = w.validation_error();
+    // A row is as wide as the column, which is what the pane leaves up to its largest.
+    let size = Size::of((width - 2.0 * tk.inset).min(form::COLUMN_W));
 
-    let page = ui::form::sections(
+    let page = form::sections(
         "scans-wizard-sections",
         [
             target_section(cx, w, size),
@@ -490,56 +493,70 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
             review_section(cx, w, size, problem.as_deref()),
         ],
     );
+    let mut scroll = col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "scans-wizard-scroll", ui::Surface::Island)
+        .pad_xy(tk.inset, space::LG)
+        .gap(space::XL)
+        .child(form::column("scans-wizard-column", page));
+    if !app.scans.tasks.is_empty() {
+        scroll = scroll.child(form::column(
+            "scans-wizard-results",
+            super::results_part(app, cx, width.min(form::COLUMN_W) - 2.0 * tk.inset, true),
+        ));
+    }
 
     col()
         .key("scans-wizard")
         .w_full()
         .grow(1.0)
         .h_full()
+        .child(scroll)
         .child(
             col()
                 .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "scans-wizard-scroll", ui::Surface::Island)
-                .pad_xy(tk.inset, space::LG)
-                .child(col().w_full().max_w(PAGE_MAX_W).child(page)),
-        )
-        .child(
-            row()
-                .key("scans-wizard-footer")
-                .w_full()
                 .shrink(0.0)
-                .h(tk.control_h + 2.0 * space::SM)
                 .pad_xy(tk.inset, 0.0)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    ui::button(cx, "scans-wizard-start", "Start scan", Kind::Primary)
-                        .disabled(problem.is_some())
-                        .on_press(|app: &mut App, _| super::start_from_wizard(app))
-                        .build(cx),
-                )
-                .child(
-                    ui::button(cx, "scans-wizard-cancel", "Cancel", Kind::Ghost)
-                        .on_press(|app: &mut App, _| app.scans.wizard_open = false)
-                        .build(cx),
-                ),
+                .child(form::column(
+                    "scans-wizard-footer-column",
+                    run_bar(cx, problem.is_some()),
+                )),
         )
 }
 
-/// The page's widest line: a form wider than this is hard to read across.
-const PAGE_MAX_W: f32 = 880.0;
+/// The run bar: Cancel and Start scan at the end of the column.
+fn run_bar(cx: &Cx, blocked: bool) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    row()
+        .key("scans-wizard-footer")
+        .w_full()
+        .h(tk.control_h + 2.0 * space::SM)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(weft::el().grow(1.0))
+        .child(
+            ui::button(cx, "scans-wizard-cancel", "Cancel", Kind::Ghost)
+                .on_press(|app: &mut App, _| app.scans.wizard_open = false)
+                .build(cx),
+        )
+        .child(
+            ui::button(cx, "scans-wizard-start", "Start scan", Kind::Primary)
+                .disabled(blocked)
+                .on_press(|app: &mut App, _| super::start_from_wizard(app))
+                .build(cx),
+        )
+}
 
 fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let kind_idx = ScanKind::ALL.iter().position(|&k| k == w.kind).unwrap_or(0);
     let mut rows = vec![
-        form::row(
+        form::inline(
             cx,
             "scans-wizard-kind-row",
-            size,
             "Scan type",
             w.kind.description(),
             ui::select("scans-wizard-kind", "Scan type")
@@ -733,10 +750,9 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     }
 
     if w.kind.uses_crawl() {
-        rows.push(form::row(
+        rows.push(form::inline(
             cx,
             "scans-crawl-robots-row",
-            size,
             "Respect robots.txt",
             "Skip the paths the site asks crawlers to leave alone.",
             check(
@@ -750,10 +766,9 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     }
 
     if w.kind.uses_browser() {
-        rows.push(form::row(
+        rows.push(form::inline(
             cx,
             "scans-browser-click-row",
-            size,
             "Click elements",
             "Press buttons and script links, skipping ones labelled as destructive. The browser runs headless through Penta's proxy.",
             check(
@@ -764,10 +779,9 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
                 |app, on| app.scans.wizard.browser_click_elements = on,
             ),
         ));
-        rows.push(form::row(
+        rows.push(form::inline(
             cx,
             "scans-browser-dom-row",
-            size,
             "DOM XSS",
             "Report page sources that reach a DOM sink.",
             check(
@@ -1037,10 +1051,9 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
                 "Collaborator is stopped. Start it in the Collaborator pane first.".to_string()
             }
         };
-        rows.push(form::row(
+        rows.push(form::inline(
             cx,
             "scans-wizard-oast-row",
-            size,
             "Out-of-band probes",
             oast_help,
             check(

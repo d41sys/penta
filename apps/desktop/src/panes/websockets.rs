@@ -213,6 +213,8 @@ pub struct State {
     pub columns_open: bool,
     /// The tables' share of the body, as last dragged.
     pub split: ui::SplitState,
+    /// The connections' share of the tables, as last dragged.
+    pub tables_split: ui::SplitState,
     pub history: history::State,
     pub repeater: repeater::State,
     pub sse: sse::State,
@@ -228,6 +230,7 @@ impl Default for State {
             columns: Columns::default(),
             columns_open: false,
             split: ui::SplitState::new(SPLIT),
+            tables_split: ui::SplitState::default(),
             history: history::State::default(),
             repeater: repeater::State::default(),
             sse: sse::State::default(),
@@ -247,6 +250,7 @@ fn refresh(app: &mut App) {
 
 pub fn opened(app: &mut App, act: &mut Act) {
     refresh(app);
+    history::load_wrap(app);
     act.focus("websockets-search");
 }
 
@@ -465,6 +469,11 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
             .on_press(|s: &mut App, _| refresh(s)),
     )
     .more(
+        MenuOption::new("Security findings")
+            .disabled(conn.is_none() || !ws)
+            .on_press(|s: &mut App, _| history::show_security(s)),
+    )
+    .more(
         MenuOption::new("Resend from this connection")
             .disabled(conn.is_none() || !ws)
             .on_press(move |s: &mut App, _| {
@@ -482,19 +491,30 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let s = &app.websockets;
     let body = match s.mode {
         Mode::Sse => sse::view(app, cx, size),
-        Mode::WebSocket => ui::split(
-            "websockets-split",
-            "Resize frames and detail",
-            &s.split,
-            (width, app.below_toolbar(cx, Pane::WebSockets)),
-        )
-        .axis(ui::Axis::Vertical)
-        .build(
-            cx,
-            history::tables(app, cx, size),
-            history::detail(app, cx, size, width),
-            |s| &mut s.websockets.split,
-        ),
+        Mode::WebSocket => {
+            let height = app.below_toolbar(cx, Pane::WebSockets);
+            // The tables take the whole body until a frame (or Resend, or Security) is chosen.
+            if s.history.open {
+                let split = ui::split(
+                    "websockets-split",
+                    "Resize frames and detail",
+                    &s.split,
+                    (width, height),
+                )
+                .over(SPLIT);
+                let top = split.layout().first;
+                split.build(
+                    cx,
+                    ui::part("websockets-tables")
+                        .body([history::tables(app, cx, size, top)])
+                        .build(cx.theme()),
+                    history::detail(app, cx, size, width),
+                    |s| &mut s.websockets.split,
+                )
+            } else {
+                history::tables(app, cx, size, (width, height))
+            }
+        }
     };
     col()
         .key("websockets-pane")

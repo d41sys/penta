@@ -26,6 +26,15 @@ settle
 press organizer-manual-save
 tick 300
 settle
+== notes
+focus organizer-notes-input:area
+type first line
+key Enter
+type second line
+key Enter
+type third line
+tick 100
+settle
 == stash-latest
 press organizer-stash-latest
 tick 300
@@ -106,12 +115,12 @@ type IDOR triage
 tick 100
 settle
 == created
-press organizer-add-collection
+press organizer-new-dialog-primary
 tick 300
 settle
 == empty-collection
-key Escape
 tick 100
+settle
 == edit-collection
 press organizer-edit-collection-btn
 tick 100
@@ -119,3 +128,4 @@ settle
 == delete-confirm
 press organizer-delete-col
 tick 100
+settle

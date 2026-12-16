@@ -25,7 +25,7 @@ use crate::backend::workspace_catalog::{WorkspaceCatalog, desktop_config_path};
 use crate::host::Host;
 use crate::panes::{
     Pane, agent, authz, bench, blue_crypto, code_review, collaborator, comparer, dashboard,
-    decoder, dynamic_re, extensions, findings, graph, history, intercept, intruder, issues, logger,
+    decoder, dynamic_re, extensions, findings, graph, history, intercept, intruder, issues,
     match_replace, notes, organizer, poc, policy_grc, privacy, protect, repeater, reverse, scans,
     scope, sequencer, sessions, settings, sitemap, terminal, tools, websockets, workflows,
 };
@@ -60,7 +60,7 @@ pub struct App {
     pub decoder: decoder::State,
     pub comparer: comparer::State,
     pub sequencer: sequencer::State,
-    pub logger: logger::State,
+    pub logger: history::State,
     pub organizer: organizer::State,
     /// The message menu's results dialog (Find comments, scripts, references).
     pub message: panes::message::State,
@@ -141,7 +141,7 @@ impl App {
             decoder: decoder::State::default(),
             comparer: comparer::State::default(),
             sequencer: sequencer::State::default(),
-            logger: logger::State::default(),
+            logger: history::State::new(history::Log::Logger),
             organizer: organizer::State::default(),
             message: panes::message::State::default(),
             sessions: sessions::State::default(),
@@ -279,6 +279,7 @@ impl App {
             return;
         }
         panes::repeater::flush_and_wait(self);
+        panes::organizer::flush_pending(self);
         panes::extensions::stop_running_jobs(&self.extensions);
         if let Some(old_host) = self.host.take() {
             agent::shutdown(&mut self.agent, &old_host);
@@ -291,6 +292,7 @@ impl App {
             return;
         }
         panes::repeater::flush_and_wait(self);
+        panes::organizer::flush_pending(self);
         let new_host = match Host::open(&folder) {
             Ok(host) => Arc::new(host),
             Err(err) => {
@@ -409,7 +411,7 @@ impl App {
         self.decoder = decoder::State::default();
         self.comparer = comparer::State::default();
         self.sequencer = sequencer::State::default();
-        self.logger = logger::State::default();
+        self.logger = history::State::new(history::Log::Logger);
         self.organizer = organizer::State::default();
         self.message = panes::message::State::default();
         self.sessions = sessions::State::default();

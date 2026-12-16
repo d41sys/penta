@@ -2,34 +2,43 @@
 press sessions-empty-add
 tick 100
 settle
-== actions
+== editor-actions
 press sessions-add-action-set-header
 press sessions-add-action-set-cookie
 press sessions-add-action-login-macro
 tick 100
 settle
-== macro
+== macro-steps
 scroll-to-end sessions-editor-scroll
 tick 100
 settle
-== extractor-open
-press sessions-act-3-step-0-ext
+== step-panel
+press sessions-act-3-step-0
 tick 100
 settle
-== json-pointer
+== step-json-pointer
+press sessions-act-3-step-0-ext
+tick 100
 press sessions-act-3-step-0-ext:list:1
 tick 100
 settle
-scroll-to-end sessions-editor-scroll
-settle
-== prefix-suffix
+== step-between-text
 press sessions-act-3-step-0-ext
 tick 100
-settle
 press sessions-act-3-step-0-ext:list:2
+tick 100
+settle
+== step-added
+key Escape
+tick 100
 press sessions-act-3-add-step
 tick 100
 settle
+== steps-reordered
+key Escape
+tick 100
+press sessions-act-3-step-1-up
+tick 100
 scroll-to-end sessions-editor-scroll
 settle
 == invalid-scope

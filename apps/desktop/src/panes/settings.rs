@@ -927,8 +927,15 @@ mod tests {
         let mut chosen = None;
         rt.update(|app, _| chosen = Some(app.shell.appearance.look.parts));
         assert_eq!(chosen, Some(crate::ui::Parts::Surfaces));
-        let surfaces = drawn(&mut rt, group, "Border");
-        assert_ne!(surfaces, lines, "the group's line is gone in Surfaces");
+        let r = rt.rect_of(group).unwrap();
+        let head = format!("Border {{ rect: {r:?}");
+        assert!(
+            !rt.frame()
+                .cmds
+                .iter()
+                .any(|c| format!("{c:?}").starts_with(&head)),
+            "the group's line is gone in Surfaces, it was {lines}"
+        );
     }
 
     #[test]
@@ -1103,6 +1110,44 @@ mod tests {
         assert_eq!(tabs(&mut rt), 2, "the saved tabs come back");
         appearance(&mut rt, |a| a.restore_tabs = false);
         assert_eq!(tabs(&mut rt), 1, "one History tab");
+    }
+
+    /// Every name and text on the screen, as the element tree prints it.
+    fn drawn_text(rt: &mut Runtime<App>) -> String {
+        rt.tree().to_string()
+    }
+
+    #[test]
+    fn the_scope_pane_and_the_settings_page_show_the_same_words() {
+        use crate::panes::scope as s;
+        let shared = [
+            (s::ALLOW_LABEL, s::ALLOW_HELP),
+            (s::DENY_LABEL, s::DENY_HELP),
+            (s::LOOPBACK_LABEL, s::LOOPBACK_HELP),
+            (s::RECORD_LABEL, s::RECORD_HELP),
+            (s::RULES_LABEL, s::RULES_HELP),
+        ];
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        open_on(&mut rt, Section::Scope);
+        let settings = drawn_text(&mut rt);
+        rt.update(|app, act| {
+            super::close(app);
+            app.open_in_new_tab(act, crate::panes::Pane::Scope);
+        });
+        rt.run_proxied();
+        for _ in 0..10 {
+            rt.advance(0.1);
+        }
+        let pane = drawn_text(&mut rt);
+        for (label, help) in shared {
+            for (page, shown) in [("Settings", &settings), ("Scope pane", &pane)] {
+                assert!(shown.contains(label), "{page} lacks {label:?}");
+                assert!(
+                    shown.contains(&help[..24]),
+                    "{page} lacks the help of {label:?}"
+                );
+            }
+        }
     }
 
     #[test]
