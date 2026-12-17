@@ -521,11 +521,11 @@ tick 100
 settle
 expect shell-palette:search w > 100
 expect shell-palette-group-panes w > 0
-# The list builds the rows in sight: the last group is there once it is scrolled to.
+# At the end of the virtual list the last row is visible, not necessarily its group heading.
 scroll-to-end shell-palette-list
 tick 100
 settle
-expect shell-palette-group-settings w > 0
+expect shell-palette-row-settings-advanced w > 100
 scroll shell-palette-list -100000
 tick 100
 settle

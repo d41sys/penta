@@ -1,0 +1,579 @@
+//! The Hosts section: policy-gated remote host profiles, read-only `~/.ssh/config`
+//! discovery, TOFU host-key pinning, keychain-only secret references, and tunnel routing.
+
+use penta_core::{
+    DiscoveredSshHost, HostRegistry, HostRoutingPrefs, HostSource, LocalhostRouting,
+    parse_ssh_config,
+};
+use penta_policy::{HostPolicyDecision, ScopePolicy, evaluate_remote_host};
+use weft::kit::Tone;
+use weft::{Align, Builtin, Cx, El, col, row};
+
+use super::page::{self, Group, Named, Row, footer, status_text};
+use crate::App;
+use crate::host::now_ms;
+use crate::ui::{self, Kind, Size, Tokens, space, text};
+
+#[derive(Debug, Default)]
+pub(super) struct HostsSettingsState {
+    pub loaded: bool,
+    pub registry: HostRegistry,
+    pub prefs: HostRoutingPrefs,
+    pub saved_prefs: Option<HostRoutingPrefs>,
+    pub saving: bool,
+    pub draft_name: String,
+    pub draft_hostname: String,
+    pub draft_port: String,
+    pub draft_user: String,
+    pub draft_jump: String,
+    pub draft_keychain_ref: String,
+    pub form_error: Option<String>,
+    pub discovered: Vec<DiscoveredSshHost>,
+    pub discovered_checked: bool,
+}
+
+impl HostsSettingsState {
+    fn dirty(&self) -> bool {
+        self.saved_prefs
+            .as_ref()
+            .is_some_and(|saved| *saved != self.prefs)
+    }
+}
+
+pub(super) fn load(app: &mut App) {
+    if app.scope.hosts.loaded {
+        return;
+    }
+    app.scope.hosts.draft_port = "22".to_string();
+    let Some(host) = app.host.clone() else {
+        app.scope.hosts.loaded = true;
+        app.scope.hosts.saved_prefs = Some(app.scope.hosts.prefs.clone());
+        return;
+    };
+    app.scope.hosts.loaded = true;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let reg = HostRegistry::load(&host.store).map_err(|e| e.to_string())?;
+                let prefs = HostRegistry::load_prefs(&host.store).map_err(|e| e.to_string())?;
+                Ok::<_, String>((reg, prefs))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| match res {
+            Ok((reg, prefs)) => {
+                app.scope.hosts.registry = reg;
+                app.scope.hosts.prefs = prefs.clone();
+                app.scope.hosts.saved_prefs = Some(prefs);
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Hosts settings: {e}")),
+        },
+    );
+}
+
+fn persist_registry(app: &mut App) {
+    let reg = app.scope.hosts.registry.clone();
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                reg.save(&host.store, now_ms()).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| {
+            if let Err(e) = res {
+                app.toast(Tone::Danger, format!("Hosts not saved: {e}"));
+            }
+        },
+    );
+}
+
+fn save_prefs(app: &mut App) {
+    if app.scope.hosts.saving {
+        return;
+    }
+    let prefs = app.scope.hosts.prefs.clone();
+    let Some(host) = app.host.clone() else {
+        app.scope.hosts.saved_prefs = Some(prefs);
+        return;
+    };
+    app.scope.hosts.saving = true;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                HostRegistry::save_prefs(&host.store, &prefs, now_ms())
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>(prefs)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| {
+            app.scope.hosts.saving = false;
+            match res {
+                Ok(prefs) => {
+                    app.scope.hosts.saved_prefs = Some(prefs);
+                    app.toast(Tone::Success, "Host routing settings saved.");
+                }
+                Err(e) => app.toast(Tone::Danger, format!("Host settings not saved: {e}")),
+            }
+        },
+    );
+}
+
+fn active_scope(app: &App) -> ScopePolicy {
+    app.host
+        .as_ref()
+        .and_then(|h| h.scope.try_lock().ok().map(|g| g.clone()))
+        .unwrap_or_default()
+}
+
+fn add_draft_host(app: &mut App) {
+    let st = &app.scope.hosts;
+    let port_raw = st.draft_port.trim();
+    let port: u16 = if !port_raw.is_empty() && port_raw.bytes().all(|b| b.is_ascii_digit()) {
+        match port_raw.parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                app.scope.hosts.form_error =
+                    Some("Port must be a number between 1 and 65535.".to_string());
+                return;
+            }
+        }
+    } else {
+        app.scope.hosts.form_error = Some("Port must be a number between 1 and 65535.".to_string());
+        return;
+    };
+    let scope = active_scope(app);
+    let allow_lab = app.scope.hosts.prefs.allow_private_lab_hosts;
+    let name = app.scope.hosts.draft_name.clone();
+    let hostname = app.scope.hosts.draft_hostname.clone();
+    let user = app.scope.hosts.draft_user.clone();
+    let jump = app.scope.hosts.draft_jump.clone();
+    let keychain_ref = app.scope.hosts.draft_keychain_ref.clone();
+
+    let validated = match evaluate_remote_host(
+        &scope,
+        &hostname,
+        port,
+        &user,
+        (!jump.is_empty()).then_some(jump.as_str()),
+        allow_lab,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            app.scope.hosts.form_error = Some(err.to_string());
+            return;
+        }
+    };
+    if let HostPolicyDecision::RequireApproval { reason } = validated.decision {
+        app.scope.hosts.form_error = Some(format!("Operator approval required: {reason}"));
+        return;
+    }
+
+    match app.scope.hosts.registry.add_host(
+        &name,
+        &validated.hostname,
+        validated.port,
+        &validated.username,
+        validated.jump_host.as_deref(),
+        (!keychain_ref.trim().is_empty()).then_some(keychain_ref.as_str()),
+        HostSource::Manual,
+    ) {
+        Ok(_) => {
+            app.scope.hosts.draft_name.clear();
+            app.scope.hosts.draft_hostname.clear();
+            app.scope.hosts.draft_port = "22".to_string();
+            app.scope.hosts.draft_user.clear();
+            app.scope.hosts.draft_jump.clear();
+            app.scope.hosts.draft_keychain_ref.clear();
+            app.scope.hosts.form_error = None;
+            persist_registry(app);
+            app.toast(
+                Tone::Success,
+                format!("Added remote host \u{201c}{name}\u{201d}."),
+            );
+        }
+        Err(err) => {
+            app.scope.hosts.form_error = Some(err.to_string());
+        }
+    }
+}
+
+fn scan_ssh_config(app: &mut App) {
+    app.scope.hosts.discovered_checked = true;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(|| {
+                let home = std::env::var_os("HOME")?;
+                let path = std::path::PathBuf::from(home).join(".ssh").join("config");
+                let meta = std::fs::metadata(&path).ok()?;
+                if !meta.is_file() || meta.len() > 256 * 1024 {
+                    return None;
+                }
+                let text = std::fs::read_to_string(path).ok()?;
+                Some(parse_ssh_config(&text))
+            })
+            .await
+            .unwrap_or(None)
+        },
+        |app, _, found| {
+            app.scope.hosts.discovered = found.unwrap_or_default();
+        },
+    );
+}
+
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+    let st = &app.scope.hosts;
+    let p = &st.prefs;
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+
+    let mut form_col = col()
+        .w_full()
+        .gap(space::SM)
+        .child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .child(
+                    ui::field(
+                        cx,
+                        "settings-host-name",
+                        "Display name",
+                        st.draft_name.clone(),
+                    )
+                    .placeholder("Staging Box")
+                    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_name = v)
+                    .build(cx)
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    ui::field(
+                        cx,
+                        "settings-host-hostname",
+                        "Hostname or IP",
+                        st.draft_hostname.clone(),
+                    )
+                    .placeholder("10.0.0.12")
+                    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_hostname = v)
+                    .build(cx)
+                    .grow(1.5)
+                    .min_w(0.0),
+                )
+                .child(
+                    ui::field(cx, "settings-host-port", "Port", st.draft_port.clone())
+                        .placeholder("22")
+                        .on_change(|s: &mut App, _, v| s.scope.hosts.draft_port = v)
+                        .build(cx)
+                        .w(84.0),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .child(
+                    ui::field(cx, "settings-host-user", "Username", st.draft_user.clone())
+                        .placeholder("analyst")
+                        .on_change(|s: &mut App, _, v| s.scope.hosts.draft_user = v)
+                        .build(cx)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    ui::field(
+                        cx,
+                        "settings-host-jump",
+                        "Jump host (optional)",
+                        st.draft_jump.clone(),
+                    )
+                    .placeholder("bastion.lab.local")
+                    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_jump = v)
+                    .build(cx)
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    ui::field(
+                        cx,
+                        "settings-host-keychain",
+                        "Keychain ref (optional)",
+                        st.draft_keychain_ref.clone(),
+                    )
+                    .placeholder("keychain:lab-key")
+                    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_keychain_ref = v)
+                    .build(cx)
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    ui::button(cx, "settings-host-add", "Add host", Kind::Primary)
+                        .on_press(|s: &mut App, _| add_draft_host(s))
+                        .build(cx),
+                ),
+        );
+    if let Some(ref err) = st.form_error {
+        form_col = form_col.child(
+            text::caption(t, err.clone())
+                .key("settings-host-error")
+                .color(t.colors.danger)
+                .max_lines(2),
+        );
+    }
+
+    let mut host_rows = vec![Row::stacked(
+        cx,
+        "settings-row-host-add",
+        "Add remote host",
+        "Validated through Penta's scope policy; secrets stay in your OS keychain, never in settings.",
+        form_col,
+    )];
+
+    let total_hosts = st.registry.hosts.len();
+    for (idx, host) in st.registry.hosts.iter().enumerate() {
+        let id_forget = host.id.clone();
+        let detail = format!(
+            "{}@{}:{} ({})",
+            if host.username.is_empty() {
+                "default"
+            } else {
+                &host.username
+            },
+            host.hostname,
+            host.port,
+            host.state.label()
+        );
+        let controls = row()
+            .gap(space::XS)
+            .align(Align::Center)
+            .child(ui::tag(cx, host.state.label(), Tone::Neutral))
+            .child(
+                ui::icon_button(
+                    cx,
+                    &format!("settings-host-up-{idx}"),
+                    "Move up",
+                    Builtin::ChevronUp,
+                )
+                .disabled(idx == 0)
+                .on_press(move |s: &mut App, _| {
+                    if s.scope.hosts.registry.move_host(idx, -1) {
+                        persist_registry(s);
+                    }
+                })
+                .build(cx),
+            )
+            .child(
+                ui::icon_button(
+                    cx,
+                    &format!("settings-host-down-{idx}"),
+                    "Move down",
+                    Builtin::ChevronDown,
+                )
+                .disabled(idx + 1 >= total_hosts)
+                .on_press(move |s: &mut App, _| {
+                    if s.scope.hosts.registry.move_host(idx, 1) {
+                        persist_registry(s);
+                    }
+                })
+                .build(cx),
+            )
+            .child(
+                ui::icon_button(
+                    cx,
+                    &format!("settings-host-forget-{idx}"),
+                    "Forget host",
+                    Builtin::Close,
+                )
+                .on_press(move |s: &mut App, _| {
+                    if s.scope.hosts.registry.forget_host(&id_forget).is_ok() {
+                        s.scope.sessions.manager.clear_host_references(&id_forget);
+                        persist_registry(s);
+                    }
+                })
+                .build(cx),
+            );
+        host_rows.push(Row::auto(
+            cx,
+            size,
+            &format!("settings-row-host-{idx}"),
+            &host.name,
+            detail,
+            controls,
+        ));
+    }
+
+    let mut ssh_rows = vec![Row::inline(
+        cx,
+        "settings-row-host-ssh-scan",
+        "Discover from ~/.ssh/config",
+        "Read-only scan of standard OpenSSH host entries (wildcards are skipped).",
+        ui::button(cx, "settings-host-ssh-scan", "Scan config", Kind::Quiet)
+            .on_press(|s: &mut App, _| scan_ssh_config(s))
+            .build(cx),
+    )];
+    for (idx, d) in st.discovered.iter().take(6).enumerate() {
+        let entry = d.clone();
+        ssh_rows.push(Row::inline(
+            cx,
+            &format!("settings-row-ssh-discovered-{idx}"),
+            &d.alias,
+            format!("{}:{}", d.hostname, d.port),
+            ui::button(
+                cx,
+                &format!("settings-ssh-import-{idx}"),
+                "Import",
+                Kind::Quiet,
+            )
+            .on_press(move |s: &mut App, _| {
+                let scope = active_scope(s);
+                let allow_lab = s.scope.hosts.prefs.allow_private_lab_hosts;
+                let validated = match evaluate_remote_host(
+                    &scope,
+                    &entry.hostname,
+                    entry.port,
+                    &entry.username,
+                    entry.jump_host.as_deref(),
+                    allow_lab,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        s.toast(Tone::Danger, err.to_string());
+                        return;
+                    }
+                };
+                if let HostPolicyDecision::RequireApproval { reason } = validated.decision {
+                    s.toast(
+                        Tone::Danger,
+                        format!("Operator approval required: {reason}"),
+                    );
+                    return;
+                }
+                if s.scope
+                    .hosts
+                    .registry
+                    .add_host(
+                        &entry.alias,
+                        &validated.hostname,
+                        validated.port,
+                        &validated.username,
+                        validated.jump_host.as_deref(),
+                        None,
+                        HostSource::SshConfig,
+                    )
+                    .is_ok()
+                {
+                    persist_registry(s);
+                    s.toast(
+                        Tone::Success,
+                        format!("Imported host \u{201c}{}\u{201d}.", entry.alias),
+                    );
+                }
+            })
+            .build(cx),
+        ));
+    }
+
+    let mut key_rows = Vec::new();
+    for (idx, (auth, key)) in st.registry.pinned_keys.iter().enumerate() {
+        let auth_forget = auth.clone();
+        key_rows.push(Row::inline(
+            cx,
+            &format!("settings-row-host-key-{idx}"),
+            auth,
+            format!("{} {}", key.key_type, key.fingerprint_sha256),
+            ui::button(
+                cx,
+                &format!("settings-host-key-forget-{idx}"),
+                "Forget key",
+                Kind::Quiet,
+            )
+            .on_press(move |s: &mut App, _| {
+                if s.scope.hosts.registry.forget_host_key(&auth_forget) {
+                    persist_registry(s);
+                }
+            })
+            .build(cx),
+        ));
+    }
+    if key_rows.is_empty() {
+        key_rows.push(Row::inline(
+            cx,
+            "settings-row-host-keys-empty",
+            "Pinned host keys",
+            "No host keys pinned yet. First connection prompts for TOFU verification.",
+            ui::tag(cx, "None", Tone::Neutral),
+        ));
+    }
+
+    let routing_rows = vec![
+        page::choice(
+            app,
+            cx,
+            size,
+            Named {
+                base: "host-localhost-routing",
+                label: "Localhost routing",
+                help: "Which machine answers localhost when working inside a remote host session.",
+            },
+            &LocalhostRouting::ALL.map(|r| (r, r.label())),
+            p.localhost_routing,
+            |s, _, v| s.scope.hosts.prefs.localhost_routing = v,
+        ),
+        page::switch(
+            cx,
+            "host-allow-lab",
+            "Allow private lab hosts",
+            "Permit RFC1918 and .local/.lab remote hosts alongside active engagement scope (metadata IPs remain unconditionally denied).",
+            p.allow_private_lab_hosts,
+            |s, _, on| s.scope.hosts.prefs.allow_private_lab_hosts = on,
+        ),
+        page::switch(
+            cx,
+            "host-notices",
+            "Connection notices",
+            "Notify when a remote host disconnects or fails to reconnect.",
+            p.connection_notices,
+            |s, _, on| s.scope.hosts.prefs.connection_notices = on,
+        ),
+        page::switch(
+            cx,
+            "host-share-sessions",
+            "Share local sessions",
+            "Allow authorized remote peers to attach to sessions on this machine.",
+            p.share_local_sessions,
+            |s, _, on| s.scope.hosts.prefs.share_local_sessions = on,
+        ),
+    ];
+
+    vec![
+        Group::new("Remote hosts", host_rows),
+        Group::new("SSH config discovery", ssh_rows),
+        Group::new("Pinned host keys", key_rows),
+        Group::new("Routing and notices", routing_rows),
+    ]
+}
+
+pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
+    let st = &app.scope.hosts;
+    let dirty = st.dirty();
+    Some(footer(
+        cx,
+        status_text(
+            cx,
+            "settings-hosts-status",
+            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
+        ),
+        vec![
+            ui::button(cx, "settings-hosts-save", "Save", Kind::Primary)
+                .disabled(!dirty)
+                .loading(st.saving)
+                .on_press(|s: &mut App, _| save_prefs(s))
+                .build(cx),
+        ],
+    ))
+}
