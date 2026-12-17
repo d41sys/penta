@@ -1,0 +1,423 @@
+//! The Logs section: structured application logging (separate from HTTP proxy traffic),
+//! runtime filter directives, secret-redacted ring buffer viewer, and diagnostics bundle export.
+
+use std::collections::BTreeMap;
+
+use penta_core::{
+    AppLogLevel, AppLogPrefs, DiagnosticsBundle, LOG_CAPACITY_RANGE, LogFilterDirective,
+};
+use weft::kit::Tone;
+use weft::{Act, Align, Builtin, Cx, El, col, row};
+
+use super::page::{self, Group, Named, Row, Stepper, footer, nudge, status_text};
+use crate::App;
+use crate::host::now_ms;
+use crate::ui::{self, Kind, Size, Tokens, space, text};
+
+#[derive(Debug, Default)]
+pub(super) struct LogsSettingsState {
+    pub loaded: bool,
+    pub prefs: AppLogPrefs,
+    pub saved: Option<AppLogPrefs>,
+    pub saving: bool,
+    pub search_query: String,
+    pub filter_error: Option<String>,
+    pub last_export_path: Option<String>,
+}
+
+impl LogsSettingsState {
+    fn dirty(&self) -> bool {
+        self.saved
+            .as_ref()
+            .is_some_and(|saved| *saved != self.prefs)
+    }
+}
+
+pub(super) fn load(app: &mut App) {
+    if app.scope.logs.loaded {
+        return;
+    }
+    let Some(host) = app.host.clone() else {
+        app.scope.logs.loaded = true;
+        app.scope.logs.saved = Some(app.scope.logs.prefs.clone());
+        return;
+    };
+    app.scope.logs.loaded = true;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                AppLogPrefs::load(&host.store).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| match res {
+            Ok(prefs) => {
+                if let Ok(dir) = LogFilterDirective::parse(&prefs.filter_directive) {
+                    app.shell.app_logs.set_filter(dir);
+                }
+                app.shell.app_logs.set_capacity(prefs.ring_capacity);
+                app.scope.logs.prefs = prefs.clone();
+                app.scope.logs.saved = Some(prefs);
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Log settings: {e}")),
+        },
+    );
+}
+
+fn save(app: &mut App) {
+    if app.scope.logs.saving {
+        return;
+    }
+    let prefs = app.scope.logs.prefs.clone().normalized();
+    match LogFilterDirective::parse(&prefs.filter_directive) {
+        Ok(dir) => {
+            app.shell.app_logs.set_filter(dir);
+            app.scope.logs.filter_error = None;
+        }
+        Err(err) => {
+            app.scope.logs.filter_error = Some(err.to_string());
+            app.toast(Tone::Danger, err.to_string());
+            return;
+        }
+    }
+    app.shell.app_logs.set_capacity(prefs.ring_capacity);
+    app.scope.logs.prefs = prefs.clone();
+    let Some(host) = app.host.clone() else {
+        app.scope.logs.saved = Some(prefs);
+        return;
+    };
+    app.scope.logs.saving = true;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                prefs
+                    .save(&host.store, now_ms())
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>(prefs)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| {
+            app.scope.logs.saving = false;
+            match res {
+                Ok(prefs) => {
+                    app.scope.logs.saved = Some(prefs);
+                    app.toast(Tone::Success, "Application log settings saved.");
+                }
+                Err(e) => app.toast(Tone::Danger, format!("Log settings not saved: {e}")),
+            }
+        },
+    );
+}
+
+fn export_diagnostics(app: &mut App) {
+    let Some(host) = app.host.clone() else {
+        app.toast(
+            Tone::Warning,
+            "Open a workspace to export a diagnostics bundle.",
+        );
+        return;
+    };
+    let mut summary = BTreeMap::new();
+    summary.insert("tabs_open".to_string(), app.shell.tabs.len().to_string());
+    summary.insert(
+        "frame_rate_cap".to_string(),
+        app.shell.rendering_prefs.frame_rate_cap.label().to_string(),
+    );
+    let bundle = DiagnosticsBundle::build(
+        env!("CARGO_PKG_VERSION"),
+        now_ms(),
+        app.scope.logs.prefs.filter_directive.clone(),
+        &app.shell.app_logs,
+        summary,
+    );
+    let ts = now_ms();
+    let rel = format!("diagnostics/penta-diagnostics-{ts}.json");
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let json = bundle.to_pretty_json().map_err(|e| e.to_string())?;
+                let root =
+                    penta_policy::WorkspaceRoot::open(&host.folder).map_err(|e| e.to_string())?;
+                root.write_bytes(&rel, json.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>(rel)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| match res {
+            Ok(rel) => {
+                app.scope.logs.last_export_path = Some(rel.clone());
+                app.toast(
+                    Tone::Success,
+                    format!("Exported redacted diagnostics to {rel}."),
+                );
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Diagnostics export failed: {e}")),
+        },
+    );
+}
+
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+    let st = &app.scope.logs;
+    let p = &st.prefs;
+    let d = AppLogPrefs::default();
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let (errs, warns, total) = app.shell.app_logs.counts();
+
+    let cap_stepper = Stepper {
+        base: "log-capacity",
+        shown: format!("{} rows", p.ring_capacity),
+        can_down: p.ring_capacity > LOG_CAPACITY_RANGE.0,
+        can_up: p.ring_capacity < LOG_CAPACITY_RANGE.1,
+        is_default: p.ring_capacity == d.ring_capacity,
+    }
+    .build(
+        cx,
+        |s, _| {
+            nudge(
+                &mut s.scope.logs.prefs.ring_capacity,
+                false,
+                500,
+                LOG_CAPACITY_RANGE,
+            )
+        },
+        |s, _| {
+            nudge(
+                &mut s.scope.logs.prefs.ring_capacity,
+                true,
+                500,
+                LOG_CAPACITY_RANGE,
+            )
+        },
+        |s, _| s.scope.logs.prefs.ring_capacity = AppLogPrefs::default().ring_capacity,
+    );
+
+    let mut directive_box = col().w_full().gap(space::XS).child(
+        ui::field(
+            cx,
+            "settings-log-directive",
+            "Runtime filter directive",
+            p.filter_directive.clone(),
+        )
+        .placeholder("info,penta_proxy=debug,penta_agent=trace")
+        .on_change(|s: &mut App, _, v| {
+            s.scope.logs.prefs.filter_directive = v;
+            s.scope.logs.filter_error = None;
+        })
+        .build(cx)
+        .w_full(),
+    );
+    if let Some(ref err) = st.filter_error {
+        directive_box = directive_box.child(
+            text::caption(t, err.clone())
+                .color(t.colors.danger)
+                .max_lines(2),
+        );
+    }
+
+    let capture_rows = vec![
+        Row::stacked(
+            cx,
+            "settings-row-log-directive",
+            "Filter directive",
+            "Global default level plus optional comma-separated target overrides (applied without restarting).",
+            directive_box,
+        ),
+        page::choice(
+            app,
+            cx,
+            size,
+            Named {
+                base: "log-level",
+                label: "Visible log level",
+                help: "Highest verbosity level shown in the live stream below.",
+            },
+            &AppLogLevel::ALL.map(|l| (l, l.label())),
+            p.max_level,
+            |s, _, v| s.scope.logs.prefs.max_level = v,
+        ),
+        Row::auto(
+            cx,
+            size,
+            "settings-row-log-capacity",
+            "Ring buffer capacity",
+            "Maximum structured log entries kept in memory (oldest entries evict first).",
+            cap_stepper,
+        ),
+        page::switch(
+            cx,
+            "log-timestamps",
+            "Show timestamps",
+            "Display millisecond timestamps beside each entry in the log stream.",
+            p.show_timestamps,
+            |s, _, on| s.scope.logs.prefs.show_timestamps = on,
+        ),
+        page::switch(
+            cx,
+            "log-preserve",
+            "Preserve log across reloads",
+            "Keep captured entries when switching or reloading workspace views.",
+            p.preserve_log,
+            |s, _, on| s.scope.logs.prefs.preserve_log = on,
+        ),
+        page::switch(
+            cx,
+            "log-write-file",
+            "Write rotating log files",
+            "Persist secret-redacted JSONL logs to disk (16 MiB per file, 2 rotated archives kept).",
+            p.write_to_file,
+            |s, _, on| s.scope.logs.prefs.write_to_file = on,
+        ),
+    ];
+
+    let mut action_btns = row()
+        .gap(space::SM)
+        .align(Align::Center)
+        .child(ui::tag(
+            cx,
+            format!("{errs} err"),
+            if errs > 0 {
+                Tone::Danger
+            } else {
+                Tone::Neutral
+            },
+        ))
+        .child(ui::tag(
+            cx,
+            format!("{warns} warn"),
+            if warns > 0 {
+                Tone::Warning
+            } else {
+                Tone::Neutral
+            },
+        ))
+        .child(
+            ui::button(cx, "settings-log-test", "Log test", Kind::Quiet)
+                .on_press(|s: &mut App, _| {
+                    s.shell.app_logs.push(
+                        now_ms(),
+                        AppLogLevel::Info,
+                        "penta_desktop::settings",
+                        "Manual diagnostic log check recorded.",
+                        BTreeMap::new(),
+                    );
+                })
+                .build(cx),
+        )
+        .child(
+            ui::button(cx, "settings-log-clear", "Clear", Kind::Quiet)
+                .disabled(total == 0)
+                .on_press(|s: &mut App, _| s.shell.app_logs.clear())
+                .build(cx),
+        )
+        .child(
+            ui::button(cx, "settings-log-export", "Export bundle", Kind::Primary)
+                .on_press(|s: &mut App, _| export_diagnostics(s))
+                .build(cx),
+        );
+    if let Some(host) = &app.host {
+        let logs_dir = host.folder.join("diagnostics");
+        action_btns = action_btns.child(
+            ui::icon_button(
+                cx,
+                "settings-log-reveal",
+                "Show diagnostics folder",
+                Builtin::Folder,
+            )
+            .on_press(move |_: &mut App, a: &mut Act| a.reveal_in_file_manager(logs_dir.clone()))
+            .build(cx),
+        );
+    }
+
+    let mut viewer_rows = vec![
+        Row::stacked(
+            cx,
+            "settings-row-log-actions",
+            "Diagnostics and buffer",
+            format!(
+                "{total} entry(ies) buffered; secrets are always scrubbed before retention or export."
+            ),
+            action_btns,
+        ),
+        Row::stacked(
+            cx,
+            "settings-row-log-search",
+            "Filter stream",
+            "Match target or message text across buffered application logs.",
+            ui::field(
+                cx,
+                "settings-log-search",
+                "Filter logs",
+                st.search_query.clone(),
+            )
+            .placeholder("Filter by subsystem or message")
+            .on_change(|s: &mut App, _, v| s.scope.logs.search_query = v)
+            .build(cx)
+            .w_full(),
+        ),
+    ];
+
+    let entries = app.shell.app_logs.query(p.max_level, &st.search_query, 12);
+    for (idx, entry) in entries.iter().enumerate() {
+        let tone = match entry.level {
+            AppLogLevel::Error => Tone::Danger,
+            AppLogLevel::Warn => Tone::Warning,
+            AppLogLevel::Info => Tone::Accent,
+            AppLogLevel::Debug | AppLogLevel::Trace => Tone::Neutral,
+        };
+        let subtitle = if p.show_timestamps {
+            format!("[{}] {}", entry.timestamp_ms, entry.message)
+        } else {
+            entry.message.clone()
+        };
+        viewer_rows.push(Row::inline(
+            cx,
+            &format!("settings-row-log-entry-{idx}"),
+            &entry.target,
+            subtitle,
+            row()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(ui::tag(cx, entry.level.tag(), tone)),
+        ));
+    }
+    if entries.is_empty() {
+        viewer_rows.push(Row::inline(
+            cx,
+            "settings-row-log-empty",
+            "No matching log entries",
+            "Use Log test above or trigger workspace activity to populate the ring buffer.",
+            ui::tag(cx, "Idle", Tone::Neutral),
+        ));
+    }
+
+    vec![
+        Group::new("Capture and rotation", capture_rows),
+        Group::new("Live application log", viewer_rows),
+    ]
+}
+
+pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
+    let st = &app.scope.logs;
+    let dirty = st.dirty();
+    Some(footer(
+        cx,
+        status_text(
+            cx,
+            "settings-logs-status",
+            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
+        ),
+        vec![
+            ui::button(cx, "settings-logs-save", "Save", Kind::Primary)
+                .disabled(!dirty)
+                .loading(st.saving)
+                .on_press(|s: &mut App, _| save(s))
+                .build(cx),
+        ],
+    ))
+}

@@ -24,6 +24,10 @@ press settings-nav-layout
 tick 100
 settle
 expect settings-title text = Layout
+press settings-nav-rendering
+tick 100
+settle
+expect settings-title text = Rendering
 press settings-nav-sessions
 tick 100
 settle
@@ -52,6 +56,14 @@ press settings-nav-keyboard
 tick 100
 settle
 expect settings-title text = Keyboard
+press settings-nav-logs
+tick 100
+settle
+expect settings-title text = Logs
+press settings-nav-monitoring
+tick 100
+settle
+expect settings-title text = Monitoring
 press settings-nav-advanced
 tick 100
 settle

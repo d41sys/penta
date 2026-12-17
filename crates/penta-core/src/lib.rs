@@ -1,6 +1,7 @@
 //! Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bus, and `petgraph` dual graphs.
 
 pub mod apk_axml;
+pub mod app_log;
 pub mod archive;
 pub mod binary_diff;
 pub mod blobs;
@@ -20,6 +21,7 @@ pub mod har;
 pub mod headers;
 pub mod hosts;
 pub mod js_deobf;
+pub mod monitor;
 pub mod notify;
 pub mod privacy_export;
 pub mod protocols;
@@ -41,6 +43,11 @@ pub use apk_axml::{
     RES_XML_START_ELEMENT_TYPE, RES_XML_START_NAMESPACE_TYPE, RES_XML_TYPE, TYPE_INT_BOOLEAN,
     TYPE_INT_DEC, TYPE_INT_HEX, TYPE_STRING, UTF8_FLAG, is_dangerous_android_permission,
     parse_apk_manifest_axml,
+};
+pub use app_log::{
+    APP_LOG_PREFS_KV, AppLogEntry, AppLogError, AppLogLevel, AppLogPrefs, AppLogRingBuffer,
+    DEFAULT_LOG_CAPACITY, DEFAULT_ROTATE_BACKUPS, DEFAULT_ROTATE_BYTES, DiagnosticsBundle,
+    LOG_CAPACITY_RANGE, LogFilterDirective, LogRedactor, RotatingLogWriter,
 };
 pub use archive::{
     ArchiveError, ArchiveManifest, ArchiveSummary, export_workspace_archive,
@@ -130,6 +137,11 @@ pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
     MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES, MAX_OUTPUT_BYTES,
     MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js, extract_script_blocks,
+};
+pub use monitor::{
+    ChromeTraceEvent, FRAME_HISTORY_CAPACITY, FrameBudgetPreset, FramePhaseSample, FrameWakeReason,
+    MAX_TRACE_EVENTS, MONITOR_PREFS_KV, MonitorError, MonitorPrefs, PerfSummary,
+    PerformanceMonitor, SAMPLE_INTERVAL_RANGE_MS, SubsystemMetrics, TraceRecorder,
 };
 pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
