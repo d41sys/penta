@@ -20,6 +20,12 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod catalogue;
+pub mod export;
+mod identifiers;
+pub mod import;
+pub mod posture;
+
 use crate::export::{ExportRedactionGate, ExportRedactor};
 use crate::privacy_export::{
     PrivacyExportError, assert_no_raw_pii_or_secrets, redact_privacy_text,
@@ -72,8 +78,8 @@ pub enum GrcError {
     },
     #[error("compliance snapshot framework mismatch: baseline is {baseline}, current is {current}")]
     FrameworkMismatch {
-        baseline: ComplianceFramework,
-        current: ComplianceFramework,
+        baseline: FrameworkId,
+        current: FrameworkId,
     },
     #[error("unredacted sensitive data detected in GRC export ({category})")]
     UnredactedSensitiveData { category: String },
@@ -92,46 +98,34 @@ pub enum GrcError {
 // 1. Compliance-as-Code Control-Drift Snapshots
 // ============================================================================
 
-/// Supported security compliance frameworks for Control-Drift snapshots.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ComplianceFramework {
-    Soc2,
-    Iso27001,
-    PciDss,
-    Hipaa,
-    Cmmc,
-}
+/// The framework a snapshot is about, named by its catalogue id (`soc2`, `nist_csf_2`, an
+/// imported catalogue's id): any catalogue can be drift-checked, not a fixed list.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FrameworkId(String);
 
-impl ComplianceFramework {
+impl FrameworkId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
     /// Stable machine-readable identifier.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Soc2 => "soc2",
-            Self::Iso27001 => "iso_27001",
-            Self::PciDss => "pci_dss",
-            Self::Hipaa => "hipaa",
-            Self::Cmmc => "cmmc",
-        }
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 
-    /// Human-readable framework name.
+    /// The bundled catalogue's name for the id, else the id itself.
     #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Soc2 => "SOC 2 Type II",
-            Self::Iso27001 => "ISO/IEC 27001",
-            Self::PciDss => "PCI DSS v4.0",
-            Self::Hipaa => "HIPAA Security Rule",
-            Self::Cmmc => "CMMC 2.0",
-        }
+    pub fn display_name(&self) -> String {
+        catalogue::bundled_info(&self.0).map_or_else(|| self.0.clone(), |i| i.name.to_string())
     }
 }
 
-impl fmt::Display for ComplianceFramework {
+impl fmt::Display for FrameworkId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(&self.0)
     }
 }
 
@@ -205,7 +199,7 @@ pub struct ControlRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComplianceSnapshot {
     pub snapshot_id: String,
-    pub framework: ComplianceFramework,
+    pub framework: FrameworkId,
     pub captured_at: String,
     pub controls: Vec<ControlRecord>,
 }
@@ -269,7 +263,7 @@ pub struct ControlDriftItem {
 /// Deterministic control-drift comparison between a baseline and current [`ComplianceSnapshot`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlDriftReport {
-    pub framework: ComplianceFramework,
+    pub framework: FrameworkId,
     pub baseline_snapshot_id: String,
     pub current_snapshot_id: String,
     pub baseline_pass_rate: f64,
@@ -291,8 +285,8 @@ pub fn diff_compliance_snapshots(
 ) -> Result<ControlDriftReport, GrcError> {
     if baseline.framework != current.framework {
         return Err(GrcError::FrameworkMismatch {
-            baseline: baseline.framework,
-            current: current.framework,
+            baseline: baseline.framework.clone(),
+            current: current.framework.clone(),
         });
     }
     if baseline.controls.len() > MAX_GRC_CONTROLS {
@@ -401,7 +395,7 @@ pub fn diff_compliance_snapshots(
     let pass_rate_delta = round_two_decimals(current_pass_rate - baseline_pass_rate);
 
     Ok(ControlDriftReport {
-        framework: baseline.framework,
+        framework: baseline.framework.clone(),
         baseline_snapshot_id: baseline.snapshot_id.clone(),
         current_snapshot_id: current.snapshot_id.clone(),
         baseline_pass_rate,
@@ -1536,7 +1530,7 @@ pub fn render_grc_board_report_html(
     let assessment_date = clean_html(&scorecard.assessment_date)?;
     let snapshot_id = clean_html(&snapshot.snapshot_id)?;
     let captured_at = clean_html(&snapshot.captured_at)?;
-    let framework_name = escape_html(snapshot.framework.display_name());
+    let framework_name = escape_html(&snapshot.framework.display_name());
     let maturity_label = clean_html(&scorecard.maturity_tier_label)?;
     let pass_rate = snapshot.pass_rate();
 
@@ -1771,7 +1765,7 @@ mod tests {
     fn sample_snapshot_baseline() -> ComplianceSnapshot {
         ComplianceSnapshot {
             snapshot_id: "snap-2026-q1".to_string(),
-            framework: ComplianceFramework::Soc2,
+            framework: FrameworkId::new("soc2"),
             captured_at: "2026-01-15".to_string(),
             controls: vec![
                 ControlRecord {
@@ -1813,7 +1807,7 @@ mod tests {
     fn sample_snapshot_current() -> ComplianceSnapshot {
         ComplianceSnapshot {
             snapshot_id: "snap-2026-q2".to_string(),
-            framework: ComplianceFramework::Soc2,
+            framework: FrameworkId::new("soc2"),
             captured_at: "2026-04-15".to_string(),
             controls: vec![
                 ControlRecord {
@@ -1859,7 +1853,7 @@ mod tests {
         let curr = sample_snapshot_current();
         let report = diff_compliance_snapshots(&base, &curr)?;
 
-        assert_eq!(report.framework, ComplianceFramework::Soc2);
+        assert_eq!(report.framework, FrameworkId::new("soc2"));
         assert_eq!(report.baseline_pass_rate, 50.0);
         assert_eq!(report.current_pass_rate, 75.0);
         assert_eq!(report.pass_rate_delta, 25.0);
@@ -1887,7 +1881,7 @@ mod tests {
 
         // Mismatched frameworks fail closed
         let mut wrong_fw = curr;
-        wrong_fw.framework = ComplianceFramework::Iso27001;
+        wrong_fw.framework = FrameworkId::new("iso_27001");
         assert!(matches!(
             diff_compliance_snapshots(&base, &wrong_fw),
             Err(GrcError::FrameworkMismatch { .. })

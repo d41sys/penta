@@ -1,6 +1,7 @@
 //! Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bus, and `petgraph` dual graphs.
 
 pub mod apk_axml;
+pub mod app_log;
 pub mod archive;
 pub mod binary_diff;
 pub mod blobs;
@@ -13,15 +14,21 @@ pub mod events;
 pub mod export;
 pub mod fingerprint;
 pub mod forensics;
+mod git_marks;
 pub mod graph;
 pub mod grc;
 pub mod har;
 pub mod headers;
+pub mod hosts;
 pub mod js_deobf;
+pub mod monitor;
 pub mod notify;
 pub mod privacy_export;
 pub mod protocols;
+pub mod re;
 pub mod re_llm_packet;
+pub mod review;
+pub mod session;
 pub mod static_re;
 pub mod store;
 pub mod triage;
@@ -36,6 +43,11 @@ pub use apk_axml::{
     RES_XML_START_ELEMENT_TYPE, RES_XML_START_NAMESPACE_TYPE, RES_XML_TYPE, TYPE_INT_BOOLEAN,
     TYPE_INT_DEC, TYPE_INT_HEX, TYPE_STRING, UTF8_FLAG, is_dangerous_android_permission,
     parse_apk_manifest_axml,
+};
+pub use app_log::{
+    APP_LOG_PREFS_KV, AppLogEntry, AppLogError, AppLogLevel, AppLogPrefs, AppLogRingBuffer,
+    DEFAULT_LOG_CAPACITY, DEFAULT_ROTATE_BACKUPS, DEFAULT_ROTATE_BYTES, DiagnosticsBundle,
+    LOG_CAPACITY_RANGE, LogFilterDirective, LogRedactor, RotatingLogWriter,
 };
 pub use archive::{
     ArchiveError, ArchiveManifest, ArchiveSummary, export_workspace_archive,
@@ -78,6 +90,9 @@ pub use dsl::{
 };
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
 pub use export::{
+    AttestationInput, PdfBlock, export_attestation_markdown, export_findings_pdf, render_pdf,
+};
+pub use export::{
     CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,
     LivingRemediation, deduplicate_enriched_findings, default_cvss4_for_finding, enrich_findings,
     enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
@@ -97,26 +112,36 @@ pub use graph::{
     ExplorationStatus, GraphEdgeView, GraphSnapshot,
 };
 pub use grc::{
-    ComplianceFramework, ComplianceSnapshot, ControlDriftItem, ControlDriftKind,
-    ControlDriftReport, ControlRecord, ControlStatus, GrcError, MAX_GRC_CONTROLS,
-    MAX_GRC_EVIDENCE_RECORDS, MAX_GRC_FIELD_BYTES, MAX_GRC_FINDINGS, MAX_GRC_QUESTIONS,
-    MaturityGapRecommendation, MaturityScorecard, MaturityScorecardInput, NistCsfFunction,
-    NistCsfFunctionScore, QuestionnaireAnswerStatus, QuestionnaireDraftAnswer,
-    QuestionnaireQuestion, RETEST_ATTESTATION_DOMAIN, RetestAttestation, RetestAttestationInput,
-    RetestFindingRecord, RetestStatus, SammFunction, SammFunctionScore, TprmQuestionnaireReport,
-    VerifiedEvidenceRecord, build_retest_attestation, compute_maturity_scorecard,
-    compute_retest_attestation_digest, diff_compliance_snapshots, draft_tprm_questionnaire,
-    redact_grc_text, render_grc_board_report_html, render_retest_attestation_html,
+    ComplianceSnapshot, ControlDriftItem, ControlDriftKind, ControlDriftReport, ControlRecord,
+    ControlStatus, FrameworkId, GrcError, MAX_GRC_CONTROLS, MAX_GRC_EVIDENCE_RECORDS,
+    MAX_GRC_FIELD_BYTES, MAX_GRC_FINDINGS, MAX_GRC_QUESTIONS, MaturityGapRecommendation,
+    MaturityScorecard, MaturityScorecardInput, NistCsfFunction, NistCsfFunctionScore,
+    QuestionnaireAnswerStatus, QuestionnaireDraftAnswer, QuestionnaireQuestion,
+    RETEST_ATTESTATION_DOMAIN, RetestAttestation, RetestAttestationInput, RetestFindingRecord,
+    RetestStatus, SammFunction, SammFunctionScore, TprmQuestionnaireReport, VerifiedEvidenceRecord,
+    build_retest_attestation, compute_maturity_scorecard, compute_retest_attestation_digest,
+    diff_compliance_snapshots, draft_tprm_questionnaire, redact_grc_text,
+    render_grc_board_report_html, render_retest_attestation_html,
     render_retest_attestation_markdown,
 };
 pub use har::{
     HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
 };
 pub use headers::HeaderList;
+pub use hosts::{
+    DiscoveredSshHost, HOST_ROUTING_PREFS_KV, HostConnectionState, HostError, HostKeyVerification,
+    HostRegistry, HostRoutingPrefs, HostSource, LocalhostRouting, MAX_REMOTE_HOSTS,
+    PINNED_HOST_KEYS_KV, PinnedHostKey, REMOTE_HOSTS_KV, RemoteHostProfile, parse_ssh_config,
+};
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
     MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES, MAX_OUTPUT_BYTES,
     MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js, extract_script_blocks,
+};
+pub use monitor::{
+    ChromeTraceEvent, FRAME_HISTORY_CAPACITY, FrameBudgetPreset, FramePhaseSample, FrameWakeReason,
+    MAX_TRACE_EVENTS, MONITOR_PREFS_KV, MonitorError, MonitorPrefs, PerfSummary,
+    PerformanceMonitor, SAMPLE_INTERVAL_RANGE_MS, SubsystemMetrics, TraceRecorder,
 };
 pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
@@ -142,6 +167,11 @@ pub use re_llm_packet::{
     RePacketEvidence, RePacketHeader, RePacketSubject, StructuredReAnswer, build_re_llm_packet,
     redact_local_paths, validate_structured_re_answer,
 };
+pub use session::{
+    CrossSessionClick, MAX_WORKSPACE_SESSIONS, SESSION_LIFECYCLE_KV, SessionError,
+    SessionLifecyclePrefs, SessionManager, SessionPaneHit, SessionPaneRecord, SessionTabRecord,
+    WORKSPACE_SESSIONS_KV, WorkspaceSession,
+};
 pub use static_re::{
     BYTE_GROUND_DOMAIN, BinaryFormat, BinaryMitigations, ByteGroundProof, ChaffCorpus,
     DEFAULT_CHAFF_GOODWARE_THRESHOLD, DexSummary, Endianness, EvidenceKind, ExtractedString,
@@ -159,17 +189,18 @@ pub use static_re::{
 pub use store::{
     AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, AuditTemplateRecord,
     AuthMacroRecord, CommandAuditRecord, CoverageEntryRecord, CustomToolRecord,
-    FindingEvidenceRecord, FindingRecord, FindingRetestInput, FindingRetestRecord,
-    FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport, KmsKeyRow,
-    LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
+    FindingEvidenceRecord, FindingLane, FindingLifecycle, FindingRecord, FindingRetestInput,
+    FindingRetestRecord, FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport,
+    KmsKeyRow, LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
     MAX_LLM_TELEMETRY_LIMIT, NewWsConnection, OastCallbackRecord, PamDynamicLeaseRow,
     PamElevationRow, PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule,
     PkiCertificateRow, PocReplayRecord, ProtectionAuditRow, ProviderTelemetrySummary,
-    ProxyPoolRecord, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord,
-    SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord,
-    TrafficRecord, TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow,
-    WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord,
+    ProxyPoolRecord, RESOLVED_FINDING_STATUSES, RetestTransitionOutcome, RetestVerdict,
+    RsiLessonRecord, SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord,
+    TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme,
+    TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord,
+    WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
 };
 pub use triage::{
     EpssScore, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM, MAX_CWE_IDS_PER_ITEM,
@@ -230,8 +261,8 @@ mod tests {
     fn blob_store_hashes_dedups_and_verifies() -> Result<(), Box<dyn std::error::Error>> {
         let dir = unique_tmp("blobs");
         let store = BlobStore::open(&dir)?;
-        let h1 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello")?;
-        let h2 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello")?;
+        let h1 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello", &crate::blobs::pin())?;
+        let h2 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello", &crate::blobs::pin())?;
         assert_eq!(h1, h2);
         assert_eq!(store.get(&h1)?, b"HTTP/1.1 200 OK\r\n\r\nhello");
         let _ = fs::remove_dir_all(&dir);
@@ -270,6 +301,13 @@ mod tests {
                 "0018_traffic_lifecycle",
                 "0019_highlight_colour_names",
                 "0020_code_review_ledger",
+                "0021_traffic_provenance_columns",
+                "0022_ws_frame_annotations",
+                "0023_finding_lanes",
+                "0024_organizer_highlight",
+                "0025_blob_and_evidence_reference_indexes",
+                "0026_blob_removal_queue",
+                "0027_review_findings",
             ]
         );
 
@@ -352,8 +390,8 @@ mod tests {
 
         let req_body = r#"{"user":"alice","invoice_id":102}"#;
         let resp_body = r#"{"flag":"PENTA{idor_verified_102}","owner":"bob"}"#;
-        let req_hash = blobs.put(req_body.as_bytes())?;
-        let resp_hash = blobs.put(resp_body.as_bytes())?;
+        let req_hash = blobs.put(req_body.as_bytes(), &crate::blobs::pin())?;
+        let resp_hash = blobs.put(resp_body.as_bytes(), &crate::blobs::pin())?;
 
         let tid = store.record_traffic_with_fts(
             &TrafficRecord {

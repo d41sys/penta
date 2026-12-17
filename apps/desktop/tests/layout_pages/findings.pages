@@ -1,0 +1,209 @@
+== queue-empty
+press findings-tabs:1
+tick 200
+settle
+== new-finding
+press findings-tabs:0
+tick 100
+press findings-empty-new
+tick 100
+settle
+== new-finding-severity-open
+press findings-edit-severity
+tick 100
+settle
+== new-finding-filled
+key Escape
+tick 100
+focus findings-edit-title:input
+type IDOR on the invoice download route lets one tenant read every other tenant's invoices
+focus findings-edit-cwe:input
+type CWE-639
+focus findings-edit-host:input
+type origin:127.0.0.1:3000
+focus findings-edit-summary:area
+type GET /api/invoices/{id} returns any tenant's invoice when the id is changed; the session cookie is not checked against the owner.
+focus findings-edit-poc:area
+type curl -i http://127.0.0.1:3000/api/invoices/102
+tick 100
+settle
+== issue-detail
+press findings-edit-save
+tick 400
+settle
+== evidence-bind-open
+press findings-bind
+tick 100
+focus findings-bind-tid:input
+type 1
+settle
+== evidence-bound
+press findings-bind-dialog-primary
+tick 500
+settle
+== second-issue
+press findings-new
+tick 100
+focus findings-edit-title:input
+type Missing security headers
+press findings-edit-severity
+tick 100
+press findings-edit-severity:list:4
+tick 100
+press findings-edit-save
+tick 400
+settle
+== filter-open
+press findings-filter
+tick 100
+settle
+== filter-high-only
+press findings-filter-sev-info
+tick 100
+settle
+== columns-open
+key Escape
+tick 100
+press findings-columns
+tick 100
+settle
+== more-open
+key Escape
+tick 100
+press findings-issues-bar-more
+tick 100
+settle
+== sla-open
+key Escape
+tick 100
+press findings-sla
+tick 100
+settle
+== filtered-empty
+key Escape
+tick 100
+focus findings-search:input
+type zz-no-such-issue-zz
+tick 100
+settle
+== edit
+key a cmd
+key Backspace
+tick 100
+press findings-edit
+tick 100
+settle
+== queue
+press findings-edit-cancel
+tick 100
+press findings-tabs:1
+tick 500
+settle
+== queue-exploited
+press findings-queue-move-exploited
+tick 400
+settle
+== queue-reopened
+press findings-queue-move-reopen
+tick 400
+settle
+== queue-not-exploitable
+press findings-queue-move-not-exploitable
+tick 400
+settle
+== queue-filter-open
+press findings-queue-lane
+tick 100
+settle
+== queue-filter-not-exploitable
+press findings-queue-lane:list:3
+tick 300
+settle
+== queue-filter-empty
+press findings-queue-lane
+tick 100
+press findings-queue-lane:list:2
+tick 300
+settle
+== queue-all
+press findings-queue-lane
+tick 100
+press findings-queue-lane:list:0
+tick 300
+settle
+== queue-class-open
+press findings-queue-class
+tick 100
+settle
+== queue-class-injection
+press findings-queue-class:list:3
+tick 300
+settle
+== queue-class-empty
+press findings-queue-class
+tick 100
+press findings-queue-class:list:7
+tick 300
+settle
+== queue-class-all
+press findings-queue-show-all
+tick 300
+settle
+== passive
+press findings-tabs:2
+tick 200
+settle
+== passive-filter-empty
+focus findings-passive-search:input
+type zz-no-such-alert-zz
+tick 100
+settle
+== coverage-empty
+press findings-tabs:3
+tick 200
+settle
+== coverage-filled
+focus findings-cov-surface:input
+type /api/v1/orders/{id}/invoices/download?format=pdf&include=line-items,customer,shipping
+focus findings-cov-reason:input
+type Tested with two tenants; every cross-tenant request returned 403 with an empty body
+press findings-cov-record
+tick 300
+settle
+focus findings-cov-surface:input
+type /api/cart
+press findings-cov-record
+tick 300
+settle
+== export
+press findings-tabs:4
+tick 400
+settle
+== export-saved
+press findings-export-save
+tick 400
+settle
+== export-overwrite
+press findings-export-save
+tick 400
+settle
+== export-json
+press findings-overwrite-dialog-dismiss
+tick 100
+press findings-export-format
+tick 100
+press findings-export-format:list:3
+tick 400
+settle
+== export-pdf
+press findings-export-format
+tick 100
+press findings-export-format:list:1
+tick 400
+settle
+== export-attestation
+press findings-export-format
+tick 100
+press findings-export-format:list:6
+tick 400
+settle

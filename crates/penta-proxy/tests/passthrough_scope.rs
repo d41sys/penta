@@ -186,6 +186,15 @@ async fn path_rules_decide_recording_on_in_scope_hosts() -> Result<(), Box<dyn E
         .map(|t| t.path)
         .collect();
     assert_eq!(recorded, vec!["/api/users".to_string()]);
+    // Only the recorded exchange's response body reaches disk; the unrecorded one leaves no
+    // body behind and nothing waiting for removal.
+    let body_path = |body: &str| {
+        let hash = blake3::hash(body.as_bytes()).to_hex().to_string();
+        dir.join("blobs").join(&hash[..2]).join(hash)
+    };
+    assert!(body_path("SAW GET /api/users HTTP/1.1").exists());
+    assert!(!body_path("SAW GET /static/app.js HTTP/1.1").exists());
+    assert!(store.queued_blob_removals()?.is_empty());
     running.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

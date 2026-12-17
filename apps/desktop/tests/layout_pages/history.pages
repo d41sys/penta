@@ -1,0 +1,309 @@
+== nothing-chosen
+settle
+== selected
+press history-grid:r45
+tick 100
+settle
+== delete-confirm
+key ArrowDown shift
+tick 100
+key Delete
+tick 200
+settle
+expect history-delete-confirm x > -1
+== delete-cancelled
+key Escape
+tick 200
+expect-missing history-delete-confirm
+press history-grid:r45
+tick 100
+settle
+== headers-hex
+press history-request-mode:1
+tick 100
+press history-response-mode:3
+tick 100
+settle
+== raw-binary
+press history-grid:r44
+tick 100
+press history-request-mode:2
+tick 100
+press history-response-mode:0
+tick 100
+settle
+== failed
+press history-grid:r47
+tick 100
+settle
+== row-menu
+secondary-press-at 600 339
+tick 100
+settle
+== scope-added
+press history-menu:menu:2
+tick 200
+settle
+secondary-press-at 600 339
+tick 100
+settle
+== row-menu-send-to
+hover history-menu:menu:4
+tick 600
+settle
+== row-menu-engagement
+hover history-menu:menu:5
+tick 600
+settle
+== row-menu-annotate
+hover history-menu:menu:7
+tick 600
+settle
+== row-menu-highlight
+hover history-menu:menu:8
+tick 600
+settle
+== row-menu-copy
+hover history-menu:menu:9
+tick 600
+settle
+== row-menu-own
+hover history-menu:menu:11
+tick 600
+settle
+== body-menu
+key Escape
+tick 100
+key Escape
+tick 100
+secondary-press-at 300 760
+tick 100
+settle
+== body-menu-highlight
+hover history-request-menu:menu:8
+tick 600
+settle
+== results-dialog
+hover history-request-menu:menu:5
+tick 600
+press history-request-menu:menu:5:sub:7
+tick 300
+settle
+== results-closed
+key Escape
+tick 200
+settle
+== response-menu
+secondary-press-at 1100 760
+tick 100
+settle
+== more-menu
+key Escape
+tick 100
+press history-search-row-more
+tick 100
+settle
+== filter-panel
+key Escape
+tick 100
+press history-chip-filter
+tick 100
+settle
+== filter-hide-all
+press history-f-hide-all
+tick 200
+settle
+== filter-reverted
+press history-f-revert
+tick 200
+settle
+== filter-several
+press history-f-scope
+press history-f-404
+press history-f-4xx
+press history-f-5xx
+press history-f-write
+press history-f-mime-json
+press history-f-mime-html
+press history-f-tool-repeater
+press history-f-tool-scanner
+press history-f-color-red
+press history-f-color-blue
+focus history-f-hide:input
+type png, css
+tick 200
+settle
+== filter-cleared
+press history-f-show-all
+tick 200
+settle
+== filter-narrow
+key Escape
+tick 100
+press shell-add
+tick 100
+settle
+press shell-add:right-repeater
+tick 200
+settle
+press history-chip-filter
+tick 100
+press history-f-4xx
+press history-f-mime-css
+press history-f-color-green
+tick 200
+settle
+== filter-narrow-closed
+key Escape
+tick 100
+press shell-island-repeater-close
+tick 200
+settle
+press history-chip-filter
+tick 100
+press history-f-show-all
+tick 100
+settle
+== columns
+press history-chip-filter
+tick 100
+press history-chip-columns
+tick 100
+settle
+== columns-provenance
+press history-col-edited
+press history-col-ip
+press history-col-cookies
+press history-col-listener
+tick 200
+settle
+== columns-restored
+press history-col-edited
+press history-col-ip
+press history-col-cookies
+press history-col-listener
+tick 200
+settle
+== httpql-error
+press history-chip-columns
+tick 100
+press history-chip-filter
+tick 100
+focus history-httpql:input
+type stauts >= 500
+key Enter
+tick 100
+settle
+== no-match
+press history-httpql-clear
+tick 100
+press history-chip-filter
+tick 100
+focus history-search:input
+type zzzz-no-such-thing
+tick 100
+settle
+== find-matches
+focus history-search:input
+key a cmd
+key Backspace
+tick 100
+press history-grid:r45
+tick 100
+press shell-find
+tick 100
+type HTTP
+tick 100
+settle
+== find-response
+press find-scope:1
+tick 100
+settle
+== find-no-match
+focus find-query:input
+key a cmd
+type zzzz
+tick 100
+settle
+== find-bad-regex
+press find-query:regex
+focus find-query:input
+key a cmd
+type (unclosed
+tick 100
+settle
+== find-closed
+press find-close
+tick 100
+settle
+== proxy-intercept
+press shell-island-proxy-tabs:0
+tick 200
+settle
+== proxy-websockets
+press shell-island-proxy-tabs:2
+tick 200
+settle
+== proxy-history
+press shell-island-proxy-tabs:1
+tick 200
+settle
+== proxy-arrows
+press shell-island-proxy-tabs:0
+tick 200
+settle
+focus shell-island-proxy-tabs:0
+key ArrowRight
+tick 100
+settle
+key ArrowRight
+tick 200
+settle
+expect shell-island-websockets w > 100
+expect shell-island-proxy-tabs:2 focused = true
+key ArrowLeft
+tick 200
+settle
+expect shell-island-history w > 100
+expect shell-island-proxy-tabs:1 focused = true
+== split-grip
+press shell-add
+tick 100
+settle
+press shell-add:right-repeater
+tick 200
+settle
+move 200 300
+tick 200
+settle
+== drop-target
+down 692 61
+move 1000 300
+move 500 300
+tick 200
+settle
+== drag-cancelled
+key Escape
+up 500 300
+tick 200
+settle
+expect shell-island-history x < 100
+== dropped-right
+down 692 61
+move 1000 300
+move 1400 480
+up 1400 480
+tick 200
+settle
+expect shell-island-history x > 700
+== wrapped
+press history-grid:r45
+tick 100
+settle
+press history-request-wrap
+tick 100
+settle
+== pair-hidden
+press history-hide
+tick 100
+settle

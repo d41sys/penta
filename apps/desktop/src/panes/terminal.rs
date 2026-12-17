@@ -1,162 +1,72 @@
-//! Native PTY Terminal pane powered by `penta-pty` and `weft::kit::terminal`.
+//! The Terminal pane: live OS shells (`penta-pty`) drawn as real terminal screens, with each
+//! command as a block.
 //!
-//! Manages up to `MAX_PTY_SESSIONS` (16) live OS shell sessions stored in `host.pty_sessions`
-//! with bounded 128 KiB scrollback per session, streaming UTF-8 + ANSI decoding into clean
-//! `TerminalModel` transcript lines, pre-execution policy gating via `approval_gate::gate_command`,
-//! and safe command pasting for operator review via `paste_command`.
+//! Up to `MAX_PTY_SESSIONS` shells live in `host.pty_sessions`. Each session's PTY output runs
+//! through a VT emulator (`screen::Screen`): cursor addressing, erase, scroll regions, the
+//! alternate screen, colours and attributes, wide characters, a bounded scrollback and reflow
+//! when the width changes. The grid is drawn as rows of styled mono runs (`paint`, `view`).
+//!
+//! Typing goes straight into the screen: keys, text, an input method's composition, pastes and
+//! the pointer all go to the PTY (`input`, `view`), as in any terminal. There is no command
+//! line of Penta's. The command is checked inside the shell: its hook (zsh and bash 3.2 and
+//! later, installed under `~/.penta`, never in a workspace) asks this pane's gate on Enter
+//! (`session`), and a line the gate refuses never runs. What is not checked is said in the
+//! pane: see `penta_pty::Checking`.
+//!
+//! The shell's marks (prompt, command, output, exit) become blocks (`blocks`) on the rows
+//! they were printed at, which the view dresses: the native prompt bar, the status and
+//! actions of each command, folds and refusals (`actions` has what the operator does).
 
-use std::sync::{Arc, Mutex as StdMutex};
+mod actions;
+mod blocks;
+mod input;
+mod keys;
+mod links;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod live;
+mod paint;
+mod replay;
+mod screen;
+mod session;
+mod view;
 
-use penta_policy::PolicyDecision;
-use penta_pty::{PtyConfig, PtySession, Utf8Stream, validate_command_for_review};
-use weft::kit::{Banner, MenuOption, Terminal, TerminalLine, TerminalModel, Tone};
-use weft::{Act, Align, Builtin, Cx, El, Proxy, col, row};
+pub use self::actions::footer_info;
+pub(crate) use self::actions::reveal_row;
+pub(crate) use self::paint::text_metrics;
+pub(crate) use self::screen::SCROLLBACK_ROWS;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use penta_core::{Actor, EventKind, WorkspaceStore};
+use penta_policy::{PolicyDecision, ScopePolicy, evaluate_shell_command_with_policy};
+use penta_pty::{Checking, Integration, Unchecked, validate_command_for_review};
+use weft::kit::Tone;
+use weft::{Act, Align, Builtin, Cx, El, Mods, Point, Role, col, row};
+
+use self::keys::{Button, Pointer, PointerKind, mouse_bytes};
+use self::screen::Screen;
+use self::session::{
+    Approval, Event, Input, NEXT_SESSION, Output, Pty, Started, paste_to_pty,
+    spawn_pty_session_on_host, write_bytes_to_pty,
+};
 use crate::App;
 use crate::backend::approval_gate;
-use crate::host::{Host, PtyEntry};
+use crate::host::Host;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, space, text as role};
+use crate::ui::{self, Kind, Tokens, space, text as role};
 
-/// Maximum concurrent live PTY sessions per workspace.
 pub const MAX_PTY_SESSIONS: usize = 16;
-/// Hard scrollback cap per session (128 KiB).
-pub const MAX_PTY_SCROLLBACK_BYTES: usize = 128 * 1024;
 /// Hard cap for a single write to a PTY stdin handle.
 const MAX_PTY_WRITE_BYTES: usize = 64 * 1024;
-/// Maximum transcript lines kept in memory per tab so UI rendering stays fast.
-const MAX_TRANSCRIPT_LINES: usize = 1_500;
-
-// ---- ANSI escape stripper & streaming line buffer ----------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum AnsiState {
-    #[default]
-    Normal,
-    Esc,
-    Csi,
-    Osc,
-    OscEsc,
-    Charset,
-}
-
-/// Incremental ANSI escape stripper and terminal line buffer.
-/// Handles escape sequences split across arbitrary UTF-8 chunk boundaries, `\r\n`,
-/// bare `\r` (progress bar / prompt overwrite), and `\x08` backspace.
-#[derive(Debug, Clone, Default)]
-pub struct AnsiLineBuffer {
-    state: AnsiState,
-    pending: String,
-}
-
-impl AnsiLineBuffer {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Feed a decoded UTF-8 chunk and return any completed clean lines.
-    pub fn push_str(&mut self, chunk: &str) -> Vec<String> {
-        let mut completed = Vec::new();
-        for ch in chunk.chars() {
-            match self.state {
-                AnsiState::Normal => match ch {
-                    '\x1b' => self.state = AnsiState::Esc,
-                    '\n' => {
-                        let line = std::mem::take(&mut self.pending);
-                        completed.push(line);
-                    }
-                    '\r' => {
-                        // Overwrite current pending line on CR (CRLF will emit on following LF
-                        // only if non-empty, or keep CR semantics clean).
-                        if !self.pending.is_empty() {
-                            // Keep pending until LF arrives if it is a CRLF sequence; we mark
-                            // by trimming trailing \r in flush/next char? Better: treat \r as
-                            // line-start only when followed by non-\n text, handled cleanly below.
-                            self.pending.push('\r');
-                        }
-                    }
-                    '\x08' | '\x7f' => {
-                        self.resolve_pending_cr();
-                        self.pending.pop();
-                    }
-                    '\t' => {
-                        self.resolve_pending_cr();
-                        self.pending.push_str("    ");
-                    }
-                    c if c.is_control() => {}
-                    c => {
-                        self.resolve_pending_cr();
-                        self.pending.push(c);
-                    }
-                },
-                AnsiState::Esc => match ch {
-                    '[' => self.state = AnsiState::Csi,
-                    ']' => self.state = AnsiState::Osc,
-                    '(' | ')' | '*' | '+' => self.state = AnsiState::Charset,
-                    _ => self.state = AnsiState::Normal,
-                },
-                AnsiState::Csi => {
-                    if ('@'..='~').contains(&ch) {
-                        self.state = AnsiState::Normal;
-                    }
-                }
-                AnsiState::Osc => match ch {
-                    '\x07' => self.state = AnsiState::Normal,
-                    '\x1b' => self.state = AnsiState::OscEsc,
-                    _ => {}
-                },
-                AnsiState::OscEsc => {
-                    if ch == '\\' {
-                        self.state = AnsiState::Normal;
-                    } else if ch != '\x1b' {
-                        self.state = AnsiState::Osc;
-                    }
-                }
-                AnsiState::Charset => {
-                    self.state = AnsiState::Normal;
-                }
-            }
-        }
-        // Clean trailing bare '\r' on emitted lines (from \r\n).
-        for line in &mut completed {
-            if line.ends_with('\r') {
-                line.pop();
-            }
-        }
-        completed
-    }
-
-    fn resolve_pending_cr(&mut self) {
-        if self.pending.ends_with('\r') {
-            self.pending.clear();
-        }
-    }
-
-    /// Current unfinished line (e.g. an interactive shell prompt) stripped of trailing `\r`.
-    pub fn current_line(&self) -> &str {
-        self.pending.trim_end_matches('\r')
-    }
-
-    /// Clear buffered state and pending partial line.
-    pub fn clear(&mut self) {
-        self.state = AnsiState::Normal;
-        self.pending.clear();
-    }
-}
-
-/// Append raw PTY bytes to a bounded scrollback buffer capped at `MAX_PTY_SCROLLBACK_BYTES`.
-pub fn append_bounded_scrollback(buf: &mut Vec<u8>, chunk: &[u8]) {
-    if chunk.len() >= MAX_PTY_SCROLLBACK_BYTES {
-        buf.clear();
-        buf.extend_from_slice(&chunk[chunk.len() - MAX_PTY_SCROLLBACK_BYTES..]);
-        return;
-    }
-    buf.extend_from_slice(chunk);
-    if buf.len() > MAX_PTY_SCROLLBACK_BYTES {
-        let excess = buf.len() - MAX_PTY_SCROLLBACK_BYTES;
-        buf.drain(..excess);
-    }
-}
+/// The grid a shell is started with, before its screen has been laid out.
+const INITIAL_PTY_GRID: (u16, u16) = (120, 36);
+/// The smallest grid a PTY accepts (`PtyConfig` clamps spawns to the same floor).
+const MIN_PTY_GRID: (u16, u16) = (20, 6);
+/// The smallest the terminal's text gets, px.
+const MIN_TEXT: f32 = 6.0;
+/// Wheel reports at most per wheel event.
+const MAX_WHEEL_REPORTS: f32 = 32.0;
 
 /// Validate session count against `MAX_PTY_SESSIONS`.
 pub fn validate_session_capacity(current: usize) -> Result<(), String> {
@@ -178,109 +88,313 @@ pub fn validate_write_size(len: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn push_line_bounded(model: &mut TerminalModel, line: TerminalLine) {
-    if model.lines().len() >= MAX_TRANSCRIPT_LINES {
-        let kept: Vec<TerminalLine> = model
-            .lines()
-            .iter()
-            .skip(model.lines().len() + 1 - MAX_TRANSCRIPT_LINES)
-            .cloned()
-            .collect();
-        let saved_input = model.input().to_string();
-        *model = TerminalModel::with_lines(kept);
-        model.set_input(saved_input);
-    }
-    model.push(line);
+/// The PTY grid (columns, rows) that fills a screen view of `view_w` x `view_h` px, given the
+/// mono cell (`cell_w` x `line_h`) and the view's padding on each side.
+fn pty_grid(
+    view_w: f32,
+    view_h: f32,
+    cell_w: f32,
+    line_h: f32,
+    pad_x: f32,
+    pad_y: f32,
+) -> (u16, u16) {
+    // `as` saturates: a negative room gives 0 and an infinite one `u16::MAX`; NaN gives 0.
+    let fit = |room: f32, cell: f32, floor: u16| ((room / cell).floor() as u16).max(floor);
+    (
+        fit(view_w - 2.0 * pad_x, cell_w, MIN_PTY_GRID.0),
+        fit(view_h - 2.0 * pad_y, line_h, MIN_PTY_GRID.1),
+    )
 }
 
 // ---- Pane state --------------------------------------------------------------------------
+// ---- Pane state --------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
-struct PendingCommand {
-    session_id: String,
-    command: String,
-    reason: String,
-    /// `true` when approving should immediately execute (`\n`), `false` when pasting for review.
-    execute: bool,
+/// Where a session's shell is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Life {
+    /// The PTY is being opened.
+    Starting,
+    Running,
+    /// The shell ended; its last screen stays.
+    Exited,
+    /// The shell could not be started, and why.
+    Failed(String),
 }
 
-#[derive(Clone, Debug)]
 pub struct TerminalTab {
     pub id: String,
     pub title: String,
-    pub model: TerminalModel,
-    pub buffer: AnsiLineBuffer,
-    pub running: bool,
-    pub exited: bool,
-    pub proxy_url: Option<String>,
     pub working_dir: String,
+    pub proxy_url: Option<String>,
+    screen: Screen,
+    life: Life,
     pub foreground_process: Option<String>,
+    /// Whether the shell holds the terminal's foreground, as the OS last said; `None` before
+    /// it first said, after the shell ended, and where it cannot say. Keys go raw only on
+    /// `Some(false)`.
     pub shell_in_foreground: Option<bool>,
-    pub raw_input: String,
-    pub pending_paste: Option<String>,
+    /// Whether the next Enter is checked, as the engine last said.
+    checking: Option<Checking>,
+    /// The shell's hooks said they could not run (the reason is in the header).
+    integration: Option<Integration>,
+    /// The (columns, rows) the PTY was last told it has.
+    pty_grid: (u16, u16),
+    /// The running session's terminal, once it opened.
+    pty: Option<Pty>,
+    mouse: MouseState,
+    /// The prompt the last jump went to; `None` after typing or a jump to the end.
+    jump_from: Option<u64>,
+    /// A command pasted before the shell opened: it goes to the prompt once it has.
+    pending_paste: Option<String>,
+}
+
+/// The pointer over a program that asked for mouse reports.
+#[derive(Default)]
+struct MouseState {
+    /// The button held since a press was reported.
+    held: Option<Button>,
+    /// The cell last reported or hovered: motion is reported once per cell, and a secondary
+    /// click (which has no point of its own in the element) lands there.
+    last: Option<(u16, u16)>,
+    /// Wheel travel not yet reported, in px: one report per line of travel.
+    wheel: f32,
 }
 
 impl TerminalTab {
-    fn new(id: String, title: String, working_dir: String, proxy_url: Option<String>) -> Self {
-        let mut model = TerminalModel::new();
-        model.push(TerminalLine::toned(
-            Tone::Accent,
-            format!("Starting {title} in {working_dir}…"),
-        ));
+    fn new(
+        id: String,
+        title: String,
+        working_dir: String,
+        proxy_url: Option<String>,
+        scrollback: usize,
+    ) -> Self {
         Self {
             id,
             title,
-            model,
-            buffer: AnsiLineBuffer::new(),
-            running: false,
-            exited: false,
-            proxy_url,
             working_dir,
+            proxy_url,
+            screen: Screen::new(INITIAL_PTY_GRID.0, INITIAL_PTY_GRID.1, scrollback),
+            life: Life::Starting,
             foreground_process: None,
-            shell_in_foreground: Some(true),
-            raw_input: String::new(),
+            shell_in_foreground: None,
+            checking: None,
+            integration: None,
+            pty_grid: INITIAL_PTY_GRID,
+            pty: None,
+            mouse: MouseState::default(),
+            jump_from: None,
             pending_paste: None,
         }
     }
 
-    fn transcript_text(&self) -> String {
-        let mut out = String::new();
-        for line in self.model.lines() {
-            if line.is_command {
-                out.push_str("$ ");
-            }
-            out.push_str(&line.text);
-            out.push('\n');
+    /// The rows of the grid that are drawn: down to the last one written or the cursor's, and
+    /// all of them for a program that holds the alternate screen. The blank rows under the
+    /// cursor are not drawn: the bars and status lines of the blocks are taller than a row, so
+    /// the grid plus its furniture is taller than the view, and a view that keeps to its end
+    /// would push the first rows (and the first bar) out under the strip for rows nobody wrote.
+    fn shown_rows(&self) -> u16 {
+        if self.life == Life::Running && self.screen.alternate() {
+            return self.screen.size().1;
         }
-        let partial = self.buffer.current_line();
-        if !partial.is_empty() {
-            out.push_str(partial);
-            out.push('\n');
+        let written = self.screen.used_rows();
+        if self.life == Life::Running {
+            written.max(self.screen.cursor_position().0 + 1)
+        } else {
+            written
+        }
+    }
+
+    /// Whether Penta draws the prompt's bar and character: the shell runs the native prompt
+    /// script and nothing else holds the screen.
+    fn native_prompt(&self) -> bool {
+        self.screen.blocks().native && !self.screen.alternate()
+    }
+
+    /// How the shell is checked, in words for the header. Only the engine's own `Checked` is
+    /// the checked look; starting and running are neutral, unchecked is the warning.
+    fn check_status(&self) -> Option<(Check, String)> {
+        if self.life != Life::Running {
+            return None;
+        }
+        if let Some(Integration::Absent { reason }) = &self.integration {
+            return Some((Check::Unchecked, format!("Unchecked: {reason}")));
+        }
+        Some(check_of(self.checking.as_ref()?))
+    }
+
+    /// The screen cell under `at`, a point in the rows' box (scrollback rows above the screen
+    /// count to its first row), kept inside the grid.
+    fn cell_at(&self, at: Point, cell_w: f32, line_h: f32) -> (u16, u16) {
+        let (cols, rows) = self.screen.size();
+        let line = (at.y / line_h).floor() - self.screen.history_len() as f32;
+        let row = line.clamp(0.0, f32::from(rows.saturating_sub(1))) as u16;
+        let col = (at.x / cell_w)
+            .floor()
+            .clamp(0.0, f32::from(cols.saturating_sub(1))) as u16;
+        (row, col)
+    }
+
+    /// The bytes that tell the program of `kind` at `cell`, or `None` when it did not ask for
+    /// this kind (or for motion, the pointer is still in the cell it last reported).
+    fn pointer_report(
+        &mut self,
+        kind: PointerKind,
+        cell: (u16, u16),
+        mods: Mods,
+    ) -> Option<Vec<u8>> {
+        let moved = self.mouse.last != Some(cell);
+        self.mouse.last = Some(cell);
+        match kind {
+            PointerKind::Press(b) => self.mouse.held = Some(b),
+            PointerKind::Release(_) => self.mouse.held = None,
+            PointerKind::Motion(_) if !moved => return None,
+            _ => {}
+        }
+        let (mode, encoding) = self.screen.mouse();
+        let p = Pointer {
+            kind,
+            row: cell.0,
+            col: cell.1,
+            mods,
+        };
+        mouse_bytes(p, mode, encoding)
+    }
+
+    /// Wheel travel `dy` (px, positive when the content would move down): one report per line
+    /// of travel, up or down, at most `MAX_WHEEL_REPORTS` per event. A travel that is not a
+    /// number is ignored.
+    fn wheel_reports(&mut self, dy: f32, cell: (u16, u16), mods: Mods, line_h: f32) -> Vec<u8> {
+        if !dy.is_finite() {
+            return Vec::new();
+        }
+        let most = MAX_WHEEL_REPORTS * line_h;
+        self.mouse.wheel = (self.mouse.wheel + dy).clamp(-most, most);
+        let mut out = Vec::new();
+        while self.mouse.wheel.abs() >= line_h {
+            let up = self.mouse.wheel > 0.0;
+            self.mouse.wheel -= line_h.copysign(self.mouse.wheel);
+            if let Some(b) = self.pointer_report(PointerKind::Wheel { up }, cell, mods) {
+                out.extend(b);
+            }
         }
         out
     }
+
+    /// The PTY's output: everything the shell and its programs print goes through here.
+    /// Returns the answers to the questions in it, for the PTY.
+    #[cfg(test)]
+    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.screen.feed(bytes)
+    }
+
+    /// A batch of the reader's: who holds the terminal now, then the output with its marks.
+    /// Returns the answers to send: only while a program holds the terminal (at the prompt
+    /// nobody asked, and an answer would land on the shell's command line).
+    fn take_output(&mut self, out: Output) -> Vec<u8> {
+        if let Some(name) = out.program {
+            self.foreground_process = name;
+        }
+        if let Some(checking) = out.checking {
+            self.checking = Some(checking);
+        }
+        self.shell_in_foreground = out.shell_in_foreground;
+        let mut marks = Vec::with_capacity(out.marks.len());
+        for (at, event) in out.marks {
+            match event {
+                Event::Block(mark) => marks.push((at, mark)),
+                Event::Integration(i) => self.integration = Some(i),
+            }
+        }
+        let replies = self.screen.feed_marked(&out.bytes, marks);
+        if self.shell_in_foreground == Some(true) {
+            // The shell has the terminal again: what a program set up for itself and left on
+            // (it crashed, or it was `cat` of a file that turned them on) is taken back.
+            self.screen.end_program_modes();
+        }
+        if raw_mode(self) { replies } else { Vec::new() }
+    }
+
+    /// The command pasted before the shell opened, once the shell is at its prompt (input
+    /// typed before the first prompt is thrown away by the hook).
+    fn take_pending_paste(&mut self) -> Option<String> {
+        let at_prompt = self.shell_in_foreground == Some(true)
+            && matches!(
+                self.checking,
+                Some(Checking::Checked | Checking::Unchecked(Unchecked::NoHook))
+            )
+            && !self.screen.text().trim().is_empty();
+        if at_prompt {
+            self.pending_paste.take()
+        } else {
+            None
+        }
+    }
+
+    /// Gives the screen `grid` and records it as the PTY's. False when nothing changed (the
+    /// same grid, or no running shell).
+    fn request_resize(&mut self, grid: (u16, u16)) -> bool {
+        if self.life != Life::Running || self.pty_grid == grid {
+            return false;
+        }
+        self.screen.resize(grid.0, grid.1);
+        self.pty_grid = grid;
+        true
+    }
 }
 
+/// How the strip above the screen looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Check {
+    /// The hook is running and authenticated: what is typed is checked before the shell runs it.
+    Checked,
+    /// Nothing is claimed: the shell is starting or a command is running.
+    Neutral,
+    /// Lines are not checked, and why.
+    Unchecked,
+}
+
+/// The strip for one phase of the engine.
+fn check_of(phase: &Checking) -> (Check, String) {
+    match phase {
+        Checking::Starting => (Check::Neutral, "Starting the shell".to_string()),
+        Checking::Checked => (
+            Check::Checked,
+            "Lines you type are checked against the policy before they run".to_string(),
+        ),
+        Checking::Running { program: Some(p) } => (Check::Neutral, format!("Running {p}")),
+        Checking::Running { program: None } => (Check::Neutral, "Running a command".to_string()),
+        Checking::Unchecked(u) => (
+            Check::Unchecked,
+            format!("Unchecked: {}", unchecked_words(u)),
+        ),
+    }
+}
+
+/// What the check does not cover, for the strip's tooltip.
+const CHECK_LIMITS: &str = "This catches mistakes and out-of-scope commands. It does not judge what a program you start then does, or nested shells, ssh and REPLs.\nA line written to get round the check can do so; Penta reports it when it notices.";
+
+/// Why a shell is not checked, in a few words for the header.
+fn unchecked_words(u: &Unchecked) -> String {
+    match u {
+        Unchecked::NoHook => "this shell has no Penta hook".into(),
+        Unchecked::HookBypassed => "a command skipped the check".into(),
+        Unchecked::NestedShell(n) => format!("a nested shell ({n})"),
+        Unchecked::Remote(n) => format!("{n} runs its own commands"),
+        Unchecked::Repl(n) => format!("{n} runs what you type"),
+        Unchecked::FullScreen(n) => format!("{n} has the keyboard"),
+        Unchecked::HookChanged | Unchecked::SourcedCode => u.to_string(),
+    }
+}
+
+#[derive(Default)]
 pub struct State {
     tabs: Vec<TerminalTab>,
     active_idx: usize,
+    /// The number of the last shell's title in this workspace (`Shell 3`).
     next_shell_num: usize,
-    pending_approval: Option<PendingCommand>,
+    /// A command the shell's hook is waiting on the operator's answer for.
+    pending_approval: Option<Approval>,
     blocked_banner: Option<String>,
-    fallback_model: TerminalModel,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            tabs: Vec::new(),
-            active_idx: 0,
-            next_shell_num: 1,
-            pending_approval: None,
-            blocked_banner: None,
-            fallback_model: TerminalModel::new(),
-        }
-    }
 }
 
 impl State {
@@ -292,17 +406,12 @@ impl State {
         self.tabs.get_mut(self.active_idx)
     }
 
+    fn tab_by_id(&self, id: &str) -> Option<&TerminalTab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
     fn tab_by_id_mut(&mut self, id: &str) -> Option<&mut TerminalTab> {
         self.tabs.iter_mut().find(|t| t.id == id)
-    }
-}
-
-fn active_model_mut(app: &mut App) -> &mut TerminalModel {
-    let idx = app.terminal.active_idx;
-    if let Some(tab) = app.terminal.tabs.get_mut(idx) {
-        &mut tab.model
-    } else {
-        &mut app.terminal.fallback_model
     }
 }
 
@@ -310,15 +419,17 @@ fn active_model_mut(app: &mut App) -> &mut TerminalModel {
 
 pub fn opened(app: &mut App, _act: &mut Act) {
     if app.terminal.tabs.is_empty() && app.host.is_some() {
-        spawn_new_shell(app, None);
+        spawn_new_shell(app);
     }
 }
 
-/// Safely paste a command into the active PTY session for operator review (never auto-executed).
+/// Puts a command on the active shell's prompt for the operator to read and run (never run
+/// here): Tools, Workflows and Guides call this.
 ///
-/// Validates single-line / control-character safety via `validate_command_for_review` and gates
-/// through `approval_gate::gate_command`. Tools, Workflows, and Guides call this entrypoint.
-pub fn paste_command(app: &mut App, act: &mut Act, cmd: &str) {
+/// The command must be one line without control characters (`validate_command_for_review`)
+/// and not be denied by policy. It is pasted, not typed: Enter makes the shell's hook check
+/// it, and ask the operator when the rules say to.
+pub fn paste_command(app: &mut App, _act: &mut Act, cmd: &str) {
     let safe_cmd = match validate_command_for_review(cmd) {
         Ok(valid) => valid.trim().to_string(),
         Err(err) => {
@@ -338,80 +449,72 @@ pub fn paste_command(app: &mut App, act: &mut Act, cmd: &str) {
         return;
     };
 
-    let decision = approval_gate::gate_command(&host.store, &safe_cmd, "operator");
-    match decision {
-        PolicyDecision::Deny { reason } => {
-            let msg = format!("Blocked by policy: {reason}");
-            app.terminal.blocked_banner = Some(msg.clone());
-            app.terminal.pending_approval = None;
-            app.toast(Tone::Danger, msg);
-            return;
-        }
-        PolicyDecision::RequireApproval { reason } => {
-            app.open_pane(act, Pane::Terminal);
-            let sid = ensure_active_tab(app, None);
-            if let Some(tab) = app.terminal.tab_by_id_mut(&sid) {
-                tab.model.set_input(safe_cmd.clone());
-                push_line_bounded(
-                    &mut tab.model,
-                    TerminalLine::toned(
-                        Tone::Warning,
-                        format!("[review required] {reason} — inspect command before running."),
-                    ),
-                );
-            }
-            app.terminal.blocked_banner = None;
-            app.terminal.pending_approval = Some(PendingCommand {
-                session_id: sid,
-                command: safe_cmd,
-                reason,
-                execute: false,
-            });
-            app.toast(
-                Tone::Warning,
-                "Command needs approval before pasting into shell.",
-            );
-            return;
-        }
-        PolicyDecision::Allow => {}
-    }
+    app.spawn(
+        async move {
+            let scope = host.scope.lock().await.clone();
+            let decision = decide_command(&host.store, &scope, &safe_cmd, "operator");
+            (host, safe_cmd, decision)
+        },
+        |app, act, (host, safe_cmd, decision)| paste_decided(app, act, &host, safe_cmd, decision),
+    );
+}
 
-    app.terminal.blocked_banner = None;
-    app.terminal.pending_approval = None;
-    app.open_pane(act, Pane::Terminal);
-
-    if app.terminal.tabs.is_empty() {
-        spawn_new_shell(app, Some(safe_cmd));
+/// The rest of [`paste_command`] once the policy has decided on `safe_cmd`.
+fn paste_decided(
+    app: &mut App,
+    act: &mut Act,
+    host: &Host,
+    safe_cmd: String,
+    decision: PolicyDecision,
+) {
+    if let PolicyDecision::Deny { reason } = &decision {
+        let msg = format!("Blocked by policy: {reason}");
+        app.terminal.blocked_banner = Some(msg.clone());
+        app.toast(Tone::Danger, msg);
         return;
     }
 
-    let sid = match app.terminal.active_tab_mut() {
-        Some(tab) => {
-            tab.model.set_input(safe_cmd.clone());
-            if !tab.running {
-                tab.pending_paste = Some(safe_cmd.clone());
-                app.toast(
-                    Tone::Neutral,
-                    "Queued command for review in Terminal input.",
-                );
-                return;
-            }
-            tab.id.clone()
-        }
-        None => return,
-    };
-
-    paste_into_running_pty(app, &sid, safe_cmd);
+    app.open_pane(act, Pane::Terminal);
+    let sid = ensure_active_tab(app);
+    if app.terminal.tab_by_id(&sid).is_some_and(raw_mode) {
+        app.toast(
+            Tone::Warning,
+            "A program is running in the terminal. Close it, then send the command again.",
+        );
+        return;
+    }
+    match app.terminal.tab_by_id_mut(&sid) {
+        Some(tab) if tab.pty.is_none() => tab.pending_paste = Some(safe_cmd.clone()),
+        _ => paste_to_pty(app, &sid, safe_cmd.clone(), Input::Keys),
+    }
+    app.terminal.blocked_banner = None;
+    // The activity feed and the Mentor Lens hear that a suggested command is waiting to be read.
+    host.bus().publish_with_payload(
+        Actor::Agent,
+        EventKind::MentorExplanationReady,
+        format!("Pasted command for review: {safe_cmd}"),
+        serde_json::json!({ "command": safe_cmd, "auto_executed": false }),
+    );
+    let needs_approval = matches!(decision, PolicyDecision::RequireApproval { .. });
+    app.toast(
+        Tone::Neutral,
+        if needs_approval {
+            "The command is at the prompt. Read it, then press Return; Penta will ask you first."
+        } else {
+            "The command is at the prompt. Read it, then press Return to run it."
+        },
+    );
+    act.focus(input::INPUT_KEY);
 }
 
-fn ensure_active_tab(app: &mut App, initial_paste: Option<String>) -> String {
+fn ensure_active_tab(app: &mut App) -> String {
     if let Some(tab) = app.terminal.active_tab() {
         return tab.id.clone();
     }
-    spawn_new_shell(app, initial_paste)
+    spawn_new_shell(app)
 }
 
-fn spawn_new_shell(app: &mut App, initial_paste: Option<String>) -> String {
+fn spawn_new_shell(app: &mut App) -> String {
     if let Err(err) = validate_session_capacity(app.terminal.tabs.len()) {
         app.toast(Tone::Warning, err);
         return app
@@ -420,346 +523,114 @@ fn spawn_new_shell(app: &mut App, initial_paste: Option<String>) -> String {
             .map(|t| t.id.clone())
             .unwrap_or_default();
     }
-    let Some(host) = app.host.clone() else {
+    let (Some(host), Some(ui)) = (app.host.clone(), app.ui.clone()) else {
         app.toast(Tone::Danger, "Workspace is not open.");
         return String::new();
     };
-    let num = app.terminal.next_shell_num;
+    // A headless run told to replay recorded sessions opens those instead of a shell.
+    if app.headless()
+        && let Some(dir) = std::env::var_os("PENTA_TERMINAL_REPLAY")
+    {
+        return replay::open(app, std::path::Path::new(&dir));
+    }
     app.terminal.next_shell_num += 1;
-    let sid = format!("shell-{num}");
+    let num = app.terminal.next_shell_num;
+    let sid = format!("pty-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
     let title = format!("Shell {num}");
     let wd = host.folder.display().to_string();
     let proxy_url = app.proxy_addr.as_ref().map(|a| format!("http://{a}"));
 
-    let mut tab = TerminalTab::new(sid.clone(), title, wd, proxy_url.clone());
-    if let Some(ref paste) = initial_paste {
-        tab.model.set_input(paste.clone());
-        tab.pending_paste = Some(paste.clone());
-    }
-    app.terminal.tabs.push(tab);
+    // Settings › Terminal › Scrollback, for this terminal from its first line.
+    let scrollback = crate::panes::settings::terminal_scrollback(&host.store);
+    app.terminal.tabs.push(TerminalTab::new(
+        sid.clone(),
+        title,
+        wd,
+        proxy_url,
+        scrollback,
+    ));
     app.terminal.active_idx = app.terminal.tabs.len().saturating_sub(1);
 
-    let ui_proxy = app.ui.clone();
-    let sid_spawn = sid.clone();
-    let sid_err = sid.clone();
-    let host_spawn = Arc::clone(&host);
-    app.spawn(
-        async move { spawn_pty_session_on_host(host_spawn, sid_spawn, 120, 36, ui_proxy).await },
-        move |app, _act, res| match res {
-            Ok((spawned_sid, effective_proxy)) => {
-                let maybe_paste = if let Some(tab) = app.terminal.tab_by_id_mut(&spawned_sid) {
-                    tab.running = true;
-                    tab.exited = false;
-                    tab.proxy_url = effective_proxy.clone();
-                    push_line_bounded(
-                        &mut tab.model,
-                        TerminalLine::toned(
-                            Tone::Success,
-                            match effective_proxy {
-                                Some(ref p) => {
-                                    format!("Shell ready (HTTP_PROXY={p}). Type a command below.")
-                                }
-                                None => {
-                                    "Shell ready (direct network; proxy off). Type a command below."
-                                        .to_string()
-                                }
-                            },
-                        ),
-                    );
-                    tab.pending_paste.take()
-                } else {
-                    None
-                };
-                if let Some(cmd) = maybe_paste {
-                    paste_into_running_pty(app, &spawned_sid, cmd);
-                }
+    let sid_done = sid.clone();
+    let launching = Arc::clone(&host);
+    let host_done = Arc::downgrade(&host);
+    let start = async move {
+        let (cols, rows) = INITIAL_PTY_GRID;
+        let result =
+            spawn_pty_session_on_host(launching, sid_done.clone(), cols, rows, ui.clone()).await;
+        // Unlike App::spawn, run this completion even after a workspace switch: it owns cleanup.
+        ui.send(move |app, _| {
+            if let Some(host) = host_done.upgrade() {
+                spawned(app, &host, &sid_done, result);
             }
-            Err(err) => {
-                if let Some(tab) = app.terminal.tab_by_id_mut(&sid_err) {
-                    tab.running = false;
-                    tab.exited = true;
-                    push_line_bounded(
-                        &mut tab.model,
-                        TerminalLine::toned(Tone::Danger, format!("Failed to start shell: {err}")),
-                    );
-                }
-                app.toast(Tone::Danger, format!("Terminal failed to start: {err}"));
-            }
-        },
-    );
+        });
+    };
+    if app.headless() {
+        host.runtime().block_on(start);
+    } else {
+        host.runtime().spawn(start);
+    }
     sid
 }
 
-async fn spawn_pty_session_on_host(
-    host: Arc<Host>,
-    sid: String,
-    cols: u16,
-    rows: u16,
-    ui: Option<Proxy<App>>,
-) -> Result<(String, Option<String>), String> {
-    {
-        let sessions = host.pty_sessions.lock().await;
-        if sessions.contains_key(&sid) {
-            let proxy_url = host
-                .proxy
-                .lock()
-                .await
-                .as_ref()
-                .map(|p| format!("http://{}", p.addr));
-            return Ok((sid, proxy_url));
-        }
-        validate_session_capacity(sessions.len())?;
-    }
-
-    let proxy_url = host
-        .proxy
-        .lock()
-        .await
-        .as_ref()
-        .map(|p| format!("http://{}", p.addr));
-    let mut cfg = PtyConfig::for_workspace(host.folder.clone(), proxy_url.clone());
-    cfg.cols = cols.max(20);
-    cfg.rows = rows.max(6);
-
-    let (session, mut rx) = PtySession::spawn(&cfg, host.bus.clone()).map_err(|e| e.to_string())?;
-    let scrollback = Arc::new(StdMutex::new(Vec::<u8>::new()));
-    let entry = PtyEntry {
-        session,
-        scrollback: Arc::clone(&scrollback),
-    };
-
-    {
-        let mut sessions = host.pty_sessions.lock().await;
-        validate_session_capacity(sessions.len())?;
-        sessions.insert(sid.clone(), entry);
-    }
-
-    // Spawn the streaming reader loop detached on the tokio runtime so it never blocks
-    // inline/headless command completion.
-    let sid_reader = sid.clone();
-    let host_reader = Arc::clone(&host);
-    host.runtime().spawn(async move {
-        let mut decoder = Utf8Stream::default();
-        while let Some(chunk) = rx.recv().await {
-            {
-                let mut buf = scrollback
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                append_bounded_scrollback(&mut buf, &chunk);
-            }
-            let decoded = decoder.decode(&chunk);
-            let (fg_proc, shell_fg) = if let Ok(guard) = host_reader.pty_sessions.try_lock() {
-                guard
-                    .get(&sid_reader)
-                    .map(|e| {
-                        (
-                            e.session.foreground_process(),
-                            e.session.shell_in_foreground(),
-                        )
-                    })
-                    .unwrap_or((None, None))
-            } else {
-                (None, None)
-            };
-
-            if let Some(ref ui_proxy) = ui {
-                let sid_ui = sid_reader.clone();
-                ui_proxy.send(move |app: &mut App, _act| {
-                    if let Some(tab) = app.terminal.tab_by_id_mut(&sid_ui) {
-                        tab.foreground_process = fg_proc;
-                        if shell_fg.is_some() {
-                            tab.shell_in_foreground = shell_fg;
-                        }
-                        if !decoded.is_empty() {
-                            let lines = tab.buffer.push_str(&decoded);
-                            for line in lines {
-                                push_line_bounded(&mut tab.model, TerminalLine::output(line));
-                            }
-                        }
-                    }
-                });
-            }
-        }
-        // Shell exited: flush any remaining partial line and update tab status.
-        if let Some(ref ui_proxy) = ui {
-            let sid_ui = sid_reader.clone();
-            ui_proxy.send(move |app: &mut App, _act| {
-                if let Some(tab) = app.terminal.tab_by_id_mut(&sid_ui) {
-                    let tail = tab.buffer.current_line().to_string();
-                    if !tail.is_empty() {
-                        push_line_bounded(&mut tab.model, TerminalLine::output(tail));
-                    }
-                    tab.buffer.clear();
-                    tab.running = false;
-                    tab.exited = true;
-                    tab.foreground_process = None;
-                    tab.shell_in_foreground = Some(false);
-                    push_line_bounded(
-                        &mut tab.model,
-                        TerminalLine::toned(Tone::Neutral, "[shell exited]"),
-                    );
-                }
+/// The shell of session `sid` opened on `host`, or could not. When its tab is gone (closed while
+/// it started, or the workspace changed), the session is ended rather than left running.
+fn spawned(app: &mut App, host: &Arc<Host>, sid: &str, res: Result<Started, String>) {
+    let Some(tab) = app.terminal.tab_by_id_mut(sid) else {
+        if res.is_ok() {
+            let sessions = Arc::clone(&host.pty_sessions);
+            let sid = sid.to_string();
+            host.runtime().spawn(async move {
+                sessions.lock().await.remove(&sid);
             });
         }
-    });
-
-    Ok((sid, proxy_url))
-}
-
-fn paste_into_running_pty(app: &mut App, sid: &str, safe_cmd: String) {
-    let Some(host) = app.host.clone() else {
         return;
     };
-    let sid_owned = sid.to_string();
-    let cmd_for_pty = safe_cmd.clone();
-    app.spawn(
-        async move {
-            validate_write_size(cmd_for_pty.len())?;
-            let guard = host.pty_sessions.lock().await;
-            let entry = guard
-                .get(&sid_owned)
-                .ok_or_else(|| format!("PTY session '{sid_owned}' is not running."))?;
-            entry
-                .session
-                .paste_command_for_review(&cmd_for_pty)
-                .map_err(|e| e.to_string())
-        },
-        move |app, _act, res| match res {
-            Ok(()) => {
-                app.toast(Tone::Neutral, "Pasted command into Terminal for review.");
+    match res {
+        Ok(started) => {
+            tab.proxy_url = started.proxy_url;
+            // A shell that ended at once has already said so.
+            if tab.life == Life::Starting {
+                tab.pty = Some(started.pty);
+                tab.life = Life::Running;
             }
-            Err(err) => {
-                app.toast(Tone::Danger, format!("Paste failed: {err}"));
-            }
-        },
-    );
-}
-
-fn submit_command(app: &mut App, cmd: String) {
-    let trimmed = cmd.trim().to_string();
-    if trimmed.is_empty() {
-        return;
-    }
-    let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
-        return;
-    };
-    let Some(sid) = app.terminal.active_tab().map(|t| t.id.clone()) else {
-        app.toast(Tone::Warning, "No active shell session.");
-        return;
-    };
-
-    // Handle local clear shortcut cleanly while still letting `clear` work locally.
-    if trimmed == "clear" {
-        if let Some(tab) = app.terminal.tab_by_id_mut(&sid) {
-            tab.model.clear();
-            tab.buffer.clear();
         }
-        write_bytes_to_pty(app, &sid, b"clear\n".to_vec());
-        return;
-    }
-
-    let decision = approval_gate::gate_command(&host.store, &trimmed, "operator");
-    match decision {
-        PolicyDecision::Deny { reason } => {
-            let msg = format!("Blocked by policy: {reason}");
-            app.terminal.blocked_banner = Some(msg.clone());
-            app.terminal.pending_approval = None;
-            if let Some(tab) = app.terminal.tab_by_id_mut(&sid) {
-                push_line_bounded(
-                    &mut tab.model,
-                    TerminalLine::toned(Tone::Danger, format!("[blocked] {reason}")),
-                );
-            }
-            app.toast(Tone::Danger, msg);
-        }
-        PolicyDecision::RequireApproval { reason } => {
-            app.terminal.blocked_banner = None;
-            if let Some(tab) = app.terminal.tab_by_id_mut(&sid) {
-                push_line_bounded(
-                    &mut tab.model,
-                    TerminalLine::toned(Tone::Warning, format!("[approval required] {reason}")),
-                );
-            }
-            app.terminal.pending_approval = Some(PendingCommand {
-                session_id: sid,
-                command: trimmed,
-                reason,
-                execute: true,
-            });
-        }
-        PolicyDecision::Allow => {
-            app.terminal.blocked_banner = None;
-            app.terminal.pending_approval = None;
-            let mut payload = trimmed.into_bytes();
-            payload.push(b'\n');
-            write_bytes_to_pty(app, &sid, payload);
+        Err(err) => {
+            tab.life = Life::Failed(err.clone());
+            let title = tab.title.clone();
+            app.toast(Tone::Danger, format!("{title} did not start: {err}"));
         }
     }
 }
 
-fn approve_pending_command(app: &mut App) {
-    let Some(pending) = app.terminal.pending_approval.take() else {
-        return;
-    };
-    if let Some(host) = &app.host {
-        approval_gate::audit(
-            &host.store,
-            pending.command.clone(),
-            Some(&PolicyDecision::Allow),
-            "operator_approved",
-        );
+fn stricter(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision {
+    match (&a, &b) {
+        (PolicyDecision::Deny { .. }, _) => a,
+        (_, PolicyDecision::Deny { .. }) => b,
+        (PolicyDecision::RequireApproval { .. }, _) => a,
+        (_, PolicyDecision::RequireApproval { .. }) => b,
+        _ => a,
     }
-    if pending.execute {
-        let mut payload = pending.command.into_bytes();
-        payload.push(b'\n');
-        write_bytes_to_pty(app, &pending.session_id, payload);
+}
+
+/// The decision on the command line `cmd`: the scope's passive-only lock (as agents' commands
+/// get it) and the saved rules with the built-in policy (`approval_gate::decide_command`), the
+/// stricter of the two, so the lock is never loosened by a saved allow rule. The decision lands
+/// in the command audit.
+fn decide_command(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    cmd: &str,
+    actor: &str,
+) -> PolicyDecision {
+    let gate = approval_gate::decide_command(store, cmd);
+    let decision = if scope.passive_only_lock() {
+        stricter(evaluate_shell_command_with_policy(cmd, scope), gate)
     } else {
-        if let Some(tab) = app.terminal.tab_by_id_mut(&pending.session_id) {
-            tab.model.set_input(pending.command.clone());
-        }
-        paste_into_running_pty(app, &pending.session_id, pending.command);
-    }
-}
-
-fn write_bytes_to_pty(app: &mut App, sid: &str, bytes: Vec<u8>) {
-    if let Err(err) = validate_write_size(bytes.len()) {
-        app.toast(Tone::Danger, err);
-        return;
-    }
-    let Some(host) = app.host.clone() else {
-        return;
+        gate
     };
-    let sid_owned = sid.to_string();
-    app.spawn(
-        async move {
-            let guard = host.pty_sessions.lock().await;
-            let entry = guard
-                .get(&sid_owned)
-                .ok_or_else(|| format!("Shell '{sid_owned}' is not running."))?;
-            entry
-                .session
-                .write_input(&bytes)
-                .map_err(|e| e.to_string())?;
-            Ok::<(Option<String>, Option<bool>), String>((
-                entry.session.foreground_process(),
-                entry.session.shell_in_foreground(),
-            ))
-        },
-        move |app, _act, res| match res {
-            Ok((fg, shell_fg)) => {
-                if let Some(tab) = app.terminal.active_tab_mut() {
-                    tab.foreground_process = fg;
-                    if shell_fg.is_some() {
-                        tab.shell_in_foreground = shell_fg;
-                    }
-                }
-            }
-            Err(err) => {
-                app.toast(Tone::Danger, format!("Terminal write failed: {err}"));
-            }
-        },
-    );
+    approval_gate::audit(store, cmd.to_string(), Some(&decision), actor);
+    decision
 }
 
 fn close_tab(app: &mut App, idx: usize) {
@@ -789,394 +660,360 @@ fn close_tab(app: &mut App, idx: usize) {
     }
 }
 
+/// Clears the active session's scrollback. At the prompt it also takes back any screen mode a
+/// program left on and asks the shell to clear its screen (Ctrl+L), so its prompt is drawn again
+/// at the top.
 fn clear_active_tab(app: &mut App) {
-    if let Some(tab) = app.terminal.active_tab_mut() {
-        tab.model.clear();
-        tab.buffer.clear();
-        let sid = tab.id.clone();
-        if let Some(host) = app.host.clone() {
-            app.spawn(
-                async move {
-                    let guard = host.pty_sessions.lock().await;
-                    if let Some(entry) = guard.get(&sid) {
-                        let mut buf = entry
-                            .scrollback
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        buf.clear();
-                    }
-                },
-                |_, _, ()| {},
-            );
-        }
-    }
-}
-
-fn send_raw_stdin(app: &mut App) {
     let Some(tab) = app.terminal.active_tab_mut() else {
         return;
     };
-    if tab.raw_input.is_empty() {
+    let at_prompt = tab.life == Life::Running && !raw_mode(tab);
+    if at_prompt {
+        tab.screen.end_program_modes();
+    }
+    tab.screen.clear_history();
+    let sid = tab.id.clone();
+    if at_prompt {
+        write_bytes_to_pty(app, &sid, vec![0x0c], Input::Keys);
+    }
+}
+
+/// Ends the session at `idx` and starts a fresh shell in its place, as its sub-tab.
+fn restart_tab(app: &mut App, idx: usize) {
+    if idx >= app.terminal.tabs.len() {
         return;
     }
-    let raw = std::mem::take(&mut tab.raw_input);
-    let sid = tab.id.clone();
-    write_bytes_to_pty(app, &sid, raw.into_bytes());
+    close_tab(app, idx);
+    spawn_new_shell(app);
+    let last = app.terminal.tabs.len().saturating_sub(1);
+    if idx < last {
+        let tab = app.terminal.tabs.remove(last);
+        app.terminal.tabs.insert(idx, tab);
+    }
+    app.terminal.active_idx = idx.min(last);
+}
+
+/// Whether a program holds the terminal, so keys go to it raw: only when the OS says the shell
+/// is not in the foreground. What a program printed (the alternate screen, mouse modes) never
+/// decides it, and neither does not knowing.
+fn raw_mode(tab: &TerminalTab) -> bool {
+    tab.life == Life::Running && tab.shell_in_foreground == Some(false)
 }
 
 // ---- View --------------------------------------------------------------------------------
 
+// ---- View --------------------------------------------------------------------------------
+
+/// The header's sub-tabs (`panes::subtabs`): one per shell session, when there is more than
+/// one.
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    let tabs = &app.terminal.tabs;
+    if tabs.len() < 2 {
+        return Vec::new();
+    }
+    tabs.iter()
+        .enumerate()
+        .map(|(i, tab)| super::SubTab {
+            key: format!("terminal-session:{i}"),
+            label: match tab.life {
+                Life::Exited | Life::Failed(_) => format!("{} (exited)", tab.title),
+                Life::Starting | Life::Running => tab.title.clone(),
+            },
+            count: None,
+            active: i == app.terminal.active_idx,
+        })
+        .collect()
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    if index < app.terminal.tabs.len() {
+        app.terminal.active_idx = index;
+    }
+}
+
+/// The island header's actions (`panes::header_actions`): the previous and next prompt, New
+/// session, Clear and Close.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.terminal;
+    let can_add = st.tabs.len() < MAX_PTY_SESSIONS && app.host.is_some();
+    let active = st.active_tab();
+    let has_tab = active.is_some();
+    // At the prompt Clear works whatever a program left on the screen; while a program holds
+    // a full screen there is no scrollback to clear.
+    let can_clear = active.is_some_and(|t| !(raw_mode(t) && t.screen.alternate()));
+    let jumps = active.is_some_and(|t| !t.screen.alternate() && t.screen.blocks().list().len() > 1);
+    let active_idx = st.active_idx;
+    vec![
+        ui::chrome_button(
+            "terminal-prompt-previous",
+            "Previous prompt",
+            Builtin::ArrowUp,
+        )
+        .disabled(!jumps)
+        .on_press(|app: &mut App, act: &mut Act| actions::jump_prompt(app, act, false))
+        .build(cx)
+        .tooltip("Previous prompt (Cmd+Up)"),
+        ui::chrome_button("terminal-prompt-next", "Next prompt", Builtin::ArrowDown)
+            .disabled(!jumps)
+            .on_press(|app: &mut App, act: &mut Act| actions::jump_prompt(app, act, true))
+            .build(cx)
+            .tooltip("Next prompt (Cmd+Down)"),
+        ui::chrome_button("terminal-new-shell", "New session", Builtin::Plus)
+            .disabled(!can_add)
+            .on_press(|app: &mut App, _| {
+                spawn_new_shell(app);
+            })
+            .build(cx)
+            .tooltip("New session"),
+        ui::chrome_button("terminal-clear", "Clear", Builtin::CircleMinus)
+            .disabled(!can_clear)
+            .on_press(|app: &mut App, _| clear_active_tab(app))
+            .build(cx)
+            .tooltip("Clear the screen and its scrollback"),
+        ui::chrome_button("terminal-close-tab", "Close session", Builtin::Close)
+            .disabled(!has_tab)
+            .on_press(move |app: &mut App, _| close_tab(app, active_idx))
+            .build(cx)
+            .tooltip("Close this session"),
+    ]
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
-    let (body_w, body_h) =
-        crate::shell::pane_body_size(app, cx, Pane::Terminal).unwrap_or((900.0, 520.0));
-    let size = Size::of(body_w);
-
-    // Top session toolbar
-    let tb = build_toolbar(app, cx, body_w, size);
-
-    let Some(tab) = app.terminal.active_tab() else {
-        return col()
-            .key("terminal-root")
-            .w_full()
-            .h_full()
-            .child(tb)
-            .child(ui::divider(t))
-            .child(ui::empty_state(
-                cx,
-                "terminal-empty",
-                "No active shell",
-                Some("Start a workspace-scoped native PTY shell with proxy routing and command safety checks."),
-                Some(
-                    ui::button(cx, "terminal-empty-new", "New Shell", Kind::Primary)
-                        .icon(Builtin::Plus)
-                        .on_press(|app, _| {
-                            spawn_new_shell(app, None);
-                        })
-                        .build(cx),
-                ),
-            ));
-    };
-
-    // Session status bar (foreground process, proxy env status, cwd)
-    let fg_tag = if tab.exited {
-        ui::tag(cx, "Exited", Tone::Danger)
-    } else if let Some(ref proc_name) = tab.foreground_process {
-        ui::tag(cx, format!("fg: {proc_name}"), Tone::Warning)
-    } else if tab.running && tab.shell_in_foreground == Some(false) {
-        ui::tag(cx, "Job running", Tone::Warning)
-    } else if tab.running {
-        ui::tag(cx, "Shell idle", Tone::Success)
-    } else {
-        ui::tag(cx, "Starting…", Tone::Accent)
-    };
-
-    let proxy_tag = match (&tab.proxy_url, &app.proxy_addr) {
-        (Some(p), _) => ui::tag(cx, format!("Proxy {p}"), Tone::Success),
-        (None, Some(addr)) => ui::tag(cx, format!("New shells route via {addr}"), Tone::Accent),
-        (None, None) => ui::tag(cx, "Direct (proxy off)", Tone::Neutral),
-    };
-
-    let cwd_text = tab.working_dir.clone();
-    let status_bar = row()
-        .key("terminal-status-bar")
-        .shrink(0.0)
-        .w_full()
-        .h(tk.control_h)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(fg_tag)
-        .child(proxy_tag)
-        .child(
-            role::caption(t, cwd_text.clone())
-                .tooltip(cwd_text)
-                .min_w(0.0)
-                .grow(1.0),
-        )
-        .children((!tab.buffer.current_line().is_empty()).then(|| {
-            let prompt_preview = tab.buffer.current_line().to_string();
-            role::data_muted(t, prompt_preview.clone())
-                .tooltip(prompt_preview)
-                .min_w(0.0)
-                .max_w(220.0)
-        }));
-
-    // Optional policy banners
-    let mut banners = col()
-        .key("terminal-banners")
-        .shrink(0.0)
-        .w_full()
-        .gap(space::SM);
-    let mut banner_h = 0.0_f32;
-
-    if let Some(ref msg) = app.terminal.blocked_banner {
-        banner_h += 56.0;
-        banners = banners.child(
-            row()
-                .pad_xy(tk.inset, space::XS)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    Banner::callout("terminal-blocked-banner", Tone::Danger, msg.clone())
-                        .title("Command blocked by policy")
-                        .build(cx)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    ui::button(cx, "terminal-blocked-dismiss", "Dismiss", Kind::Ghost)
-                        .on_press(|app, _| app.terminal.blocked_banner = None)
-                        .build(cx),
-                ),
-        );
-    }
-
-    if let Some(ref pending) = app.terminal.pending_approval {
-        banner_h += 64.0;
-        let desc = format!("{} — `{}`", pending.reason, pending.command);
-        let approve_label = if pending.execute {
-            "Approve & Run"
-        } else {
-            "Approve & Paste"
-        };
-        banners = banners.child(
-            row()
-                .pad_xy(tk.inset, space::XS)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    Banner::callout("terminal-approval-banner", Tone::Warning, desc)
-                        .title("Approval required")
-                        .build(cx)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    ui::button(cx, "terminal-approval-cancel", "Cancel", Kind::Ghost)
-                        .on_press(|app, _| app.terminal.pending_approval = None)
-                        .build(cx),
-                )
-                .child(
-                    ui::button(
-                        cx,
-                        "terminal-approval-confirm",
-                        approve_label,
-                        Kind::Primary,
-                    )
-                    .on_press(|app, _| approve_pending_command(app))
-                    .build(cx),
-                ),
-        );
-    }
-
-    // Estimate available height for the Terminal transcript so nothing clips at 900x600.
-    // Overhead: toolbar (48) + status (32) + raw bar (48) + terminal chrome header+prompt (70) + padding (32) + banners.
-    let terminal_h = (body_h - 236.0 - banner_h).max(160.0);
-    let console = Terminal::new(
-        "terminal-console",
-        tab.title.clone(),
-        &tab.model,
-        active_model_mut,
-    )
-    .prompt(format!("{} $", tab.title))
-    .placeholder("Type command and press Enter (policy-checked)…")
-    .height(terminal_h)
-    .on_command(|app, _act, cmd| {
-        submit_command(app, cmd);
-    })
-    .build(cx);
-
-    // Raw stdin bar for direct keystrokes / interactive prompts
-    let active_sid_ctrlc = tab.id.clone();
-    let active_sid_eof = tab.id.clone();
-    let raw_disabled = !tab.running;
-    let raw_bar = row()
-        .key("terminal-raw-bar")
-        .shrink(0.0)
-        .w_full()
-        .h(tk.control_h + 2.0 * space::SM)
-        .pad_xy(tk.inset, 0.0)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::field(
-                cx,
-                "terminal-raw-input",
-                "Raw stdin",
-                tab.raw_input.as_str(),
-            )
-            .placeholder("Send raw stdin (e.g. y, password, or input without newline)…")
-            .on_change(|app, _, val| {
-                if let Some(tab) = app.terminal.active_tab_mut() {
-                    tab.raw_input = val;
-                }
-            })
-            .on_submit(|app, _| send_raw_stdin(app))
-            .build(cx)
-            .grow(1.0)
-            .min_w(0.0),
-        )
-        .child(
-            ui::button(cx, "terminal-raw-send", "Send Raw", Kind::Quiet)
-                .disabled(raw_disabled || tab.raw_input.is_empty())
-                .on_press(|app, _| send_raw_stdin(app))
-                .build(cx),
-        )
-        .children((size != Size::Compact).then(|| {
-            ui::button(cx, "terminal-raw-ctrlc", "Ctrl+C", Kind::Quiet)
-                .disabled(raw_disabled)
-                .on_press(move |app, _| write_bytes_to_pty(app, &active_sid_ctrlc, vec![0x03]))
-                .build(cx)
-        }))
-        .children((size != Size::Compact).then(|| {
-            ui::button(cx, "terminal-raw-eof", "EOF", Kind::Ghost)
-                .disabled(raw_disabled)
-                .on_press(move |app, _| write_bytes_to_pty(app, &active_sid_eof, vec![0x04]))
-                .build(cx)
-        }));
-
-    col()
+    let root = col()
         .key("terminal-root")
         .w_full()
         .h_full()
-        .child(tb)
-        .child(ui::divider(t))
-        .child(status_bar)
-        .child(ui::divider(t))
-        .child(banners)
-        .child(
-            col()
-                .key("terminal-body")
-                .grow(1.0)
-                .h(0.0)
+        .fill(ui::color::well(t));
+    let Some(tab) = app.terminal.active_tab() else {
+        let action = app.host.is_some().then(|| {
+            ui::button(cx, "terminal-empty-new", "New session", Kind::Primary)
+                .icon(Builtin::Plus)
+                .on_press(|app, _| {
+                    spawn_new_shell(app);
+                })
+                .build(cx)
+        });
+        return root.child(ui::empty_state(
+            cx,
+            "terminal-empty",
+            "No shell running",
+            Some(if app.host.is_some() {
+                "A session opens in the workspace folder with the proxy set."
+            } else {
+                "Open a workspace to start a shell in its folder."
+            }),
+            action,
+        ));
+    };
+
+    let mut root = root;
+    if let Some((check, words)) = tab.check_status() {
+        root = root.child(check_strip(cx, check, words));
+    }
+    if let Some(msg) = &app.terminal.blocked_banner {
+        root = root.child(notice(
+            cx,
+            "terminal-blocked-banner",
+            Tone::Danger,
+            "Command blocked by policy",
+            msg,
+            vec![
+                ui::button(cx, "terminal-blocked-dismiss", "Dismiss", Kind::Ghost)
+                    .on_press(|app, _| app.terminal.blocked_banner = None)
+                    .build(cx),
+            ],
+        ));
+    }
+    if let Some(pending) = app
+        .terminal
+        .pending_approval
+        .as_ref()
+        .filter(|p| p.session_id == tab.id)
+    {
+        let (no, yes) = (pending.answer.clone(), pending.answer.clone());
+        // The whole command, as the shell will get it, wrapped and selectable.
+        let tk = Tokens::of(cx.theme());
+        let command =
+            weft::rich([weft::span(pending.command.clone()).color(cx.theme().colors.text_body)])
+                .family(weft::Family::Mono)
+                .font_size(tk.text.label.size)
+                .key("terminal-approval-command")
                 .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .child(console),
-        )
-        .child(ui::divider(t))
-        .child(raw_bar)
+                .shrink(0.0)
+                .selectable();
+        root = root.child(notice(
+            cx,
+            "terminal-approval-banner",
+            Tone::Warning,
+            "This command needs your approval",
+            &pending.reason,
+            vec![
+                ui::button(cx, "terminal-approval-cancel", "Do not run", Kind::Ghost)
+                    .on_press(move |app, _| {
+                        let _ = no.send(false);
+                        app.terminal.pending_approval = None;
+                    })
+                    .build(cx),
+                ui::button(cx, "terminal-approval-confirm", "Run it", Kind::Primary)
+                    .on_press(move |app, _| {
+                        let _ = yes.send(true);
+                        app.terminal.pending_approval = None;
+                    })
+                    .build(cx),
+            ],
+        ));
+        root = root.child(
+            row()
+                .w_full()
+                .shrink(0.0)
+                .pad_xy(tk.inset, 0.0)
+                .child(command),
+        );
+    }
+    let idx = app.terminal.active_idx;
+    let delta = app.shell.appearance.terminal_text;
+    match &tab.life {
+        Life::Starting => root.child(ui::loading_state(
+            cx,
+            "terminal-starting",
+            &format!("Starting {}…", tab.title),
+        )),
+        Life::Failed(err) => root.child(ui::error_state(
+            cx,
+            "terminal-error",
+            &format!("{} did not start: {err}", tab.title),
+            move |app, _| restart_tab(app, idx),
+        )),
+        Life::Running => root.child(view::build_console(cx, app, tab, delta)),
+        Life::Exited => root
+            .on_key_with(|app, act, ev: &weft::KeyEvent| {
+                let copy = ev.mods.cmd
+                    && ev.mods.shift
+                    && !ev.mods.ctrl
+                    && !ev.mods.alt
+                    && ev.key.eq_ignore_ascii_case("c");
+                if copy {
+                    actions::copy_active_output(app, act);
+                }
+                copy
+            })
+            .child(view::build_console(cx, app, tab, delta))
+            .child(exited_strip(cx, tab, idx)),
+    }
 }
 
-fn build_toolbar(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+/// The line under the island header that says whether what is typed here is checked: said
+/// plainly, in the warning colour when it is not.
+fn check_strip(cx: &Cx, check: Check, words: String) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let mut tb = ui::toolbar("terminal-toolbar", width);
-
-    // Session tabs
-    let tab_count = app.terminal.tabs.len();
-    for (idx, tab) in app.terminal.tabs.iter().enumerate() {
-        let active = idx == app.terminal.active_idx;
-        let label = tab.title.clone();
-        let w = ui::text_w(tk.text.label.size, &label) + 24.0;
-        let tab_btn = ui::button(
-            cx,
-            &format!("terminal-tab-{}", tab.id),
-            &label,
-            if active { Kind::Primary } else { Kind::Ghost },
-        )
-        .on_press(move |app, _| {
-            app.terminal.active_idx = idx;
-        })
-        .build(cx);
-
-        let mut item = Item::new(tab_btn, w.max(68.0));
-        if !active {
-            item = item.fold(
-                1,
-                MenuOption::new(label)
-                    .checked(active)
-                    .on_press(move |app: &mut App, _| {
-                        app.terminal.active_idx = idx;
-                    }),
-            );
-        }
-        tb = tb.start(item);
-    }
-
-    // + New Shell
-    let can_add = tab_count < MAX_PTY_SESSIONS && app.host.is_some();
-    let new_label = if size == Size::Compact {
-        "New"
-    } else {
-        "New Shell"
+    let (icon, color) = match check {
+        Check::Checked => (Builtin::Shield, t.colors.text_muted),
+        Check::Neutral => (Builtin::Info, t.colors.text_muted),
+        Check::Unchecked => (Builtin::Warning, t.colors.warning),
     };
-    let new_btn = ui::button(cx, "terminal-new-shell", new_label, Kind::Quiet)
-        .icon(Builtin::Plus)
-        .disabled(!can_add)
-        .on_press(|app, _| {
-            spawn_new_shell(app, None);
-        })
-        .build(cx);
-    let new_w = ui::text_w(tk.text.label.size, new_label) + 44.0;
-    tb = tb.start(Item::new(new_btn, new_w));
+    row()
+        .key("terminal-checking")
+        .role(Role::Status)
+        .label(words.clone())
+        .tooltip(CHECK_LIMITS)
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::XS)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(weft::icon(icon).size(tk.icon).color(color).el())
+        .child(role::caption(t, words).color(color).min_w(0.0))
+}
 
-    // Active tab controls on the right
-    if let Some(tab) = app.terminal.active_tab() {
-        let active_idx = app.terminal.active_idx;
-        let sid_ctrlc = tab.id.clone();
-        let running = tab.running;
-        let copy_payload = tab.transcript_text();
+/// A policy notice over the console: a tinted strip of the tone, as wide as the pane, with its
+/// actions at the end and a hairline under it. Not a box.
+fn notice(
+    cx: &Cx,
+    key: &str,
+    tone: Tone,
+    title: &str,
+    text: &str,
+    actions: Vec<El<App>>,
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let (icon, color) = match tone {
+        Tone::Danger => (Builtin::CircleX, t.colors.danger),
+        _ => (Builtin::Warning, t.colors.warning),
+    };
+    col()
+        .key(key.to_string())
+        .role(Role::Alert)
+        .label(format!("{title}. {text}"))
+        .w_full()
+        .shrink(0.0)
+        .child(
+            row()
+                .w_full()
+                .pad_xy(tk.inset, space::SM)
+                .gap(tk.gap)
+                .align(Align::Center)
+                .fill(color.with_alpha(0.1))
+                .radius(0.0)
+                .child(weft::icon(icon).size(tk.icon).color(color).el())
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(role::body_strong(t, title))
+                        .child(role::caption(t, text)),
+                )
+                .children(actions),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(1.0)
+                .fill(ui::color::hairline(t))
+                .radius(0.0),
+        )
+}
 
-        let ctrlc_btn = ui::button(cx, "terminal-ctrlc", "Ctrl+C", Kind::Quiet)
-            .disabled(!running)
-            .on_press({
-                let sid = sid_ctrlc.clone();
-                move |app, _| write_bytes_to_pty(app, &sid, vec![0x03])
-            })
-            .build(cx);
-        tb = tb.end(
-            Item::new(ctrlc_btn, ui::text_w(tk.text.label.size, "Ctrl+C") + 28.0).fold(
-                3,
-                MenuOption::new("Send Ctrl+C (SIGINT)").on_press(move |app: &mut App, _| {
-                    write_bytes_to_pty(app, &sid_ctrlc, vec![0x03]);
-                }),
-            ),
-        );
-
-        let clear_btn = ui::button(cx, "terminal-clear", "Clear", Kind::Ghost)
-            .on_press(|app, _| clear_active_tab(app))
-            .build(cx);
-        tb = tb.end(
-            Item::new(clear_btn, ui::text_w(tk.text.label.size, "Clear") + 24.0).fold(
-                2,
-                MenuOption::new("Clear transcript")
-                    .on_press(|app: &mut App, _| clear_active_tab(app)),
-            ),
-        );
-
-        let copy_btn = ui::button(cx, "terminal-copy", "Copy Output", Kind::Ghost)
-            .disabled(copy_payload.is_empty())
-            .on_press({
-                let text = copy_payload.clone();
-                move |app, act| {
-                    act.copy(text.clone());
-                    app.toast(Tone::Neutral, "Copied terminal output.");
-                }
-            })
-            .build(cx);
-        tb = tb.end(
-            Item::new(
-                copy_btn,
-                ui::text_w(tk.text.label.size, "Copy Output") + 24.0,
+/// Under the last screen of a shell that ended: what happened, with Restart right after the
+/// words (the far end of the strip is where toasts stack).
+fn exited_strip(cx: &Cx, tab: &TerminalTab, idx: usize) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    row()
+        .key("terminal-exited")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::SM)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            role::body(
+                t,
+                format!("{} exited. Its last screen stays above.", tab.title),
             )
-            .fold(
-                1,
-                MenuOption::new("Copy output").on_press(move |app: &mut App, act| {
-                    act.copy(copy_payload.clone());
-                    app.toast(Tone::Neutral, "Copied terminal output.");
-                }),
-            ),
-        );
+            .min_w(0.0),
+        )
+        .child(
+            ui::button(
+                cx,
+                input::RESTART_KEY,
+                "Restart in the same folder",
+                Kind::Quiet,
+            )
+            .icon(Builtin::RotateCcw)
+            .on_press(move |app, _| restart_tab(app, idx))
+            .build(cx),
+        )
+}
 
-        let close_btn = ui::icon_button(cx, "terminal-close-tab", "Close Shell", Builtin::Close)
-            .on_press(move |app, _| close_tab(app, active_idx))
-            .build(cx);
-        tb = tb.end(Item::new(close_btn, tk.control_h));
-    }
-
-    tb.build(app, cx)
+/// The active session's scrollback and screen as text, built when called, for find. Line `i`
+/// of it is the row `i` after the first one the terminal still holds (`reveal_row`).
+pub(crate) fn find_output(app: &App) -> Option<impl Fn() -> String + '_> {
+    let tab = app.terminal.active_tab()?;
+    Some(move || tab.screen.text())
 }
 
 // ---- Unit tests --------------------------------------------------------------------------
@@ -1184,43 +1021,547 @@ fn build_toolbar(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn the_strip_claims_a_check_only_for_the_engines_checked_phase() {
+        use super::{Check, check_of};
+        use penta_pty::{Checking, Unchecked};
+        let looks = |p: Checking| check_of(&p);
+        assert_eq!(looks(Checking::Checked).0, Check::Checked);
+        assert!(
+            looks(Checking::Checked)
+                .1
+                .starts_with("Lines you type are checked against the policy")
+        );
+        assert_eq!(looks(Checking::Starting).0, Check::Neutral);
+        assert_eq!(looks(Checking::Running { program: None }).0, Check::Neutral);
+        let (look, words) = looks(Checking::Running {
+            program: Some("make".into()),
+        });
+        assert_eq!((look, words.as_str()), (Check::Neutral, "Running make"));
+        for u in [
+            Unchecked::NoHook,
+            Unchecked::HookBypassed,
+            Unchecked::HookChanged,
+            Unchecked::SourcedCode,
+            Unchecked::NestedShell("bash".into()),
+            Unchecked::Remote("ssh".into()),
+            Unchecked::Repl("python".into()),
+            Unchecked::FullScreen("less".into()),
+        ] {
+            let (look, words) = looks(Checking::Unchecked(u));
+            assert_eq!(look, Check::Unchecked);
+            assert!(words.starts_with("Unchecked: "), "{words}");
+        }
+    }
+
+    use super::paint::{ansi_palette, xterm_256};
+    use super::screen::{Ink, SCROLLBACK_ROWS, Style, line_text};
     use super::*;
     use penta_core::{ApprovalRuleRecord, EventBus, WorkspaceStore};
+    use penta_pty::{PtyConfig, PtySession};
+    use weft::{Color, ColorExt};
 
-    #[test]
-    fn ansi_line_buffer_strips_csi_osc_and_handles_chunk_boundaries() {
-        let mut buf = AnsiLineBuffer::new();
-        // Split a CSI color sequence and an OSC title across two chunks.
-        let l1 = buf.push_str("\x1b[32mhello ");
-        assert!(l1.is_empty());
-        assert_eq!(buf.current_line(), "hello ");
+    fn running_tab(cols: u16, rows: u16) -> TerminalTab {
+        let mut tab = TerminalTab::new(
+            "s1".into(),
+            "Shell 1".into(),
+            "/tmp".into(),
+            None,
+            SCROLLBACK_ROWS,
+        );
+        tab.life = Life::Running;
+        tab.request_resize((cols, rows));
+        tab
+    }
 
-        let l2 = buf.push_str("\x1b[1;34mworld\x1b[0m\r\n\x1b]0;Window");
-        assert_eq!(l2, vec!["hello world"]);
-
-        let l3 = buf.push_str(" Title\x07line two\n");
-        assert_eq!(l3, vec!["line two"]);
-
-        // Carriage return overwrites current line (progress bar behavior).
-        let l4 = buf.push_str("10%\r50%\r100%\n");
-        assert_eq!(l4, vec!["100%"]);
-
-        // Backspace erases last char.
-        let l5 = buf.push_str("abc\x08d\n");
-        assert_eq!(l5, vec!["abd"]);
+    fn row_text(tab: &TerminalTab, r: u16) -> String {
+        line_text(&tab.screen.line(r, None))
     }
 
     #[test]
-    fn bounded_scrollback_and_capacity_enforce_hard_caps() {
-        let mut scroll = Vec::new();
-        let big = vec![b'a'; MAX_PTY_SCROLLBACK_BYTES + 4096];
-        append_bounded_scrollback(&mut scroll, &big);
-        assert_eq!(scroll.len(), MAX_PTY_SCROLLBACK_BYTES);
+    fn a_redrawn_progress_line_ends_as_one_line() {
+        let mut tab = running_tab(40, 6);
+        tab.feed(b"10%\r50%\r100%\r\ndone\r\n");
+        assert_eq!(row_text(&tab, 0), "100%");
+        assert_eq!(row_text(&tab, 1), "done");
+        assert_eq!(tab.screen.text(), "100%\ndone\n");
+        // A bar that erases the rest of its line and an escape split across reads.
+        tab.feed(b"[####      ]\r[######");
+        tab.feed(b"\x1b[");
+        tab.feed(b"K]\r\n");
+        assert_eq!(row_text(&tab, 2), "[######]");
+    }
 
-        append_bounded_scrollback(&mut scroll, b"TAIL");
-        assert_eq!(scroll.len(), MAX_PTY_SCROLLBACK_BYTES);
-        assert!(scroll.ends_with(b"TAIL"));
+    #[test]
+    fn cursor_addressing_places_text_and_erase_clears_the_screen() {
+        let mut tab = running_tab(40, 8);
+        tab.feed(b"old prompt $ ");
+        tab.feed(b"\x1b[2J\x1b[5;10Hhi");
+        assert_eq!(row_text(&tab, 0), "");
+        assert_eq!(row_text(&tab, 4), "         hi");
+        assert_eq!(tab.screen.cursor(), Some((4, 11)));
+        // A scroll region (top 2 rows fixed) scrolls only inside it.
+        let mut tab = running_tab(20, 6);
+        tab.feed(b"\x1b[2J\x1b[Htitle\x1b[2;4r\x1b[2;1Ha\r\nb\r\nc\r\nd");
+        assert_eq!(row_text(&tab, 0), "title");
+        assert_eq!(row_text(&tab, 1), "b");
+        assert_eq!(row_text(&tab, 3), "d");
+        assert_eq!(
+            tab.screen.history_len(),
+            0,
+            "a region below the top keeps no scrollback"
+        );
+    }
 
+    /// A batch of output with who holds the terminal after it, as the reader hands it over.
+    fn output(bytes: &[u8], shell_in_foreground: Option<bool>) -> Output {
+        Output {
+            bytes: bytes.to_vec(),
+            shell_in_foreground,
+            program: None,
+            ..Output::default()
+        }
+    }
+
+    #[test]
+    fn the_alternate_screen_gives_back_the_main_one() {
+        let mut tab = running_tab(30, 6);
+        tab.take_output(output(
+            b"$ ls\r\nnotes.txt\r\n$ less notes.txt\r\n",
+            Some(true),
+        ));
+        tab.take_output(output(
+            b"\x1b[?1049h\x1b[H\x1b[2Jpager page\x1b[6;1H:",
+            Some(false),
+        ));
+        assert!(tab.screen.alternate());
+        assert!(
+            raw_mode(&tab),
+            "the program in the foreground holds the keys"
+        );
+        assert_eq!(row_text(&tab, 0), "pager page");
+        assert_eq!(tab.screen.history_len(), 0);
+        tab.take_output(output(b"\x1b[?1049l", Some(true)));
+        assert!(!tab.screen.alternate());
+        assert!(!raw_mode(&tab));
+        assert_eq!(row_text(&tab, 0), "$ ls");
+        assert_eq!(row_text(&tab, 2), "$ less notes.txt");
+        assert!(!tab.screen.text().contains("pager page"));
+    }
+
+    #[test]
+    fn only_the_foreground_decides_raw_keys_and_the_prompt_takes_back_a_programs_modes() {
+        let mut tab = running_tab(30, 6);
+        tab.take_output(output(b"$ ", Some(true)));
+        // Output at the prompt (`cat` of a file, a banner) turns on a full screen, every mouse
+        // motion report, bracketed paste and application cursor keys, then the shell is back.
+        tab.take_output(output(
+            b"\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1hjunk",
+            Some(true),
+        ));
+        assert!(
+            !raw_mode(&tab),
+            "the shell holds the terminal: keys stay at the prompt"
+        );
+        assert!(!tab.screen.alternate());
+        assert_eq!(tab.screen.mouse().0, vt100::MouseProtocolMode::None);
+        assert_eq!(tab.screen.mouse().1, vt100::MouseProtocolEncoding::Default);
+        assert!(!tab.screen.bracketed_paste());
+        assert!(!tab.screen.application_cursor());
+        assert_eq!(row_text(&tab, 0), "$");
+        // Before the OS first says who holds the terminal, keys do not go raw either.
+        let mut fresh = running_tab(30, 6);
+        fresh.take_output(output(b"\x1b[?1049h", None));
+        assert!(!raw_mode(&fresh));
+        // A program in the foreground keeps what it turned on.
+        tab.take_output(output(b"\x1b[?1049h\x1b[?1000h", Some(false)));
+        assert!(raw_mode(&tab));
+        assert!(tab.screen.alternate());
+        assert_ne!(tab.screen.mouse().0, vt100::MouseProtocolMode::None);
+    }
+
+    #[test]
+    fn answers_go_only_to_a_program_and_a_flood_of_questions_gets_a_few() {
+        let mut tab = running_tab(40, 8);
+        // At the prompt nobody asked: an answer would land on the shell's command line.
+        assert!(
+            tab.take_output(output(b"\x1b[6n\x1b[c", Some(true)))
+                .is_empty()
+        );
+        assert!(tab.take_output(output(b"\x1b[c", None)).is_empty());
+        assert_eq!(tab.take_output(output(b"\x1b[5n", Some(false))), b"\x1b[0n");
+        // 100k questions in one batch get `MAX_REPLIES` answers.
+        let flood = b"\x1b[c".repeat(100_000);
+        let replies = tab.take_output(output(&flood, Some(false)));
+        assert_eq!(replies, b"\x1b[?1;2c".repeat(super::screen::MAX_REPLIES));
+        // The count starts again with the next batch.
+        assert_eq!(
+            tab.take_output(output(b"\x1b[c", Some(false))),
+            b"\x1b[?1;2c"
+        );
+    }
+
+    #[test]
+    fn hidden_direction_and_zero_width_characters_are_not_drawn_or_copied() {
+        let mut tab = running_tab(40, 4);
+        tab.feed("invoice\u{202E}fdp.exe a\u{200B}b\u{2066}c\u{2069}".as_bytes());
+        assert_eq!(row_text(&tab, 0), "invoicefdp.exe abc");
+        assert_eq!(tab.screen.text(), "invoicefdp.exe abc\n");
+    }
+
+    #[test]
+    fn a_shell_that_ended_shows_its_rows_down_to_the_last_written() {
+        let mut tab = running_tab(30, 20);
+        tab.feed(b"$ echo hello\r\nhello\r\n$ exit\r\n");
+        assert_eq!(tab.screen.used_rows(), 3);
+        assert_eq!(running_tab(30, 20).screen.used_rows(), 1);
+    }
+
+    #[test]
+    fn sgr_colours_and_attributes_become_runs() {
+        let mut tab = running_tab(60, 4);
+        tab.feed(b"\x1b[31mred\x1b[0m plain \x1b[1;38;5;208mx\x1b[38;2;1;2;3my\x1b[0m");
+        tab.feed(b"\x1b[2;1H\x1b[2;3;4;7;42mz\x1b[0m");
+        let runs = tab.screen.line(0, None);
+        let parts: Vec<(&str, Ink, bool)> = runs
+            .iter()
+            .map(|r| (r.text.as_str(), r.style.fg, r.style.bold))
+            .collect();
+        assert_eq!(
+            parts,
+            vec![
+                ("red", Ink::Index(1), false),
+                (" plain ", Ink::Default, false),
+                ("x", Ink::Index(208), true),
+                ("y", Ink::Rgb(1, 2, 3), true),
+            ]
+        );
+        let z = &tab.screen.line(1, None)[0];
+        assert_eq!(
+            z.style,
+            Style {
+                fg: Ink::Default,
+                bg: Ink::Index(2),
+                bold: false,
+                dim: true,
+                italic: true,
+                underline: true,
+                inverse: true,
+            }
+        );
+        // The cursor's cell is a run of its own, even past the text.
+        let with_cursor = tab.screen.line(1, Some(3));
+        assert_eq!(with_cursor.len(), 3);
+        assert!(with_cursor[2].cursor && with_cursor[2].cells == 1);
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells() {
+        let mut tab = running_tab(20, 4);
+        tab.feed("a漢b".as_bytes());
+        let runs = tab.screen.line(0, None);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "a漢b");
+        assert_eq!(runs[0].cells, 4);
+        assert_eq!(tab.screen.cursor(), Some((0, 4)));
+        // The cursor on the wide character's second half is on the character.
+        let runs = tab.screen.line(0, Some(2));
+        assert_eq!(runs[1].text, "漢");
+        assert!(runs[1].cursor);
+        assert_eq!(runs[1].cells, 2);
+    }
+
+    #[test]
+    fn the_screen_follows_the_pane_size() {
+        let mut tab = running_tab(20, 6);
+        for i in 0..6 {
+            tab.feed(format!("line {i}\r\n").as_bytes());
+        }
+        // Six lines and the cursor on a seventh: one row went up into the scrollback.
+        assert_eq!(tab.screen.history_len(), 1);
+        assert!(!tab.request_resize((20, 6)), "the same grid asks nothing");
+        assert!(tab.request_resize((40, 3)));
+        assert_eq!(tab.screen.size(), (40, 3));
+        assert_eq!(tab.pty_grid, (40, 3));
+        // A shorter grid pushes the top rows into the scrollback; nothing is lost.
+        assert_eq!(
+            tab.screen.text(),
+            "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\n"
+        );
+        assert_eq!(row_text(&tab, 1), "line 5");
+        // A taller one brings them back.
+        tab.request_resize((40, 10));
+        assert_eq!(tab.screen.history_len(), 0);
+        assert_eq!(row_text(&tab, 0), "line 0");
+        assert_eq!(
+            tab.screen.text(),
+            "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\n"
+        );
+    }
+
+    #[test]
+    fn the_terminal_answers_what_programs_ask_even_split_across_reads() {
+        let mut tab = running_tab(40, 8);
+        // Cursor position, asked in three reads: the answer comes once the question is whole,
+        // with where the cursor was when it was asked.
+        assert!(tab.feed(b"abc\x1b[2;5H\x1b").is_empty());
+        assert!(tab.feed(b"[6").is_empty());
+        assert_eq!(tab.feed(b"n"), b"\x1b[2;5R");
+        assert_eq!(tab.feed(b"\x1b[?6n"), b"\x1b[?2;5R");
+        // Device status, then both device attributes, answered in the order asked.
+        assert_eq!(
+            tab.feed(b"\x1b[5n\x1b[c\x1b[0c\x1b[>c\x1b[>0c"),
+            b"\x1b[0n\x1b[?1;2c\x1b[?1;2c\x1b[>0;10;0c\x1b[>0;10;0c"
+        );
+        // The answer follows the cursor through the stream, and the alternate screen.
+        assert_eq!(
+            tab.feed(b"\x1b[6n\r\nxy\x1b[6n\x1b[?1049h\x1b[H\x1b[6n"),
+            b"\x1b[2;5R\x1b[3;3R\x1b[1;1R"
+        );
+        // What is not a question gets no answer.
+        assert!(tab.feed(b"\x1b[18t\x1b[2J\x1b[31mred").is_empty());
+    }
+
+    #[test]
+    fn the_pointer_lands_in_the_cell_under_it() {
+        let (cell_w, line_h) = (8.0, 18.0);
+        let mut tab = running_tab(20, 4);
+        for i in 0..6 {
+            tab.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let hist = tab.screen.history_len() as f32;
+        assert!(hist > 0.0);
+        // Rows' box: the scrollback rows, then the screen.
+        let at = |col: f32, row: f32| Point::new(col * cell_w + 1.0, (hist + row) * line_h + 1.0);
+        assert_eq!(tab.cell_at(at(3.0, 2.0), cell_w, line_h), (2, 3));
+        // Outside the grid it is kept to the nearest cell.
+        assert_eq!(tab.cell_at(at(50.0, 9.0), cell_w, line_h), (3, 19));
+        assert_eq!(tab.cell_at(Point::new(-5.0, 0.0), cell_w, line_h), (0, 0));
+
+        // Nothing is sent before the program asks.
+        assert_eq!(
+            tab.pointer_report(PointerKind::Press(Button::Left), (1, 2), Mods::default()),
+            None
+        );
+        // Button events with motion while held, in SGR.
+        tab.feed(b"\x1b[?1002h\x1b[?1006h");
+        let report = |tab: &mut TerminalTab, kind, cell| {
+            tab.pointer_report(kind, cell, Mods::default())
+                .map(|b| String::from_utf8(b).unwrap())
+        };
+        assert_eq!(
+            report(&mut tab, PointerKind::Press(Button::Left), (1, 2)).as_deref(),
+            Some("\x1b[<0;3;2M")
+        );
+        // Motion inside the same cell is not news; into the next one it is.
+        let drag = PointerKind::Motion(Some(Button::Left));
+        assert_eq!(report(&mut tab, drag, (1, 2)), None);
+        assert_eq!(
+            report(&mut tab, drag, (1, 3)).as_deref(),
+            Some("\x1b[<32;4;2M")
+        );
+        assert_eq!(
+            report(&mut tab, PointerKind::Release(Button::Left), (1, 3)).as_deref(),
+            Some("\x1b[<0;4;2m")
+        );
+        // Wheel travel is reported a line at a time, the remainder kept for the next turn.
+        let wheel = tab.wheel_reports(line_h * 2.5, (0, 0), Mods::default(), line_h);
+        assert_eq!(wheel, b"\x1b[<64;1;1M\x1b[<64;1;1M");
+        let wheel = tab.wheel_reports(-line_h * 1.6, (0, 0), Mods::default(), line_h);
+        assert_eq!(wheel, b"\x1b[<65;1;1M");
+        // A travel that is not a number is ignored and does not stop the wheel; a huge one
+        // sends `MAX_WHEEL_REPORTS` reports.
+        for odd in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(
+                tab.wheel_reports(odd, (0, 0), Mods::default(), line_h)
+                    .is_empty()
+            );
+        }
+        let huge = tab.wheel_reports(1e30, (0, 0), Mods::default(), line_h);
+        assert_eq!(huge, b"\x1b[<64;1;1M".repeat(MAX_WHEEL_REPORTS as usize));
+        let after = tab.wheel_reports(-line_h * 1.2, (0, 0), Mods::default(), line_h);
+        assert_eq!(after, b"\x1b[<65;1;1M");
+        // The program turns the mouse off: nothing more is sent.
+        tab.feed(b"\x1b[?1002l");
+        assert_eq!(
+            report(&mut tab, PointerKind::Press(Button::Left), (0, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_resize_either_way_leaves_no_stale_cells_and_the_cursor_on_the_grid() {
+        let mut tab = running_tab(20, 6);
+        let full = "X".repeat(20);
+        for _ in 0..5 {
+            tab.feed(format!("{full}\r\n").as_bytes());
+        }
+        tab.feed(full.as_bytes());
+        let check = |tab: &TerminalTab| {
+            let (cols, rows) = tab.screen.size();
+            let (cr, cc) = tab.screen.cursor_position();
+            assert!(
+                cr < rows && cc < cols,
+                "cursor ({cr}, {cc}) on a {cols}x{rows} grid"
+            );
+            for r in 0..rows {
+                let line = tab.screen.line(r, (r == cr).then_some(cc));
+                let cells: u16 = line.iter().map(|run| run.cells).sum();
+                assert!(
+                    cells <= cols,
+                    "row {r} draws {cells} cells on {cols} columns"
+                );
+            }
+        };
+        check(&tab);
+        // Narrower and shorter: lines flow over more rows, none is cut, the cursor stays on
+        // the last one.
+        tab.request_resize((8, 3));
+        check(&tab);
+        assert_eq!(row_text(&tab, 2), "XXXX");
+        // Wider and taller again: the lines are whole again, the rest is blank.
+        tab.request_resize((30, 8));
+        check(&tab);
+        let rows: Vec<String> = (0..8).map(|r| row_text(&tab, r)).collect();
+        assert_eq!(rows, [&full[..], &full, &full, &full, &full, &full, "", ""],);
+        // A program's own redraw after the resize lands on clean rows.
+        tab.feed(b"\x1b[2J\x1b[Hprompt $ ");
+        assert_eq!(tab.screen.text(), "prompt $\n");
+        // The same on the alternate screen, which a full-screen program redraws.
+        tab.feed(b"\x1b[?1049h\x1b[8;30H#");
+        tab.request_resize((10, 4));
+        check(&tab);
+        tab.request_resize((40, 10));
+        check(&tab);
+        tab.feed(b"\x1b[?1049l");
+        check(&tab);
+        assert_eq!(row_text(&tab, 0), "prompt $");
+    }
+
+    #[test]
+    fn copy_output_is_the_scrollback_and_screen_as_plain_lines() {
+        let mut tab = running_tab(20, 4);
+        tab.feed(b"\x1b[31mone\x1b[0m   \r\n");
+        tab.feed(b"two\x1b[42m    \x1b[0m\r\n");
+        tab.feed("wide 漢字\r\n".as_bytes());
+        tab.feed(b"\x1b[1mfour\x1b[0m\r\n");
+        tab.feed(b"five\r\n$ ");
+        // Two rows are in the scrollback; colours, fills and trailing blanks are gone, a wide
+        // character is one character, and the screen's empty rows below are left out.
+        assert_eq!(tab.screen.history_len(), 2);
+        assert_eq!(tab.screen.text(), "one\ntwo\nwide 漢字\nfour\nfive\n$\n");
+    }
+
+    #[test]
+    fn a_terminal_keeps_as_many_lines_as_it_was_opened_with() {
+        let mut tab = TerminalTab::new("s1".into(), "Shell 1".into(), "/tmp".into(), None, 300);
+        tab.life = Life::Running;
+        tab.request_resize((20, 5));
+        let mut out = Vec::new();
+        for i in 0..1000 {
+            out.extend_from_slice(format!("{i}\r\n").as_bytes());
+        }
+        tab.feed(&out);
+        assert_eq!(tab.screen.history_len(), 300);
+    }
+
+    #[test]
+    fn the_text_size_setting_moves_the_terminal_text_up_and_down() {
+        let t = weft::Theme::dark();
+        let tk = Tokens::of(&t);
+        let (base, _) = text_metrics(&tk, 0);
+        let (bigger, _) = text_metrics(&tk, 3);
+        let (smaller, _) = text_metrics(&tk, -3);
+        assert_eq!(bigger, base + 3.0);
+        assert_eq!(smaller, base - 3.0);
+        assert!(
+            text_metrics(&tk, -127).0 >= MIN_TEXT,
+            "never below the floor"
+        );
+    }
+
+    #[test]
+    fn the_scrollback_is_bounded() {
+        let mut tab = running_tab(20, 5);
+        let total = SCROLLBACK_ROWS + 50;
+        let mut out = Vec::new();
+        for i in 0..total {
+            out.extend_from_slice(format!("{i}\r\n").as_bytes());
+        }
+        tab.feed(&out);
+        assert_eq!(tab.screen.history_len(), SCROLLBACK_ROWS);
+        // The screen holds the last four lines and the empty one under them.
+        let oldest = total - 4 - SCROLLBACK_ROWS;
+        assert_eq!(
+            line_text(tab.screen.history_line(0).unwrap()),
+            oldest.to_string()
+        );
+        assert_eq!(tab.screen.history_id(0), oldest as u64);
+        assert_eq!(
+            line_text(tab.screen.history_line(SCROLLBACK_ROWS - 1).unwrap()),
+            (total - 5).to_string()
+        );
+        // More output keeps the bound, one line at a time.
+        tab.feed(b"next\r\n");
+        assert_eq!(tab.screen.history_len(), SCROLLBACK_ROWS);
+        assert_eq!(tab.screen.history_id(0), oldest as u64 + 1);
+        // Clearing forgets it; `CSI 3 J` from a program does not, it moves the screen up into it.
+        tab.screen.clear_history();
+        assert_eq!(tab.screen.history_len(), 0);
+        tab.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n");
+        assert!(tab.screen.history_len() > 0);
+        let kept = tab.screen.history_len();
+        tab.feed(b"\x1b[3J");
+        assert!(tab.screen.history_len() >= kept);
+    }
+
+    #[test]
+    fn the_ansi_colours_are_legible_in_both_themes() {
+        let (light, dark) = crate::shell::appearance::Appearance::default().themes();
+        for t in [&light, &dark] {
+            let surface = ui::color::island(t);
+            let palette = ansi_palette(t);
+            for i in [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14] {
+                let contrast = palette[i].contrast(surface);
+                assert!(
+                    contrast >= 3.0,
+                    "ANSI {i} is {contrast:.2}:1 in {:?}",
+                    t.scheme
+                );
+            }
+        }
+        // The 256-colour cube and grey ramp are exact.
+        assert_eq!(xterm_256(16), Color::rgba8(0, 0, 0, 255));
+        assert_eq!(xterm_256(196), Color::rgba8(255, 0, 0, 255));
+        assert_eq!(xterm_256(244), Color::rgba8(128, 128, 128, 255));
+    }
+
+    #[test]
+    fn a_shell_not_running_has_no_grid_to_change() {
+        let mut tab = TerminalTab::new(
+            "s1".into(),
+            "Shell 1".into(),
+            "/tmp".into(),
+            None,
+            SCROLLBACK_ROWS,
+        );
+        assert!(!tab.request_resize((100, 30)));
+        assert_eq!(tab.pty_grid, INITIAL_PTY_GRID);
+    }
+
+    #[test]
+    fn pty_grid_fills_the_view_and_never_drops_below_the_floor() {
+        // 800 x 400 view, 16 px padding, 7.2 x 20 px cells: (800-32)/7.2 = 106.6, (400-24)/20 = 18.8.
+        assert_eq!(pty_grid(800.0, 400.0, 7.2, 20.0, 16.0, 12.0), (106, 18));
+        // A view not yet laid out (0 x 0) or narrower than its padding keeps the PTY floor.
+        assert_eq!(pty_grid(0.0, 0.0, 7.2, 20.0, 16.0, 12.0), MIN_PTY_GRID);
+        assert_eq!(pty_grid(10.0, 10.0, 7.2, 20.0, 16.0, 12.0), MIN_PTY_GRID);
+        // An absurd view saturates instead of wrapping.
+        assert_eq!(pty_grid(1e9, 1e9, 1.0, 1.0, 0.0, 0.0), (u16::MAX, u16::MAX));
+    }
+
+    #[test]
+    fn session_count_and_write_size_have_hard_caps() {
         assert!(validate_session_capacity(MAX_PTY_SESSIONS - 1).is_ok());
         assert!(validate_session_capacity(MAX_PTY_SESSIONS).is_err());
         assert!(validate_write_size(MAX_PTY_WRITE_BYTES).is_ok());
@@ -1264,43 +1605,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_pty_spawns_echoes_clean_output_and_drops_cleanly() {
+    async fn real_pty_output_lands_on_the_screen_and_the_session_drops_cleanly() {
         let bus = EventBus::new();
         let cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
         let (session, mut rx) = PtySession::spawn(&cfg, bus).expect("spawn pty");
 
-        // Verify resize and paste_command_for_review work, then send newline + exit.
-        session.resize(100, 30).expect("resize");
-        assert!(session.resize(0, 30).is_err());
+        session.io().resize(100, 30).expect("resize");
+        assert!(session.io().resize(0, 30).is_err());
         session
-            .paste_command_for_review("echo PENTA_WEFT_PTY_OK")
-            .expect("paste");
-        session.write_input(b"\nexit\n").expect("write");
+            .io()
+            .write_input(b"printf '\\033[2J\\033[3;5HPENTA_%s' WEFT_PTY_OK\n")
+            .expect("write");
 
-        let mut utf8 = Utf8Stream::default();
-        let mut line_buf = AnsiLineBuffer::new();
-        let mut lines = Vec::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
-        while tokio::time::Instant::now() < deadline {
+        let mut tab = running_tab(100, 30);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while tokio::time::Instant::now() < deadline && !row_text(&tab, 2).contains("PENTA_WEFT") {
             match tokio::time::timeout(std::time::Duration::from_millis(400), rx.recv()).await {
                 Ok(Some(chunk)) => {
-                    let text = utf8.decode(&chunk);
-                    let emitted = line_buf.push_str(&text);
-                    lines.extend(emitted);
-                    if lines.iter().any(|l| l.contains("PENTA_WEFT_PTY_OK"))
-                        || line_buf.current_line().contains("PENTA_WEFT_PTY_OK")
-                    {
-                        break;
-                    }
+                    tab.feed(&chunk);
                 }
                 Ok(None) => break,
                 Err(_) => {}
             }
         }
-        let combined = format!("{}\n{}", lines.join("\n"), line_buf.current_line());
         assert!(
-            combined.contains("PENTA_WEFT_PTY_OK"),
-            "expected PENTA_WEFT_PTY_OK in cleaned PTY output, got: {combined:?}"
+            row_text(&tab, 2).starts_with("    PENTA_WEFT_PTY_OK"),
+            "expected the printf at row 3, column 5, got: {:?}",
+            tab.screen.text()
         );
         // Dropping `session` terminates child cleanly without hanging.
         drop(session);

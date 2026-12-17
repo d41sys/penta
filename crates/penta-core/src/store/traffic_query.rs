@@ -25,6 +25,57 @@ CREATE INDEX idx_traffic_mime_id ON traffic_exchanges(mime_type, id);
 CREATE INDEX idx_traffic_host_id ON traffic_exchanges(host, id);
 "#;
 
+/// Indexes for deleting exchanges: every column naming a blob, so a deletion finds which
+/// bodies nothing references with one lookup per hash, and every column naming an exchange as
+/// evidence, so it finds which exchanges must stay the same way.
+pub(super) const MIGRATION_0025_NAME: &str = "0025_blob_and_evidence_reference_indexes";
+pub(super) const MIGRATION_0025_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_traffic_request_blob ON traffic_exchanges(request_blob_hash);
+CREATE INDEX IF NOT EXISTS idx_traffic_response_blob ON traffic_exchanges(response_blob_hash);
+CREATE INDEX IF NOT EXISTS idx_poc_replays_blob ON poc_replays(evidence_blob_hash);
+CREATE INDEX IF NOT EXISTS idx_ws_frames_blob ON websocket_frames(payload_blob_hash);
+CREATE INDEX IF NOT EXISTS idx_finding_retests_blob ON finding_retests(evidence_blob_hash);
+CREATE INDEX IF NOT EXISTS idx_organizer_items_request_blob ON organizer_items(request_blob_hash);
+CREATE INDEX IF NOT EXISTS idx_organizer_items_response_blob ON organizer_items(response_blob_hash);
+CREATE INDEX IF NOT EXISTS idx_finding_evidence_traffic ON finding_evidence(traffic_id);
+CREATE INDEX IF NOT EXISTS idx_findings_traffic ON findings(traffic_id);
+CREATE INDEX IF NOT EXISTS idx_task_goals_proof_traffic ON task_goals(proof_traffic_id);
+"#;
+
+/// The bodies deletions still have to remove: each hash waits until `due_ms` (0: now), so a
+/// body kept because it was just written is removed once the grace has passed, and none is
+/// forgotten when the app stops in between.
+pub(super) const MIGRATION_0026_NAME: &str = "0026_blob_removal_queue";
+pub(super) const MIGRATION_0026_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS blob_removal_retries (
+    hash TEXT PRIMARY KEY,
+    due_ms INTEGER NOT NULL
+);
+"#;
+
+/// How each exchange was carried and changed (the Edited, IP and Listener port columns), the
+/// request's parameter count, and responses of other text split from other binary ones.
+/// Rows recorded before stay unknown (`remote_ip` empty, `listener_port` and `param_count`
+/// NULL); `edited` was never recorded for them, so they read as unchanged.
+pub(super) const MIGRATION_0021_NAME: &str = "0021_traffic_provenance_columns";
+pub(super) const MIGRATION_0021_SQL: &str = r#"
+ALTER TABLE traffic_exchanges ADD COLUMN edited INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE traffic_exchanges ADD COLUMN remote_ip TEXT NOT NULL DEFAULT '';
+ALTER TABLE traffic_exchanges ADD COLUMN listener_port INTEGER;
+ALTER TABLE traffic_exchanges ADD COLUMN param_count INTEGER;
+UPDATE traffic_exchanges SET mime_type = 'text'
+WHERE mime_type = 'other' AND EXISTS (
+    SELECT 1 FROM json_each(CASE WHEN json_valid(response_headers_json)
+                                 THEN response_headers_json ELSE '[]' END) h
+    WHERE h.type = 'array'
+      AND lower(json_extract(h.value, '$[0]')) = 'content-type'
+      AND (lower(json_extract(h.value, '$[1]')) LIKE 'text/%'
+           OR lower(json_extract(h.value, '$[1]')) LIKE 'application/x-www-form-urlencoded%'
+           OR lower(json_extract(h.value, '$[1]')) LIKE '%yaml%'
+           OR lower(json_extract(h.value, '$[1]')) LIKE '%graphql%')
+);
+"#;
+
 /// `has_params`: a query string or a stored request body.
 const HAS_PARAMS_SQL: &str = "(instr(t.path, '?') > 0 OR t.request_blob_hash IS NOT NULL)";
 const QUERY_FROM: &str =
@@ -34,7 +85,8 @@ const QUERY_COLUMNS: &str = "t.id, t.timestamp_ms, t.method, t.host, t.path, t.s
     t.scheme, t.tool, t.response_length, t.mime_type, t.page_title, t.duration_ms, t.extension,
     (instr(t.path, '?') > 0 OR t.request_blob_hash IS NOT NULL),
     COALESCE(a.color, ''), COALESCE(a.note, ''), COALESCE(a.bookmarked, 0),
-    t.http_version, t.state, t.state_reason, COALESCE(a.tags_json, '[]')";
+    t.http_version, t.state, t.state_reason, COALESCE(a.tags_json, '[]'),
+    t.edited, t.remote_ip, t.listener_port, t.param_count";
 const MAX_PAGE_TITLE_CHARS: usize = 256;
 const MAX_SEARCH_REGEX_BYTES: usize = 1 << 20;
 
@@ -48,6 +100,9 @@ pub enum MimeClass {
     Json,
     Xml,
     Image,
+    /// Text of another kind: `text/*` besides the classes above, form bodies, YAML, GraphQL.
+    Text,
+    /// Anything else (fonts, archives, media, octet streams): "other binary".
     Other,
 }
 
@@ -61,6 +116,7 @@ impl MimeClass {
             Self::Json => "json",
             Self::Xml => "xml",
             Self::Image => "image",
+            Self::Text => "text",
             Self::Other => "other",
         }
     }
@@ -73,6 +129,7 @@ impl MimeClass {
             "json" => Self::Json,
             "xml" => Self::Xml,
             "image" => Self::Image,
+            "text" => Self::Text,
             "other" => Self::Other,
             _ => return None,
         })
@@ -111,6 +168,12 @@ impl MimeClass {
             Self::Json
         } else if essence.contains("xml") {
             Self::Xml
+        } else if essence.starts_with("text/")
+            || essence == "application/x-www-form-urlencoded"
+            || essence.contains("yaml")
+            || essence.contains("graphql")
+        {
+            Self::Text
         } else {
             Self::Other
         }
@@ -138,11 +201,17 @@ pub struct TrafficQueryFilter {
     pub ids: Option<Vec<i64>>,
     /// Only exchanges with an id greater than this (History live tail).
     pub after_id: Option<i64>,
+    /// Only exchanges with an id at most this (Logger's paused view: what was stored then).
+    pub up_to_id: Option<i64>,
     pub hide_without_response: bool,
+    /// Hide exchanges answered 404 Not Found.
+    pub hide_not_found: bool,
     pub only_with_params: bool,
     /// Status classes by hundreds digit: 1 = 1xx ... 5 = 5xx.
     pub status_classes: Vec<u8>,
     pub mime_classes: Vec<MimeClass>,
+    /// Hide every MIME class (Open Suite's "Hide all"): nothing matches.
+    pub hide_all_mime: bool,
     /// Extensions without the leading dot, case-insensitive.
     pub show_extensions: Vec<String>,
     pub hide_extensions: Vec<String>,
@@ -178,6 +247,14 @@ pub enum TrafficSortColumn {
     Duration,
     Color,
     Note,
+    Edited,
+    RemoteIp,
+    ListenerPort,
+    ParamCount,
+    /// The response's `Set-Cookie` values, so by the cookies' names.
+    Cookies,
+    /// The query string of the path.
+    Query,
 }
 
 impl TrafficSortColumn {
@@ -200,6 +277,20 @@ impl TrafficSortColumn {
             Self::Duration => "t.duration_ms",
             Self::Color => "COALESCE(a.color, '')",
             Self::Note => "COALESCE(a.note, '')",
+            Self::Edited => "t.edited",
+            Self::RemoteIp => "t.remote_ip",
+            Self::ListenerPort => "COALESCE(t.listener_port, -1)",
+            Self::ParamCount => "COALESCE(t.param_count, -1)",
+            Self::Cookies => {
+                "COALESCE((SELECT group_concat(json_extract(h.value, '$[1]'), ', ') \
+                 FROM json_each(CASE WHEN json_valid(t.response_headers_json) \
+                 THEN t.response_headers_json ELSE '[]' END) h \
+                 WHERE lower(json_extract(h.value, '$[0]')) = 'set-cookie'), '')"
+            }
+            Self::Query => {
+                "CASE WHEN instr(t.path, '?') > 0 THEN substr(t.path, instr(t.path, '?') + 1) \
+                 ELSE '' END"
+            }
         }
     }
 }
@@ -250,6 +341,14 @@ pub struct TrafficQueryRow {
     pub note: String,
     pub bookmarked: bool,
     pub tags: Vec<String>,
+    /// Match and replace or Intercept changed the request or the response.
+    pub edited: bool,
+    /// The address the exchange was sent to; empty when it was not recorded.
+    pub remote_ip: String,
+    /// The proxy listener port the client connected to; `None` when not through a listener.
+    pub listener_port: Option<u16>,
+    /// Parameters of the request (URL query, form body, cookies); `None` when not recorded.
+    pub param_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,7 +614,38 @@ fn map_query_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficQueryRow> {
         note: row.get(19)?,
         bookmarked: row.get::<_, i64>(20)? != 0,
         tags: serde_json::from_str(row.get_ref(24)?.as_str()?).unwrap_or_default(),
+        edited: row.get::<_, i64>(25)? != 0,
+        remote_ip: row.get(26)?,
+        listener_port: row
+            .get::<_, Option<i64>>(27)?
+            .and_then(|p| u16::try_from(p).ok()),
+        param_count: row
+            .get::<_, Option<i64>>(28)?
+            .and_then(|n| u32::try_from(n).ok()),
     })
+}
+
+/// Parameters of a request as History counts them: URL query pairs, pairs of a form-encoded
+/// body, and cookies in its `Cookie` headers.
+pub(super) fn param_count(path: &str, request_headers_json: &str, body_text: &str) -> i64 {
+    let pairs = |s: &str| s.split('&').filter(|p| !p.trim().is_empty()).count();
+    let query = path
+        .split('#')
+        .next()
+        .and_then(|p| p.split_once('?'))
+        .map_or(0, |(_, q)| pairs(q));
+    let headers = crate::HeaderList::from_json(request_headers_json).unwrap_or_default();
+    let form = headers.get("content-type").is_some_and(|ct| {
+        ct.trim()
+            .to_ascii_lowercase()
+            .starts_with("application/x-www-form-urlencoded")
+    });
+    let body = if form { pairs(body_text.trim()) } else { 0 };
+    let cookies: usize = headers
+        .get_all("cookie")
+        .map(|v| v.split(';').filter(|c| c.contains('=')).count())
+        .sum();
+    i64::try_from(query + body + cookies).unwrap_or(i64::MAX)
 }
 
 /// Build the `WHERE` clause and its positional arguments for every non-search filter.
@@ -600,6 +730,12 @@ fn filter_sql(filter: &TrafficQueryFilter) -> (String, Vec<Value>) {
     if filter.hide_without_response {
         clauses.push("t.status_code > 0".to_string());
     }
+    if filter.hide_not_found {
+        clauses.push("t.status_code <> 404".to_string());
+    }
+    if filter.hide_all_mime {
+        clauses.push("0".to_string());
+    }
     if filter.only_with_params {
         clauses.push(HAS_PARAMS_SQL.to_string());
     }
@@ -609,6 +745,10 @@ fn filter_sql(filter: &TrafficQueryFilter) -> (String, Vec<Value>) {
     if let Some(after_id) = filter.after_id {
         clauses.push("t.id > ?".to_string());
         args.push(Value::Integer(after_id));
+    }
+    if let Some(up_to_id) = filter.up_to_id {
+        clauses.push("t.id <= ?".to_string());
+        args.push(Value::Integer(up_to_id));
     }
 
     if clauses.is_empty() {
@@ -987,6 +1127,32 @@ mod tests {
         )?;
         assert_eq!(ids(&tail), vec![6, 5]);
         assert_eq!(tail.total, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn up_to_id_keeps_older_rows_with_the_other_filters_and_an_expression() -> Result<(), StoreError>
+    {
+        let store = seeded()?;
+        let frozen = query(
+            &store,
+            TrafficQueryFilter {
+                up_to_id: Some(4),
+                ..TrafficQueryFilter::default()
+            },
+        )?;
+        assert_eq!(ids(&frozen), vec![4, 3, 2, 1]);
+        assert_eq!(frozen.total, 4);
+        let filtered = query(
+            &store,
+            TrafficQueryFilter {
+                up_to_id: Some(4),
+                expression: Some("id >= 2".to_string()),
+                ..TrafficQueryFilter::default()
+            },
+        )?;
+        assert_eq!(ids(&filtered), vec![4, 3, 2]);
+        assert_eq!(filtered.total, 3);
         Ok(())
     }
 
@@ -1417,6 +1583,700 @@ mod tests {
         assert_eq!(row.extension, "html");
         assert_eq!(row.response_length, Some(23));
         assert_eq!(row.duration_ms, None);
+        Ok(())
+    }
+
+    /// A blob store of the test's own under the temp folder.
+    fn temp_blobs(label: &str) -> Result<(crate::blobs::BlobStore, std::path::PathBuf), TestError> {
+        let dir = std::env::temp_dir().join(format!(
+            "penta-delete-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok((crate::blobs::BlobStore::open(&dir)?, dir))
+    }
+
+    type TestError = Box<dyn std::error::Error>;
+
+    /// Date blob `hash` an hour back, as a body captured long before the deletion.
+    fn age(dir: &std::path::Path, hash: &str) -> std::io::Result<()> {
+        let path = dir.join(&hash[..2]).join(hash);
+        std::fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+    }
+
+    /// Store `body` as a blob captured an hour ago.
+    fn put_aged(
+        blobs: &crate::blobs::BlobStore,
+        dir: &std::path::Path,
+        body: &[u8],
+    ) -> Result<String, TestError> {
+        let hash = blobs.put(body, &crate::blobs::pin())?;
+        age(dir, &hash)?;
+        Ok(hash)
+    }
+
+    #[test]
+    fn delete_traffic_removes_rows_annotations_search_and_unshared_blobs() -> Result<(), TestError>
+    {
+        let store = seeded()?;
+        let (blobs, dir) = temp_blobs("unshared")?;
+        let (req_a, req_b, shared) = (
+            put_aged(&blobs, &dir, b"req-a")?,
+            put_aged(&blobs, &dir, b"req-b")?,
+            put_aged(&blobs, &dir, b"shared")?,
+        );
+        let with_blobs = |path: &str, req: &str, resp: &str| {
+            store.record_traffic_with_fts(
+                &TrafficRecord {
+                    timestamp_ms: 2_000,
+                    method: "POST".to_string(),
+                    host: "blob.test".to_string(),
+                    path: path.to_string(),
+                    status_code: 200,
+                    request_blob_hash: Some(req.to_string()),
+                    response_blob_hash: Some(resp.to_string()),
+                    request_headers_json: "[]".to_string(),
+                    response_headers_json: "[]".to_string(),
+                    ..TrafficRecord::default()
+                },
+                "needle-body",
+                "",
+            )
+        };
+        let a = with_blobs("/a", &req_a, &shared)?;
+        let b = with_blobs("/b", &req_b, &shared)?;
+        store.patch_traffic_annotations(
+            &[a, 1],
+            &TrafficAnnotationPatch {
+                note: Some("look".to_string()),
+                ..TrafficAnnotationPatch::default()
+            },
+            5,
+        )?;
+
+        let gone = store.delete_traffic(&[a, 1, 999], &blobs)?;
+        assert_eq!(gone.deleted, 2);
+        // `shared` is still held by exchange b; req-a is no longer referenced.
+        assert_eq!(gone.orphaned, vec![req_a.clone()]);
+        assert!(gone.blob_failures.is_empty() && gone.kept.is_empty());
+        assert!(blobs.get(&req_a).is_err());
+        assert!(blobs.get(&shared).is_ok());
+        assert!(store.get_traffic_by_id(a)?.is_none());
+        assert!(store.get_traffic_by_id(1)?.is_none());
+        assert!(store.list_traffic_annotations()?.is_empty());
+        let found = query(
+            &store,
+            TrafficQueryFilter {
+                search: Some(TrafficSearch {
+                    term: "needle-body".to_string(),
+                    ..TrafficSearch::default()
+                }),
+                ..TrafficQueryFilter::default()
+            },
+        )?;
+        assert_eq!(ids(&found), vec![b]);
+
+        let last = store.delete_traffic(&[b], &blobs)?;
+        let mut both = vec![req_b.clone(), shared.clone()];
+        both.sort();
+        assert_eq!(last.orphaned, both);
+        assert!(blobs.get(&req_b).is_err() && blobs.get(&shared).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_traffic_reports_a_blob_it_cannot_remove_and_still_deletes_the_rows()
+    -> Result<(), TestError> {
+        use std::os::unix::fs::PermissionsExt;
+        let store = seeded()?;
+        let (blobs, dir) = temp_blobs("stuck")?;
+        let body = put_aged(&blobs, &dir, b"stuck body")?;
+        let id = store.record_traffic(&TrafficRecord {
+            method: "GET".to_string(),
+            host: "stuck.test".to_string(),
+            path: "/".to_string(),
+            response_blob_hash: Some(body.clone()),
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            ..TrafficRecord::default()
+        })?;
+        let shard = dir.join(&body[..2]);
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555))?;
+        let gone = store.delete_traffic(&[id], &blobs);
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755))?;
+        let gone = gone?;
+        assert_eq!(gone.deleted, 1);
+        assert!(store.get_traffic_by_id(id)?.is_none());
+        assert_eq!(gone.blob_failures.len(), 1);
+        assert!(gone.blob_failures[0].starts_with(&body));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_traffic_keeps_exchanges_findings_and_goals_name_and_their_blobs()
+    -> Result<(), TestError> {
+        let store = seeded()?;
+        let (blobs, dir) = temp_blobs("kept")?;
+        let body = put_aged(&blobs, &dir, b"proof body")?;
+        let record = |path: &str| {
+            store.record_traffic(&TrafficRecord {
+                method: "GET".to_string(),
+                host: "proof.test".to_string(),
+                path: path.to_string(),
+                status_code: 200,
+                response_blob_hash: Some(body.clone()),
+                request_headers_json: "[]".to_string(),
+                response_headers_json: "[]".to_string(),
+                ..TrafficRecord::default()
+            })
+        };
+        let (evidence, named, proof, free) =
+            (record("/e")?, record("/f")?, record("/g")?, record("/x")?);
+        {
+            let conn = store.conn.lock().map_err(|_| "store lock poisoned")?;
+            conn.execute(
+                "INSERT INTO finding_evidence (finding_id, traffic_id, created_at_ms) VALUES ('f1', ?1, 1)",
+                params![evidence],
+            )?;
+            conn.execute(
+                "INSERT INTO findings (id, title, severity, vuln_class, status, traffic_id, summary, created_at_ms)
+                 VALUES ('f2', 't', 'low', 'xss', 'open', ?1, '', 1)",
+                params![named],
+            )?;
+            conn.execute(
+                "INSERT INTO task_goals (id, title, proof_traffic_id, updated_at_ms) VALUES ('g1', 't', ?1, 1)",
+                params![proof],
+            )?;
+        }
+        let gone = store.delete_traffic(&[evidence, named, proof, free], &blobs)?;
+        assert_eq!(gone.deleted, 1);
+        assert_eq!(
+            gone.kept
+                .iter()
+                .map(|k| (k.id, k.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                (evidence, crate::store::KeptReason::FindingEvidence),
+                (named, crate::store::KeptReason::FindingEvidence),
+                (proof, crate::store::KeptReason::GoalProof),
+            ]
+        );
+        assert_eq!(
+            gone.kept_summary().as_deref(),
+            Some("2 kept: evidence for a finding; 1 kept: proof for a goal")
+        );
+        for id in [evidence, named, proof] {
+            assert!(store.get_traffic_by_id(id)?.is_some());
+        }
+        assert!(store.get_traffic_by_id(free)?.is_none());
+        // The kept exchanges still hold the body.
+        assert!(gone.orphaned.is_empty());
+        assert_eq!(blobs.get(&body)?, b"proof body");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_body_put_seconds_before_a_deletion_survives_for_the_row_stored_after_it()
+    -> Result<(), TestError> {
+        let store = seeded()?;
+        let (blobs, dir) = temp_blobs("grace")?;
+        let body = blobs.put(b"late row body", &crate::blobs::pin())?;
+        let old = |id: i64| store.get_traffic_by_id(id);
+        let row = |path: &str| {
+            store.record_traffic(&TrafficRecord {
+                method: "GET".to_string(),
+                host: "grace.test".to_string(),
+                path: path.to_string(),
+                response_blob_hash: Some(body.clone()),
+                request_headers_json: "[]".to_string(),
+                response_headers_json: "[]".to_string(),
+                ..TrafficRecord::default()
+            })
+        };
+        let first = row("/first")?;
+        // A writer that does not pin put the same body 2 s before the deletion, and stores
+        // its row only after the deletion has found the body unreferenced.
+        std::fs::File::open(dir.join(&body[..2]).join(&body))?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2))?;
+        let gone = store.delete_traffic(&[first], &blobs)?;
+        assert_eq!(gone.orphaned, vec![body.clone()]);
+        assert_eq!(gone.kept_fresh, 1);
+        assert!(old(first)?.is_none());
+        let late = row("/late")?;
+        assert!(old(late)?.is_some());
+        assert_eq!(blobs.get(&body)?, b"late row body");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_deletion_removes_its_rows_while_a_writer_is_pinned_and_its_bodies_after()
+    -> Result<(), TestError> {
+        let store = seeded()?;
+        let (blobs, dir) = temp_blobs("phases")?;
+        let body = put_aged(&blobs, &dir, b"phased body")?;
+        let id = store.record_traffic(&TrafficRecord {
+            method: "GET".to_string(),
+            host: "phases.test".to_string(),
+            path: "/".to_string(),
+            response_blob_hash: Some(body.clone()),
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            ..TrafficRecord::default()
+        })?;
+        let pin = crate::blobs::pin();
+        let deletion = std::thread::spawn({
+            let (store, blobs) = (store.clone(), blobs.clone());
+            move || {
+                store
+                    .delete_traffic(&[id], &blobs)
+                    .map_err(|e| e.to_string())
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while store.get_traffic_by_id(id)?.is_some() {
+            assert!(std::time::Instant::now() < deadline, "the row never went");
+            std::thread::yield_now();
+        }
+        // The row is gone, but the body decision waits for the pinned writer.
+        assert!(!deletion.is_finished());
+        assert_eq!(blobs.get(&body)?, b"phased body");
+        drop(pin);
+        let gone = deletion.join().map_err(|_| "deletion panicked")??;
+        assert_eq!((gone.deleted, gone.orphaned), (1, vec![body.clone()]));
+        assert!(blobs.get(&body).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_body_whose_removal_fails_stays_queued_until_it_goes() -> Result<(), TestError> {
+        use std::os::unix::fs::PermissionsExt;
+        let store = seeded()?;
+        let (blobs, dir) = temp_blobs("failed-removal")?;
+        let body = put_aged(&blobs, &dir, b"stuck body")?;
+        let id = store.record_traffic(&TrafficRecord {
+            method: "GET".to_string(),
+            host: "stuck.test".to_string(),
+            path: "/".to_string(),
+            response_blob_hash: Some(body.clone()),
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            ..TrafficRecord::default()
+        })?;
+        let folder = dir.join(&body[..2]);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500))?;
+        let gone = store.delete_traffic(&[id], &blobs);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
+        let gone = gone?;
+        assert_eq!(gone.blob_failures.len(), 1, "{gone:?}");
+        assert_eq!(store.queued_blob_removals()?, vec![body.clone()]);
+
+        let later = store.finish_blob_removals(&blobs)?;
+        assert_eq!(later.orphaned, vec![body.clone()]);
+        assert!(blobs.get(&body).is_err());
+        assert!(store.queued_blob_removals()?.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn completing_a_row_with_another_request_body_queues_the_old_one() -> Result<(), TestError> {
+        let store = seeded()?;
+        let pending = |body: &str| TrafficRecord {
+            method: "POST".to_string(),
+            host: "intercept.test".to_string(),
+            path: "/login".to_string(),
+            request_blob_hash: Some(body.to_string()),
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            state: crate::TrafficState::Pending,
+            ..TrafficRecord::default()
+        };
+        let done = |body: &str| TrafficRecord {
+            state: crate::TrafficState::Complete,
+            status_code: 200,
+            ..pending(body)
+        };
+        let same = store.record_traffic(&pending("kept-body"))?;
+        assert!(store.complete_traffic(same, &done("kept-body"), "", "", None)?);
+        assert!(store.queued_blob_removals()?.is_empty());
+
+        // Intercept stripped the password: the body the pending row named is no one's now.
+        let edited = store.record_traffic(&pending("password-body"))?;
+        assert!(store.complete_traffic(edited, &done("stripped-body"), "", "", None)?);
+        assert_eq!(
+            store.queued_blob_removals()?,
+            vec!["password-body".to_string()]
+        );
+        // A row no longer pending changes nothing, and queues nothing.
+        assert!(!store.complete_traffic(edited, &done("other-body"), "", "", None)?);
+        assert_eq!(
+            store.queued_blob_removals()?,
+            vec!["password-body".to_string()]
+        );
+        Ok(())
+    }
+
+    /// Move every queued removal's due time to now, as if the grace had passed.
+    fn pass_grace(store: &WorkspaceStore) -> Result<usize, TestError> {
+        let conn = store.conn.lock().map_err(|_| "store lock poisoned")?;
+        Ok(conn.execute("UPDATE blob_removal_retries SET due_ms = 0", [])?)
+    }
+
+    #[test]
+    fn a_body_kept_because_it_was_just_written_goes_once_the_grace_has_passed()
+    -> Result<(), TestError> {
+        let store = seeded()?;
+        let (blobs, dir) = temp_blobs("retry")?;
+        let body = blobs.put(b"deleted password body", &crate::blobs::pin())?;
+        let id = store.record_traffic(&TrafficRecord {
+            method: "POST".to_string(),
+            host: "retry.test".to_string(),
+            path: "/login".to_string(),
+            request_blob_hash: Some(body.clone()),
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            ..TrafficRecord::default()
+        })?;
+        let gone = store.delete_traffic(&[id], &blobs)?;
+        assert_eq!(gone.kept_fresh, 1);
+        // Before the grace has passed, a later removal leaves it queued and on disk.
+        assert_eq!(
+            store.finish_blob_removals(&blobs)?.orphaned,
+            Vec::<String>::new()
+        );
+        assert_eq!(blobs.get(&body)?, b"deleted password body");
+
+        age(&dir, &body)?;
+        assert_eq!(pass_grace(&store)?, 1);
+        let later = store.finish_blob_removals(&blobs)?;
+        assert_eq!((later.orphaned, later.kept_fresh), (vec![body.clone()], 0));
+        assert!(blobs.get(&body).is_err(), "the deleted body is gone");
+        assert_eq!(pass_grace(&store)?, 0, "nothing is left queued");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn discarding_bodies_whose_row_never_came_removes_only_unreferenced_ones()
+    -> Result<(), TestError> {
+        let store = seeded()?;
+        let (blobs, dir) = temp_blobs("discard")?;
+        let (named, orphan) = (
+            put_aged(&blobs, &dir, b"named elsewhere")?,
+            put_aged(&blobs, &dir, b"pending exchange body")?,
+        );
+        store.record_traffic(&TrafficRecord {
+            method: "GET".to_string(),
+            host: "discard.test".to_string(),
+            path: "/".to_string(),
+            response_blob_hash: Some(named.clone()),
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            ..TrafficRecord::default()
+        })?;
+        let fresh = blobs.put(b"just written", &crate::blobs::pin())?;
+        let gone = store.discard_blobs(&[named.clone(), orphan.clone(), fresh.clone()], &blobs)?;
+        let mut orphaned = vec![orphan.clone(), fresh.clone()];
+        orphaned.sort();
+        assert_eq!((gone.orphaned, gone.kept_fresh), (orphaned, 1));
+        assert!(blobs.get(&orphan).is_err());
+        assert_eq!(blobs.get(&named)?, b"named elsewhere");
+        // The fresh one waits for the grace, queued.
+        assert_eq!(blobs.get(&fresh)?, b"just written");
+        assert_eq!(pass_grace(&store)?, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn purging_a_host_or_everything_keeps_evidence_and_removes_bodies() -> Result<(), TestError> {
+        let store = seeded()?;
+        let (blobs, dir) = temp_blobs("purge")?;
+        let record = |host: &str, body: &str| {
+            store.record_traffic(&TrafficRecord {
+                method: "GET".to_string(),
+                host: host.to_string(),
+                path: "/".to_string(),
+                response_blob_hash: Some(body.to_string()),
+                request_headers_json: "[]".to_string(),
+                response_headers_json: "[]".to_string(),
+                ..TrafficRecord::default()
+            })
+        };
+        let (proof_body, loose_body, other_body) = (
+            put_aged(&blobs, &dir, b"proof")?,
+            put_aged(&blobs, &dir, b"loose")?,
+            put_aged(&blobs, &dir, b"other")?,
+        );
+        let proof = record("victim.test", &proof_body)?;
+        let loose = record("victim.test", &loose_body)?;
+        let other = record("other.test", &other_body)?;
+        {
+            let conn = store.conn.lock().map_err(|_| "store lock poisoned")?;
+            conn.execute(
+                "INSERT INTO finding_evidence (finding_id, traffic_id, created_at_ms) VALUES ('f1', ?1, 1)",
+                params![proof],
+            )?;
+        }
+        let host = store.purge_traffic_by_host("victim.test", &blobs)?;
+        assert_eq!(host.deleted, 1);
+        assert_eq!(
+            host.kept_summary().as_deref(),
+            Some("1 kept: evidence for a finding")
+        );
+        assert!(store.get_traffic_by_id(loose)?.is_none());
+        assert!(store.get_traffic_by_id(other)?.is_some());
+        assert!(blobs.get(&loose_body).is_err());
+
+        let all = store.purge_all_traffic(&blobs)?;
+        assert_eq!(
+            all.kept.iter().map(|k| k.id).collect::<Vec<_>>(),
+            vec![proof]
+        );
+        assert!(store.get_traffic_by_id(other)?.is_none());
+        assert!(blobs.get(&other_body).is_err());
+        assert_eq!(blobs.get(&proof_body)?, b"proof");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_thousands_of_exchanges_checks_their_bodies_by_index() -> Result<(), TestError> {
+        let store = seeded()?;
+        let (blobs, dir) = temp_blobs("bulk")?;
+        let rows = 4_000_i64;
+        {
+            let mut conn = store.conn.lock().map_err(|_| "store lock poisoned")?;
+            let tx = conn.transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT INTO traffic_exchanges
+                        (timestamp_ms, method, host, path, status_code, request_blob_hash,
+                         response_blob_hash, request_headers_json, response_headers_json)
+                     VALUES (1, 'GET', 'bulk.test', '/', 200, ?1, ?2, '[]', '[]')",
+                )?;
+                for i in 0..rows {
+                    // Bodies never written to disk: only the reference check is measured.
+                    insert.execute(params![
+                        format!("{:064x}", 2 * i),
+                        format!("{:064x}", 2 * i + 1)
+                    ])?;
+                }
+            }
+            tx.commit()?;
+        }
+        let started = std::time::Instant::now();
+        let gone = store.purge_traffic_by_host("bulk.test", &blobs)?;
+        let took = started.elapsed();
+        assert_eq!(gone.deleted, usize::try_from(rows)?);
+        assert_eq!(gone.orphaned.len(), usize::try_from(2 * rows)?);
+        // One full scan of every referencing column per hash took minutes here.
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn migrations_0025_and_0026_prepare_an_old_database_for_deletions() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name != MIGRATION_0025_NAME)
+        {
+            apply_migration(&mut conn, name, sql)?;
+        }
+        conn.execute(
+            "INSERT INTO traffic_exchanges
+                (timestamp_ms, method, host, path, status_code, response_blob_hash)
+             VALUES (1, 'GET', 'old.test', '/', 200, 'old-body')",
+            [],
+        )?;
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let conn = store
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (table, column) in super::super::BLOB_REFERENCES.into_iter().chain([
+            ("finding_evidence", "traffic_id"),
+            ("findings", "traffic_id"),
+            ("task_goals", "proof_traffic_id"),
+        ]) {
+            let plan: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE {column} = ?1"
+                ))?
+                .query_map(["x"], |row| row.get::<_, String>(3))?
+                .collect::<Result<_, _>>()?;
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("USING") && step.contains("INDEX")),
+                "{table}.{column}: {plan:?}"
+            );
+        }
+        let kept: String = conn.query_row(
+            "SELECT response_blob_hash FROM traffic_exchanges WHERE host = 'old.test'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(kept, "old-body");
+        let queued: i64 =
+            conn.query_row("SELECT COUNT(*) FROM blob_removal_retries", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(queued, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn provenance_param_count_hide_not_found_and_other_text() -> Result<(), StoreError> {
+        let store = seeded()?;
+        let id = store.record_traffic_with_fts(
+            &TrafficRecord {
+                method: "POST".to_string(),
+                host: "shop.test".to_string(),
+                path: "/login?next=%2F&lang=en".to_string(),
+                status_code: 404,
+                request_headers_json: r#"[["Content-Type","application/x-www-form-urlencoded"],["Cookie","sid=1; theme=dark"]]"#.to_string(),
+                response_headers_json: r#"[["Content-Type","font/woff2"]]"#.to_string(),
+                ..TrafficRecord::default()
+            },
+            "user=a&pass=b",
+            "",
+        )?;
+        assert!(store.set_traffic_provenance(
+            id,
+            &crate::store::TrafficProvenance {
+                edited: true,
+                remote_ip: "10.0.0.7".to_string(),
+                listener_port: Some(8080),
+            },
+        )?);
+        let rows = query(&store, TrafficQueryFilter::default())?.rows;
+        let row = rows.iter().find(|r| r.record.id == id);
+        let Some(row) = row else {
+            panic!("new row missing");
+        };
+        assert!(row.edited);
+        assert_eq!(row.remote_ip, "10.0.0.7");
+        assert_eq!(row.listener_port, Some(8080));
+        // Two query pairs, two form pairs, two cookies.
+        assert_eq!(row.param_count, Some(6));
+        assert_eq!(row.mime_type, Some(MimeClass::Other));
+        let untouched = rows.iter().find(|r| r.record.id == 1);
+        assert!(untouched.is_some_and(|r| !r.edited && r.listener_port.is_none()));
+        // text/plain is other text, not other binary.
+        assert!(
+            rows.iter()
+                .any(|r| r.record.id == 5 && r.mime_type == Some(MimeClass::Text))
+        );
+        for column in [
+            TrafficSortColumn::Edited,
+            TrafficSortColumn::RemoteIp,
+            TrafficSortColumn::ListenerPort,
+            TrafficSortColumn::ParamCount,
+        ] {
+            let sorted = store.query_traffic(
+                &TrafficQueryFilter::default(),
+                TrafficSort {
+                    column,
+                    descending: true,
+                },
+                TrafficPage::default(),
+            )?;
+            assert_eq!(
+                sorted.rows.first().map(|r| r.record.id),
+                Some(id),
+                "{column:?}"
+            );
+        }
+        for column in [TrafficSortColumn::Cookies, TrafficSortColumn::Query] {
+            let sorted = store.query_traffic(
+                &TrafficQueryFilter::default(),
+                TrafficSort {
+                    column,
+                    descending: false,
+                },
+                TrafficPage::default(),
+            )?;
+            assert_eq!(sorted.rows.len(), 7, "{column:?}");
+        }
+
+        let found = query(
+            &store,
+            TrafficQueryFilter {
+                hide_not_found: true,
+                ..TrafficQueryFilter::default()
+            },
+        )?;
+        assert!(!ids(&found).contains(&id));
+        assert_eq!(found.total, 6);
+        let text_only = query(
+            &store,
+            TrafficQueryFilter {
+                mime_classes: vec![MimeClass::Text],
+                ..TrafficQueryFilter::default()
+            },
+        )?;
+        assert_eq!(ids(&text_only), vec![5]);
+        let none = query(
+            &store,
+            TrafficQueryFilter {
+                hide_all_mime: true,
+                ..TrafficQueryFilter::default()
+            },
+        )?;
+        assert_eq!(none.total, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_0021_splits_other_text_from_other_binary() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name != MIGRATION_0021_NAME)
+        {
+            apply_migration(&mut conn, name, sql)?;
+        }
+        for (path, headers) in [
+            (
+                "/notes.txt",
+                r#"[["content-type","text/plain; charset=utf-8"]]"#,
+            ),
+            ("/font.woff2", r#"[["content-type","font/woff2"]]"#),
+            ("/broken", "not json"),
+        ] {
+            conn.execute(
+                "INSERT INTO traffic_exchanges
+                    (timestamp_ms, method, host, path, status_code, response_headers_json, mime_type)
+                 VALUES (1, 'GET', 'old.test', ?1, 200, ?2, 'other')",
+                params![path, headers],
+            )?;
+        }
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let rows = query(&store, TrafficQueryFilter::default())?.rows;
+        let mime = |path: &str| {
+            rows.iter()
+                .find(|r| r.record.path == path)
+                .and_then(|r| r.mime_type)
+        };
+        assert_eq!(mime("/notes.txt"), Some(MimeClass::Text));
+        assert_eq!(mime("/font.woff2"), Some(MimeClass::Other));
+        assert_eq!(mime("/broken"), Some(MimeClass::Other));
+        assert!(rows.iter().all(|r| r.param_count.is_none() && !r.edited));
         Ok(())
     }
 }

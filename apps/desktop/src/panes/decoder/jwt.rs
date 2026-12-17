@@ -1,0 +1,1379 @@
+//! The JWT Workbench: a token (its header, payload and signature in their own colours), the
+//! decoded header and claims as JSON to edit (editing re-encodes the token), its signature
+//! (algorithm, key or secret, whether it verifies) and the attack helpers that build a new token
+//! from it. Verifying and signing use `penta_proxy::decoder_crypto`; nothing here is simulated.
+
+use penta_proxy::decoder_crypto::{
+    JwtKey, JwtVerification, jwt_sign, jwt_verify, load_jwt_keys, save_jwt_keys,
+};
+use penta_proxy::{DecoderStep, JwtInspectionResult, inspect_jwt, run_decoder_pipeline};
+use serde_json::{Map, Value};
+use weft::kit::{Banner, Tone};
+use weft::{Align, Builtin, Cx, El, Family, col, rich, row, span};
+
+use super::{Open, forge, muted_label, opener};
+use crate::App;
+use crate::panes::Pane;
+use crate::ui::{self, FadeScroll, Kind, Size, Tokens, color, form, space};
+
+/// A single-line field at the end of a form row.
+const FIELD_W: f32 = 260.0;
+/// The height of the JSON wells and the token's well.
+/// The token's editor, and the header and claims parts under it.
+const TOKEN_H: f32 = 96.0;
+const JSON_H: f32 = 220.0;
+
+/// The token, what is decoded from it, and what is built from it.
+pub(super) struct Workbench {
+    pub(super) input: String,
+    /// The token's inspection; an error also while the field is empty.
+    result: Result<JwtInspectionResult, String>,
+    /// The header and the claims as JSON text, as the token carries them or as last edited.
+    header: String,
+    payload: String,
+    header_error: Option<String>,
+    payload_error: Option<String>,
+    json_split: ui::SplitState,
+    keys: Keys,
+    /// The key signing and verifying use: one of `keys`, else `pasted_key`.
+    key_choice: Option<usize>,
+    pasted_key: String,
+    new_key_name: String,
+    new_key_material: String,
+    /// A changed key list is being written; the list takes no other change until it is.
+    keys_saving: bool,
+    /// Whether the token verifies with the key; none while there is no token or no key.
+    verified: Option<Result<JwtVerification, String>>,
+    sign_error: Option<String>,
+    helpers: Helpers,
+    resign_secret: String,
+}
+
+impl Default for Workbench {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            result: Err(String::new()),
+            header: String::new(),
+            payload: String::new(),
+            header_error: None,
+            payload_error: None,
+            json_split: ui::SplitState::default(),
+            keys: Keys::Idle,
+            key_choice: None,
+            pasted_key: String::new(),
+            new_key_name: String::new(),
+            new_key_material: String::new(),
+            keys_saving: false,
+            verified: None,
+            sign_error: None,
+            helpers: Helpers::default(),
+            resign_secret: String::new(),
+        }
+    }
+}
+
+/// The workspace's JWT key list (`.penta-vault-jwt-keys.json`, through `WorkspaceRoot`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Keys {
+    Idle,
+    Loading,
+    Loaded(Vec<JwtKey>),
+    Failed(String),
+}
+
+impl Keys {
+    fn list(&self) -> &[JwtKey] {
+        match self {
+            Keys::Loaded(keys) => keys,
+            _ => &[],
+        }
+    }
+}
+
+/// What each attack helper built from the token, until the token changes.
+#[derive(Default)]
+struct Helpers {
+    none: Option<Result<Built, String>>,
+    confusion: Option<Result<Built, String>>,
+    resign: Option<Result<Built, String>>,
+}
+
+/// A token an attack helper built, and what was checked about it.
+struct Built {
+    token: String,
+    note: String,
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Header,
+    Payload,
+}
+
+impl Workbench {
+    fn is_empty(&self) -> bool {
+        strip_bearer(&self.input).is_empty()
+    }
+
+    /// The key material signing and verifying use.
+    pub(super) fn chosen_key(&self) -> &str {
+        self.key_choice
+            .and_then(|i| self.keys.list().get(i))
+            .map_or(self.pasted_key.as_str(), |k| k.material.as_str())
+    }
+
+    fn ready(&self) -> bool {
+        !self.header.trim().is_empty()
+            && !self.payload.trim().is_empty()
+            && self.header_error.is_none()
+            && self.payload_error.is_none()
+    }
+
+    fn set_input(&mut self, value: &str) {
+        self.input = value.to_string();
+        self.sign_error = None;
+        self.result = inspect_jwt(&self.input);
+        match token_parts(&self.input).filter(|_| self.result.is_ok()) {
+            Some([h, p, _]) => {
+                self.header = decoded_text(h);
+                self.payload = decoded_text(p);
+            }
+            None => {
+                self.header.clear();
+                self.payload.clear();
+            }
+        }
+        self.header_error = None;
+        self.payload_error = None;
+        self.changed();
+    }
+
+    /// An edit of the header or the claims: once both are JSON objects, the token is built
+    /// again from them, its signature kept (so it no longer matches until it is signed).
+    fn edit(&mut self, side: Side, text: String) {
+        match side {
+            Side::Header => self.header = text,
+            Side::Payload => self.payload = text,
+        }
+        self.header_error = object_error(&self.header, "header");
+        self.payload_error = object_error(&self.payload, "claims");
+        self.sign_error = None;
+        if self.ready() {
+            self.input = reassemble(&self.input, &self.header, &self.payload);
+            self.result = inspect_jwt(&self.input);
+            self.changed();
+        }
+    }
+
+    /// The token or the key changed: what was built from them and whether it verifies is stale.
+    fn changed(&mut self) {
+        self.helpers = Helpers::default();
+        self.reverify();
+    }
+
+    fn reverify(&mut self) {
+        let key = self.chosen_key();
+        let verified =
+            (self.result.is_ok() && !key.trim().is_empty()).then(|| jwt_verify(&self.input, key));
+        self.verified = verified;
+    }
+
+    fn choose_key(&mut self, choice: Option<usize>) {
+        self.key_choice = choice;
+        self.reverify();
+    }
+
+    fn set_pasted_key(&mut self, key: String) {
+        self.pasted_key = key;
+        self.reverify();
+    }
+
+    /// Sign the header and claims as typed with the key; the token becomes the result.
+    fn sign(&mut self) {
+        match jwt_sign(&self.header, &self.payload, self.chosen_key()) {
+            Ok(token) => {
+                self.input = token;
+                self.sign_error = None;
+                self.result = inspect_jwt(&self.input);
+                self.changed();
+            }
+            Err(e) => self.sign_error = Some(e),
+        }
+    }
+
+    fn build_none(&mut self) {
+        self.helpers.none = Some(
+            alg_none_token(&self.header, &self.payload).map(|token| Built {
+                token,
+                note: "The header says alg none and the signature is empty.".to_string(),
+            }),
+        );
+    }
+
+    fn build_confusion(&mut self) {
+        let key = self.chosen_key();
+        if key.trim().is_empty() {
+            self.helpers.confusion = None;
+            return;
+        }
+        let built = key_confusion_token(&self.header, &self.payload, key).map(|token| {
+            let note = verified_note(&token, key, "the key above");
+            Built { token, note }
+        });
+        self.helpers.confusion = Some(built);
+    }
+
+    fn build_resign(&mut self) {
+        let secret = &self.resign_secret;
+        let built = resign_token(&self.header, &self.payload, secret).map(|token| {
+            let note = verified_note(&token, secret, "this secret");
+            Built { token, note }
+        });
+        self.helpers.resign = Some(built);
+    }
+}
+
+/// What a built token checks out as against `key`, said plainly.
+fn verified_note(token: &str, key: &str, what: &str) -> String {
+    match jwt_verify(token, key) {
+        Ok(v) if v.valid => format!("Verifies as {} with {what}.", v.algorithm),
+        Ok(v) => format!("Does not verify as {} with {what}.", v.algorithm),
+        Err(e) => format!("Could not be verified: {e}."),
+    }
+}
+
+// ---- Pure helpers -------------------------------------------------------------------------
+
+pub(super) fn strip_bearer(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7
+        && trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"bearer")
+        && trimmed.as_bytes()[6].is_ascii_whitespace()
+    {
+        trimmed[6..].trim()
+    } else {
+        trimmed
+    }
+}
+
+pub(super) fn is_insecure_alg(alg: &str) -> bool {
+    let lower = alg.trim().to_ascii_lowercase();
+    lower.is_empty() || lower == "none" || lower == "missing"
+}
+
+/// A token's three dot-separated parts, whatever they hold.
+fn token_parts(raw: &str) -> Option<[&str; 3]> {
+    let mut parts = strip_bearer(raw).split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(h), Some(p), Some(s), None) => Some([h, p, s]),
+        _ => None,
+    }
+}
+
+fn b64url_encode(bytes: &[u8]) -> String {
+    let out = run_decoder_pipeline(bytes, &[DecoderStep::Base64UrlEncode]);
+    String::from_utf8(out.final_output.0).unwrap_or_default()
+}
+
+fn decoded_text(segment: &str) -> String {
+    let out = run_decoder_pipeline(segment.as_bytes(), &[DecoderStep::Base64UrlDecode]);
+    String::from_utf8_lossy(&out.final_output.0).into_owned()
+}
+
+/// The compact token for a header and claims as JSON text (encoded as typed) and a signature
+/// already in Base64URL.
+fn assemble(header: &str, payload: &str, signature: &str) -> String {
+    format!(
+        "{}.{}.{signature}",
+        b64url_encode(header.as_bytes()),
+        b64url_encode(payload.as_bytes())
+    )
+}
+
+/// The token for the editors' header and claims, keeping what is already in `token`: the
+/// signature, and each segment whose editor text is still what the segment decodes to, byte for
+/// byte (a segment is not re-encoded from its lossy text unless it was edited).
+fn reassemble(token: &str, header: &str, payload: &str) -> String {
+    let [h, p, s] = token_parts(token).unwrap_or(["", "", ""]);
+    let segment = |kept: &str, text: &str| {
+        if !kept.is_empty() && decoded_text(kept) == text {
+            kept.to_string()
+        } else {
+            b64url_encode(text.as_bytes())
+        }
+    };
+    format!("{}.{}.{s}", segment(h, header), segment(p, payload))
+}
+
+fn parse_object(text: &str, what: &str) -> Result<Map<String, Value>, String> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(format!("The {what} must be a JSON object.")),
+        Err(e) => Err(format!("The {what} is not valid JSON: {e}.")),
+    }
+}
+
+/// Why `text` cannot be the header or the claims, none while it is empty (nothing typed yet).
+fn object_error(text: &str, what: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    parse_object(text, what).err()
+}
+
+/// The token with the header's `alg` set to `none` and no signature.
+pub(super) fn alg_none_token(header: &str, payload: &str) -> Result<String, String> {
+    let mut header = parse_object(header, "header")?;
+    parse_object(payload, "claims")?;
+    header.insert("alg".into(), Value::String("none".into()));
+    Ok(assemble(&Value::Object(header).to_string(), payload, ""))
+}
+
+/// The token as HS256 signed with `public_key` as the HMAC secret: what a server that picks the
+/// algorithm from the header accepts when it holds an RS256 public key.
+pub(super) fn key_confusion_token(
+    header: &str,
+    payload: &str,
+    public_key: &str,
+) -> Result<String, String> {
+    let mut header = parse_object(header, "header")?;
+    header.insert("alg".into(), Value::String("HS256".into()));
+    jwt_sign(&Value::Object(header).to_string(), payload, public_key)
+}
+
+/// The token signed again with `secret`: HS384 and HS512 are kept, any other algorithm becomes
+/// HS256.
+pub(super) fn resign_token(header: &str, payload: &str, secret: &str) -> Result<String, String> {
+    let mut header = parse_object(header, "header")?;
+    // The signer knows the names in capitals only, so a header's `hs512` is signed as HS512.
+    let alg = match header.get("alg").and_then(Value::as_str) {
+        Some(a) if a.eq_ignore_ascii_case("HS384") => "HS384",
+        Some(a) if a.eq_ignore_ascii_case("HS512") => "HS512",
+        _ => "HS256",
+    };
+    header.insert("alg".into(), Value::String(alg.into()));
+    jwt_sign(&Value::Object(header).to_string(), payload, secret)
+}
+
+// ---- Keys ---------------------------------------------------------------------------------
+
+/// Runs when the pane becomes active: the first time, read the workspace's JWT keys.
+pub(super) fn opened(app: &mut App) {
+    if app.decoder.jwt.keys == Keys::Idle {
+        load_keys(app);
+    }
+}
+
+pub(crate) fn set_jwt_input(app: &mut App, value: &str) {
+    app.decoder.jwt.set_input(value);
+}
+
+fn workspace_dir(app: &App) -> Option<std::path::PathBuf> {
+    app.host.as_ref().map(|h| h.workspace_dir.clone())
+}
+
+fn load_keys(app: &mut App) {
+    let Some(dir) = workspace_dir(app) else {
+        return;
+    };
+    app.decoder.jwt.keys = Keys::Loading;
+    let read = async move {
+        tokio::task::spawn_blocking(move || {
+            let root = penta_policy::WorkspaceRoot::open(&dir).map_err(|e| e.to_string())?;
+            load_jwt_keys(&root)
+        })
+        .await
+    };
+    app.spawn(read, |app, _, result| {
+        app.decoder.jwt.keys = match result.map_err(|e| e.to_string()).and_then(|r| r) {
+            Ok(keys) => Keys::Loaded(keys),
+            Err(e) => Keys::Failed(e),
+        };
+    });
+}
+
+/// Write `keys` as the workspace's key list; once written they are the list and `choose` moves
+/// the chosen key to match.
+fn store_keys(
+    app: &mut App,
+    keys: Vec<JwtKey>,
+    choose: impl FnOnce(Option<usize>) -> Option<usize> + Send + 'static,
+) {
+    let Some(dir) = workspace_dir(app) else {
+        return;
+    };
+    app.decoder.jwt.keys_saving = true;
+    let shown = keys.clone();
+    let write = async move {
+        tokio::task::spawn_blocking(move || {
+            let root = penta_policy::WorkspaceRoot::open(&dir).map_err(|e| e.to_string())?;
+            save_jwt_keys(&root, &keys)
+        })
+        .await
+    };
+    app.spawn(write, move |app, _, result| {
+        app.decoder.jwt.keys_saving = false;
+        match result.map_err(|e| e.to_string()).and_then(|r| r) {
+            Ok(()) => {
+                let d = &mut app.decoder.jwt;
+                d.key_choice = choose(d.key_choice).filter(|&i| i < shown.len());
+                d.keys = Keys::Loaded(shown);
+                d.reverify();
+            }
+            Err(e) => app.toast(Tone::Danger, e),
+        }
+    });
+}
+
+impl Workbench {
+    /// The key list a change starts from: only a loaded list with no save running, so a list
+    /// still loading (or that failed to) is never written over.
+    fn editable_keys(&self) -> Option<Vec<JwtKey>> {
+        match &self.keys {
+            Keys::Loaded(keys) if !self.keys_saving => Some(keys.clone()),
+            _ => None,
+        }
+    }
+
+    /// The list with the New key fields' key added (one of the same name replaced), and its
+    /// index; the fields are emptied. `None` when the list cannot change or the fields are empty.
+    fn with_new_key(&mut self) -> Option<(Vec<JwtKey>, usize)> {
+        let name = self.new_key_name.trim().to_string();
+        let material = self.new_key_material.trim().to_string();
+        if name.is_empty() || material.is_empty() {
+            return None;
+        }
+        let mut keys = self.editable_keys()?;
+        keys.retain(|k| k.name != name);
+        keys.push(JwtKey { name, material });
+        self.new_key_name.clear();
+        self.new_key_material.clear();
+        let at = keys.len() - 1;
+        Some((keys, at))
+    }
+}
+
+fn choice_after_removal(choice: Option<usize>, removed: usize) -> Option<usize> {
+    match choice {
+        Some(i) if i == removed => None,
+        Some(i) if i > removed => Some(i - 1),
+        other => other,
+    }
+}
+
+fn add_key(app: &mut App) {
+    if let Some((keys, at)) = app.decoder.jwt.with_new_key() {
+        store_keys(app, keys, move |_| Some(at));
+    }
+}
+
+fn remove_key(app: &mut App, index: usize) {
+    let Some(mut keys) = app.decoder.jwt.editable_keys() else {
+        return;
+    };
+    if index >= keys.len() {
+        return;
+    }
+    keys.remove(index);
+    store_keys(app, keys, move |choice| choice_after_removal(choice, index));
+}
+
+// ---- View ---------------------------------------------------------------------------------
+
+pub(super) fn view(app: &App, size: Size, cx: &Cx) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let w = &app.decoder.jwt;
+    let inner = (app.pane_width(cx, Pane::Decoder) - 2.0 * tk.inset).min(form::COLUMN_W);
+    let mut sections = vec![token_part(w, cx), decoded_parts(w, size, inner, cx)];
+    if let Ok(res) = &w.result {
+        sections.push(checks_section(res, size, cx));
+    }
+    sections.extend([
+        signature_section(app, size, cx),
+        helpers_section(w, size, cx),
+        forge::section(app, size, cx),
+        forge::attack_section(app, size, cx),
+    ]);
+    col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "decoder-jwt-scroll", ui::Surface::Island)
+        .pad_xy(tk.inset, tk.block)
+        .child(form::column(
+            "decoder-jwt-column",
+            form::sections("decoder-jwt-sections", sections),
+        ))
+}
+
+/// The token typed or pasted, and below it the same token with its three parts in their own
+/// colours.
+fn token_part(w: &Workbench, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mut well = col()
+        .key("decoder-jwt-token-body")
+        .w_full()
+        .gap(space::SM)
+        .child(
+            col().w_full().h(TOKEN_H).child(
+                ui::text_area("decoder-jwt-input", "JWT token input", &w.input)
+                    .placeholder("Paste a token, with or without a Bearer prefix: eyJhbGciOi…")
+                    .mono()
+                    .fill()
+                    .on_change(|s: &mut App, _, v: String| set_jwt_input(s, &v))
+                    .build(cx),
+            ),
+        );
+    if let Some([h, p, s]) = token_parts(&w.input).filter(|_| !w.is_empty()) {
+        let [header, payload, signature] = parts_ink(t);
+        let dot = |e: &str| span(e.to_string()).color(t.colors.text_muted);
+        let colored = rich([
+            span(h.to_string()).color(header),
+            dot("."),
+            span(p.to_string()).color(payload),
+            dot("."),
+            span(s.to_string()).color(signature),
+        ])
+        .key("decoder-jwt-colored")
+        .family(Family::Mono)
+        .font_size(ui::text::data_size(t))
+        .line_height(tk.text.label.line)
+        .wrap(true)
+        .break_words(true)
+        .selectable()
+        .w_full();
+        let legend =
+            |key: &str, words: &str, ink| ui::text::label(t, words).key(key).color(ink).shrink(0.0);
+        well = well.child(
+            col()
+                .w_full()
+                .pad_xy(tk.inset, 0.0)
+                .pad_edges(weft::Edges {
+                    top: 0.0,
+                    right: tk.inset,
+                    bottom: tk.block,
+                    left: tk.inset,
+                })
+                .gap(space::SM)
+                .child(colored)
+                .child(
+                    row()
+                        .key("decoder-jwt-legend")
+                        .gap(tk.block)
+                        .child(legend("decoder-jwt-legend-header", "Header", header))
+                        .child(legend("decoder-jwt-legend-payload", "Payload", payload))
+                        .child(legend(
+                            "decoder-jwt-legend-signature",
+                            "Signature",
+                            signature,
+                        )),
+                ),
+        );
+    }
+    if !w.is_empty()
+        && let Err(err) = &w.result
+    {
+        well = well.child(
+            col().w_full().pad_xy(0.0, 0.0).child(
+                Banner::callout("decoder-jwt-error", Tone::Danger, err.clone())
+                    .title("Not a JWT")
+                    .build(cx),
+            ),
+        );
+    }
+    ui::part("decoder-jwt-token-part")
+        .title("Token")
+        .well(well)
+        .build(t)
+}
+
+/// The inks of the header, the payload and the signature.
+fn parts_ink(t: &weft::Theme) -> [weft::Color; 3] {
+    use color::Hue;
+    [Hue::Red, Hue::Purple, Hue::Blue].map(|h| color::hue(t, h))
+}
+
+/// The header and the claims as JSON to edit, side by side where there is room.
+fn decoded_parts(w: &Workbench, size: Size, width: f32, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let editable = w.result.is_ok() || w.is_empty();
+    let side = |key: &str, title: &str, text: &str, error: &Option<String>, side: Side| {
+        let body = if editable {
+            let mut c = col().w_full().grow(1.0).min_h(0.0).child(
+                ui::text_area(key, title, text)
+                    .placeholder("{ }")
+                    .mono()
+                    .fill()
+                    .on_change(move |s: &mut App, _, v: String| s.decoder.jwt.edit(side, v))
+                    .build(cx),
+            );
+            if let Some(err) = error {
+                c = c.child(
+                    ui::text::label(t, err.clone())
+                        .key(format!("{key}-error"))
+                        .color(t.colors.danger)
+                        .pad_xy(tk.inset, space::SM)
+                        .max_lines(3),
+                );
+            }
+            c
+        } else {
+            col().w_full().grow(1.0).pad_xy(tk.inset, space::MD).child(
+                muted_label(
+                    t,
+                    "The token does not decode, so there is nothing to edit yet.",
+                )
+                .max_lines(2),
+            )
+        };
+        ui::part(format!("{key}-part"))
+            .title(title)
+            .well(body)
+            .build(t)
+    };
+    let header = side(
+        "decoder-jwt-header",
+        "Header",
+        &w.header,
+        &w.header_error,
+        Side::Header,
+    );
+    let claims = side(
+        "decoder-jwt-payload",
+        "Claims",
+        &w.payload,
+        &w.payload_error,
+        Side::Payload,
+    );
+    let stacked = size == Size::Compact;
+    let height = if stacked { 2.0 * JSON_H } else { JSON_H };
+    ui::split(
+        "decoder-jwt-json",
+        "Resize the header and the claims",
+        &w.json_split,
+        (width, height),
+    )
+    .min(220.0, 220.0)
+    .stack(stacked)
+    .build(cx, header, claims, |s| &mut s.decoder.jwt.json_split)
+    .w_full()
+    .h(height)
+}
+
+/// What the audit says about the token: signature present, expiry and the findings.
+fn checks_section(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
+    let (sig, sig_tone) = if res.signature_b64.is_empty() {
+        ("Empty", Tone::Danger)
+    } else {
+        ("Present", Tone::Neutral)
+    };
+    let (exp, exp_tone) = match res.expired {
+        None => ("No exp claim", Tone::Warning),
+        Some(true) => ("Expired", Tone::Warning),
+        Some(false) => ("Active", Tone::Success),
+    };
+    let mut rows = vec![
+        form::row(
+            cx,
+            "decoder-jwt-sig",
+            size,
+            "Signature",
+            "",
+            ui::tag(cx, sig, sig_tone),
+        ),
+        form::row(
+            cx,
+            "decoder-jwt-exp",
+            size,
+            "Expiry",
+            "",
+            ui::tag(cx, exp, exp_tone),
+        ),
+    ];
+    for (i, f) in res.findings.iter().enumerate() {
+        rows.push(form::row(
+            cx,
+            &format!("decoder-jwt-finding-{i}"),
+            size,
+            &f.code,
+            &f.message,
+            ui::tag(
+                cx,
+                ui::text::capitalize(&f.severity.to_lowercase()),
+                ui::tool::severity_tone(&f.severity),
+            ),
+        ));
+    }
+    let flagged = res.findings.len();
+    let description = if flagged == 0 {
+        "No audit check flagged this token.".to_string()
+    } else {
+        format!(
+            "{flagged} audit {} flagged this token.",
+            if flagged == 1 { "check" } else { "checks" }
+        )
+    };
+    form::section(
+        cx,
+        "decoder-jwt-checks",
+        "Token checks",
+        Some(&description),
+        rows,
+    )
+}
+
+/// The algorithm, the key or secret, whether the signature verifies, signing with the key, and
+/// the workspace's key list.
+fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let d = &app.decoder;
+    let w = &d.jwt;
+
+    let (alg, alg_tone) = match &w.result {
+        Ok(res) => (
+            res.algorithm.clone(),
+            if is_insecure_alg(&res.algorithm) {
+                Tone::Danger
+            } else {
+                Tone::Neutral
+            },
+        ),
+        Err(_) => ("No token".to_string(), Tone::Neutral),
+    };
+    let keys = w.keys.list();
+    let mut choices: Vec<String> = keys.iter().map(|k| k.name.clone()).collect();
+    choices.push("Pasted key".to_string());
+    let chosen = w
+        .key_choice
+        .filter(|&i| i < keys.len())
+        .unwrap_or(keys.len());
+    let key_select = ui::select("decoder-jwt-key", "Key or secret")
+        .options(choices.iter().map(String::as_str))
+        .selected(Some(chosen))
+        .open(d.open == Some(Open::JwtKey))
+        .on_open(opener(Open::JwtKey))
+        .on_choose(|s: &mut App, i| {
+            s.decoder.open = None;
+            let choice = (i < s.decoder.jwt.keys.list().len()).then_some(i);
+            s.decoder.jwt.choose_key(choice);
+        })
+        .max_w(FIELD_W)
+        .build(cx);
+    let key_empty = w.chosen_key().trim().is_empty();
+
+    let mut rows = vec![
+        form::row(
+            cx,
+            "decoder-jwt-alg",
+            size,
+            "Algorithm",
+            "From the header's alg. Edit the header to change it.",
+            ui::tag(cx, alg, alg_tone),
+        ),
+        form::row(
+            cx,
+            "decoder-jwt-key-row",
+            size,
+            "Key or secret",
+            "An HMAC secret, or an RSA or P-256 key as PEM or JWK. Verifying takes a public key.",
+            key_select,
+        ),
+    ];
+    if w.key_choice.is_none() {
+        rows.push(form::stacked(
+            cx,
+            "decoder-jwt-pasted-key-row",
+            "Secret or key",
+            "Used for this session only; add it to the list below to keep it.",
+            ui::text_area("decoder-jwt-pasted-key", "Pasted JWT key", &w.pasted_key)
+                .placeholder("Secret, or -----BEGIN PUBLIC KEY-----")
+                .mono()
+                .height(84.0)
+                .on_change(|s: &mut App, _, v: String| s.decoder.jwt.set_pasted_key(v))
+                .build(cx),
+        ));
+    }
+    rows.push(
+        col()
+            .key("decoder-jwt-verify-result")
+            .w_full()
+            .pad_xy(0.0, tk.block)
+            .child(verify_result(w, cx)),
+    );
+    rows.push(form::row(
+        cx,
+        "decoder-jwt-sign-row",
+        size,
+        "Sign",
+        "Signs the header and claims above with this key, as typed, and puts the token in the Token field.",
+        ui::button(cx, "decoder-jwt-sign-btn", "Sign", Kind::Quiet)
+            .disabled(key_empty || !w.ready())
+            .on_press(|s: &mut App, _| s.decoder.jwt.sign())
+            .build(cx),
+    ));
+    if let Some(err) = &w.sign_error {
+        rows.push(
+            col().w_full().pad_xy(0.0, tk.block).child(
+                Banner::callout("decoder-jwt-sign-error", Tone::Danger, err.clone())
+                    .title("Could not sign")
+                    .build(cx),
+            ),
+        );
+    }
+    rows.push(keys_list(app, size, cx));
+    form::section(
+        cx,
+        "decoder-jwt-signature",
+        "Signature",
+        Some("Whether the token's signature verifies with a key you give."),
+        rows,
+    )
+}
+
+/// Whether the signature verifies, said plainly: it does, it does not, it cannot be checked, or
+/// there is no key yet.
+fn verify_result(w: &Workbench, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let unsigned = w
+        .result
+        .as_ref()
+        .is_ok_and(|r| is_insecure_alg(&r.algorithm));
+    if unsigned {
+        return Banner::callout(
+            "decoder-jwt-unsigned",
+            Tone::Warning,
+            "The alg is none, so the token carries no signature to check. A server that accepts it trusts the header.",
+        )
+        .title("Nothing to verify")
+        .build(cx);
+    }
+    match &w.verified {
+        Some(Ok(v)) if v.valid => Banner::callout(
+            "decoder-jwt-valid",
+            Tone::Success,
+            format!("The {} signature matches this key.", v.algorithm),
+        )
+        .title("Signature valid")
+        .build(cx),
+        Some(Ok(v)) => Banner::callout(
+            "decoder-jwt-invalid",
+            Tone::Danger,
+            format!("The {} signature does not match this key.", v.algorithm),
+        )
+        .title("Signature invalid")
+        .build(cx),
+        Some(Err(e)) => Banner::callout("decoder-jwt-unverifiable", Tone::Danger, e.clone())
+            .title("Could not verify")
+            .build(cx),
+        None => {
+            let words = if w.is_empty() || w.result.is_err() {
+                "Paste a token to check its signature."
+            } else {
+                "Enter a secret or choose a key to check the signature."
+            };
+            muted_label(t, words).key("decoder-jwt-no-key")
+        }
+    }
+}
+
+/// Three ways to build a new token from the header and claims above, each showing the token.
+fn helpers_section(w: &Workbench, size: Size, cx: &Cx) -> El<App> {
+    let ready = w.ready();
+    let key_empty = w.chosen_key().trim().is_empty();
+    let with_result = |line: El<App>, key: &str, shown: &Option<Result<Built, String>>| {
+        col()
+            .w_full()
+            .child(line)
+            .children(shown.as_ref().map(|r| built_result(cx, key, r)))
+    };
+    let rows = vec![
+        with_result(
+            form::row(
+                cx,
+                "decoder-jwt-helper-none",
+                size,
+                "Algorithm none",
+                "Sets alg to none and drops the signature, for a server that trusts the header.",
+                ui::button(cx, "decoder-jwt-none-btn", "Build token", Kind::Quiet)
+                    .disabled(!ready)
+                    .on_press(|s: &mut App, _| s.decoder.jwt.build_none())
+                    .build(cx),
+            ),
+            "decoder-jwt-none",
+            &w.helpers.none,
+        ),
+        with_result(
+            form::row(
+                cx,
+                "decoder-jwt-helper-confusion",
+                size,
+                "Key confusion",
+                "Signs as HS256 with the key above as the secret. Choose the server's RS256 public key as that key.",
+                ui::button(cx, "decoder-jwt-confusion-btn", "Build token", Kind::Quiet)
+                    .disabled(!ready || key_empty)
+                    .on_press(|s: &mut App, _| s.decoder.jwt.build_confusion())
+                    .build(cx)
+                    .tooltip(if key_empty {
+                        "A public key is needed: choose or paste one above"
+                    } else {
+                        "Build the key confusion token"
+                    }),
+            ),
+            "decoder-jwt-confusion",
+            &w.helpers.confusion,
+        ),
+        with_result(
+            form::row(
+                cx,
+                "decoder-jwt-helper-resign",
+                size,
+                "Re-sign with a secret",
+                "Signs the header and claims with the secret you give, as HS256 (HS384 and HS512 are kept).",
+                ui::controls(
+                    cx,
+                    [
+                        ui::field(
+                            cx,
+                            "decoder-jwt-resign-secret",
+                            "Secret to sign with",
+                            w.resign_secret.clone(),
+                        )
+                        .placeholder("Secret")
+                        .on_change(|s: &mut App, _, v| s.decoder.jwt.resign_secret = v)
+                        .build(cx)
+                        .w(160.0),
+                        ui::button(cx, "decoder-jwt-resign-btn", "Re-sign", Kind::Quiet)
+                            .disabled(!ready || w.resign_secret.is_empty())
+                            .on_press(|s: &mut App, _| s.decoder.jwt.build_resign())
+                            .build(cx),
+                    ],
+                ),
+            ),
+            "decoder-jwt-resigned",
+            &w.helpers.resign,
+        ),
+    ];
+    form::section(
+        cx,
+        "decoder-jwt-helpers",
+        "Attack helpers",
+        Some("Each builds a new token from the header and claims above and shows it here."),
+        rows,
+    )
+}
+
+/// The token a helper built, with what was checked about it, or why it could not be built.
+fn built_result(cx: &Cx, key: &str, shown: &Result<Built, String>) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let body = col()
+        .key(format!("{key}-result"))
+        .w_full()
+        .gap(tk.gap)
+        .pad_xy(0.0, tk.block);
+    match shown {
+        Err(e) => body.child(
+            Banner::callout(format!("{key}-error"), Tone::Danger, e.clone())
+                .title("Could not build the token")
+                .build(cx),
+        ),
+        Ok(built) => {
+            let (copy, load) = (built.token.clone(), built.token.clone());
+            body.child(
+                ui::code_view(
+                    format!("{key}-token"),
+                    built.token.clone(),
+                    ui::text_version(&built.token),
+                )
+                .max_height(TOKEN_H)
+                .build(cx),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(tk.gap)
+                    .align(Align::Center)
+                    .child(
+                        ui::text::label(t, built.note.clone())
+                            .key(format!("{key}-note"))
+                            .color(t.colors.text_muted)
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .max_lines(2),
+                    )
+                    .child(
+                        ui::button(cx, &format!("{key}-use"), "Use as token", Kind::Ghost)
+                            .on_press(move |s: &mut App, _| set_jwt_input(s, &load))
+                            .build(cx)
+                            .shrink(0.0),
+                    )
+                    .child(
+                        ui::icon_button(cx, &format!("{key}-copy"), "Copy token", Builtin::Copy)
+                            .on_press(move |s: &mut App, act| {
+                                act.copy(copy.clone());
+                                s.toast(Tone::Neutral, "Copied the token.");
+                            })
+                            .build(cx)
+                            .shrink(0.0),
+                    ),
+            )
+        }
+    }
+}
+
+/// The workspace's key list: loading, failed, empty, or the keys by name; and the add form.
+fn keys_list(app: &App, size: Size, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let d = &app.decoder;
+    let mut list = col()
+        .key("decoder-jwt-keys")
+        .w_full()
+        .gap(tk.gap)
+        .pad_xy(0.0, tk.block);
+    list = match &d.jwt.keys {
+        Keys::Idle | Keys::Loading => list.child(
+            ui::text::label(t, "Reading the workspace's keys…")
+                .key("decoder-jwt-keys-loading")
+                .color(t.colors.text_muted),
+        ),
+        Keys::Failed(e) => list.child(
+            Banner::callout("decoder-jwt-keys-error", Tone::Danger, e.clone())
+                .title("Could not read the key list")
+                .build(cx),
+        ),
+        Keys::Loaded(keys) if keys.is_empty() => list.child(
+            ui::text::label(
+                t,
+                "No saved keys. Add one below to keep it in this workspace.",
+            )
+            .key("decoder-jwt-keys-empty")
+            .color(t.colors.text_muted),
+        ),
+        Keys::Loaded(keys) => keys.iter().enumerate().fold(list, |list, (i, key)| {
+            list.child(
+                row()
+                    .key(format!("decoder-jwt-key-{i}"))
+                    .w_full()
+                    .h(tk.control_h)
+                    .gap(tk.gap)
+                    .align(Align::Center)
+                    .child(ui::text::label(t, key.name.clone()).w(0.0).grow(1.0))
+                    .child(
+                        ui::icon_button(
+                            cx,
+                            &format!("decoder-jwt-key-remove-{i}"),
+                            &format!("Remove key {}", key.name),
+                            Builtin::Close,
+                        )
+                        .disabled(d.jwt.keys_saving)
+                        .on_press(move |s: &mut App, _| remove_key(s, i))
+                        .build(cx)
+                        .tooltip("Remove key"),
+                    ),
+            )
+        }),
+    };
+    let can_add = matches!(d.jwt.keys, Keys::Loaded(_))
+        && !d.jwt.keys_saving
+        && !d.jwt.new_key_name.trim().is_empty()
+        && !d.jwt.new_key_material.trim().is_empty();
+    list.child(form::row(
+        cx,
+        "decoder-jwt-key-name-row",
+        size,
+        "New key",
+        "A name, then the secret or key below. A key of the same name is replaced.",
+        ui::controls(
+            cx,
+            [
+                ui::field(
+                    cx,
+                    "decoder-jwt-key-name",
+                    "Key name",
+                    d.jwt.new_key_name.clone(),
+                )
+                .placeholder("Staging HS256")
+                .on_change(|s: &mut App, _, v| s.decoder.jwt.new_key_name = v)
+                .build(cx)
+                .w(160.0),
+                ui::button(cx, "decoder-jwt-key-add", "Add key", Kind::Quiet)
+                    .disabled(!can_add)
+                    .on_press(|s: &mut App, _| add_key(s))
+                    .build(cx),
+            ],
+        ),
+    ))
+    .child(
+        ui::text_area(
+            "decoder-jwt-key-material",
+            "New key material",
+            &d.jwt.new_key_material,
+        )
+        .placeholder("Secret, PEM or JWK")
+        .mono()
+        .height(64.0)
+        .on_change(|s: &mut App, _, v: String| s.decoder.jwt.new_key_material = v)
+        .build(cx),
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use penta_proxy::jwt_attack::{JwtForgeOptions, forge_jwt_variants};
+
+    use super::*;
+
+    const SAMPLE: &str =
+        "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1c2VyLTEwMSIsInJvbGUiOiJhdWRpdG9yIn0.";
+    const HEADER: &str = r#"{"alg":"HS256","typ":"JWT"}"#;
+    const CLAIMS: &str = r#"{"sub":"user-101","role":"auditor"}"#;
+    const PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEexample\n-----END PUBLIC KEY-----\n";
+
+    /// A workbench holding `token`, with `key` as its pasted key.
+    fn bench(token: &str, key: &str) -> Workbench {
+        let mut w = Workbench::default();
+        w.set_input(token);
+        w.set_pasted_key(key.to_string());
+        w
+    }
+
+    fn valid(w: &Workbench) -> Option<bool> {
+        w.verified.as_ref().map(|v| v.as_ref().unwrap().valid)
+    }
+
+    fn signature(token: &str) -> &str {
+        token_parts(token).unwrap()[2]
+    }
+
+    #[test]
+    fn hs256_verifies_with_the_right_secret_and_not_the_wrong_one() {
+        let token = jwt_sign(HEADER, CLAIMS, "right").unwrap();
+        assert_eq!(valid(&bench(&token, "right")), Some(true));
+        assert_eq!(valid(&bench(&token, "wrong")), Some(false));
+        assert_eq!(valid(&bench(&token, "")), None, "no key, nothing checked");
+        // The key can change after the token: the result follows it.
+        let mut w = bench(&token, "wrong");
+        w.set_pasted_key("right".to_string());
+        assert_eq!(valid(&w), Some(true));
+    }
+
+    #[test]
+    fn re_signing_changes_the_signature_and_verifies_with_the_new_secret() {
+        let token = jwt_sign(HEADER, CLAIMS, "old").unwrap();
+        let mut w = bench(&token, "old");
+        w.resign_secret = "new".to_string();
+        w.build_resign();
+        let built = w.helpers.resign.take().unwrap().unwrap();
+        assert_ne!(signature(&built.token), signature(&token));
+        assert!(jwt_verify(&built.token, "new").unwrap().valid);
+        assert!(!jwt_verify(&built.token, "old").unwrap().valid);
+        assert!(built.note.contains("Verifies as HS256"));
+    }
+
+    #[test]
+    fn re_signing_keeps_hs512_and_turns_other_algorithms_into_hs256() {
+        let hs512 = r#"{"alg":"HS512","typ":"JWT"}"#;
+        let token = resign_token(hs512, CLAIMS, "k").unwrap();
+        assert_eq!(jwt_verify(&token, "k").unwrap().algorithm, "HS512");
+        let token = resign_token(r#"{"alg":"RS256"}"#, CLAIMS, "k").unwrap();
+        assert_eq!(jwt_verify(&token, "k").unwrap().algorithm, "HS256");
+        assert!(resign_token("{not json", CLAIMS, "k").is_err());
+    }
+
+    #[test]
+    fn alg_none_has_an_empty_signature_and_says_none() {
+        let token = jwt_sign(HEADER, CLAIMS, "secret").unwrap();
+        let mut w = bench(&token, "secret");
+        w.build_none();
+        let built = w.helpers.none.take().unwrap().unwrap();
+        let res = inspect_jwt(&built.token).unwrap();
+        assert_eq!(res.algorithm, "none");
+        assert_eq!(res.header_json["alg"], "none");
+        assert_eq!(
+            res.header_json["typ"], "JWT",
+            "the rest of the header stays"
+        );
+        assert_eq!(res.payload_json["role"], "auditor");
+        assert!(res.signature_b64.is_empty());
+        assert!(built.token.ends_with('.'));
+    }
+
+    #[test]
+    fn key_confusion_verifies_as_hs256_with_the_public_key_bytes() {
+        let rs256 = assemble(r#"{"alg":"RS256","typ":"JWT"}"#, CLAIMS, "c2ln");
+        let mut w = bench(&rs256, PUBLIC_KEY);
+        w.build_confusion();
+        let built = w.helpers.confusion.take().unwrap().unwrap();
+        let v = jwt_verify(&built.token, PUBLIC_KEY).unwrap();
+        assert_eq!(v.algorithm, "HS256");
+        assert!(v.valid);
+        assert!(!jwt_verify(&built.token, "other").unwrap().valid);
+        assert!(built.note.contains("the key above"));
+        // No key, nothing to confuse.
+        assert!(key_confusion_token(HEADER, CLAIMS, "").is_err());
+    }
+
+    #[test]
+    fn re_signing_keeps_the_hmac_family_of_a_lowercase_alg() {
+        let token = resign_token(r#"{"alg":"hs512"}"#, CLAIMS, "k").unwrap();
+        let v = jwt_verify(&token, "k").unwrap();
+        assert_eq!(v.algorithm, "HS512");
+        assert!(v.valid);
+        let token = resign_token(r#"{"alg":"Hs384"}"#, CLAIMS, "k").unwrap();
+        assert_eq!(jwt_verify(&token, "k").unwrap().algorithm, "HS384");
+    }
+
+    #[test]
+    fn editing_one_segment_leaves_the_other_byte_for_byte() {
+        // A header segment as another encoder wrote it, with padding.
+        let header = format!("{}==", b64url_encode(br#"{"alg":"HS256" }"#));
+        let token = format!("{header}.{}.c2ln", b64url_encode(CLAIMS.as_bytes()));
+        let mut w = Workbench::default();
+        w.set_input(&token);
+        assert!(w.result.is_ok(), "{:?}", w.result);
+        w.edit(Side::Payload, r#"{"sub":"other"}"#.into());
+        let [h, p, s] = token_parts(&w.input).unwrap();
+        assert_eq!(h, header, "the header was not edited");
+        assert_eq!(s, "c2ln");
+        assert_eq!(decoded_text(p), r#"{"sub":"other"}"#);
+    }
+
+    #[test]
+    fn key_confusion_with_no_key_builds_nothing() {
+        let token = jwt_sign(HEADER, CLAIMS, "k").unwrap();
+        let mut w = bench(&token, "  ");
+        w.build_confusion();
+        assert!(w.helpers.confusion.is_none());
+    }
+
+    #[test]
+    fn editing_the_claims_builds_the_token_again_and_keeps_its_signature() {
+        let token = jwt_sign(HEADER, CLAIMS, "k").unwrap();
+        let mut w = bench(&token, "k");
+        assert_eq!(w.payload, CLAIMS);
+        w.edit(
+            Side::Payload,
+            r#"{"sub":"user-101","role":"admin"}"#.to_string(),
+        );
+        let res = inspect_jwt(&w.input).unwrap();
+        assert_eq!(res.payload_json["role"], "admin");
+        assert_eq!(signature(&w.input), signature(&token));
+        assert_eq!(
+            valid(&w),
+            Some(false),
+            "the old signature no longer matches"
+        );
+        w.sign();
+        assert_eq!(valid(&w), Some(true), "signing again makes it verify");
+        // Not JSON: said so, and the token stays as it was.
+        let before = w.input.clone();
+        w.edit(Side::Header, "{\"alg\":".to_string());
+        assert!(w.header_error.is_some());
+        assert_eq!(w.input, before);
+        w.edit(Side::Header, r#"["a"]"#.to_string());
+        assert!(w.header_error.as_deref().unwrap().contains("JSON object"));
+    }
+
+    #[test]
+    fn a_token_is_built_from_the_editors_when_the_field_is_empty() {
+        let mut w = Workbench::default();
+        w.edit(Side::Header, HEADER.to_string());
+        assert!(w.input.is_empty(), "claims are still missing");
+        w.edit(Side::Payload, CLAIMS.to_string());
+        assert_eq!(inspect_jwt(&w.input).unwrap().algorithm, "HS256");
+        assert!(w.input.ends_with('.'), "unsigned until it is signed");
+    }
+
+    #[test]
+    fn forge_cracks_a_weak_secret_and_offers_the_variants() {
+        let token = jwt_sign(HEADER, CLAIMS, "secret").unwrap();
+        let forged = forge_jwt_variants(&token, &JwtForgeOptions::default()).unwrap();
+        assert_eq!(forged.cracked_secret.as_deref(), Some("secret"));
+        assert!(forged.variants.iter().any(|v| v.id == "alg-none-none"));
+        assert!(
+            forged
+                .variants
+                .iter()
+                .any(|v| v.id == "weak-secret-resigned")
+        );
+    }
+
+    const EC_PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEf83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEXH8UTNG72bfocs3+257rn0s2ldbqkLJK2KRiMohYjlrQ==\n-----END PUBLIC KEY-----";
+    /// RFC 7515 appendix A.3.
+    const ES256_TOKEN: &str = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q";
+
+    #[test]
+    fn a_pasted_public_key_verifies_an_es256_token_and_a_different_key_does_not() {
+        let mut w = Workbench::default();
+        w.set_input(ES256_TOKEN);
+        w.set_pasted_key(EC_PUBLIC_KEY.into());
+        assert!(matches!(&w.verified, Some(Ok(v)) if v.valid));
+        w.set_pasted_key("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----".into());
+        assert!(!matches!(&w.verified, Some(Ok(v)) if v.valid));
+    }
+
+    #[test]
+    fn the_key_list_changes_only_when_loaded_and_not_saving() {
+        let key = |n: &str| JwtKey {
+            name: n.into(),
+            material: "s".into(),
+        };
+        let mut d = Workbench {
+            new_key_name: "new".into(),
+            new_key_material: "secret".into(),
+            ..Workbench::default()
+        };
+        for keys in [Keys::Idle, Keys::Loading, Keys::Failed("unreadable".into())] {
+            d.keys = keys;
+            assert!(d.with_new_key().is_none());
+            assert_eq!(d.new_key_name, "new", "the typed key is kept");
+        }
+        d.keys = Keys::Loaded(vec![key("a"), key("new")]);
+        d.keys_saving = true;
+        assert!(d.with_new_key().is_none());
+        assert!(d.editable_keys().is_none());
+        d.keys_saving = false;
+        let (keys, at) = d.with_new_key().unwrap_or_default();
+        assert_eq!(
+            keys.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
+            ["a", "new"]
+        );
+        assert_eq!(at, 1);
+        assert!(d.new_key_name.is_empty());
+        assert_eq!(
+            d.key_choice, None,
+            "the choice moves only once the save succeeds"
+        );
+
+        assert_eq!(choice_after_removal(Some(2), 0), Some(1));
+        assert_eq!(choice_after_removal(Some(0), 0), None);
+        assert_eq!(choice_after_removal(Some(0), 1), Some(0));
+    }
+
+    #[test]
+    fn jwt_alg_none_verify_and_bearer_prefix() {
+        let res = inspect_jwt(&format!("Bearer {SAMPLE}")).unwrap();
+        assert!(is_insecure_alg(&res.algorithm));
+        assert!(inspect_jwt("a.b").is_err());
+        assert!(inspect_jwt("").is_err());
+        assert_eq!(strip_bearer("  bearer\tx.y.z "), "x.y.z");
+        assert_eq!(strip_bearer("Bearé"), "Bearé");
+    }
+
+    #[test]
+    fn jwt_inspection_flags_insecure_sample_token() {
+        let res = inspect_jwt(SAMPLE).unwrap();
+        assert_eq!(res.algorithm, "none");
+        assert!(res.signature_b64.is_empty());
+        assert!(res.findings.iter().any(|f| f.code == "JWT-ALG-NONE"));
+        assert!(res.findings.iter().any(|f| f.code == "JWT-EMPTY-SIG"));
+        assert!(res.findings.iter().any(|f| f.code == "JWT-MISSING-EXP"));
+    }
+}

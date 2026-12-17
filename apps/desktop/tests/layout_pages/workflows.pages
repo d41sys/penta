@@ -1,0 +1,120 @@
+== canonical-filter-dfir
+press workflows-suite-filter
+tick 100
+press workflows-suite-filter:list:6
+tick 100
+settle
+== canonical-dry-run
+press workflows-item-blue-detection-cti-dfir
+tick 100
+press workflows-dry-run
+tick 400
+settle
+== canonical-filter-all
+press workflows-suite-filter
+tick 100
+press workflows-suite-filter:list:0
+tick 100
+press workflows-item-hardware-ot-purple
+press workflows-dry-run
+tick 400
+settle
+== canonical-search-empty
+focus workflows-search:input
+type zz-no-such-workflow
+tick 100
+settle
+== canonical-search-cleared
+press workflows-list-clear
+tick 100
+settle
+== suites
+press workflows-tabs:1
+tick 400
+settle
+== suites-dfir
+press workflows-suite-dfir-purple
+tick 100
+settle
+== bench-empty
+press workflows-tabs:2
+tick 100
+settle
+expect workflows-bench-history-empty w > 100
+expect workflows-bench-cases-empty w > 100
+expect workflows-bench-detail-empty w > 100
+== bench-budgets
+press workflows-bench-budgets
+tick 100
+settle
+expect workflows-bench-budgets-dialog-primary w > 20
+== bench-budgets-invalid
+focus workflows-bench-budget-context:input
+key a cmd
+type zz
+tick 100
+settle
+expect workflows-bench-budgets-error w > 100
+== bench-budgets-strict
+key a cmd
+type 1
+tick 100
+settle
+press workflows-bench-budgets-dialog-primary
+tick 100
+settle
+expect-missing workflows-bench-budgets-error
+== bench-run-failed-case
+press workflows-bench-run
+tick 100
+settle
+expect-missing workflows-bench-running
+expect workflows-bench-case-BENCH-04 w > 100
+expect workflows-bench-row-0 w > 100
+expect workflows-bench-notes text contains Context
+== bench-rerun-failed
+press workflows-bench-rerun
+tick 100
+settle
+expect-missing workflows-bench-running
+expect workflows-bench-run-2 w > 100
+expect-missing workflows-bench-case-BENCH-01
+== bench-first-run-chosen
+press workflows-bench-run-1
+tick 100
+settle
+expect workflows-bench-case-BENCH-01 w > 100
+== bench-case-passed
+press workflows-bench-case-BENCH-01
+tick 100
+settle
+== bench-budgets-default
+press workflows-bench-budgets
+tick 100
+settle
+focus workflows-bench-budget-context:input
+key a cmd
+type 3000
+press workflows-bench-budgets-dialog-primary
+tick 100
+settle
+press workflows-bench-run
+tick 100
+settle
+expect-missing workflows-bench-running
+expect workflows-bench-case-BENCH-06 w > 100
+== cbom
+press workflows-tabs:3
+tick 100
+settle
+== cbom-json
+press workflows-cbom-view:1
+tick 200
+settle
+== cbom-empty-input
+press workflows-cbom-view:0
+focus workflows-cbom-input:area
+key a cmd
+key Backspace
+tick 100
+settle

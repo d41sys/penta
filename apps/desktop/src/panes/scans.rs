@@ -3,21 +3,26 @@
 
 mod detail;
 mod host;
+pub(crate) use host::ScanRegistry;
 mod model;
 mod wizard;
 
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Align, Builtin, Cx, El, col, el, row, wrap_row};
+use weft::kit::{ContextMenuModel, MenuOption, Tone};
+use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
-use crate::host::Detail;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, color, space, text as role, text_w};
+use crate::panes::editor::pair;
+use crate::panes::history::HistoryDetail;
+use crate::panes::message::Message;
+use crate::ui::{self, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
+
+use penta_proxy::active::AuditRequest;
 
 use model::{
-    DetailTab, SEVERITIES, ScanControlAction, ScanState, ScanTaskDetail, ScanTaskSummary,
-    ScanUiEvent, SelectedFinding, TaskFilter, filter_tasks, issue_total, severity_short_prefix,
-    severity_tone, state_tone, upsert_task,
+    DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSpec,
+    ScanTaskSummary, ScanUiEvent, SelectedFinding, TaskFilter, filter_tasks, issue_total,
+    progress_fraction, upsert_task,
 };
 use wizard::WizardState;
 
@@ -29,17 +34,35 @@ pub struct State {
     pub detail_tab: DetailTab,
     pub detail_tabs_open: bool,
     pub selected_finding: Option<SelectedFinding>,
-    pub proof_detail: Option<Detail>,
+    /// The chosen issue's proof exchange, read from History, and its revision.
+    pub proof: Option<HistoryDetail>,
+    pub proof_rev: u64,
     pub proof_error: Option<String>,
+    /// The proof's shared pair, and the message menus of its two halves.
+    pub pair: pair::State,
+    pub proof_request_menu: ContextMenuModel,
+    pub proof_response_menu: ContextMenuModel,
     pub filter: TaskFilter,
+    /// The Filter popover is open.
     pub filter_open: bool,
     pub filter_query: String,
     pub wizard_open: bool,
     pub wizard: WizardState,
     pub renaming: Option<(u64, String)>,
+    /// The message menu over the detail's issue, request and proof rows, and what it is for.
+    pub menu: ContextMenuModel,
+    pub menu_msg: Option<Message>,
+    /// A row with no recorded exchange: its menu only copies this URL.
+    pub menu_url: Option<String>,
+    /// The scans table's share over the detail, the scan's over the chosen issue, and the
+    /// issue's beside its proof exchange.
+    pub split_list: ui::SplitState,
+    pub split_issues: ui::SplitState,
+    pub split_proof: ui::SplitState,
 }
 
 pub fn opened(app: &mut App, _act: &mut Act) {
+    pair::load_wrap(app, |app| &mut app.scans.pair);
     refresh_tasks(app);
     wizard::refresh_oast_status(app);
 }
@@ -54,7 +77,7 @@ pub fn refresh_tasks(app: &mut App) {
         if app.scans.detail.is_none() {
             app.scans.selected_id = None;
             app.scans.selected_finding = None;
-            app.scans.proof_detail = None;
+            app.scans.proof = None;
             app.scans.proof_error = None;
         }
     }
@@ -64,12 +87,14 @@ pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
     match event {
         ScanUiEvent::Updated { task } => {
             let task_id = task.id;
-            upsert_task(&mut app.scans.tasks, task);
-            if app.scans.selected_id == Some(task_id)
-                && let Some(host) = app.host.as_ref()
-            {
+            // A task of a workspace that was switched away still reports until it stops.
+            let Some(host) = app.host.as_ref().filter(|h| h.has_scan_task(task_id)) else {
+                return;
+            };
+            if app.scans.selected_id == Some(task_id) {
                 app.scans.detail = host.get_scan_task(task_id);
             }
+            upsert_task(&mut app.scans.tasks, task);
         }
         ScanUiEvent::Removed { task_id } => {
             app.scans.tasks.retain(|t| t.id != task_id);
@@ -77,7 +102,7 @@ pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
                 app.scans.selected_id = None;
                 app.scans.detail = None;
                 app.scans.selected_finding = None;
-                app.scans.proof_detail = None;
+                app.scans.proof = None;
                 app.scans.proof_error = None;
             }
             if app
@@ -98,7 +123,7 @@ pub fn select_task(app: &mut App, task_id: u64) {
     if app.scans.selected_id != Some(task_id) {
         app.scans.selected_id = Some(task_id);
         app.scans.selected_finding = None;
-        app.scans.proof_detail = None;
+        app.scans.proof = None;
         app.scans.proof_error = None;
     }
     if let Some(host) = app.host.as_ref() {
@@ -136,6 +161,81 @@ pub fn start_from_wizard(app: &mut App) {
     }
 }
 
+/// The task that scans one message (the message menu's Scan ›): an active audit of its request
+/// or the passive rules over its response. A recorded exchange is scanned by its History id;
+/// a held one (Repeater, Intercept) by its raw request, and its raw response for a passive
+/// scan.
+fn message_spec(msg: &Message, active: bool) -> Result<ScanTaskSpec, String> {
+    let kind = if active {
+        ScanKind::Audit
+    } else {
+        ScanKind::Passive
+    };
+    let mut spec = ScanTaskSpec::default_for(kind);
+    spec.name = format!(
+        "{} {} {}",
+        if active {
+            "Active scan"
+        } else {
+            "Passive scan"
+        },
+        msg.method,
+        msg.url
+    );
+    if let Some(id) = msg.record {
+        spec.traffic_ids = vec![id];
+        return Ok(spec);
+    }
+    if msg.request.is_empty() {
+        return Err("The message has no request to scan.".to_string());
+    }
+    if !active && msg.response.is_none() {
+        return Err(
+            "A passive scan reads the response, and this message has none yet.".to_string(),
+        );
+    }
+    let raw = crate::panes::editor::raw::Raw::parse(&msg.request);
+    let skip = ["host", "content-length", "transfer-encoding", "connection"];
+    spec.requests = vec![AuditRequest {
+        method: msg.method.clone(),
+        url: msg.url.clone(),
+        headers: raw
+            .headers()
+            .into_iter()
+            .filter(|(n, _)| !skip.iter().any(|s| n.eq_ignore_ascii_case(s)))
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+        body: raw.body,
+    }];
+    spec.response.clone_from(&msg.response);
+    Ok(spec)
+}
+
+/// Start a passive or an active scan of `msg` and show its task in Scans.
+pub fn scan_message(app: &mut App, act: &mut Act, msg: &Message, active: bool) {
+    let Some(host) = app.host.clone() else {
+        app.toast(Tone::Danger, "Workspace is not open.");
+        return;
+    };
+    let started =
+        message_spec(msg, active).and_then(|spec| host.start_scan_task(spec, app.ui.clone()));
+    match started {
+        Ok(id) => {
+            app.open_pane(act, Pane::Scans);
+            app.scans.tasks = host.list_scan_tasks();
+            select_task(app, id);
+            app.toast(
+                Tone::Success,
+                format!(
+                    "Started {} scan #{id}.",
+                    if active { "an active" } else { "a passive" }
+                ),
+            );
+        }
+        Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
 pub fn control_task(app: &mut App, task_id: Option<u64>, action: ScanControlAction) {
     let Some(host) = app.host.as_ref() else {
         return;
@@ -165,7 +265,7 @@ pub fn delete_task(app: &mut App, task_id: u64) {
         app.scans.selected_id = None;
         app.scans.detail = None;
         app.scans.selected_finding = None;
-        app.scans.proof_detail = None;
+        app.scans.proof = None;
         app.scans.proof_error = None;
     }
 }
@@ -184,362 +284,239 @@ pub fn rerun_task(app: &mut App, task_id: u64) {
     }
 }
 
-fn button_w(t: &weft::Theme, label: &str) -> f32 {
-    let tk = Tokens::of(t);
-    text_w(tk.text.label.size, label) + 2.0 * space::MD + space::XS
+/// The header's sub-tabs (`panes::subtabs`): Scans has one view, so none.
+pub fn subtabs(_app: &App) -> Vec<super::SubTab> {
+    Vec::new()
+}
+
+/// The header's sub-tab at `index` was chosen: Scans has none.
+pub fn select_section(_app: &mut App, _index: usize) {}
+
+/// The island header's actions: New scan and Refresh.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    vec![
+        ui::chrome_button("scans-new", "New scan", Builtin::Plus)
+            .selected(app.scans.wizard_open)
+            .on_press(|app: &mut App, _| open_wizard(app))
+            .build(cx)
+            .tooltip("New scan"),
+        ui::chrome_button("scans-refresh", "Refresh", Builtin::Refresh)
+            .on_press(|app: &mut App, _| {
+                refresh_tasks(app);
+                wizard::refresh_oast_status(app);
+            })
+            .build(cx)
+            .tooltip("Refresh"),
+    ]
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Scans);
     let size = Size::of(width);
     let s = &app.scans;
 
-    let any_running = s.tasks.iter().any(|task| task.state.is_running());
-    let filter_idx = TaskFilter::ALL
-        .iter()
-        .position(|&f| f == s.filter)
-        .unwrap_or(0);
-    let filter_labels = TaskFilter::ALL.map(TaskFilter::label);
-    let full_filter_w: f32 = filter_labels
-        .iter()
-        .map(|l| text_w(tk.text.label.size, l) + 2.0 * space::MD + space::XXS)
-        .sum::<f32>()
-        + space::SM;
-    let filter_size = if width < 560.0 { Size::Compact } else { size };
-    let filter_w = if filter_size == Size::Compact {
-        112.0
-    } else {
-        full_filter_w
-    };
-
-    let filter_seg = ui::segmented("scans-filter-state", "Filter scan tasks", filter_labels)
-        .selected(Some(filter_idx))
-        .on_select(|app: &mut App, _, i| {
-            app.scans.filter_open = false;
-            if let Some(&f) = TaskFilter::ALL.get(i) {
-                app.scans.filter = f;
-            }
-        })
-        .fold(filter_size, s.filter_open, |app: &mut App, open| {
-            app.scans.filter_open = open;
-        })
-        .build(cx);
-
-    let new_kind = if s.wizard_open {
-        Kind::Quiet
-    } else {
-        Kind::Primary
-    };
-    let new_btn = ui::button(cx, "scans-new", "+ New Scan", new_kind)
-        .on_press(|app: &mut App, _| open_wizard(app))
-        .build(cx);
-
-    let pause_all_btn = ui::button(cx, "scans-pause-all", "Pause All", Kind::Quiet)
-        .disabled(!any_running)
-        .on_press(|app: &mut App, _| control_task(app, None, ScanControlAction::Pause))
-        .build(cx);
-    let resume_all_btn = ui::button(cx, "scans-resume-all", "Resume All", Kind::Quiet)
-        .disabled(!any_running)
-        .on_press(|app: &mut App, _| control_task(app, None, ScanControlAction::Resume))
-        .build(cx);
-    let stop_all_btn = ui::button(cx, "scans-stop-all", "Stop All", Kind::Danger)
-        .disabled(!any_running)
-        .on_press(|app: &mut App, _| control_task(app, None, ScanControlAction::Stop))
-        .build(cx);
-    let refresh_btn = ui::icon_button(cx, "scans-refresh", "Refresh", Builtin::Refresh)
-        .on_press(|app: &mut App, _| {
-            refresh_tasks(app);
-            wizard::refresh_oast_status(app);
-        })
-        .build(cx);
-
-    let toolbar = ui::toolbar("scans-toolbar", width)
-        .start(Item::new(filter_seg, filter_w))
-        .start(Item::new(new_btn, button_w(t, "+ New Scan")))
-        .end(
-            Item::new(pause_all_btn, button_w(t, "Pause All")).fold(
-                2,
-                MenuOption::new("Pause All")
-                    .disabled(!any_running)
-                    .on_press(|app, _| control_task(app, None, ScanControlAction::Pause)),
-            ),
-        )
-        .end(
-            Item::new(resume_all_btn, button_w(t, "Resume All")).fold(
-                1,
-                MenuOption::new("Resume All")
-                    .disabled(!any_running)
-                    .on_press(|app, _| control_task(app, None, ScanControlAction::Resume)),
-            ),
-        )
-        .end(
-            Item::new(stop_all_btn, button_w(t, "Stop All")).fold(
-                3,
-                MenuOption::new("Stop All")
-                    .disabled(!any_running)
-                    .on_press(|app, _| control_task(app, None, ScanControlAction::Stop)),
-            ),
-        )
-        .end(Item::new(refresh_btn, tk.control_h).fold(
-            4,
-            MenuOption::new("Refresh").on_press(|app, _| {
-                refresh_tasks(app);
-                wizard::refresh_oast_status(app);
-            }),
-        ))
-        .build(app, cx);
-
-    let list_width = match size {
-        Size::Compact => width,
-        Size::Regular => 280.0,
-        Size::Wide => 340.0,
-    };
-    let detail_width = match size {
-        Size::Compact => width,
-        _ => (width - list_width - 1.0).max(240.0),
-    };
-
-    let task_list = task_list_panel(app, cx);
-    let right_panel = if s.wizard_open {
-        wizard::view(app, cx, size)
-    } else {
-        detail::view(app, cx, size, detail_width)
-    };
-
-    let body = if size == Size::Compact {
-        col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(col().w_full().grow(1.0).h(0.0).child(task_list))
-            .child(ui::divider(t))
-            .child(col().w_full().grow(2.0).h(0.0).child(right_panel))
-    } else {
-        row()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(col().w(list_width).shrink(0.0).h_full().child(task_list))
-            .child(ui::vdivider(t))
-            .child(col().w(0.0).grow(1.0).h_full().child(right_panel))
-    };
-
-    col()
-        .key("scans-pane")
-        .w_full()
-        .h_full()
-        .child(toolbar)
-        .child(ui::divider(t))
-        .child(body)
-}
-
-fn task_list_panel(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.scans;
-    let visible = filter_tasks(&s.tasks, &s.filter_query, s.filter);
-
-    let head = ui::section_header(
-        cx,
-        "scans-list-head",
-        &format!("Tasks ({})", visible.len()),
-        [],
-    );
-
-    let search_bar = row()
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
-        .child(
-            ui::field(
-                cx,
-                "scans-filter-query",
-                "Filter scans",
-                s.filter_query.clone(),
-            )
-            .placeholder("Filter by name, kind, state…")
-            .on_change(|app: &mut App, _, v| app.scans.filter_query = v)
-            .build(cx)
-            .w_full(),
-        );
-
-    let content = if visible.is_empty() {
-        let msg = if s.tasks.is_empty() {
-            "Click + New Scan to crawl, audit, discover content, scan an API schema, probe for desync, or mine parameters."
-        } else {
-            "No scan tasks match the current filter."
-        };
+    let body = if s.wizard_open {
+        wizard::view(app, cx, width)
+    } else if s.tasks.is_empty() {
         ui::empty_state(
             cx,
             "scans-list-empty",
-            if s.tasks.is_empty() {
-                "No scans yet"
-            } else {
-                "No matching scans"
-            },
-            Some(msg),
-            None,
+            "No scans yet",
+            Some(
+                "A scan crawls, audits or probes the targets you give it. Its progress and findings appear here.",
+            ),
+            Some(
+                ui::button(cx, "scans-empty-new", "New scan", Kind::Primary)
+                    .icon(Builtin::Plus)
+                    .on_press(|app: &mut App, _| open_wizard(app))
+                    .build(cx),
+            ),
         )
     } else {
-        let mut rows = col()
-            .key("scans-task-rows")
+        let results = results_part(app, cx, width, false);
+        let body = if s.selected_id.is_some() {
+            let split = ui::split(
+                "scans-split",
+                "Resize the scans list and the scan",
+                &s.split_list,
+                app.body_span(cx, Pane::Scans),
+            )
+            .over(0.36);
+            let detail = detail::view(app, cx, size, split.layout().second);
+            split.build(cx, results, detail, |app| &mut app.scans.split_list)
+        } else {
+            results
+        };
+        col()
             .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .scroll_y();
-        for task in &visible {
-            rows = rows.child(task_row(app, cx, task)).child(ui::divider(t));
-        }
-        rows
+            .h_full()
+            .child(toolbar(app, cx, width))
+            .child(body.w_full().grow(1.0).h(0.0))
     };
 
-    col()
-        .key("scans-task-list")
-        .w_full()
-        .grow(1.0)
-        .h_full()
-        .child(head)
-        .child(search_bar)
-        .child(ui::divider(t))
-        .child(content)
+    col().key("scans-pane").w_full().h_full().child(body)
 }
 
-fn task_row(app: &App, cx: &Cx, task: &ScanTaskSummary) -> El<App> {
+/// The list's one row: search, then the count, the status Filter and More.
+fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let id = task.id;
-    let selected = app.scans.selected_id == Some(id) && !app.scans.wizard_open;
-    let running = task.state.is_running();
+    let s = &app.scans;
+    let any_running = s.tasks.iter().any(|task| task.state.is_running());
+    let shown = filter_tasks(&s.tasks, &s.filter_query, s.filter).len();
+    let count = if shown == s.tasks.len() {
+        format!("{shown} {}", if shown == 1 { "scan" } else { "scans" })
+    } else {
+        format!("{shown} of {}", s.tasks.len())
+    };
+    let count_w = text_w(tk.text.label.size, &count) + space::XS;
+    let search_w =
+        (width - 2.0 * tk.inset - count_w - 3.0 * tk.control_h - 4.0 * tk.gap).clamp(160.0, 320.0);
 
-    let counters = format!(
-        "#{} · {} pages · {} found · {}/{} · {} req",
-        task.id,
-        task.pages_crawled,
-        task.paths_found,
-        task.items_done,
-        task.items_total,
-        task.requests_sent,
-    );
+    let search = ui::field(cx, "scans-filter-query", "Search scans", &s.filter_query)
+        .placeholder("Search name, target, profile…")
+        .on_change(|app: &mut App, _, v| app.scans.filter_query = v)
+        .build(cx)
+        .w(search_w);
 
-    let mut sev_badges = wrap_row().gap(space::XS).align(Align::Center);
-    let total_issues = issue_total(task);
-    if total_issues > 0 {
-        for sev in SEVERITIES {
-            let count = task.issue_counts.get(sev).copied().unwrap_or(0);
-            if count > 0 {
-                sev_badges = sev_badges.child(ui::tag(
-                    cx,
-                    format!("{}{count}", severity_short_prefix(sev)),
-                    severity_tone(sev),
-                ));
-            }
-        }
-    }
-
-    let mut item = col()
-        .key(format!("scans-task-{id}"))
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
-        .gap(space::XS)
-        .hover_fill(if selected {
-            color::selection(t)
-        } else {
-            color::hover(t)
-        })
-        .on_press(move |app: &mut App| select_task(app, id))
-        .child(
-            row()
-                .w_full()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(
-                    role::body_strong(t, task.name.clone())
-                        .tooltip(task.name.clone())
-                        .min_w(0.0)
-                        .grow(1.0),
+    let panel = s.filter_open.then(|| {
+        let at = TaskFilter::ALL
+            .iter()
+            .position(|&f| f == s.filter)
+            .unwrap_or(0);
+        ui::popover_panel("scans-filter-panel", "scans-filter", "Filter")
+            .width(280.0)
+            .child(ui::form::field(
+                cx,
+                "scans-filter-state-field",
+                "Status",
+                ui::segmented(
+                    "scans-filter-state",
+                    "Scan status",
+                    TaskFilter::ALL.map(TaskFilter::label),
                 )
-                .child(ui::tag(cx, task.kind.short_label(), Tone::Neutral))
-                .child(ui::tag(cx, task.state.label(), state_tone(task.state))),
+                .selected(Some(at))
+                .on_select(|app: &mut App, _, i| {
+                    if let Some(&f) = TaskFilter::ALL.get(i) {
+                        app.scans.filter = f;
+                    }
+                })
+                .build(cx),
+            ))
+            .on_reset(s.filter != TaskFilter::All, |app: &mut App, _| {
+                app.scans.filter = TaskFilter::All;
+            })
+            .on_close(|app: &mut App, _| app.scans.filter_open = false)
+            .build(cx)
+    });
+
+    ui::toolbar("scans-toolbar", width)
+        .start(Item::new(search, search_w))
+        .end(Item::new(
+            role::label(t, count).color(t.colors.text_muted),
+            count_w,
+        ))
+        .filter(
+            cx,
+            "scans-filter",
+            usize::from(s.filter != TaskFilter::All),
+            |app: &mut App, open| app.scans.filter_open = open,
+            panel,
         )
-        .child(
-            row().w_full().gap(space::XS).align(Align::Center).child(
-                role::caption(t, counters.clone())
-                    .tooltip(counters)
-                    .min_w(0.0)
-                    .grow(1.0),
-            ),
-        );
+        .more(
+            MenuOption::new("Pause all")
+                .icon(Builtin::Pause)
+                .disabled(!any_running)
+                .on_press(|app, _| control_task(app, None, ScanControlAction::Pause)),
+        )
+        .more(
+            MenuOption::new("Resume all")
+                .icon(Builtin::Play)
+                .disabled(!any_running)
+                .on_press(|app, _| control_task(app, None, ScanControlAction::Resume)),
+        )
+        .more(
+            MenuOption::new("Stop all")
+                .icon(Builtin::CircleX)
+                .danger(true)
+                .disabled(!any_running)
+                .on_press(|app, _| control_task(app, None, ScanControlAction::Stop)),
+        )
+        .build(app, cx)
+}
 
-    if total_issues > 0 {
-        item = item.child(sev_badges);
+/// What a scan's Status cell says: the state, and how far it got while it runs.
+fn status_text(task: &ScanTaskSummary) -> String {
+    let pct = (progress_fraction(task) * 100.0).round() as usize;
+    match task.state {
+        ScanState::Finished => task.state.label().to_string(),
+        _ if task.items_total == 0 => task.state.label().to_string(),
+        _ => format!("{} {pct}%", task.state.label()),
     }
+}
 
-    if selected {
-        let mut actions = row().w_full().gap(space::XS).align(Align::Center);
-        if running && task.state != ScanState::Paused {
-            actions = actions.child(
-                ui::icon_button(
-                    cx,
-                    &format!("scans-row-pause-{id}"),
-                    "Pause",
-                    Builtin::Pause,
-                )
-                .on_press(move |app: &mut App, _| {
-                    control_task(app, Some(id), ScanControlAction::Pause);
-                })
-                .build(cx),
-            );
-        } else if task.state == ScanState::Paused {
-            actions = actions.child(
-                ui::icon_button(
-                    cx,
-                    &format!("scans-row-resume-{id}"),
-                    "Resume",
-                    Builtin::Play,
-                )
-                .on_press(move |app: &mut App, _| {
-                    control_task(app, Some(id), ScanControlAction::Resume);
-                })
-                .build(cx),
-            );
-        }
-        if running {
-            actions = actions.child(
-                ui::icon_button(
-                    cx,
-                    &format!("scans-row-stop-{id}"),
-                    "Stop",
-                    Builtin::CircleX,
-                )
-                .on_press(move |app: &mut App, _| {
-                    control_task(app, Some(id), ScanControlAction::Stop);
-                })
-                .build(cx),
-            );
-        } else {
-            actions = actions.child(
-                ui::icon_button(
-                    cx,
-                    &format!("scans-row-rerun-{id}"),
-                    "Rerun",
-                    Builtin::Refresh,
-                )
-                .on_press(move |app: &mut App, _| rerun_task(app, id))
-                .build(cx),
-            );
-        }
-        actions = actions.child(el().grow(1.0)).child(
-            ui::icon_button(cx, &format!("scans-row-del-{id}"), "Delete", Builtin::Trash)
-                .on_press(move |app: &mut App, _| delete_task(app, id))
-                .build(cx),
-        );
-        item = item.fill(color::selection(t)).child(actions);
+/// The scans, as a part on the shared table. `block` draws it as tall as its rows, for a page
+/// that scrolls as a whole.
+pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<App> {
+    let t = cx.theme();
+    let s = &app.scans;
+    let part = ui::part("scans-results").title("Scans");
+    let visible = filter_tasks(&s.tasks, &s.filter_query, s.filter);
+    if visible.is_empty() {
+        return part
+            .body([ui::empty_state(
+                cx,
+                "scans-list-none",
+                "No matching scans",
+                Some("Clear the search or set the status filter to All."),
+                None,
+            )])
+            .build(t);
     }
-
-    item
+    let ink = grid::Ink::of(t);
+    let cols = [
+        grid::Col::fill("Scan", 160.0),
+        grid::Col::fill("Target", 180.0).drops(2),
+        grid::Col::text("Profile", 160.0),
+        grid::Col::text("Status", 150.0),
+        grid::Col::num("Findings", 88.0),
+        grid::Col::num("Started", 88.0).drops(1),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(width);
+    let rows: Vec<El<App>> = visible
+        .iter()
+        .map(|task| {
+            let id = task.id;
+            let state_color = match task.state {
+                ScanState::Failed => t.colors.danger,
+                ScanState::Finished | ScanState::Stopped => ink.muted,
+                _ => ink.body,
+            };
+            let cells = [
+                grid::words(&ink, task.name.clone(), ink.body),
+                grid::mono(&ink, task.target.clone(), ink.body),
+                grid::words(&ink, task.kind.short_label(), ink.body),
+                grid::words(&ink, status_text(task), state_color),
+                grid::figure(&ink, issue_total(task).to_string()),
+                grid::figure(&ink, ui::clock(task.created_at_ms)),
+            ];
+            table
+                .row(s.selected_id == Some(id), cells.into_iter().map(Some))
+                .key(format!("scans-task-{id}"))
+                .on_press(move |app: &mut App| select_task(app, id))
+        })
+        .collect();
+    let list = if block {
+        col()
+            .key("scans-task-list")
+            .w_full()
+            .shrink(0.0)
+            .child(table.head())
+            .children(rows)
+    } else {
+        table.list(cx, "scans-task-list", "scans-task-rows", rows, None)
+    };
+    part.body([list]).build(t)
 }
 
 #[cfg(test)]
@@ -591,6 +568,33 @@ mod tests {
             active_oast_dns: Arc::new(Mutex::new(None)),
         };
         (deps, dir)
+    }
+
+    #[test]
+    fn a_stopped_or_failed_task_keeps_the_progress_it_reached() {
+        use super::model::{ScanTaskSummary, progress_fraction};
+
+        let task = |state: ScanState| ScanTaskSummary {
+            id: 1,
+            name: "t".to_string(),
+            target: String::new(),
+            kind: ScanKind::Crawl,
+            state,
+            created_at_ms: 0,
+            finished_at_ms: None,
+            pages_crawled: 0,
+            paths_found: 0,
+            items_total: 4,
+            items_done: 1,
+            requests_sent: 0,
+            current_url: None,
+            issue_counts: Default::default(),
+            error: None,
+        };
+        assert_eq!(progress_fraction(&task(ScanState::Crawling)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Stopped)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Failed)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Finished)), 1.0);
     }
 
     #[test]
@@ -1003,5 +1007,118 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presets_round_trip_and_a_hand_edit_is_custom() {
+        use super::model::{LIGHT_CHECKS, ScanKind};
+        use super::wizard::{Preset, WizardState};
+        use penta_proxy::active::CheckId;
+
+        let mut w = WizardState {
+            kind: ScanKind::Crawl,
+            ..WizardState::default()
+        };
+        assert_eq!(
+            w.preset(),
+            Some(Preset::Passive),
+            "a plain crawl sends nothing"
+        );
+
+        w.apply_preset(Preset::Light);
+        assert_eq!(w.kind, ScanKind::CrawlAndAudit);
+        assert_eq!(w.audit_checks, LIGHT_CHECKS.to_vec());
+        assert_eq!(w.preset(), Some(Preset::Light));
+
+        w.apply_preset(Preset::Full);
+        assert_eq!(w.audit_checks.len(), CheckId::ALL.len());
+        assert_eq!(w.preset(), Some(Preset::Full));
+
+        w.audit_checks.retain(|c| *c != CheckId::SqlError);
+        assert_eq!(w.preset(), None, "one check off is a custom selection");
+
+        w.apply_preset(Preset::Passive);
+        assert_eq!(w.kind, ScanKind::Crawl);
+        assert_eq!(w.preset(), Some(Preset::Passive));
+
+        let audit = WizardState {
+            kind: ScanKind::Audit,
+            ..WizardState::default()
+        };
+        assert!(
+            !audit.presets().contains(&Preset::Passive),
+            "an audit of recorded traffic has no passive variant"
+        );
+    }
+
+    fn held(response: Option<&str>) -> crate::panes::message::Message {
+        crate::panes::message::Message::from_raw(
+            "https://shop.test/cart?x=1",
+            "POST /cart?x=1 HTTP/1.1\r\nHost: shop.test\r\nCookie: a=1\r\nContent-Length: 3\r\n\r\nq=1"
+                .to_string(),
+            response.map(str::to_string),
+            "Repeater",
+        )
+    }
+
+    #[test]
+    fn a_message_scan_uses_its_record_or_its_raw_request() {
+        let mut recorded = held(None);
+        recorded.record = Some(42);
+        let spec = super::message_spec(&recorded, false).unwrap();
+        assert_eq!(
+            (spec.kind, spec.traffic_ids.as_slice()),
+            (ScanKind::Passive, &[42][..])
+        );
+        assert!(validate_spec(&spec).is_ok());
+
+        let spec = super::message_spec(&held(None), true).unwrap();
+        assert_eq!(spec.kind, ScanKind::Audit);
+        let req = &spec.requests[0];
+        assert_eq!(
+            (req.method.as_str(), req.url.as_str()),
+            ("POST", "https://shop.test/cart?x=1")
+        );
+        assert_eq!(req.body, "q=1");
+        assert_eq!(req.headers.get("cookie"), Some("a=1"));
+        assert_eq!(req.headers.get("host"), None);
+        assert_eq!(req.headers.get("content-length"), None);
+        assert!(validate_spec(&spec).is_ok());
+
+        // A passive scan reads the response: a held message without one has nothing to read.
+        assert!(super::message_spec(&held(None), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_passive_scan_of_a_held_message_sends_nothing_and_stores_its_alerts() {
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], false));
+        let reg = Arc::new(ScanRegistry::new());
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nServer: Apache/2.4.1\r\nX-Powered-By: PHP/5.6\r\n\r\n<html>hi</html>";
+        let spec = super::message_spec(&held(Some(response)), false).unwrap();
+        let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+        run_task_in_registry(
+            Arc::clone(&reg),
+            None,
+            deps.clone(),
+            id,
+            spec,
+            Vec::new(),
+            control,
+        )
+        .await;
+        let detail = reg.get(id).unwrap();
+        assert_eq!(detail.summary.state, ScanState::Finished);
+        assert_eq!(detail.summary.requests_sent, 0);
+        let counted: usize = detail.summary.issue_counts.values().sum();
+        assert!(counted > 0, "{:?}", detail.log);
+        // The store keeps one alert per rule and place (it ignores repeats).
+        let stored = deps.store.list_passive_alerts(100).unwrap();
+        assert!(!stored.is_empty() && stored.len() <= counted, "{stored:?}");
+        assert!(
+            stored
+                .iter()
+                .all(|a| a.host == "shop.test" && a.path == "/cart?x=1")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

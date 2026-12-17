@@ -5,10 +5,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/fill.rs"]
+mod fill;
+mod net;
 
 use std::path::Path;
 
 use common::{T0, app, seed, seed_history};
+use net::{echo_server, free_port};
 use penta_core::WorkspaceStore;
 
 /// Runs `scripts/<name>.weft` over its own seeded workspace.
@@ -16,9 +20,16 @@ fn run(name: &str) {
     run_over(&seed(name), name);
 }
 
-/// Runs `scripts/<name>.weft` over the workspace in `folder`.
+/// Runs `scripts/<name>.weft` over the workspace in `folder`. A script that types `{jwt}` runs
+/// from a copy beside the workspace, with the token signed here.
 fn run_over(folder: &Path, name: &str) {
-    let script = format!("scripts/{name}.weft");
+    let mut script = format!("scripts/{name}.weft");
+    let steps = std::fs::read_to_string(&script).unwrap();
+    if steps.contains("{jwt}") {
+        let copy = folder.parent().unwrap().join(format!("{name}.weft"));
+        std::fs::write(&copy, steps.replace("{jwt}", &fill::lab_jwt())).unwrap();
+        script = copy.display().to_string();
+    }
     let out = app(folder)
         .args(["--script", &script])
         .output()
@@ -45,6 +56,8 @@ macro_rules! scripts {
 
 scripts!(
     shell,
+    files,
+    shell_menu,
     wave1,
     wave2,
     wave3,
@@ -53,7 +66,15 @@ scripts!(
     dynamic_re,
     blue_crypto,
     privacy,
-    policy_grc
+    policy_grc,
+    find,
+    decoder,
+    settings,
+    target,
+    organizer,
+    workflows,
+    tools,
+    graph
 );
 
 #[test]
@@ -96,7 +117,64 @@ fn a_picture_of_history_in_each_appearance() {
 }
 
 /// Scripts whose test sets up more than [`seed`] does.
-const TESTED_WITH_SETUP: &[&str] = &["repeater", "scope", "intercept", "history"];
+const TESTED_WITH_SETUP: &[&str] = &[
+    "repeater",
+    "scope",
+    "intercept",
+    "history",
+    "shell_tabs_a",
+    "shell_tabs_b",
+    "workspaces",
+    "intruder",
+    "findings",
+    "workflows_a",
+    "workflows_b",
+];
+
+/// The Regression bench keeps its runs in the workspace: `workflows_a` runs the suite with a
+/// budget it fails, then `workflows_b` opens the same workspace and finds the run, its cases and
+/// the failed case's diff.
+#[test]
+fn workflows_runs_persist() {
+    let folder = seed("workflows_persist");
+    run_over(&folder, "workflows_a");
+    run_over(&folder, "workflows_b");
+}
+
+/// The tab strip is saved: `shell_tabs_a` drags tabs about, then `shell_tabs_b` opens the same
+/// workspace again and finds the order, group and active tab it left.
+#[test]
+fn shell_tab_order_persists() {
+    let folder = seed("shell_tabs");
+    run_over(&folder, "shell_tabs_a");
+    run_over(&folder, "shell_tabs_b");
+}
+
+/// The switcher: `workspaces` starts in a workspace with 6 exchanges and opens another, with 48,
+/// whose folder the script cannot name, so the test writes it into a copy.
+#[test]
+fn workspaces() {
+    let first = seed("workspaces");
+    let second = seed_history("workspaces_second");
+    let script = std::fs::read_to_string("scripts/workspaces.weft").unwrap();
+    let path = second.canonicalize().unwrap();
+    let copy = first.join("workspaces.weft");
+    std::fs::write(
+        &copy,
+        script.replace("{second}", &path.display().to_string()),
+    )
+    .unwrap();
+    let out = app(&first)
+        .args(["--script", &copy.display().to_string()])
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "scripts/workspaces.weft failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// History over [`seed_history`].
 #[test]
 fn history() {
@@ -110,11 +188,7 @@ fn intercept() {
     let folder = seed("intercept");
     let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let listener = format!(r#"{{"bind_address":"127.0.0.1","port":{port}}}"#);
     store.set_kv("proxy_listener_json", &listener, T0).unwrap();
     drop(store);
@@ -133,61 +207,6 @@ fn intercept() {
         "scripts/intercept.weft failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-}
-
-/// A loopback HTTP server on an ephemeral port that answers every request with
-/// `you asked for <METHOD> <target>`; it runs until the test process ends.
-fn echo_server() -> u16 {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            // One thread a connection: Race opens several at once.
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_err() {
-                    return;
-                }
-                let mut length = 0;
-                loop {
-                    let mut header = String::new();
-                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((name, value)) = header.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        length = value.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body = vec![0; length];
-                let _ = reader.read_exact(&mut body);
-                let mut parts = line.split_whitespace();
-                let method = parts.next().unwrap_or("").to_string();
-                let target = parts.next().unwrap_or("").to_string();
-                let reply = if target.starts_with("/json") {
-                    let json = format!(
-                        r#"{{"asked":{{"method":"{method}","target":"{target}"}},"ok":true,"count":3,"tags":["scope","replay"],"note":null}}"#
-                    );
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
-                        json.len()
-                    )
-                } else {
-                    let said = format!("you asked for {method} {target}");
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
-                        said.len()
-                    )
-                };
-                let _ = reader.get_mut().write_all(reply.as_bytes());
-            });
-        }
-    });
-    port
 }
 
 /// Repeater: three saved tabs (React's `repeater_tabs_v2` format) aimed at [`echo_server`] and at
@@ -243,6 +262,49 @@ fn repeater() {
             .unwrap()
             .contains("blocked.example")
     );
+}
+
+/// Intruder against the practice lab: Auto marks a request's values, a Pitchfork attack sends two
+/// payload sets, and each result's request and response show in the shared pair (asserted by
+/// `scripts/intruder.weft`). Afterwards History holds one exchange per payload pair.
+#[test]
+fn intruder() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let lab = runtime
+        .block_on(penta_lab::start_practice_lab(0))
+        .expect("the practice lab starts");
+    let folder = seed("intruder");
+    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let scope = r#"{"allow":[],"deny":[],"allow_loopback_lab":true,"rules":[]}"#;
+    store.set_kv("desktop_scope", scope, T0).unwrap();
+    drop(store);
+    let script = std::fs::read_to_string("scripts/intruder.weft")
+        .unwrap()
+        .replace("{lab}", &lab.addr.port().to_string());
+    let path = folder.parent().unwrap().join("intruder.weft");
+    std::fs::write(&path, script).unwrap();
+    let out = app(&folder)
+        .args(["--script", path.to_str().unwrap()])
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "scripts/intruder.weft failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let seen: Vec<String> = store
+        .list_traffic(200)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.path)
+        .filter(|p| p.starts_with("/search"))
+        .collect();
+    for want in ["/search?q=alpha&x=one", "/search?q=beta&x=two"] {
+        assert!(seen.iter().any(|p| p == want), "{want} in {seen:?}");
+    }
+    drop(runtime);
 }
 
 /// Settings over the seeded workspace plus penta.yaml's passive-only lock, a saved scope with two
@@ -325,5 +387,89 @@ fn scope() {
         std::fs::read_to_string(&layout.config_file).unwrap(),
         locked,
         "penta.yaml, and its passive-only lock, are untouched"
+    );
+}
+
+/// The exploitation queue over two seeded candidates with exchange #1 bound as evidence:
+/// `scripts/findings.weft` presses the real buttons; afterwards the store holds the lanes the
+/// script left: F-xss exploited, F-idor back with the candidates, and one passive alert promoted.
+#[test]
+fn findings() {
+    use penta_core::{FindingEvidenceRecord, FindingLane, FindingRecord, PassiveAlertRecord};
+
+    let folder = seed_history("findings");
+    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    for (id, title, severity, at) in [
+        ("F-xss", "Stored XSS in reviews", "high", T0),
+        ("F-idor", "IDOR on invoices", "medium", T0 + 1),
+    ] {
+        store
+            .upsert_finding(&FindingRecord {
+                id: id.into(),
+                title: title.into(),
+                severity: severity.into(),
+                vuln_class: "CWE-79".into(),
+                status: "candidate".into(),
+                asset_id: None,
+                traffic_id: Some(1),
+                summary: "Seeded for the queue script.".into(),
+                poc_script: None,
+                created_at_ms: at,
+            })
+            .unwrap();
+        store
+            .bind_finding_evidence(&FindingEvidenceRecord {
+                id: 0,
+                finding_id: id.into(),
+                traffic_id: 1,
+                poe_level: "L1".into(),
+                note: "Seeded".into(),
+                created_at_ms: at,
+            })
+            .unwrap();
+    }
+    for (title, severity) in [
+        ("Missing X-Content-Type-Options", "low"),
+        ("Permissive CORS policy", "medium"),
+    ] {
+        store
+            .record_passive_alert(&PassiveAlertRecord {
+                id: 0,
+                traffic_id: Some(1),
+                rule_id: "header.missing".into(),
+                severity: severity.into(),
+                title: title.into(),
+                host: "shop.example".into(),
+                path: "/".into(),
+                evidence: "Seeded for the queue script.".into(),
+                promoted_finding_id: None,
+                created_at_ms: T0,
+            })
+            .unwrap();
+    }
+    drop(store);
+    run_over(&folder, "findings");
+
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let lane = |id: &str| {
+        store
+            .list_finding_lifecycles()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.finding_id == id)
+            .unwrap()
+            .lane
+    };
+    assert_eq!(lane("F-xss"), FindingLane::Exploited);
+    assert_eq!(lane("F-idor"), FindingLane::Candidate);
+    let alerts = store.list_passive_alerts(10).unwrap();
+    let promoted = alerts
+        .iter()
+        .filter(|a| a.promoted_finding_id.is_some())
+        .count();
+    assert_eq!(
+        promoted, 1,
+        "Promote turned one alert into a finding: {alerts:?}"
     );
 }

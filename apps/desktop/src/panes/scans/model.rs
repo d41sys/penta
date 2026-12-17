@@ -15,8 +15,6 @@ use penta_proxy::param_miner::{DiscoveredParam, ParamLocation, ParamMinerConfig}
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
 
-pub const SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "info"];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanKind {
@@ -29,6 +27,9 @@ pub enum ScanKind {
     BrowserCrawl,
     BrowserCrawlAndAudit,
     ParamDiscovery,
+    /// The passive rules over exchanges already made: nothing is sent. Started from the
+    /// message menu's Scan ›, not offered by the wizard (not in [`ScanKind::ALL`]).
+    Passive,
 }
 
 impl ScanKind {
@@ -55,6 +56,7 @@ impl ScanKind {
             ScanKind::BrowserCrawl => "Browser Crawl",
             ScanKind::BrowserCrawlAndAudit => "Browser Crawl + Audit",
             ScanKind::ParamDiscovery => "Param Discovery",
+            ScanKind::Passive => "Passive scan",
         }
     }
 
@@ -69,6 +71,7 @@ impl ScanKind {
             ScanKind::BrowserCrawl => "Browser",
             ScanKind::BrowserCrawlAndAudit => "Browser + Audit",
             ScanKind::ParamDiscovery => "Params",
+            ScanKind::Passive => "Passive",
         }
     }
 
@@ -98,6 +101,9 @@ impl ScanKind {
             }
             ScanKind::ParamDiscovery => {
                 "Mines hidden query, header, and body parameter names by response diffing."
+            }
+            ScanKind::Passive => {
+                "Runs the passive rules over responses already received, without sending anything."
             }
         }
     }
@@ -208,6 +214,10 @@ pub struct ScanTaskSpec {
     pub traffic_ids: Vec<i64>,
     #[serde(default)]
     pub requests: Vec<AuditRequest>,
+    /// A passive scan of a message with no History record: its raw response (the request is
+    /// `requests[0]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
     #[serde(default)]
     pub crawl: CrawlLimits,
     #[serde(default)]
@@ -240,6 +250,7 @@ impl ScanTaskSpec {
             seeds: Vec::new(),
             traffic_ids: Vec::new(),
             requests: Vec::new(),
+            response: None,
             crawl: CrawlLimits::default(),
             audit: ActiveAuditConfig::default(),
             use_oast: false,
@@ -298,6 +309,9 @@ pub enum ScanControlAction {
 pub struct ScanTaskSummary {
     pub id: u64,
     pub name: String,
+    /// What the scan points at, in a few words: the first seed's host and how many more.
+    #[serde(default)]
+    pub target: String,
     pub kind: ScanKind,
     pub state: ScanState,
     pub created_at_ms: i64,
@@ -389,20 +403,11 @@ pub fn now_ms() -> i64 {
 
 pub fn state_tone(state: ScanState) -> Tone {
     match state {
-        ScanState::Crawling | ScanState::Discovering | ScanState::Auditing => Tone::Accent,
+        ScanState::Crawling | ScanState::Discovering | ScanState::Auditing => Tone::Neutral,
         ScanState::Paused => Tone::Warning,
         ScanState::Finished => Tone::Success,
         ScanState::Stopped => Tone::Neutral,
         ScanState::Failed => Tone::Danger,
-    }
-}
-
-pub fn severity_tone(severity: &str) -> Tone {
-    match severity.to_ascii_lowercase().as_str() {
-        "critical" | "high" => Tone::Danger,
-        "medium" => Tone::Warning,
-        "low" => Tone::Accent,
-        _ => Tone::Neutral,
     }
 }
 
@@ -411,13 +416,6 @@ pub fn severity_name_from_api(severity: ApiAuditSeverity) -> String {
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "info".to_string())
-}
-
-pub fn severity_short_prefix(severity: &str) -> char {
-    severity
-        .chars()
-        .next()
-        .map_or('?', |c| c.to_ascii_uppercase())
 }
 
 pub fn check_label(id: CheckId) -> &'static str {
@@ -436,6 +434,96 @@ pub fn check_label(id: CheckId) -> &'static str {
         CheckId::CachePoisoning => "Web cache poisoning",
         CheckId::Custom => "Custom check",
     }
+}
+
+/// What a check looks for, in one line under its name.
+pub fn check_description(id: CheckId) -> &'static str {
+    match id {
+        CheckId::SqlError => "Quotes and syntax breaks that surface database error messages.",
+        CheckId::SqlBoolean => "True and false conditions that change the response.",
+        CheckId::SqlTime => "Sleep payloads that delay the response.",
+        CheckId::XssReflected => "Markup that comes back unescaped in the page.",
+        CheckId::PathTraversal => "Dot-dot paths that read files outside the web root.",
+        CheckId::CommandInjection => "Shell separators that run a command on the server.",
+        CheckId::TemplateInjection => "Template expressions the server evaluates.",
+        CheckId::OpenRedirect => "URLs that send the browser to another site.",
+        CheckId::HeaderInjection => "Line breaks that add response headers.",
+        CheckId::XxeFile => "XML entities that read local files.",
+        CheckId::OutOfBand => "Payloads that call the Collaborator catchers.",
+        CheckId::CachePoisoning => "Unkeyed headers that change a cached response.",
+        CheckId::Custom => "A check from the workspace's YAML templates.",
+    }
+}
+
+/// The groups the check list shows, each with its checks in order.
+pub const CHECK_GROUPS: [(&str, &[CheckId]); 4] = [
+    (
+        "Injection",
+        &[
+            CheckId::SqlError,
+            CheckId::SqlBoolean,
+            CheckId::SqlTime,
+            CheckId::CommandInjection,
+            CheckId::TemplateInjection,
+            CheckId::XxeFile,
+        ],
+    ),
+    (
+        "Client side",
+        &[
+            CheckId::XssReflected,
+            CheckId::OpenRedirect,
+            CheckId::HeaderInjection,
+        ],
+    ),
+    (
+        "Files and caching",
+        &[CheckId::PathTraversal, CheckId::CachePoisoning],
+    ),
+    ("Out of band", &[CheckId::OutOfBand]),
+];
+
+/// The checks the Light preset runs: quick ones that neither wait on time delays nor call out.
+pub const LIGHT_CHECKS: [CheckId; 6] = [
+    CheckId::SqlError,
+    CheckId::SqlBoolean,
+    CheckId::XssReflected,
+    CheckId::PathTraversal,
+    CheckId::OpenRedirect,
+    CheckId::HeaderInjection,
+];
+
+/// A scan's target in a few words: the first seed's host, then how many more, or what else
+/// it reads (History exchanges, an API definition).
+pub fn target_label(spec: &ScanTaskSpec) -> String {
+    let host = |url: &str| {
+        let rest = url.split_once("://").map_or(url, |(_, r)| r);
+        rest.split(['/', '?', '#'])
+            .next()
+            .unwrap_or(rest)
+            .to_string()
+    };
+    if let Some(first) = spec.seeds.first() {
+        return match spec.seeds.len() {
+            1 => host(first),
+            n => format!("{} and {} more", host(first), n - 1),
+        };
+    }
+    match spec.traffic_ids.as_slice() {
+        [] => {}
+        [id] => return format!("History exchange #{id}"),
+        ids => return format!("{} History exchanges", ids.len()),
+    }
+    if let Some(first) = spec.requests.first() {
+        return host(&first.url);
+    }
+    if !spec.api.base_url.is_empty() {
+        return host(&spec.api.base_url);
+    }
+    if spec.kind == ScanKind::Api {
+        return "API definition".to_string();
+    }
+    String::new()
 }
 
 pub const STRATEGIES: [(AuditStrategy, &str); 3] = [
@@ -461,16 +549,10 @@ pub fn format_param_location(loc: ParamLocation) -> &'static str {
     }
 }
 
-pub fn format_time_ms(time_ms: i64) -> String {
-    let total_secs = (time_ms.max(0) / 1000) % 86_400;
-    let h = total_secs / 3600;
-    let m = (total_secs % 3600) / 60;
-    let s = total_secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
-}
-
+/// How far the work got: full only once it finished; a stopped or failed task keeps the share
+/// it reached.
 pub fn progress_fraction(task: &ScanTaskSummary) -> f64 {
-    if !task.state.is_running() {
+    if task.state == ScanState::Finished {
         return 1.0;
     }
     if task.items_total == 0 {
@@ -509,6 +591,7 @@ pub fn filter_tasks(
                 return true;
             }
             task.name.to_ascii_lowercase().contains(&needle)
+                || task.target.to_ascii_lowercase().contains(&needle)
                 || task.kind.label().to_ascii_lowercase().contains(&needle)
                 || task.state.label().to_ascii_lowercase().contains(&needle)
         })
@@ -718,6 +801,12 @@ pub fn validate_spec(spec: &ScanTaskSpec) -> Result<(), String> {
         ScanKind::Audit => {
             if !has_requests {
                 return Err("Enter at least one target URL or traffic ID to audit.".to_string());
+            }
+        }
+        ScanKind::Passive => {
+            let unrecorded = spec.response.is_some() && !spec.requests.is_empty();
+            if spec.traffic_ids.is_empty() && !unrecorded {
+                return Err("A passive scan needs a History exchange or a response.".to_string());
             }
         }
         ScanKind::Api => {

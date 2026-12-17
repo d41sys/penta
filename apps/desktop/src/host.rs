@@ -22,7 +22,10 @@ use penta_core::{
 use penta_lab::RunningLab;
 use penta_policy::{EgressPacer, ScopePolicy, ScopeRule};
 use penta_proxy::oast_dns::RunningDnsCatcher;
-use penta_proxy::replay::{RedirectChain, RedirectMode, ReplayInput, replay_following_redirects};
+use penta_proxy::oast_smtp::RunningSmtpCatcher;
+use penta_proxy::replay::{
+    ConnectionSlot, RedirectChain, RedirectMode, ReplayInput, replay_following_redirects,
+};
 use penta_proxy::{
     AttackControl, InterceptController, InterceptRule, ListenerRouting, ProxyConfig,
     ProxyPipelineControls, ProxyStartOptions, ReplayOptions, ReplayRequest, RunningOastCatcher,
@@ -40,12 +43,6 @@ const LISTENER_KV: &str = "proxy_listener_json";
 const INTERCEPT_RULES_FILE: &str = "intercept-rules.json";
 const CA_NAME: &str = "penta-desktop";
 const MAX_REDIRECT_HOPS: usize = 10;
-
-/// A live native PTY session and its bounded scrollback buffer.
-pub struct PtyEntry {
-    pub session: PtySession,
-    pub scrollback: Arc<StdMutex<Vec<u8>>>,
-}
 
 /// Summary of a role sealed inside the workspace credential vault.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -75,12 +72,15 @@ pub struct Host {
     pub(crate) active_socks5: Arc<Mutex<Option<RunningSocks5Proxy>>>,
     pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
     pub(crate) active_oast_dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
+    pub(crate) active_oast_smtp: Arc<Mutex<Option<RunningSmtpCatcher>>>,
     pub(crate) session_jar: SessionJarStore,
     pub(crate) ws_sessions: Arc<StdMutex<HashMap<i64, Arc<WsRepeaterSession>>>>,
     pub(crate) sequencer_stops: Arc<StdMutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub(crate) intruder_controls: Arc<StdMutex<HashMap<u64, Arc<AttackControl>>>>,
-    pub(crate) pty_sessions: Arc<Mutex<BTreeMap<String, PtyEntry>>>,
+    pub(crate) pty_sessions: Arc<Mutex<BTreeMap<String, PtySession>>>,
     pub(crate) authz_live: Arc<AtomicBool>,
+    /// This workspace's scan tasks: another workspace never lists or controls them.
+    pub(crate) scan_tasks: Arc<crate::panes::scans::ScanRegistry>,
 }
 
 /// One stored exchange, ready to show: the raw request and response rebuilt from the record,
@@ -162,6 +162,9 @@ impl Host {
         let _ = store.interrupt_pending_traffic();
         let blobs = BlobStore::open(&layout.blobs_dir)
             .map_err(|err| format!("Cannot open workspace blob store: {err}"))?;
+        // Bodies deleted traffic left behind (kept while just written, or a removal the last
+        // session did not finish) go now; one that fails stays for the next deletion or clean-up.
+        let _ = store.finish_blob_removals(&blobs);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("penta-weft")
@@ -196,12 +199,14 @@ impl Host {
             active_socks5: Arc::new(Mutex::new(None)),
             active_oast: Arc::new(Mutex::new(None)),
             active_oast_dns: Arc::new(Mutex::new(None)),
+            active_oast_smtp: Arc::new(Mutex::new(None)),
             session_jar,
             ws_sessions: Arc::new(StdMutex::new(HashMap::new())),
             sequencer_stops: Arc::new(StdMutex::new(HashMap::new())),
             intruder_controls: Arc::new(StdMutex::new(HashMap::new())),
             pty_sessions: Arc::new(Mutex::new(BTreeMap::new())),
             authz_live: Arc::new(AtomicBool::new(false)),
+            scan_tasks: Arc::new(crate::panes::scans::ScanRegistry::new()),
         })
     }
 
@@ -501,21 +506,24 @@ impl Host {
         }
     }
 
-    /// Send a Repeater request under the operator policy, following redirects per `mode`.
-    /// With `raw`, those exact bytes go to `request.url`'s origin (HTTP/1.x); otherwise the
-    /// request is framed from its body. Every hop is recorded as a traffic row.
+    /// Send a Repeater request under the operator policy, following redirects as `settings`
+    /// say. With `raw`, those exact bytes go to `request.url`'s origin (HTTP/1.x); otherwise
+    /// the request is framed from its body. Every hop is recorded as a traffic row.
     pub fn replay(
         &self,
         request: ReplayRequest,
         raw: Option<Vec<u8>>,
-        mode: RedirectMode,
-        http2: bool,
+        settings: SendSettings,
     ) -> impl Future<Output = Result<RedirectChain, String>> + Send + 'static {
         let store = self.store.clone();
         let blobs = self.blobs.clone();
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         async move {
+            crate::panes::repeater::host::refuse_vault_placeholders(
+                std::slice::from_ref(&request),
+                raw.as_deref(),
+            )?;
             let mut unapplied = unapplied_routing(&store)?;
             // The Tauri host runs request hooks on framed sends only.
             if raw.is_none() && request_hooks_enabled(&store)? {
@@ -542,14 +550,38 @@ impl Host {
                 ReplayOptions {
                     blobs: Some(&blobs),
                     bus: Some(&bus),
-                    http2,
+                    http2: settings.http2,
+                    redirect_cookies: settings.redirect_cookies,
+                    connection: settings.connection.as_deref(),
                     ..ReplayOptions::default()
                 },
-                mode,
+                settings.redirect,
                 MAX_REDIRECT_HOPS,
             )
             .await
             .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// How [`Host::replay`] sends: which redirects it follows, whether cookies set on the way are
+/// sent on, whether it offers HTTP/2, and the Repeater tab's connection slot when the tab
+/// reuses its connection.
+#[derive(Debug, Clone)]
+pub struct SendSettings {
+    pub redirect: RedirectMode,
+    pub redirect_cookies: bool,
+    pub http2: bool,
+    pub connection: Option<Arc<ConnectionSlot>>,
+}
+
+impl Default for SendSettings {
+    fn default() -> Self {
+        SendSettings {
+            redirect: RedirectMode::Never,
+            redirect_cookies: true,
+            http2: false,
+            connection: None,
         }
     }
 }
@@ -1096,7 +1128,7 @@ mod unapplied_tests {
             body: Vec::new(),
         };
         let refused = host
-            .replay(request, None, RedirectMode::Never, false)
+            .replay(request, None, SendSettings::default())
             .await
             .unwrap_err();
         assert!(refused.contains("upstream proxy rules"), "{refused}");

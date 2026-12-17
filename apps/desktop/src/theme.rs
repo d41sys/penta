@@ -4,7 +4,7 @@
 
 use weft::{Color, ColorExt, CornerStyle, Density, Scheme, Theme};
 
-use crate::ui::tokens;
+use crate::ui::tokens::{self, Parts};
 
 /// The accent presets of React's Appearance settings (`--swatch-*`, `[data-accent=*]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +94,8 @@ pub struct Look {
     pub corners: CornerStyle,
     /// The interface font size in px; [`BASE_FONT_SIZE`] draws as designed.
     pub font_size: f32,
+    /// How parts are told apart: lines between them, or a surface each.
+    pub parts: Parts,
 }
 
 impl Default for Look {
@@ -105,6 +107,7 @@ impl Default for Look {
             density: Density::Default,
             corners: CornerStyle::Round,
             font_size: BASE_FONT_SIZE,
+            parts: Parts::Lines,
         }
     }
 }
@@ -130,12 +133,11 @@ pub fn penta(scheme: Scheme, look: Look) -> Theme {
         Scheme::Dark => 0.58,
         Scheme::Light => 0.55,
     });
-    // The radii of the system (island, control, tag), one step down per corner style.
-    let (large, medium, small) = match look.corners {
-        CornerStyle::Sharp => (2.0, 2.0, 2.0),
-        CornerStyle::Soft => (8.0, 4.0, 2.0),
-        CornerStyle::Round => (10.0, 6.0, 4.0),
-    };
+    // The radii of the system (island, control, tag): square, a little round, round. Each
+    // level differs between every two styles, so a change of style shows on every surface.
+    // The kit rounds a control by the small radius plus its 4 px inset, so a tag's radius
+    // (small) and a control's (medium) keep that step.
+    let (large, medium, small) = corner_radii(look.corners);
     theme.radii.large = large;
     theme.radii.medium = medium;
     theme.radii.small = small;
@@ -150,7 +152,17 @@ pub fn penta(scheme: Scheme, look: Look) -> Theme {
     ty.weight.semibold = tokens::SEMIBOLD;
     ty.weight.bold = tokens::SEMIBOLD;
     theme.spacing = tokens::spacing(look.density);
+    look.parts.mark(&mut theme);
     theme
+}
+
+/// The (island, control, tag) radii of a corner style.
+fn corner_radii(corners: CornerStyle) -> (f32, f32, f32) {
+    match corners {
+        CornerStyle::Sharp => (0.0, 0.0, 0.0),
+        CornerStyle::Soft => (8.0, 6.0, 2.0),
+        CornerStyle::Round => (12.0, 8.0, 4.0),
+    }
 }
 
 /// The (light, dark) pair for `Runtime::set_themes` / `Act::set_themes`.

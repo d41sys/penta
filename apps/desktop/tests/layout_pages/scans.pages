@@ -1,0 +1,162 @@
+== wizard-crawl
+press scans-new
+tick 100
+settle
+== kind-open
+press scans-wizard-kind
+tick 100
+settle
+== wizard-crawl-audit
+press scans-wizard-kind:list:1
+tick 100
+settle
+scroll-to-end scans-wizard-scroll
+settle
+== preset-light
+press scans-wizard-preset:1
+tick 100
+settle
+== checks
+scroll scans-wizard-scroll 600
+settle
+== wizard-audit
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:2
+tick 100
+settle
+scroll-to-end scans-wizard-scroll
+settle
+== wizard-discovery
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:3
+tick 100
+settle
+scroll-to-end scans-wizard-scroll
+settle
+== wizard-api
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:4
+tick 100
+settle
+scroll-to-end scans-wizard-scroll
+settle
+== wizard-desync
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:5
+tick 100
+settle
+scroll-to-end scans-wizard-scroll
+settle
+== wizard-browser-crawl
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:6
+tick 100
+settle
+scroll-to-end scans-wizard-scroll
+settle
+== wizard-browser-crawl-audit
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:7
+tick 100
+settle
+scroll-to-end scans-wizard-scroll
+settle
+== wizard-param-discovery
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:8
+tick 100
+settle
+scroll-to-end scans-wizard-scroll
+settle
+== wizard-problem
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:0
+focus scans-wizard-seeds:area
+type not a url
+tick 100
+settle
+== api-errors
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:4
+focus scans-api-headers:area
+type bad header line
+press scans-api-unsafe
+tick 100
+settle
+scroll-to-end scans-wizard-scroll
+settle
+== started
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:0
+focus scans-wizard-name:input
+type Shop crawl with a long enough name to truncate in the task list
+focus scans-wizard-seeds:area
+key a cmd
+type https://shop.example/
+press scans-wizard-start
+tick 500
+settle
+press scans-refresh
+tick 300
+settle
+== tab-discovered
+press scans-detail-tabs:1
+tick 100
+settle
+== tab-log
+press scans-detail-tabs:2
+tick 100
+settle
+== rename
+press scans-task-rename
+tick 100
+settle
+== filter-open
+press scans-rename-cancel
+press scans-filter
+tick 100
+settle
+== filter-running
+press scans-filter-state:1
+tick 100
+settle
+== filter-done
+press scans-filter-state:2
+tick 100
+settle
+== query-none
+press scans-filter-state:0
+press scans-filter
+focus scans-filter-query:input
+type zzz
+tick 100
+settle
+== new-with-results
+focus scans-filter-query:input
+key a cmd
+key Backspace
+press scans-new
+tick 100
+settle
+scroll-to-end scans-wizard-scroll
+settle

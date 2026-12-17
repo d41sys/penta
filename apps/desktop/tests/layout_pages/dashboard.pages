@@ -1,0 +1,212 @@
+== logs
+press dashboard-tabs:2
+tick 200
+settle
+== logs-filter-open
+press dashboard-logs-filter
+tick 100
+settle
+== logs-errors-only
+press dashboard-logs-filter-level-0
+press dashboard-logs-filter-level-1
+tick 100
+settle
+== logs-filter-empty
+key Escape
+tick 100
+focus dashboard-logs-search:input
+type zz-no-such-event-zz
+tick 100
+settle
+== goals-empty
+press dashboard-tabs:3
+tick 200
+settle
+== goals-filled
+focus dashboard-goal-title:input
+type Verify multi-tenant invoice isolation across every billing endpoint the shop exposes
+focus dashboard-goal-constraint:input
+type Read-only probes on billing endpoints
+focus dashboard-goal-proof:input
+type Confirmed 403 for the cross-tenant token on /api/invoices/102 and /api/invoices/103
+press dashboard-goal-save
+tick 300
+settle
+focus dashboard-lesson-title:input
+type Always test numeric IDs sequentially
+focus dashboard-lesson-body:input
+type Probe adjacent integer IDs across UserA and UserB sessions before closing any IDOR check
+press dashboard-lesson-save
+tick 300
+settle
+focus dashboard-staged-title:input
+type Re-verify object ownership on invoice endpoints
+focus dashboard-staged-body:input
+type Always replay the invoice route with a secondary low-privilege session before closing IDOR checks
+focus dashboard-staged-tags:input
+type idor, authz
+press dashboard-staged-submit
+tick 300
+settle
+== goals-lesson-mode-open
+press dashboard-lesson-mode
+tick 100
+settle
+== goals-gate-error
+key Escape
+tick 100
+focus dashboard-staged-title:input
+type x
+press dashboard-staged-submit
+tick 200
+settle
+== overview-filled
+press dashboard-tabs:0
+tick 200
+settle
+== logger-nothing-chosen
+press dashboard-tabs:1
+tick 300
+settle
+== logger-headers-hex
+press dashboard-logger-grid:r47
+tick 100
+settle
+press dashboard-logger-request-mode:1
+tick 100
+press dashboard-logger-response-mode:3
+tick 100
+settle
+== logger-raw-binary
+press dashboard-logger-grid:r44
+tick 100
+press dashboard-logger-request-mode:2
+tick 100
+press dashboard-logger-response-mode:0
+tick 100
+settle
+== logger-failed
+press dashboard-logger-grid:r47
+tick 100
+settle
+== logger-sorted
+press dashboard-logger-grid:h:status
+tick 100
+settle
+== logger-row-menu
+press dashboard-logger-grid:h:id
+tick 100
+secondary-press-at 600 200
+tick 100
+settle
+== logger-row-menu-highlight
+hover dashboard-logger-menu:menu:8
+tick 600
+settle
+expect dashboard-logger-menu:menu:8 label = Highlight
+== logger-body-menu
+key Escape
+tick 100
+key Escape
+tick 100
+secondary-press-at 300 760
+tick 100
+settle
+== logger-body-menu-send-to
+hover dashboard-logger-request-menu:menu:4
+tick 600
+settle
+expect dashboard-logger-request-menu:menu:4 label = Send to
+== logger-filter-panel
+key Escape
+tick 100
+press dashboard-logger-chip-filter
+tick 100
+settle
+== logger-tool-filter
+press dashboard-logger-f-tool-repeater
+tick 100
+settle
+== logger-httpql-error
+press dashboard-logger-f-tool-repeater
+tick 100
+focus dashboard-logger-httpql:input
+type stauts >= 500
+key Enter
+tick 100
+settle
+== logger-columns
+press dashboard-logger-httpql-clear
+tick 100
+press dashboard-logger-chip-filter
+tick 100
+press dashboard-logger-chip-columns
+tick 100
+settle
+== logger-columns-ext
+press dashboard-logger-col-extension
+press dashboard-logger-col-color
+tick 200
+settle
+== logger-columns-restored
+press dashboard-logger-col-extension
+press dashboard-logger-col-color
+tick 200
+settle
+== logger-more-menu
+press dashboard-logger-chip-columns
+tick 100
+press dashboard-logger-search-row-more
+tick 100
+settle
+== logger-paused
+key Escape
+tick 100
+focus dashboard-logger-live
+key Space
+tick 100
+settle
+expect dashboard-logger-live checked = false
+expect dashboard-logger-live-label text = Paused
+== logger-paused-count
+key k cmd
+tick 100
+settle
+type Repeater
+tick 100
+key Enter
+tick 200
+focus repeater-target:input
+key a cmd
+type http://127.0.0.1:{echo}
+focus repeater-request-edit:area
+key a cmd
+type GET /logged-while-paused HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+key Enter
+press repeater-send
+tick 1500
+settle
+key k cmd
+tick 100
+settle
+type Analytics
+tick 100
+key Enter
+tick 300
+press dashboard-tabs:1
+tick 300
+settle
+expect dashboard-logger-live checked = false
+expect dashboard-logger-live-label text = Paused, 1 new
+== logger-no-match
+press dashboard-logger-live
+tick 100
+expect dashboard-logger-live checked = true
+expect dashboard-logger-live-label text = Live
+focus dashboard-logger-search:input
+type zzzz-no-such-thing
+tick 100
+settle

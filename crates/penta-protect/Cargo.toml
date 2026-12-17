@@ -20,6 +20,7 @@ keyring = { workspace = true, optional = true }
 penta-core = { path = "../penta-core" }
 penta-policy = { path = "../penta-policy" }
 rand.workspace = true
+scrypt = { version = "0.12", default-features = false }
 rcgen.workspace = true
 regex.workspace = true
 reqwest.workspace = true
@@ -30,6 +31,9 @@ thiserror.workspace = true
 time.workspace = true
 url.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tokio.workspace = true

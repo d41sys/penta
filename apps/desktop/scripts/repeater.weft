@@ -14,7 +14,7 @@ settle
 expect repeater-tab-rep-1 label = Request 1
 expect repeater-tab-rep-2 label = Request 2
 expect repeater-tab-rep-3 label = Request 3
-expect repeater-response-empty text contains Send a scoped request
+expect repeater-response-view-empty text contains Press Send
 
 # Golden pictures before any send (sends carry the echo port and the time): the denied tab.
 press repeater-tab-rep-3
@@ -30,29 +30,32 @@ press repeater-tab-rep-1
 tick 500
 settle
 
-# Send: the echo server's JSON is shown pretty, coloured, with its badges.
+# Send: the echo server's JSON is shown pretty, coloured, and its facts are one status line.
 press repeater-send
 tick 500
 settle
-expect repeater-status-code label = HTTP 200
-expect repeater-version label = HTTP/1.1
-expect repeater-response-line-1 label = HTTP/1.1 200 OK
-expect repeater-response-line-6 label = {
-expect repeater-response-line-7 label contains "asked": {
+expect repeater-response-status label = HTTP 200
+expect repeater-response-summary text contains HTTP/1.1
+# The echo server closes every connection, so each send opens a new one.
+expect repeater-response-facts tooltip contains New connection
+expect repeater-response-t0 text = HTTP/1.1 200 OK
+expect repeater-response-t5 text = {
+expect repeater-response-t6 text contains "asked": {
 
-# Headers and Hex views of the same response.
-press repeater-response-view:1
+# Headers and Hex views of the same response: the shared headers table, as History shows it.
+press repeater-response-mode:1
 settle
-expect repeater-header-start label = Start line: HTTP/1.1 200 OK
-expect repeater-header-0 label contains content-type
-press repeater-response-view:3
+expect repeater-response-t1-n text = Start line
+expect repeater-response-t1-v text = HTTP/1.1 200 OK
+expect repeater-response-t2-n text = content-type
+press repeater-response-mode:3
 settle
-expect repeater-response-line-1 label contains 48 54 54 50 2f 31 2e 31
-press repeater-response-view:0
+expect repeater-response-t0 text contains 48 54 54 50 2f 31 2e 31
+press repeater-response-mode:0
 settle
 
 # Edit the path, send again with Cmd+Enter from the editor; the history select lists both.
-focus repeater-raw
+focus repeater-request-edit:area
 key ArrowUp cmd
 key End shift
 # `type` puts every character in one frame, which no person does: not a frame to time.
@@ -69,10 +72,13 @@ press repeater-forward
 tick 500
 settle
 
-# Copy as Code (cURL). Toast sits at top-right below the top bar, never over bottom editor data.
-press repeater-copy-code
+# Copy as Code (cURL), the first entry of More. The toast sits bottom-right above the status
+# bar, clear of every toolbar.
+press repeater-toolbar-more
+tick 100
+press repeater-toolbar-more:menu:0
 expect shell-toasts:1 label contains Copied cURL snippet from Repeater (auth headers redacted).
-expect shell-toasts:1 y < 160
+expect shell-toasts:1 y > 600
 # Interactive resize across window sizes.
 size 900 600
 settle
@@ -89,8 +95,12 @@ settle
 size 1512 949
 settle
 
-# A last-byte race of 10 copies: the panel sums them up under the response header.
-press repeater-race
+# A last-byte race of 10 copies (More, third entry): the panel sums them up under the
+# response header.
+press repeater-toolbar-more
+tick 100
+expect repeater-toolbar-more:menu:2 label contains Race 10 copies
+press repeater-toolbar-more:menu:2
 tick 500
 settle
 expect repeater-race-summary text contains 10 requests released within
@@ -99,8 +109,9 @@ press repeater-race-close
 settle
 expect-missing repeater-race-panel
 
-# Session & Macros: a cookie goes into the jar the proxy and replays share.
-press repeater-request-view:1
+# Session cookies and macros sit in the request settings: a cookie goes into the jar the proxy
+# and replays share.
+press repeater-settings
 tick 500
 settle
 expect repeater-cookie-domain:input w > 50
@@ -110,7 +121,8 @@ press repeater-cookie-add
 tick 500
 settle
 expect repeater-cookie-0 label = 127.0.0.1 session=abc123
-press repeater-request-view:0
+key Escape
+tick 100
 settle
 dark off
 settle
@@ -122,8 +134,8 @@ settle
 press repeater-send
 tick 500
 settle
-expect-missing repeater-status-code
-expect repeater-response-line-1 label contains Request failed: policy denied replay
+expect-missing repeater-response-status
+expect repeater-response-view-empty text contains Request failed: policy denied replay
 expect repeater-history label contains #1 failed
 
 # A new tab, and one from a curl command.
@@ -134,12 +146,19 @@ expect repeater-tab-rep-4 label = Request 4
 press repeater-from-curl
 tick 500
 settle
+expect repeater-curl-primary disabled = true
 focus repeater-curl-command:area
+type not a command
+tick 300
+settle
+expect repeater-curl-primary disabled = true
+select-all
 type curl 'https://a.test/api?q=1' -H 'Accept: application/json' --data-raw '{"a":1}'
 tick 500
 settle
-expect repeater-curl-summary text = POST https://a.test/api?q=1 · 2 headers · 7 byte body
-press repeater-curl-open
+expect repeater-curl-summary text = POST https://a.test/api?q=1, 2 headers, 7 byte body
+expect repeater-curl-primary disabled = false
+press repeater-curl-primary
 tick 500
 settle
 expect-missing repeater-curl
@@ -148,21 +167,73 @@ press repeater-tab-rep-3
 tick 500
 settle
 
-# Narrow split (900x600): compact tab strip keeps From cURL in More and toolbar folds cleanly.
+# Thirty tabs: the strip scrolls, and the wheel (vertical or sideways) takes it to the last.
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+press repeater-new
+tick 500
+settle
+expect repeater-tab-rep-30 label = Request 30
+# The newest tab is the active one, and the strip keeps it in view.
+expect repeater-tab-rep-30 x < 1512
+press repeater-tab-rep-1
+tick 500
+settle
+expect repeater-tab-rep-1 x < 200
+expect repeater-tab-rep-30 x > 1512
+wheel 700 102 0 -600
+tick 100
+settle
+expect repeater-tab-rep-1 x < 0
+expect repeater-tab-rep-30 x > 1512
+# Wheel and trackpad both move it, either way.
+wheel 700 102 -400 0
+tick 100
+settle
+wheel 700 102 0 1000
+tick 100
+settle
+expect repeater-tab-rep-1 x < 200
+wheel 700 102 0 -20000
+tick 100
+settle
+expect repeater-tab-rep-30 x < 1512
+expect repeater-tab-rep-30 w > 40
+
+# Narrow split (900x600): From cURL stays in the island header and the toolbar folds cleanly.
 press shell-add
 tick 100
 settle
-press shell-add:right-history
+press shell-add:right-proxy
 tick 100
 settle
 size 900 600
 settle
-expect repeater-tabs-more w = 32
 expect repeater-toolbar-more w = 32
-press repeater-tabs-more
-tick 100
-settle
-press repeater-tabs-more:menu:0
+expect repeater-from-curl w = 28
+press repeater-from-curl
 tick 100
 settle
 expect repeater-curl-command:area w > 100
@@ -178,6 +249,22 @@ tick 100
 settle
 size 1512 949
 settle
+
+# Repeater's message header is History's: one component, so the same boxes.
+press repeater-tab-rep-1
+tick 100
+settle
+press history-grid:r1
+tick 300
+settle
+expect repeater-response-strip h = 40
+expect history-response-strip h = 40
+expect repeater-response-mode h = 32
+expect history-response-mode h = 32
+expect repeater-response-wrap h = 32
+expect history-response-wrap h = 32
+expect repeater-response-copy w = 32
+expect history-response-copy w = 32
 
 # Edits are saved 400 ms after the last one; the save timer then leaves the view.
 tick 500

@@ -411,11 +411,55 @@ struct Parse {
     method: Option<String>,
     head: bool,
     get: bool,
+    /// The body a leading `printf -- '…' |` pipes in, for `--data-binary @-`.
+    stdin: Option<String>,
+}
+
+/// The bytes `printf -- '<format>'` writes for a format Copy as cURL makes: characters as
+/// they are, `\NNN` octal escapes as their byte.
+fn printf_bytes(format: &str) -> Vec<u8> {
+    let bytes = format.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let digits = bytes[i + 1..]
+                .iter()
+                .take(3)
+                .take_while(|b| (b'0'..=b'7').contains(b))
+                .count();
+            if digits > 0 {
+                let code = bytes[i + 1..=i + digits]
+                    .iter()
+                    .fold(0u32, |n, b| n * 8 + u32::from(b - b'0'));
+                out.push((code & 0xff) as u8);
+                i += 1 + digits;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Split off the `printf -- '…' |` that Copy as cURL puts before a body holding control
+/// characters: the body it pipes in, and the curl command after it.
+fn piped_body(tokens: Vec<String>) -> Result<(Option<String>, Vec<String>), String> {
+    if tokens.len() < 4 || tokens[0] != "printf" || tokens[1] != "--" || tokens[3] != "|" {
+        return Ok((None, tokens));
+    }
+    let body = String::from_utf8(printf_bytes(&tokens[2]))
+        .map_err(|_| "the piped body is binary; the cURL import takes text bodies".to_string())?;
+    Ok((Some(body), tokens[4..].to_vec()))
 }
 
 impl Parse {
     fn apply(&mut self, option: &str, value: &str) -> Result<(), String> {
         match option {
+            "--data-binary" if value == "@-" && self.stdin.is_some() => {
+                self.data.extend(self.stdin.clone());
+            }
             "--request" => self.method = Some(value.trim().to_uppercase()),
             "--header" => {
                 no_file(value)?;
@@ -515,10 +559,10 @@ pub fn parse_curl(command: &str) -> Result<CurlImport, String> {
     if text.is_empty() {
         return Err("paste a curl command".to_string());
     }
-    let tokens = if cmd_style(text) {
-        tokenize_cmd(text)?
+    let (stdin, tokens) = if cmd_style(text) {
+        (None, tokenize_cmd(text)?)
     } else {
-        tokenize_posix(text)?
+        piped_body(tokenize_posix(text)?)?
     };
     let program = tokens.first().map_or("", |t| {
         t.rfind(['\\', '/']).map_or(t.as_str(), |at| &t[at + 1..])
@@ -527,7 +571,10 @@ pub fn parse_curl(command: &str) -> Result<CurlImport, String> {
         return Err("the command must start with curl".to_string());
     }
 
-    let mut p = Parse::default();
+    let mut p = Parse {
+        stdin,
+        ..Parse::default()
+    };
     let mut end_of_options = false;
     let mut i = 1;
     while i < tokens.len() {
@@ -890,6 +937,37 @@ mod tests {
         assert_eq!(r.url, "https://a.test/a b");
         assert_eq!(header(&r, "X-Q"), Some(r#""q" $HOME \n"#));
         assert_eq!(r.body, "hello world");
+    }
+
+    #[test]
+    fn copy_as_curl_reads_back_as_the_same_request() {
+        let mut headers = penta_core::HeaderList::new();
+        headers.push("Host", "a.test");
+        headers.push("Content-Type", "text/plain");
+        headers.push("X-Note", "it's \"quoted\" $HOME");
+        headers.push("Content-Length", "99");
+        let request = penta_proxy::ReplayRequest {
+            method: "PATCH".to_string(),
+            url: "https://a.test/p?q=1&r=[2]".to_string(),
+            headers,
+            body: b"line 1\r\nit's line 2\n\\n $x".to_vec(),
+        };
+        let command =
+            penta_proxy::generate_request_snippet(&request, penta_proxy::SnippetLang::Curl, false);
+        let out = parse_curl(&command).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert_eq!(
+            out.request,
+            CurlRequest {
+                method: "PATCH".into(),
+                url: "https://a.test/p?q=1&r=[2]".into(),
+                headers: h(&[
+                    ("Content-Type", "text/plain"),
+                    ("X-Note", "it's \"quoted\" $HOME"),
+                ]),
+                body: "line 1\r\nit's line 2\n\\n $x".into(),
+            }
+        );
     }
 
     #[test]

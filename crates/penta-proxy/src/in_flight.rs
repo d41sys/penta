@@ -55,6 +55,8 @@ impl InFlightSlot {
     /// as a failed insert after the response did before.
     pub(crate) fn begin(&mut self, state: &Arc<ProxyState>, start: &ExchangeStart<'_>) {
         let body = Bytes::copy_from_slice(start.body);
+        // Pinned from writing the body until the pending row names it.
+        let blob_pin = penta_core::blobs::pin();
         let record = TrafficRecord {
             id: 0,
             timestamp_ms: now_ms(),
@@ -62,7 +64,7 @@ impl InFlightSlot {
             host: start.host_port.to_string(),
             path: start.path_and_query.to_string(),
             status_code: 0,
-            request_blob_hash: maybe_store_blob(state, &body),
+            request_blob_hash: maybe_store_blob(state, &body, &blob_pin),
             response_blob_hash: None,
             request_headers_json: start.headers.to_json(),
             response_headers_json: HeaderList::new().to_json(),
@@ -76,10 +78,11 @@ impl InFlightSlot {
             start.headers.get_joined("content-encoding").as_deref(),
             &body,
         );
-        let Ok(traffic_id) = state
+        let recorded = state
             .store
-            .record_traffic_timed(&record, &req_text, "", None)
-        else {
+            .record_traffic_timed(&record, &req_text, "", None);
+        drop(blob_pin);
+        let Ok(traffic_id) = recorded else {
             return;
         };
         state.bus.publish_with_payload(
@@ -146,21 +149,31 @@ pub(crate) struct InFlight {
     finished: bool,
 }
 
+/// What became of a pending row the finished exchange was written to.
+pub(crate) enum Completion {
+    /// The row now holds the exchange.
+    Recorded(i64),
+    /// The row was gone (History cleared) or already finished elsewhere.
+    Gone,
+    /// Writing failed; the row failed without a response.
+    Failed,
+}
+
 impl InFlight {
     fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Replace the pending row with the finished exchange (`record.state` is `Complete`, or
-    /// `Dropped` when the response was dropped at Intercept). Returns the row id when the row
-    /// was still pending; the caller then runs passive checks and publishes the capture.
+    /// `Dropped` when the response was dropped at Intercept). On [`Completion::Recorded`] the
+    /// caller runs passive checks and publishes the capture.
     pub(crate) fn complete(
         mut self,
         record: &TrafficRecord,
         req_text: &str,
         resp_text: &str,
         duration_ms: u64,
-    ) -> Option<i64> {
+    ) -> Completion {
         self.finished = true;
         match self.state.store.complete_traffic(
             self.traffic_id,
@@ -169,13 +182,12 @@ impl InFlight {
             resp_text,
             Some(duration_ms),
         ) {
-            Ok(true) => Some(self.traffic_id),
-            // Gone (History cleared) or already finished elsewhere: nothing left to finish.
-            Ok(false) => None,
+            Ok(true) => Completion::Recorded(self.traffic_id),
+            Ok(false) => Completion::Gone,
             // Never leave the row pending: it fails, with why, as a row without a response.
             Err(err) => {
                 self.fail_row(&format!("recording the response failed: {err}"));
-                None
+                Completion::Failed
             }
         }
     }

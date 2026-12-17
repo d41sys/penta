@@ -1,14 +1,12 @@
-//! The Intercept pane's calls into the workspace, the way the Tauri host makes them
-//! (`intercept_cmds.rs`, `rewrite_cmds.rs`, `list_ws_frames`, `list_sse_events_cmd`,
-//! `list_luau_hooks_cmd`). Each returns a `'static` future for `App::spawn`.
+//! The Proxy tools' calls into the workspace, the way the Tauri host makes them
+//! (`intercept_cmds.rs`, `rewrite_cmds.rs`, `list_sse_events_cmd`, `list_luau_hooks_cmd`).
+//! Each returns a `'static` future for `App::spawn`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use penta_core::{
-    LuauHookRecord, PersistedRewriteRule, SseEventRecord, WebSocketFrameRecord, WorkspaceStore,
-};
+use penta_core::{LuauHookRecord, PersistedRewriteRule, SseEventRecord, WorkspaceStore};
 use penta_proxy::{
     InterceptDecision, InterceptPhase, InterceptRule, PendingIntercept, QuickExclusion,
     RewriteRule, default_intercept_rules, load_rewrite_variables, save_rewrite_variables,
@@ -19,8 +17,6 @@ use serde::{Deserialize, Serialize};
 use crate::host::Host;
 
 const RULES_FILE: &str = "intercept-rules.json";
-/// `list_ws_frames` as App.tsx asks for it.
-const WS_FRAMES: usize = 200;
 /// `list_sse_events_cmd` as `useSseEvents` asks for it.
 const SSE_EVENTS: usize = 80;
 
@@ -112,13 +108,6 @@ fn rewrite_view(store: &WorkspaceStore) -> Result<RewriteRules, String> {
     Ok(view)
 }
 
-/// What the WebSockets sub-tab shows: the newest frames and SSE events.
-#[derive(Debug, Clone, Default)]
-pub struct Frames {
-    pub ws: Vec<WebSocketFrameRecord>,
-    pub sse: Vec<SseEventRecord>,
-}
-
 impl Host {
     /// The intercept switches, rules, decision history and held messages; from the saved file
     /// while the proxy is stopped.
@@ -200,8 +189,8 @@ impl Host {
         }
     }
 
-    /// Exclude a held message's host or extension from now on, forward it, and save the rules
-    /// (`add_intercept_quick_exclusion`).
+    /// Exclude a held message's host, directory or extension from now on, forward it, and save
+    /// the rules (`add_intercept_quick_exclusion`).
     pub fn intercept_quick_exclusion(
         &self,
         id: u64,
@@ -218,7 +207,9 @@ impl Host {
                 .intercept
                 .add_quick_exclusion(id, kind)
                 .ok_or_else(|| match kind {
-                    QuickExclusion::Host => format!("Intercept #{id} is no longer pending."),
+                    QuickExclusion::Host | QuickExclusion::Directory => {
+                        format!("Intercept #{id} is no longer pending.")
+                    }
                     QuickExclusion::Extension => {
                         format!("Intercept #{id} is gone or its path has no file extension.")
                     }
@@ -335,19 +326,12 @@ impl Host {
         }
     }
 
-    /// The newest WebSocket frames and SSE events.
-    pub fn captured_frames(&self) -> impl Future<Output = Result<Frames, String>> + Send + 'static {
+    /// The newest server-sent events.
+    pub fn sse_events(
+        &self,
+    ) -> impl Future<Output = Result<Vec<SseEventRecord>, String>> + Send + 'static {
         let store = self.store.clone();
-        async move {
-            Ok(Frames {
-                ws: store
-                    .list_ws_frames(None, WS_FRAMES)
-                    .map_err(|e| e.to_string())?,
-                sse: store
-                    .list_sse_events(SSE_EVENTS)
-                    .map_err(|e| e.to_string())?,
-            })
-        }
+        async move { store.list_sse_events(SSE_EVENTS).map_err(|e| e.to_string()) }
     }
 
     pub fn luau_hooks(

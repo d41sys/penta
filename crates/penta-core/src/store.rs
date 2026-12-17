@@ -21,7 +21,9 @@ use crate::notify::severity_rank;
 use crate::static_re::{EvidenceKind, StaticTriageReport};
 
 mod ws_history;
-pub use ws_history::{NewWsConnection, WebSocketFrameRecord, WsConnectionRecord};
+pub use ws_history::{
+    NewWsConnection, WebSocketFrameRecord, WsConnectionRecord, WsFrameAnnotation,
+};
 mod traffic_filter;
 mod traffic_query;
 pub use traffic_filter::FilterExpr;
@@ -36,8 +38,13 @@ pub use organizer::{
 };
 mod code_review;
 mod issues;
+mod review;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
+};
+pub use issues::{
+    FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
+    finding_is_open, finding_is_resolved,
 };
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
@@ -665,6 +672,28 @@ const MIGRATIONS: &[(&str, &str)] = &[
         code_review::MIGRATION_0020_NAME,
         code_review::MIGRATION_0020_SQL,
     ),
+    (
+        traffic_query::MIGRATION_0021_NAME,
+        traffic_query::MIGRATION_0021_SQL,
+    ),
+    (
+        ws_history::MIGRATION_0022_NAME,
+        ws_history::MIGRATION_0022_SQL,
+    ),
+    (issues::MIGRATION_0023_NAME, issues::MIGRATION_0023_SQL),
+    (
+        organizer::MIGRATION_0024_NAME,
+        organizer::MIGRATION_0024_SQL,
+    ),
+    (
+        traffic_query::MIGRATION_0025_NAME,
+        traffic_query::MIGRATION_0025_SQL,
+    ),
+    (
+        traffic_query::MIGRATION_0026_NAME,
+        traffic_query::MIGRATION_0026_SQL,
+    ),
+    (review::MIGRATION_0027_NAME, review::MIGRATION_0027_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -685,15 +714,22 @@ pub const MAX_LLM_TELEMETRY_LIMIT: usize = 2_000;
 /// Hard upper bound for `list_binary_triage_reports` query results.
 pub const MAX_BINARY_TRIAGE_LIMIT: usize = 500;
 
-const BLOB_REFERENCE_QUERIES: [&str; 7] = [
-    "SELECT request_blob_hash FROM traffic_exchanges WHERE request_blob_hash IS NOT NULL",
-    "SELECT response_blob_hash FROM traffic_exchanges WHERE response_blob_hash IS NOT NULL",
-    "SELECT evidence_blob_hash FROM poc_replays WHERE evidence_blob_hash IS NOT NULL",
-    "SELECT payload_blob_hash FROM websocket_frames WHERE payload_blob_hash IS NOT NULL",
-    "SELECT evidence_blob_hash FROM finding_retests WHERE evidence_blob_hash IS NOT NULL",
-    "SELECT request_blob_hash FROM organizer_items",
-    "SELECT response_blob_hash FROM organizer_items WHERE response_blob_hash IS NOT NULL",
+/// Every `(table, column)` that names a blob by hash; each column is indexed (migration
+/// 0025), so a deletion checks its blobs with one lookup per hash and column.
+const BLOB_REFERENCES: [(&str, &str); 7] = [
+    ("traffic_exchanges", "request_blob_hash"),
+    ("traffic_exchanges", "response_blob_hash"),
+    ("poc_replays", "evidence_blob_hash"),
+    ("websocket_frames", "payload_blob_hash"),
+    ("finding_retests", "evidence_blob_hash"),
+    ("organizer_items", "request_blob_hash"),
+    ("organizer_items", "response_blob_hash"),
 ];
+
+/// The query listing every hash `table.column` names.
+fn blob_reference_query((table, column): (&str, &str)) -> String {
+    format!("SELECT {column} FROM {table} WHERE {column} IS NOT NULL")
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -1330,8 +1366,8 @@ impl WorkspaceStore {
                 (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
                  request_headers_json, response_headers_json, scheme, tool,
                  response_length, mime_type, page_title, duration_ms, extension,
-                 http_version, state, state_reason)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                 http_version, state, state_reason, param_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 record.timestamp_ms,
                 record.method,
@@ -1352,6 +1388,7 @@ impl WorkspaceStore {
                 record.http_version,
                 record.state.as_db_str(),
                 record.state_reason,
+                traffic_query::param_count(&record.path, &request_headers, req_body_text),
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -1394,13 +1431,24 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction()?;
+        // A request body Intercept or a hook replaced after the pending row was written is
+        // named by nothing once the row completes: queue it for removal (rolled back with the
+        // update when the row is no longer pending).
+        tx.execute(
+            "INSERT INTO blob_removal_retries (hash, due_ms)
+             SELECT request_blob_hash, 0 FROM traffic_exchanges
+             WHERE id = ?1 AND state IN ('pending', 'interrupted')
+               AND request_blob_hash IS NOT NULL AND request_blob_hash IS NOT ?2
+             ON CONFLICT(hash) DO UPDATE SET due_ms = 0",
+            params![id, record.request_blob_hash],
+        )?;
         let changed = tx.execute(
             "UPDATE traffic_exchanges SET
                 method = ?2, host = ?3, path = ?4, status_code = ?5, request_blob_hash = ?6,
                 response_blob_hash = ?7, request_headers_json = ?8, response_headers_json = ?9,
                 scheme = ?10, tool = ?11, response_length = ?12, mime_type = ?13, page_title = ?14,
                 duration_ms = ?15, extension = ?16, http_version = ?17, state = ?18,
-                state_reason = ?19
+                state_reason = ?19, param_count = ?20
              WHERE id = ?1 AND state IN ('pending', 'interrupted')",
             params![
                 id,
@@ -1422,6 +1470,7 @@ impl WorkspaceStore {
                 record.http_version,
                 record.state.as_db_str(),
                 record.state_reason,
+                traffic_query::param_count(&record.path, &request_headers, req_body_text),
             ],
         )?;
         if changed == 0 {
@@ -1726,8 +1775,8 @@ impl WorkspaceStore {
         let mut checked = 0_usize;
         let mut missing_or_corrupt = Vec::new();
 
-        for sql in BLOB_REFERENCE_QUERIES {
-            let mut stmt = conn.prepare(sql)?;
+        for reference in BLOB_REFERENCES {
+            let mut stmt = conn.prepare(&blob_reference_query(reference))?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
                 let hash = row?;
@@ -1887,12 +1936,17 @@ impl WorkspaceStore {
                     } else {
                         cur.severity.as_str()
                     };
-                let merged_status =
-                    if finding_status_rank(&finding.status) > finding_status_rank(&cur.status) {
-                        finding.status.as_str()
-                    } else {
-                        cur.status.as_str()
-                    };
+                // A resolved status (fixed, false positive, duplicate...) is only reopened by a
+                // retest or a triage change, never by a rescan finding the same issue again.
+                let cur_resolved = RESOLVED_FINDING_STATUSES
+                    .contains(&cur.status.trim().to_ascii_lowercase().as_str());
+                let merged_status = if !cur_resolved
+                    && finding_status_rank(&finding.status) > finding_status_rank(&cur.status)
+                {
+                    finding.status.as_str()
+                } else {
+                    cur.status.as_str()
+                };
                 let merged_summary = if !finding.summary.trim().is_empty() {
                     finding.summary.as_str()
                 } else {
@@ -2305,17 +2359,36 @@ impl WorkspaceStore {
             )?;
             let retest_id = tx.last_insert_rowid();
 
+            // A fixed replay closes the finding at the retest's time (triage follows); a
+            // reproduced one proves it (lane exploited) and reopens a resolved triage state.
             let new_status = match parsed_verdict {
                 RetestVerdict::Fixed => {
                     tx.execute(
-                        "UPDATE findings SET status = 'fixed' WHERE id = ?1",
-                        params![input.finding_id],
+                        "UPDATE findings
+                         SET closed_at_ms = COALESCE(closed_at_ms, ?2), status = 'fixed'
+                         WHERE id = ?1",
+                        params![input.finding_id, input.timestamp_ms],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO finding_triage
+                            (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+                         VALUES (?1, '', 'L1', 'fixed', '', ?2)
+                         ON CONFLICT(finding_id) DO UPDATE SET
+                            triage_status = 'fixed',
+                            updated_at_ms = excluded.updated_at_ms",
+                        params![input.finding_id, input.timestamp_ms],
                     )?;
                     "fixed".to_string()
                 }
                 RetestVerdict::Reproduced => {
                     tx.execute(
-                        "UPDATE findings SET status = 'verified' WHERE id = ?1",
+                        "UPDATE finding_triage
+                         SET triage_status = 'confirmed', updated_at_ms = ?2
+                         WHERE finding_id = ?1 AND triage_status IN ('fixed', 'false_positive')",
+                        params![input.finding_id, input.timestamp_ms],
+                    )?;
+                    tx.execute(
+                        "UPDATE findings SET status = 'verified', lane = 'exploited' WHERE id = ?1",
                         params![input.finding_id],
                     )?;
                     "verified".to_string()
@@ -3789,39 +3862,277 @@ impl WorkspaceStore {
         Ok(conn.execute("DELETE FROM proxy_pool WHERE id = ?1", params![id])? > 0)
     }
 
-    pub fn purge_traffic_by_host(&self, host: &str) -> Result<usize, StoreError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM traffic_annotations WHERE traffic_id IN (SELECT id FROM traffic_exchanges WHERE host = ?1)",
-            params![host],
-        )?;
-        tx.execute(
-            "DELETE FROM traffic_fts WHERE traffic_id IN (SELECT id FROM traffic_exchanges WHERE host = ?1)",
-            params![host],
-        )?;
-        let deleted = tx.execute(
-            "DELETE FROM traffic_exchanges WHERE host = ?1",
-            params![host],
-        )?;
-        tx.commit()?;
-        Ok(deleted)
+    /// Delete every exchange to `host`, as [`WorkspaceStore::delete_traffic`] does; the
+    /// exchanges are chosen inside the deleting transaction, so one captured meanwhile goes too.
+    pub fn purge_traffic_by_host(
+        &self,
+        host: &str,
+        blobs: &crate::blobs::BlobStore,
+    ) -> Result<DeletedTraffic, StoreError> {
+        self.delete_traffic_matching(blobs, |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO temp.doomed_traffic (id)
+                 SELECT id FROM traffic_exchanges WHERE host = ?1",
+                params![host],
+            )?;
+            Ok(())
+        })
     }
 
-    pub fn purge_all_traffic(&self) -> Result<usize, StoreError> {
-        let mut conn = self
+    /// Delete every exchange to `host` whose stored scheme is one of `schemes` (`""` for an
+    /// exchange recorded without one), as [`WorkspaceStore::purge_traffic_by_host`] does.
+    pub fn purge_traffic_by_origin(
+        &self,
+        host: &str,
+        schemes: &[&str],
+        blobs: &crate::blobs::BlobStore,
+    ) -> Result<DeletedTraffic, StoreError> {
+        self.delete_traffic_matching(blobs, |tx| {
+            let mut insert = tx.prepare(
+                "INSERT OR IGNORE INTO temp.doomed_traffic (id)
+                 SELECT id FROM traffic_exchanges WHERE host = ?1 AND COALESCE(scheme, '') = ?2",
+            )?;
+            for scheme in schemes {
+                insert.execute(params![host, scheme])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Delete every exchange, as [`WorkspaceStore::delete_traffic`] does.
+    pub fn purge_all_traffic(
+        &self,
+        blobs: &crate::blobs::BlobStore,
+    ) -> Result<DeletedTraffic, StoreError> {
+        self.delete_traffic_matching(blobs, |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO temp.doomed_traffic (id) SELECT id FROM traffic_exchanges",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Delete exchanges `ids` with their annotations and search rows in one transaction, then
+    /// remove from `blobs` the bodies nothing stored still references. An exchange a finding or
+    /// a goal still names as evidence stays, and is reported in [`DeletedTraffic::kept`].
+    ///
+    /// The rows go first, without the blob [`removal_gate`](crate::blobs::removal_gate), so
+    /// capture never waits on a large deletion; the gate is then held only while the store
+    /// decides which bodies nothing names (see [`WorkspaceStore::finish_blob_removals`]).
+    pub fn delete_traffic(
+        &self,
+        ids: &[i64],
+        blobs: &crate::blobs::BlobStore,
+    ) -> Result<DeletedTraffic, StoreError> {
+        self.delete_traffic_matching(blobs, |tx| {
+            let mut insert =
+                tx.prepare("INSERT OR IGNORE INTO temp.doomed_traffic (id) VALUES (?1)")?;
+            for id in ids {
+                insert.execute([id])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// [`WorkspaceStore::delete_traffic`] of the exchanges `choose` puts in
+    /// `temp.doomed_traffic`.
+    fn delete_traffic_matching(
+        &self,
+        blobs: &crate::blobs::BlobStore,
+        choose: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+    ) -> Result<DeletedTraffic, StoreError> {
+        let (deleted, kept) = {
+            let mut conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = conn.transaction()?;
+            ensure_deletion_tables(&tx)?;
+            tx.execute("DELETE FROM temp.doomed_traffic", [])?;
+            choose(&tx)?;
+            let mut kept = Vec::new();
+            for (reason, sql) in KEPT_TRAFFIC_QUERIES {
+                let ids = {
+                    let mut stmt = tx.prepare(sql)?;
+                    stmt.query_map([], |row| row.get::<_, i64>(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                let mut spare = tx.prepare("DELETE FROM temp.doomed_traffic WHERE id = ?1")?;
+                for id in ids {
+                    spare.execute([id])?;
+                    kept.push(KeptTraffic { id, reason });
+                }
+            }
+            kept.sort_by_key(|k| k.id);
+            for column in ["request_blob_hash", "response_blob_hash"] {
+                tx.execute(
+                    &format!(
+                        "INSERT INTO blob_removal_retries (hash, due_ms)
+                         SELECT {column}, 0 FROM traffic_exchanges
+                         WHERE id IN (SELECT id FROM temp.doomed_traffic) AND {column} IS NOT NULL
+                         ON CONFLICT(hash) DO UPDATE SET due_ms = 0"
+                    ),
+                    [],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM traffic_annotations WHERE traffic_id IN (SELECT id FROM temp.doomed_traffic)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM traffic_fts WHERE traffic_id IN (SELECT id FROM temp.doomed_traffic)",
+                [],
+            )?;
+            let deleted = tx.execute(
+                "DELETE FROM traffic_exchanges WHERE id IN (SELECT id FROM temp.doomed_traffic)",
+                [],
+            )?;
+            tx.execute("DELETE FROM temp.doomed_traffic", [])?;
+            tx.commit()?;
+            (deleted, kept)
+        };
+        let removed = self.finish_blob_removals(blobs)?;
+        Ok(DeletedTraffic {
+            deleted,
+            kept,
+            ..removed
+        })
+    }
+
+    /// Remove the bodies deletions left to decide, queued in `blob_removal_retries` (so a crash
+    /// loses none): those their rows held, and those kept earlier because they were just
+    /// written, once [`BLOB_REMOVAL_GRACE`](crate::blobs::BLOB_REMOVAL_GRACE) has passed. Each
+    /// goes when no stored row names it; one written within the grace is queued again. Every
+    /// deletion runs it, and so do storage clean-up and opening the workspace.
+    ///
+    /// The blob [`removal_gate`](crate::blobs::removal_gate) is held while deciding (before the
+    /// store lock, as pinned writers take them), and released before any file goes.
+    pub fn finish_blob_removals(
+        &self,
+        blobs: &crate::blobs::BlobStore,
+    ) -> Result<DeletedTraffic, StoreError> {
+        let gate = crate::blobs::removal_gate();
+        let orphaned = {
+            let mut conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = conn.transaction()?;
+            ensure_deletion_tables(&tx)?;
+            tx.execute("DELETE FROM temp.held_blobs", [])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO temp.held_blobs (h)
+                 SELECT hash FROM blob_removal_retries WHERE due_ms <= ?1",
+                params![unix_ms()],
+            )?;
+            let due: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT h FROM temp.held_blobs")?;
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?
+            };
+            let orphaned = orphaned_blobs(&tx)?;
+            // A hash a row names again needs no removal; the others leave the queue only once
+            // their file is gone (below), so a crash or a failed removal retries them.
+            let mut settle = tx.prepare("DELETE FROM blob_removal_retries WHERE hash = ?1")?;
+            for hash in due.iter().filter(|h| orphaned.binary_search(h).is_err()) {
+                settle.execute([hash])?;
+            }
+            drop(settle);
+            tx.commit()?;
+            orphaned
+        };
+        let removed = remove_blobs(blobs, &orphaned, gate.release());
+        {
+            let conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut settle = conn.prepare("DELETE FROM blob_removal_retries WHERE hash = ?1")?;
+            for hash in &removed.gone {
+                settle.execute([hash])?;
+            }
+            let due = unix_ms().saturating_add(
+                i64::try_from(crate::blobs::BLOB_REMOVAL_GRACE.as_millis()).unwrap_or(i64::MAX),
+            );
+            let mut retry = conn.prepare(
+                "INSERT OR REPLACE INTO blob_removal_retries (hash, due_ms) VALUES (?1, ?2)",
+            )?;
+            for hash in &removed.kept_fresh {
+                retry.execute(params![hash, due])?;
+            }
+        }
+        Ok(DeletedTraffic {
+            kept_fresh: removed.kept_fresh.len(),
+            orphaned,
+            blob_failures: removed.failures,
+            ..DeletedTraffic::default()
+        })
+    }
+
+    /// Remove bodies a writer stored but whose row never came to be (the exchange was deleted
+    /// while it was still pending), as [`WorkspaceStore::finish_blob_removals`] does: a body no
+    /// row names goes once the grace has passed.
+    pub fn discard_blobs(
+        &self,
+        hashes: &[String],
+        blobs: &crate::blobs::BlobStore,
+    ) -> Result<DeletedTraffic, StoreError> {
+        self.queue_blob_removals(hashes)?;
+        self.finish_blob_removals(blobs)
+    }
+
+    /// The bodies queued for removal and not yet gone (kept while within the grace), sorted.
+    pub fn queued_blob_removals(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM traffic_annotations", [])?;
-        tx.execute("DELETE FROM traffic_fts", [])?;
-        let deleted = tx.execute("DELETE FROM traffic_exchanges", [])?;
-        tx.commit()?;
-        Ok(deleted)
+        let mut stmt = conn.prepare("SELECT hash FROM blob_removal_retries ORDER BY hash")?;
+        let hashes = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(hashes)
+    }
+
+    /// Queue `hashes` for [`WorkspaceStore::finish_blob_removals`] to decide now.
+    fn queue_blob_removals(&self, hashes: &[String]) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = conn.prepare(
+            "INSERT INTO blob_removal_retries (hash, due_ms) VALUES (?1, 0)
+             ON CONFLICT(hash) DO UPDATE SET due_ms = 0",
+        )?;
+        for hash in hashes {
+            queue.execute([hash])?;
+        }
+        Ok(())
+    }
+
+    /// Record how exchange `id` was carried: whether Match and replace or Intercept changed
+    /// it, the address it went to, and the listener port the client used.
+    pub fn set_traffic_provenance(
+        &self,
+        id: i64,
+        provenance: &TrafficProvenance,
+    ) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = conn.execute(
+            "UPDATE traffic_exchanges SET edited = ?2, remote_ip = ?3, listener_port = ?4
+             WHERE id = ?1",
+            params![
+                id,
+                provenance.edited,
+                provenance.remote_ip,
+                provenance.listener_port
+            ],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn referenced_blob_hashes(&self) -> Result<HashSet<String>, StoreError> {
@@ -3829,15 +4140,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut set = HashSet::new();
-        for sql in BLOB_REFERENCE_QUERIES {
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                set.insert(row?);
-            }
-        }
-        Ok(set)
+        referenced_blob_hashes_in(&conn)
     }
 
     pub fn compact_storage(&self) -> Result<(), StoreError> {
@@ -3852,6 +4155,179 @@ impl WorkspaceStore {
         conn.execute_batch("VACUUM;")?;
         Ok(())
     }
+}
+
+/// What keeps an exchange from being deleted, with the query listing which of the exchanges
+/// in `temp.doomed_traffic` it keeps (each `traffic_id` column is indexed, migration 0025).
+const KEPT_TRAFFIC_QUERIES: [(KeptReason, &str); 3] = [
+    (
+        KeptReason::FindingEvidence,
+        "SELECT d.id FROM temp.doomed_traffic d
+         WHERE EXISTS (SELECT 1 FROM finding_evidence WHERE traffic_id = d.id)",
+    ),
+    (
+        KeptReason::FindingEvidence,
+        "SELECT d.id FROM temp.doomed_traffic d
+         WHERE EXISTS (SELECT 1 FROM findings WHERE traffic_id = d.id)",
+    ),
+    (
+        KeptReason::GoalProof,
+        "SELECT d.id FROM temp.doomed_traffic d
+         WHERE EXISTS (SELECT 1 FROM task_goals WHERE proof_traffic_id = d.id)",
+    ),
+];
+
+/// Every blob hash the database behind `conn` names. A referencing table that cannot be read
+/// is an error, never an empty answer: what reads this removes or drops what it misses.
+pub(crate) fn referenced_blob_hashes_in(conn: &Connection) -> Result<HashSet<String>, StoreError> {
+    let mut set = HashSet::new();
+    for reference in BLOB_REFERENCES {
+        let mut stmt = conn.prepare(&blob_reference_query(reference))?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            set.insert(row?);
+        }
+    }
+    Ok(set)
+}
+
+/// Milliseconds since the epoch, for the blob removal queue.
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The per-connection tables a deletion works in: the exchanges it removes, and the blob
+/// hashes [`WorkspaceStore::finish_blob_removals`] is deciding.
+fn ensure_deletion_tables(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS doomed_traffic (id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS held_blobs (h TEXT PRIMARY KEY);",
+    )?;
+    Ok(())
+}
+
+/// What became of the blobs a deletion found unreferenced.
+struct BlobRemovals {
+    /// Removed, or already absent.
+    gone: Vec<String>,
+    /// Why some could not go (`"<hash>: <error>"`); they stay queued.
+    failures: Vec<String>,
+    /// Written within the grace window, so left for a later removal.
+    kept_fresh: Vec<String>,
+}
+
+/// Remove the `orphaned` blobs a deletion found, with the `cutoff` its gate gave (the rows are
+/// gone either way, so a failure leaves only an unreferenced file behind).
+fn remove_blobs(
+    blobs: &crate::blobs::BlobStore,
+    orphaned: &[String],
+    cutoff: crate::blobs::RemovalCutoff,
+) -> BlobRemovals {
+    let mut removals = BlobRemovals {
+        gone: Vec::new(),
+        failures: Vec::new(),
+        kept_fresh: Vec::new(),
+    };
+    for hash in orphaned {
+        match blobs.remove(hash, cutoff) {
+            Ok(crate::blobs::BlobRemoval::KeptFresh) => removals.kept_fresh.push(hash.clone()),
+            Ok(crate::blobs::BlobRemoval::Removed | crate::blobs::BlobRemoval::Absent) => {
+                removals.gone.push(hash.clone());
+            }
+            Err(e) => removals.failures.push(format!("{hash}: {e}")),
+        }
+    }
+    removals
+}
+
+/// The hashes in `temp.held_blobs` that no stored row references any more, sorted, leaving
+/// the table empty: one indexed `EXISTS` pass per referencing column.
+fn orphaned_blobs(tx: &rusqlite::Transaction<'_>) -> Result<Vec<String>, StoreError> {
+    for (table, column) in BLOB_REFERENCES {
+        tx.execute(
+            &format!(
+                "DELETE FROM temp.held_blobs
+                 WHERE EXISTS (SELECT 1 FROM {table} WHERE {column} = held_blobs.h)"
+            ),
+            [],
+        )?;
+    }
+    let orphaned = {
+        let mut stmt = tx.prepare("SELECT h FROM temp.held_blobs ORDER BY h")?;
+        stmt.query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?
+    };
+    tx.execute("DELETE FROM temp.held_blobs", [])?;
+    Ok(orphaned)
+}
+
+/// What [`WorkspaceStore::delete_traffic`] (exchanges) or
+/// [`WorkspaceStore::delete_ws_frames`] (WebSocket messages) removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeletedTraffic {
+    pub deleted: usize,
+    /// The exchanges left in place because something still names them as evidence.
+    pub kept: Vec<KeptTraffic>,
+    /// Blob hashes the deleted rows held that no stored row references any more.
+    pub orphaned: Vec<String>,
+    /// Why some of those blobs could not be removed (`"<hash>: <error>"`); the rows went.
+    pub blob_failures: Vec<String>,
+    /// Those blobs left on disk because they were written within
+    /// [`BLOB_REMOVAL_GRACE`](crate::blobs::BLOB_REMOVAL_GRACE) of the deletion; the next
+    /// storage clean-up removes them if nothing names them by then.
+    pub kept_fresh: usize,
+}
+
+impl DeletedTraffic {
+    /// "2 kept: evidence for a finding" (one clause per reason), or `None` when all went.
+    pub fn kept_summary(&self) -> Option<String> {
+        let clauses: Vec<String> = [KeptReason::FindingEvidence, KeptReason::GoalProof]
+            .into_iter()
+            .filter_map(|reason| {
+                let n = self.kept.iter().filter(|k| k.reason == reason).count();
+                (n > 0).then(|| format!("{n} kept: {}", reason.label()))
+            })
+            .collect();
+        (!clauses.is_empty()).then(|| clauses.join("; "))
+    }
+}
+
+/// An exchange [`WorkspaceStore::delete_traffic`] left in place, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptTraffic {
+    pub id: i64,
+    pub reason: KeptReason,
+}
+
+/// Why an exchange cannot be deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptReason {
+    /// A finding names it, as its exchange or as evidence.
+    FindingEvidence,
+    /// A goal names it as its proof.
+    GoalProof,
+}
+
+impl KeptReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FindingEvidence => "evidence for a finding",
+            Self::GoalProof => "proof for a goal",
+        }
+    }
+}
+
+/// How an exchange was carried, written by the proxy once it is recorded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficProvenance {
+    /// Match and replace or Intercept changed the request or the response.
+    pub edited: bool,
+    /// The address the request was sent to (`""` when unknown).
+    pub remote_ip: String,
+    /// The proxy listener port the client connected to.
+    pub listener_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4188,6 +4664,63 @@ impl WorkspaceStore {
                 row.sealed_record_json,
                 row.updated_at_ms
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Compare-and-swap one sealed Vault secret row: write `row` only if the stored
+    /// `sealed_record_json` still equals `expected` (`None` = the row must not exist yet).
+    /// Returns `false`, writing nothing, when the row changed (or appeared, or vanished) meanwhile.
+    pub fn swap_vault_secret_row(
+        &self,
+        expected: Option<&str>,
+        row: &VaultSecretRow,
+    ) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = match expected {
+            None => conn.execute(
+                "INSERT INTO vault_secrets (canonical_key, env, folder, name, sealed_record_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(canonical_key) DO NOTHING",
+                params![
+                    row.canonical_key,
+                    row.env,
+                    row.folder,
+                    row.name,
+                    row.sealed_record_json,
+                    row.updated_at_ms
+                ],
+            )?,
+            Some(old) => conn.execute(
+                "UPDATE vault_secrets SET env = ?2, folder = ?3, name = ?4,
+                   sealed_record_json = ?5, updated_at_ms = ?6
+                 WHERE canonical_key = ?1 AND sealed_record_json = ?7",
+                params![
+                    row.canonical_key,
+                    row.env,
+                    row.folder,
+                    row.name,
+                    row.sealed_record_json,
+                    row.updated_at_ms,
+                    old
+                ],
+            )?,
+        };
+        Ok(changed == 1)
+    }
+
+    /// Remove one sealed Vault secret row (the whole record, every version).
+    pub fn delete_vault_secret_row(&self, canonical_key: &str) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "DELETE FROM vault_secrets WHERE canonical_key = ?1",
+            params![canonical_key],
         )?;
         Ok(())
     }
@@ -5752,5 +6285,44 @@ mod hardening_unit_tests {
         assert_eq!(clamp_query_limit(MAX_QUERY_LIMIT), MAX_QUERY_LIMIT_I64);
         assert_eq!(clamp_query_limit(MAX_QUERY_LIMIT + 1), MAX_QUERY_LIMIT_I64);
         assert_eq!(clamp_query_limit(usize::MAX), MAX_QUERY_LIMIT_I64);
+    }
+}
+
+#[cfg(test)]
+mod vault_row_tests {
+    use super::*;
+
+    fn row(key: &str) -> VaultSecretRow {
+        VaultSecretRow {
+            canonical_key: key.to_string(),
+            env: "engagement".to_string(),
+            folder: String::new(),
+            name: key.to_string(),
+            sealed_record_json: "{}".to_string(),
+            updated_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn deleting_a_vault_row_removes_only_that_row_and_keeps_the_store_sound()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let dir = std::env::temp_dir().join(format!("penta-vault-rows-{}", std::process::id()));
+        let blobs = crate::blobs::BlobStore::open(&dir)?;
+        store.upsert_vault_secret_row(&row("a"))?;
+        store.upsert_vault_secret_row(&row("b"))?;
+        store.delete_vault_secret_row("a")?;
+        let left: Vec<String> = store
+            .list_vault_secret_rows()?
+            .into_iter()
+            .map(|r| r.canonical_key)
+            .collect();
+        assert_eq!(left, ["b"]);
+        // A key that is not there is not an error: the delete is idempotent.
+        store.delete_vault_secret_row("a")?;
+        let report = store.verify_workspace_integrity(&blobs)?;
+        std::fs::remove_dir_all(&dir)?;
+        assert!(report.missing_or_corrupt.is_empty());
+        Ok(())
     }
 }

@@ -45,6 +45,14 @@ pub enum ProtectVaultError {
     Serde(#[from] serde_json::Error),
     #[error("keychain error: {0}")]
     Keychain(#[from] KeychainError),
+    #[error("workspace store error: {0}")]
+    Store(String),
+    #[error("secret '{0}' was changed elsewhere since this vault was opened; reopen the vault")]
+    ChangedElsewhere(String),
+    #[error(
+        "the workspace store holds {0} sealed secret(s) but no master key was found; not creating a new key that could never open them (is the key file or passphrase environment for another workspace?)"
+    )]
+    OrphanedSecrets(usize),
 }
 
 /// Granular Infisical-inspired Access Bundle attached to a Vault secret.
@@ -256,11 +264,24 @@ pub struct SealedVaultSnapshot {
 }
 
 /// Hierarchical AES-256-GCM Secret Vault with `Zeroizing` master key material.
-#[derive(Clone)]
 pub struct SecretVault {
     master_key: Zeroizing<[u8; 32]>,
     entries: BTreeMap<String, SealedSecretRecord>,
     audit: Option<ProtectionAuditLog>,
+    /// Each record as it was when this handle last loaded or saved it: tells a record this handle
+    /// changed from one only others changed, and a record deleted elsewhere from one never stored.
+    synced: std::sync::Mutex<BTreeMap<String, SealedSecretRecord>>,
+}
+
+impl Clone for SecretVault {
+    fn clone(&self) -> Self {
+        Self {
+            master_key: self.master_key.clone(),
+            entries: self.entries.clone(),
+            audit: self.audit.clone(),
+            synced: std::sync::Mutex::new(self.synced_map().clone()),
+        }
+    }
 }
 
 impl std::fmt::Debug for SecretVault {
@@ -280,6 +301,7 @@ impl SecretVault {
             master_key: key.into(),
             entries: BTreeMap::new(),
             audit: None,
+            synced: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -322,6 +344,9 @@ impl SecretVault {
     }
 
     /// Store or rotate a secret while optionally recording an audit entry under `(actor, log)`.
+    ///
+    /// A revoked secret is never silently revived: this fails with [`ProtectVaultError::Revoked`]
+    /// (and audits the block). Use [`Self::put_secret_reviving_with_audit`] to un-revoke on purpose.
     pub fn put_secret_with_audit(
         &mut self,
         env: &str,
@@ -331,9 +356,54 @@ impl SecretVault {
         bundle: AccessBundle,
         audit_override: Option<(&str, &ProtectionAuditLog)>,
     ) -> Result<SecretMetadataSummary, ProtectVaultError> {
+        self.put_secret_inner(
+            (env, folder, name),
+            plaintext,
+            bundle,
+            audit_override,
+            false,
+        )
+    }
+
+    /// Like [`Self::put_secret_with_audit`] but an existing revoked secret is deliberately
+    /// replaced with a new version and un-revoked.
+    pub fn put_secret_reviving_with_audit(
+        &mut self,
+        env: &str,
+        folder: &str,
+        name: &str,
+        plaintext: &str,
+        bundle: AccessBundle,
+        audit_override: Option<(&str, &ProtectionAuditLog)>,
+    ) -> Result<SecretMetadataSummary, ProtectVaultError> {
+        self.put_secret_inner((env, folder, name), plaintext, bundle, audit_override, true)
+    }
+
+    fn put_secret_inner(
+        &mut self,
+        (env, folder, name): (&str, &str, &str),
+        plaintext: &str,
+        bundle: AccessBundle,
+        audit_override: Option<(&str, &ProtectionAuditLog)>,
+        revive: bool,
+    ) -> Result<SecretMetadataSummary, ProtectVaultError> {
         let (clean_env, clean_folder, clean_name, canonical_key) =
             normalize_secret_key(env, folder, name)?;
         let is_rotation = self.entries.contains_key(&canonical_key);
+        if !revive && self.entries.get(&canonical_key).is_some_and(|r| r.revoked) {
+            if let Some((actor, log)) =
+                audit_override.or_else(|| self.audit.as_ref().map(|l| ("vault", l)))
+            {
+                log.record(
+                    actor,
+                    "vault_put_secret",
+                    &canonical_key,
+                    AuditDecision::Blocked,
+                    "write rejected: secret is revoked".to_string(),
+                );
+            }
+            return Err(ProtectVaultError::Revoked(canonical_key));
+        }
         let next_version = self.entries.get(&canonical_key).map_or(1, |r| {
             r.versions
                 .iter()
@@ -450,6 +520,48 @@ impl SecretVault {
                 &summary.canonical_key,
                 AuditDecision::Rotated,
                 format!("rolled back active version from v{previous} to v{target_version}"),
+            );
+        }
+        Ok(summary)
+    }
+
+    /// Delete a secret (every version) from memory and from `store` together.
+    pub fn remove_secret(
+        &mut self,
+        canonical_key: &str,
+        store: &penta_core::WorkspaceStore,
+    ) -> Result<SecretMetadataSummary, ProtectVaultError> {
+        self.remove_secret_with_audit("vault", canonical_key, store, None)
+    }
+
+    /// Delete a secret with explicit actor/audit tracking.
+    ///
+    /// The store row goes first; if that fails nothing changes in memory and the error is
+    /// [`ProtectVaultError::Store`]. [`ProtectVaultError::NotFound`] when the key is not held.
+    pub fn remove_secret_with_audit(
+        &mut self,
+        actor: &str,
+        canonical_key: &str,
+        store: &penta_core::WorkspaceStore,
+        audit_override: Option<&ProtectionAuditLog>,
+    ) -> Result<SecretMetadataSummary, ProtectVaultError> {
+        let normalized = canonicalize_lookup_key(canonical_key);
+        let summary = match self.entries.get(&normalized) {
+            Some(rec) => summarize(rec),
+            None => bad_row_summary(&self.master_key, store, &normalized)?,
+        };
+        store
+            .delete_vault_secret_row(&normalized)
+            .map_err(|e| ProtectVaultError::Store(e.to_string()))?;
+        self.entries.remove(&normalized);
+        self.synced_map().remove(&normalized);
+        if let Some(log) = audit_override.or(self.audit.as_ref()) {
+            log.record(
+                actor,
+                "vault_remove_secret",
+                &summary.canonical_key,
+                AuditDecision::Revoked,
+                format!("removed secret with {} version(s)", summary.version_count),
             );
         }
         Ok(summary)
@@ -633,35 +745,180 @@ impl SecretVault {
             master_key,
             entries: snapshot.entries,
             audit: None,
+            synced: std::sync::Mutex::new(BTreeMap::new()),
         })
     }
 
-    /// Persist all sealed Vault records into `WorkspaceStore` (`vault_secrets` table, zero plaintext).
+    /// Persist this handle's changes into `WorkspaceStore` (`vault_secrets` table, zero plaintext).
     ///
     /// Each record carries a keyed BLAKE3 integrity MAC covering `bundle`, `active_version`,
     /// `revoked`, `use_count`, and all sealed versions so offline SQLite metadata tampering is rejected on load.
+    ///
+    /// Only records this handle changed since it loaded or last saved them are written, and each
+    /// write is a compare-and-swap against the stored row (retried a few times), so nothing landing
+    /// in between is overwritten. If the stored record was changed elsewhere in a way beyond a revoke
+    /// or a larger `use_count` (both of which are merged: a revoke stands unless this handle
+    /// explicitly revived the secret), or was deleted elsewhere, the save fails with
+    /// [`ProtectVaultError::ChangedElsewhere`] before anything is written. Unchanged records
+    /// deleted elsewhere are skipped, never re-created. In-memory records are not changed by a save:
+    /// reload to see the merged state. Returns the number of rows written.
     pub fn save_to_store(
         &self,
         store: &penta_core::WorkspaceStore,
     ) -> Result<usize, ProtectVaultError> {
-        let ts = i64::try_from(now_ms()).unwrap_or(0);
-        for rec in self.entries.values() {
-            let mut authenticated = rec.clone();
-            authenticated.integrity_mac =
-                Some(compute_record_mac(&self.master_key, &authenticated));
-            let sealed_json = serde_json::to_string(&authenticated)?;
-            store
-                .upsert_vault_secret_row(&penta_core::VaultSecretRow {
-                    canonical_key: authenticated.canonical_key.clone(),
-                    env: authenticated.env.clone(),
-                    folder: authenticated.folder.clone(),
-                    name: authenticated.name.clone(),
-                    sealed_record_json: sealed_json,
-                    updated_at_ms: ts,
-                })
-                .map_err(|_| ProtectVaultError::IntegrityFailed)?;
+        for key in self.entries.keys() {
+            let snap = self.stored_row(store, key)?;
+            self.plan_save(key, snap.as_ref().map(|(_, r)| r), true)?;
         }
-        Ok(self.entries.len())
+        let mut written = 0;
+        for key in self.entries.keys() {
+            if self.save_one(key, store, true)? {
+                written += 1;
+            }
+        }
+        Ok(written)
+    }
+
+    /// Persist one record with the same rules as [`Self::save_to_store`], leaving every other
+    /// stored row alone. A record deleted elsewhere is [`ProtectVaultError::ChangedElsewhere`].
+    pub fn save_record(
+        &self,
+        canonical_key: &str,
+        store: &penta_core::WorkspaceStore,
+    ) -> Result<(), ProtectVaultError> {
+        let normalized = canonicalize_lookup_key(canonical_key);
+        if !self.entries.contains_key(&normalized) {
+            return Err(ProtectVaultError::NotFound(normalized));
+        }
+        self.save_one(&normalized, store, false).map(|_| ())
+    }
+
+    fn synced_map(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, SealedSecretRecord>> {
+        self.synced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The stored row for `key` (raw JSON plus the verified record), if any. A row that does not
+    /// verify is an error for this key only.
+    fn stored_row(
+        &self,
+        store: &penta_core::WorkspaceStore,
+        key: &str,
+    ) -> Result<Option<(String, SealedSecretRecord)>, ProtectVaultError> {
+        let rows = store
+            .list_vault_secret_rows()
+            .map_err(|e| ProtectVaultError::Store(e.to_string()))?;
+        rows.into_iter()
+            .find(|r| r.canonical_key == key)
+            .map(|row| {
+                let rec = verified_row_record(&self.master_key, &row)?;
+                Ok((row.sealed_record_json, rec))
+            })
+            .transpose()
+    }
+
+    /// Decide what saving `key` should write given the stored record `snap`.
+    fn plan_save(
+        &self,
+        key: &str,
+        snap: Option<&SealedSecretRecord>,
+        whole_vault: bool,
+    ) -> Result<Option<SealedSecretRecord>, ProtectVaultError> {
+        let changed = || ProtectVaultError::ChangedElsewhere(key.to_string());
+        let ours = self.entries.get(key).ok_or_else(changed)?;
+        let baseline = self.synced_map().get(key).cloned();
+        let mut rec = ours.clone();
+        match (baseline, snap) {
+            (None, None) => {}
+            (None, Some(stored)) => {
+                return if same_content(stored, ours) {
+                    Ok(None)
+                } else {
+                    Err(changed())
+                };
+            }
+            (Some(base), snap) => {
+                let dirty = !same_content(&base, ours);
+                let Some(stored) = snap else {
+                    return if !dirty && whole_vault {
+                        Ok(None)
+                    } else {
+                        Err(changed())
+                    };
+                };
+                if !dirty {
+                    return Ok(None);
+                }
+                // Only a revoke or a larger use_count may have landed elsewhere.
+                let (mut a, mut b) = (stored.clone(), base.clone());
+                for r in [&mut a, &mut b] {
+                    r.revoked = false;
+                    r.use_count = 0;
+                }
+                if !same_content(&a, &b) {
+                    return Err(changed());
+                }
+                let revived = base.revoked && !ours.revoked;
+                rec.revoked = if revived {
+                    false
+                } else {
+                    ours.revoked || stored.revoked
+                };
+                rec.use_count = ours.use_count.max(stored.use_count);
+            }
+        }
+        rec.integrity_mac = Some(compute_record_mac(&self.master_key, &rec));
+        Ok(Some(rec))
+    }
+
+    /// Read, merge and compare-and-swap one record; `true` when a row was written.
+    fn save_one(
+        &self,
+        key: &str,
+        store: &penta_core::WorkspaceStore,
+        whole_vault: bool,
+    ) -> Result<bool, ProtectVaultError> {
+        for _ in 0..SAVE_ATTEMPTS {
+            let snap = self.stored_row(store, key)?;
+            match self.try_save_once(key, store, snap, whole_vault)? {
+                SaveStep::Wrote => return Ok(true),
+                SaveStep::Skipped => return Ok(false),
+                SaveStep::Lost => {}
+            }
+        }
+        Err(ProtectVaultError::ChangedElsewhere(key.to_string()))
+    }
+
+    fn try_save_once(
+        &self,
+        key: &str,
+        store: &penta_core::WorkspaceStore,
+        snap: Option<(String, SealedSecretRecord)>,
+        whole_vault: bool,
+    ) -> Result<SaveStep, ProtectVaultError> {
+        let Some(rec) = self.plan_save(key, snap.as_ref().map(|(_, r)| r), whole_vault)? else {
+            return Ok(SaveStep::Skipped);
+        };
+        let row = penta_core::VaultSecretRow {
+            canonical_key: rec.canonical_key.clone(),
+            env: rec.env.clone(),
+            folder: rec.folder.clone(),
+            name: rec.name.clone(),
+            sealed_record_json: serde_json::to_string(&rec)?,
+            updated_at_ms: i64::try_from(now_ms()).unwrap_or(0),
+        };
+        let expected = snap.as_ref().map(|(raw, _)| raw.as_str());
+        let swapped = store
+            .swap_vault_secret_row(expected, &row)
+            .map_err(|e| ProtectVaultError::Store(e.to_string()))?;
+        if !swapped {
+            return Ok(SaveStep::Lost);
+        }
+        if let Some(ours) = self.entries.get(key) {
+            self.synced_map().insert(key.to_string(), ours.clone());
+        }
+        Ok(SaveStep::Wrote)
     }
 
     /// Restore a `SecretVault` from `WorkspaceStore` (`vault_secrets` table) using the caller's master key,
@@ -676,22 +933,46 @@ impl SecretVault {
             .map_err(|_| ProtectVaultError::IntegrityFailed)?;
         let mut entries = BTreeMap::new();
         for row in rows {
-            let rec: SealedSecretRecord = serde_json::from_str(&row.sealed_record_json)?;
-            if row.canonical_key != rec.canonical_key
-                || row.env != rec.env
-                || row.folder != rec.folder
-                || row.name != rec.name
-            {
-                return Err(ProtectVaultError::IntegrityFailed);
-            }
-            verify_record_integrity(&master_key, &rec)?;
+            let rec = verified_row_record(&master_key, &row)?;
             entries.insert(rec.canonical_key.clone(), rec);
         }
-        Ok(Self {
+        Ok(Self::loaded(master_key, entries))
+    }
+
+    /// Like [`Self::load_from_store`] but a row that fails verification (wrong key, tampering,
+    /// unreadable JSON, column mismatch) does not fail the load: the good records are loaded and
+    /// the bad rows' keys are returned. [`Self::remove_secret`] can delete a bad row.
+    pub fn load_from_store_lenient(
+        master_key: impl Into<Zeroizing<[u8; 32]>>,
+        store: &penta_core::WorkspaceStore,
+    ) -> Result<(Self, Vec<String>), ProtectVaultError> {
+        let master_key = master_key.into();
+        let rows = store
+            .list_vault_secret_rows()
+            .map_err(|e| ProtectVaultError::Store(e.to_string()))?;
+        let mut entries = BTreeMap::new();
+        let mut bad = Vec::new();
+        for row in rows {
+            match verified_row_record(&master_key, &row) {
+                Ok(rec) => {
+                    entries.insert(rec.canonical_key.clone(), rec);
+                }
+                Err(_) => bad.push(row.canonical_key),
+            }
+        }
+        Ok((Self::loaded(master_key, entries), bad))
+    }
+
+    fn loaded(
+        master_key: Zeroizing<[u8; 32]>,
+        entries: BTreeMap<String, SealedSecretRecord>,
+    ) -> Self {
+        Self {
             master_key,
+            synced: std::sync::Mutex::new(entries.clone()),
             entries,
             audit: None,
-        })
+        }
     }
 
     /// Seal this vault's 256-bit master key into a [`MasterKeySealer`] (e.g., OS Keychain).
@@ -714,14 +995,63 @@ impl SecretVault {
         let master_key = match sealer.load_master_key(workspace_id) {
             Ok(key) => key,
             Err(KeychainError::KeyNotFound(_)) => {
-                let mut fresh = Zeroizing::new([0_u8; 32]);
-                rand::rng().fill_bytes(fresh.as_mut());
-                sealer.store_master_key(workspace_id, &fresh)?;
-                fresh
+                Self::new_sealed_key(workspace_id, sealer, store)?
             }
             Err(err) => return Err(ProtectVaultError::Keychain(err)),
         };
         Self::load_from_store(master_key, store)
+    }
+
+    /// Open a workspace Vault whose master key already exists in `sealer`; never creates one.
+    ///
+    /// A missing key is `Keychain(KeyNotFound)`. Use [`Self::create_with_sealer`] to start a new vault.
+    pub fn load_existing_with_sealer(
+        workspace_id: &str,
+        sealer: &dyn MasterKeySealer,
+        store: &penta_core::WorkspaceStore,
+    ) -> Result<Self, ProtectVaultError> {
+        let master_key = sealer.load_master_key(workspace_id)?;
+        Self::load_from_store(master_key, store)
+    }
+
+    /// Start a new workspace Vault: generate a fresh master key, seal it with
+    /// [`MasterKeySealer::create_master_key`] (an existing key is never overwritten), then restore rows.
+    pub fn create_with_sealer(
+        workspace_id: &str,
+        sealer: &dyn MasterKeySealer,
+        store: &penta_core::WorkspaceStore,
+    ) -> Result<Self, ProtectVaultError> {
+        let fresh = Self::new_sealed_key(workspace_id, sealer, store)?;
+        Self::load_from_store(fresh, store)
+    }
+
+    /// Generate a master key and seal it through the no-clobber path, refusing when the store
+    /// already holds sealed secrets (a new key could never open them).
+    fn new_sealed_key(
+        workspace_id: &str,
+        sealer: &dyn MasterKeySealer,
+        store: &penta_core::WorkspaceStore,
+    ) -> Result<Zeroizing<[u8; 32]>, ProtectVaultError> {
+        let held = store
+            .list_vault_secret_rows()
+            .map_err(|e| ProtectVaultError::Store(e.to_string()))?
+            .len();
+        if held > 0 {
+            return Err(ProtectVaultError::OrphanedSecrets(held));
+        }
+        let mut fresh = Zeroizing::new([0_u8; 32]);
+        rand::rng().fill_bytes(fresh.as_mut());
+        match sealer.create_master_key(workspace_id, &fresh) {
+            // No sealed secret exists (checked above), so a half-written key from an interrupted
+            // create can be replaced.
+            Err(KeychainError::KeyFileExists(_))
+                if sealer.discard_incomplete_master_key(workspace_id)? =>
+            {
+                sealer.create_master_key(workspace_id, &fresh)?;
+            }
+            other => other?,
+        }
+        Ok(fresh)
     }
 
     /// Convenience wrapper sealing/loading the Vault master key via the native OS Keychain
@@ -866,6 +1196,71 @@ fn compute_record_mac(master_key: &[u8; 32], rec: &SealedSecretRecord) -> String
     }
 
     hasher.finalize().to_hex().to_string()
+}
+
+const SAVE_ATTEMPTS: usize = 4;
+
+enum SaveStep {
+    Wrote,
+    Skipped,
+    /// The stored row changed between the read and the write; read again.
+    Lost,
+}
+
+/// Equality of everything but the MAC (which is recomputed on every change).
+fn same_content(a: &SealedSecretRecord, b: &SealedSecretRecord) -> bool {
+    let strip = |r: &SealedSecretRecord| {
+        let mut r = r.clone();
+        r.integrity_mac = None;
+        r
+    };
+    strip(a) == strip(b)
+}
+
+/// Parse a stored row, check it against its columns and verify its integrity MAC.
+fn verified_row_record(
+    master_key: &[u8; 32],
+    row: &penta_core::VaultSecretRow,
+) -> Result<SealedSecretRecord, ProtectVaultError> {
+    let rec: SealedSecretRecord = serde_json::from_str(&row.sealed_record_json)?;
+    if row.canonical_key != rec.canonical_key
+        || row.env != rec.env
+        || row.folder != rec.folder
+        || row.name != rec.name
+    {
+        return Err(ProtectVaultError::IntegrityFailed);
+    }
+    verify_record_integrity(master_key, &rec)?;
+    Ok(rec)
+}
+
+/// Summary of a stored row this handle does not hold, only when that row fails verification
+/// (so [`SecretVault::remove_secret`] can clear it); a healthy row we lack is `NotFound`.
+fn bad_row_summary(
+    master_key: &[u8; 32],
+    store: &penta_core::WorkspaceStore,
+    key: &str,
+) -> Result<SecretMetadataSummary, ProtectVaultError> {
+    let row = store
+        .list_vault_secret_rows()
+        .map_err(|e| ProtectVaultError::Store(e.to_string()))?
+        .into_iter()
+        .find(|r| r.canonical_key == key)
+        .filter(|r| verified_row_record(master_key, r).is_err())
+        .ok_or_else(|| ProtectVaultError::NotFound(key.to_string()))?;
+    Ok(SecretMetadataSummary {
+        canonical_key: row.canonical_key,
+        env: row.env,
+        folder: row.folder,
+        name: row.name,
+        active_version: 0,
+        version_count: 0,
+        use_count: 0,
+        revoked: false,
+        allowed_hosts: Vec::new(),
+        allowed_methods: Vec::new(),
+        allowed_mcp_tools: Vec::new(),
+    })
 }
 
 fn verify_record_integrity(
@@ -1401,6 +1796,424 @@ mod tests {
             SecretVault::load_or_create_with_sealer("ws-keychain-test", &sealer, &store),
             Err(ProtectVaultError::IntegrityFailed)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn re_adding_a_revoked_secret_fails_unless_revival_is_explicit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let audit = ProtectionAuditLog::new();
+        let mut vault = SecretVault::generate_ephemeral().with_audit_log(audit.clone());
+        let bundle =
+            AccessBundle::for_http(vec!["h.lab".to_string()], vec!["GET".to_string()], vec![]);
+        vault.put_secret("prod", "api", "k", "v1", bundle.clone())?;
+        vault.revoke_secret("prod/api/k")?;
+
+        assert!(matches!(
+            vault.put_secret("prod", "api", "k", "v2", bundle.clone()),
+            Err(ProtectVaultError::Revoked(_))
+        ));
+        assert!(matches!(
+            vault.put_secret_with_audit("PROD", "api", "K", "v2", bundle.clone(), None),
+            Err(ProtectVaultError::Revoked(_))
+        ));
+        let rec = vault.get_record("prod/api/k").ok_or("record")?;
+        assert!(rec.revoked);
+        assert_eq!(rec.versions.len(), 1, "a refused write adds no version");
+        assert!(
+            audit
+                .snapshot()
+                .iter()
+                .any(|e| e.action == "vault_put_secret" && e.detail.contains("revoked"))
+        );
+
+        let revived =
+            vault.put_secret_reviving_with_audit("prod", "api", "k", "v2", bundle, None)?;
+        assert!(!revived.revoked);
+        assert_eq!(revived.version_count, 2);
+        assert_eq!(vault.unseal_active("prod/api/k")?.as_str(), "v2");
+        Ok(())
+    }
+
+    #[test]
+    fn remove_secret_changes_memory_and_store_together() -> Result<(), Box<dyn std::error::Error>> {
+        let store = penta_core::WorkspaceStore::open_in_memory()?;
+        let audit = ProtectionAuditLog::new();
+        let mut vault = SecretVault::generate_ephemeral().with_audit_log(audit.clone());
+        let bundle = AccessBundle::deny_all();
+        vault.put_secret("prod", "api", "a", "va", bundle.clone())?;
+        vault.put_secret("prod", "api", "b", "vb", bundle)?;
+        vault.save_to_store(&store)?;
+        assert_eq!(store.list_vault_secret_rows()?.len(), 2);
+
+        assert!(matches!(
+            vault.remove_secret("prod/api/missing", &store),
+            Err(ProtectVaultError::NotFound(_))
+        ));
+        let removed = vault.remove_secret("PROD/api/A", &store)?;
+        assert_eq!(removed.canonical_key, "prod/api/a");
+        assert!(vault.get_record("prod/api/a").is_none());
+        assert!(vault.get_record("prod/api/b").is_some());
+        let rows = store.list_vault_secret_rows()?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].canonical_key, "prod/api/b");
+        assert!(
+            audit
+                .snapshot()
+                .iter()
+                .any(|e| e.action == "vault_remove_secret" && e.resource == "prod/api/a")
+        );
+        // a later save does not bring the removed row back
+        vault.save_to_store(&store)?;
+        assert_eq!(store.list_vault_secret_rows()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn load_existing_never_creates_and_create_never_overwrites()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = penta_core::WorkspaceStore::open_in_memory()?;
+        let sealer = crate::keychain::InMemoryKeySealer::new();
+        assert!(matches!(
+            SecretVault::load_existing_with_sealer("ws-x", &sealer, &store),
+            Err(ProtectVaultError::Keychain(KeychainError::KeyNotFound(_)))
+        ));
+        assert!(matches!(
+            sealer.load_master_key("ws-x"),
+            Err(KeychainError::KeyNotFound(_))
+        ));
+
+        let mut created = SecretVault::create_with_sealer("ws-x", &sealer, &store)?;
+        created.put_secret("prod", "api", "k", "v", AccessBundle::deny_all())?;
+        created.save_to_store(&store)?;
+        let opened = SecretVault::load_existing_with_sealer("ws-x", &sealer, &store)?;
+        assert_eq!(opened.unseal_active("prod/api/k")?.as_str(), "v");
+        assert!(matches!(
+            SecretVault::create_with_sealer(
+                "ws-x",
+                &sealer,
+                &penta_core::WorkspaceStore::open_in_memory()?
+            ),
+            Err(ProtectVaultError::Keychain(KeychainError::AlreadyExists(_)))
+        ));
+        let again = SecretVault::load_existing_with_sealer("ws-x", &sealer, &store)?;
+        assert_eq!(again.unseal_active("prod/api/k")?.as_str(), "v");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_handle_cannot_unrevoke_or_reset_use_count() -> Result<(), Box<dyn std::error::Error>> {
+        let store = penta_core::WorkspaceStore::open_in_memory()?;
+        let key = [0x5C_u8; 32];
+        let mut first = SecretVault::from_master_key(key);
+        let bundle = AccessBundle::deny_all();
+        first.put_secret("prod", "api", "a", "va", bundle.clone())?;
+        first.save_to_store(&store)?;
+
+        let mut desktop = SecretVault::load_from_store(key, &store)?;
+        let mut cli = SecretVault::load_from_store(key, &store)?;
+        cli.revoke_secret("prod/api/a")?;
+        cli.entries.get_mut("prod/api/a").ok_or("a")?.use_count = 7;
+        cli.save_to_store(&store)?;
+
+        desktop.put_secret("prod", "api", "b", "vb", bundle.clone())?;
+        desktop.save_to_store(&store)?;
+        let after = SecretVault::load_from_store(key, &store)?;
+        let a = after.get_record("prod/api/a").ok_or("a")?;
+        assert!(a.revoked, "the revoke made elsewhere must stand");
+        assert_eq!(a.use_count, 7);
+        assert!(after.get_record("prod/api/b").is_some());
+
+        // a single-record save merges the same way
+        desktop.save_record("prod/api/a", &store)?;
+        assert!(
+            SecretVault::load_from_store(key, &store)?
+                .get_record("prod/api/a")
+                .ok_or("a")?
+                .revoked
+        );
+        // an explicit revive writes a newer version and wins
+        let mut reviver = SecretVault::load_from_store(key, &store)?;
+        reviver.put_secret_reviving_with_audit("prod", "api", "a", "va2", bundle, None)?;
+        reviver.save_record("prod/api/a", &store)?;
+        assert!(
+            !SecretVault::load_from_store(key, &store)?
+                .get_record("prod/api/a")
+                .ok_or("a")?
+                .revoked
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn two_writers_adding_the_same_version_conflict_instead_of_losing_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = penta_core::WorkspaceStore::open_in_memory()?;
+        let key = [0x5D_u8; 32];
+        let mut base = SecretVault::from_master_key(key);
+        base.put_secret("prod", "api", "a", "v1", AccessBundle::deny_all())?;
+        base.save_to_store(&store)?;
+        let mut stale = SecretVault::load_from_store(key, &store)?;
+        let mut other = SecretVault::load_from_store(key, &store)?;
+        other.put_secret("prod", "api", "a", "other-v2", AccessBundle::deny_all())?;
+        other.save_to_store(&store)?;
+
+        // same version number, different ciphertext: neither is silently lost
+        stale.put_secret("prod", "api", "a", "stale-v2", AccessBundle::deny_all())?;
+        stale.put_secret("prod", "api", "z", "vz", AccessBundle::deny_all())?;
+        assert!(matches!(
+            stale.save_to_store(&store),
+            Err(ProtectVaultError::ChangedElsewhere(_))
+        ));
+        assert!(matches!(
+            stale.save_record("prod/api/a", &store),
+            Err(ProtectVaultError::ChangedElsewhere(_))
+        ));
+        let after = SecretVault::load_from_store(key, &store)?;
+        assert!(after.get_record("prod/api/z").is_none(), "nothing written");
+        assert_eq!(after.unseal_active("prod/api/a")?.as_str(), "other-v2");
+
+        // a bundle edit racing a bundle edit conflicts too
+        let mut b1 = SecretVault::load_from_store(key, &store)?;
+        let mut b2 = SecretVault::load_from_store(key, &store)?;
+        let hosts =
+            |h: &str| AccessBundle::for_http(vec![h.to_string()], vec!["GET".into()], vec![]);
+        b1.update_bundle("prod/api/a", hosts("one.lab"))?;
+        b1.save_record("prod/api/a", &store)?;
+        b2.update_bundle("prod/api/a", hosts("two.lab"))?;
+        assert!(matches!(
+            b2.save_record("prod/api/a", &store),
+            Err(ProtectVaultError::ChangedElsewhere(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_revoke_landing_between_read_and_write_is_not_overwritten()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = penta_core::WorkspaceStore::open_in_memory()?;
+        let key = [0x5E_u8; 32];
+        let mut base = SecretVault::from_master_key(key);
+        base.put_secret("prod", "api", "a", "v1", AccessBundle::deny_all())?;
+        base.save_to_store(&store)?;
+        let mut writer = SecretVault::load_from_store(key, &store)?;
+        let mut revoker = SecretVault::load_from_store(key, &store)?;
+        writer.update_bundle(
+            "prod/api/a",
+            AccessBundle::for_http(vec!["h.lab".into()], vec!["GET".into()], vec![]),
+        )?;
+
+        // the writer has read the row ...
+        let snap = writer.stored_row(&store, "prod/api/a")?;
+        // ... and a revoke lands before its write
+        revoker.revoke_secret("prod/api/a")?;
+        revoker.save_record("prod/api/a", &store)?;
+        let step = writer.try_save_once("prod/api/a", &store, snap, false)?;
+        assert!(matches!(step, SaveStep::Lost), "the swap must lose");
+        assert!(
+            SecretVault::load_from_store(key, &store)?
+                .get_record("prod/api/a")
+                .ok_or("a")?
+                .revoked
+        );
+
+        // the retrying save re-reads, merges the revoke and writes the bundle edit
+        writer.save_record("prod/api/a", &store)?;
+        let after = SecretVault::load_from_store(key, &store)?;
+        let rec = after.get_record("prod/api/a").ok_or("a")?;
+        assert!(rec.revoked);
+        assert_eq!(rec.bundle.allowed_hosts, vec!["h.lab".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_deleted_elsewhere_is_never_recreated() -> Result<(), Box<dyn std::error::Error>> {
+        let store = penta_core::WorkspaceStore::open_in_memory()?;
+        let key = [0x5F_u8; 32];
+        let mut base = SecretVault::from_master_key(key);
+        base.put_secret("prod", "api", "a", "va", AccessBundle::deny_all())?;
+        base.put_secret("prod", "api", "b", "vb", AccessBundle::deny_all())?;
+        base.save_to_store(&store)?;
+        let mut stale = SecretVault::load_from_store(key, &store)?;
+        let mut other = SecretVault::load_from_store(key, &store)?;
+        other.remove_secret("prod/api/a", &store)?;
+
+        // unchanged record: skipped by the whole save, an error for save_record
+        stale.put_secret("prod", "api", "c", "vc", AccessBundle::deny_all())?;
+        assert_eq!(stale.save_to_store(&store)?, 1);
+        assert!(matches!(
+            stale.save_record("prod/api/a", &store),
+            Err(ProtectVaultError::ChangedElsewhere(_))
+        ));
+        let keys: Vec<_> = store
+            .list_vault_secret_rows()?
+            .into_iter()
+            .map(|r| r.canonical_key)
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["prod/api/b".to_string(), "prod/api/c".to_string()]
+        );
+
+        // a changed record deleted elsewhere is a conflict, not a silent re-create
+        stale.revoke_secret("prod/api/b")?;
+        other.remove_secret("prod/api/b", &store)?;
+        assert!(matches!(
+            stale.save_to_store(&store),
+            Err(ProtectVaultError::ChangedElsewhere(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_rows_are_checked_against_their_columns_when_saving()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = penta_core::WorkspaceStore::open_in_memory()?;
+        let key = [0x60_u8; 32];
+        let mut base = SecretVault::from_master_key(key);
+        base.put_secret("prod", "api", "a", "va", AccessBundle::deny_all())?;
+        base.save_to_store(&store)?;
+        let mut v = SecretVault::load_from_store(key, &store)?;
+        let mut row = store.list_vault_secret_rows()?.remove(0);
+        row.env = "other".to_string();
+        store.upsert_vault_secret_row(&row)?;
+        v.revoke_secret("prod/api/a")?;
+        assert!(matches!(
+            v.save_record("prod/api/a", &store),
+            Err(ProtectVaultError::IntegrityFailed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn one_bad_row_does_not_block_the_rest_and_can_be_removed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = penta_core::WorkspaceStore::open_in_memory()?;
+        let key = [0x61_u8; 32];
+        let mut base = SecretVault::from_master_key(key);
+        base.put_secret("prod", "api", "good", "vg", AccessBundle::deny_all())?;
+        base.put_secret("prod", "api", "bad", "vb", AccessBundle::deny_all())?;
+        base.save_to_store(&store)?;
+        let mut rows = store.list_vault_secret_rows()?;
+        let bad_row = rows
+            .iter_mut()
+            .find(|r| r.canonical_key == "prod/api/bad")
+            .ok_or("bad row")?;
+        bad_row.sealed_record_json = bad_row
+            .sealed_record_json
+            .replace("\"revoked\":false", "\"revoked\":true");
+        store.upsert_vault_secret_row(bad_row)?;
+
+        assert!(SecretVault::load_from_store(key, &store).is_err());
+        let (mut v, bad) = SecretVault::load_from_store_lenient(key, &store)?;
+        assert_eq!(bad, vec!["prod/api/bad".to_string()]);
+        assert!(v.get_record("prod/api/good").is_some());
+        v.put_secret("prod", "api", "new", "vn", AccessBundle::deny_all())?;
+        v.save_record("prod/api/new", &store)?;
+
+        // a healthy row this handle lacks is still NotFound
+        let (mut other, _) = SecretVault::load_from_store_lenient(key, &store)?;
+        assert!(matches!(
+            other.remove_secret("prod/api/missing", &store),
+            Err(ProtectVaultError::NotFound(_))
+        ));
+        let removed = v.remove_secret("prod/api/bad", &store)?;
+        assert_eq!(removed.canonical_key, "prod/api/bad");
+        assert!(SecretVault::load_from_store(key, &store).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn create_replaces_a_key_file_left_by_an_interrupted_create()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "penta-vault-create-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("vault.key.enc");
+        let sealer = crate::keychain::EncryptedFileKeySealer::with_cost(
+            &path,
+            Zeroizing::new("pass-xyz-123".to_string()),
+            crate::keychain::KdfCost::new(10, 8, 1)?,
+        )?;
+        let store = penta_core::WorkspaceStore::open_in_memory()?;
+
+        std::fs::write(&path, b"{\"version\": 2, \"kdf\": \"scr")?;
+        assert!(matches!(
+            SecretVault::load_existing_with_sealer("ws", &sealer, &store),
+            Err(ProtectVaultError::Keychain(
+                KeychainError::KeyFileIncomplete
+            ))
+        ));
+        SecretVault::create_with_sealer("ws", &sealer, &store)?;
+        SecretVault::load_existing_with_sealer("ws", &sealer, &store)?;
+
+        // a complete or garbage file is never replaced
+        std::fs::write(&path, b"garbage")?;
+        assert!(SecretVault::create_with_sealer("ws", &sealer, &store).is_err());
+        assert_eq!(std::fs::read(&path)?, b"garbage");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn creating_a_key_for_a_store_with_secrets_is_refused() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let store = penta_core::WorkspaceStore::open_in_memory()?;
+        let mut v = SecretVault::from_master_key([0x61_u8; 32]);
+        v.put_secret("prod", "api", "a", "v1", AccessBundle::deny_all())?;
+        v.save_to_store(&store)?;
+
+        let sealer = crate::keychain::InMemoryKeySealer::new();
+        assert!(matches!(
+            SecretVault::load_or_create_with_sealer("ws", &sealer, &store),
+            Err(ProtectVaultError::OrphanedSecrets(1))
+        ));
+        assert!(matches!(
+            SecretVault::create_with_sealer("ws", &sealer, &store),
+            Err(ProtectVaultError::OrphanedSecrets(1))
+        ));
+        assert!(matches!(
+            sealer.load_master_key("ws"),
+            Err(KeychainError::KeyNotFound(_))
+        ));
+        Ok(())
+    }
+
+    /// Reports "not found" on load, as if the key file appeared right after the probe.
+    struct AppearsAfterProbe(crate::keychain::InMemoryKeySealer);
+
+    impl MasterKeySealer for AppearsAfterProbe {
+        fn store_master_key(&self, ws: &str, key: &[u8; 32]) -> Result<(), KeychainError> {
+            self.0.store_master_key(ws, key)
+        }
+        fn load_master_key(&self, ws: &str) -> Result<Zeroizing<[u8; 32]>, KeychainError> {
+            Err(KeychainError::KeyNotFound(ws.to_string()))
+        }
+        fn delete_master_key(&self, ws: &str) -> Result<(), KeychainError> {
+            self.0.delete_master_key(ws)
+        }
+        fn create_master_key(&self, ws: &str, key: &[u8; 32]) -> Result<(), KeychainError> {
+            if self.0.load_master_key(ws).is_ok() {
+                return Err(KeychainError::AlreadyExists(ws.to_string()));
+            }
+            self.0.store_master_key(ws, key)
+        }
+    }
+
+    #[test]
+    fn load_or_create_never_overwrites_a_key_that_appeared_after_the_probe()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = penta_core::WorkspaceStore::open_in_memory()?;
+        let sealer = AppearsAfterProbe(crate::keychain::InMemoryKeySealer::new());
+        sealer.0.store_master_key("ws", &[0x71_u8; 32])?;
+        assert!(matches!(
+            SecretVault::load_or_create_with_sealer("ws", &sealer, &store),
+            Err(ProtectVaultError::Keychain(KeychainError::AlreadyExists(_)))
+        ));
+        assert_eq!(&*sealer.0.load_master_key("ws")?, &[0x71_u8; 32]);
         Ok(())
     }
 }

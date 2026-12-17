@@ -6,9 +6,9 @@
 //! did. A frame that moves the selection builds the two rows that changed; the others are
 //! kept as they were, layout and shaped text included.
 //!
-//! The columns fit the pane: while the default set is shown, the least needed leave first as
-//! the pane narrows (never a half-cut column) and the URL takes what room is left. A set the
-//! person chose stays whole and scrolls sideways when it is wider than the pane.
+//! The columns fit the pane: the least needed of the default set leave first as the pane
+//! narrows (never a half-cut column) and the URL takes what room is left. A column the person
+//! turned on stays; the grid scrolls sideways when those alone are wider than the pane.
 
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -16,25 +16,22 @@ use std::rc::Rc;
 
 use penta_core::store::{TrafficQueryRow, TrafficSortColumn};
 use penta_core::{TrafficScheme, TrafficState};
-use weft::kit::{ContextMenu, MenuOption};
+use weft::kit::ContextMenu;
 use weft::{
     Act, Align, Builtin, Color, ContextEvent, Cursor, Cx, El, Family, KeyEvent, Role, ScrollState,
     SortOrder, Theme, col, el, icon, list, memo, rich, row, span,
 };
 
 use super::filter::tool_name;
-use super::{NoteEdit, State, actions};
+use super::{Log, NoteEdit, State, actions};
 use crate::App;
 use crate::host::record_url;
-use crate::panes::Pane;
+use crate::panes::message;
 use crate::theme;
 use crate::ui::{self, Tokens, grid, grid::Ink};
 
 /// Load the next page when the grid is this close to its end, px.
 const NEAR_END: f32 = 600.0;
-
-/// The grid's key: the list, `:r{id}` its rows, `:h:{column}` its header cells.
-pub const KEY: &str = "history-grid";
 
 /// A column of React's catalog (`HISTORY_COLUMNS`), its width, its store sort, whether it
 /// shows by default (`DEFAULT_HISTORY_COLUMNS`) and how long it stays as the pane narrows (the
@@ -66,7 +63,7 @@ const fn c(
     }
 }
 
-pub const COLS: [Col; 17] = [
+pub const COLS: [Col; 21] = [
     c("id", "#", 72.0, TrafficSortColumn::Id, true, 12),
     c("tool", "Tool", 90.0, TrafficSortColumn::Tool, true, 7),
     c("host", "Host", 168.0, TrafficSortColumn::Host, true, 8),
@@ -119,7 +116,46 @@ pub const COLS: [Col; 17] = [
     ),
     c("color", "Color", 64.0, TrafficSortColumn::Color, false, 3),
     c("note", "Note", 160.0, TrafficSortColumn::Note, true, 3),
+    c(
+        "edited",
+        "Edited",
+        64.0,
+        TrafficSortColumn::Edited,
+        false,
+        1,
+    ),
+    c("ip", "IP", 120.0, TrafficSortColumn::RemoteIp, false, 1),
+    c(
+        "cookies",
+        "Cookies",
+        140.0,
+        TrafficSortColumn::Cookies,
+        false,
+        1,
+    ),
+    c(
+        "listener",
+        "Listener port",
+        96.0,
+        TrafficSortColumn::ListenerPort,
+        false,
+        1,
+    ),
 ];
+
+/// The names of the cookies a response sets, comma-separated (the Cookies column).
+pub fn set_cookie_names(response_headers_json: &str) -> String {
+    penta_core::HeaderList::from_json(response_headers_json)
+        .unwrap_or_default()
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, value)| {
+            let name = value.split(['=', ';']).next()?.trim();
+            (!name.is_empty()).then_some(name)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 pub const NOTE: usize = 16;
 const URL: usize = 4;
@@ -140,6 +176,11 @@ pub struct Selection {
 impl Selection {
     pub fn contains(&self, id: i64) -> bool {
         self.chosen.contains(&id)
+    }
+
+    /// Every chosen id, loaded or not.
+    pub fn ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.chosen.iter().copied()
     }
 
     /// The row the keys are on when it is chosen, else the first chosen.
@@ -220,27 +261,6 @@ pub fn format_duration(ms: Option<u64>) -> String {
     }
 }
 
-/// Time of day, UTC.
-fn time_text(ms: i64) -> String {
-    if ms <= 0 {
-        return String::new();
-    }
-    let secs = ms.div_euclid(1000).rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60
-    )
-}
-
-fn title_case(word: &str) -> String {
-    let mut chars = word.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
-
 /// `exchangeStatus`: the code, or the exchange's state while it has none worth showing; true
 /// for a state (drawn muted).
 fn status_text(row: &TrafficQueryRow) -> (String, bool) {
@@ -281,7 +301,7 @@ fn content(t: &Theme, row: &TrafficQueryRow, col: usize) -> Content {
     let plain = |s: String| Content::Plain(s, body);
     match COLS.get(col).map(|c| c.id).unwrap_or_default() {
         "id" => Content::Plain(format!("#{}", r.id), muted),
-        "tool" => plain(title_case(tool_name(r.tool))),
+        "tool" => plain(ui::text::capitalize(tool_name(r.tool))),
         "host" => plain(r.host.clone()),
         "method" => Content::Strong(r.method.clone(), theme::method_color(t, &r.method)),
         "url" => plain(record_url(r)),
@@ -310,7 +330,14 @@ fn content(t: &Theme, row: &TrafficQueryRow, col: usize) -> Content {
             .to_string(),
         ),
         "version" => plain(r.http_version.clone()),
-        "time" => plain(time_text(r.timestamp_ms)),
+        "edited" => plain(if row.edited { "yes" } else { "" }.to_string()),
+        "ip" => plain(row.remote_ip.clone()),
+        "cookies" => plain(set_cookie_names(&r.response_headers_json)),
+        "listener" => plain(
+            row.listener_port
+                .map_or_else(String::new, |p| p.to_string()),
+        ),
+        "time" => plain(ui::clock_or(r.timestamp_ms, "")),
         "duration" => plain(duration_text(row)),
         "color" => theme::highlight_color(t, &row.color).map_or(Content::Empty, |c| {
             Content::Swatch(c, Tokens::of(t).radius.tag)
@@ -375,6 +402,7 @@ fn cell_inner(label_key: String, what: Content, ink: &Ink) -> Option<El<App>> {
 /// One body row: its cells at their widths, the highlight tint, the choice, the line under
 /// it and what a press, a double press and a secondary press do.
 fn build_row(
+    log: Log,
     id: i64,
     cells: Vec<(f32, Option<El<App>>)>,
     tint: Option<Color>,
@@ -387,14 +415,14 @@ fn build_row(
         .enumerate()
         .map(|(d, (width, inner))| grid::cell(ink, d, width, inner));
     grid::row_of(ink, chosen, tint, min_w, cells)
-        .on_press_with(move |s: &mut App, a| click(s, a, id))
-        .on_double_click_with(move |s: &mut App, a| actions::send_to_repeater(s, a, Some(id)))
+        .on_press_with(move |s: &mut App, a| click(s, a, log, id))
+        .on_double_click_with(move |s: &mut App, a| actions::send_to_repeater(s, a, log, Some(id)))
         .on_context_menu_with(move |s: &mut App, a, ev: ContextEvent| {
-            actions::open_menu(s, a, id, ev)
+            actions::open_menu(s, a, log, id, ev)
         })
 }
 
-fn note_editor(cx: &Cx, edit: &NoteEdit) -> El<App> {
+fn note_editor(cx: &Cx, log: Log, edit: &NoteEdit) -> El<App> {
     let (label, placeholder) = if edit.tags {
         (
             format!("Tags for exchange #{}", edit.id),
@@ -409,22 +437,22 @@ fn note_editor(cx: &Cx, edit: &NoteEdit) -> El<App> {
     row()
         .w_full()
         .align(Align::Center)
-        .on_key_with(|s: &mut App, a, ev| {
+        .on_key_with(move |s: &mut App, a, ev| {
             if ev.key == "Escape" {
-                actions::close_note(s, a, false);
+                actions::close_note(s, a, log, false);
                 return true;
             }
             false
         })
         .child(
-            ui::field(cx, "history-note-input", &label, edit.text.clone())
+            ui::field(cx, &log.key("note-input"), &label, edit.text.clone())
                 .placeholder(placeholder)
-                .on_change(|s: &mut App, _, v| {
-                    if let Some(e) = s.history.note_edit.as_mut() {
+                .on_change(move |s: &mut App, _, v| {
+                    if let Some(e) = log.of_mut(s).note_edit.as_mut() {
                         e.text = v;
                     }
                 })
-                .on_submit(|s: &mut App, a| actions::close_note(s, a, true))
+                .on_submit(move |s: &mut App, a| actions::close_note(s, a, log, true))
                 .build(cx)
                 .w_full(),
         )
@@ -438,12 +466,11 @@ pub struct Fit {
     stamp: u64,
 }
 
-/// The shown columns fitted to `room` px: with the default set the least needed leave until
-/// the rest fit with the URL at [`URL_MIN`] or wider (`keep` never leaves: the note being
-/// written). The URL, else the last column, takes the room left over.
+/// The shown columns fitted to `room` px: the least needed of the default set leave until the
+/// rest fit with the URL at [`URL_MIN`] or wider (`keep` and the columns turned on in Table
+/// settings never leave). The URL, else the last column, takes the room left over.
 pub fn fit(shown: &Shown, room: f32, keep: Option<usize>) -> Fit {
     let mut cols: Vec<usize> = (0..COLS.len()).filter(|&i| shown[i]).collect();
-    let chosen = *shown != COLS.each_ref().map(|c| c.default_on);
     let flex = |cols: &[usize]| {
         cols.iter()
             .position(|&i| i == URL)
@@ -462,9 +489,9 @@ pub fn fit(shown: &Shown, room: f32, keep: Option<usize>) -> Fit {
             })
             .sum()
     };
-    while !chosen && cols.len() > 1 && least(&cols) > room {
+    while cols.len() > 1 && least(&cols) > room {
         let Some(at) = (0..cols.len())
-            .filter(|&at| Some(cols[at]) != keep)
+            .filter(|&at| Some(cols[at]) != keep && COLS[cols[at]].default_on)
             .min_by_key(|&at| COLS[cols[at]].keep)
         else {
             break;
@@ -500,8 +527,8 @@ fn version(parts: &[u64]) -> u64 {
 
 /// Body row `pos`: kept as it was unless its row, its choice, the columns or the appearance
 /// changed. The row whose note is being written is built each time, with its field.
-fn body_row(app: &App, cx: &Cx, fit: &Fit, pos: usize) -> El<App> {
-    let h = &app.history;
+fn body_row(app: &App, cx: &Cx, log: Log, fit: &Fit, pos: usize) -> El<App> {
+    let h = log.of(app);
     let Some(gr) = h.rows.get(pos) else {
         return el();
     };
@@ -517,10 +544,10 @@ fn body_row(app: &App, cx: &Cx, fit: &Fit, pos: usize) -> El<App> {
             .iter()
             .map(|&(c, w)| {
                 let inner = if c == NOTE {
-                    Some(note_editor(cx, edit))
+                    Some(note_editor(cx, log, edit))
                 } else {
                     cell_inner(
-                        format!("history-r{id}-{}", COLS[c].id),
+                        log.key(&format!("r{id}-{}", COLS[c].id)),
                         content(t, &gr.data, c),
                         &ink,
                     )
@@ -528,34 +555,34 @@ fn body_row(app: &App, cx: &Cx, fit: &Fit, pos: usize) -> El<App> {
                 (w, inner)
             })
             .collect();
-        return build_row(id, cells, tint, chosen, min_w, &ink);
+        return build_row(log, id, cells, tint, chosen, min_w, &ink);
     }
     let dark = t.scheme == weft::Scheme::Dark;
     let version = version(&[gr.rev, fit.stamp, u64::from(chosen), u64::from(dark)]);
     let gr = Rc::clone(gr);
     let cols = Rc::clone(&fit.cols);
     let theme = t.clone();
-    memo(format!("{KEY}:r{id}"), version, move || {
+    memo(format!("{}:r{id}", log.key("grid")), version, move || {
         let cells = cols
             .iter()
             .map(|&(c, w)| {
                 (
                     w,
                     cell_inner(
-                        format!("history-r{id}-{}", COLS[c].id),
+                        log.key(&format!("r{id}-{}", COLS[c].id)),
                         content(&theme, &gr.data, c),
                         &ink,
                     ),
                 )
             })
             .collect();
-        build_row(id, cells, tint, chosen, min_w, &ink)
+        build_row(log, id, cells, tint, chosen, min_w, &ink)
     })
 }
 
 /// The header: a title per shown column, pressed to sort (React's `nextSort`).
-fn header(app: &App, cx: &Cx, fit: &Fit) -> El<App> {
-    let h = &app.history;
+fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
+    let h = log.of(app);
     let t = cx.theme();
     let cols = fit.cols.clone();
     let min_w = fit.min_w;
@@ -569,26 +596,19 @@ fn header(app: &App, cx: &Cx, fit: &Fit) -> El<App> {
         u64::from(dark),
     ]);
     let ink = Ink::of(t);
-    // Sticky over the rows it scrolls past: the island's own surface.
-    let (fill, strong) = (ui::color::island(t), t.colors.text_strong);
-    memo(format!("{KEY}:head"), version, move || {
-        let mut head = row()
-            .role(Role::Row)
-            .w_full()
-            .min_w(min_w)
-            .h(ink.row_h)
-            .fill(fill)
-            .align(Align::Center);
+    let strong = t.colors.text_strong;
+    memo(format!("{}:head", log.key("grid")), version, move || {
+        let mut cells = Vec::with_capacity(cols.len());
         for (d, &(ci, w)) in cols.iter().enumerate() {
             let k = &COLS[ci];
             let on = sorted == Some(ci);
             let mut cell = grid::header_cell(&ink, d, w, k.title, false)
-                .key(format!("{KEY}:h:{}", k.id))
+                .key(format!("{}:h:{}", log.key("grid"), k.id))
                 .label(k.title)
                 .gap(ui::space::XS)
                 .hover_fill(ink.hover)
                 .cursor(Cursor::Pointer)
-                .on_press_with(move |s: &mut App, _| sort_by(s, ci));
+                .on_press_with(move |s: &mut App, _| sort_by(s, log, ci));
             if on {
                 let order = if descending {
                     SortOrder::Descending
@@ -607,34 +627,27 @@ fn header(app: &App, cx: &Cx, fit: &Fit) -> El<App> {
                     .shrink(0.0),
                 );
             }
-            head = head.child(cell);
+            cells.push(cell);
         }
-        head.child(
-            el().absolute()
-                .left(0.0)
-                .right(0.0)
-                .bottom(0.0)
-                .h(1.0)
-                .fill(ink.line),
-        )
+        grid::head_row(&ink, min_w, cells)
     })
 }
 
-fn sort_by(app: &mut App, col: usize) {
-    let Some((col, descending)) = next_sort(&app.history, col) else {
+fn sort_by(app: &mut App, log: Log, col: usize) {
+    let Some((col, descending)) = next_sort(log.of_mut(app), col) else {
         return;
     };
-    app.history.sort.column = COLS[col].sort;
-    app.history.sort.descending = descending;
-    super::reload(app);
+    log.of_mut(app).sort.column = COLS[col].sort;
+    log.of_mut(app).sort.descending = descending;
+    super::reload(app, log);
 }
 
 /// A press on row `id`: with Shift the range from the anchor, with the shortcut key one more
 /// or one less, else only it.
-fn click(app: &mut App, act: &mut Act, id: i64) {
-    act.focus(KEY);
+fn click(app: &mut App, act: &mut Act, log: Log, id: i64) {
+    act.focus(log.key("grid"));
     let m = act.mods();
-    let h = &mut app.history;
+    let h = log.of_mut(app);
     if m.shift {
         let ids: Vec<i64> = h.rows.iter().map(|r| r.data.record.id).collect();
         if let Some(to) = ids.iter().position(|&i| i == id) {
@@ -648,37 +661,35 @@ fn click(app: &mut App, act: &mut Act, id: i64) {
     } else {
         h.grid.select_only(id);
     }
-    actions::on_selection(app, act, true);
+    actions::on_selection(app, act, log, true);
 }
 
 /// The keys of the grid: the arrows, Page Up and Down, Home and End move the choice (Shift
 /// grows it from the anchor), Space and the shortcut key with Space choose, the shortcut key
 /// with A chooses all, Enter sends the row to Repeater. A key that changes nothing says so,
 /// so the view does not run for it.
-fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, page: usize) -> bool {
+fn on_key(app: &mut App, act: &mut Act, log: Log, ev: &KeyEvent, row_h: f32) -> bool {
     let m = ev.mods;
-    let h = &mut app.history;
+    let h = log.of_mut(app);
     let n = h.rows.len();
     if n == 0 || m.alt {
         act.view_unchanged();
         return false;
     }
-    let last = n - 1;
+    if let Some(to) = message::send_key(ev) {
+        let Some(id) = h.grid.current() else {
+            act.view_unchanged();
+            return false;
+        };
+        actions::send_to(app, act, log, to, id);
+        return true;
+    }
     let at = h
         .grid
         .active
         .and_then(|a| h.rows.iter().position(|r| r.data.record.id == a));
-    let target = match ev.key.as_str() {
-        "ArrowDown" if m.cmd => Some(last),
-        "ArrowUp" if m.cmd => Some(0),
-        "ArrowDown" => Some(at.map_or(0, |p| (p + 1).min(last))),
-        "ArrowUp" => Some(at.map_or(0, |p| p.saturating_sub(1))),
-        "PageDown" => Some(at.map_or(0, |p| (p + page).min(last))),
-        "PageUp" => Some(at.map_or(0, |p| p.saturating_sub(page))),
-        "Home" => Some(0),
-        "End" => Some(last),
-        _ => None,
-    };
+    let page = grid::page_rows(&log.key("grid"), row_h, row_h);
+    let target = grid::nav_target(ev, at, n, page);
     if let Some(to) = target {
         let id = h.rows[to].data.record.id;
         if !m.shift && h.grid.current() == Some(id) && h.grid.chosen.len() == 1 {
@@ -692,11 +703,20 @@ fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, page: usize) -> bool {
             h.grid.select_only(id);
         }
         // The header is the list's first row.
-        act.scroll_to_row(KEY, to + 1, Align::Stretch);
-        actions::on_selection(app, act, false);
+        act.scroll_to_row(log.key("grid"), to + 1, Align::Stretch);
+        actions::on_selection(app, act, log, false);
         return true;
     }
     match ev.key.as_str() {
+        "Delete" | "Backspace" if !m.cmd && !m.shift => {
+            let ids = log.of_mut(app).chosen();
+            if ids.is_empty() {
+                act.view_unchanged();
+                return false;
+            }
+            actions::ask_delete(app, log, ids);
+            true
+        }
         "Space" | " " => {
             let Some(id) = at.map(|p| h.rows[p].data.record.id) else {
                 act.view_unchanged();
@@ -707,13 +727,13 @@ fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, page: usize) -> bool {
             } else {
                 h.grid.select_only(id);
             }
-            actions::on_selection(app, act, true);
+            actions::on_selection(app, act, log, true);
             true
         }
         "a" | "A" if m.cmd && !m.shift => {
             let ids: Vec<i64> = h.rows.iter().map(|r| r.data.record.id).collect();
             h.grid.all(&ids);
-            actions::on_selection(app, act, true);
+            actions::on_selection(app, act, log, true);
             true
         }
         "Enter" if !m.shift && !m.cmd => {
@@ -722,7 +742,7 @@ fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent, page: usize) -> bool {
                 act.view_unchanged();
                 return false;
             }
-            actions::send_to_repeater(app, act, id);
+            actions::send_to_repeater(app, act, log, id);
             true
         }
         _ => {
@@ -744,92 +764,27 @@ fn next_sort(h: &State, col: usize) -> Option<(usize, bool)> {
     Some((col, descending))
 }
 
-fn menu_items(app: &App) -> Vec<MenuOption<App>> {
-    let h = &app.history;
-    let target = actions::menu_target(app).and_then(|id| h.row(id));
-    let current = target.map(|r| r.color.as_str()).unwrap_or_default();
-    let has_note = target.is_some_and(|r| !r.note.is_empty());
-    let has_tags = target.is_some_and(|r| !r.tags.is_empty());
-    let bookmarked = target.is_some_and(|r| r.bookmarked);
-    let mut highlight: Vec<MenuOption<App>> = theme::HIGHLIGHTS
-        .into_iter()
-        .map(|name| {
-            MenuOption::new(title_case(name))
-                .disabled(current == name)
-                .on_press(move |s: &mut App, _| actions::annotate_color(s, name))
-        })
-        .collect();
-    highlight.push(MenuOption::separator());
-    highlight.push(
-        MenuOption::new("Clear highlight")
-            .disabled(current.is_empty())
-            .on_press(|s: &mut App, _| actions::annotate_color(s, "")),
-    );
-    let mut items = vec![
-        MenuOption::new("Highlight").submenu(highlight),
-        MenuOption::separator(),
-        MenuOption::new(if has_note {
-            "Edit note…"
-        } else {
-            "Add note…"
-        })
-        .on_press(|s: &mut App, a| actions::begin_note(s, a, false)),
-        MenuOption::new(if has_tags {
-            "Edit tags…"
-        } else {
-            "Add tags…"
-        })
-        .on_press(|s: &mut App, a| actions::begin_note(s, a, true)),
-    ];
-    if has_note {
-        items.push(MenuOption::new("Clear note").on_press(|s: &mut App, _| actions::clear_note(s)));
-    }
-    items.extend([
-        MenuOption::new(if bookmarked {
-            "Remove bookmark"
-        } else {
-            "Bookmark"
-        })
-        .on_press(move |s: &mut App, _| actions::bookmark(s, !bookmarked)),
-        MenuOption::separator(),
-        MenuOption::new("Send to Repeater")
-            .icon(Builtin::Send)
-            .on_press(|s: &mut App, a| actions::send_to_repeater(s, a, None)),
-        MenuOption::separator(),
-        MenuOption::new("Add host to scope")
-            .on_press(|s: &mut App, _| actions::change_scope(s, true)),
-        MenuOption::new("Remove host from scope")
-            .on_press(|s: &mut App, _| actions::change_scope(s, false)),
-        MenuOption::separator(),
-        MenuOption::new("Copy URL").on_press(|s: &mut App, a| actions::copy_url(s, a)),
-        MenuOption::new("Copy cURL").on_press(|s: &mut App, a| actions::copy_curl(s, a)),
-    ]);
-    items
-}
-
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let h = &app.history;
+pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
+    let h = log.of(app);
     let t = cx.theme();
     let ids: Rc<[i64]> = h.rows.iter().map(|r| r.data.record.id).collect();
     let count = ids.len();
     let keep = h.note_edit.as_ref().map(|_| NOTE);
-    let fit = Rc::new(fit(&h.shown, app.pane_width(cx, Pane::History), keep));
+    let fit = Rc::new(fit(&h.shown, app.pane_width(cx, log.pane()), keep));
     let ncols = fit.cols.len();
     let row_h = Ink::of(t).row_h;
-    // A page is the rows the grid shows: 44% of the window, less the header.
-    let page = ((cx.size().1 * 0.44 / row_h) as usize)
-        .saturating_sub(1)
-        .max(1);
+    let gk = log.key("grid");
+    let (row_key, scroll_key) = (gk.clone(), gk.clone());
     let mut grid = list(
-        KEY,
+        &gk,
         count + 1,
         move |i| match i.checked_sub(1).and_then(|p| ids.get(p)) {
-            Some(id) => format!("{KEY}:r{id}"),
-            None => format!("{KEY}:head"),
+            Some(id) => format!("{row_key}:r{id}"),
+            None => format!("{row_key}:head"),
         },
         move |s: &App, cx: &Cx, i| match i.checked_sub(1) {
-            Some(pos) => body_row(s, cx, &fit, pos),
-            None => header(s, cx, &fit),
+            Some(pos) => body_row(s, cx, log, &fit, pos),
+            None => header(s, cx, log, &fit),
         },
     )
     .role(Role::Grid)
@@ -841,57 +796,87 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     .w_full()
     .h_full()
     .scroll()
+    .hide_bar_x()
+    .hide_bar_y()
     .focusable()
-    .focus_ring(t.colors.focus_ring)
-    .on_key_with(move |s: &mut App, a: &mut Act, ev: &KeyEvent| on_key(s, a, ev, page))
-    .on_scroll_with(|s: &mut App, a: &mut Act, st: ScrollState| {
-        // Scrolling moves what is drawn, not what the view reads, unless a page is read.
+    .focus_ring(weft::Color::TRANSPARENT)
+    .on_key_with(move |s: &mut App, a: &mut Act, ev: &KeyEvent| on_key(s, a, log, ev, row_h))
+    .on_scroll_with(move |s: &mut App, a: &mut Act, st: ScrollState| {
+        // Scrolling moves what is drawn, not what the view reads, unless a page is read or an
+        // edge's fade comes or goes.
         let near_end = st.content.h - (st.offset.y + st.viewport.h) < NEAR_END;
-        if !(near_end && super::load_more(s)) {
+        let faded = ui::track(&scroll_key, &st);
+        if !(near_end && super::load_more(s, log)) && !faded {
             a.view_unchanged();
         }
     });
     if let Some(id) = h.grid.active.filter(|id| h.grid.contains(*id)) {
-        grid = grid.active_descendant(format!("{KEY}:r{id}"));
+        grid = grid.active_descendant(format!("{gk}:r{id}"));
     }
-    ContextMenu::new("history-menu", grid)
-        .items(menu_items(app))
-        .bind(&app.history.menu, |s: &mut App| &mut s.history.menu)
-        .build(cx)
+    // The items are built only while the menu is open, on the row it was opened on.
+    let items = match actions::menu_target(app, log).filter(|_| h.menu.is_open()) {
+        Some(id) => actions::menu(app, cx, log, id),
+        None => Vec::new(),
+    };
+    let grid = ContextMenu::new(log.key("menu"), grid)
+        .items(items)
+        .bind(&log.of(app).menu, log.menu_get())
+        .build(cx);
+    // The fades lie over the grid, the top one under its sticky header row.
+    col().w_full().h_full().child(grid).children(ui::fades_over(
+        cx,
+        &gk,
+        ui::Surface::Island,
+        row_h,
+    ))
 }
 
-/// The grid, or what stands in its place when there are no rows.
-pub fn region(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let h = &app.history;
-    if h.rows.is_empty() && h.loaded {
-        let nothing = h.total == 0 && h.filter.describe().is_empty();
-        let e = col()
-            .key("history-empty-wrap")
-            .w_full()
-            .h_full()
-            .pad(Tokens::of(t).inset)
-            .center()
-            .gap(ui::space::SM);
-        return if nothing {
-            e.child(ui::text::title(t, "No HTTP traffic captured yet").key("history-empty"))
-                .child(
-                    ui::text::body(
-                        t,
-                        "Open a testing browser from Intercept, or send a request from Repeater.",
-                    )
-                    .color(t.colors.text_muted)
-                    .text_align(weft::TextAlign::Center),
-                )
-        } else {
-            e.child(
-                ui::text::body(t, "No exchanges match this filter.")
-                    .key("history-empty")
-                    .color(t.colors.text_muted),
-            )
-        };
+/// The grid, or what stands in its place when there are no rows: loading, a failed query
+/// with Retry, nothing captured, nothing matching.
+pub fn region(app: &App, cx: &Cx, log: Log) -> El<App> {
+    let h = log.of(app);
+    if !h.rows.is_empty() {
+        return view(app, cx, log);
     }
-    view(app, cx)
+    if !h.loaded {
+        return ui::empty_state(cx, &log.key("loading"), "Loading traffic", None, None);
+    }
+    if let Some(err) = &h.error {
+        let retry = ui::button(cx, &log.key("retry"), "Try again", ui::Kind::Quiet)
+            .on_press(move |s: &mut App, _| super::reload(s, log))
+            .build(cx);
+        return ui::empty_state(
+            cx,
+            &log.key("error"),
+            "Traffic could not be read",
+            Some(err),
+            Some(retry),
+        );
+    }
+    if h.total == 0 && h.filter.describe().is_empty() && h.filter.expression.is_empty() {
+        return ui::empty_state(
+            cx,
+            &log.key("empty"),
+            "No HTTP traffic captured yet",
+            Some("Open a testing browser from Intercept, or send a request from Repeater."),
+            None,
+        );
+    }
+    let clear = ui::button(
+        cx,
+        &log.key("empty-clear"),
+        "Clear filters",
+        ui::Kind::Quiet,
+    )
+    .on_press(move |s: &mut App, _| actions::reset_filter(s, log))
+    .build(cx);
+    ui::empty_state(
+        cx,
+        &log.key("empty"),
+        "No exchanges match this filter",
+        None,
+        Some(clear),
+    )
 }
 
 /// Show the columns in `ids`, in catalog order.

@@ -12,7 +12,7 @@ use penta_core::EventBus;
 use penta_plugins::{
     ArtifactDownloadPolicy, EphemeralPluginDir, InstallError, InstallProgressEvent,
     InstallProgressStage, PluginManifest, PluginRegistry, RegistryError, RunnerError,
-    build_tier2_container_argv, install_artifact_from_url_with_progress,
+    build_tier2_run_argv, container_name_for, install_artifact_from_url_with_progress,
     render_and_gate_action_args, sha256_hex, validate_oci_image_digest, validate_registry_digests,
     validate_sha256_digest_strict, verify_and_load_signed_registry, verify_plugin_bundle,
     verify_plugin_collection,
@@ -576,7 +576,7 @@ fn track7_policy_as_code_plugins_pass_conformance_digests_sandbox_and_passive_lo
 
     let registry = PluginRegistry::load(&registry_path)?;
     validate_registry_digests(&registry)?;
-    assert_eq!(registry.plugins.len(), 33);
+    assert_eq!(registry.plugins.len(), 36);
     assert_eq!(registry.plugins_in_suite("infra-ad-cloud").len(), 5);
 
     // Preserve single-match tech suggestions across existing suites.
@@ -734,8 +734,13 @@ fn track7_policy_as_code_plugins_pass_conformance_digests_sandbox_and_passive_lo
             "duplicate OCI digest '{digest}' detected for '{plugin_id}'"
         );
 
-        let container_argv =
-            build_tier2_container_argv(&manifest, &["--version".to_string()], ws.path(), None)?;
+        let container_argv = build_tier2_run_argv(
+            &manifest,
+            &["--version".to_string()],
+            ws.path(),
+            ws.path(),
+            &container_name_for(&manifest.id, "check"),
+        )?;
         for flag in [
             "--rm",
             "--cap-drop=ALL",
@@ -844,7 +849,7 @@ fn track7_policy_as_code_plugins_pass_conformance_digests_sandbox_and_passive_lo
         "plugin collection conformance failed: registry_issues={:?}",
         collection.registry_issues
     );
-    assert_eq!(collection.plugin_reports.len(), 33);
+    assert_eq!(collection.plugin_reports.len(), 36);
     assert!(collection.duplicate_ids.is_empty());
     assert!(collection.registry_issues.is_empty());
 

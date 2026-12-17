@@ -1,15 +1,20 @@
 //! Pure data model, analytics aggregation, LLM cost estimation, and log filtering for the
 //! Dashboard (Analytics & Logs) pane.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use penta_agent::lesson_gate::{
     LessonGateError, LessonStage, PromotionVerifier, StagedLesson, promote_staged_lesson,
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
+use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficQueryRow, TrafficSort};
 use penta_core::{
-    Actor, CommandAuditRecord, EventKind, FindingRecord, LlmTurnRecord, WorkspaceEvent,
+    Actor, CommandAuditRecord, EventKind, FindingRecord, LlmTurnRecord, SlaPolicy, WorkspaceEvent,
     WorkspaceStore,
+};
+
+use crate::panes::findings::{
+    IssueRow, Mttr, WeekCount, load_issue_rows, mttr_by_severity, weekly_trend,
 };
 
 /// Workspace KV key used to persist staged agent lessons and their verification receipts.
@@ -20,13 +25,15 @@ pub const STAGED_LESSONS_KV_KEY: &str = "agent_staged_lessons_v1";
 pub enum DashboardTab {
     #[default]
     Overview,
+    Logger,
     Logs,
     Goals,
 }
 
 impl DashboardTab {
-    pub const ALL: [DashboardTab; 3] = [
+    pub const ALL: [DashboardTab; 4] = [
         DashboardTab::Overview,
+        DashboardTab::Logger,
         DashboardTab::Logs,
         DashboardTab::Goals,
     ];
@@ -34,35 +41,164 @@ impl DashboardTab {
     pub const fn label(self) -> &'static str {
         match self {
             DashboardTab::Overview => "Overview",
-            DashboardTab::Logs => "Logs & Telemetry",
-            DashboardTab::Goals => "Goals & RSI Lessons",
+            DashboardTab::Logger => "Logger",
+            DashboardTab::Logs => "Logs",
+            DashboardTab::Goals => "Goals and lessons",
         }
     }
 }
 
-/// Sub-views inside the Logs & Telemetry tab.
+/// The streams the log table merges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LogsSubView {
+pub enum LogStream {
     #[default]
     Telemetry,
     Audits,
     Events,
 }
 
-impl LogsSubView {
-    pub const ALL: [LogsSubView; 3] = [
-        LogsSubView::Telemetry,
-        LogsSubView::Audits,
-        LogsSubView::Events,
-    ];
+impl LogStream {
+    pub const ALL: [LogStream; 3] = [LogStream::Telemetry, LogStream::Audits, LogStream::Events];
 
     pub const fn label(self) -> &'static str {
         match self {
-            LogsSubView::Telemetry => "LLM Telemetry",
-            LogsSubView::Audits => "Command Audits",
-            LogsSubView::Events => "Event Bus",
+            LogStream::Telemetry => "LLM turns",
+            LogStream::Audits => "Command audits",
+            LogStream::Events => "Events",
         }
     }
+
+    const fn index(self) -> usize {
+        match self {
+            LogStream::Telemetry => 0,
+            LogStream::Audits => 1,
+            LogStream::Events => 2,
+        }
+    }
+}
+
+/// How much a log line asks for attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+impl LogLevel {
+    pub const ALL: [LogLevel; 3] = [LogLevel::Info, LogLevel::Warning, LogLevel::Error];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            LogLevel::Info => "Info",
+            LogLevel::Warning => "Warning",
+            LogLevel::Error => "Error",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            LogLevel::Info => 0,
+            LogLevel::Warning => 1,
+            LogLevel::Error => 2,
+        }
+    }
+}
+
+/// A command audit's level by its risk score: 75 and up is an error, 40 and up a warning.
+pub const fn audit_level(risk_score: u8) -> LogLevel {
+    if risk_score >= 75 {
+        LogLevel::Error
+    } else if risk_score >= 40 {
+        LogLevel::Warning
+    } else {
+        LogLevel::Info
+    }
+}
+
+/// An event's level: failures and blocked or leaked secrets are errors, pauses for a person
+/// and baseline changes warnings.
+pub const fn event_level(kind: EventKind) -> LogLevel {
+    match kind {
+        EventKind::TrafficExchangeFailed
+        | EventKind::SecretLeakDetected
+        | EventKind::SecretBindingBlocked
+        | EventKind::HoneytokenTriggered => LogLevel::Error,
+        EventKind::ApprovalRequested
+        | EventKind::WorkflowPausedForApproval
+        | EventKind::BaselineDeltaDetected
+        | EventKind::TrafficInterceptPaused => LogLevel::Warning,
+        _ => LogLevel::Info,
+    }
+}
+
+/// One line of the merged log table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogEntry {
+    /// Unique across streams: `turn-12`, `audit-3`, `event-40`.
+    pub id: String,
+    pub stream: LogStream,
+    pub level: LogLevel,
+    pub at_ms: i64,
+    /// Who or what wrote it: the model, the actor.
+    pub source: String,
+    pub summary: String,
+}
+
+/// The lines of the three streams that hold `query` and whose stream and level are shown,
+/// newest first.
+pub fn log_entries(
+    turns: &[LlmTurnRecord],
+    audits: &[CommandAuditRecord],
+    events: &[WorkspaceEvent],
+    query: &str,
+    streams: &[bool; 3],
+    levels: &[bool; 3],
+) -> Vec<LogEntry> {
+    let mut out = Vec::new();
+    if streams[LogStream::Telemetry.index()] {
+        out.extend(
+            filter_telemetry(turns, query)
+                .into_iter()
+                .map(|t| LogEntry {
+                    id: format!("turn-{}", t.id),
+                    stream: LogStream::Telemetry,
+                    level: LogLevel::Info,
+                    at_ms: t.timestamp_ms,
+                    source: format!("{}/{}", t.provider, t.model),
+                    summary: format!(
+                        "Turn {} of {}: {} in, {} out",
+                        t.turn_index + 1,
+                        t.session_id,
+                        format_tokens(t.prompt_tokens),
+                        format_tokens(t.completion_tokens)
+                    ),
+                }),
+        );
+    }
+    if streams[LogStream::Audits.index()] {
+        out.extend(filter_audits(audits, query).into_iter().map(|a| LogEntry {
+            id: format!("audit-{}", a.id),
+            stream: LogStream::Audits,
+            level: audit_level(a.risk_score),
+            at_ms: a.timestamp_ms,
+            source: a.actor.clone(),
+            summary: a.command.clone(),
+        }));
+    }
+    if streams[LogStream::Events.index()] {
+        out.extend(filter_events(events, query).into_iter().map(|e| LogEntry {
+            id: format!("event-{}", e.id),
+            stream: LogStream::Events,
+            level: event_level(e.kind),
+            at_ms: i64::try_from(e.timestamp_ms).unwrap_or(i64::MAX),
+            source: actor_label(e.actor).to_string(),
+            summary: e.summary.clone(),
+        }));
+    }
+    out.retain(|e| levels[e.level.index()]);
+    out.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
+    out
 }
 
 /// RSI lesson injection modes (`off`, `shadow`, `inject`).
@@ -154,7 +290,7 @@ pub struct ProviderUsageRow {
 /// Aggregated workspace metrics shown on the Overview tab.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkspaceAnalytics {
-    pub traffic_count: usize,
+    pub traffic_count: u64,
     pub findings_total: usize,
     pub findings_verified: usize,
     pub findings_by_severity: SeverityBreakdown,
@@ -168,6 +304,7 @@ pub struct WorkspaceAnalytics {
     pub llm_estimated_cost_usd: f64,
     pub command_audits_count: usize,
     pub provider_usage: Vec<ProviderUsageRow>,
+    pub traffic: TrafficStats,
 }
 
 impl WorkspaceAnalytics {
@@ -175,6 +312,171 @@ impl WorkspaceAnalytics {
         self.llm_prompt_tokens
             .saturating_add(self.llm_completion_tokens)
     }
+}
+
+/// Response-time bins of the distribution chart: each holds exchanges that took under its bound
+/// (ms); the last has no bound.
+pub const DURATION_BOUNDS_MS: [u64; 6] = [50, 100, 250, 500, 1000, 2500];
+/// Status classes counted: 1xx to 5xx, then exchanges with no response.
+pub const STATUS_CLASSES: usize = 6;
+/// Buckets of the requests-over-time series.
+pub const TIME_BUCKETS: usize = 24;
+/// Hosts the chart lists.
+pub const TOP_HOSTS: usize = 8;
+
+/// What the traffic charts draw, counted from the stored exchanges.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrafficStats {
+    pub total: u64,
+    /// `(bucket start in ms, exchanges)`, equal-width buckets from the first exchange to the last.
+    pub over_time: Vec<(i64, u64)>,
+    /// How long one bucket of `over_time` is, in ms; 0 when all traffic is at one instant.
+    pub bin_ms: i64,
+    /// 1xx..5xx at 0..=4, no response at 5.
+    pub status_classes: [u64; STATUS_CLASSES],
+    /// Busiest first, then by name.
+    pub methods: Vec<(String, u64)>,
+    pub hosts: Vec<(String, u64)>,
+    /// One more than [`DURATION_BOUNDS_MS`]; counts only exchanges with a recorded time.
+    pub durations: [u64; DURATION_BOUNDS_MS.len() + 1],
+    pub tools: Vec<(penta_core::TrafficTool, u64)>,
+}
+
+/// Counts exchanges one by one so a workspace is never held in memory whole.
+#[derive(Default)]
+pub struct TrafficTally {
+    stamps: Vec<i64>,
+    classes: [u64; STATUS_CLASSES],
+    methods: HashMap<String, u64>,
+    hosts: HashMap<String, u64>,
+    durations: [u64; DURATION_BOUNDS_MS.len() + 1],
+    tools: Vec<(penta_core::TrafficTool, u64)>,
+}
+
+impl TrafficTally {
+    pub fn add(&mut self, row: &TrafficQueryRow) {
+        let r = &row.record;
+        self.stamps.push(r.timestamp_ms);
+        let class = match r.status_code {
+            100..=599 => usize::from(r.status_code / 100 - 1),
+            _ => STATUS_CLASSES - 1,
+        };
+        self.classes[class] += 1;
+        *self
+            .methods
+            .entry(r.method.to_ascii_uppercase())
+            .or_default() += 1;
+        *self.hosts.entry(r.host.clone()).or_default() += 1;
+        if let Some(ms) = row.duration_ms {
+            let bin = DURATION_BOUNDS_MS
+                .iter()
+                .position(|&b| ms < b)
+                .unwrap_or(DURATION_BOUNDS_MS.len());
+            self.durations[bin] += 1;
+        }
+        match self.tools.iter_mut().find(|(t, _)| *t == r.tool) {
+            Some((_, n)) => *n += 1,
+            None => self.tools.push((r.tool, 1)),
+        }
+    }
+
+    pub fn finish(self) -> TrafficStats {
+        fn ranked(m: HashMap<String, u64>) -> Vec<(String, u64)> {
+            let mut v: Vec<_> = m.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            v
+        }
+        let total = self.stamps.len() as u64;
+        let mut over_time = Vec::new();
+        let mut bin_ms = 0;
+        if let (Some(&first), Some(&last)) = (self.stamps.iter().min(), self.stamps.iter().max()) {
+            if first == last {
+                over_time.push((first, total));
+            } else {
+                let n = TIME_BUCKETS as i64;
+                bin_ms = ((last - first) / n + 1).max(1);
+                over_time = (0..n).map(|i| (first + i * bin_ms, 0)).collect();
+                for ts in &self.stamps {
+                    let i = usize::try_from((ts - first) / bin_ms).unwrap_or(0);
+                    if let Some(b) = over_time.get_mut(i) {
+                        b.1 += 1;
+                    }
+                }
+            }
+        }
+        let mut hosts = ranked(self.hosts);
+        hosts.truncate(TOP_HOSTS);
+        let mut tools = self.tools;
+        tools.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        TrafficStats {
+            total,
+            over_time,
+            bin_ms,
+            status_classes: self.classes,
+            methods: ranked(self.methods),
+            hosts,
+            durations: self.durations,
+            tools,
+        }
+    }
+}
+
+/// Count every stored exchange as it was when the count began.
+pub fn compute_traffic_stats(store: &WorkspaceStore) -> Result<TrafficStats, String> {
+    traffic_stats_paged(store, 5000, || {})
+}
+
+/// [`compute_traffic_stats`] in pages of `page`, calling `between` after each. The newest id is
+/// read first and the pages follow by id up to it, so an exchange stored during the scan is
+/// neither counted nor does it shift a page: the totals are the store's at that instant.
+pub(super) fn traffic_stats_paged(
+    store: &WorkspaceStore,
+    page: usize,
+    mut between: impl FnMut(),
+) -> Result<TrafficStats, String> {
+    let read = |filter: &TrafficQueryFilter, sort: TrafficSort, limit: usize| {
+        store
+            .query_traffic(filter, sort, TrafficPage { offset: 0, limit })
+            .map_err(|e| format!("read traffic: {e}"))
+    };
+    let newest = read(
+        &TrafficQueryFilter::default(),
+        TrafficSort {
+            descending: true,
+            ..TrafficSort::default()
+        },
+        1,
+    )?;
+    let mut tally = TrafficTally::default();
+    let Some(bound) = newest.rows.first().map(|r| r.record.id) else {
+        return Ok(tally.finish());
+    };
+    let mut after = None;
+    loop {
+        let filter = TrafficQueryFilter {
+            after_id: after,
+            up_to_id: Some(bound),
+            ..TrafficQueryFilter::default()
+        };
+        let rows = read(
+            &filter,
+            TrafficSort {
+                descending: false,
+                ..TrafficSort::default()
+            },
+            page,
+        )?
+        .rows;
+        for row in &rows {
+            tally.add(row);
+        }
+        between();
+        match rows.last() {
+            Some(last) if rows.len() == page => after = Some(last.record.id),
+            _ => break,
+        }
+    }
+    Ok(tally.finish())
 }
 
 /// Estimate USD cost for a single LLM turn using standard per-1M-token rates (0 for local Ollama).
@@ -233,8 +535,9 @@ pub fn aggregate_provider_usage(turns: &[LlmTurnRecord]) -> Vec<ProviderUsageRow
     }
     let mut rows: Vec<ProviderUsageRow> = map.into_values().collect();
     rows.sort_by(|a, b| {
-        (b.prompt_tokens + b.completion_tokens)
-            .cmp(&(a.prompt_tokens + a.completion_tokens))
+        b.prompt_tokens
+            .saturating_add(b.completion_tokens)
+            .cmp(&a.prompt_tokens.saturating_add(a.completion_tokens))
             .then_with(|| a.provider.cmp(&b.provider))
             .then_with(|| a.model.cmp(&b.model))
     });
@@ -242,30 +545,57 @@ pub fn aggregate_provider_usage(turns: &[LlmTurnRecord]) -> Vec<ProviderUsageRow
 }
 
 /// Compute workspace analytics from the store, matching `DashboardPane.tsx` / `build_workspace_analytics`.
-pub fn compute_workspace_analytics(store: &WorkspaceStore) -> WorkspaceAnalytics {
-    let traffic = store.list_traffic(1000).unwrap_or_default();
-    let findings = store.list_findings().unwrap_or_default();
+/// A table that cannot be read fails the whole snapshot: a zero in its place would be a lie.
+pub fn compute_workspace_analytics(store: &WorkspaceStore) -> Result<WorkspaceAnalytics, String> {
+    let traffic_count = store
+        .query_traffic(
+            &TrafficQueryFilter::default(),
+            TrafficSort::default(),
+            TrafficPage {
+                offset: 0,
+                limit: 0,
+            },
+        )
+        .map_err(|e| format!("count traffic: {e}"))?
+        .total;
+    let findings = store
+        .list_findings()
+        .map_err(|e| format!("list findings: {e}"))?;
     let findings_verified = findings
         .iter()
         .filter(|f| f.status.eq_ignore_ascii_case("verified"))
         .count();
     let findings_by_severity = SeverityBreakdown::from_findings(&findings);
-    let passive = store.list_passive_alerts(500).unwrap_or_default();
-    let coverage = store.list_coverage_entries().unwrap_or_default();
-    let hyps = store.list_hypotheses().unwrap_or_default();
+    let passive = store
+        .list_passive_alerts(500)
+        .map_err(|e| format!("list passive alerts: {e}"))?;
+    let coverage = store
+        .list_coverage_entries()
+        .map_err(|e| format!("list coverage entries: {e}"))?;
+    let hyps = store
+        .list_hypotheses()
+        .map_err(|e| format!("list hypotheses: {e}"))?;
     let hypotheses_open = hyps
         .iter()
         .filter(|h| h.status.eq_ignore_ascii_case("open"))
         .count();
-    let turns = store.list_all_llm_turns(500).unwrap_or_default();
-    let llm_prompt_tokens: u64 = turns.iter().map(|t| t.prompt_tokens).sum();
-    let llm_completion_tokens: u64 = turns.iter().map(|t| t.completion_tokens).sum();
+    let turns = store
+        .list_all_llm_turns(500)
+        .map_err(|e| format!("list LLM turns: {e}"))?;
+    let llm_prompt_tokens = turns
+        .iter()
+        .fold(0u64, |sum, t| sum.saturating_add(t.prompt_tokens));
+    let llm_completion_tokens = turns
+        .iter()
+        .fold(0u64, |sum, t| sum.saturating_add(t.completion_tokens));
     let llm_estimated_cost_usd: f64 = turns.iter().map(estimate_turn_cost_usd).sum();
     let provider_usage = aggregate_provider_usage(&turns);
-    let audits = store.list_command_audits(500).unwrap_or_default();
+    let audits = store
+        .list_command_audits(500)
+        .map_err(|e| format!("list command audits: {e}"))?;
 
-    WorkspaceAnalytics {
-        traffic_count: traffic.len(),
+    Ok(WorkspaceAnalytics {
+        traffic_count,
         findings_total: findings.len(),
         findings_verified,
         findings_by_severity,
@@ -279,7 +609,8 @@ pub fn compute_workspace_analytics(store: &WorkspaceStore) -> WorkspaceAnalytics
         llm_estimated_cost_usd,
         command_audits_count: audits.len(),
         provider_usage,
-    }
+        traffic: compute_traffic_stats(store)?,
+    })
 }
 
 /// Filter LLM turn telemetry rows by a free-text query across session, provider, and model.
@@ -528,4 +859,41 @@ pub fn save_staged_lessons_kv(
     store
         .set_kv(STAGED_LESSONS_KV_KEY, &json, now_ms)
         .map_err(|e| format!("write staged lessons KV: {e}"))
+}
+
+/// Weeks the remediation trend covers.
+pub const TREND_WEEKS: usize = 8;
+
+/// The findings' remediation record: opened vs closed per week, MTTR per severity and the
+/// open findings past their SLA, all from stored findings and close times.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemediationMetrics {
+    /// How many findings the workspace holds; 0 means there is nothing to chart.
+    pub findings: usize,
+    pub open: usize,
+    pub overdue: usize,
+    pub weeks: Vec<WeekCount>,
+    /// Per [`crate::panes::findings`] severity bucket (critical first).
+    pub mttr: [Option<Mttr>; 5],
+    pub sla: SlaPolicy,
+}
+
+pub fn remediation_metrics(
+    store: &WorkspaceStore,
+    now_ms: i64,
+) -> Result<RemediationMetrics, String> {
+    let rows = load_issue_rows(store)?;
+    let sla = store.finding_sla_policy().map_err(|e| e.to_string())?;
+    Ok(remediation_from_rows(&rows, sla, now_ms))
+}
+
+pub fn remediation_from_rows(rows: &[IssueRow], sla: SlaPolicy, now_ms: i64) -> RemediationMetrics {
+    RemediationMetrics {
+        findings: rows.len(),
+        open: rows.iter().filter(|r| r.is_open()).count(),
+        overdue: rows.iter().filter(|r| r.is_overdue(&sla, now_ms)).count(),
+        weeks: weekly_trend(rows, now_ms, TREND_WEEKS),
+        mttr: mttr_by_severity(rows),
+        sla,
+    }
 }

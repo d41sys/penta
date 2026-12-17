@@ -138,7 +138,7 @@ pub fn request_text(request: &RawRequest) -> String {
     }
     out.push('\n');
     out.push_str(&request.body);
-    out
+    crate::ui::text::sanitize_display(out)
 }
 
 /// The editor text of a response: status line, headers, a blank line and `body`.
@@ -152,7 +152,7 @@ pub fn response_text(status: u16, version: &str, headers: &HeaderList, body: &st
     }
     out.push('\n');
     out.push_str(body);
-    out
+    crate::ui::text::sanitize_display(out)
 }
 
 #[cfg(test)]

@@ -698,6 +698,22 @@ fn audit_manifest_and_references(
         }
     }
 
+    if let Some(host) = &manifest.runtime.host {
+        audit_command_tokens(&host.command, "runtime.host.command", issues);
+    }
+    if let Some(skill) = &manifest.runtime.skill
+        && manifest.source.is_none()
+    {
+        audit_referenced_local_file(
+            bundle_dir,
+            &format!("{}/{}", skill.dir, skill.entry),
+            "runtime.skill",
+            true,
+            walk,
+            issues,
+        );
+    }
+
     for action in &manifest.actions {
         if action.name.trim().is_empty() {
             issues.push(ConformanceIssue::error(
@@ -720,6 +736,8 @@ fn audit_manifest_and_references(
             combined_tokens.push(bin.entrypoint.clone());
         } else if let Some(container) = &manifest.runtime.container {
             combined_tokens.extend(container.entrypoint.iter().cloned());
+        } else if let Some(cmd) = manifest.host_command(action) {
+            combined_tokens.extend(cmd.iter().cloned());
         }
         combined_tokens.extend(action.args_template.iter().cloned());
 

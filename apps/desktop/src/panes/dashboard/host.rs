@@ -6,7 +6,8 @@ use penta_core::{
 };
 
 use super::model::{
-    WorkspaceAnalytics, compute_workspace_analytics, load_staged_lessons_kv, save_staged_lessons_kv,
+    RemediationMetrics, WorkspaceAnalytics, compute_workspace_analytics, load_staged_lessons_kv,
+    remediation_metrics, save_staged_lessons_kv,
 };
 use crate::host::{Host, now_ms};
 
@@ -20,6 +21,7 @@ pub struct DashboardSnapshot {
     pub goals: Vec<TaskGoalRecord>,
     pub lessons: Vec<RsiLessonRecord>,
     pub staged_lessons: Vec<StagedLesson>,
+    pub remediation: RemediationMetrics,
 }
 
 impl Host {
@@ -32,7 +34,7 @@ impl Host {
         let bus = self.bus.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                let analytics = compute_workspace_analytics(&store);
+                let analytics = compute_workspace_analytics(&store)?;
                 let telemetry = store
                     .list_all_llm_turns(500)
                     .map_err(|e| format!("list LLM turns: {e}"))?;
@@ -48,6 +50,7 @@ impl Host {
                     .list_rsi_lessons()
                     .map_err(|e| format!("list RSI lessons: {e}"))?;
                 let staged_lessons = load_staged_lessons_kv(&store)?;
+                let remediation = remediation_metrics(&store, now_ms())?;
                 Ok(DashboardSnapshot {
                     analytics,
                     telemetry,
@@ -56,6 +59,7 @@ impl Host {
                     goals,
                     lessons,
                     staged_lessons,
+                    remediation,
                 })
             })
             .await

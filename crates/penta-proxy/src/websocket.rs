@@ -469,6 +469,8 @@ pub(crate) fn record_ws_notice(
     direction: &str,
     text: &str,
 ) {
+    // Pinned until the row names the blob (see `penta_core::blobs::pin`).
+    let pin = penta_core::blobs::pin();
     let _ = store.record_ws_frame(&WebSocketFrameRecord {
         id: 0,
         traffic_id: owner.traffic_id,
@@ -476,7 +478,7 @@ pub(crate) fn record_ws_notice(
         direction: direction.to_string(),
         opcode: WS_NOTICE_OPCODE.to_string(),
         payload_preview: text.chars().take(240).collect(),
-        payload_blob_hash: blobs.put(text.as_bytes()).ok(),
+        payload_blob_hash: blobs.put(text.as_bytes(), &pin).ok(),
         connection_id: owner.connection_id,
         payload_len: i64::try_from(text.len()).ok(),
         edited: false,
@@ -496,10 +498,12 @@ pub fn record_ws_frame(
     edited: bool,
 ) -> Option<i64> {
     let preview: String = String::from_utf8_lossy(payload).chars().take(240).collect();
+    // Pinned from writing the payload until the row names it (see `penta_core::blobs::pin`).
+    let blob_pin = penta_core::blobs::pin();
     let blob_hash = if payload.is_empty() {
         None
     } else {
-        blobs.put(payload).ok()
+        blobs.put(payload, &blob_pin).ok()
     };
     let label = opcode_label(opcode);
     let rec = WebSocketFrameRecord {
@@ -514,7 +518,9 @@ pub fn record_ws_frame(
         payload_len: i64::try_from(payload.len()).ok(),
         edited,
     };
-    let frame_id = store.record_ws_frame(&rec).ok()?;
+    let frame_id = store.record_ws_frame(&rec).ok();
+    drop(blob_pin);
+    let frame_id = frame_id?;
     bus.publish_with_payload(
         Actor::System,
         EventKind::WebSocketFrameCaptured,
@@ -588,6 +594,9 @@ pub struct WsRewriteRule {
     pub replacement: String,
     #[serde(default)]
     pub comment: String,
+    /// Apply only on connections whose URL the workspace scope includes.
+    #[serde(default)]
+    pub in_scope_only: bool,
 }
 
 /// A WebSocket rewrite rule that cannot be compiled or stored.
@@ -604,6 +613,7 @@ pub enum WsRuleError {
 #[derive(Debug)]
 struct CompiledWsRule {
     direction: WsRuleDirection,
+    in_scope_only: bool,
     kind: WsMatchKind,
     regex: Regex,
     replacement: Vec<u8>,
@@ -633,6 +643,7 @@ fn compile_ws_rules(rules: &[WsRewriteRule]) -> Result<Vec<CompiledWsRule>, WsRu
         if rule.enabled {
             compiled.push(CompiledWsRule {
                 direction: rule.direction,
+                in_scope_only: rule.in_scope_only,
                 kind: rule.kind,
                 regex,
                 replacement: rule.replacement.as_bytes().to_vec(),
@@ -646,9 +657,13 @@ fn apply_ws_rules(
     rules: &[CompiledWsRule],
     direction: WsDirection,
     payload: &[u8],
+    in_scope: bool,
 ) -> Option<Vec<u8>> {
     let mut current: Option<Vec<u8>> = None;
-    for rule in rules.iter().filter(|r| r.direction.covers(direction)) {
+    for rule in rules
+        .iter()
+        .filter(|r| r.direction.covers(direction) && (in_scope || !r.in_scope_only))
+    {
         let input = current.as_deref().unwrap_or(payload);
         let replaced = match rule.kind {
             WsMatchKind::Literal => rule
@@ -871,8 +886,15 @@ impl WsInterceptController {
     }
 
     /// Payload after the enabled rules for `direction`, or `None` when nothing changed.
+    /// `in_scope`: the workspace scope includes the connection's URL (rules marked in-scope
+    /// only skip it otherwise).
     #[must_use]
-    pub fn rewrite(&self, direction: WsDirection, payload: &[u8]) -> Option<Vec<u8>> {
+    pub fn rewrite(
+        &self,
+        direction: WsDirection,
+        payload: &[u8],
+        in_scope: bool,
+    ) -> Option<Vec<u8>> {
         let compiled = Arc::clone(
             &self
                 .inner
@@ -881,7 +903,7 @@ impl WsInterceptController {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .compiled,
         );
-        apply_ws_rules(&compiled, direction, payload)
+        apply_ws_rules(&compiled, direction, payload, in_scope)
     }
 
     /// Hold a message until the operator decides; forwards at once when holding is off for
@@ -974,6 +996,8 @@ pub struct WsRelayContext {
     /// False for connections the scope keeps out of history: frames are still rewritten and
     /// intercepted, but neither the connection nor its frames are stored.
     pub record: bool,
+    /// The workspace scope includes `url`: rewrite rules marked in-scope only apply.
+    pub in_scope: bool,
 }
 
 struct PumpState {
@@ -1164,7 +1188,10 @@ impl PumpState {
         };
 
         let original = frame.payload;
-        let rewritten = self.ctx.control.rewrite(self.direction, &original);
+        let rewritten = self
+            .ctx
+            .control
+            .rewrite(self.direction, &original, self.ctx.in_scope);
         let decided = if self.ctx.control.is_intercepting(self.direction) {
             let candidate = rewritten.unwrap_or_else(|| original.clone());
             match self
@@ -1207,6 +1234,31 @@ impl PumpState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_rewrite_in_scope_only_rules_skip_out_of_scope_connections() -> Result<(), WsRuleError> {
+        let control = WsInterceptController::new(EventBus::new());
+        let rule = |id: &str, pattern: &str, in_scope_only| WsRewriteRule {
+            id: id.to_string(),
+            enabled: true,
+            direction: WsRuleDirection::Both,
+            kind: WsMatchKind::Literal,
+            pattern: pattern.to_string(),
+            replacement: "X".to_string(),
+            comment: String::new(),
+            in_scope_only,
+        };
+        control.set_rules(vec![rule("s", "a", true), rule("any", "b", false)])?;
+        let dir = WsDirection::ClientToServer;
+        assert_eq!(control.rewrite(dir, b"ab", true), Some(b"XX".to_vec()));
+        assert_eq!(control.rewrite(dir, b"ab", false), Some(b"aX".to_vec()));
+        assert_eq!(control.rewrite(dir, b"a", false), None);
+        let old: Result<WsRewriteRule, _> = serde_json::from_str(
+            r#"{"id":"o","enabled":true,"direction":"both","kind":"literal","pattern":"p"}"#,
+        );
+        assert!(old.is_ok_and(|r| !r.in_scope_only));
+        Ok(())
+    }
 
     fn encode_frame(fin: bool, opcode: u8, mask: Option<[u8; 4]>, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();

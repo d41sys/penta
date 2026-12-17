@@ -1,0 +1,198 @@
+//! The providers a chat can use, as the picker shows them, and what a provider's failure
+//! means in words that say what to do.
+
+use penta_agent::LlmProviderKind;
+
+use super::model::Backend;
+use super::settings::{AcpAgentConfig, AgentSettingsView, DetectedAgent, LlmKind};
+
+/// A linked provider: what the picker lists and what a request needs to be counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderView {
+    pub id: String,
+    pub name: String,
+    pub kind: LlmKind,
+    pub model: String,
+    pub base_url: String,
+    /// Whether an API key is stored for it (a local model needs none).
+    pub key_set: bool,
+}
+
+impl ProviderView {
+    pub fn profile_kind(&self) -> LlmProviderKind {
+        self.kind.into()
+    }
+}
+
+/// The agent settings as the chat reads them: loaded once, refreshed by Reload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Linked {
+    pub loaded: bool,
+    pub providers: Vec<ProviderView>,
+    pub default_provider: String,
+    pub acp_agents: Vec<AcpAgentConfig>,
+    pub detected: Vec<DetectedAgent>,
+}
+
+impl Linked {
+    pub fn from_view(view: &AgentSettingsView) -> Self {
+        Self {
+            loaded: true,
+            providers: view
+                .settings
+                .providers
+                .iter()
+                .map(|p| ProviderView {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    kind: p.kind,
+                    model: p.model.clone(),
+                    base_url: p.base_url.clone(),
+                    key_set: view.secrets_set.contains(&format!("llm:{}", p.id)),
+                })
+                .collect(),
+            default_provider: view.settings.default_provider.clone(),
+            acp_agents: view.settings.acp_agents.clone(),
+            detected: view.detected.clone(),
+        }
+    }
+
+    pub fn provider(&self, id: &str) -> Option<&ProviderView> {
+        self.providers.iter().find(|p| p.id == id)
+    }
+
+    /// The provider `backend` names, or the default one for `None`.
+    pub fn provider_for(&self, backend: Option<&Backend>) -> Option<&ProviderView> {
+        match backend {
+            Some(Backend::Provider(id)) => self.provider(id),
+            Some(Backend::Acp(_)) => None,
+            None => self
+                .provider(&self.default_provider)
+                .or_else(|| self.providers.first()),
+        }
+    }
+
+    pub fn acp_agent(&self, id: &str) -> Option<&AcpAgentConfig> {
+        self.acp_agents.iter().find(|a| a.id == id)
+    }
+
+    /// What the picker shows for `backend`: the model, and who serves it.
+    pub fn label(&self, backend: Option<&Backend>) -> String {
+        match backend {
+            Some(Backend::Acp(id)) => self
+                .acp_agent(id)
+                .map_or_else(|| format!("{id} (not set up)"), |a| a.name.clone()),
+            other => self.provider_for(other).map_or_else(
+                || {
+                    if self.loaded {
+                        "No model linked".to_string()
+                    } else {
+                        "Loading models".to_string()
+                    }
+                },
+                |p| p.model.clone(),
+            ),
+        }
+    }
+}
+
+/// `host:port` of a provider's URL, for the sentence that names where it was looked for.
+pub fn host_port(base_url: &str) -> String {
+    let rest = base_url.split_once("://").map_or(base_url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .to_string()
+}
+
+/// What to tell the operator when a provider fails: what is wrong and what to do about it,
+/// then the provider's own words.
+pub fn provider_error_words(name: &str, kind: LlmKind, base_url: &str, cause: &str) -> String {
+    let at = host_port(base_url);
+    let lower = cause.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    let action = if has(&[
+        "error sending request",
+        "connection refused",
+        "tcp connect",
+        "dns error",
+        "failed to lookup",
+        "connect error",
+    ]) {
+        if kind == LlmKind::Ollama {
+            format!("Ollama is not running at {at}. Start it or pick another provider.")
+        } else {
+            format!(
+                "{name} can't be reached at {at}. Check its endpoint in Settings > Agents or pick another provider."
+            )
+        }
+    } else if has(&["401", "403", "unauthorized", "forbidden", "invalid api key"]) {
+        format!(
+            "{name} refused the API key. Update it in Settings > Agents or pick another provider."
+        )
+    } else if has(&["404", "not found"]) {
+        format!(
+            "{name} does not know this model or endpoint. Check them in Settings > Agents or pick another model."
+        )
+    } else if has(&["429", "rate limit"]) {
+        format!("{name} is rate limiting requests. Wait a minute, or pick another provider.")
+    } else if has(&["timed out", "timeout"]) {
+        format!("{name} did not answer in time. Try again, or pick another provider.")
+    } else {
+        format!("{name} returned an error.")
+    };
+    let cause: String = cause.trim().chars().take(300).collect();
+    if cause.is_empty() {
+        action
+    } else {
+        format!("{action} Cause: {cause}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_provider_that_is_down_says_where_and_what_to_do() {
+        let words = provider_error_words(
+            "Ollama",
+            LlmKind::Ollama,
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "HTTP request error: error sending request for url (http://127.0.0.1:11434/v1/chat/completions)",
+        );
+        assert!(words.starts_with(
+            "Ollama is not running at 127.0.0.1:11434. Start it or pick another provider."
+        ));
+        assert!(words.contains("Cause: HTTP request error"));
+    }
+
+    #[test]
+    fn other_failures_name_the_fix() {
+        let w = |cause| {
+            provider_error_words(
+                "OpenAI",
+                LlmKind::Openai,
+                "https://api.openai.com/v1",
+                cause,
+            )
+        };
+        assert!(
+            w("provider returned unexpected payload: HTTP 401").contains("refused the API key")
+        );
+        assert!(w("HTTP 404 model not found").contains("does not know this model"));
+        assert!(w("HTTP 429").contains("rate limiting"));
+        assert!(w("error sending request").contains("can't be reached at api.openai.com"));
+    }
+
+    #[test]
+    fn the_host_and_port_come_from_the_url() {
+        assert_eq!(
+            host_port("http://user:pw@127.0.0.1:9/v1/x?y"),
+            "127.0.0.1:9"
+        );
+        assert_eq!(host_port("api.example.com/v1"), "api.example.com");
+    }
+}

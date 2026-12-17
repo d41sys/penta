@@ -1,0 +1,190 @@
+== payloads
+press intruder-tabs:1
+== payload-added
+focus intruder-payload-add:input
+type admin
+press intruder-payload-add-button
+tick 100
+settle
+== rule-added
+press intruder-rule-add
+tick 100
+settle
+== type-open
+press intruder-payload-type
+tick 100
+settle
+== usernames
+press intruder-payload-type:list:1
+tick 100
+settle
+== recursive-grep
+press intruder-payload-type
+tick 100
+press intruder-payload-type:list:2
+tick 100
+settle
+== iterator
+press intruder-payload-type
+tick 100
+press intruder-payload-type:list:4
+tick 100
+settle
+== ecb
+press intruder-payload-type
+tick 100
+press intruder-payload-type:list:5
+tick 100
+settle
+== list-again
+press intruder-payload-type
+tick 100
+press intruder-payload-type:list:0
+tick 100
+settle
+== settings
+press intruder-tabs:2
+== extract
+press intruder-extract-add
+== results-empty
+press intruder-tabs:3
+== mode-open
+press intruder-tabs:0
+press intruder-mode
+tick 100
+settle
+== cluster
+press intruder-mode:list:3
+press intruder-add-marker
+== payloads-cluster
+press intruder-tabs:1
+press intruder-payload-set:1
+== positions-none
+press intruder-tabs:0
+press intruder-clear-marker
+== run
+press intruder-add-marker
+press intruder-mode
+tick 100
+press intruder-mode:list:0
+focus intruder-target:input
+key a cmd
+type http://127.0.0.1:{free1}
+press intruder-start
+tick 1000
+settle
+expect intruder-row-1 w > 0
+== run-select
+press intruder-row-1
+tick 100
+settle
+== filter-panel
+press intruder-results-filter
+tick 100
+settle
+== columns-panel
+key Escape
+tick 100
+press intruder-results-columns
+tick 100
+settle
+== positions-after-run
+key Escape
+tick 100
+press intruder-tabs:0
+tick 100
+settle
+== grep-invalid
+press intruder-tabs:1
+press intruder-payload-type
+tick 100
+press intruder-payload-type:list:2
+tick 100
+settle
+== grep-ready
+focus intruder-grep-initial:input
+type t
+focus intruder-grep-after:input
+type next=
+tick 100
+settle
+== settings-one-at-a-time
+press intruder-tabs:2
+tick 100
+settle
+== cluster-refused
+press intruder-tabs:0
+press intruder-mode
+tick 100
+press intruder-mode:list:3
+press intruder-add-marker
+press intruder-tabs:1
+press intruder-payload-set:0
+tick 100
+settle
+== chain-stopped
+press intruder-tabs:0
+press intruder-mode
+tick 100
+press intruder-mode:list:0
+focus intruder-target:input
+key a cmd
+type http://127.0.0.1:{echo}
+press intruder-start
+tick 1000
+settle
+expect intruder-row-1 w > 0
+== chain-stopped-select
+press intruder-row-1
+tick 100
+settle
+== auto-nothing-to-mark
+press intruder-tabs:0
+focus intruder-template-code:input
+select-all
+type GET /api/invoices/101 HTTP/1.1
+key Enter
+type Host: 127.0.0.1:3000
+key Enter
+key Enter
+press intruder-auto-marker
+tick 100
+settle
+== auto-marked
+focus intruder-template-code:input
+select-all
+type POST /login?next=home HTTP/1.1
+key Enter
+type Cookie: sid=abc
+key Enter
+key Enter
+type user=alice&pass=pw
+press intruder-auto-marker
+tick 100
+settle
+== template-invalid
+focus intruder-template-code:input
+select-all
+type oops
+tick 100
+settle
+== payloads-preview
+press intruder-tabs:1
+press intruder-payload-type
+tick 100
+press intruder-payload-type:list:0
+tick 100
+focus intruder-payload-add:input
+type admin
+press intruder-payload-add-button
+tick 100
+settle
+== redirects-open
+press intruder-tabs:2
+press intruder-redirect
+tick 100
+settle
+== results-after-run
+press intruder-tabs:3
+tick 100
+settle

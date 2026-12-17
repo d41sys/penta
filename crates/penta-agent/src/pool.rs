@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::autonomous::{
-    AgentMessage, HttpLlmBackend, LlmBackend, LlmTurnResponse, TokenUsage, ToolCall, ToolSchema,
-    build_provider_payload, parse_provider_response,
+    AgentMessage, HttpLlmBackend, LlmBackend, LlmTurnResponse, MAX_COMPLETION_TOKENS, TokenUsage,
+    ToolCall, ToolSchema, parse_provider_response, provider_request_body,
 };
-use crate::llm::{LlmError, LlmProviderKind, ModelProfile, build_llm_http_client};
+use crate::llm::{LlmError, LlmProviderKind, ModelProfile, ReasoningEffort, build_llm_http_client};
 
 const COOLDOWN_LADDER_MS: &[i64] = &[60_000, 300_000, 1_800_000];
 const RATE_LIMIT_BACKOFF_MS: &[i64] = &[15_000, 30_000, 60_000];
@@ -743,14 +743,64 @@ pub(crate) async fn stream_http_completion(
     provider_label: &str,
     api_key: Option<&str>,
     max_tokens: u32,
+    effort: Option<ReasoningEffort>,
+    effort_dropped: &std::sync::atomic::AtomicBool,
     messages: &[AgentMessage],
     tools: &[ToolSchema],
     on_chunk: Option<&(dyn Fn(AgentStreamChunk) + Send + Sync)>,
 ) -> Result<LlmTurnResponse, StreamAttemptError> {
-    let body = build_provider_payload(
+    let first = stream_once(
+        client,
+        profile,
+        provider_label,
+        api_key,
+        max_tokens,
+        effort,
+        messages,
+        tools,
+        on_chunk,
+    )
+    .await;
+    // A model without reasoning rejects the field (HTTP 400/422): ask once more without it and
+    // record that it was dropped, so the caller can say so.
+    let rejected = effort.is_some()
+        && matches!(&first, Err(StreamAttemptError { error: LlmError::Http(e), emitted_any: false })
+            if e.status().is_some_and(|s| s == 400 || s == 422));
+    if !rejected {
+        return first;
+    }
+    effort_dropped.store(true, std::sync::atomic::Ordering::Relaxed);
+    stream_once(
+        client,
+        profile,
+        provider_label,
+        api_key,
+        max_tokens,
+        None,
+        messages,
+        tools,
+        on_chunk,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_once(
+    client: &reqwest::Client,
+    profile: &ModelProfile,
+    provider_label: &str,
+    api_key: Option<&str>,
+    max_tokens: u32,
+    effort: Option<ReasoningEffort>,
+    messages: &[AgentMessage],
+    tools: &[ToolSchema],
+    on_chunk: Option<&(dyn Fn(AgentStreamChunk) + Send + Sync)>,
+) -> Result<LlmTurnResponse, StreamAttemptError> {
+    let body = provider_request_body(
         profile.provider,
         &profile.model,
         max_tokens,
+        effort,
         messages,
         tools,
         true,
@@ -882,6 +932,8 @@ pub(crate) async fn stream_http_completion(
 pub struct LlmPool {
     profiles: Vec<LlmPoolEntry>,
     breakers: BreakerRegistry,
+    reasoning_effort: Option<ReasoningEffort>,
+    effort_dropped: Arc<std::sync::atomic::AtomicBool>,
     client: Result<reqwest::Client, String>,
     last_telemetry: Arc<Mutex<Option<PoolTurnTelemetry>>>,
 }
@@ -894,9 +946,25 @@ impl LlmPool {
         Self {
             profiles,
             breakers,
+            reasoning_effort: None,
+            effort_dropped: Arc::default(),
             client,
             last_telemetry: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Asks the models of this pool to think this hard, where their provider takes the setting.
+    #[must_use]
+    /// True once a provider rejected the reasoning-effort field and the request was repeated
+    /// without it.
+    pub fn effort_was_dropped(&self) -> bool {
+        self.effort_dropped
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
+        self
     }
 
     fn configured_client(&self) -> Result<&reqwest::Client, LlmError> {
@@ -1020,7 +1088,7 @@ impl LlmPool {
             last_provider = provider_name.clone();
             last_model = entry.model.clone();
 
-            let backend = HttpLlmBackend::with_client(
+            let mut backend = HttpLlmBackend::with_client(
                 ModelProfile {
                     id: entry.id.clone(),
                     provider: entry.provider,
@@ -1030,6 +1098,7 @@ impl LlmPool {
                 entry.api_key.clone(),
                 client.clone(),
             );
+            backend.reasoning_effort = self.reasoning_effort;
 
             match backend.complete(messages, tools).await {
                 Ok(resp) => {
@@ -1143,7 +1212,9 @@ impl LlmPool {
                 &profile,
                 &provider_name,
                 entry.api_key.as_deref(),
-                2048,
+                MAX_COMPLETION_TOKENS,
+                self.reasoning_effort,
+                &self.effort_dropped,
                 messages,
                 tools,
                 on_chunk.as_deref(),

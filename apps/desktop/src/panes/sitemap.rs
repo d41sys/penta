@@ -1,93 +1,50 @@
-//! Site Map pane: origin → path target tree built from recorded traffic, with scope include/exclude
-//! rules, out-of-scope recording toggle, and an exchange inspector that opens requests in Repeater
-//! or filters them in HTTP History.
-//!
-//! Collapsible site hierarchy, live scope rules, and quick jumps into History and Repeater.
+//! Target › Site map: the origin → path tree built from recorded traffic, the requests of the
+//! chosen branch, and the chosen request and its response. A row menu adds a branch to scope or
+//! takes it out (through Target › Scope's save path), copies its URLs, expands it, and deletes a
+//! host's recorded requests. Each host shows its issue count, which opens Issues on that host.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use penta_core::store::DeletedTraffic;
 use penta_core::{
-    Actor, EventKind, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceEvent, WorkspaceStore,
+    EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceEvent,
 };
-use penta_policy::{ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
-use serde::{Deserialize, Serialize};
-use weft::kit::{Checkbox, ContextMenu, ContextMenuModel, MenuOption, Tone};
+use penta_policy::{ScopeProtocol, ScopeRuleKind, ScopeRuleSpec};
+use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
-    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, Theme, col, el, icon, list, row,
+    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, TextAlign, Theme, col, el, icon, list,
+    row,
 };
 
 use crate::App;
 use crate::host::Host;
-use crate::panes::{Pane, history, repeater};
+use crate::panes::editor::pair::{self, Half, Pair, Which};
+use crate::panes::history::HistoryDetail;
+use crate::panes::message::{self, MenuKind, Message};
+use crate::panes::refresh::{Due, Refresh};
+use crate::panes::{Pane, history, issues, repeater, scope};
 use crate::theme;
-use crate::ui::{self, Item, Kind, Size, Tokens, grid, space};
+use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
 
 /// Newest exchanges the site map reads; matches `target_cmds.rs`.
 const SITE_MAP_ROW_LIMIT: usize = 10_000;
-const DESKTOP_SCOPE_KV: &str = "desktop_scope";
-const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
+/// Newest passive alerts counted against the rows.
+const ALERT_LIMIT: usize = 10_000;
 
 const SEARCH_LONG: &str = "Filter by URL, method or status";
 const SEARCH_SHORT: &str = "Filter site map";
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredScope {
-    allow: Vec<String>,
-    deny: Vec<String>,
-    allow_loopback_lab: bool,
-    #[serde(default)]
-    rules: Vec<ScopeRule>,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct CapturePrefs {
-    record_out_of_scope: Option<bool>,
-}
-
-fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(), String> {
-    let saved = StoredScope {
-        allow: scope.allow_hosts().to_vec(),
-        deny: scope.deny_hosts().to_vec(),
-        allow_loopback_lab: scope.allow_loopback_lab(),
-        rules: scope.rules().to_vec(),
-    };
-    let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
-    store
-        .set_kv(DESKTOP_SCOPE_KV, &raw, now_ms())
-        .map_err(|e| e.to_string())
-}
-
-fn records_out_of_scope(store: &WorkspaceStore) -> bool {
-    store
-        .get_kv(DESKTOP_CAPTURE_KV)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<CapturePrefs>(&raw).ok())
-        .and_then(|prefs| prefs.record_out_of_scope)
-        == Some(true)
-}
-
-fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
-    if records_out_of_scope(store) {
-        ScopePolicy::new(
-            Vec::new(),
-            scope.deny_hosts().to_vec(),
-            scope.allow_loopback_lab(),
-        )
-        .with_passive_only_lock(scope.passive_only_lock())
-        .for_operator()
-    } else {
-        scope.for_operator()
-    }
-}
+const TOOLBAR: &str = "sitemap-toolbar";
+const SOURCE: &str = "Site map";
+const FILTER_PANEL_W: f32 = 300.0;
+/// The tree's request count column.
+const COUNT_W: f32 = 40.0;
+/// The tree's starting width beside the requests, and height above them when narrow.
+const TREE_W: f32 = 320.0;
+const TREE_H: f32 = 200.0;
+/// The tree's title strip, which the delete panel hangs from.
+const TREE_STRIP: &str = "sitemap-tree-strip";
 
 fn record_scheme(record: &TrafficRecord) -> &'static str {
     match record.scheme {
@@ -95,6 +52,16 @@ fn record_scheme(record: &TrafficRecord) -> &'static str {
         TrafficScheme::Http => "http",
         TrafficScheme::Unknown if record.host.ends_with(":443") => "https",
         TrafficScheme::Unknown => "http",
+    }
+}
+
+/// The stored schemes (`""` for none) of the requests [`record_scheme`] files under
+/// `scheme://host_port`.
+fn origin_schemes(scheme: &'static str, host_port: &str) -> Vec<&'static str> {
+    if (scheme == "https") == host_port.ends_with(":443") {
+        vec![scheme, ""]
+    } else {
+        vec![scheme]
     }
 }
 
@@ -132,15 +99,125 @@ pub struct SiteMapRow {
     pub status_code: u16,
     pub tool: TrafficTool,
     pub in_scope: bool,
+    /// Findings and passive alerts (not yet promoted) raised on this exchange.
     pub findings: u32,
+    pub mime: Mime,
 }
 
-/// What `Host::sitemap_load` returns.
-#[derive(Debug, Clone)]
-pub struct SiteMapSnapshot {
-    pub rows: Vec<SiteMapRow>,
-    pub rules: Vec<ScopeRuleSpec>,
-    pub record_out_of_scope: bool,
+/// The response's kind, by its `Content-Type`, as the Filter popover groups it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mime {
+    Html,
+    Script,
+    Json,
+    Css,
+    Image,
+    Other,
+}
+
+impl Mime {
+    pub const ALL: [Mime; 6] = [
+        Mime::Html,
+        Mime::Script,
+        Mime::Json,
+        Mime::Css,
+        Mime::Image,
+        Mime::Other,
+    ];
+
+    pub fn of(content_type: &str) -> Mime {
+        let ct = content_type.to_ascii_lowercase();
+        if ct.contains("html") {
+            Mime::Html
+        } else if ct.contains("javascript") || ct.contains("ecmascript") {
+            Mime::Script
+        } else if ct.contains("json") {
+            Mime::Json
+        } else if ct.contains("css") {
+            Mime::Css
+        } else if ct.starts_with("image/") {
+            Mime::Image
+        } else {
+            Mime::Other
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Mime::Html => "HTML",
+            Mime::Script => "Script",
+            Mime::Json => "JSON",
+            Mime::Css => "CSS",
+            Mime::Image => "Images",
+            Mime::Other => "Other",
+        }
+    }
+}
+
+/// A response status grouped as the Filter popover offers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusClass {
+    Success,
+    Redirect,
+    ClientError,
+    ServerError,
+    NoResponse,
+}
+
+impl StatusClass {
+    pub const ALL: [StatusClass; 5] = [
+        StatusClass::Success,
+        StatusClass::Redirect,
+        StatusClass::ClientError,
+        StatusClass::ServerError,
+        StatusClass::NoResponse,
+    ];
+
+    pub fn of(code: u16) -> StatusClass {
+        match code {
+            0 => StatusClass::NoResponse,
+            300..=399 => StatusClass::Redirect,
+            400..=499 => StatusClass::ClientError,
+            500.. => StatusClass::ServerError,
+            _ => StatusClass::Success,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            StatusClass::Success => "2xx",
+            StatusClass::Redirect => "3xx",
+            StatusClass::ClientError => "4xx",
+            StatusClass::ServerError => "5xx",
+            StatusClass::NoResponse => "none",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            StatusClass::Success => "2xx success",
+            StatusClass::Redirect => "3xx redirection",
+            StatusClass::ClientError => "4xx client error",
+            StatusClass::ServerError => "5xx server error",
+            StatusClass::NoResponse => "No response",
+        }
+    }
+}
+
+/// What the tree shows of the recorded rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MapFilter {
+    pub text: String,
+    pub in_scope_only: bool,
+    pub hidden_status: Vec<StatusClass>,
+    pub hidden_mime: Vec<Mime>,
+}
+
+impl MapFilter {
+    /// How many of the popover's filters are on (the search box is not one).
+    fn active(&self) -> usize {
+        usize::from(self.in_scope_only) + self.hidden_status.len() + self.hidden_mime.len()
+    }
 }
 
 /// One node in the origin → path tree (`siteMap.ts::SiteMapNode`).
@@ -176,36 +253,51 @@ struct VisibleNode {
     depth: usize,
     has_children: bool,
     request_count: usize,
-    latest_status: u16,
     findings: u32,
     in_scope: bool,
 }
 
 // ---- Host calls --------------------------------------------------------------------------
 
+/// What `Host::sitemap_load` returns.
+#[derive(Debug, Clone)]
+pub struct SiteMapData {
+    pub rows: Vec<SiteMapRow>,
+    /// Raised issues per host name, the set Issues › Found shows for that host
+    /// (`issues::count_by_host`): a finding with no request behind it counts when its asset
+    /// names the host.
+    pub host_issues: HashMap<String, usize>,
+}
+
 impl Host {
-    /// Load recorded site map rows, compiled scope rules, and out-of-scope recording preference.
+    /// Load recorded site map rows (each with whether the scope holds it and the issues raised
+    /// on it) and the issue count of each host.
     pub fn sitemap_load(
         &self,
-    ) -> impl Future<Output = Result<SiteMapSnapshot, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<SiteMapData, String>> + Send + 'static {
         let store = self.store.clone();
         let scope = Arc::clone(&self.scope);
         async move {
-            let (operator_scope, rules) = {
-                let guard = scope.lock().await;
-                let rules = guard.rules().iter().map(|r| r.spec().clone()).collect();
-                (guard.for_operator(), rules)
-            };
+            let operator_scope = scope.lock().await.for_operator();
             tokio::task::spawn_blocking(move || {
                 let traffic = store
                     .list_traffic(SITE_MAP_ROW_LIMIT)
                     .map_err(|e| e.to_string())?;
+                let found = store.list_findings().map_err(|e| e.to_string())?;
+                let alerts = store
+                    .list_passive_alerts(ALERT_LIMIT)
+                    .map_err(|e| e.to_string())?;
                 let mut findings: HashMap<i64, u32> = HashMap::new();
-                for finding in store.list_findings().map_err(|e| e.to_string())? {
-                    if let Some(id) = finding.traffic_id {
+                for id in found.iter().filter_map(|f| f.traffic_id) {
+                    *findings.entry(id).or_default() += 1;
+                }
+                // A promoted alert is counted once, as its finding.
+                for alert in &alerts {
+                    if let (Some(id), None) = (alert.traffic_id, &alert.promoted_finding_id) {
                         *findings.entry(id).or_default() += 1;
                     }
                 }
+                let host_issues = issues::count_by_host(&issues::raised_of(found, alerts));
                 let rows = traffic
                     .into_iter()
                     .map(|record| SiteMapRow {
@@ -219,58 +311,16 @@ impl Host {
                         path: record.path,
                         status_code: record.status_code,
                         tool: record.tool,
+                        mime: HeaderList::from_json(&record.response_headers_json)
+                            .ok()
+                            .and_then(|h| h.get_joined("content-type"))
+                            .map_or(Mime::Other, |ct| Mime::of(&ct)),
                     })
                     .collect();
-                let record_out_of_scope = records_out_of_scope(&store);
-                Ok(SiteMapSnapshot {
-                    rows,
-                    rules,
-                    record_out_of_scope,
-                })
+                Ok(SiteMapData { rows, host_issues })
             })
             .await
             .map_err(|e| e.to_string())?
-        }
-    }
-
-    /// Replace the ordered include/exclude scope rules, apply to the running proxy, persist to
-    /// `desktop_scope`, and notify the workspace bus (as `target_cmds::set_scope_rules`).
-    pub fn sitemap_set_scope_rules(
-        &self,
-        rules: Vec<ScopeRuleSpec>,
-    ) -> impl Future<Output = Result<Vec<ScopeRuleSpec>, String>> + Send + 'static {
-        let store = self.store.clone();
-        let bus = self.bus.clone();
-        let scope = Arc::clone(&self.scope);
-        let proxy = Arc::clone(&self.proxy);
-        async move {
-            let compiled = rules
-                .into_iter()
-                .enumerate()
-                .map(|(i, spec)| {
-                    ScopeRule::try_from(spec).map_err(|e| format!("Rule {}: {e}", i + 1))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let saved = {
-                let mut guard = scope.lock().await;
-                let candidate = guard.clone().with_rules(compiled);
-                save_desktop_scope(&store, &candidate)?;
-                *guard = candidate;
-                if let Some(running) = proxy.lock().await.as_ref() {
-                    running.update_scope(proxy_scope(&store, &guard));
-                }
-                guard
-                    .rules()
-                    .iter()
-                    .map(|rule| rule.spec().clone())
-                    .collect()
-            };
-            bus.publish(
-                Actor::Operator,
-                EventKind::AssetUpdated,
-                "Updated workspace scope rules",
-            );
-            Ok(saved)
         }
     }
 }
@@ -360,31 +410,141 @@ fn absorb(node: &mut SiteMapNode, row: &SiteMapRow) {
     }
 }
 
+/// The order of a node's children: by label, ignoring case, then by case.
+fn label_order(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_ascii_lowercase()
+        .cmp(&b.to_ascii_lowercase())
+        .then_with(|| a.cmp(b))
+}
+
 fn sort_tree(nodes: &mut [SiteMapNode]) {
-    nodes.sort_by(|a, b| {
-        a.label
-            .to_ascii_lowercase()
-            .cmp(&b.label.to_ascii_lowercase())
-            .then_with(|| a.label.cmp(&b.label))
-    });
+    nodes.sort_by(|a, b| label_order(&a.label, &b.label));
     for node in nodes {
         node.own_ids.sort_by(|a, b| b.cmp(a));
         sort_tree(&mut node.children);
     }
 }
 
-/// Build the origin → path tree from recorded exchanges, filtering before counting.
-pub fn build_site_map(
+/// Whether the filter shows `row`; `needle` is its text, trimmed and lower case.
+fn keeps(row: &SiteMapRow, filter: &MapFilter, needle: &str) -> bool {
+    !((filter.in_scope_only && !row.in_scope)
+        || filter
+            .hidden_status
+            .contains(&StatusClass::of(row.status_code))
+        || filter.hidden_mime.contains(&row.mime)
+        || !row_matches(row, needle))
+}
+
+/// Puts `row` in the tree as `build_site_map` would have, every node staying in its place in
+/// the order: the work of one new exchange, not of all of them.
+fn insert_row(origins: &mut Vec<SiteMapNode>, row: &SiteMapRow) {
+    fn child<'a>(
+        nodes: &'a mut Vec<SiteMapNode>,
+        make: impl FnOnce() -> SiteMapNode,
+        label: &str,
+    ) -> &'a mut SiteMapNode {
+        let at = match nodes.binary_search_by(|n| label_order(&n.label, label)) {
+            Ok(at) => at,
+            Err(at) => {
+                nodes.insert(at, make());
+                at
+            }
+        };
+        &mut nodes[at]
+    }
+    let at = match origins
+        .iter()
+        .position(|o| o.scheme == row.scheme && o.host_port == row.host)
+    {
+        Some(at) => at,
+        None => {
+            let label = origin_label(row.scheme, &row.host);
+            // After the origins of the same label, as a stable sort leaves them.
+            let at = origins.partition_point(|o| label_order(&o.label, &label).is_le());
+            origins.insert(at, new_node(row.scheme, &row.host, "/".to_string(), label));
+            at
+        }
+    };
+    let mut current = &mut origins[at];
+    absorb(current, row);
+    let mut path = String::new();
+    for seg in path_segments(&row.path) {
+        path.push('/');
+        path.push_str(seg);
+        current = child(
+            &mut current.children,
+            || new_node(row.scheme, &row.host, path.clone(), seg.to_string()),
+            seg,
+        );
+        absorb(current, row);
+    }
+    let at = current.own_ids.partition_point(|&id| id > row.id);
+    current.own_ids.insert(at, row.id);
+}
+
+/// Works the counts of the nodes on `row`'s path out again from the rows they hold, after
+/// the row changed (its status came, a finding was raised on it).
+fn refresh_path(
+    origins: &mut [SiteMapNode],
+    row: &SiteMapRow,
     rows: &[SiteMapRow],
-    filter_text: &str,
-    hide_out_of_scope: bool,
-) -> Vec<SiteMapNode> {
-    let needle = filter_text.trim().to_ascii_lowercase();
+    by_id: &HashMap<i64, usize>,
+) {
+    fn refresh(
+        node: &mut SiteMapNode,
+        segs: &[&str],
+        rows: &[SiteMapRow],
+        by_id: &HashMap<i64, usize>,
+    ) {
+        if let Some((seg, rest)) = segs.split_first()
+            && let Some(c) = node.children.iter_mut().find(|c| c.label == *seg)
+        {
+            refresh(c, rest, rows, by_id);
+        }
+        node.request_count = node.own_ids.len();
+        node.findings = 0;
+        node.in_scope = false;
+        node.latest_ts = i64::MIN;
+        node.latest_status = 0;
+        for r in node
+            .own_ids
+            .iter()
+            .filter_map(|id| by_id.get(id).and_then(|&i| rows.get(i)))
+        {
+            node.findings += r.findings;
+            node.in_scope |= r.in_scope;
+            if r.timestamp_ms > node.latest_ts {
+                node.latest_ts = r.timestamp_ms;
+                node.latest_status = r.status_code;
+            }
+        }
+        for c in &node.children {
+            node.request_count += c.request_count;
+            node.findings += c.findings;
+            node.in_scope |= c.in_scope;
+            if c.latest_ts > node.latest_ts {
+                node.latest_ts = c.latest_ts;
+                node.latest_status = c.latest_status;
+            }
+        }
+    }
+    if let Some(origin) = origins
+        .iter_mut()
+        .find(|o| o.scheme == row.scheme && o.host_port == row.host)
+    {
+        let segs = path_segments(&row.path);
+        refresh(origin, &segs, rows, by_id);
+    }
+}
+
+/// Build the origin → path tree from recorded exchanges, filtering before counting.
+pub fn build_site_map(rows: &[SiteMapRow], filter: &MapFilter) -> Vec<SiteMapNode> {
+    let needle = filter.text.trim().to_ascii_lowercase();
     let mut origins: Vec<SiteMapNode> = Vec::new();
     let mut origin_idx: HashMap<String, usize> = HashMap::new();
 
     for row in rows {
-        if (hide_out_of_scope && !row.in_scope) || !row_matches(row, &needle) {
+        if !keeps(row, filter, &needle) {
             continue;
         }
         let origin_key = format!("{}://{}", row.scheme, row.host);
@@ -443,6 +603,26 @@ fn find_node<'a>(nodes: &'a [SiteMapNode], key: &str) -> Option<&'a SiteMapNode>
     None
 }
 
+/// The distinct URLs of the rows in `ids`, in that order (Copy URLs).
+fn urls_of(rows: &[SiteMapRow], by_id: &HashMap<i64, usize>, ids: &[i64]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    ids.iter()
+        .filter_map(|id| by_id.get(id).and_then(|&i| rows.get(i)))
+        .map(|r| node_url(r.scheme, &r.host, &r.path))
+        .filter(|u| seen.insert(u.clone()))
+        .collect()
+}
+
+/// The keys of `node` and every folder under it (Expand branch).
+fn branch_keys(node: &SiteMapNode, out: &mut Vec<String>) {
+    if !node.children.is_empty() {
+        out.push(node.key.clone());
+    }
+    for child in &node.children {
+        branch_keys(child, out);
+    }
+}
+
 /// Every request id in `node`'s subtree, newest first.
 pub fn subtree_ids(node: &SiteMapNode) -> Vec<i64> {
     fn walk(n: &SiteMapNode, out: &mut Vec<i64>) {
@@ -457,39 +637,50 @@ pub fn subtree_ids(node: &SiteMapNode) -> Vec<i64> {
     ids
 }
 
+/// The rows the tree shows: children of expanded nodes (all of them while `filtering`). With
+/// `hide_empty`, a folder with no requests of its own and one child folds into that child
+/// ("api/v1").
 fn flatten_visible(
     nodes: &[SiteMapNode],
     expanded: &HashSet<String>,
     filtering: bool,
+    hide_empty: bool,
 ) -> Vec<VisibleNode> {
     fn walk(
         nodes: &[SiteMapNode],
         depth: usize,
         expanded: &HashSet<String>,
-        filtering: bool,
+        flags: (bool, bool),
         out: &mut Vec<VisibleNode>,
     ) {
-        for node in nodes {
+        let (filtering, hide_empty) = flags;
+        for first in nodes {
+            let mut node = first;
+            let mut label = node.label.clone();
+            while hide_empty && depth > 0 && node.own_ids.is_empty() && node.children.len() == 1 {
+                node = &node.children[0];
+                label.push('/');
+                label.push_str(&node.label);
+            }
             out.push(VisibleNode {
                 key: node.key.clone(),
-                label: node.label.clone(),
+                label,
                 scheme: node.scheme,
                 host_port: node.host_port.clone(),
                 path: node.path.clone(),
                 depth,
                 has_children: !node.children.is_empty(),
                 request_count: node.request_count,
-                latest_status: node.latest_status,
                 findings: node.findings,
                 in_scope: node.in_scope,
             });
             if filtering || expanded.contains(&node.key) {
-                walk(&node.children, depth + 1, expanded, filtering, out);
+                walk(&node.children, depth + 1, expanded, flags, out);
             }
         }
     }
     let mut out = Vec::new();
-    walk(nodes, 0, expanded, filtering, &mut out);
+    walk(nodes, 0, expanded, (filtering, hide_empty), &mut out);
     out
 }
 
@@ -583,33 +774,72 @@ pub fn history_query_for_node(host_port: &str, path: &str) -> String {
 
 // ---- Pane state --------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RuleSelect {
-    Kind(usize),
-    Protocol(usize),
+/// The popover panel open, at most one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Panel {
+    Filter,
+    /// Delete the recorded requests of this origin node (its key).
+    Delete(String),
+}
+
+/// What the message menu was opened on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuTarget {
+    Node(String),
+    Request(i64),
+}
+
+/// The chosen exchange's request and response, as read.
+enum Exchange {
+    Loading(i64),
+    Failed(i64, String),
+    Read(Box<HistoryDetail>),
+}
+
+impl Exchange {
+    fn id(&self) -> i64 {
+        match self {
+            Exchange::Loading(id) | Exchange::Failed(id, _) => *id,
+            Exchange::Read(d) => d.detail.record.id,
+        }
+    }
 }
 
 pub struct State {
     rows: Vec<SiteMapRow>,
     rows_by_id: HashMap<i64, usize>,
+    /// Issues per host name, as Issues › Found counts them.
+    host_issues: HashMap<String, usize>,
     tree: Vec<SiteMapNode>,
     visible: Rc<[VisibleNode]>,
     expanded: HashSet<String>,
     selected_key: Option<String>,
     selected_exchange: Option<i64>,
-    filter_text: String,
-    hide_out_of_scope: bool,
-    record_out_of_scope: bool,
-    rules: Vec<ScopeRuleSpec>,
-    rules_draft: Vec<ScopeRuleSpec>,
-    show_rules: bool,
-    open_rule_select: Option<RuleSelect>,
-    saving_rules: bool,
+    filter: MapFilter,
+    hide_empty: bool,
+    panel: Option<Panel>,
+    deleting: bool,
     loaded: bool,
     loading: bool,
+    load_error: Option<String>,
     pending_reload: bool,
+    pub(crate) refresh: Refresh,
+    exchange: Option<Exchange>,
+    /// Moves whenever `exchange` is replaced, for the pair's memoised lines.
+    exchange_rev: u64,
+    /// The shared message pair under the requests, shown while a request is chosen.
+    pub pair: pair::State,
+    request_menu: ContextMenuModel,
+    response_menu: ContextMenuModel,
+    /// The tree's share of the body (beside the rest, over it when the pane is narrow), and
+    /// the share of the rest the requests take.
+    tree_split: ui::SplitState,
+    requests_ratio: ui::SplitState,
     menu: ContextMenuModel,
-    menu_node_key: Option<String>,
+    menu_target: Option<MenuTarget>,
+    /// How many times the tree was built whole.
+    #[cfg(test)]
+    builds: u32,
 }
 
 impl Default for State {
@@ -617,37 +847,112 @@ impl Default for State {
         Self {
             rows: Vec::new(),
             rows_by_id: HashMap::new(),
+            host_issues: HashMap::new(),
             tree: Vec::new(),
             visible: Rc::from([]),
             expanded: HashSet::new(),
             selected_key: None,
             selected_exchange: None,
-            filter_text: String::new(),
-            hide_out_of_scope: false,
-            record_out_of_scope: false,
-            rules: Vec::new(),
-            rules_draft: Vec::new(),
-            show_rules: false,
-            open_rule_select: None,
-            saving_rules: false,
+            filter: MapFilter::default(),
+            hide_empty: false,
+            panel: None,
+            deleting: false,
             loaded: false,
             loading: false,
+            load_error: None,
             pending_reload: false,
+            refresh: Refresh::default(),
+            exchange: None,
+            exchange_rev: 0,
+            pair: pair::State::default(),
+            request_menu: ContextMenuModel::new(),
+            response_menu: ContextMenuModel::new(),
+            tree_split: ui::SplitState::default(),
+            requests_ratio: ui::SplitState::new(0.45),
             menu: ContextMenuModel::new(),
-            menu_node_key: None,
+            menu_target: None,
+            #[cfg(test)]
+            builds: 0,
         }
     }
 }
 
 impl State {
+    /// Takes the rows a read returned. When the rows held are all still there and only the
+    /// new ones and the answers to old ones differ (a status that came), the tree is brought
+    /// up to date for those rows alone; any other change builds it again.
+    fn apply_rows(&mut self, rows: Vec<SiteMapRow>) {
+        let needle = self.filter.text.trim().to_ascii_lowercase();
+        let mut known = 0;
+        let mut changed = Vec::new();
+        let mut fresh = Vec::new();
+        let mut same_shape = !self.rows.is_empty();
+        for (at, r) in rows.iter().enumerate() {
+            let Some(&i) = self.rows_by_id.get(&r.id) else {
+                fresh.push(at);
+                continue;
+            };
+            known += 1;
+            let old = &self.rows[i];
+            if old == r {
+                continue;
+            }
+            same_shape &= old.method == r.method
+                && old.scheme == r.scheme
+                && old.host == r.host
+                && old.path == r.path
+                && keeps(old, &self.filter, &needle) == keeps(r, &self.filter, &needle);
+            changed.push((i, at));
+        }
+        if !same_shape || known != self.rows.len() {
+            self.rows_by_id = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+            self.rows = rows;
+            self.rebuild_tree();
+            return;
+        }
+        let mut rows: Vec<Option<SiteMapRow>> = rows.into_iter().map(Some).collect();
+        let mut touched = Vec::new();
+        for (i, at) in changed {
+            if let Some(r) = rows[at].take() {
+                self.rows[i] = r;
+                touched.push(i);
+            }
+        }
+        for at in fresh {
+            if let Some(r) = rows[at].take() {
+                self.rows_by_id.insert(r.id, self.rows.len());
+                if keeps(&r, &self.filter, &needle) {
+                    insert_row(&mut self.tree, &r);
+                }
+                self.rows.push(r);
+            }
+        }
+        for i in touched {
+            let r = &self.rows[i];
+            if keeps(r, &self.filter, &needle) {
+                refresh_path(&mut self.tree, r, &self.rows, &self.rows_by_id);
+            }
+        }
+        self.rebuild_visible();
+    }
+
     fn rebuild_tree(&mut self) {
-        self.tree = build_site_map(&self.rows, &self.filter_text, self.hide_out_of_scope);
+        #[cfg(test)]
+        {
+            self.builds += 1;
+        }
+        self.tree = build_site_map(&self.rows, &self.filter);
         self.rebuild_visible();
     }
 
     fn rebuild_visible(&mut self) {
-        let filtering = !self.filter_text.trim().is_empty();
-        self.visible = Rc::from(flatten_visible(&self.tree, &self.expanded, filtering));
+        let filtering = !self.filter.text.trim().is_empty();
+        self.visible = Rc::from(flatten_visible(
+            &self.tree,
+            &self.expanded,
+            filtering,
+            self.hide_empty,
+        ));
         if let Some(sel) = &self.selected_key
             && !self.visible.iter().any(|v| &v.key == sel)
         {
@@ -671,29 +976,63 @@ impl State {
             .cloned()
             .collect()
     }
+
+    /// The request the operator picked in the chosen branch; the pair shows it. None until a
+    /// row is chosen.
+    fn chosen_exchange(&self) -> Option<i64> {
+        let id = self.selected_exchange?;
+        subtree_ids(self.selected_node()?)
+            .contains(&id)
+            .then_some(id)
+    }
 }
 
 // ---- Lifecycle & actions -----------------------------------------------------------------
 
 pub fn opened(app: &mut App, _act: &mut Act) {
     if !app.sitemap.loaded && !app.sitemap.loading {
+        pair::load_wrap(app, |s| &mut s.sitemap.pair);
         reload(app);
+    } else if app.sitemap.refresh.opened() {
+        read_again(app);
     }
+    scope::ensure_loaded(app);
 }
 
 pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
-    if !app.sitemap.loaded {
-        return;
-    }
     if matches!(
         ev.kind,
         EventKind::TrafficExchangeCaptured | EventKind::AssetUpdated
     ) {
-        if app.sitemap.loading {
-            app.sitemap.pending_reload = true;
-        } else {
-            reload(app);
-        }
+        on_lag(app);
+    }
+}
+
+/// What an event that outdates the map does: read it again at once, a little later, or when
+/// it is next on screen (`panes::refresh`).
+pub fn on_lag(app: &mut App) {
+    if !app.sitemap.loaded {
+        return;
+    }
+    match app
+        .sitemap
+        .refresh
+        .outdated(app.pane_visible(Pane::SiteMap))
+    {
+        Due::Now => read_again(app),
+        Due::Later(wait) => app.spawn(
+            async move { tokio::time::sleep(wait).await },
+            |app, _, ()| read_again(app),
+        ),
+        Due::Never => {}
+    }
+}
+
+fn read_again(app: &mut App) {
+    if app.sitemap.loading {
+        app.sitemap.pending_reload = true;
+    } else {
+        reload(app);
     }
 }
 
@@ -701,47 +1040,23 @@ fn reload(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.sitemap.loading = true;
     app.sitemap.pending_reload = false;
+    app.sitemap.refresh.started();
     app.spawn(host.sitemap_load(), |app, _, result| {
         app.sitemap.loading = false;
         app.sitemap.loaded = true;
         match result {
-            Ok(snap) => {
+            Ok(SiteMapData { rows, host_issues }) => {
                 let s = &mut app.sitemap;
-                s.rows_by_id = snap
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| (r.id, i))
-                    .collect();
-                s.rows = snap.rows;
-                s.rules = snap.rules.clone();
-                if !s.show_rules {
-                    s.rules_draft = snap.rules;
-                }
-                s.record_out_of_scope = snap.record_out_of_scope;
-                s.rebuild_tree();
+                s.load_error = None;
+                s.host_issues = host_issues;
+                s.apply_rows(rows);
+                load_chosen(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Site map failed to load: {e}")),
+            Err(e) => app.sitemap.load_error = Some(e),
         }
         if app.sitemap.pending_reload {
-            reload(app);
-        }
-    });
-}
-
-fn persist_rules(app: &mut App, next: Vec<ScopeRuleSpec>, notice: String) {
-    let Some(host) = app.host.clone() else { return };
-    app.sitemap.saving_rules = true;
-    app.spawn(host.sitemap_set_scope_rules(next), move |app, _, result| {
-        app.sitemap.saving_rules = false;
-        match result {
-            Ok(saved) => {
-                app.sitemap.rules = saved.clone();
-                app.sitemap.rules_draft = saved;
-                app.toast(Tone::Success, notice);
-                reload(app);
-            }
-            Err(e) => app.toast(Tone::Danger, format!("Scope was not saved: {e}")),
+            app.sitemap.pending_reload = false;
+            on_lag(app);
         }
     });
 }
@@ -760,42 +1075,138 @@ fn change_node_scope(
     } else {
         node_url(scheme, host_port, "/")
     };
-    let next = apply_node_rule(&app.sitemap.rules, rule);
     let notice = match kind {
         ScopeRuleKind::Include => format!("{target} added to scope"),
         ScopeRuleKind::Exclude => format!("{target} removed from scope"),
     };
-    persist_rules(app, next, notice);
+    scope::edit_rules(app, move |rules| apply_node_rule(&rules, rule), notice);
 }
 
-fn toggle_record_out_of_scope(app: &mut App) {
-    let Some(host) = app.host.clone() else { return };
-    let next = !app.sitemap.record_out_of_scope;
-    app.sitemap.record_out_of_scope = next;
-    app.spawn(
-        host.set_record_out_of_scope(next),
-        move |app, _, result| match result {
-            Ok(()) => app.toast(
-                Tone::Neutral,
-                if next {
-                    "Recording out-of-scope traffic."
-                } else {
-                    "Out-of-scope traffic will pass through unrecorded."
-                },
-            ),
-            Err(e) => {
-                app.sitemap.record_out_of_scope = !next;
-                app.toast(Tone::Danger, format!("Capture setting not saved: {e}"));
-            }
-        },
+/// Copy the distinct URLs recorded under the node keyed `key`, one per line.
+fn copy_urls(app: &mut App, act: &mut Act, key: &str) {
+    let s = &app.sitemap;
+    let Some(node) = find_node(&s.tree, key) else {
+        return;
+    };
+    let urls = urls_of(&s.rows, &s.rows_by_id, &subtree_ids(node));
+    let n = urls.len();
+    act.copy(urls.join("\n"));
+    app.toast(
+        Tone::Neutral,
+        format!("Copied {}.", ui::count_label(n, "URL", "URLs")),
     );
+}
+
+/// Expand the node keyed `key` and every folder under it.
+fn expand_branch(app: &mut App, key: &str) {
+    let s = &mut app.sitemap;
+    let Some(node) = find_node(&s.tree, key) else {
+        return;
+    };
+    let mut keys = Vec::new();
+    branch_keys(node, &mut keys);
+    s.expanded.extend(keys);
+    s.rebuild_visible();
+}
+
+/// What Delete host (or folder) removes.
+#[derive(Debug, PartialEq, Eq)]
+enum DeletePlan {
+    /// Every request the tree files under this origin (scheme and `host:port`), including
+    /// those older than the rows the site map loaded.
+    Origin {
+        host_port: String,
+        schemes: Vec<&'static str>,
+    },
+    /// Exactly these requests: what the tree shows under a folder, or under a filtered host.
+    Requests(Vec<i64>),
+}
+
+/// What Delete host (or folder) removes for the node keyed `key` under `filter`, and its name.
+fn delete_plan(
+    tree: &[SiteMapNode],
+    filter: &MapFilter,
+    key: &str,
+) -> Option<(DeletePlan, String)> {
+    let node = find_node(tree, key)?;
+    let plan = if deletes_whole_host(node, filter) {
+        DeletePlan::Origin {
+            host_port: node.host_port.clone(),
+            schemes: origin_schemes(node.scheme, &node.host_port),
+        }
+    } else {
+        DeletePlan::Requests(subtree_ids(node))
+    };
+    Some((plan, node.label.clone()))
+}
+
+/// Whether deleting `node` under `filter` takes every request of its host: a host node with
+/// nothing filtered out.
+fn deletes_whole_host(node: &SiteMapNode, filter: &MapFilter) -> bool {
+    node.path == "/" && filter.text.trim().is_empty() && filter.active() == 0
+}
+
+/// Carry out `plan` with History's delete: evidence stays, bodies nothing references go.
+async fn run_delete(host: Arc<Host>, plan: DeletePlan) -> Result<DeletedTraffic, String> {
+    match plan {
+        DeletePlan::Origin { host_port, schemes } => {
+            let (store, blobs) = (host.store.clone(), host.blobs.clone());
+            tokio::task::spawn_blocking(move || {
+                store
+                    .purge_traffic_by_origin(&host_port, &schemes, &blobs)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        DeletePlan::Requests(ids) => host.delete_traffic(ids).await,
+    }
+}
+
+/// Delete the requests of the node keyed `key` (see [`DeletePlan`]), with the body blobs
+/// nothing else references.
+fn delete_host(app: &mut App, key: &str) {
+    let Some(host) = app.host.clone() else { return };
+    let Some((plan, label)) = delete_plan(&app.sitemap.tree, &app.sitemap.filter, key) else {
+        return;
+    };
+    app.sitemap.deleting = true;
+    app.spawn(run_delete(host, plan), move |app, _, result| {
+        app.sitemap.deleting = false;
+        app.sitemap.panel = None;
+        match result {
+            Ok(gone) => history::actions::report_deletion(
+                app,
+                &gone,
+                "recorded request",
+                "recorded requests",
+            ),
+            Err(e) => app.toast(Tone::Danger, format!("{label} was not deleted: {e}")),
+        }
+        reload(app);
+    });
+}
+
+/// Issues › Found, showing the issues of the node's host.
+fn show_issues(app: &mut App, act: &mut Act, host_port: &str) {
+    let (hostname, _) = split_host_port(host_port);
+    issues::show_host(app, act, hostname);
+}
+
+/// The issues raised on `host_port`'s host name, the count Issues › Found shows for it.
+fn host_issue_count(s: &State, host_port: &str) -> usize {
+    let (hostname, _) = split_host_port(host_port);
+    s.host_issues
+        .get(&hostname.to_ascii_lowercase())
+        .copied()
+        .unwrap_or(0)
 }
 
 fn filter_in_history(app: &mut App, act: &mut Act, host_port: String, path: String) {
     let query = history_query_for_node(&host_port, &path);
     app.open_pane(act, Pane::History);
-    app.history.filter.expression = query;
-    history::reload(app);
+    // As if typed into History's HTTPQL bar: the field shows what filters the rows.
+    history::apply_expression(app, &query);
 }
 
 fn open_in_repeater(app: &mut App, id: i64) {
@@ -819,6 +1230,61 @@ fn toggle_expand(app: &mut App, key: &str) {
 fn select_node(app: &mut App, key: String) {
     app.sitemap.selected_key = Some(key);
     app.sitemap.selected_exchange = None;
+    load_chosen(app);
+}
+
+fn select_exchange(app: &mut App, id: i64) {
+    app.sitemap.selected_exchange = Some(id);
+    load_chosen(app);
+}
+
+/// Hide: the pair goes and no request is chosen.
+fn hide_exchange(app: &mut App, _act: &mut Act) {
+    app.sitemap.selected_exchange = None;
+    load_chosen(app);
+}
+
+/// Read the chosen exchange's request and response, unless they are read or being read.
+fn load_chosen(app: &mut App) {
+    let Some(id) = app.sitemap.chosen_exchange() else {
+        app.sitemap.exchange = None;
+        return;
+    };
+    if matches!(&app.sitemap.exchange, Some(x) if x.id() == id && !matches!(x, Exchange::Failed(..)))
+    {
+        return;
+    }
+    let Some(host) = app.host.clone() else { return };
+    app.sitemap.exchange = Some(Exchange::Loading(id));
+    app.spawn(host.history_detail(id), move |app, _, result| {
+        // A later choice wins over this read.
+        if app.sitemap.exchange.as_ref().map(Exchange::id) != Some(id) {
+            return;
+        }
+        app.sitemap.exchange_rev = app.sitemap.exchange_rev.wrapping_add(1);
+        app.sitemap.exchange = Some(match result {
+            Ok(d) => Exchange::Read(Box::new(d)),
+            Err(e) => Exchange::Failed(id, e),
+        });
+    });
+}
+
+fn set_panel(app: &mut App, panel: Panel, open: bool) {
+    app.sitemap.panel = open.then_some(panel);
+}
+
+fn edit_filter(app: &mut App, f: impl FnOnce(&mut MapFilter)) {
+    f(&mut app.sitemap.filter);
+    app.sitemap.rebuild_tree();
+    load_chosen(app);
+}
+
+fn toggle_in<T: PartialEq>(list: &mut Vec<T>, v: T) {
+    if let Some(at) = list.iter().position(|x| *x == v) {
+        list.remove(at);
+    } else {
+        list.push(v);
+    }
 }
 
 // ---- Sizing helpers ----------------------------------------------------------------------
@@ -850,350 +1316,272 @@ fn toolbar_view(app: &App, cx: &Cx, width: f32) -> El<App> {
         cx,
         "sitemap-search",
         "Filter site map",
-        s.filter_text.clone(),
+        s.filter.text.clone(),
     )
     .placeholder(placeholder)
     .leading_icon(Builtin::Search)
     .clearable(true)
-    .on_change(|app: &mut App, _, v| {
-        app.sitemap.filter_text = v;
-        app.sitemap.rebuild_tree();
-    })
+    .on_change(|app: &mut App, _, v| edit_filter(app, |f| f.text = v))
     .build(cx)
     .w(search_w);
 
-    let hide_oos = s.hide_out_of_scope;
-    let hide_chip = Item::new(
-        ui::chip_toggle(cx, "sitemap-hide-oos", "Hide out of scope", hide_oos)
-            .on_change(|app: &mut App, _, on| {
-                app.sitemap.hide_out_of_scope = on;
-                app.sitemap.rebuild_tree();
-            })
-            .build(cx),
-        control_w(t, "Hide out of scope", false),
-    )
-    .fold(
-        2,
-        MenuOption::new("Hide out of scope")
-            .checked(hide_oos)
-            .on_press(|app: &mut App, _| {
-                app.sitemap.hide_out_of_scope = !app.sitemap.hide_out_of_scope;
-                app.sitemap.rebuild_tree();
-            }),
-    );
-
-    let rec_oos = s.record_out_of_scope;
-    let rec_chip = Item::new(
-        ui::chip_toggle(cx, "sitemap-record-oos", "Record out-of-scope", rec_oos)
-            .on_change(|app: &mut App, _, _| toggle_record_out_of_scope(app))
-            .build(cx),
-        control_w(t, "Record out-of-scope", false),
-    )
-    .fold(
-        1,
-        MenuOption::new("Record out-of-scope")
-            .checked(rec_oos)
-            .on_press(|app: &mut App, _| toggle_record_out_of_scope(app)),
-    );
-
-    let rules_label = format!("Scope rules ({})", s.rules.len());
-    let show_rules = s.show_rules;
-    let rules_chip = Item::new(
-        ui::chip_toggle(cx, "sitemap-rules-btn", &rules_label, show_rules)
-            .on_change(|app: &mut App, _, on| {
-                app.sitemap.show_rules = on;
-                if on {
-                    app.sitemap.rules_draft = app.sitemap.rules.clone();
-                }
-                app.sitemap.open_rule_select = None;
-            })
-            .build(cx),
-        control_w(t, &rules_label, false),
-    )
-    .fold(
-        3,
-        MenuOption::new(rules_label)
-            .checked(show_rules)
-            .on_press(|app: &mut App, _| {
-                app.sitemap.show_rules = !app.sitemap.show_rules;
-                if app.sitemap.show_rules {
-                    app.sitemap.rules_draft = app.sitemap.rules.clone();
-                }
-                app.sitemap.open_rule_select = None;
-            }),
-    );
-
-    let refresh = Item::new(
-        ui::icon_button(cx, "sitemap-refresh", "Reload site map", Builtin::Refresh)
-            .disabled(s.loading)
-            .on_press(|app: &mut App, _| reload(app))
-            .build(cx),
-        tk.control_h,
-    );
-
-    ui::toolbar("sitemap-toolbar", width)
+    let filter = (s.panel == Some(Panel::Filter)).then(|| filter_panel(app, cx));
+    let rules = scope::saved_rule_count(app);
+    let rules_label = if rules == 0 {
+        "Edit scope".to_string()
+    } else {
+        format!("Edit scope ({})", ui::count_label(rules, "rule", "rules"))
+    };
+    let record = scope::records(app);
+    let mut bar = ui::toolbar(TOOLBAR, width)
         .start(Item::new(search, search_w))
-        .end(rec_chip)
-        .end(hide_chip)
-        .end(rules_chip)
-        .end(refresh)
-        .build(app, cx)
-}
-
-fn empty_rule() -> ScopeRuleSpec {
-    ScopeRuleSpec {
-        kind: ScopeRuleKind::Include,
-        enabled: true,
-        protocol: ScopeProtocol::Any,
-        host: String::new(),
-        host_regex: false,
-        port: None,
-        path: String::new(),
-    }
-}
-
-fn rules_panel(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.sitemap;
-    let compact = Size::of(width) == Size::Compact;
-
-    let mut body = col()
-        .key("sitemap-rules-panel")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, tk.gap)
-        .gap(tk.gap)
-        .child(
-            ui::text::caption(
-                t,
-                "Include/exclude URL rules combine with Settings allow/deny hosts. Path is a regex matched from the start of the path.",
-            )
-            .max_lines(u32::MAX),
+        .filter(
+            cx,
+            "sitemap-filter",
+            s.filter.active() + usize::from(s.hide_empty),
+            |s, on| set_panel(s, Panel::Filter, on),
+            filter,
+        )
+        .more(
+            MenuOption::new(rules_label)
+                .icon(Builtin::Sliders)
+                .on_press(|s: &mut App, act| s.open_pane(act, Pane::Scope)),
+        )
+        .more(
+            MenuOption::new("Record out-of-scope traffic")
+                .checked(record == Some(true))
+                .disabled(record.is_none())
+                .on_press(move |app: &mut App, _| {
+                    if let Some(on) = record {
+                        scope::set_record(app, !on);
+                    }
+                }),
         );
+    if let Some(node) = s.selected_node() {
+        let (hp, path) = (node.host_port.clone(), node.path.clone());
+        bar = bar.more(
+            MenuOption::new("Filter in History").on_press(move |app: &mut App, act| {
+                filter_in_history(app, act, hp.clone(), path.clone());
+            }),
+        );
+    }
+    let mut out = bar.build(app, cx);
+    if let Some(Panel::Delete(key)) = &s.panel {
+        out = out.children(delete_panel(app, cx, key));
+    }
+    out
+}
 
-    for (idx, rule) in s.rules_draft.iter().enumerate() {
-        let kind_idx = match rule.kind {
-            ScopeRuleKind::Include => 0,
-            ScopeRuleKind::Exclude => 1,
-        };
-        let proto_idx = match rule.protocol {
-            ScopeProtocol::Any => 0,
-            ScopeProtocol::Http => 1,
-            ScopeProtocol::Https => 2,
-        };
-        let port_text = rule.port.map(|p| p.to_string()).unwrap_or_default();
-        let enabled_cb = Checkbox::new(format!("sitemap-rule-{idx}-on"), "On")
-            .state(rule.enabled)
-            .on_change(move |app: &mut App, _, c| {
-                if let Some(r) = app.sitemap.rules_draft.get_mut(idx) {
-                    r.enabled = c.is_on();
-                }
-            })
-            .build(cx);
-        let kind_sel = ui::select(&format!("sitemap-rule-{idx}-kind"), "Rule kind")
-            .options(["Include", "Exclude"])
-            .selected(Some(kind_idx))
-            .open(s.open_rule_select == Some(RuleSelect::Kind(idx)))
-            .on_open(move |app: &mut App, open| {
-                app.sitemap.open_rule_select = open.then_some(RuleSelect::Kind(idx));
-            })
-            .on_choose(move |app: &mut App, choice| {
-                if let Some(r) = app.sitemap.rules_draft.get_mut(idx) {
-                    r.kind = if choice == 0 {
-                        ScopeRuleKind::Include
-                    } else {
-                        ScopeRuleKind::Exclude
-                    };
-                }
-            })
-            .build(cx);
-        let proto_sel = ui::select(&format!("sitemap-rule-{idx}-proto"), "Protocol")
-            .options(["Any", "HTTP", "HTTPS"])
-            .selected(Some(proto_idx))
-            .open(s.open_rule_select == Some(RuleSelect::Protocol(idx)))
-            .on_open(move |app: &mut App, open| {
-                app.sitemap.open_rule_select = open.then_some(RuleSelect::Protocol(idx));
-            })
-            .on_choose(move |app: &mut App, choice| {
-                if let Some(r) = app.sitemap.rules_draft.get_mut(idx) {
-                    r.protocol = match choice {
-                        1 => ScopeProtocol::Http,
-                        2 => ScopeProtocol::Https,
-                        _ => ScopeProtocol::Any,
-                    };
-                }
-            })
-            .build(cx);
-        let host_field = ui::field(
-            cx,
-            &format!("sitemap-rule-{idx}-host"),
-            "Host",
-            rule.host.clone(),
+/// Delete host (or folder): what goes (see [`DeletePlan`]), and the button that deletes it,
+/// hung under the tree's head.
+fn delete_panel(app: &App, cx: &Cx, key: &str) -> Option<El<App>> {
+    let t = cx.theme();
+    let s = &app.sitemap;
+    let node = find_node(&s.tree, key)?;
+    let key = key.to_string();
+    let title = if node.path == "/" {
+        "Delete host"
+    } else {
+        "Delete folder"
+    };
+    let words = if deletes_whole_host(node, &s.filter) {
+        format!(
+            "Delete every request recorded to {}, with their bodies, notes and tags? This cannot be undone.",
+            node.label
         )
-        .placeholder("shop.test")
-        .on_change(move |app: &mut App, _, v| {
-            if let Some(r) = app.sitemap.rules_draft.get_mut(idx) {
-                r.host = v;
-            }
-        })
-        .build(cx)
-        .w(if compact { 140.0 } else { 180.0 });
-        let regex_cb = Checkbox::new(format!("sitemap-rule-{idx}-regex"), "Regex")
-            .state(rule.host_regex)
-            .on_change(move |app: &mut App, _, c| {
-                if let Some(r) = app.sitemap.rules_draft.get_mut(idx) {
-                    r.host_regex = c.is_on();
-                }
-            })
-            .build(cx);
-        let port_field = ui::field(cx, &format!("sitemap-rule-{idx}-port"), "Port", port_text)
-            .placeholder("any")
-            .on_change(move |app: &mut App, _, v| {
-                if let Some(r) = app.sitemap.rules_draft.get_mut(idx) {
-                    r.port = v.trim().parse::<u16>().ok().filter(|&p| p > 0);
-                }
-            })
-            .build(cx)
-            .w(72.0);
-        let path_field = ui::field(
-            cx,
-            &format!("sitemap-rule-{idx}-path"),
-            "Path regex",
-            rule.path.clone(),
+    } else {
+        format!(
+            "Delete the {} shown under {}, with their bodies, notes and tags? This cannot be undone.",
+            ui::count_label(node.request_count, "request", "requests"),
+            node.label
         )
-        .placeholder("any path")
-        .on_change(move |app: &mut App, _, v| {
-            if let Some(r) = app.sitemap.rules_draft.get_mut(idx) {
-                r.path = v;
-            }
-        })
-        .build(cx)
-        .w(if compact { 120.0 } else { 180.0 });
-        let del_btn = ui::icon_button(
-            cx,
-            &format!("sitemap-rule-{idx}-del"),
-            "Delete rule",
-            Builtin::Trash,
+    };
+    Some(
+        ui::popover_panel("sitemap-delete-panel", TREE_STRIP, title)
+            .child(
+                col()
+                    .w_full()
+                    .gap(space::SM)
+                    .child(ui::text::body(t, words).max_lines(6))
+                    .child(ui::dialog_footer(
+                        cx,
+                        vec![
+                            ui::button(cx, "sitemap-delete-confirm", title, Kind::Danger)
+                                .loading(s.deleting)
+                                .on_press(move |app: &mut App, _| delete_host(app, &key))
+                                .build(cx),
+                        ],
+                    )),
+            )
+            .on_close(|app: &mut App, _| app.sitemap.panel = None)
+            .build(cx),
+    )
+}
+
+fn filter_panel(app: &App, cx: &Cx) -> El<App> {
+    let s = &app.sitemap;
+    let f = &s.filter;
+    let view = ui::option_list("sitemap-filter-view", "Show")
+        .option(
+            "sitemap-filter-in-scope",
+            "In-scope items only",
+            "Hide exchanges no scope rule includes.",
+            f.in_scope_only,
         )
-        .on_press(move |app: &mut App, _| {
-            if idx < app.sitemap.rules_draft.len() {
-                app.sitemap.rules_draft.remove(idx);
-                app.sitemap.open_rule_select = None;
+        .option(
+            "sitemap-filter-responded",
+            "With responses only",
+            "Hide requests that got no response.",
+            f.hidden_status.contains(&StatusClass::NoResponse),
+        )
+        .option(
+            "sitemap-filter-hide-empty",
+            "Hide empty folders",
+            "Fold a folder with no requests of its own into its only child.",
+            s.hide_empty,
+        )
+        .on_toggle(|app: &mut App, _, i, on| match i {
+            0 => edit_filter(app, |f| f.in_scope_only = on),
+            1 => edit_filter(app, |f| {
+                f.hidden_status.retain(|c| *c != StatusClass::NoResponse);
+                if on {
+                    f.hidden_status.push(StatusClass::NoResponse);
+                }
+            }),
+            _ => {
+                app.sitemap.hide_empty = on;
+                app.sitemap.rebuild_visible();
             }
         })
         .build(cx);
-
-        let rule_row = if compact {
-            col()
-                .w_full()
-                .gap(space::XS)
-                .child(
-                    row()
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .child(enabled_cb)
-                        .child(kind_sel)
-                        .child(proto_sel)
-                        .child(del_btn),
-                )
-                .child(
-                    row()
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .child(host_field)
-                        .child(regex_cb)
-                        .child(port_field)
-                        .child(path_field),
-                )
-        } else {
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(enabled_cb)
-                .child(kind_sel)
-                .child(proto_sel)
-                .child(host_field)
-                .child(regex_cb)
-                .child(port_field)
-                .child(path_field)
-                .child(del_btn)
-        };
-        body = body.child(rule_row);
-    }
-
-    let footer = row()
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(
-            ui::button(cx, "sitemap-rule-add", "Add rule", Kind::Quiet)
-                .icon(Builtin::Plus)
-                .on_press(|app: &mut App, _| {
-                    app.sitemap.rules_draft.push(empty_rule());
-                })
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "sitemap-rule-save", "Save rules", Kind::Primary)
-                .disabled(s.saving_rules)
-                .on_press(|app: &mut App, _| {
-                    let next = app.sitemap.rules_draft.clone();
-                    persist_rules(app, next, "Scope rules saved".to_string());
-                })
-                .build(cx),
+    let mut status = ui::option_list("sitemap-filter-status", "Status");
+    for c in StatusClass::ALL {
+        status = status.option(
+            format!("sitemap-filter-status-{}", c.key()),
+            c.label(),
+            "",
+            !f.hidden_status.contains(&c),
         );
-    body.child(footer)
+    }
+    let status = status
+        .on_toggle(|app: &mut App, _, i, _| {
+            if let Some(&c) = StatusClass::ALL.get(i) {
+                edit_filter(app, |f| toggle_in(&mut f.hidden_status, c));
+            }
+        })
+        .on_all(|app: &mut App, _, all| {
+            edit_filter(app, |f| {
+                f.hidden_status = if all {
+                    Vec::new()
+                } else {
+                    StatusClass::ALL.to_vec()
+                };
+            });
+        })
+        .build(cx);
+    let mut mime = ui::option_list("sitemap-filter-mime", "MIME type");
+    for m in Mime::ALL {
+        mime = mime.option(
+            format!("sitemap-filter-mime-{}", m.label().to_ascii_lowercase()),
+            m.label(),
+            "",
+            !f.hidden_mime.contains(&m),
+        );
+    }
+    let mime = mime
+        .on_toggle(|app: &mut App, _, i, _| {
+            if let Some(&m) = Mime::ALL.get(i) {
+                edit_filter(app, |f| toggle_in(&mut f.hidden_mime, m));
+            }
+        })
+        .on_all(|app: &mut App, _, all| {
+            edit_filter(app, |f| {
+                f.hidden_mime = if all { Vec::new() } else { Mime::ALL.to_vec() };
+            });
+        })
+        .build(cx);
+    let active = f.active() > 0 || s.hide_empty;
+    ui::popover_panel("sitemap-filter-panel", "sitemap-filter", "Filter")
+        .width(FILTER_PANEL_W)
+        .child(view)
+        .child(status)
+        .child(mime)
+        .on_reset(active, |app: &mut App, _| {
+            app.sitemap.hide_empty = false;
+            edit_filter(app, |f| {
+                *f = MapFilter {
+                    text: std::mem::take(&mut f.text),
+                    ..MapFilter::default()
+                };
+            });
+        })
+        .on_close(|app: &mut App, _| app.sitemap.panel = None)
+        .build(cx)
 }
 
-// ---- Tree pane ---------------------------------------------------------------------------
+// ---- Tree region -------------------------------------------------------------------------
 
-fn tree_pane(app: &App, cx: &Cx) -> El<App> {
+fn tree_region(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let s = &app.sitemap;
 
-    let count_text = format!("{} nodes · {} reqs", s.visible.len(), s.rows.len());
-    let head = ui::section_header(
-        cx,
-        "sitemap-tree-head",
-        "Target tree",
-        [ui::text::caption(t, count_text.clone())
-            .tooltip(count_text)
-            .shrink(0.0)],
+    let count = s.visible.len();
+    let strip = ui::part::title_strip(
+        t,
+        TREE_STRIP,
+        Some("Site map"),
+        Some(&s.rows.len().to_string()),
+        None,
+        [],
     );
 
-    if s.visible.is_empty() {
+    let state = if !s.loaded && (s.loading || app.host.is_some()) {
+        Some(ui::empty_state(
+            cx,
+            "sitemap-tree-loading",
+            "Loading site map…",
+            None,
+            None,
+        ))
+    } else if let Some(e) = &s.load_error {
+        Some(ui::empty_state(
+            cx,
+            "sitemap-tree-error",
+            "The site map could not be read",
+            Some(e),
+            Some(
+                ui::button(cx, "sitemap-tree-retry", "Try again", Kind::Quiet)
+                    .on_press(|app: &mut App, _| reload(app))
+                    .build(cx),
+            ),
+        ))
+    } else if count == 0 {
         let (title, msg) = if s.rows.is_empty() {
             (
                 "No recorded traffic yet",
-                "Browse through the proxy to populate the site map.",
+                "Browse through the proxy and the hosts you visit show here.",
             )
         } else {
-            (
-                "No matching targets",
-                "Clear or adjust the site map filter.",
-            )
+            ("No matching targets", "Clear the search, or the filter.")
         };
-        return col()
-            .key("sitemap-tree-region")
-            .w_full()
-            .h_full()
-            .child(head)
-            .child(ui::empty_state(
-                cx,
-                "sitemap-tree-empty",
-                title,
-                Some(msg),
-                None,
-            ));
+        Some(ui::empty_state(
+            cx,
+            "sitemap-tree-empty",
+            title,
+            Some(msg),
+            None,
+        ))
+    } else {
+        None
+    };
+    if let Some(state) = state {
+        return ui::part("sitemap-tree").bar(strip).body([state]).build(t);
     }
 
     let visible = Rc::clone(&s.visible);
-    let filtering = !s.filter_text.trim().is_empty();
+    let filtering = !s.filter.text.trim().is_empty();
     let expanded = s.expanded.clone();
     let selected_key = s.selected_key.clone();
-    let count = visible.len();
 
     let tree_list = list(
         "sitemap-tree-list",
@@ -1202,7 +1590,7 @@ fn tree_pane(app: &App, cx: &Cx) -> El<App> {
             let visible = Rc::clone(&visible);
             move |i| format!("sitemap-node-{}", visible[i].key)
         },
-        move |_app: &App, cx: &Cx, i| {
+        move |app: &App, cx: &Cx, i| {
             let t = cx.theme();
             let tk = Tokens::of(t);
             let node = &visible[i];
@@ -1223,13 +1611,6 @@ fn tree_pane(app: &App, cx: &Cx) -> El<App> {
                 t.colors.text_body
             } else {
                 t.colors.text_muted
-            };
-            let status_color =
-                theme::status_color(t, (node.latest_status > 0).then_some(node.latest_status));
-            let status_str = if node.latest_status > 0 {
-                node.latest_status.to_string()
-            } else {
-                "—".to_string()
             };
 
             let chevron = if node.has_children {
@@ -1261,7 +1642,7 @@ fn tree_pane(app: &App, cx: &Cx) -> El<App> {
                 .h(tk.row_h)
                 .pad_start(indent)
                 .pad_end(tk.inset)
-                .gap(space::SM)
+                .gap(tk.gap)
                 .align(Align::Center)
                 .cursor(Cursor::Pointer)
                 .selected(is_selected)
@@ -1273,24 +1654,21 @@ fn tree_pane(app: &App, cx: &Cx) -> El<App> {
                 .on_press(move |app: &mut App| select_node(app, key_click.clone()))
                 .on_double_click(move |app: &mut App| toggle_expand(app, &key_dbl))
                 .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
-                    app.sitemap.selected_key = Some(key_ctx.clone());
-                    app.sitemap.menu_node_key = Some(key_ctx.clone());
+                    if app.sitemap.selected_key.as_deref() != Some(key_ctx.as_str()) {
+                        select_node(app, key_ctx.clone());
+                    }
+                    app.sitemap.menu_target = Some(MenuTarget::Node(key_ctx.clone()));
                     app.sitemap.menu.open_at(ev.at);
                 });
             if is_selected {
                 item = item.fill(ui::color::selection(t));
             }
             item = item.child(chevron);
-            if node.depth == 0 {
-                let lock_color = if node.scheme == "https" {
-                    t.colors.success
-                } else {
-                    t.colors.text_faint
-                };
+            if node.depth == 0 && node.scheme == "https" {
                 item = item.child(
                     icon(Builtin::Lock)
                         .size(tk.text.label.size)
-                        .color(lock_color)
+                        .color(t.colors.text_faint)
                         .el()
                         .shrink(0.0),
                 );
@@ -1303,281 +1681,92 @@ fn tree_pane(app: &App, cx: &Cx) -> El<App> {
                     .min_w(0.0)
                     .grow(1.0),
             );
-            if node.in_scope && node.depth == 0 {
-                item = item.child(ui::tag(cx, "In scope", Tone::Success).shrink(0.0));
+            // A host shows the issues Issues › Found lists for it, and opens that list; a
+            // folder shows the issues raised on its requests.
+            let issues = if node.depth == 0 {
+                host_issue_count(&app.sitemap, &node.host_port)
+            } else {
+                node.findings as usize
+            };
+            if issues > 0 {
+                let words = ui::count_label(issues, "issue", "issues");
+                let badge = ui::text::figure(t, issues.to_string())
+                    .color(t.colors.danger)
+                    .shrink(0.0);
+                item = item.child(if node.depth == 0 {
+                    let hp = node.host_port.clone();
+                    badge
+                        .key(format!("sitemap-issues-{}", node.key))
+                        .role(Role::Button)
+                        .cursor(Cursor::Pointer)
+                        .tooltip(format!("{words}: show them in Issues"))
+                        .on_press_with(move |app: &mut App, act| show_issues(app, act, &hp))
+                } else {
+                    badge.tooltip(words)
+                });
             }
-            if node.findings > 0 {
-                item = item
-                    .child(ui::tag(cx, format!("{}!", node.findings), Tone::Danger).shrink(0.0));
-            }
-            item = item
-                .child(
-                    ui::text::data(t, status_str)
-                        .color(status_color)
-                        .weight(ui::tokens::SEMIBOLD)
-                        .shrink(0.0),
-                )
-                .child(
-                    ui::text::figure(t, node.request_count.to_string())
-                        .color(t.colors.text_muted)
-                        .w(36.0)
-                        .shrink(0.0),
-                )
-                .child(
-                    el().absolute()
-                        .left(0.0)
-                        .right(0.0)
-                        .bottom(0.0)
-                        .h(1.0)
-                        .fill(ui::color::hairline(t)),
-                );
-            item
+            item.child(
+                ui::text::figure(t, node.request_count.to_string())
+                    .color(t.colors.text_muted)
+                    .text_align(TextAlign::End)
+                    .tooltip(format!("{} requests", node.request_count))
+                    .w(COUNT_W)
+                    .shrink(0.0),
+            )
         },
     );
 
-    col()
-        .key("sitemap-tree-region")
-        .w_full()
-        .h_full()
-        .child(head)
-        .child(
+    ui::part("sitemap-tree")
+        .bar(strip)
+        .well(
             col()
-                .key("sitemap-tree-scroll")
                 .w_full()
                 .grow(1.0)
                 .h(0.0)
-                .scroll_y()
+                .fade_scroll_y(cx, "sitemap-tree-scroll", ui::Surface::Well)
                 .child(tree_list.w_full()),
         )
+        .build(t)
 }
 
-// ---- Inspector pane ----------------------------------------------------------------------
+// ---- Requests table ----------------------------------------------------------------------
 
-struct InspCol {
-    id: &'static str,
-    title: &'static str,
-    width: f32,
-    numeric: bool,
-    keep: u8,
-}
-
-const INSP_COLS: [InspCol; 6] = [
-    InspCol {
-        id: "id",
-        title: "#",
-        width: 64.0,
-        numeric: true,
-        keep: 5,
-    },
-    InspCol {
-        id: "method",
-        title: "Method",
-        width: 72.0,
-        numeric: false,
-        keep: 6,
-    },
-    InspCol {
-        id: "path",
-        title: "Path",
-        width: 180.0,
-        numeric: false,
-        keep: 7,
-    },
-    InspCol {
-        id: "status",
-        title: "Status",
-        width: 68.0,
-        numeric: true,
-        keep: 4,
-    },
-    InspCol {
-        id: "tool",
-        title: "Tool",
-        width: 84.0,
-        numeric: false,
-        keep: 2,
-    },
-    InspCol {
-        id: "issues",
-        title: "Issues",
-        width: 60.0,
-        numeric: true,
-        keep: 1,
-    },
+const REQUEST_COLS: [grid::Col<'static>; 6] = [
+    grid::Col::num("#", 64.0).drops(3),
+    grid::Col::text("Method", 72.0).drops(2),
+    grid::Col::fill("Path", 120.0),
+    grid::Col::num("Status", 68.0).drops(4),
+    grid::Col::text("Tool", 84.0).drops(5),
+    grid::Col::num("Issues", 60.0).drops(6),
 ];
 
-fn fit_inspector_cols(room: f32) -> Vec<(usize, f32)> {
-    let mut cols: Vec<usize> = (0..INSP_COLS.len()).collect();
-    let path_min = 120.0;
-    let least = |cols: &[usize]| -> f32 {
-        cols.iter()
-            .map(|&i| if i == 2 { path_min } else { INSP_COLS[i].width })
-            .sum()
-    };
-    while cols.len() > 2 && least(&cols) > room {
-        if let Some(at) = (0..cols.len()).min_by_key(|&at| INSP_COLS[cols[at]].keep) {
-            cols.remove(at);
-        } else {
-            break;
-        }
-    }
-    let mut widths: Vec<(usize, f32)> = cols.iter().map(|&i| (i, INSP_COLS[i].width)).collect();
-    let total: f32 = widths.iter().map(|(_, w)| w).sum();
-    if let Some(at) = cols
-        .iter()
-        .position(|&i| i == 2)
-        .or(cols.len().checked_sub(1))
-    {
-        let (_, w) = &mut widths[at];
-        *w = (*w + room - total).max(path_min);
-    }
-    widths
-}
-
-fn inspector_pane(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The requests of the chosen branch, newest first, in a part of their own.
+fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let s = &app.sitemap;
 
-    let Some(node) = s.selected_node() else {
-        return col()
-            .key("sitemap-inspector-region")
-            .w_full()
-            .h_full()
-            .child(ui::section_header(cx, "sitemap-insp-head", "Exchanges", []))
-            .child(ui::empty_state(
+    if s.selected_node().is_none() {
+        return ui::part("sitemap-requests")
+            .title("Requests")
+            .body([ui::empty_state(
                 cx,
                 "sitemap-inspector-empty",
-                "Select a node",
-                Some("Select a host or path to list its exchanges, open in Repeater, or adjust scope."),
+                "Select a host or folder",
+                Some("Its requests list here, newest first."),
                 None,
-            ));
-    };
-
-    let full_url = node_url(node.scheme, &node.host_port, &node.path);
-    let scheme = node.scheme;
-    let host_port = node.host_port.clone();
-    let path = node.path.clone();
-    let in_scope = node.in_scope;
-    let with_path = path != "/";
-    let requests: Rc<[SiteMapRow]> = Rc::from(s.selected_requests());
-    let chosen_id = s
-        .selected_exchange
-        .filter(|id| requests.iter().any(|r| r.id == *id))
-        .or_else(|| requests.first().map(|r| r.id));
-
-    let scope_action_label = if in_scope { "Exclude" } else { "Include" };
-    let scope_kind = if in_scope {
-        ScopeRuleKind::Exclude
-    } else {
-        ScopeRuleKind::Include
-    };
-    let (hp_scope, path_scope) = (host_port.clone(), path.clone());
-    let scope_btn = Item::new(
-        ui::button(cx, "sitemap-insp-scope", scope_action_label, Kind::Quiet)
-            .on_press(move |app: &mut App, _| {
-                change_node_scope(app, scheme, &hp_scope, &path_scope, scope_kind, with_path);
-            })
-            .build(cx),
-        control_w(t, scope_action_label, false),
-    )
-    .fold(
-        2,
-        MenuOption::new(if in_scope {
-            "Remove from scope"
-        } else {
-            "Add to scope"
-        })
-        .on_press({
-            let (hp, p) = (host_port.clone(), path.clone());
-            move |app: &mut App, _| change_node_scope(app, scheme, &hp, &p, scope_kind, with_path)
-        }),
-    );
-
-    let (hp_hist, path_hist) = (host_port.clone(), path.clone());
-    let hist_btn = Item::new(
-        ui::button(cx, "sitemap-insp-history", "Filter in History", Kind::Quiet)
-            .on_press(move |app: &mut App, act| {
-                filter_in_history(app, act, hp_hist.clone(), path_hist.clone());
-            })
-            .build(cx),
-        control_w(t, "Filter in History", false),
-    )
-    .fold(
-        1,
-        MenuOption::new("Filter in History").on_press({
-            let (hp, p) = (host_port.clone(), path.clone());
-            move |app: &mut App, act| filter_in_history(app, act, hp.clone(), p.clone())
-        }),
-    );
-
-    let rep_btn = Item::new(
-        ui::button(
-            cx,
-            "sitemap-insp-repeater",
-            "Open in Repeater",
-            Kind::Primary,
-        )
-        .disabled(chosen_id.is_none())
-        .on_press(move |app: &mut App, _| {
-            if let Some(id) = chosen_id {
-                open_in_repeater(app, id);
-            }
-        })
-        .build(cx),
-        control_w(t, "Open in Repeater", false),
-    )
-    .fold(
-        3,
-        MenuOption::new("Open in Repeater")
-            .disabled(chosen_id.is_none())
-            .on_press(move |app: &mut App, _| {
-                if let Some(id) = chosen_id {
-                    open_in_repeater(app, id);
-                }
-            }),
-    );
-
-    let url_w = (width * 0.35).clamp(100.0, 260.0);
-    let url_el = ui::text::data(t, full_url.clone())
-        .tooltip(full_url)
-        .w(url_w)
-        .min_w(0.0);
-
-    let insp_bar = ui::toolbar("sitemap-inspector-bar", width)
-        .start(Item::new(url_el, url_w))
-        .end(scope_btn)
-        .end(hist_btn)
-        .end(rep_btn)
-        .build(app, cx);
-
-    let cols: Rc<[(usize, f32)]> = Rc::from(fit_inspector_cols(width.max(240.0)));
-    let min_w: f32 = cols.iter().map(|(_, w)| *w).sum();
-    let ink = grid::Ink::of(t);
-
-    let mut head_row = row()
-        .role(Role::Row)
-        .w_full()
-        .min_w(min_w)
-        .h(ink.row_h)
-        .fill(ui::color::island(t))
-        .align(Align::Center);
-    for (d, &(ci, w)) in cols.iter().enumerate() {
-        let c = &INSP_COLS[ci];
-        head_row = head_row.child(grid::header_cell(&ink, d, w, c.title, c.numeric));
+            )])
+            .build(t);
     }
-    head_row = head_row.child(
-        el().absolute()
-            .left(0.0)
-            .right(0.0)
-            .bottom(0.0)
-            .h(1.0)
-            .fill(ink.line),
-    );
+    let requests: Rc<[SiteMapRow]> = Rc::from(s.selected_requests());
+    let total = requests.len();
+    let chosen_id = s.chosen_exchange();
+    let room = width.max(240.0);
+    let ink = grid::Ink::of(t);
+    let head = grid::Table::new(&ink, &REQUEST_COLS).fit(room).head();
 
-    let row_count = requests.len();
     let req_list = list(
         "sitemap-inspector-grid",
-        row_count,
+        total,
         {
             let requests = Rc::clone(&requests);
             move |i| format!("sitemap-req-{}", requests[i].id)
@@ -1585,183 +1774,382 @@ fn inspector_pane(app: &App, cx: &Cx, width: f32) -> El<App> {
         move |_app: &App, cx: &Cx, i| {
             let t = cx.theme();
             let ink = grid::Ink::of(t);
+            let table = grid::Table::new(&ink, &REQUEST_COLS).fit(room);
             let r = &requests[i];
-            let selected = chosen_id == Some(r.id);
             let id = r.id;
-            let cells = cols.iter().enumerate().map(|(d, &(ci, w))| {
-                let inner = match INSP_COLS[ci].id {
-                    "id" => Some(
-                        grid::data(&ink, format!("#{}", r.id), ink.muted)
-                            .text_align(weft::TextAlign::End),
-                    ),
-                    "method" => Some(
-                        grid::data(&ink, r.method.clone(), theme::method_color(t, &r.method))
-                            .weight(ink.semibold),
-                    ),
-                    "path" => {
-                        Some(grid::data(&ink, r.path.clone(), ink.body).tooltip(r.path.clone()))
-                    }
-                    "status" => {
-                        let s = if r.status_code > 0 {
-                            r.status_code.to_string()
-                        } else {
-                            "—".to_string()
-                        };
-                        let c =
-                            theme::status_color(t, (r.status_code > 0).then_some(r.status_code));
+            let status = if r.status_code > 0 {
+                r.status_code.to_string()
+            } else {
+                "—".to_string()
+            };
+            let status_ink = theme::status_color(t, (r.status_code > 0).then_some(r.status_code));
+            table
+                .row(
+                    chosen_id == Some(id),
+                    [
                         Some(
-                            grid::data(&ink, s, c)
-                                .weight(ink.semibold)
-                                .text_align(weft::TextAlign::End),
-                        )
-                    }
-                    "tool" => Some(grid::data(&ink, tool_label(r.tool), ink.muted)),
-                    "issues" => (r.findings > 0).then(|| {
-                        grid::data(&ink, r.findings.to_string(), t.colors.danger)
-                            .weight(ink.semibold)
-                            .text_align(weft::TextAlign::End)
-                    }),
-                    _ => None,
-                };
-                grid::cell(&ink, d, w, inner)
-            });
-            grid::row_of(&ink, selected, None, min_w, cells)
+                            grid::data(&ink, id.to_string(), ink.muted).text_align(TextAlign::End),
+                        ),
+                        Some(grid::data(
+                            &ink,
+                            r.method.clone(),
+                            theme::method_color(t, &r.method),
+                        )),
+                        Some(grid::mono(&ink, r.path.clone(), ink.body)),
+                        Some(grid::data(&ink, status, status_ink).text_align(TextAlign::End)),
+                        Some(grid::data(&ink, tool_label(r.tool), ink.muted)),
+                        (r.findings > 0).then(|| {
+                            grid::data(&ink, r.findings.to_string(), t.colors.danger)
+                                .text_align(TextAlign::End)
+                        }),
+                    ],
+                )
                 .key(format!("sitemap-req-{id}"))
                 .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| {
-                    app.sitemap.selected_exchange = Some(id);
-                })
+                .on_press(move |app: &mut App| select_exchange(app, id))
                 .on_double_click(move |app: &mut App| open_in_repeater(app, id))
+                .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
+                    select_exchange(app, id);
+                    app.sitemap.menu_target = Some(MenuTarget::Request(id));
+                    app.sitemap.menu.open_at(ev.at);
+                })
         },
     );
 
-    col()
-        .key("sitemap-inspector-region")
-        .w_full()
-        .h_full()
-        .child(insp_bar)
-        .child(ui::divider(t))
-        .child(head_row.shrink(0.0))
-        .child(
+    let strip = ui::part::title_strip(
+        t,
+        "sitemap-requests-strip",
+        Some("Requests"),
+        Some(&ui::count_label(total, "request", "requests")),
+        None,
+        [],
+    );
+    ui::part("sitemap-requests")
+        .bar(strip)
+        .body([
+            head,
             col()
-                .key("sitemap-inspector-scroll")
                 .w_full()
                 .grow(1.0)
                 .h(0.0)
-                .scroll_y()
+                .fade_scroll_y(cx, "sitemap-inspector-scroll", ui::Surface::Island)
                 .child(req_list.w_full()),
-        )
+        ])
+        .build(t)
 }
 
-fn wrap_node_context_menu(app: &App, cx: &Cx, target: El<App>) -> El<App> {
-    let node = app
-        .sitemap
-        .menu_node_key
-        .as_deref()
-        .and_then(|k| find_node(&app.sitemap.tree, k));
-    let mut items = Vec::new();
-    if let Some(node) = node {
-        let scheme = node.scheme;
-        let hp = node.host_port.clone();
-        let path = node.path.clone();
-        let is_origin = path == "/";
-        let url = node_url(scheme, &hp, &path);
+// ---- Request and response ----------------------------------------------------------------
 
-        items.push(MenuOption::new("Add host to scope").on_press({
-            let (hp, p) = (hp.clone(), path.clone());
-            move |app: &mut App, _| {
-                change_node_scope(app, scheme, &hp, &p, ScopeRuleKind::Include, false);
-            }
-        }));
-        items.push(MenuOption::new("Remove host from scope").on_press({
-            let (hp, p) = (hp.clone(), path.clone());
-            move |app: &mut App, _| {
-                change_node_scope(app, scheme, &hp, &p, ScopeRuleKind::Exclude, false);
-            }
-        }));
-        if !is_origin {
-            items.push(MenuOption::new("Add path prefix to scope").on_press({
-                let (hp, p) = (hp.clone(), path.clone());
-                move |app: &mut App, _| {
-                    change_node_scope(app, scheme, &hp, &p, ScopeRuleKind::Include, true);
-                }
-            }));
-            items.push(MenuOption::new("Remove path prefix from scope").on_press({
-                let (hp, p) = (hp.clone(), path.clone());
-                move |app: &mut App, _| {
-                    change_node_scope(app, scheme, &hp, &p, ScopeRuleKind::Exclude, true);
-                }
-            }));
+/// The shared pair of the chosen request: both halves with Pretty, Headers, Raw and Hex, Wrap,
+/// Copy and Hide.
+fn exchange_pair(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let s = &app.sitemap;
+    let read = match &s.exchange {
+        Some(Exchange::Read(d)) => Some(d),
+        _ => None,
+    };
+    let failed = match &s.exchange {
+        Some(Exchange::Failed(id, e)) => Some(format!(
+            "Request {id} could not be read: {e}. Choose it again to retry."
+        )),
+        _ => None,
+    };
+    let id = s.chosen_exchange();
+    let half = |which: Which| {
+        let (words, model, get): (
+            &str,
+            &ContextMenuModel,
+            fn(&mut App) -> &mut ContextMenuModel,
+        ) = match which {
+            Which::Request => ("Reading the request…", &s.request_menu, |s| {
+                &mut s.sitemap.request_menu
+            }),
+            Which::Response => ("Reading the response…", &s.response_menu, |s| {
+                &mut s.sitemap.response_menu
+            }),
+        };
+        let words = match (&failed, read, which) {
+            (Some(f), _, _) => f.as_str(),
+            (None, Some(_), Which::Request) => "No request stored.",
+            (None, Some(_), Which::Response) => "This exchange has no response.",
+            _ => words,
+        };
+        let half = match read {
+            Some(d) => Half::read(&d.view, which, s.exchange_rev, words).status(
+                history::detail::status_of(
+                    &d.detail.record,
+                    d.detail.request_body.len(),
+                    &history::detail::Timing::default(),
+                    which,
+                ),
+            ),
+            None => Half::empty(words),
+        };
+        match id.filter(|_| model.is_open() && read.is_some()) {
+            Some(id) => half.menu(model, get, request_menu(app, cx, id)),
+            None if read.is_some() => half.menu(model, get, Vec::new()),
+            None => half,
         }
-        items.push(MenuOption::separator());
-        items.push(
-            MenuOption::new("Copy URL").on_press(move |app: &mut App, act| {
-                act.copy(url.clone());
-                app.toast(Tone::Neutral, "URL copied");
-            }),
-        );
-        items.push(
-            MenuOption::new("Filter in History").on_press(move |app: &mut App, act| {
-                filter_in_history(app, act, hp.clone(), path.clone());
-            }),
-        );
-    }
-    ContextMenu::new("sitemap-context-menu", target)
-        .items(items)
-        .bind(&app.sitemap.menu, |s: &mut App| &mut s.sitemap.menu)
+    };
+    Pair::new("sitemap", &s.pair, |s| &mut s.sitemap.pair)
+        .width(width)
+        .hide(hide_exchange)
+        .request(half(Which::Request))
+        .response(half(Which::Response))
         .build(cx)
+}
+
+// ---- Message menu ------------------------------------------------------------------------
+
+/// The message of row `id`, read in full when it is the one shown.
+fn row_message(s: &State, id: i64) -> Option<Message> {
+    if let Some(Exchange::Read(d)) = s.exchange.as_ref().filter(|x| x.id() == id) {
+        return Some(Message::from_detail(&d.detail, SOURCE));
+    }
+    let r = s.rows_by_id.get(&id).and_then(|&i| s.rows.get(i))?;
+    Some(Message {
+        method: r.method.clone(),
+        url: node_url(r.scheme, &r.host, &r.path),
+        host: r.host.clone(),
+        record: Some(r.id),
+        source: SOURCE.to_string(),
+        ..Message::default()
+    })
+}
+
+/// The one scope entry a node offers, by whether it is in scope now (through any rule or
+/// allowed host): its label, the rule kind it writes, and whether the rule names the path
+/// (a folder) or the whole origin.
+fn node_scope_action(node: &SiteMapNode) -> (&'static str, ScopeRuleKind, bool) {
+    let with_path = node.path != "/";
+    let label = match (with_path, node.in_scope) {
+        (false, false) => "Add host to scope",
+        (false, true) => "Remove host from scope",
+        (true, false) => "Add path to scope",
+        (true, true) => "Remove path from scope",
+    };
+    let kind = if node.in_scope {
+        ScopeRuleKind::Exclude
+    } else {
+        ScopeRuleKind::Include
+    };
+    (label, kind, with_path)
+}
+
+fn node_scope_item(node: &SiteMapNode) -> MenuOption<App> {
+    let (label, kind, with_path) = node_scope_action(node);
+    let (scheme, hp, path) = (node.scheme, node.host_port.clone(), node.path.clone());
+    MenuOption::new(label).on_press(move |app: &mut App, _| {
+        change_node_scope(app, scheme, &hp, &path, kind, with_path);
+    })
+}
+
+fn message_menu(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
+    let s = &app.sitemap;
+    if !s.menu.is_open() {
+        return Vec::new();
+    }
+    match s.menu_target.as_ref() {
+        Some(MenuTarget::Node(key)) => {
+            let Some(node) = find_node(&s.tree, key) else {
+                return Vec::new();
+            };
+            // The node's newest request stands for it; its URL is the node's.
+            let Some(mut msg) = subtree_ids(node).first().and_then(|&id| row_message(s, id)) else {
+                return Vec::new();
+            };
+            msg.url = node_url(node.scheme, &node.host_port, &node.path);
+            // No host: the shared host entry edits only the allowed hosts by name, which
+            // misreads an origin a rule includes. The node's own entry below goes by its
+            // scope state and writes a scope rule.
+            msg.host.clear();
+            let (hp, path) = (node.host_port.clone(), node.path.clone());
+            let (copy_key, expand_key) = (node.key.clone(), node.key.clone());
+            let mut extra = vec![node_scope_item(node)];
+            extra.push(
+                MenuOption::new("Filter in History").on_press(move |app: &mut App, act| {
+                    filter_in_history(app, act, hp.clone(), path.clone());
+                }),
+            );
+            extra.push(
+                MenuOption::new(if node.request_count == 1 {
+                    "Copy URL"
+                } else {
+                    "Copy URLs"
+                })
+                .icon(Builtin::Copy)
+                .on_press(move |app: &mut App, act| copy_urls(app, act, &copy_key)),
+            );
+            if !node.children.is_empty() {
+                extra.push(
+                    MenuOption::new("Expand branch")
+                        .on_press(move |app: &mut App, _| expand_branch(app, &expand_key)),
+                );
+            }
+            if host_issue_count(s, &node.host_port) > 0 {
+                let hp = node.host_port.clone();
+                extra.push(
+                    MenuOption::new("Show issues on this host")
+                        .on_press(move |app: &mut App, act| show_issues(app, act, &hp)),
+                );
+            }
+            let key = node.key.clone();
+            let kind = MenuKind::default().extra(extra).delete(
+                if node.path == "/" {
+                    "Delete host…"
+                } else {
+                    "Delete folder…"
+                },
+                move |app: &mut App, _| set_panel(app, Panel::Delete(key.clone()), true),
+            );
+            message::menu(app, cx, &msg, kind)
+        }
+        Some(MenuTarget::Request(id)) => request_menu(app, cx, *id),
+        None => Vec::new(),
+    }
+}
+
+fn request_menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
+    let Some(msg) = row_message(&app.sitemap, id) else {
+        return Vec::new();
+    };
+    message::menu(app, cx, &msg, MenuKind::default().highlight(vec![id], ""))
 }
 
 // ---- Root view ---------------------------------------------------------------------------
 
+/// The island header's actions (`panes::header_actions`): open the chosen request in
+/// Repeater, read the map again.
+pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let chosen = app.sitemap.chosen_exchange();
+    vec![
+        ui::chrome_button("sitemap-insp-repeater", "Open in Repeater", Builtin::Send)
+            .disabled(chosen.is_none())
+            .on_press(move |app: &mut App, _| {
+                if let Some(id) = chosen {
+                    open_in_repeater(app, id);
+                }
+            })
+            .build(cx)
+            .tooltip("Open in Repeater"),
+        ui::chrome_button("sitemap-refresh", "Reload site map", Builtin::Refresh)
+            .disabled(app.sitemap.loading)
+            .on_press(|app: &mut App, _| reload(app))
+            .build(cx)
+            .tooltip("Reload site map"),
+    ]
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
+    let s = &app.sitemap;
     let width = app.pane_width(cx, Pane::SiteMap);
-    let compact = app.pane_size(cx, Pane::SiteMap) == Size::Compact;
-    let insp_w = if compact {
-        width
-    } else {
-        (width * 0.56).max(240.0)
-    };
-
-    let tree = wrap_node_context_menu(app, cx, tree_pane(app, cx));
+    let compact = Size::of(width) == Size::Compact;
+    // The tree beside the requests; the pair joins under the requests once one is chosen. Over
+    // them when the pane is narrow.
+    let split = ui::split(
+        "sitemap-split",
+        "Resize the tree",
+        &s.tree_split,
+        (width, app.below_toolbar(cx, Pane::SiteMap)),
+    );
     let split = if compact {
-        col()
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .child(tree.w_full().grow(48.0).h(0.0))
-            .child(ui::divider(t))
-            .child(inspector_pane(app, cx, insp_w).w_full().grow(52.0).h(0.0))
+        split
+            .axis(ui::Axis::Vertical)
+            .initial_px(TREE_H)
+            .min(120.0, 200.0)
+            .max_first(400.0)
     } else {
-        row()
-            .grow(1.0)
-            .h(0.0)
-            .w_full()
-            .child(tree.w(0.0).grow(44.0).h_full())
-            .child(ui::vdivider(t))
-            .child(inspector_pane(app, cx, insp_w).w(0.0).grow(56.0).h_full())
+        split.initial_px(TREE_W).min(200.0, 360.0).max_first(560.0)
+    }
+    .bounds(0.05, 0.95);
+    let right_w = split.layout().second.0;
+    let right = if s.chosen_exchange().is_some() {
+        ui::split(
+            "sitemap-right-split",
+            "Resize requests and the request view",
+            &s.requests_ratio,
+            split.layout().second,
+        )
+        .axis(ui::Axis::Vertical)
+        .bounds(0.2, 0.8)
+        .build(
+            cx,
+            requests_part(app, cx, right_w),
+            exchange_pair(app, cx, right_w),
+            |app| &mut app.sitemap.requests_ratio,
+        )
+    } else {
+        requests_part(app, cx, right_w).w_full().h_full()
     };
+    let split = split.build(cx, tree_region(app, cx), right, |app| {
+        &mut app.sitemap.tree_split
+    });
+    let regions = ContextMenu::new("sitemap-context-menu", split.w_full().h_full())
+        .items(message_menu(app, cx))
+        .bind(&app.sitemap.menu, |s: &mut App| &mut s.sitemap.menu)
+        .build(cx)
+        .w_full()
+        .grow(1.0)
+        .h(0.0);
 
-    let mut root = col()
+    col()
         .key("sitemap-pane")
         .w_full()
         .h_full()
-        .child(toolbar_view(app, cx, width));
-
-    if app.sitemap.show_rules {
-        root = root
-            .child(ui::divider(t))
-            .child(rules_panel(app, cx, width));
-    }
-
-    root.child(ui::divider(t)).child(split)
+        .child(toolbar_view(app, cx, width))
+        .child(regions)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn mixed(n: i64) -> Vec<SiteMapRow> {
+        let urls = [
+            ("http", "a.test:80", "/x/y?q=1"),
+            ("https", "a.test:80", "/x"),
+            ("https", "b.test:443", "/"),
+            ("https", "b.test:443", "/Z/y/w"),
+            ("http", "a.test:80", "/x/y"),
+            ("https", "b.test:443", "/z/y"),
+        ];
+        (1..=n)
+            .map(|id| {
+                let (scheme, host, path) = urls[(id as usize * 7) % urls.len()];
+                row(id, id * 10, (scheme, host, path), 200, id % 3 != 0, 0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn new_exchanges_and_answers_change_the_tree_as_a_rebuild_would() {
+        for in_scope_only in [false, true] {
+            let mut s = State::default();
+            s.filter.in_scope_only = in_scope_only;
+            s.apply_rows(mixed(4));
+            // The tree is brought up to date, not built again.
+            let builds = s.builds;
+            // Rows come in newest first, as the store gives them; ones held change.
+            let mut next = mixed(11);
+            next.reverse();
+            for r in next.iter_mut().filter(|r| r.id == 2 || r.id == 4) {
+                r.status_code = 404;
+                r.findings = 2;
+            }
+            s.apply_rows(next);
+            assert_eq!(s.rows.len(), 11);
+            assert_eq!(s.builds, builds, "{in_scope_only}: built again");
+            assert_eq!(
+                s.tree,
+                build_site_map(&s.rows, &s.filter),
+                "{in_scope_only}"
+            );
+            // A row that left the answer builds the tree again.
+            s.apply_rows(mixed(11).into_iter().skip(3).collect());
+            assert_eq!(s.tree, build_site_map(&s.rows, &s.filter));
+        }
+    }
 
     fn row(
         id: i64,
@@ -1783,7 +2171,40 @@ mod tests {
             tool: TrafficTool::Proxy,
             in_scope,
             findings,
+            mime: Mime::Html,
         }
+    }
+
+    #[test]
+    fn a_branch_shows_no_message_until_one_of_its_requests_is_chosen() {
+        let mut s = State::default();
+        s.apply_rows(mixed(6));
+        let node = s
+            .visible
+            .iter()
+            .find(|v| v.host_port == "b.test:443" && v.path == "/")
+            .map(|v| v.key.clone())
+            .unwrap();
+        s.selected_key = Some(node);
+        let held = subtree_ids(s.selected_node().unwrap());
+        let inside = held[0];
+        let outside = s
+            .rows
+            .iter()
+            .map(|r| r.id)
+            .find(|id| !held.contains(id))
+            .unwrap();
+
+        assert_eq!(
+            s.chosen_exchange(),
+            None,
+            "choosing a branch picks no request"
+        );
+        s.selected_exchange = Some(inside);
+        assert_eq!(s.chosen_exchange(), Some(inside));
+        // A request of another branch is not this branch's choice.
+        s.selected_exchange = Some(outside);
+        assert_eq!(s.chosen_exchange(), None);
     }
 
     #[test]
@@ -1823,7 +2244,7 @@ mod tests {
             ),
         ];
 
-        let tree = build_site_map(&rows, "", false);
+        let tree = build_site_map(&rows, &MapFilter::default());
         assert_eq!(tree.len(), 2);
         // Sorted alphabetically by label: http://cdn.example:8080 then https://shop.example
         assert_eq!(tree[0].label, "http://cdn.example:8080");
@@ -1849,13 +2270,124 @@ mod tests {
             row(2, 200, ("https", "ads.example", "/track"), 200, false, 0),
         ];
 
-        let in_scope_only = build_site_map(&rows, "", true);
+        let in_scope_only = build_site_map(
+            &rows,
+            &MapFilter {
+                in_scope_only: true,
+                ..MapFilter::default()
+            },
+        );
         assert_eq!(in_scope_only.len(), 1);
         assert_eq!(in_scope_only[0].host_port, "shop.example");
 
-        let by_status = build_site_map(&rows, "403", false);
+        let by_status = build_site_map(
+            &rows,
+            &MapFilter {
+                text: "403".to_string(),
+                ..MapFilter::default()
+            },
+        );
         assert_eq!(by_status.len(), 1);
         assert_eq!(by_status[0].request_count, 1);
+    }
+
+    #[test]
+    fn status_and_mime_filters_drop_rows_before_counting() {
+        let mut script = row(3, 300, ("https", "shop.example", "/app.js"), 200, true, 0);
+        script.mime = Mime::Script;
+        let rows = vec![
+            row(1, 100, ("https", "shop.example", "/admin"), 403, true, 0),
+            row(2, 200, ("https", "shop.example", "/"), 0, true, 0),
+            script,
+        ];
+        let tree = build_site_map(
+            &rows,
+            &MapFilter {
+                hidden_status: vec![StatusClass::ClientError, StatusClass::NoResponse],
+                ..MapFilter::default()
+            },
+        );
+        assert_eq!(tree[0].request_count, 1);
+        assert_eq!(subtree_ids(&tree[0]), vec![3]);
+
+        let tree = build_site_map(
+            &rows,
+            &MapFilter {
+                hidden_mime: vec![Mime::Script],
+                ..MapFilter::default()
+            },
+        );
+        assert_eq!(subtree_ids(&tree[0]), vec![2, 1]);
+        assert_eq!(
+            Mime::of("application/javascript; charset=utf-8"),
+            Mime::Script
+        );
+        assert_eq!(Mime::of("text/html"), Mime::Html);
+        assert_eq!(StatusClass::of(302), StatusClass::Redirect);
+    }
+
+    #[test]
+    fn a_node_offers_one_scope_entry_by_its_scope_state() {
+        let rows = vec![
+            // In scope through a rule, not an allowed host: the entry still removes it.
+            row(1, 100, ("https", "shop.example", "/api/cart"), 200, true, 0),
+            row(2, 200, ("https", "ads.example", "/track"), 200, false, 0),
+        ];
+        let tree = build_site_map(&rows, &MapFilter::default());
+        let ads = tree.iter().find(|n| n.host_port == "ads.example").unwrap();
+        let shop = tree.iter().find(|n| n.host_port == "shop.example").unwrap();
+        assert_eq!(
+            node_scope_action(shop),
+            ("Remove host from scope", ScopeRuleKind::Exclude, false)
+        );
+        assert_eq!(
+            node_scope_action(ads),
+            ("Add host to scope", ScopeRuleKind::Include, false)
+        );
+        assert_eq!(
+            node_scope_action(&shop.children[0]),
+            ("Remove path from scope", ScopeRuleKind::Exclude, true)
+        );
+        // Removing the origin writes an exclude rule for the whole host, not a path.
+        let rule = scope_rule_for_node("https", "shop.example", "/", ScopeRuleKind::Exclude, false);
+        let next = apply_node_rule(&[], rule);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].kind, ScopeRuleKind::Exclude);
+        assert_eq!(next[0].host, "shop.example");
+    }
+
+    #[test]
+    fn hiding_empty_folders_folds_single_child_chains() {
+        let rows = vec![
+            row(
+                1,
+                100,
+                ("https", "shop.example", "/api/v1/users"),
+                200,
+                true,
+                0,
+            ),
+            row(
+                2,
+                200,
+                ("https", "shop.example", "/api/v1/orders"),
+                200,
+                true,
+                0,
+            ),
+        ];
+        let tree = build_site_map(&rows, &MapFilter::default());
+        let shown = flatten_visible(&tree, &HashSet::new(), true, true);
+        let labels: Vec<&str> = shown.iter().map(|v| v.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["https://shop.example", "api/v1", "orders", "users"]
+        );
+        // The folded row stands for the deepest folder: choosing it lists that folder.
+        assert_eq!(shown[1].key, "https://shop.example/api/v1");
+
+        let shown = flatten_visible(&tree, &HashSet::new(), true, false);
+        assert_eq!(shown.len(), 5);
     }
 
     #[test]
@@ -1903,20 +2435,195 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scope_rules_persist_to_desktop_scope_kv() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        let spec =
-            scope_rule_for_node("https", "target.test", "/app", ScopeRuleKind::Include, true);
-        let compiled = ScopeRule::try_from(spec.clone()).unwrap();
-        let policy =
-            ScopePolicy::new(vec!["target.test".into()], vec![], false).with_rules(vec![compiled]);
-        save_desktop_scope(&store, &policy).unwrap();
+    #[tokio::test]
+    async fn delete_host_takes_its_requests_and_the_bodies_only_they_used() {
+        use penta_core::TrafficState;
+        let dir =
+            std::env::temp_dir().join(format!("penta-weft-sitemap-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = tokio::task::spawn_blocking({
+            let dir = dir.clone();
+            move || Host::open(&dir).map(Arc::new)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let put = |b: &str| {
+            host.blobs
+                .put(b.as_bytes(), &penta_core::blobs::pin())
+                .unwrap()
+        };
+        let (own, shared, other) = (put("shop only"), put("shared body"), put("other only"));
+        let record = |h: &str, path: &str, req: &str, resp: &str| TrafficRecord {
+            timestamp_ms: 1,
+            method: "GET".to_string(),
+            host: h.to_string(),
+            path: path.to_string(),
+            status_code: 200,
+            request_blob_hash: Some(req.to_string()),
+            response_blob_hash: Some(resp.to_string()),
+            scheme: TrafficScheme::Http,
+            tool: TrafficTool::Proxy,
+            state: TrafficState::Complete,
+            ..TrafficRecord::default()
+        };
+        let mut older = 0;
+        // Same host:port over TLS: another origin, which stays. A row recorded without a
+        // scheme is filed under http here, so it goes.
+        let tls = TrafficRecord {
+            scheme: TrafficScheme::Https,
+            ..record("shop.test:80", "/tls", &other, &other)
+        };
+        let unknown = TrafficRecord {
+            scheme: TrafficScheme::Unknown,
+            ..record("shop.test:80", "/legacy", &own, &own)
+        };
+        for r in [
+            record("shop.test:80", "/old", &own, &own),
+            record("shop.test:80", "/a", &own, &shared),
+            record("shop.test:80", "/b/c", &own, &own),
+            record("myshop.test:80", "/", &other, &shared),
+            tls,
+            unknown,
+        ] {
+            let id = host.store.record_traffic(&r).unwrap();
+            if older == 0 {
+                older = id;
+            }
+        }
 
-        let raw = store.get_kv(DESKTOP_SCOPE_KV).unwrap().unwrap();
-        let restored: StoredScope = serde_json::from_str(&raw).unwrap();
-        assert_eq!(restored.allow, vec!["target.test"]);
-        assert_eq!(restored.rules.len(), 1);
-        assert_eq!(restored.rules[0].spec(), &spec);
+        // The oldest row of the host lies beyond the rows the site map loaded.
+        let mut rows = host.sitemap_load().await.unwrap().rows;
+        rows.retain(|row| row.id != older);
+        let tree = build_site_map(&rows, &MapFilter::default());
+        let filtered = MapFilter {
+            text: "/a".to_string(),
+            ..MapFilter::default()
+        };
+        let (shown, _) = delete_plan(&tree, &filtered, "http://shop.test:80/").unwrap();
+        assert!(
+            matches!(&shown, DeletePlan::Requests(ids) if ids.len() == 3),
+            "a filtered host deletes what the tree shows: {shown:?}"
+        );
+        let (folder, _) =
+            delete_plan(&tree, &MapFilter::default(), "http://shop.test:80/b").unwrap();
+        assert!(matches!(folder, DeletePlan::Requests(ids) if ids.len() == 1));
+        let (plan, label) =
+            delete_plan(&tree, &MapFilter::default(), "http://shop.test:80/").unwrap();
+        assert_eq!(
+            (&plan, label.as_str()),
+            (
+                &DeletePlan::Origin {
+                    host_port: "shop.test:80".to_string(),
+                    schemes: vec!["http", ""],
+                },
+                "http://shop.test"
+            )
+        );
+        // Bodies written before the grace window, so the deletion may take them.
+        let written = std::time::SystemTime::now() - 2 * penta_core::blobs::BLOB_REMOVAL_GRACE;
+        // A new folder's workspace data lives in `<folder>/.penta/workspace`.
+        let blobs_dir =
+            penta_core::WorkspaceLayout::from_root(dir.join(".penta").join("workspace")).blobs_dir;
+        for hash in [&own, &shared, &other] {
+            std::fs::File::open(blobs_dir.join(&hash[..2]).join(hash))
+                .and_then(|f| f.set_modified(written))
+                .unwrap();
+        }
+        let gone = run_delete(Arc::clone(&host), plan).await.unwrap();
+        assert_eq!(gone.deleted, 4, "{gone:?}");
+        assert_eq!(gone.orphaned, vec![own.clone()], "{gone:?}");
+
+        let mut left: Vec<String> = host
+            .sitemap_load()
+            .await
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| format!("{}{}", r.host, r.path))
+            .collect();
+        left.sort();
+        assert_eq!(left, ["myshop.test:80/", "shop.test:80/tls"]);
+        assert!(
+            host.blobs.get(&own).is_err(),
+            "a body only the host used goes"
+        );
+        assert!(
+            host.blobs.get(&shared).is_ok(),
+            "a body another request uses stays"
+        );
+        assert!(host.blobs.get(&other).is_ok());
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_urls_lists_each_url_once_and_expand_reaches_every_folder() {
+        let rows = vec![
+            row(
+                1,
+                100,
+                ("https", "shop.example:443", "/api/v1/users?page=1"),
+                200,
+                true,
+                0,
+            ),
+            row(
+                2,
+                200,
+                ("https", "shop.example:443", "/api/v1/users?page=1"),
+                200,
+                true,
+                0,
+            ),
+            row(
+                3,
+                300,
+                ("https", "shop.example:443", "/api/orders"),
+                200,
+                true,
+                0,
+            ),
+            row(
+                4,
+                400,
+                ("http", "cdn.example:8080", "/logo.png"),
+                200,
+                false,
+                0,
+            ),
+        ];
+        let by_id: HashMap<i64, usize> = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+        let tree = build_site_map(&rows, &MapFilter::default());
+        let shop = tree
+            .iter()
+            .find(|n| n.host_port == "shop.example:443")
+            .unwrap();
+        assert_eq!(
+            urls_of(&rows, &by_id, &subtree_ids(shop)),
+            vec![
+                "https://shop.example/api/orders",
+                "https://shop.example/api/v1/users?page=1"
+            ]
+        );
+        let mut keys = Vec::new();
+        branch_keys(shop, &mut keys);
+        assert_eq!(
+            keys,
+            vec![
+                "https://shop.example:443/",
+                "https://shop.example:443/api",
+                "https://shop.example:443/api/v1"
+            ]
+        );
+        let shown = flatten_visible(&tree, &keys.into_iter().collect(), false, false);
+        assert!(shown.iter().any(|v| v.label == "users"));
+        assert!(
+            !shown.iter().any(|v| v.label == "logo.png"),
+            "cdn stays folded"
+        );
     }
 }

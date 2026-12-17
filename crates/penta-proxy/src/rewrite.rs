@@ -48,6 +48,9 @@ pub struct RewriteMatcher {
     pub method: Option<String>,
     #[serde(default)]
     pub status_code: Option<u16>,
+    /// Apply only to exchanges whose URL the workspace scope includes.
+    #[serde(default)]
+    pub in_scope_only: bool,
 }
 
 /// One match & replace step. Pattern actions read `pattern` as a regex (replacement may use
@@ -281,8 +284,9 @@ impl CompiledRule {
         host: &str,
         path: &str,
         status: Option<u16>,
+        in_scope: bool,
     ) -> bool {
-        if !self.raw.enabled {
+        if !self.raw.enabled || (self.raw.matcher.in_scope_only && !in_scope) {
             return false;
         }
         if self.raw.phase != RewritePhase::Both && self.raw.phase != phase {
@@ -521,7 +525,8 @@ impl RewriteEngine {
     }
 
     /// Apply matching request-phase rewrite rules in priority order. First-line rules may
-    /// change `method` and `path`.
+    /// change `method` and `path`. `in_scope`: the workspace scope includes the request's URL
+    /// (rules marked in-scope only skip it otherwise).
     pub fn apply_request(
         &self,
         method: &mut String,
@@ -529,6 +534,7 @@ impl RewriteEngine {
         path: &mut String,
         headers: &mut HeaderList,
         body: &mut Vec<u8>,
+        in_scope: bool,
     ) -> Vec<RewriteTraceEntry> {
         let rules = self
             .rules
@@ -538,7 +544,7 @@ impl RewriteEngine {
         let mut trace = Vec::new();
         let vars = self.variables();
         for rule in &rules {
-            if !rule.matches(RewritePhase::Request, method, host, path, None) {
+            if !rule.matches(RewritePhase::Request, method, host, path, None, in_scope) {
                 continue;
             }
             for action in &rule.actions {
@@ -571,6 +577,7 @@ impl RewriteEngine {
         host: &str,
         path: &str,
         status: u16,
+        in_scope: bool,
     ) -> bool {
         self.rules
             .read()
@@ -580,11 +587,20 @@ impl RewriteEngine {
                 rule.actions
                     .iter()
                     .any(|a| matches!(a, CompiledAction::ReplaceBody(_)))
-                    && rule.matches(RewritePhase::Response, method, host, path, Some(status))
+                    && rule.matches(
+                        RewritePhase::Response,
+                        method,
+                        host,
+                        path,
+                        Some(status),
+                        in_scope,
+                    )
             })
     }
 
-    /// Apply matching response-phase rewrite rules in priority order.
+    /// Apply matching response-phase rewrite rules in priority order; `in_scope` as for
+    /// [`Self::apply_request`].
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_response(
         &self,
         method: &str,
@@ -593,6 +609,7 @@ impl RewriteEngine {
         status: &mut u16,
         headers: &mut HeaderList,
         body: &mut Vec<u8>,
+        in_scope: bool,
     ) -> Vec<RewriteTraceEntry> {
         let rules = self
             .rules
@@ -604,7 +621,14 @@ impl RewriteEngine {
         let mut method = method.to_string();
         let mut path_copy = path.to_string();
         for rule in &rules {
-            if !rule.matches(RewritePhase::Response, &method, host, path, Some(*status)) {
+            if !rule.matches(
+                RewritePhase::Response,
+                &method,
+                host,
+                path,
+                Some(*status),
+                in_scope,
+            ) {
                 continue;
             }
             for action in &rule.actions {
@@ -865,6 +889,7 @@ mod tests {
             &mut path,
             &mut headers,
             &mut body,
+            true,
         );
         assert_eq!(headers.get("Authorization"), Some("Bearer abc$1"));
         let id = headers.get("X-Request-Id").unwrap_or_default().to_string();
@@ -879,6 +904,43 @@ mod tests {
             body, b"user=abc$1",
             "variable $ is literal, $1 still expands"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn in_scope_only_rules_skip_out_of_scope_exchanges() -> Result<(), Box<dyn std::error::Error>> {
+        let engine = RewriteEngine::new();
+        engine.upsert_rule(RewriteRule {
+            phase: RewritePhase::Both,
+            matcher: RewriteMatcher {
+                in_scope_only: true,
+                ..RewriteMatcher::default()
+            },
+            ..set_header_rule("scoped", "X-Scoped", "1")
+        })?;
+        engine.upsert_rule(set_header_rule("any", "X-Any", "1"))?;
+        let run = |in_scope: bool| {
+            let mut headers = HeaderList::new();
+            engine.apply_request(
+                &mut "GET".to_string(),
+                "h",
+                &mut "/".to_string(),
+                &mut headers,
+                &mut Vec::new(),
+                in_scope,
+            );
+            (headers.contains("X-Scoped"), headers.contains("X-Any"))
+        };
+        assert_eq!(run(true), (true, true));
+        assert_eq!(run(false), (false, true));
+
+        let mut out = HeaderList::new();
+        let trace =
+            engine.apply_response("GET", "h", "/", &mut 200, &mut out, &mut Vec::new(), false);
+        assert!(trace.is_empty() && !out.contains("X-Scoped"));
+        // A rule saved before the option existed reads as applying everywhere.
+        let old: RewriteMatcher = serde_json::from_str(r#"{"host_regex":null}"#)?;
+        assert!(!old.in_scope_only);
         Ok(())
     }
 
@@ -953,6 +1015,7 @@ mod tests {
             &mut req_path,
             &mut req_headers,
             &mut req_body,
+            true,
         );
         assert_eq!(req_trace.len(), 1);
         assert_eq!(req_body, b"hello-expanded-world");
@@ -969,6 +1032,7 @@ mod tests {
             &mut status,
             &mut resp_headers,
             &mut resp_body,
+            true,
         );
         assert_eq!(resp_trace.len(), 1);
         assert_eq!(resp_body, b"say hello-expanded-world!");
@@ -985,6 +1049,7 @@ mod tests {
             &mut status,
             &mut untouched_headers,
             &mut untouched_body,
+            true,
         );
         assert!(no_trace.is_empty());
         assert_eq!(untouched_headers.get("Content-Length"), Some("4"));
@@ -1035,6 +1100,7 @@ mod tests {
             &mut "/".to_string(),
             &mut headers,
             &mut Vec::new(),
+            true,
         );
         let lines: Vec<(&str, &str)> = headers.iter().collect();
         assert_eq!(
@@ -1081,6 +1147,7 @@ mod tests {
             &mut path,
             &mut HeaderList::new(),
             &mut body,
+            true,
         );
         assert_eq!(
             (method.as_str(), path.as_str()),
@@ -1096,6 +1163,7 @@ mod tests {
             &mut status,
             &mut HeaderList::new(),
             &mut Vec::new(),
+            true,
         );
         assert_eq!(status, 403, "a status line left without a code is ignored");
         assert!(matches!(

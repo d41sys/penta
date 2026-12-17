@@ -1,0 +1,326 @@
+//! The command a tool's run form stands for: an action's argument template filled with the
+//! values typed in the form, each argument quoted the way a POSIX shell reads it, so a value
+//! with a space or a `;` stays one argument when the line is pasted at the prompt.
+
+use std::collections::BTreeMap;
+
+use penta_plugins::{ActionParam, ParamKind, quote_command};
+
+use super::registry::ToolAction;
+
+/// A parameter's name as the form's label: `target_url` is "Target url".
+pub(super) fn label(key: &str) -> String {
+    let mut words = key.replace(['_', '-'], " ");
+    if let Some(first) = words.get(..1) {
+        words = first.to_uppercase() + &words[1..];
+    }
+    words
+}
+
+/// The first character of `text` that may not be pasted, by the one rule the Terminal's paste
+/// applies (`penta_pty::first_unreviewable_char`): a control character or tab, a space that is
+/// not the ASCII one, a bidirectional control, a zero-width, tag or variation character, a filler
+/// or a blank braille cell. What the preview refuses is exactly what the paste would refuse.
+pub(super) fn unprintable(text: &str) -> Option<char> {
+    penta_pty::first_unreviewable_char(text).map(|(_, c)| c)
+}
+
+/// `text` with every character [`unprintable`] writes as `\u{..}`, so it shows as it is.
+pub(super) fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unprintable(c.encode_utf8(&mut [0; 4])).is_some() {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Why `command` may not be put at the prompt, naming the character: the line under the preview.
+pub(super) fn refusal(command: &str) -> Option<String> {
+    unprintable(command).map(|c| {
+        format!(
+            "The command holds an invisible character (U+{:04X}). Remove it first.",
+            u32::from(c)
+        )
+    })
+}
+
+/// One value of a form, checked against what its parameter declares. A value that begins with
+/// `-` is refused for every tool: the tool would read it as an option.
+fn checked(key: &str, spec: &ActionParam, value: &str) -> Result<(), String> {
+    if unprintable(value).is_some() {
+        return Err(format!(
+            "{} holds a control or invisible character.",
+            label(key)
+        ));
+    }
+    if value.starts_with('-') && spec.kind() != ParamKind::Integer {
+        return Err(format!(
+            "{} starts with '-' and would be read as an option.",
+            label(key)
+        ));
+    }
+    match spec.kind() {
+        ParamKind::Integer if value.parse::<i64>().is_err() => {
+            Err(format!("{} must be a whole number.", label(key)))
+        }
+        ParamKind::Enum if !spec.values.iter().any(|v| v == value) => Err(format!(
+            "{} must be one of: {}.",
+            label(key),
+            spec.values.join(", ")
+        )),
+        ParamKind::Url if !(value.starts_with("http://") || value.starts_with("https://")) => {
+            Err(format!("{} must be an http(s) URL.", label(key)))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The values of a list parameter: one per line, blanks left out.
+pub(super) fn list_items(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// The text of `key` as typed, trimmed; `None` when blank.
+fn typed<'a>(values: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    values.get(key).map(|v| v.trim()).filter(|v| !v.is_empty())
+}
+
+/// The command line of `action` over the typed `values`, or what is still to fill in.
+pub(super) fn render(
+    action: &ToolAction,
+    values: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let spec = |key: &str| action.params.iter().find(|(k, _)| k == key).map(|(_, p)| p);
+    let mut args: Vec<String> = action.command.iter().skip(1).cloned().collect();
+    for template in &action.args_template {
+        let whole = template
+            .strip_prefix("{{")
+            .and_then(|s| s.strip_suffix("}}"))
+            .map(str::trim)
+            .and_then(|key| spec(key).map(|p| (key, p)));
+        if let Some((key, param)) = whole {
+            let flag = param.flag.iter().cloned();
+            match param.kind() {
+                ParamKind::Bool => {
+                    if typed(values, key) == Some("true") {
+                        args.extend(flag);
+                    }
+                }
+                ParamKind::List => {
+                    let items = values.get(key).map(|v| list_items(v)).unwrap_or_default();
+                    if items.is_empty() {
+                        if param.required {
+                            return Err(format!("Fill in {}.", label(key).to_lowercase()));
+                        }
+                        continue;
+                    }
+                    for item in &items {
+                        checked(key, param, item)?;
+                    }
+                    args.extend(flag);
+                    args.extend(items.into_iter().map(str::to_string));
+                }
+                _ => match typed(values, key) {
+                    None if param.required => {
+                        return Err(format!("Fill in {}.", label(key).to_lowercase()));
+                    }
+                    None => {}
+                    Some(value) => {
+                        checked(key, param, value)?;
+                        args.extend(flag);
+                        args.push(value.to_string());
+                    }
+                },
+            }
+            continue;
+        }
+        // A placeholder inside a longer argument: an optional parameter left blank drops the
+        // whole argument.
+        let mut arg = template.clone();
+        let mut dropped = false;
+        while let Some(start) = arg.find("{{") {
+            let Some(len) = arg[start + 2..].find("}}") else {
+                return Err(format!(
+                    "The template '{template}' has an unclosed placeholder."
+                ));
+            };
+            let key = arg[start + 2..start + 2 + len].trim().to_string();
+            let Some(param) = spec(&key) else {
+                return Err(format!("The template names no parameter '{key}'."));
+            };
+            let value = match typed(values, &key) {
+                Some(value) => {
+                    checked(&key, param, value)?;
+                    value.to_string()
+                }
+                None if param.required => {
+                    return Err(format!("Fill in {}.", label(&key).to_lowercase()));
+                }
+                None => {
+                    dropped = true;
+                    String::new()
+                }
+            };
+            arg.replace_range(start..start + len + 4, &value);
+        }
+        if !dropped {
+            args.push(arg);
+        }
+    }
+    let program = action.command.first().map_or("", String::as_str);
+    Ok(quote_command(program, &args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn param(kind: &str, required: bool, flag: Option<&str>, values: &[&str]) -> ActionParam {
+        ActionParam {
+            param_type: kind.to_string(),
+            required,
+            scope_checked: false,
+            values: values.iter().map(|v| (*v).to_string()).collect(),
+            flag: flag.map(str::to_string),
+            description: None,
+        }
+    }
+
+    /// `ffuf -u {{target_url}}/FUZZ -w {{wordlist}} {{rate}} {{verbose}} {{codes}}`
+    fn fuzz() -> ToolAction {
+        ToolAction {
+            name: "fuzz".to_string(),
+            description: "Fuzz paths".to_string(),
+            command: vec!["ffuf".to_string()],
+            args_template: [
+                "-u",
+                "{{target_url}}/FUZZ",
+                "-w",
+                "{{wordlist}}",
+                "{{rate}}",
+                "{{verbose}}",
+                "{{codes}}",
+            ]
+            .map(String::from)
+            .to_vec(),
+            params: vec![
+                (
+                    "codes".into(),
+                    param("enum", false, Some("-mc"), &["200", "403"]),
+                ),
+                ("rate".into(), param("integer", false, Some("-rate"), &[])),
+                ("target_url".into(), param("string", true, None, &[])),
+                ("verbose".into(), param("bool", false, Some("-v"), &[])),
+                ("wordlist".into(), param("string", true, None, &[])),
+            ],
+        }
+    }
+
+    fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_blank_required_option_is_named_and_a_blank_optional_one_is_left_out() {
+        let a = fuzz();
+        assert_eq!(
+            render(&a, &values(&[("wordlist", "w.txt")])),
+            Err("Fill in target url.".to_string())
+        );
+        assert_eq!(
+            render(
+                &a,
+                &values(&[
+                    ("target_url", "http://127.0.0.1:3000"),
+                    ("wordlist", "w.txt")
+                ])
+            ),
+            Ok("ffuf -u http://127.0.0.1:3000/FUZZ -w w.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn an_option_changes_the_command() {
+        let a = fuzz();
+        let base = [("target_url", "http://h"), ("wordlist", "w.txt")];
+        let plain = render(&a, &values(&base));
+        let mut more = values(&base);
+        more.insert("verbose".into(), "true".into());
+        more.insert("codes".into(), "403".into());
+        more.insert("rate".into(), "20".into());
+        assert_eq!(plain, Ok("ffuf -u http://h/FUZZ -w w.txt".to_string()));
+        assert_eq!(
+            render(&a, &more),
+            Ok("ffuf -u http://h/FUZZ -w w.txt -rate 20 -v -mc 403".to_string())
+        );
+    }
+
+    #[test]
+    fn a_value_with_shell_metacharacters_stays_one_quoted_argument() {
+        let line = render(
+            &fuzz(),
+            &values(&[
+                ("target_url", "http://h/a b;$(id)"),
+                ("wordlist", "it's `x` | y > z"),
+            ]),
+        );
+        assert_eq!(
+            line,
+            Ok("ffuf -u 'http://h/a b;$(id)/FUZZ' -w 'it'\\''s `x` | y > z'".to_string())
+        );
+    }
+
+    #[test]
+    fn a_value_that_does_not_fit_its_type_is_refused() {
+        let a = fuzz();
+        let base = [("target_url", "http://h"), ("wordlist", "w")];
+        let with = |key: &str, value: &str| {
+            let mut v = values(&base);
+            v.insert(key.into(), value.into());
+            v
+        };
+        assert_eq!(
+            render(&a, &with("rate", "fast")),
+            Err("Rate must be a whole number.".to_string())
+        );
+        assert!(render(&a, &with("wordlist", "bad\nline")).is_err_and(|e| e.contains("control")));
+        assert!(render(&a, &with("codes", "500")).is_err());
+        // A value that begins with '-' is refused whatever the tool's tier.
+        assert!(render(&a, &with("wordlist", "-o")).is_err_and(|e| e.contains("option")));
+        assert!(
+            render(&a, &with("rate", "-5")).is_ok(),
+            "a negative number is a number"
+        );
+    }
+
+    #[test]
+    fn invisible_characters_are_named_and_shown_as_escapes() {
+        for c in [
+            '\u{202e}', '\u{200b}', '\u{2066}', '\u{feff}', '\t', '\u{7}',
+        ] {
+            let line = format!("ls {c}x");
+            assert_eq!(unprintable(&line), Some(c), "{c:?}");
+            assert!(refusal(&line).is_some_and(|m| m.contains("invisible character")));
+            assert!(!visible(&line).contains(c), "{c:?} is written out");
+        }
+        assert_eq!(visible("a\u{202e}b\tc"), "a\\u{202e}b\\u{9}c");
+        assert_eq!(refusal("httpx -u http://h/é"), None);
+        assert!(
+            render(
+                &fuzz(),
+                &values(&[("target_url", "http://h\u{202e}"), ("wordlist", "w")])
+            )
+            .is_err()
+        );
+    }
+}

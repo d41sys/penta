@@ -1,0 +1,162 @@
+== open-panel
+press reverse-open
+tick 300
+settle
+expect reverse-open-panel x > -1
+== open-filtered-empty
+focus reverse-open-search:input
+type zz-no-such-file-zz
+tick 100
+settle
+== error
+focus reverse-open-search:input
+key a cmd
+type notes.md
+tick 100
+press reverse-open-file-0
+tick 500
+settle
+tick 300
+settle
+expect reverse-error x > -1
+== listing
+press reverse-open
+tick 300
+focus reverse-open-search:input
+type samples/hello
+tick 100
+press reverse-open-file-0
+tick 500
+settle
+tick 300
+settle
+expect reverse-summary x > -1
+expect reverse-nav x > -1
+expect reverse-main x > -1
+== listing-cursor
+press reverse-line-4
+tick 100
+settle
+== xrefs-of-function
+press reverse-function:0
+tick 100
+settle
+== navigated
+press reverse-xrefs-0
+tick 100
+settle
+== back
+press reverse-back
+tick 100
+settle
+== rename
+press reverse-rename
+tick 200
+settle
+== rename-error
+focus reverse-edit-name:input
+key a cmd
+type bad name
+press reverse-edit-save
+tick 100
+settle
+== renamed
+focus reverse-edit-name:input
+key a cmd
+type verify_key
+press reverse-edit-save
+tick 200
+settle
+== comment
+press reverse-comment
+tick 200
+settle
+== commented
+focus reverse-edit-comment:area
+type compares the key's checksum
+press reverse-edit-save
+tick 200
+settle
+== functions-none
+focus reverse-function-search:input
+type zz-no-such-function-zz
+tick 100
+settle
+expect reverse-functions-none x > -1
+== pseudo-c
+press reverse-functions-clear
+press reverse-tabs:1
+tick 100
+settle
+== hex
+press reverse-tabs:2
+tick 100
+settle
+expect reverse-hex-row:0 x > -1
+== hex-goto-error
+focus reverse-hex-goto:input
+type zzzz
+key Enter
+tick 100
+settle
+== hex-goto
+focus reverse-hex-goto:input
+key a cmd
+type 0x1000
+key Enter
+tick 100
+settle
+== headers
+press reverse-tabs:3
+tick 100
+settle
+expect reverse-headers-scroll x > -1
+== sections
+press reverse-nav-tabs:1
+tick 100
+settle
+expect reverse-section:0 x > -1
+== section-chosen
+press reverse-section:1
+tick 100
+settle
+== symbols
+press reverse-nav-tabs:2
+tick 100
+settle
+== symbols-imports
+press reverse-symbol-kind:1
+tick 100
+settle
+== symbols-none
+focus reverse-symbol-search:input
+type zz-no-such-symbol-zz
+tick 100
+settle
+expect reverse-symbols-none x > -1
+== strings
+press reverse-symbols-clear
+press reverse-nav-tabs:3
+tick 100
+settle
+expect reverse-string:0 x > -1
+== string-chosen
+press reverse-string:0
+tick 100
+settle
+== strings-utf16-none
+press reverse-string-enc:2
+tick 100
+settle
+== strings-none
+press reverse-string-enc:0
+focus reverse-string-search:input
+type zz-no-such-string-zz
+tick 100
+settle
+expect reverse-strings-none x > -1
+== functions
+press reverse-strings-clear
+press reverse-nav-tabs:0
+tick 100
+settle

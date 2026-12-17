@@ -1,4 +1,4 @@
-//! Intruder pane: Target & Positions, Payloads & Grep, and live Results & Execution wired
+//! Intruder pane: Positions, Payloads, Settings (request engine and grep) and Results, wired
 //! directly to `penta_proxy::preview_intruder_attack`, `penta_proxy::builtin_intruder_presets`,
 //! and `penta_proxy::run_intruder_attack` under workspace `ScopePolicy` and `EgressPacer`.
 
@@ -6,26 +6,34 @@ mod host;
 mod payloads;
 mod positions;
 mod results;
+mod sets;
 
+use std::cell::RefCell;
+use std::ops::Deref;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use penta_core::HeaderList;
-use penta_proxy::payloads::{DEFAULT_URL_ENCODE_CHARS, PayloadSet, PayloadSource};
+use penta_proxy::payloads::PayloadSet;
+use penta_proxy::replay::RedirectMode;
 use penta_proxy::{
     AttackControl, GrepSettings, IntruderAttack, IntruderConfig, IntruderMode, IntruderPreview,
     IntruderRow, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS, ResourcePool,
     builtin_intruder_presets, preview_intruder_attack,
 };
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Align, Cx, El, Family, Theme, col, row};
+use weft::kit::{ContextMenuModel, Tone};
+use weft::{Act, Builtin, Cx, El, Theme, col};
 
 use crate::App;
-use crate::host::Detail;
 use crate::http_text::parse_request;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, grid, space, text_w};
+use crate::panes::editor::pair;
+use crate::panes::history::HistoryDetail;
+use crate::panes::message::Message;
+use crate::ui::{self, Item, Kind, Size, Tokens, space, text_w};
 
 use host::ControlAction;
+pub use sets::EditablePayloadSet;
 
 pub const MODES: &[(IntruderMode, &str)] = &[
     (IntruderMode::Sniper, "Sniper"),
@@ -48,28 +56,48 @@ pub enum Tab {
     #[default]
     Positions,
     Payloads,
+    Settings,
     Results,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Positions, Tab::Payloads, Tab::Results];
+    const ALL: [Tab; 4] = [Tab::Positions, Tab::Payloads, Tab::Settings, Tab::Results];
 
     fn id(self) -> &'static str {
         match self {
             Tab::Positions => "positions",
             Tab::Payloads => "payloads",
+            Tab::Settings => "settings",
             Tab::Results => "results",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Tab::Positions => "Target & Positions",
+            Tab::Positions => "Positions",
             Tab::Payloads => "Payloads",
+            Tab::Settings => "Settings",
             Tab::Results => "Results",
         }
     }
 }
+
+/// The Results toolbar's open panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Panel {
+    #[default]
+    None,
+    Filter,
+    Columns,
+}
+
+/// The Results table's columns that can be hidden, in the table's order.
+pub const OPTIONAL_COLUMNS: [(&str, &str); 4] = [
+    ("length", "Length"),
+    ("duration", "Duration"),
+    ("grep", "Grep match"),
+    ("error", "Error or stop"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttackStatus {
@@ -77,6 +105,129 @@ pub enum AttackStatus {
     Paused,
     Stopped,
     Finished,
+}
+
+/// The attack's results and the order the table shows them in. The order is worked out when
+/// asked for and kept until the rows, the filter or the sort change, so a view run that changes
+/// none of them (a hover, a chosen row, a key typed in another field) neither filters nor sorts
+/// the whole attack.
+#[derive(Default)]
+pub struct Results {
+    rows: Vec<IntruderRow>,
+    /// Bumped by every change of `rows`.
+    rev: u64,
+    /// Rows that stand for a request sent (index above 0).
+    sent: usize,
+    /// A row came in with an index below an earlier one's.
+    unordered: bool,
+    shown: RefCell<Option<(ShownKey, Shown)>>,
+}
+
+/// What the order of the table was worked out from.
+#[derive(Clone, PartialEq, Eq)]
+struct ShownKey {
+    rev: u64,
+    needle: String,
+    flagged_only: bool,
+    sort_key: ResultSortKey,
+    descending: bool,
+}
+
+/// The rows the table shows, in order: (the row's index, its position in the results).
+pub type Shown = Rc<[(usize, usize)]>;
+
+impl Deref for Results {
+    type Target = [IntruderRow];
+
+    fn deref(&self) -> &[IntruderRow] {
+        &self.rows
+    }
+}
+
+impl Results {
+    /// The results of a finished attack, replacing what streamed in.
+    pub fn replace(&mut self, rows: Vec<IntruderRow>) {
+        self.sent = rows.iter().filter(|r| r.index > 0).count();
+        self.unordered = rows.windows(2).any(|w| w[1].index <= w[0].index);
+        self.rows = rows;
+        self.rev += 1;
+    }
+
+    pub fn clear(&mut self) {
+        self.replace(Vec::new());
+    }
+
+    /// A result as it streams in; one for an index already held is ignored. Results arrive in
+    /// index order but for the ones a concurrent attack finishes early.
+    pub fn push(&mut self, row: IntruderRow) {
+        match self.rows.last() {
+            Some(last) if last.index >= row.index => {
+                if self.rows.iter().any(|r| r.index == row.index) {
+                    return;
+                }
+                self.unordered = true;
+            }
+            _ => {}
+        }
+        self.sent += usize::from(row.index > 0);
+        self.rows.push(row);
+        self.rev += 1;
+    }
+
+    /// Requests sent so far.
+    pub fn sent(&self) -> usize {
+        self.sent
+    }
+
+    /// The row of result `index`.
+    pub fn row(&self, index: usize) -> Option<&IntruderRow> {
+        if !self.unordered {
+            let at = self.rows.partition_point(|r| r.index < index);
+            return self.rows.get(at).filter(|r| r.index == index);
+        }
+        self.rows.iter().find(|r| r.index == index)
+    }
+
+    /// The rows `filter_and_sort_rows` keeps, in its order, as they were last worked out.
+    pub fn shown(
+        &self,
+        filter_text: &str,
+        flagged_only: bool,
+        sort_key: ResultSortKey,
+        descending: bool,
+    ) -> Shown {
+        let key = ShownKey {
+            rev: self.rev,
+            needle: filter_text.trim().to_ascii_lowercase(),
+            flagged_only,
+            sort_key,
+            descending,
+        };
+        if let Some((was, shown)) = &*self.shown.borrow()
+            && *was == key
+        {
+            return Rc::clone(shown);
+        }
+        let plain = key.needle.is_empty()
+            && !flagged_only
+            && sort_key == ResultSortKey::Index
+            && !self.unordered;
+        let shown: Shown = if plain {
+            let rows = self.rows.iter().enumerate();
+            if descending {
+                rows.rev().map(|(at, r)| (r.index, at)).collect()
+            } else {
+                rows.map(|(at, r)| (r.index, at)).collect()
+            }
+        } else {
+            filter_and_sort_rows(&self.rows, filter_text, flagged_only, sort_key, descending)
+                .into_iter()
+                .map(|at| (self.rows[at].index, at))
+                .collect()
+        };
+        *self.shown.borrow_mut() = Some((key, Rc::clone(&shown)));
+        shown
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,32 +240,8 @@ pub enum ResultSortKey {
     Duration,
 }
 
-#[derive(Clone, Debug)]
-pub struct EditablePayloadSet {
-    pub items_text: String,
-    pub url_encode_chars: String,
-}
-
-impl EditablePayloadSet {
-    pub fn new(items: &[&str]) -> Self {
-        Self {
-            items_text: items.join("\n"),
-            url_encode_chars: DEFAULT_URL_ENCODE_CHARS.to_string(),
-        }
-    }
-
-    pub fn parsed_items(&self) -> Vec<String> {
-        self.items_text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect()
-    }
-}
-
 pub struct State {
     pub tab: Tab,
-    pub tabs_open: bool,
     pub target: String,
     pub raw: String,
     pub mode: IntruderMode,
@@ -144,16 +271,44 @@ pub struct State {
     pub active_control: Option<Arc<AttackControl>>,
     pub status: Option<AttackStatus>,
     pub planned_for_run: usize,
+    /// Positions in the template, from [`template_positions`].
+    positions: usize,
     pub result_grep: GrepSettings,
-    pub rows: Vec<IntruderRow>,
+    pub rows: Results,
     pub filter_text: String,
     pub flagged_only: bool,
     pub sort_key: ResultSortKey,
     pub sort_desc: bool,
-    pub sort_open: bool,
+    pub panel: Panel,
+    /// The result row whose message menu is open, and the menu.
+    pub menu_row: Option<usize>,
+    pub row_menu: ContextMenuModel,
+    /// Whether each of [`OPTIONAL_COLUMNS`] is shown.
+    pub shown_columns: [bool; 4],
+    /// The table's share of the Results body over the selected result.
+    pub results_split: ui::SplitState,
+    /// The payload sets' share of the Payloads page beside the chosen set's settings.
+    pub sets_split: ui::SplitState,
+    /// What Auto § did last, as words under the marker buttons.
+    pub marker_note: Option<String>,
+    /// The first payloads of each set as the attack would send them, or why it cannot say.
+    pub samples: Result<Vec<Vec<String>>, String>,
+    /// The payload the Add field holds.
+    pub add_payload: String,
+    /// Which of the payload type, Copy from and processing rule (by index) selects is open.
+    pub type_open: bool,
+    pub copy_open: bool,
+    pub rule_open: Option<usize>,
+    pub redirect_open: bool,
+    /// The workspace file the payload list loads from, and whether it is being read.
+    pub file_path: String,
+    pub loading_file: bool,
     pub selected_row: Option<usize>,
-    pub selected_detail: Option<Detail>,
+    /// The chosen result's exchange as History reads it, laid out for the shared pair.
+    pub detail: Option<HistoryDetail>,
+    pub detail_rev: u64,
     pub detail_error: Option<String>,
+    pub pair: pair::State,
 }
 
 impl Default for State {
@@ -161,7 +316,6 @@ impl Default for State {
         let presets: Vec<(String, Vec<String>)> = builtin_intruder_presets().into_iter().collect();
         let mut s = Self {
             tab: Tab::Positions,
-            tabs_open: false,
             target: "http://127.0.0.1:3000".to_string(),
             raw: "GET /api/invoices/§101§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n".to_string(),
             mode: IntruderMode::Sniper,
@@ -182,6 +336,7 @@ impl Default for State {
                 jitter_ms: 0,
                 retries: 0,
                 throttle_statuses: vec![429, 503],
+                redirects: RedirectMode::Never,
             },
             max_requests: 500,
             send_baseline: true,
@@ -198,16 +353,33 @@ impl Default for State {
             active_control: None,
             status: None,
             planned_for_run: 0,
+            positions: 0,
             result_grep: GrepSettings::default(),
-            rows: Vec::new(),
+            rows: Results::default(),
             filter_text: String::new(),
             flagged_only: false,
             sort_key: ResultSortKey::Index,
             sort_desc: false,
-            sort_open: false,
+            panel: Panel::None,
+            menu_row: None,
+            row_menu: ContextMenuModel::default(),
+            shown_columns: [true; 4],
+            results_split: ui::SplitState::new(0.5),
+            sets_split: ui::SplitState::default(),
+            marker_note: None,
+            samples: Ok(Vec::new()),
+            add_payload: String::new(),
+            type_open: false,
+            copy_open: false,
+            rule_open: None,
+            redirect_open: false,
+            file_path: String::new(),
+            loading_file: false,
             selected_row: None,
-            selected_detail: None,
+            detail: None,
+            detail_rev: 0,
             detail_error: None,
+            pair: pair::State::default(),
         };
         s.refresh_preview();
         s
@@ -222,8 +394,17 @@ impl State {
         )
     }
 
-    pub fn ensure_payload_sets(&mut self) {
-        let needed = set_count_for(self.mode, marker_count(&self.raw));
+    /// Positions the engine finds in the template, also while Target URL does not parse.
+    pub fn position_count(&self) -> usize {
+        self.positions
+    }
+
+    /// Payload sets the current mode needs for the template's positions.
+    pub fn set_count(&self) -> usize {
+        set_count_for(self.mode, self.position_count())
+    }
+
+    fn ensure_payload_sets(&mut self, needed: usize) {
         while self.payload_sets.len() < needed {
             self.payload_sets.push(EditablePayloadSet::new(&[]));
         }
@@ -233,13 +414,22 @@ impl State {
     }
 
     pub fn refresh_preview(&mut self) {
-        self.ensure_payload_sets();
+        self.positions = template_positions(self);
+        self.ensure_payload_sets(self.set_count());
         match build_attack(self) {
             Ok(attack) => {
                 self.build_error = None;
-                self.preview = Some(preview_intruder_attack(&attack));
+                let preview = preview_intruder_attack(&attack);
+                self.samples = penta_proxy::payloads::build_payload_lists(
+                    &attack.payload_sets,
+                    &preview.positions,
+                    SAMPLE_PAYLOADS,
+                )
+                .map_err(|e| e.to_string());
+                self.preview = Some(preview);
             }
             Err(err) => {
+                self.samples = Err(err.clone());
                 self.build_error = Some(err);
                 self.preview = None;
             }
@@ -247,127 +437,238 @@ impl State {
     }
 }
 
+/// How many payloads of a set the Payloads page previews.
+pub const SAMPLE_PAYLOADS: usize = 8;
+
 pub fn recompute_preview(app: &mut App) {
     app.intruder.refresh_preview();
 }
 
 pub fn opened(app: &mut App, _act: &mut Act) {
     app.intruder.refresh_preview();
+    pair::load_wrap(app, |s| &mut s.intruder.pair);
+}
+
+/// The header's sub-tabs (`panes::subtabs`); Results counts its rows.
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    let at = Tab::ALL
+        .iter()
+        .position(|&x| x == app.intruder.tab)
+        .unwrap_or(0);
+    let mut tabs = super::sections("intruder-tabs", Tab::ALL.map(Tab::label), at);
+    for (tab, kind) in tabs.iter_mut().zip(Tab::ALL) {
+        if kind == Tab::Results && !app.intruder.rows.is_empty() {
+            tab.count = Some(app.intruder.rows.len());
+        }
+    }
+    tabs
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    if let Some(&tab) = Tab::ALL.get(index) {
+        app.intruder.tab = tab;
+    }
+}
+
+/// The island header's actions (`panes::header_actions`): none. Start attack sits at the end
+/// of every section's toolbar, so it is in reach from each.
+pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
+    Vec::new()
+}
+
+/// `msg`'s request as a text template these tools can edit and send, or why it cannot be one.
+///
+/// `msg.request` is display text: a body the recorder decoded (gzip, br) shows decoded under
+/// its `Content-Encoding` header, and a binary body shows as a placeholder. The decoded text is
+/// what an attack edits, so the header that no longer describes it goes; a body the text
+/// cannot hold (not UTF-8, not a decoding of the bytes) is refused.
+pub(crate) fn editable_request(msg: &Message) -> Result<String, String> {
+    let Some(bytes) = msg.request_body.as_deref().filter(|b| !b.is_empty()) else {
+        return Ok(msg.request.clone());
+    };
+    let (head, sep, text) = match msg.request.find("\r\n\r\n") {
+        Some(at) => (&msg.request[..at], "\r\n\r\n", &msg.request[at + 4..]),
+        None => match msg.request.find("\n\n") {
+            Some(at) => (&msg.request[..at], "\n\n", &msg.request[at + 2..]),
+            None => (msg.request.as_str(), "\n\n", ""),
+        },
+    };
+    if text.as_bytes() == bytes {
+        return Ok(msg.request.clone());
+    }
+    let is_encoding = |line: &str| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("content-encoding"))
+    };
+    let encoded = head.lines().any(is_encoding);
+    // What the recorder shows for a body it could not turn into text.
+    let placeholder = text == format!("[Binary body, {} bytes]", bytes.len());
+    if encoded && !placeholder && !text.is_empty() {
+        let nl = if sep == "\r\n\r\n" { "\r\n" } else { "\n" };
+        let kept: Vec<&str> = head
+            .lines()
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !is_encoding(l))
+            .collect();
+        return Ok(format!("{}{sep}{text}", kept.join(nl)));
+    }
+    if !encoded && let Ok(body) = std::str::from_utf8(bytes) {
+        return Ok(format!("{head}{sep}{body}"));
+    }
+    Err(format!(
+        "The request body is {} bytes of binary data, and these tools edit requests as text. Send it to Repeater, which keeps the exact bytes.",
+        bytes.len()
+    ))
+}
+
+/// Load `msg` into this tool and show it (`panes::message::send`): its origin becomes the
+/// target and its request the template, with positions auto-marked (query, cookie and body
+/// values) as Auto § does. A body the template cannot hold as text is refused with a toast.
+pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
+    let request = match editable_request(msg) {
+        Ok(r) => r,
+        Err(why) => {
+            app.toast(Tone::Warning, format!("Not sent to Intruder: {why}"));
+            return;
+        }
+    };
+    let s = &mut app.intruder;
+    if let Ok(origin) = parse_target_origin(&msg.url) {
+        s.target = origin;
+    } else if !msg.host.is_empty() {
+        s.target = format!("http://{}", msg.host);
+    }
+    s.raw = auto_markers(&request);
+    s.tab = Tab::Positions;
+    s.refresh_preview();
+    app.open_pane(act, Pane::Intruder);
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Intruder);
     let size = Size::of(width);
     let s = &app.intruder;
-
-    let tab_idx = Tab::ALL.iter().position(|&x| x == s.tab).unwrap_or(0);
-    let labels = Tab::ALL.map(|tab| match tab {
-        Tab::Results if !s.rows.is_empty() => format!("{} ({})", tab.label(), s.rows.len()),
-        _ => tab.label().to_string(),
-    });
-    let full_tabs_w: f32 = labels
-        .iter()
-        .map(|l| text_w(tk.text.label.size, l) + 2.0 * space::MD + space::XXS)
-        .sum::<f32>()
-        + space::SM;
-
-    let running = s.is_running();
-    let action_w = if running {
-        control_w(t, "Resume", false) + control_w(t, "Cancel", false) + tk.gap
-    } else {
-        control_w(t, "Start attack", false)
+    let body = match s.tab {
+        Tab::Positions => positions::view(app, cx, size, width),
+        Tab::Payloads => payloads::view(app, cx, size, width),
+        Tab::Settings => payloads::settings_view(app, cx, size, width),
+        Tab::Results => results::view(app, cx, width),
     };
-    let positions = marker_count(&s.raw);
-    let planned = s.preview.as_ref().map_or(0, |p| p.planned_requests);
-    let badge_text = format!("{positions} § · {planned} req");
-    let badge_w = text_w(tk.text.label.size, &badge_text) + space::LG;
+    col().key("intruder-pane").w_full().h_full().child(
+        col()
+            .key(format!("intruder-body-{}", s.tab.id()))
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .child(body),
+    )
+}
 
-    let room = width - 2.0 * tk.inset - action_w - 2.0 * tk.gap - tk.control_h;
-    let tabs_size = if full_tabs_w > room {
-        Size::Compact
+/// The chosen result's request or response as find reads it, built when called; `None` while
+/// no result is shown.
+pub(crate) fn find_text(app: &App, request: bool) -> Option<impl Fn() -> String + '_> {
+    let s = &app.intruder;
+    let d = s.detail.as_ref().filter(|d| {
+        s.rows
+            .row(s.selected_row.unwrap_or(usize::MAX))
+            .is_some_and(|r| r.traffic_id == Some(d.detail.record.id))
+    })?;
+    let (side, mode) = if request {
+        (&d.view.request, s.pair.request)
     } else {
-        size
+        (&d.view.response, s.pair.response)
     };
-    let tabs_w = if tabs_size == Size::Compact {
-        160.0
-    } else {
-        full_tabs_w
-    };
+    (!side.empty).then_some(move || side.find_text(mode))
+}
 
-    let tabs = ui::segmented("intruder-tabs", "Intruder view", labels)
-        .selected(Some(tab_idx))
-        .on_select(|app: &mut App, _, i| {
-            app.intruder.tabs_open = false;
-            if let Some(&tab) = Tab::ALL.get(i) {
-                app.intruder.tab = tab;
-            }
-        })
-        .fold(tabs_size, s.tabs_open, |app: &mut App, open| {
-            app.intruder.tabs_open = open;
-        })
-        .build(cx);
-
-    let can_start = s.build_error.is_none()
+/// Whether the attack as configured can start.
+fn can_start(s: &State) -> bool {
+    s.build_error.is_none()
         && s.preview
             .as_ref()
-            .is_some_and(|p| p.error.is_none() && p.planned_requests > 0);
+            .is_some_and(|p| p.error.is_none() && p.planned_requests > 0)
+}
 
-    let mut tb = ui::toolbar("intruder-toolbar", width)
-        .start(Item::new(tabs, tabs_w))
-        .end(
-            Item::new(
-                ui::tag(cx, badge_text.clone(), Tone::Neutral).key("intruder-summary-tag"),
-                badge_w,
-            )
-            .fold(1, MenuOption::new(badge_text).disabled(true)),
-        );
+/// `2 positions, 10 requests`: what the attack as configured would do.
+pub(super) fn plan_summary(s: &State) -> String {
+    let positions = s.position_count();
+    let planned = s.preview.as_ref().map_or(0, |p| p.planned_requests);
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    format!(
+        "{}, {}",
+        plural(positions, "position", "positions"),
+        plural(planned, "request", "requests")
+    )
+}
 
-    if running {
-        if s.status == Some(AttackStatus::Paused) {
-            let resume_btn = ui::button(cx, "intruder-resume", "Resume", Kind::Primary)
-                .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Resume))
-                .build(cx);
-            tb = tb.end(Item::new(resume_btn, control_w(t, "Resume", false)));
-        } else {
-            let pause_btn = ui::button(cx, "intruder-pause", "Pause", Kind::Quiet)
-                .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Pause))
-                .build(cx);
-            tb = tb.end(Item::new(pause_btn, control_w(t, "Pause", false)));
-        }
-        let cancel_btn = ui::button(cx, "intruder-cancel", "Cancel", Kind::Danger)
-            .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Cancel))
-            .build(cx);
-        tb = tb.end(Item::new(cancel_btn, control_w(t, "Cancel", false)));
-    } else {
-        let start_btn = ui::button(cx, "intruder-start", "Start attack", Kind::Primary)
-            .disabled(!can_start)
+/// The end of every section's toolbar: Start attack (the pane's one primary action), or while
+/// an attack runs its progress, Pause or Resume, and Stop. Also how wide they are together.
+pub(super) fn attack_items(app: &App, cx: &Cx) -> (Vec<Item>, f32) {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.intruder;
+    if !s.is_running() {
+        let start = ui::button(cx, "intruder-start", "Start attack", Kind::Primary)
+            .icon(Builtin::Play)
+            .disabled(!can_start(s))
             .on_press(|app: &mut App, _| results::start_attack(app))
-            .build(cx);
-        tb = tb.end(Item::new(start_btn, control_w(t, "Start attack", false)));
+            .build(cx)
+            .tooltip("Run the attack; its rows appear in Results");
+        let w = ui::control_w(t, "Start attack", true);
+        return (vec![Item::new(start, w)], w);
     }
-
-    let body = match s.tab {
-        Tab::Positions => positions::view(app, cx, size),
-        Tab::Payloads => payloads::view(app, cx, size),
-        Tab::Results => results::view(app, cx, size, width),
+    let (sent, planned, _) = results::run_progress(s);
+    let progress = if s.status == Some(AttackStatus::Paused) {
+        format!("Paused at {sent} of {planned}")
+    } else {
+        format!("{sent} of {planned} sent")
     };
+    let progress_w = text_w(tk.text.label.size, &progress);
+    let toggle = if s.status == Some(AttackStatus::Paused) {
+        ui::button(cx, "intruder-resume", "Resume", Kind::Quiet)
+            .icon(Builtin::Play)
+            .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Resume))
+            .build(cx)
+    } else {
+        ui::button(cx, "intruder-pause", "Pause", Kind::Quiet)
+            .icon(Builtin::Pause)
+            .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Pause))
+            .build(cx)
+    };
+    let stop = ui::button(cx, "intruder-cancel", "Stop", Kind::Danger)
+        .icon(Builtin::CircleX)
+        .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Cancel))
+        .build(cx)
+        .tooltip("Stop the attack; the rows sent so far stay");
+    let (toggle_w, stop_w) = (
+        ui::control_w(t, "Resume", true),
+        ui::control_w(t, "Stop", true),
+    );
+    (
+        vec![
+            Item::new(
+                ui::text::label(t, progress.clone())
+                    .key("intruder-progress")
+                    .label(progress),
+                progress_w,
+            ),
+            Item::new(toggle, toggle_w),
+            Item::new(stop, stop_w),
+        ],
+        progress_w + toggle_w + stop_w + 2.0 * tk.gap,
+    )
+}
 
-    col()
-        .key("intruder-pane")
-        .w_full()
-        .h_full()
-        .child(tb.build(app, cx))
-        .child(ui::divider(t))
-        .child(
-            col()
-                .key(format!("intruder-body-{}", s.tab.id()))
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .child(body),
-        )
+/// About how wide a select of `options` is.
+pub(super) fn select_w<'a>(t: &Theme, options: impl IntoIterator<Item = &'a str>) -> f32 {
+    let tk = Tokens::of(t);
+    let longest = options
+        .into_iter()
+        .map(|o| text_w(tk.text.label.size, o))
+        .fold(0.0, f32::max);
+    longest + space::LG + space::XXL
 }
 
 // ---- Pure Intruder domain helpers --------------------------------------------------------
@@ -378,11 +679,6 @@ pub fn set_count_for(mode: IntruderMode, positions: usize) -> usize {
         IntruderMode::Sniper | IntruderMode::BatteringRam => 1,
         IntruderMode::Pitchfork | IntruderMode::ClusterBomb => positions.max(1),
     }
-}
-
-/// Count complete `§...§` marker pairs in `text`.
-pub fn marker_count(text: &str) -> usize {
-    text.chars().filter(|&c| c == '§').count() / 2
 }
 
 /// Strip every `§` marker from `text`.
@@ -443,6 +739,7 @@ pub fn auto_markers(raw: &str) -> String {
     } else {
         (clean.as_str(), "", "")
     };
+    let eol = if head.contains("\r\n") { "\r\n" } else { "\n" };
 
     let mut lines: Vec<String> = head
         .split('\n')
@@ -489,46 +786,119 @@ pub fn auto_markers(raw: &str) -> String {
         && !trimmed_body.contains('\n')
         && !trimmed_body.contains(' ')
     {
-        body.split('&')
+        // The body's closing line break stays outside the last marker.
+        let form = body.trim_end_matches(['\r', '\n']);
+        let marked = form
+            .split('&')
             .map(|pair| match pair.split_once('=') {
                 Some((k, v)) => format!("{k}=§{v}§"),
                 None => pair.to_string(),
             })
             .collect::<Vec<_>>()
-            .join("&")
+            .join("&");
+        format!("{marked}{}", &body[form.len()..])
     } else {
         body.to_string()
     };
 
-    format!("{}{sep}{marked_body}", lines.join("\n"))
+    format!("{}{sep}{marked_body}", lines.join(eol))
 }
 
+/// Mark the string, number and boolean values of a top-level JSON object where they stand, so
+/// the body keeps its key order, spacing and nested values.
 fn auto_mark_json_body(body: &str) -> String {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+    if !matches!(
+        serde_json::from_str::<serde_json::Value>(body),
+        Ok(serde_json::Value::Object(_))
+    ) {
         return body.to_string();
-    };
-    let Some(map) = val.as_object() else {
-        return body.to_string();
-    };
-    let mut parts = Vec::with_capacity(map.len());
-    for (k, v) in map {
-        let key_json = serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""));
-        let val_str = match v {
-            serde_json::Value::String(s) => {
-                let inner = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
-                if inner.len() >= 2 {
-                    format!("\"§{}§\"", &inner[1..inner.len() - 1])
-                } else {
-                    "\"§§\"".to_string()
-                }
-            }
-            serde_json::Value::Number(n) => format!("§{n}§"),
-            serde_json::Value::Bool(b) => format!("§{b}§"),
-            other => other.to_string(),
-        };
-        parts.push(format!("{key_json}:{val_str}"));
     }
-    format!("{{{}}}", parts.join(","))
+    let b = body.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    // The index just past the string that opens at `i`.
+    let string_end = |mut i: usize| {
+        i += 1;
+        while let Some(&c) = b.get(i) {
+            i += match c {
+                b'\\' => 2,
+                b'"' => return i + 1,
+                _ => 1,
+            };
+        }
+        i
+    };
+    let mut out = String::with_capacity(body.len() + 16);
+    let mut last = 0;
+    let mut i = skip_ws(0) + 1;
+    loop {
+        i = skip_ws(i);
+        if b.get(i) != Some(&b'"') {
+            break;
+        }
+        i = skip_ws(string_end(i));
+        i = skip_ws(i + 1);
+        let start = i;
+        let (end, quoted) = match b.get(i) {
+            Some(b'"') => (string_end(i), true),
+            Some(b'{' | b'[') => {
+                let mut depth = 0usize;
+                loop {
+                    match b.get(i) {
+                        Some(b'"') => {
+                            i = string_end(i);
+                            continue;
+                        }
+                        Some(b'{' | b'[') => depth += 1,
+                        Some(b'}' | b']') => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        None => break,
+                        Some(_) => {}
+                    }
+                    i += 1;
+                }
+                i += 1;
+                i = skip_ws(i);
+                i += usize::from(b.get(i) == Some(&b','));
+                continue;
+            }
+            _ => {
+                while b
+                    .get(i)
+                    .is_some_and(|c| !matches!(c, b',' | b'}') && !c.is_ascii_whitespace())
+                {
+                    i += 1;
+                }
+                (i, false)
+            }
+        };
+        let value = &body[start..end];
+        if quoted {
+            out.push_str(&body[last..=start]);
+            out.push('§');
+            out.push_str(&body[start + 1..end - 1]);
+            out.push_str("§\"");
+            last = end;
+        } else if value != "null" {
+            out.push_str(&body[last..start]);
+            out.push('§');
+            out.push_str(value);
+            out.push('§');
+            last = end;
+        }
+        i = skip_ws(end);
+        i += usize::from(b.get(i) == Some(&b','));
+    }
+    out.push_str(&body[last..]);
+    out
 }
 
 fn parse_target_origin(raw: &str) -> Result<String, String> {
@@ -552,11 +922,42 @@ pub fn parse_throttle_list(raw: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Build a `penta_proxy::IntruderAttack` from the current pane state.
-pub fn build_attack(state: &State) -> Result<IntruderAttack, String> {
-    let origin = parse_target_origin(&state.target)?;
+/// Stands in for Target URL while it does not parse, so positions can still be counted. Never
+/// sent: an attack is only built from a target that parses.
+const PLACEHOLDER_ORIGIN: &str = "http://target.invalid";
+
+/// Positions in the template as the engine reads them (per field, Host dropped), whatever
+/// state Target URL is in. With a target that parses this is the attack's own count.
+fn template_positions(state: &State) -> usize {
+    let origin = parse_target_origin(&state.target).ok();
+    let origin = origin.as_deref().unwrap_or(PLACEHOLDER_ORIGIN);
+    request_config(state, origin, true).map_or(0, |request| engine_positions(&request))
+}
+
+/// Positions the engine finds in `request`: per field, so a `§` left open in one header or a
+/// marker in a dropped header (Host) is not counted.
+fn engine_positions(request: &IntruderConfig) -> usize {
+    preview_intruder_attack(&IntruderAttack {
+        request: request.clone(),
+        payload_sets: Vec::new(),
+        grep: GrepSettings::default(),
+        pool: ResourcePool::default(),
+        send_baseline: false,
+    })
+    .positions
+    .len()
+}
+
+/// The attack's request from the raw template, sent to `origin`. An absolute-form request line
+/// is refused unless `allow_absolute`, which reads its URL as the URL template (for counting).
+fn request_config(
+    state: &State,
+    origin: &str,
+    allow_absolute: bool,
+) -> Result<IntruderConfig, String> {
     let parsed = parse_request(&state.raw)?;
-    if parsed.target.starts_with("http://") || parsed.target.starts_with("https://") {
+    let absolute = parsed.target.starts_with("http://") || parsed.target.starts_with("https://");
+    if absolute && !allow_absolute {
         return Err(
             "Use an origin-form path (GET /path HTTP/1.1); set the host in Target URL.".to_string(),
         );
@@ -572,24 +973,35 @@ pub fn build_attack(state: &State) -> Result<IntruderAttack, String> {
         }
         headers.push(name, val);
     }
-    let path = if parsed.target.starts_with('/') {
+    let url_template = if absolute {
         parsed.target
+    } else if parsed.target.starts_with('/') {
+        format!("{origin}{}", parsed.target)
     } else {
-        format!("/{}", parsed.target)
+        format!("{origin}/{}", parsed.target)
     };
-    let needed = set_count_for(state.mode, marker_count(&state.raw));
+    Ok(IntruderConfig {
+        method: parsed.method,
+        url_template,
+        headers,
+        body_template: parsed.body,
+        mode: state.mode,
+        payload_lists: Vec::new(),
+        max_requests: state.max_requests.clamp(1, MAX_INTRUDER_REQUESTS),
+    })
+}
+
+/// Build a `penta_proxy::IntruderAttack` from the current pane state.
+pub fn build_attack(state: &State) -> Result<IntruderAttack, String> {
+    let origin = parse_target_origin(&state.target)?;
+    let request = request_config(state, &origin, false)?;
+    let needed = set_count_for(state.mode, engine_positions(&request));
     let payload_sets: Vec<PayloadSet> = (0..needed)
-        .map(|i| {
-            let editable = state.payload_sets.get(i);
-            let items = editable.map_or_else(Vec::new, EditablePayloadSet::parsed_items);
-            let url_encode_chars = editable.map(|e| e.url_encode_chars.clone());
-            PayloadSet {
-                source: PayloadSource::List { items },
-                processing: Vec::new(),
-                url_encode_chars,
-            }
+        .map(|i| match state.payload_sets.get(i) {
+            Some(set) => set.to_set(i),
+            None => EditablePayloadSet::new(&[]).to_set(i),
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     let mut grep = state.grep.clone();
     grep.match_terms.retain(|t| !t.is_empty());
@@ -599,15 +1011,7 @@ pub fn build_attack(state: &State) -> Result<IntruderAttack, String> {
     pool.concurrency = pool.concurrency.clamp(1, MAX_INTRUDER_CONCURRENCY);
 
     Ok(IntruderAttack {
-        request: IntruderConfig {
-            method: parsed.method,
-            url_template: format!("{origin}{path}"),
-            headers,
-            body_template: parsed.body,
-            mode: state.mode,
-            payload_lists: Vec::new(),
-            max_requests: state.max_requests.clamp(1, MAX_INTRUDER_REQUESTS),
-        },
+        request,
         payload_sets,
         grep,
         pool,
@@ -619,17 +1023,28 @@ pub fn row_flagged(row: &IntruderRow) -> bool {
     row.anomaly || row.error.is_some() || row.reflected || row.matches.iter().any(|&m| m)
 }
 
-pub fn filter_and_sort_rows<'a>(
-    rows: &'a [IntruderRow],
+/// Whether `text` holds `lower` (already lower case), whatever case `text` is in, without
+/// copying `text`: the filter asks it of every field of every result at every key.
+fn contains_ignoring_case(text: &str, lower: &str) -> bool {
+    let (text, lower) = (text.as_bytes(), lower.as_bytes());
+    text.len() >= lower.len()
+        && text
+            .windows(lower.len())
+            .any(|w| w.eq_ignore_ascii_case(lower))
+}
+
+/// The positions in `rows` of the results the filter keeps, in the order asked for.
+pub fn filter_and_sort_rows(
+    rows: &[IntruderRow],
     filter_text: &str,
     flagged_only: bool,
     sort_key: ResultSortKey,
     descending: bool,
-) -> Vec<&'a IntruderRow> {
+) -> Vec<usize> {
     let needle = filter_text.trim().to_ascii_lowercase();
-    let mut out: Vec<&IntruderRow> = rows
-        .iter()
-        .filter(|row| {
+    let mut out: Vec<usize> = (0..rows.len())
+        .filter(|&at| {
+            let row = &rows[at];
             if flagged_only && !row_flagged(row) {
                 return false;
             }
@@ -640,23 +1055,25 @@ pub fn filter_and_sort_rows<'a>(
                 .status_code
                 .map_or_else(|| "err".to_string(), |c| c.to_string());
             status.contains(&needle)
-                || row.url.to_ascii_lowercase().contains(&needle)
+                || contains_ignoring_case(&row.url, &needle)
                 || row
                     .error
-                    .as_deref()
-                    .is_some_and(|e| e.to_ascii_lowercase().contains(&needle))
+                    .iter()
+                    .chain(&row.chain_stop)
+                    .any(|e| contains_ignoring_case(e, &needle))
                 || row
                     .payloads
                     .iter()
-                    .any(|p| p.to_ascii_lowercase().contains(&needle))
+                    .any(|p| contains_ignoring_case(p, &needle))
                 || row
                     .extracts
                     .iter()
-                    .any(|x| x.to_ascii_lowercase().contains(&needle))
+                    .any(|x| contains_ignoring_case(x, &needle))
         })
         .collect();
 
-    out.sort_by(|a, b| {
+    out.sort_by(|&a, &b| {
+        let (a, b) = (&rows[a], &rows[b]);
         let ord = match sort_key {
             ResultSortKey::Index => a.index.cmp(&b.index),
             ResultSortKey::Payload => a.payloads.cmp(&b.payloads),
@@ -670,88 +1087,147 @@ pub fn filter_and_sort_rows<'a>(
     out
 }
 
-// ---- Shared grid helpers -----------------------------------------------------------------
-
-pub(super) fn control_w(t: &Theme, label: &str, icon: bool) -> f32 {
-    let tk = Tokens::of(t);
-    let glyph = if icon { tk.icon + space::SM } else { 0.0 };
-    text_w(tk.text.body.size, label) + 2.0 * space::MD + glyph
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum W {
-    Px(f32),
-    Share(f32),
-}
-
-pub(super) fn fit(ink: &grid::Ink, column: usize, widest: &str) -> W {
-    let before = if column == 0 { ink.inset } else { ink.pad };
-    W::Px(ui::data_w(ink.size, widest) + before + ink.pad + space::XS)
-}
-
-fn sized(el: El<App>, w: W) -> El<App> {
-    match w {
-        W::Px(px) => el.w(px).shrink(0.0),
-        W::Share(share) => el.w(0.0).grow(share).min_w(0.0),
-    }
-}
-
-fn px(w: W) -> f32 {
-    match w {
-        W::Px(px) => px,
-        W::Share(_) => 0.0,
-    }
-}
-
-pub(super) fn table_head(key: &str, cx: &Cx, ink: &grid::Ink, cols: &[(&str, W)]) -> El<App> {
-    col()
-        .key(key.to_string())
-        .w_full()
-        .shrink(0.0)
-        .child(
-            row().w_full().h(ink.row_h).align(Align::Center).children(
-                cols.iter().enumerate().map(|(i, (label, w))| {
-                    sized(grid::header_cell(ink, i, px(*w), label, false), *w)
-                }),
-            ),
-        )
-        .child(ui::divider(cx.theme()))
-}
-
-pub(super) fn cell(ink: &grid::Ink, column: usize, w: W, inner: El<App>) -> El<App> {
-    sized(grid::cell(ink, column, px(w), Some(inner)), w)
-}
-
-pub(super) fn table_row(
-    key: impl Into<String>,
-    ink: &grid::Ink,
-    selected: bool,
-    cells: impl IntoIterator<Item = El<App>>,
-) -> El<App> {
-    grid::row_of(ink, selected, None, 0.0, cells).key(key.into())
-}
-
-pub(super) fn words(ink: &grid::Ink, s: impl Into<String>, color: weft::Color) -> El<App> {
-    let s = s.into();
-    grid::data(ink, s.clone(), color)
-        .family(Family::Text)
-        .tooltip(s)
-}
-
-pub(super) fn data(ink: &grid::Ink, s: impl Into<String>, color: weft::Color) -> El<App> {
-    let s = s.into();
-    grid::data(ink, s.clone(), color).tooltip(s)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
+    fn marker_count(text: &str) -> usize {
+        text.matches('§').count() / 2
+    }
+
+    fn state_with(raw: &str, mode: IntruderMode) -> State {
+        let mut s = State {
+            raw: raw.to_string(),
+            mode,
+            ..State::default()
+        };
+        s.refresh_preview();
+        s
+    }
+
+    #[test]
+    fn recursive_grep_runs_one_at_a_time_and_cluster_bomb_needs_it_last() {
+        use super::sets::PayloadKind;
+        let mut s = state_with(
+            "GET /a/§1§/§2§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
+            IntruderMode::ClusterBomb,
+        );
+        let mut chained = EditablePayloadSet::new(&[]);
+        chained.kind = PayloadKind::RecursiveGrep;
+        chained.grep.initial = "t".into();
+        chained.grep.start_after = "next=".into();
+        s.payload_sets = vec![chained.clone(), EditablePayloadSet::new(&["x", "y"])];
+        s.refresh_preview();
+        let preview = s.preview.clone().unwrap();
+        assert!(preview.one_at_a_time);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("must be the last payload set")),
+            "{preview:?}"
+        );
+        assert!(!can_start(&s));
+
+        s.payload_sets = vec![EditablePayloadSet::new(&["x", "y"]), chained];
+        s.refresh_preview();
+        let preview = s.preview.clone().unwrap();
+        assert_eq!(preview.error, None);
+        assert!(preview.one_at_a_time);
+        assert_eq!(preview.planned_requests, s.max_requests);
+        assert!(can_start(&s));
+    }
+
+    #[test]
+    fn positions_are_counted_per_field_as_the_engine_reads_them() {
+        // A `§` left open in the path and one in a header pair up across lines in the text, but
+        // the engine reads each field alone: one position, so Pitchfork needs one set.
+        let s = state_with(
+            "GET /a/§1§/§b HTTP/1.1\nHost: 127.0.0.1:3000\nX-T: c§\n\n",
+            IntruderMode::Pitchfork,
+        );
+        assert_eq!(s.position_count(), 1);
+        assert_eq!(s.set_count(), 1);
+
+        // A marker in Host, which the attack drops, is no position either.
+        let s = state_with("GET /a HTTP/1.1\nHost: §h§\n\n", IntruderMode::ClusterBomb);
+        assert_eq!(s.position_count(), 0);
+
+        // Multi-byte text around and inside markers.
+        let s = state_with(
+            "POST /é/§ünï§ HTTP/1.1\nHost: x\n\n{\"n\":\"§日本§\"}",
+            IntruderMode::ClusterBomb,
+        );
+        assert_eq!(s.preview.as_ref().unwrap().positions, vec!["ünï", "日本"]);
+        assert_eq!(s.set_count(), 2);
+        assert_eq!(s.payload_sets.len(), 2);
+    }
+
+    #[test]
+    fn positions_and_sets_hold_while_the_target_does_not_parse() {
+        let raw = "GET /a/§1§?b=§2§ HTTP/1.1\nHost: x\n\n";
+        for target in ["", "127.0.0.1:3000", "http://"] {
+            let mut s = State {
+                raw: raw.to_string(),
+                target: target.to_string(),
+                mode: IntruderMode::Pitchfork,
+                ..State::default()
+            };
+            s.refresh_preview();
+            assert!(s.build_error.is_some(), "{target:?} should not build");
+            assert_eq!(s.position_count(), 2, "target {target:?}");
+            assert_eq!(s.set_count(), 2);
+            assert_eq!(s.payload_sets.len(), 2);
+        }
+        // An absolute-form request line is refused for the attack but still counted.
+        let s = state_with(
+            "GET http://h.test/§a§ HTTP/1.1\nHost: x\n\n",
+            IntruderMode::ClusterBomb,
+        );
+        assert!(s.build_error.is_some());
+        assert_eq!(s.position_count(), 1);
+        // Once it builds, the badge and the attack agree.
+        let s = state_with(raw, IntruderMode::Pitchfork);
+        let attack = build_attack(&s).unwrap();
+        assert_eq!(attack.payload_sets.len(), s.set_count());
+        assert_eq!(
+            s.preview.as_ref().unwrap().positions.len(),
+            s.position_count()
+        );
+    }
+
+    #[test]
+    fn auto_markers_keep_crlf_and_json_layout() {
+        assert_eq!(
+            auto_markers("GET /s?a=1&b HTTP/1.1\r\nHost: x\r\nCookie: k=v\r\n\r\n"),
+            "GET /s?a=§1§&b HTTP/1.1\r\nHost: x\r\nCookie: k=§v§\r\n\r\n"
+        );
+        let body = "{\n  \"zeta\": \"a\\\"b\",\n  \"alpha\": 7,\n  \"nested\": {\"x\": [1, \"]\"]},\n  \"ok\": true,\n  \"none\": null\n}";
+        let marked = auto_markers(&format!("POST /j HTTP/1.1\nHost: x\n\n{body}"));
+        assert_eq!(
+            marked.split_once("\n\n").unwrap().1,
+            "{\n  \"zeta\": \"§a\\\"b§\",\n  \"alpha\": §7§,\n  \"nested\": {\"x\": [1, \"]\"]},\n  \"ok\": §true§,\n  \"none\": null\n}"
+        );
+    }
+
+    #[test]
+    fn progress_counts_against_the_run_not_a_later_edit() {
+        let mut s = state_with(
+            "GET /api/§1§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
+            IntruderMode::Sniper,
+        );
+        s.status = Some(AttackStatus::Finished);
+        s.planned_for_run = 5;
+        s.payload_sets[0] = EditablePayloadSet::new(&["1"; 20]);
+        s.refresh_preview();
+        assert_eq!(s.preview.as_ref().unwrap().planned_requests, 20);
+        let (sent, planned, _) = results::run_progress(&s);
+        assert_eq!((sent, planned), (0, 5));
+    }
+
     #[test]
     fn marker_counting_insertion_clearing_and_auto_marking() {
-        assert_eq!(marker_count("GET /items/§1§?p=§2§ HTTP/1.1"), 2);
-        assert_eq!(marker_count("GET /items/§unpaired HTTP/1.1"), 0);
         assert_eq!(
             clear_markers("GET /items/§1§ HTTP/1.1"),
             "GET /items/1 HTTP/1.1"
@@ -776,6 +1252,86 @@ mod tests {
         assert_eq!(marker_count(&auto_json), 2);
         assert!(auto_json.contains("\"§alice§\""));
         assert!(auto_json.contains("§7§"));
+    }
+
+    #[test]
+    fn a_received_message_becomes_the_target_and_an_auto_marked_template() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut app = App::new(&dir, true);
+        app.intruder.tab = Tab::Results;
+        let msg = Message {
+            method: "GET".into(),
+            url: "https://shop.test:8443/search?q=shoes".into(),
+            host: "shop.test:8443".into(),
+            request: "GET /search?q=§old§shoes HTTP/1.1\nHost: shop.test:8443\n\n".into(),
+            ..Message::default()
+        };
+        crate::panes::message::send(
+            &mut app,
+            &mut Act::default(),
+            Pane::Intruder,
+            &msg,
+            crate::panes::message::Part::Request,
+        );
+        let s = &app.intruder;
+        assert_eq!(s.target, "https://shop.test:8443");
+        assert_eq!(
+            s.raw,
+            "GET /search?q=§oldshoes§ HTTP/1.1\nHost: shop.test:8443\n\n"
+        );
+        assert_eq!(s.tab, Tab::Positions);
+        assert_eq!(s.position_count(), 1);
+        assert!(s.build_error.is_none());
+        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Intruder);
+
+        // A binary body is refused: the template stays as it was.
+        let binary = Message {
+            request: "POST /up HTTP/1.1\nHost: shop.test:8443\n\n[Binary body, 3 bytes]".into(),
+            request_body: Some(vec![0x00, 0xff, 0xfe]),
+            ..msg
+        };
+        receive(&mut app, &mut Act::default(), &binary);
+        assert_eq!(
+            app.intruder.raw,
+            "GET /search?q=§oldshoes§ HTTP/1.1\nHost: shop.test:8443\n\n"
+        );
+    }
+
+    #[test]
+    fn an_editable_request_matches_the_bytes_it_will_send() {
+        let base = Message {
+            request: "POST /a HTTP/1.1\r\nHost: a.test\r\nContent-Encoding: gzip\r\nAccept: */*\r\n\r\nq=1"
+                .into(),
+            request_body: Some(vec![0x1f, 0x8b, 0x08, 0x00]),
+            ..Message::default()
+        };
+        // Decoded for display: the text is what is sent, so the encoding header goes.
+        assert_eq!(
+            editable_request(&base).unwrap(),
+            "POST /a HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\n\r\nq=1"
+        );
+        // The text is the body: unchanged.
+        let plain = Message {
+            request: "POST /a HTTP/1.1\nHost: a.test\n\nq=1".into(),
+            request_body: Some(b"q=1".to_vec()),
+            ..Message::default()
+        };
+        assert_eq!(editable_request(&plain).unwrap(), plain.request);
+        // Bytes the text cannot hold, encoded or not, are refused.
+        for request in [
+            "POST /a HTTP/1.1\nHost: a.test\n\n[Binary body, 3 bytes]",
+            "POST /a HTTP/1.1\nHost: a.test\nContent-Encoding: br\n\n[Binary body, 3 bytes]",
+        ] {
+            let msg = Message {
+                request: request.into(),
+                request_body: Some(vec![0x00, 0xff, 0xfe]),
+                ..Message::default()
+            };
+            assert!(editable_request(&msg).is_err(), "{request}");
+        }
     }
 
     #[test]
@@ -844,6 +1400,7 @@ mod tests {
                 matches: vec![true],
                 extracts: vec!["ok".into()],
                 reflected: false,
+                chain_stop: None,
             },
             IntruderRow {
                 index: 2,
@@ -858,15 +1415,171 @@ mod tests {
                 matches: vec![false],
                 extracts: vec![String::new()],
                 reflected: false,
+                chain_stop: Some("Chain stopped: the request limit (2) is reached.".into()),
             },
         ];
 
         let flagged = filter_and_sort_rows(&rows, "", true, ResultSortKey::Index, false);
         assert_eq!(flagged.len(), 1);
-        assert_eq!(flagged[0].index, 1);
+        assert_eq!(rows[flagged[0]].index, 1);
+
+        let stopped = filter_and_sort_rows(&rows, "limit", false, ResultSortKey::Index, false);
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(rows[stopped[0]].index, 2);
 
         let by_duration = filter_and_sort_rows(&rows, "", false, ResultSortKey::Duration, false);
-        assert_eq!(by_duration[0].index, 2);
-        assert_eq!(by_duration[1].index, 1);
+        assert_eq!(rows[by_duration[0]].index, 2);
+        assert_eq!(rows[by_duration[1]].index, 1);
+    }
+
+    fn row_at(index: usize) -> IntruderRow {
+        IntruderRow {
+            index,
+            payloads: vec![format!("p{index}")],
+            url: format!("http://127.0.0.1/{index}"),
+            status_code: Some(200),
+            response_bytes: 100,
+            duration_ms: index as u64,
+            traffic_id: None,
+            anomaly: false,
+            error: None,
+            matches: Vec::new(),
+            extracts: Vec::new(),
+            reflected: false,
+            chain_stop: None,
+        }
+    }
+
+    #[test]
+    fn the_filter_ignores_case_in_every_field_it_reads() {
+        let mut row = row_at(1);
+        row.url = "http://127.0.0.1/Admin/Panel".into();
+        row.payloads = vec!["Secret-TOKEN".into()];
+        let rows = vec![row];
+        for (needle, kept) in [
+            ("admin", 1),
+            ("  ADMIN ", 1),
+            ("token", 1),
+            ("nope", 0),
+            ("200", 1),
+        ] {
+            let at = filter_and_sort_rows(&rows, needle, false, ResultSortKey::Index, false);
+            assert_eq!(at.len(), kept, "{needle}");
+        }
+    }
+
+    #[test]
+    fn results_keep_their_order_as_rows_stream_in_and_ignore_repeats() {
+        let mut results = Results::default();
+        for index in [1, 2, 4, 4, 3, 1] {
+            results.push(row_at(index));
+        }
+        let held: Vec<usize> = results.iter().map(|r| r.index).collect();
+        assert_eq!(
+            held,
+            [1, 2, 4, 3],
+            "an index already held is not held twice"
+        );
+        assert_eq!(results.sent(), 4);
+        // 3 came in after 4: the table puts it back.
+        let shown = results.shown("", false, ResultSortKey::Index, false);
+        let order: Vec<usize> = shown.iter().map(|&(index, _)| index).collect();
+        assert_eq!(order, [1, 2, 3, 4]);
+        assert_eq!(results.row(3).map(|r| r.index), Some(3));
+        assert!(results.row(9).is_none());
+        let newest_first = results.shown("", false, ResultSortKey::Index, true);
+        let order: Vec<usize> = newest_first.iter().map(|&(index, _)| index).collect();
+        assert_eq!(order, [4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn results_work_the_order_out_again_only_when_something_changed() {
+        let mut results = Results::default();
+        results.replace((1..=5).map(row_at).collect());
+        let a = results.shown("", false, ResultSortKey::Index, false);
+        assert!(Rc::ptr_eq(
+            &a,
+            &results.shown("  ", false, ResultSortKey::Index, false)
+        ));
+        let filtered = results.shown("p3", false, ResultSortKey::Index, false);
+        assert_eq!(filtered.iter().map(|&(i, _)| i).collect::<Vec<_>>(), [3]);
+        let b = results.shown("", false, ResultSortKey::Index, false);
+        assert!(!Rc::ptr_eq(&a, &b), "the filter had replaced the order");
+        results.push(row_at(6));
+        let c = results.shown("", false, ResultSortKey::Index, false);
+        assert_eq!(c.len(), 6);
+        results.clear();
+        assert_eq!(
+            results.shown("", false, ResultSortKey::Index, false).len(),
+            0
+        );
+        assert_eq!(results.sent(), 0);
+    }
+
+    fn app_in(temp: &tempfile::TempDir) -> App {
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        App::new(&dir, true)
+    }
+
+    #[test]
+    fn auto_marks_every_query_cookie_and_body_value_through_the_pane() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app_in(&temp);
+        // The form body ends in a line break, as a request copied from History does.
+        app.intruder.raw = "POST /login?next=home&lang=en HTTP/1.1\nHost: 127.0.0.1:3000\nCookie: sid=abc; theme=dark\nContent-Type: application/x-www-form-urlencoded\n\nuser=alice&pass=pw\n".to_string();
+        app.intruder.refresh_preview();
+        assert_eq!(app.intruder.position_count(), 0);
+
+        positions::auto_mark(&mut app);
+
+        let s = &app.intruder;
+        assert_eq!(
+            s.raw,
+            "POST /login?next=§home§&lang=§en§ HTTP/1.1\nHost: 127.0.0.1:3000\nCookie: sid=§abc§; theme=§dark§\nContent-Type: application/x-www-form-urlencoded\n\nuser=§alice§&pass=§pw§\n"
+        );
+        assert_eq!(s.position_count(), 6);
+        assert_eq!(s.preview.as_ref().unwrap().positions.len(), 6);
+        assert_eq!(s.marker_note.as_deref(), Some("6 values marked"));
+    }
+
+    #[test]
+    fn auto_leaves_a_request_with_nothing_to_mark_as_it_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app_in(&temp);
+        let before = app.intruder.raw.clone();
+        assert_eq!(
+            app.intruder.position_count(),
+            1,
+            "the template's own § stays"
+        );
+
+        positions::auto_mark(&mut app);
+
+        assert_eq!(app.intruder.raw, before);
+        assert_eq!(app.intruder.position_count(), 1);
+        assert!(
+            app.intruder
+                .marker_note
+                .as_deref()
+                .is_some_and(|n| n.starts_with("No query, cookie or body values"))
+        );
+    }
+
+    #[test]
+    fn the_first_payloads_of_a_set_follow_its_processing() {
+        let mut s = state_with(
+            "GET /a/§1§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
+            IntruderMode::Sniper,
+        );
+        s.payload_sets = vec![EditablePayloadSet::new(&["a", "bc"])];
+        s.payload_sets[0]
+            .rules
+            .push(sets::EditableRule::new(sets::RuleKind::Case(
+                penta_proxy::payloads::CaseRule::Upper,
+            )));
+        s.refresh_preview();
+        assert_eq!(s.samples, Ok(vec![vec!["A".to_string(), "BC".to_string()]]));
     }
 }

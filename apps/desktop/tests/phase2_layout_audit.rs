@@ -38,8 +38,8 @@ const CODE_REVIEW: PaneSpec = PaneSpec {
     root_key: "code-review-root",
     tabs_key: "code-review-tabs",
     palette_query: "Code Review",
-    tab_count: 4,
-    extra_views: &[("threat-model", "press code-review-w14-subtab:1\n")],
+    tab_count: 6,
+    extra_views: &[],
 };
 
 const BENCH: PaneSpec = PaneSpec {
@@ -58,7 +58,7 @@ const DYNAMIC_RE: PaneSpec = PaneSpec {
     root_key: "dynamic-re-root",
     tabs_key: "dynamic-re-tabs",
     palette_query: "Dynamic RE & Protocols",
-    tab_count: 3,
+    tab_count: 7,
     extra_views: &[],
 };
 
@@ -68,7 +68,7 @@ const BLUE_CRYPTO: PaneSpec = PaneSpec {
     root_key: "blue-crypto-root",
     tabs_key: "blue-crypto-tabs",
     palette_query: "Crypto & Blue Ops",
-    tab_count: 4,
+    tab_count: 6,
     extra_views: &[],
 };
 
@@ -88,7 +88,7 @@ const POLICY_GRC: PaneSpec = PaneSpec {
     root_key: "policy-grc-root",
     tabs_key: "policy-grc-tabs",
     palette_query: "Policy & GRC",
-    tab_count: 4,
+    tab_count: 5,
     extra_views: &[],
 };
 

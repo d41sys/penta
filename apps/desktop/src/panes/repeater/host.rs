@@ -12,7 +12,12 @@ use penta_core::{
     WorkspaceStore,
 };
 use penta_plugins::{Tier0ProbeResult, run_tier0_http_probe};
+use penta_proxy::group_send::{
+    GroupRequest, GroupSendMode, GroupSendOutcome, has_vault_placeholders, send_group,
+    text_has_vault_placeholders,
+};
 use penta_proxy::race::{LastByteRaceReport, run_last_byte_race};
+use penta_proxy::replay::ReplayOptions;
 use penta_proxy::{AuthMacroOutcome, ReplayRequest, decode_body_for_text, execute_auth_macro};
 use serde_json::json;
 
@@ -40,6 +45,27 @@ fn now_ms() -> i64 {
 
 /// The refusal [`Host::replay`] gives while saved settings would change where a send goes;
 /// `framed` sends also refuse while request hooks are on, as there.
+/// Why a send holding `{{vault:…}}` is stopped, and how to send that text on purpose.
+const VAULT_REFUSAL: &str = "This send holds {{vault:…}}, which Penta reads as a vault \
+placeholder. The Weft app has no agent vault to fill it in, so the send was stopped rather than \
+sent with the placeholder as typed. To send the text itself, as in a template-injection probe, \
+change it so it no longer reads as a placeholder: URL-encode a brace (%7B%7Bvault:…) where the \
+server decodes it, or put a space after the opening braces ({{ vault:…}}).";
+
+/// Refuse requests holding `{{vault:…}}` placeholders, or `raw` bytes holding one: this app
+/// has no agent vault to fill them in, and sending them as typed is not what was meant.
+/// Every Repeater send (single, group, race) refuses the same way.
+pub(crate) fn refuse_vault_placeholders<'a>(
+    requests: impl IntoIterator<Item = &'a ReplayRequest>,
+    raw: Option<&[u8]>,
+) -> Result<(), String> {
+    let in_raw = raw.is_some_and(|r| text_has_vault_placeholders(&String::from_utf8_lossy(r)));
+    if in_raw || requests.into_iter().any(has_vault_placeholders) {
+        return Err(VAULT_REFUSAL.to_string());
+    }
+    Ok(())
+}
+
 fn refuse_unapplied(store: &WorkspaceStore, framed: bool) -> Result<(), String> {
     let mut unapplied = unapplied_routing(store)?;
     if framed && request_hooks_enabled(store)? {
@@ -65,6 +91,25 @@ fn strip_framing_headers(headers: &mut HeaderList) {
     ] {
         headers.remove(name);
     }
+}
+
+/// Run `fut` as its own task, so that a panic in it comes back as an `Err` and the pane's
+/// callback still runs and clears its busy state ([`crate::App::spawn`] calls back only when
+/// the future completes). Dropping the returned future (a cancelled send) aborts the task.
+/// Must be polled on the host's runtime.
+pub(super) async fn caught<T: Send + 'static>(
+    fut: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, String> {
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let task = tokio::spawn(fut);
+    let _abort = AbortOnDrop(task.abort_handle());
+    task.await
+        .unwrap_or_else(|e| Err(format!("Stopped by an internal error ({e}). Try again.")))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -142,6 +187,44 @@ impl Host {
         }
     }
 
+    /// Send a tab group's requests as `mode` says, each scope-checked and recorded and
+    /// following redirects as its tab says. The framing headers are recomputed from each
+    /// body, as a race does.
+    pub fn send_group(
+        &self,
+        requests: Vec<GroupRequest>,
+        mode: GroupSendMode,
+    ) -> impl Future<Output = Result<Vec<GroupSendOutcome>, String>> + Send + 'static {
+        let store = self.store.clone();
+        let blobs = self.blobs.clone();
+        let bus = self.bus.clone();
+        let scope = Arc::clone(&self.scope);
+        async move {
+            refuse_unapplied(&store, true)?;
+            refuse_vault_placeholders(requests.iter().map(|r| &r.request), None)?;
+            let policy = scope.lock().await.for_operator();
+            let requests: Vec<GroupRequest> = requests
+                .into_iter()
+                .map(|mut r| {
+                    strip_framing_headers(&mut r.request.headers);
+                    r
+                })
+                .collect();
+            Ok(send_group(
+                &requests,
+                mode,
+                &policy,
+                &store,
+                ReplayOptions {
+                    blobs: Some(&blobs),
+                    bus: Some(&bus),
+                    ..ReplayOptions::default()
+                },
+            )
+            .await)
+        }
+    }
+
     /// Send `requests` (2-32) on separate HTTP/1.1 connections and release their last bytes
     /// together (`repeater_race`), under the operator policy. Each lands in History.
     pub fn race(
@@ -154,6 +237,7 @@ impl Host {
         let scope = Arc::clone(&self.scope);
         async move {
             refuse_unapplied(&store, false)?;
+            refuse_vault_placeholders(&requests, None)?;
             let policy = scope.lock().await.for_operator();
             let requests: Vec<ReplayRequest> = requests
                 .into_iter()
@@ -300,5 +384,107 @@ impl Host {
             let policy = scope.lock().await.clone();
             execute_auth_macro(&m, &policy, &store, Some(&blobs), Some(&bus)).await
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_that_panics_still_returns_so_the_pane_is_not_left_busy() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ok = rt.block_on(caught(async { Ok::<_, String>(7) }));
+        assert_eq!(ok, Ok(7));
+        let failed = rt.block_on(caught(async { Err::<u8, _>("refused".to_string()) }));
+        assert_eq!(failed, Err("refused".to_string()));
+        // A bug in a send: an index out of bounds.
+        let panicked = rt.block_on(caught(async {
+            let empty: Vec<u8> = Vec::new();
+            Ok::<u8, String>(empty[0])
+        }));
+        assert!(
+            panicked
+                .as_ref()
+                .is_err_and(|e| e.starts_with("Stopped by an internal error")),
+            "{panicked:?}"
+        );
+    }
+
+    #[test]
+    fn dropping_a_caught_task_aborts_it() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        rt.block_on(async {
+            let run = caught(async move {
+                let _tx = tx;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok::<_, String>(())
+            });
+            // Cancelled as a send is: the select drops it.
+            tokio::select! {
+                _ = run => {}
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        });
+        // The task held `tx`; aborted, it dropped it.
+        let closed = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), rx).await });
+        assert!(matches!(closed, Ok(Err(_))), "{closed:?}");
+    }
+
+    #[test]
+    fn a_vault_placeholder_anywhere_in_a_send_is_refused() {
+        let plain = ReplayRequest {
+            method: "GET".into(),
+            url: "http://127.0.0.1:3000/api".into(),
+            headers: HeaderList::new(),
+            body: Vec::new(),
+        };
+        assert!(refuse_vault_placeholders(std::slice::from_ref(&plain), None).is_ok());
+        let placeholder = "{{vault:engagement/api/key}}";
+        let mut in_header = plain.clone();
+        in_header
+            .headers
+            .push("Authorization", format!("Bearer {placeholder}"));
+        let mut in_body = plain.clone();
+        in_body.body = format!("token={placeholder}").into_bytes();
+        let mut in_url = plain.clone();
+        in_url.url = format!("http://127.0.0.1:3000/api?k={placeholder}");
+        for req in [in_header, in_body, in_url] {
+            let group = [plain.clone(), req];
+            assert!(refuse_vault_placeholders(&group, None).is_err_and(|e| e.contains("vault")));
+        }
+        let raw = format!("GET / HTTP/1.1\r\nX-Key: {placeholder}\r\n\r\n");
+        assert!(
+            refuse_vault_placeholders(std::slice::from_ref(&plain), Some(raw.as_bytes())).is_err()
+        );
+
+        // The workarounds the refusal names do pass, in a body and in exact bytes.
+        let err = refuse_vault_placeholders(
+            std::slice::from_ref(&in_body_probe(&plain, placeholder)),
+            None,
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(err.contains("%7B") && err.contains("{{ vault:"), "{err}");
+        for probe in [
+            "%7B%7Bvault:engagement/api/key}}",
+            "%7B{vault:engagement/api/key}}",
+            "{{ vault:engagement/api/key}}",
+        ] {
+            let mut req = plain.clone();
+            req.body = format!("name={probe}").into_bytes();
+            assert!(
+                refuse_vault_placeholders(&[req], Some(probe.as_bytes())).is_ok(),
+                "{probe}"
+            );
+        }
+    }
+
+    fn in_body_probe(plain: &ReplayRequest, placeholder: &str) -> ReplayRequest {
+        let mut req = plain.clone();
+        req.body = format!("name={placeholder}").into_bytes();
+        req
     }
 }

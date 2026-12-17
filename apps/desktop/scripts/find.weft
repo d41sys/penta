@@ -1,0 +1,87 @@
+# Find and replace in Repeater's request (tests/scripts.rs, `find`): the bar opens under the
+# pane's header, counts and steps through the matches, selecting each in the editor, reads a
+# bad regular expression as an error, and Replace all with a group changes the request.
+size 1280 800
+a11y on
+settle
+key k cmd
+tick 100
+type Repeater
+tick 100
+key Enter
+tick 300
+settle
+
+focus repeater-request-edit:area
+select-all
+type GET /?a=1&b=1&c=11 HTTP/1.1
+settle
+
+# The magnifier opens the bar for the focused pane, the focus in its query.
+press shell-find
+settle
+expect find-bar w > 300
+expect find-query:input focused = true
+type =1
+settle
+expect find-count text = 1 of 3
+expect repeater-request-edit:area selection = 7,9
+
+# Enter goes to the next match, Shift+Enter back, and round at the end.
+key Enter
+settle
+expect find-count text = 2 of 3
+expect repeater-request-edit:area selection = 11,13
+key Enter shift
+key Enter shift
+settle
+expect find-count text = 3 of 3
+expect repeater-request-edit:area selection = 15,17
+
+# Whole word leaves out the `=1` of `=11`.
+press find-query:word
+settle
+expect find-count text = 1 of 2
+
+# An unclosed group is an error in the bar and matches nothing.
+press find-query:regex
+focus find-query:input
+select-all
+type (\w=1
+settle
+expect find-message text contains Invalid regular expression
+expect find-next disabled = true
+
+# A group of the match goes into the replacement.
+select-all
+type (\w)=1
+settle
+expect find-count text = 1 of 2
+expect-missing find-message
+press find-toggle-replace
+settle
+focus find-replace:input
+type $1=2
+press find-replace-all
+settle
+expect find-count text = 2 replaced
+expect repeater-request-edit:area value = GET /?a=2&b=2&c=11 HTTP/1.1
+
+# Escape closes the bar and gives the focus back to the request.
+focus find-query:input
+key Escape
+settle
+expect-missing find-bar
+expect repeater-request-edit:area focused = true
+
+# A pane with nothing to search says so.
+key k cmd
+tick 100
+type Dashboard
+tick 100
+key Enter
+tick 300
+settle
+press shell-find
+settle
+expect find-message text = There is nothing to search in this pane.

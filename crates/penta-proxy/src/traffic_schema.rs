@@ -2278,7 +2278,7 @@ mod tests {
 
         let resp_body =
             br#"{"invoice_id":"550e8400-e29b-41d4-a716-446655440000","total":42,"paid":true}"#;
-        let resp_hash = blobs.put(resp_body)?;
+        let resp_hash = blobs.put(resp_body, &penta_core::blobs::pin())?;
 
         let mut req_headers = HeaderList::new();
         req_headers.push("Authorization", "Bearer super-secret-jwt-token");
@@ -2306,7 +2306,7 @@ mod tests {
             state_reason: String::new(),
         })?;
 
-        let post_req_hash = blobs.put(br#"{"amount":99}"#)?;
+        let post_req_hash = blobs.put(br#"{"amount":99}"#, &penta_core::blobs::pin())?;
         store.record_traffic(&TrafficRecord {
             id: 0,
             timestamp_ms: 1_700_000_001_000,

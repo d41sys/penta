@@ -14,11 +14,14 @@ pub mod llm;
 pub mod mentor;
 pub mod planner;
 pub mod pool;
+pub mod self_debug;
 pub mod side_question;
+pub mod skill_packages;
 pub mod skills;
 pub mod tabletop;
 pub mod vault;
 pub mod verifier;
+pub mod workbench_settings;
 
 pub use acp::{evaluate_acp_permission, redact_acp_payload};
 pub use acp_client::{
@@ -34,13 +37,14 @@ pub use autonomous::{
     AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
     CANONICAL_COVERAGE_OUTCOMES, ContextDocument, CoverageOutcome, DEFAULT_REMOTE_MCP_TIMEOUT_SECS,
-    FINISH_GOAL_TOOL, HttpLlmBackend, LlmBackend, LlmTurnResponse, MAX_REMOTE_MCP_ARGS_BYTES,
-    MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS, RemoteMcpEndpointConfig, RemoteMcpError,
-    RemoteMcpInvocationResult, RemoteMcpRegistry, RemoteMcpToolPin, ReplayLlmBackend, StopReason,
-    TokenUsage, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
-    compute_remote_mcp_tool_pin_sha256, frame_untrusted_mcp_output, qualified_remote_mcp_tool_name,
-    run_autonomous_loop, run_autonomous_loop_with_options, run_autonomous_loop_with_vault,
-    tool_reaches_target,
+    FINISH_GOAL_TOOL, HttpLlmBackend, LlmBackend, LlmTurnResponse, MAX_COMPLETION_TOKENS,
+    MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
+    RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
+    RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
+    ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
+    compute_remote_mcp_tool_pin_sha256, estimate_request_tokens, frame_untrusted_mcp_output,
+    preview_request, qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
+    run_autonomous_loop_with_options, run_autonomous_loop_with_vault, tool_reaches_target,
 };
 pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
@@ -49,7 +53,10 @@ pub use guardrails::{
 pub use ingest::{
     MAX_INGEST_BYTES, MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, ingest_scan_output,
 };
-pub use knowledge::{KnowledgeEntry, search_knowledge};
+pub use knowledge::{
+    KnowledgeEntry, OWASP_TOP10_UNMAPPED_CWES, OwaspTop10, cwe_number, owasp_top10_for_cwe,
+    owasp_top10_for_vuln_class, search_knowledge,
+};
 pub use lesson_gate::{
     LESSON_PROMOTION_DOMAIN, LessonGateError, LessonStage, LessonVerificationReceipt,
     MAX_LESSON_BODY_BYTES, MAX_LESSON_ID_BYTES, MAX_LESSON_TAG_BYTES, MAX_LESSON_TAGS,
@@ -57,18 +64,33 @@ pub use lesson_gate::{
     PromotionVerifier, StagedLesson, compute_lesson_receipt_blake3, promote_staged_lesson,
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
-pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, TaskTier};
+pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, ReasoningEffort, TaskTier};
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
 pub use planner::{AssessmentReport, run_two_phase_assessment};
 pub use pool::{
     AgentStreamChunk, BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry, MAX_SSE_CHUNKS,
     MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
 };
+pub use self_debug::{
+    ASSISTANT_MEMORY_DIR, AppDiagnosticSnapshot, AssistantMemoryStore, AssistantPrefs,
+    DIAGNOSTIC_ASSISTANT_PREFS_KV, DIAGNOSTIC_SCHEDULE_KV, DiagnosticSchedule, DiagnosticTask,
+    HEARTBEAT_INTERVAL_RANGE_MINS, HEARTBEAT_TASK_ID, MAX_SCHEDULED_TASKS, MAX_SEARCH_MATCHES,
+    MAX_TASK_RUN_HISTORY, MemoryFile, MemoryMatch, ScheduleWhen, SelfDebugError, TaskRunRecord,
+    WriteMode, run_self_diagnostic_report,
+};
 pub use side_question::{
     PooledSideQuestionResponse, SideQuestionExchange, SideQuestionResponse, answer_side_question,
     answer_side_question_with_pool, build_side_question_snapshot,
 };
-pub use skills::{PlaybookSkill, list_playbook_skills, save_playbook_skill};
+pub use skill_packages::{
+    ImportedSkillPackage, PackageStatus, SkillPackage, import_skill_package, list_skill_packages,
+    remove_skill_package, set_skill_package_enabled,
+};
+pub use skills::{
+    InstalledSkillFolder, PlaybookSkill, install_skill_folder, is_builtin_skill_id,
+    list_playbook_skills, list_skill_files, read_skill_companion, remove_skill_folder,
+    save_playbook_skill,
+};
 pub use tabletop::{
     IrPhase, MAX_TABLETOP_RATIONALE_BYTES, PhaseScoreSummary, RubricCriterion,
     TabletopAfterActionReport, TabletopChoice, TabletopDifficulty, TabletopError, TabletopGrade,
@@ -77,6 +99,11 @@ pub use tabletop::{
 };
 pub use vault::{AuthRole, CredentialVault, SealedCredential, VaultError};
 pub use verifier::{FindingStage, HttpPocSpec, PocReplayOutcome, VerifyError, verify_http_poc};
+pub use workbench_settings::{
+    AGENT_WORKBENCH_SETTINGS_KV, AgentNotificationPrefs, AgentPlacement, AgentSettingsError,
+    AgentWorkbenchSettings, ChatPresentationPrefs, CustomAgentSpec, MAX_CUSTOM_AGENTS,
+    MAX_MCP_SERVERS, McpServerSpec, McpTransport, THOUGHT_LINES_RANGE,
+};
 
 #[cfg(test)]
 mod tests {

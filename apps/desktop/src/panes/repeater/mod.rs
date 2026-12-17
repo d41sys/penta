@@ -6,26 +6,34 @@
 //! are saved to the workspace in React's format, so both apps open the same ones.
 
 mod curl;
-mod host;
-mod message;
+mod dialog;
+mod groups;
+pub(crate) mod host;
+mod race;
 mod saved;
-mod view;
-mod wire;
+mod settings;
+mod strip;
+mod toolbar;
+pub(crate) mod view;
+pub(crate) mod wire;
 
 use std::sync::Arc;
 
 use penta_core::{AuthMacroRecord, HeaderList, SessionCookieRecord};
 use penta_proxy::race::LastByteRaceReport;
-use penta_proxy::replay::{HttpVersion, RedirectChain, RedirectMode, RedirectStop};
+use penta_proxy::replay::{ConnectionSlot, HttpVersion, RedirectChain, RedirectMode, RedirectStop};
 use penta_proxy::{ReplayRequest, SnippetLang, generate_request_snippet};
 use tokio::sync::oneshot;
 use weft::Act;
 use weft::kit::{ContextMenuModel, Tone};
 
 use crate::App;
-use crate::host::Detail;
+use crate::host::{Detail, SendSettings};
 use crate::http_text::{parse_request, request_text};
 use crate::panes::Pane;
+use crate::panes::editor::pair;
+use crate::panes::editor::view::{DetailView, Mode};
+use crate::ui;
 
 pub use view::view;
 use wire::{
@@ -67,6 +75,9 @@ pub struct Hop {
     pub body_len: usize,
     pub duration_ms: u64,
     pub version: Option<HttpVersion>,
+    /// The request went out on the tab's kept connection; `None` when not known (a group
+    /// send, or a send saved before this was kept).
+    pub reused: Option<bool>,
     pub restored: Restored,
 }
 
@@ -99,6 +110,7 @@ impl Sent {
                     body: r.body,
                     duration_ms: r.duration_ms,
                     version: Some(r.http_version),
+                    reused: Some(r.connection_reused),
                     restored: Restored::Live,
                 })
             })
@@ -125,8 +137,19 @@ pub struct Tab {
     pub text: String,
     pub held: Option<HeldBody>,
     pub redirect: RedirectMode,
+    /// Cookies a redirect response sets go on to the next hop.
+    pub redirect_cookies: bool,
+    /// The response view shows compressed bodies unpacked.
+    pub unpack: bool,
     pub http2: bool,
     pub auto_length: bool,
+    /// Sends reuse the HTTP/1.1 connection the tab's last send left open.
+    pub reuse_connection: bool,
+    /// The tab's own kept connection: never shared with another tab, and gone with the tab
+    /// (closing it, or leaving the workspace, which drops every tab).
+    pub connection: Arc<ConnectionSlot>,
+    /// The [`groups::TabGroup`] this tab is in.
+    pub group: Option<String>,
     pub sends: Vec<Sent>,
     /// The shown send.
     pub cursor: Option<usize>,
@@ -144,8 +167,13 @@ impl Tab {
             text: String::new(),
             held: None,
             redirect: RedirectMode::Never,
+            redirect_cookies: true,
+            unpack: true,
             http2: false,
             auto_length: true,
+            reuse_connection: true,
+            connection: Arc::default(),
+            group: None,
             sends: Vec::new(),
             cursor: None,
             hop: None,
@@ -201,6 +229,8 @@ pub enum Busy {
     Send,
     Probe,
     Race,
+    /// Several tabs going out together ([`groups::send_tabs`]).
+    Group,
 }
 
 /// The select that is open.
@@ -208,10 +238,9 @@ pub enum Busy {
 pub enum Open {
     History,
     Redirect,
-    Snippet,
-    /// The request or response view switch, folded into a menu in a narrow region.
-    RequestView,
-    ResponseView,
+    /// The request settings popover (redirects, HTTP version, Content-Length, race, probe,
+    /// and the session cookie jar and auth macros).
+    Settings,
 }
 
 pub const SNIPPETS: [(SnippetLang, &str); 5] = [
@@ -237,8 +266,17 @@ pub struct Session {
 }
 
 pub struct State {
-    tabs: Vec<Tab>,
-    active: usize,
+    pub(crate) tabs: Vec<Tab>,
+    pub(crate) active: usize,
+    /// Tab groups in the order made; a group's tabs sit next to each other in `tabs`.
+    groups: Vec<groups::TabGroup>,
+    /// Closed tabs, the newest last, for Reopen closed tab.
+    closed: Vec<Tab>,
+    /// The group whose menu is open, and the menu.
+    group_menu: ContextMenuModel,
+    menu_group: Option<String>,
+    /// The group being renamed and its name so far.
+    renaming_group: Option<(String, String)>,
     default_target: String,
     load: Load,
     seeds: Vec<Seed>,
@@ -257,14 +295,22 @@ pub struct State {
     busy: Option<Busy>,
     cancel: Option<oneshot::Sender<()>>,
     open: Option<Open>,
-    /// Request side: Raw HTTP (false) or Session & Macros (true).
-    session_view: bool,
-    /// Response view: Pretty, Headers, Raw, Hex.
-    response_view: usize,
+    /// The shared message pair's state: each half's view, wrap, the Inspector.
+    pub(crate) pair: pair::State,
+    /// The tab strip's scroll, as it last said so, and where a wheel turn is taking it.
+    strip: strip::Scroll,
+    /// The tab the strip last brought into view.
+    revealed: Option<String>,
+    /// The shown response laid out for the pair's views, with what it was laid out from.
+    shown: std::cell::RefCell<Option<(u64, Arc<DetailView>)>>,
     race_count: String,
     snippet: usize,
     tab_menu: ContextMenuModel,
     menu_tab: Option<String>,
+    /// The response's message menu.
+    response_menu: ContextMenuModel,
+    /// The race results' share of the pane while they are shown.
+    race_split: ui::SplitState,
     /// The tab being renamed and its name so far.
     renaming: Option<(String, String)>,
     /// The From cURL dialog's command, while it is open.
@@ -272,11 +318,23 @@ pub struct State {
     session: Session,
 }
 
+/// The pair's state with the request in Raw: that is where the editor is.
+fn raw_request() -> pair::State {
+    let mut state = pair::State::default();
+    state.request = Mode::Raw;
+    state
+}
+
 impl Default for State {
     fn default() -> Self {
         State {
             tabs: vec![Tab::blank(1, FALLBACK_TARGET)],
             active: 0,
+            groups: Vec::new(),
+            closed: Vec::new(),
+            group_menu: ContextMenuModel::default(),
+            menu_group: None,
+            renaming_group: None,
             default_target: FALLBACK_TARGET.to_string(),
             load: Load::Idle,
             seeds: Vec::new(),
@@ -289,12 +347,16 @@ impl Default for State {
             busy: None,
             cancel: None,
             open: None,
-            session_view: false,
-            response_view: 0,
+            pair: raw_request(),
+            strip: strip::Scroll::default(),
+            revealed: None,
+            shown: std::cell::RefCell::new(None),
             race_count: RACE_DEFAULT.to_string(),
             snippet: 0,
             tab_menu: ContextMenuModel::default(),
             menu_tab: None,
+            response_menu: ContextMenuModel::default(),
+            race_split: ui::SplitState::new(0.7),
             renaming: None,
             curl: None,
             session: Session::default(),
@@ -303,7 +365,7 @@ impl Default for State {
 }
 
 impl State {
-    fn tab(&self) -> Option<&Tab> {
+    pub(crate) fn tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
 
@@ -375,6 +437,7 @@ pub fn opened(app: &mut App, _act: &mut Act) {
         return;
     };
     app.repeater.load = Load::Loading;
+    pair::load_wrap(app, |s| &mut s.repeater.pair);
     let tabs = host.load_repeater_tabs();
     let scope = host.scope_snapshot();
     app.spawn(
@@ -393,10 +456,13 @@ pub fn opened(app: &mut App, _act: &mut Act) {
             match tabs {
                 Ok(json) => {
                     if let Some(json) = json {
-                        let (saved, active) = saved::deserialize(&json);
-                        if !saved.is_empty() {
-                            r.tabs = saved.into_iter().map(tab_of_saved).collect();
-                            r.active = active
+                        let saved = saved::deserialize(&json);
+                        if !saved.tabs.is_empty() {
+                            r.tabs = saved.tabs.into_iter().map(tab_of_saved).collect();
+                            r.groups = saved.groups;
+                            groups::normalize(r);
+                            r.active = saved
+                                .active
                                 .and_then(|id| r.tabs.iter().position(|t| t.id == id))
                                 .unwrap_or(0);
                         }
@@ -427,8 +493,12 @@ fn tab_of_saved(s: saved::SavedTab) -> Tab {
     Tab {
         held: s.held,
         redirect: s.redirect,
+        redirect_cookies: s.redirect_cookies,
+        unpack: s.unpack,
+        group: s.group,
         auto_length: s.auto_length,
         http2: s.http2,
+        reuse_connection: s.reuse_connection,
         sends: s.sends,
         cursor: s.cursor,
         target: s.target,
@@ -438,7 +508,6 @@ fn tab_of_saved(s: saved::SavedTab) -> Tab {
 }
 
 fn seed(app: &mut App, act: &mut Act, seed: Seed) {
-    app.repeater.session_view = false;
     if app.repeater.load == Load::Loading || app.repeater.load == Load::Idle {
         app.repeater.seeds.push(seed);
     } else {
@@ -509,23 +578,32 @@ fn changed(app: &mut App) {
 /// the window. Saves are numbered, so the newest state is the one that stays written whatever
 /// order the writes finish in.
 pub fn flush(app: &mut App) {
-    if let Some((_, save)) = start_save(app) {
+    if let Some((_, save)) = start_save(app, false) {
         app.spawn(save, move |app, _, result| saved(app, result));
     }
 }
 
 /// [`flush`], waiting for the write to finish: for the window closing and the app quitting,
-/// when nothing runs after the handler.
+/// when nothing runs after the handler. A save [`flush`] started may not be written yet (a send
+/// that just landed is saved that way), and nothing waits for it after this: then the tabs are
+/// written again here.
 pub fn flush_and_wait(app: &mut App) {
-    if let Some((host, save)) = start_save(app) {
+    let r = &app.repeater;
+    let unwritten = *r
+        .written
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        < r.save_generation;
+    if let Some((host, save)) = start_save(app, unwritten) {
         let result = host.runtime().block_on(save);
         saved(app, result);
     }
 }
 
-/// Number and start the write of the tabs, when they changed since the last one.
+/// Number and start the write of the tabs, when they changed since the last one or `force`.
 fn start_save(
     app: &mut App,
+    force: bool,
 ) -> Option<(
     Arc<crate::host::Host>,
     impl Future<Output = Result<(), String>> + Send + use<>,
@@ -537,8 +615,8 @@ fn start_save(
     let host = app.host.clone()?;
     let r = &mut app.repeater;
     let active = r.tab().map(|t| t.id.as_str());
-    let json = saved::serialize(&r.tabs, active);
-    if r.saved.as_deref() == Some(json.as_str()) {
+    let json = saved::serialize(&r.tabs, &r.groups, active);
+    if !force && r.saved.as_deref() == Some(json.as_str()) {
         return None;
     }
     r.save_generation += 1;
@@ -602,6 +680,7 @@ fn restore_shown(app: &mut App) {
                     Some(stored) => {
                         h.status = stored.status;
                         h.headers = stored.headers;
+                        h.body_len = stored.body.len();
                         h.body = stored.body;
                         h.body_text = stored.body_text;
                         h.restored = Restored::Live;
@@ -618,7 +697,6 @@ fn new_tab(app: &mut App) {
     let r = &mut app.repeater;
     let tab = Tab::blank(r.next_n(), &r.default_target);
     r.push_tab(tab);
-    r.session_view = false;
     changed(app);
 }
 
@@ -631,26 +709,13 @@ fn select_tab(app: &mut App, at: usize) {
 }
 
 fn close_tab(app: &mut App, id: &str) {
-    let r = &mut app.repeater;
-    if r.tabs.len() <= 1 {
-        return;
+    if app.repeater.tabs.len() > 1 {
+        groups::close_tabs(app, |t| t.id == id);
     }
-    let Some(at) = r.tabs.iter().position(|t| t.id == id) else {
-        return;
-    };
-    let active_id = r.tab().map(|t| t.id.clone());
-    r.tabs.remove(at);
-    r.active = active_id
-        .and_then(|a| r.tabs.iter().position(|t| t.id == a))
-        .unwrap_or_else(|| at.min(r.tabs.len() - 1));
-    flush(app);
 }
 
 fn close_others(app: &mut App, id: &str) {
-    let r = &mut app.repeater;
-    r.tabs.retain(|t| t.id == id);
-    r.active = 0;
-    flush(app);
+    groups::close_tabs(app, |t| t.id != id);
 }
 
 fn duplicate_tab(app: &mut App, id: &str) {
@@ -665,8 +730,12 @@ fn duplicate_tab(app: &mut App, id: &str) {
         text: src.text.clone(),
         held: src.held.clone(),
         redirect: src.redirect,
+        redirect_cookies: src.redirect_cookies,
+        unpack: src.unpack,
         http2: src.http2,
         auto_length: src.auto_length,
+        reuse_connection: src.reuse_connection,
+        group: src.group.clone(),
         ..Tab::new(format!("rep-{n}"), format!("{} copy", src.name))
     };
     r.tabs.insert(at + 1, copy);
@@ -684,10 +753,20 @@ fn move_tab(app: &mut App, id: &str, delta: isize) {
     };
     let active_id = r.tab().map(|t| t.id.clone());
     r.tabs.swap(at, to);
+    groups::normalize(r);
     r.active = active_id
         .and_then(|a| r.tabs.iter().position(|t| t.id == a))
         .unwrap_or(0);
     changed(app);
+}
+
+/// Show the name field of tab `id`, with the focus in it.
+fn start_rename(app: &mut App, act: &mut Act, id: &str) {
+    let Some(tab) = app.repeater.tabs.iter().find(|t| t.id == id) else {
+        return;
+    };
+    app.repeater.renaming = Some((tab.id.clone(), tab.name.clone()));
+    act.focus("repeater-rename:input");
 }
 
 fn commit_rename(app: &mut App) {
@@ -704,7 +783,7 @@ fn commit_rename(app: &mut App) {
     changed(app);
 }
 
-fn set_text(app: &mut App, text: &str) {
+pub(crate) fn set_text(app: &mut App, text: &str) {
     let Some(tab) = app.repeater.tab_mut() else {
         return;
     };
@@ -734,6 +813,29 @@ fn set_redirect(app: &mut App, mode: RedirectMode) {
 fn toggle_http2(app: &mut App) {
     if let Some(tab) = app.repeater.tab_mut() {
         tab.http2 = !tab.http2;
+    }
+    changed(app);
+}
+
+/// Turning reuse off closes the connection the tab kept.
+fn toggle_reuse_connection(app: &mut App) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.reuse_connection = !tab.reuse_connection;
+        tab.connection.clear();
+    }
+    changed(app);
+}
+
+fn toggle_redirect_cookies(app: &mut App) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.redirect_cookies = !tab.redirect_cookies;
+    }
+    changed(app);
+}
+
+fn toggle_unpack(app: &mut App) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.unpack = !tab.unpack;
     }
     changed(app);
 }
@@ -784,7 +886,7 @@ fn send(app: &mut App) {
         tab.text = text;
     }
     let raw = tab.text.clone();
-    let replay = host.replay(prepared.request, prepared.raw, tab.redirect, tab.http2);
+    let replay = host::caught(host.replay(prepared.request, prepared.raw, send_settings(tab)));
     let (cancel, cancelled) = oneshot::channel::<()>();
     app.repeater.cancel = Some(cancel);
     app.repeater.busy = Some(Busy::Send);
@@ -820,13 +922,21 @@ fn send(app: &mut App) {
         }
         tab.cursor = Some(tab.sends.len() - 1);
         tab.hop = None;
-        if r.response_view >= 4 {
-            r.response_view = 0;
-        }
         changed(app);
         // A send's result is saved as it lands, not after the edit delay.
         flush(app);
     });
+}
+
+/// How `tab` sends: its redirect and HTTP/2 settings, and its own connection slot while it
+/// reuses connections.
+fn send_settings(tab: &Tab) -> SendSettings {
+    SendSettings {
+        redirect: tab.redirect,
+        redirect_cookies: tab.redirect_cookies,
+        http2: tab.http2,
+        connection: tab.reuse_connection.then(|| Arc::clone(&tab.connection)),
+    }
 }
 
 fn cancel(app: &mut App) {
@@ -895,7 +1005,7 @@ fn race(app: &mut App) {
     let count = race_count(&app.repeater.race_count);
     app.repeater.race_count = count.to_string();
     app.repeater.busy = Some(Busy::Race);
-    let run = host.race(vec![request; count]);
+    let run = host::caught(host.race(vec![request; count]));
     app.spawn(run, move |app, _, result| {
         app.repeater.busy = None;
         match result {
@@ -924,7 +1034,7 @@ fn probe(app: &mut App) {
         return;
     };
     app.repeater.busy = Some(Busy::Probe);
-    app.spawn(host.probe(request.url), |app, _, result| {
+    app.spawn(host::caught(host.probe(request.url)), |app, _, result| {
         app.repeater.busy = None;
         match result {
             Ok(res) => {
@@ -974,9 +1084,9 @@ fn import_curl(app: &mut App) {
     r.curl = None;
     let mut tab = Tab::blank(r.next_n(), &r.default_target);
     tab.target = target;
-    tab.text = text;
+    // A new tab updates Content-Length, so the text has the one its body needs.
+    tab.text = sync_content_length(&text).unwrap_or(text);
     r.push_tab(tab);
-    r.session_view = false;
     changed(app);
 }
 
@@ -1107,6 +1217,50 @@ fn with_header(raw: &str, target: &str, name: &str, value: &str) -> Result<Strin
     Ok(request_text(&parsed))
 }
 
+/// The active tab's raw request, for find and replace.
+pub(crate) fn find_request(app: &App) -> Option<&str> {
+    app.repeater.tab().map(|t| t.text.as_str())
+}
+
+/// The header's sub-tabs (`panes::subtabs`): none; the request tabs are the pane's documents
+/// and stay in its own strip.
+pub fn subtabs(_app: &App) -> Vec<super::SubTab> {
+    Vec::new()
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(_app: &mut App, _index: usize) {}
+
+/// The island header's actions (`panes::header_actions`): New tab and From cURL.
+pub fn header_actions(_app: &App, cx: &weft::Cx) -> Vec<weft::El<App>> {
+    vec![
+        crate::ui::chrome_button("repeater-new", "New tab", weft::Builtin::Plus)
+            .on_press(|s: &mut App, _| new_tab(s))
+            .build(cx)
+            .tooltip("New tab"),
+        crate::ui::chrome_button(
+            "repeater-from-curl",
+            "From cURL",
+            weft::Builtin::SquareTerminal,
+        )
+        .on_press(|s: &mut App, _| s.repeater.curl = Some(String::new()))
+        .build(cx)
+        .tooltip("New tab from a curl command (bash, cmd or Firefox)"),
+    ]
+}
+
+/// Load `msg` into this tool and show it (`panes::message::send`): its request goes into a
+/// tab (the active one when untouched, else a new one) aimed at its origin, its body sent as
+/// the exact bytes while the editor's body is unedited.
+pub fn receive(app: &mut App, act: &mut Act, msg: &super::message::Message) {
+    let body = msg.request_body.clone().unwrap_or_else(|| {
+        parse_request(&msg.request)
+            .map(|p| p.body.into_bytes())
+            .unwrap_or_default()
+    });
+    load_request(app, act, &msg.url, msg.request.clone(), body);
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1149,6 +1303,105 @@ mod tests {
             .unwrap(),
             "GET /me HTTP/1.1\nHost: a.test\nAuthorization: Bearer t\n\n"
         );
+    }
+
+    #[test]
+    fn quitting_writes_a_save_that_is_started_but_not_written() {
+        let folder = std::env::temp_dir()
+            .join("penta-weft-repeater-quit")
+            .join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&folder);
+        penta_core::init_workspace(&folder.join(".penta/workspace"), "lab", &[]).unwrap();
+        let mut app = App::new(&folder, true);
+        let host = app.host.clone().unwrap();
+        app.repeater.load = Load::Loaded;
+        // A send landed: its result was numbered and handed to a write that has not run yet
+        // when the window closes.
+        app.repeater.tabs[0].text = "GET /sent HTTP/1.1\nHost: a\n\n".to_string();
+        let json = saved::serialize(&app.repeater.tabs, &[], Some("rep-1"));
+        app.repeater.saved = Some(json.clone());
+        app.repeater.save_generation = 1;
+        flush_and_wait(&mut app);
+        let stored = host.runtime().block_on(host.load_repeater_tabs()).unwrap();
+        assert_eq!(stored.as_deref(), Some(json.as_str()));
+        // Written: quitting again writes nothing more.
+        assert!(start_save(&mut app, false).is_none());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_received_message_opens_in_a_tab_aimed_at_its_origin() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut app = App::new(&dir, true);
+        app.repeater.load = Load::Loaded;
+        let msg = super::super::message::Message {
+            method: "POST".into(),
+            url: "https://shop.test:8443/cart?x=1".into(),
+            host: "shop.test:8443".into(),
+            request: "POST /cart?x=1 HTTP/1.1\nHost: shop.test:8443\n\nqty=2".into(),
+            request_body: Some(b"qty=2".to_vec()),
+            ..Default::default()
+        };
+        super::super::message::send(
+            &mut app,
+            &mut Act::default(),
+            Pane::Repeater,
+            &msg,
+            super::super::message::Part::Request,
+        );
+        let tab = app.repeater.tab().unwrap();
+        assert_eq!(tab.target, "https://shop.test:8443");
+        assert_eq!(tab.text, msg.request);
+        assert_eq!(
+            tab.held.as_ref().map(|h| h.bytes.as_slice()),
+            Some(&b"qty=2"[..])
+        );
+        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Repeater);
+
+        // The first tab now holds a request: a second message opens a new tab.
+        super::super::message::send(
+            &mut app,
+            &mut Act::default(),
+            Pane::Repeater,
+            &msg,
+            super::super::message::Part::Request,
+        );
+        assert_eq!(app.repeater.tabs.len(), 2);
+        assert_eq!(app.repeater.active, 1);
+    }
+
+    #[test]
+    fn each_tab_sends_on_its_own_connection_slot_while_reuse_is_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut app = App::new(&dir, true);
+        app.repeater.load = Load::Loaded;
+        let first = app.repeater.tabs[0].id.clone();
+        let own = |tab: &Tab| {
+            send_settings(tab)
+                .connection
+                .is_some_and(|slot| Arc::ptr_eq(&slot, &tab.connection))
+        };
+        assert!(app.repeater.tabs[0].reuse_connection, "on by default");
+        assert!(own(&app.repeater.tabs[0]));
+
+        duplicate_tab(&mut app, &first);
+        let (a, b) = (&app.repeater.tabs[0], &app.repeater.tabs[1]);
+        assert!(b.reuse_connection && own(b));
+        assert!(
+            !Arc::ptr_eq(&a.connection, &b.connection),
+            "a copy never shares the original's connection"
+        );
+
+        app.repeater.active = 0;
+        toggle_reuse_connection(&mut app);
+        assert!(!app.repeater.tabs[0].reuse_connection);
+        assert!(send_settings(&app.repeater.tabs[0]).connection.is_none());
     }
 
     #[test]

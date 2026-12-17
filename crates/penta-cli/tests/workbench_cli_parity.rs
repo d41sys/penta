@@ -215,9 +215,14 @@ fn storage_gc_reclaims_orphan_blobs_preserves_referenced_and_compacts_db()
     let orphan_1 = b"unreferenced-orphan-blob-one-11111111111111";
     let orphan_2 = b"purged-host-response-blob-two-222222222222222222";
 
-    let kept_hash = blobs.put(kept_payload)?;
-    let orphan_1_hash = blobs.put(orphan_1)?;
-    let orphan_2_hash = blobs.put(orphan_2)?;
+    let kept_hash = blobs.put(kept_payload, &penta_core::blobs::pin())?;
+    let orphan_1_hash = blobs.put(orphan_1, &penta_core::blobs::pin())?;
+    let orphan_2_hash = blobs.put(orphan_2, &penta_core::blobs::pin())?;
+    // Written before the grace window, so a deletion or the clean-up may take them.
+    let written = SystemTime::now() - 2 * penta_core::blobs::BLOB_REMOVAL_GRACE;
+    for hash in [&kept_hash, &orphan_1_hash, &orphan_2_hash] {
+        File::open(layout.blobs_dir.join(&hash[..2]).join(hash))?.set_modified(written)?;
+    }
 
     store.record_traffic_with_fts(
         &TrafficRecord {
@@ -254,7 +259,7 @@ fn storage_gc_reclaims_orphan_blobs_preserves_referenced_and_compacts_db()
         "drop",
     )?;
 
-    // Purge drop.lab.local so orphan_2 becomes unreferenced too
+    // Purging drop.lab.local removes the body only its exchange used, orphan_2.
     let purge_out = run_penta(&[
         "storage",
         "purge",
@@ -269,6 +274,7 @@ fn storage_gc_reclaims_orphan_blobs_preserves_referenced_and_compacts_db()
         stderr_str(&purge_out)
     );
 
+    assert!(blobs.get(&orphan_2_hash).is_err());
     let gc_out = run_penta(&["storage", "gc", "--workspace", &ws, "--json"])?;
     assert!(
         gc_out.status.success(),
@@ -276,11 +282,8 @@ fn storage_gc_reclaims_orphan_blobs_preserves_referenced_and_compacts_db()
         stderr_str(&gc_out)
     );
     let gc_json: Value = serde_json::from_str(&stdout_str(&gc_out))?;
-    assert_eq!(gc_json["blobs_removed"], 2);
-    assert_eq!(
-        gc_json["blob_bytes_freed"],
-        u64::try_from(orphan_1.len() + orphan_2.len())?
-    );
+    assert_eq!(gc_json["blobs_removed"], 1);
+    assert_eq!(gc_json["blob_bytes_freed"], u64::try_from(orphan_1.len())?);
     assert_eq!(gc_json["blobs_retained"], 1);
     assert_eq!(
         gc_json["blob_bytes_retained"],
@@ -359,7 +362,19 @@ fn archive_export_verify_restore_tamper_and_symlink_guards()
     fs::write(&layout.notes_file, notes_content)?;
     let blobs = BlobStore::open(&layout.blobs_dir)?;
     let blob_body = b"{\"archived\":true}";
-    let blob_hash = blobs.put(blob_body)?;
+    let blob_hash = blobs.put(blob_body, &penta_core::blobs::pin())?;
+    // Only bodies a row names are packed.
+    penta_core::WorkspaceStore::open(&layout.db_file)?.record_traffic(
+        &penta_core::TrafficRecord {
+            method: "GET".to_string(),
+            host: "archive.test".to_string(),
+            path: "/".to_string(),
+            response_blob_hash: Some(blob_hash.clone()),
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            ..penta_core::TrafficRecord::default()
+        },
+    )?;
 
     let archive_path = base_dir.join("exports").join("workspace-backup.tar.gz");
     let archive_str = path_str(&archive_path);

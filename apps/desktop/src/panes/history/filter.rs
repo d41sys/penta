@@ -7,21 +7,38 @@
 //! workspace's key-value table instead.
 
 use penta_core::TrafficTool;
+
+use super::Log;
 use penta_core::store::{MimeClass, TrafficQueryFilter, TrafficSearch};
 use serde::{Deserialize, Serialize};
 
 pub const STATIC_EXTENSIONS: &str = "png jpg jpeg gif svg ico css js woff woff2 ttf map";
 pub const WRITE_METHODS: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
 
-pub const MIME_CLASSES: [MimeClass; 7] = [
+pub const MIME_CLASSES: [MimeClass; 8] = [
     MimeClass::Html,
     MimeClass::Script,
     MimeClass::Css,
     MimeClass::Json,
     MimeClass::Xml,
     MimeClass::Image,
+    MimeClass::Text,
     MimeClass::Other,
 ];
+
+/// A MIME class as the filter names it.
+pub fn mime_label(m: MimeClass) -> &'static str {
+    match m {
+        MimeClass::Html => "HTML",
+        MimeClass::Script => "Script",
+        MimeClass::Css => "CSS",
+        MimeClass::Json => "JSON",
+        MimeClass::Xml => "XML",
+        MimeClass::Image => "Images",
+        MimeClass::Text => "Other text",
+        MimeClass::Other => "Other binary",
+    }
+}
 
 pub const FILTER_TOOLS: [TrafficTool; 10] = [
     TrafficTool::Proxy,
@@ -59,10 +76,15 @@ pub fn tool_name(tool: TrafficTool) -> &'static str {
 pub struct HistoryFilter {
     pub in_scope_only: bool,
     pub hide_without_response: bool,
+    /// Hide exchanges answered 404 Not Found.
+    pub hide_not_found: bool,
     pub only_with_params: bool,
     /// Empty: every class.
     pub status_classes: Vec<u8>,
+    /// The MIME classes shown. Empty: every class, unless [`HistoryFilter::hide_all_mime`].
     pub mime_classes: Vec<MimeClass>,
+    /// Every MIME class hidden (Hide all), so nothing is shown.
+    pub hide_all_mime: bool,
     pub show_extensions: String,
     pub hide_extensions: String,
     pub search: String,
@@ -75,6 +97,16 @@ pub struct HistoryFilter {
     pub has_note: bool,
     /// HTTPQL, evaluated by the store; empty for none.
     pub expression: String,
+}
+
+/// Why the store would reject HTTPQL `expression` (as it words it), `None` when it parses or
+/// is empty.
+pub fn expression_error(expression: &str) -> Option<String> {
+    let src = expression.trim();
+    if src.is_empty() {
+        return None;
+    }
+    penta_core::store::FilterExpr::parse(src).err()
 }
 
 /// Add `value`, or take it away when it is there; the order is kept.
@@ -104,9 +136,11 @@ impl HistoryFilter {
     pub fn to_native(&self) -> TrafficQueryFilter {
         TrafficQueryFilter {
             hide_without_response: self.hide_without_response,
+            hide_not_found: self.hide_not_found,
             only_with_params: self.only_with_params,
             status_classes: self.status_classes.clone(),
             mime_classes: self.mime_classes.clone(),
+            hide_all_mime: self.hide_all_mime,
             show_extensions: parse_extension_list(&self.show_extensions),
             hide_extensions: parse_extension_list(&self.hide_extensions),
             search: (!self.search.is_empty()).then(|| TrafficSearch {
@@ -122,6 +156,35 @@ impl HistoryFilter {
             expression: Some(self.expression.trim().to_string()).filter(|e| !e.is_empty()),
             ..TrafficQueryFilter::default()
         }
+    }
+
+    /// Whether MIME class `m` is shown.
+    pub fn mime_shown(&self, m: MimeClass) -> bool {
+        if self.hide_all_mime {
+            false
+        } else {
+            self.mime_classes.is_empty() || self.mime_classes.contains(&m)
+        }
+    }
+
+    /// Show `m` when hidden, hide it when shown. Every class shown is the empty list again,
+    /// none shown is [`HistoryFilter::hide_all_mime`].
+    pub fn toggle_mime(&mut self, m: MimeClass) {
+        let mut shown: Vec<MimeClass> = MIME_CLASSES
+            .into_iter()
+            .filter(|&c| self.mime_shown(c) != (c == m))
+            .collect();
+        self.hide_all_mime = shown.is_empty();
+        if shown.len() == MIME_CLASSES.len() {
+            shown.clear();
+        }
+        self.mime_classes = shown;
+    }
+
+    /// Open Suite's Hide all: every MIME class hidden.
+    pub fn hide_all(&mut self) {
+        self.mime_classes.clear();
+        self.hide_all_mime = true;
     }
 
     pub fn hides_static(&self) -> bool {
@@ -141,6 +204,9 @@ impl HistoryFilter {
         if self.hide_without_response {
             parts.push("with response".to_string());
         }
+        if self.hide_not_found {
+            parts.push("no 404".to_string());
+        }
         if self.only_with_params {
             parts.push("with params".to_string());
         }
@@ -152,8 +218,10 @@ impl HistoryFilter {
                 .collect();
             parts.push(classes.join("/"));
         }
-        if !self.mime_classes.is_empty() {
-            let m: Vec<&str> = self.mime_classes.iter().map(|m| m.as_db_str()).collect();
+        if self.hide_all_mime {
+            parts.push("no MIME type".to_string());
+        } else if !self.mime_classes.is_empty() {
+            let m: Vec<&str> = self.mime_classes.iter().map(|&m| mime_label(m)).collect();
             parts.push(m.join("/"));
         }
         let show = parse_extension_list(&self.show_extensions);
@@ -204,10 +272,25 @@ impl HistoryFilter {
 }
 
 /// A saved whole filter (`FilterPreset`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilterPreset {
     pub name: String,
     pub filter: HistoryFilter,
+}
+
+/// The MIME classes a saved preset names: 2 since text responses left "other" for "text"
+/// (store migration 0021). A preset without it is older, and its "other" covers text too.
+const PRESET_MIME_VERSION: u64 = 2;
+
+impl Serialize for FilterPreset {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("FilterPreset", 3)?;
+        s.serialize_field("name", &self.name)?;
+        s.serialize_field("filter", &self.filter)?;
+        s.serialize_field("mimeVersion", &PRESET_MIME_VERSION)?;
+        s.end()
+    }
 }
 
 /// A saved HTTPQL expression (`SavedFilterExpression`).
@@ -225,18 +308,29 @@ fn workspace_part(workspace: &str) -> &str {
     }
 }
 
-pub fn presets_key(workspace: &str) -> String {
-    format!("penta.history.presets.{}", workspace_part(workspace))
-}
-
-pub fn expressions_key(workspace: &str) -> String {
+pub fn presets_key(log: Log, workspace: &str) -> String {
     format!(
-        "penta.traffic.filterExpressions.{}",
+        "penta.{}.presets.{}",
+        log.setting(),
         workspace_part(workspace)
     )
 }
 
-pub const COLUMNS_KEY: &str = "penta.history.columns";
+/// History keeps React's name for its saved expressions.
+pub fn expressions_key(log: Log, workspace: &str) -> String {
+    let name = match log {
+        Log::History => "traffic",
+        Log::Logger => "logger",
+    };
+    format!(
+        "penta.{name}.filterExpressions.{}",
+        workspace_part(workspace)
+    )
+}
+
+pub fn columns_key(log: Log) -> String {
+    format!("penta.{}.columns", log.setting())
+}
 
 /// `loadPresets`: entries without a name are dropped; a filter field that cannot be read takes
 /// its default.
@@ -251,7 +345,14 @@ pub fn parse_presets(raw: &str) -> Vec<FilterPreset> {
             if name.is_empty() {
                 return None;
             }
-            let filter = item.get("filter").map(normalize_filter).unwrap_or_default();
+            let mut filter = item.get("filter").map(normalize_filter).unwrap_or_default();
+            let mime_version = item.get("mimeVersion").and_then(serde_json::Value::as_u64);
+            if mime_version.unwrap_or(1) < PRESET_MIME_VERSION
+                && filter.mime_classes.contains(&MimeClass::Other)
+                && !filter.mime_classes.contains(&MimeClass::Text)
+            {
+                filter.mime_classes.push(MimeClass::Text);
+            }
             Some(FilterPreset { name, filter })
         })
         .collect()
@@ -280,12 +381,14 @@ fn normalize_filter(raw: &serde_json::Value) -> HistoryFilter {
     HistoryFilter {
         in_scope_only: b("inScopeOnly", base.in_scope_only),
         hide_without_response: b("hideWithoutResponse", false),
+        hide_not_found: b("hideNotFound", false),
         only_with_params: b("onlyWithParams", false),
         status_classes: list::<u8>(raw, "statusClasses")
             .into_iter()
             .filter(|c| (1..=5).contains(c))
             .collect(),
         mime_classes: list(raw, "mimeClasses"),
+        hide_all_mime: b("hideAllMime", false),
         show_extensions: s("showExtensions"),
         hide_extensions: s("hideExtensions"),
         search: s("search"),

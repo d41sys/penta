@@ -194,14 +194,18 @@ fn the_queue_over_a_live_proxy() {
         &mut rt,
         &shots,
         "size 1512 949\na11y on\nkey 2 cmd\ntick 100\nsettle\n\
-         expect intercept-empty label = Proxy is off\n\
+         expect intercept-empty label = The proxy is not running\n\
          expect intercept-enabled-label text = Intercept off\n\
-         press shell-proxy\ntick 100\nsettle\n\
+         press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle\n\
          expect intercept-empty label = Intercept is off\n\
+         press intercept-rules-open\ntick 100\nsettle\n\
          expect intercept-requests checked = true\n\
          expect intercept-responses checked = false\n\
          expect intercept-in-scope checked = true\n\
-         expect intercept-tab-rules-count text = 1\n\
+         expect intercept-rule-1-match w > 10\n\
+         expect-missing intercept-rule-2\n\
+         key Escape\ntick 100\nsettle\n\
+         expect-missing intercept-rules-panel\n\
          press intercept-enabled\ntick 100\nsettle\n\
          expect intercept-enabled checked = true\n\
          expect intercept-enabled-label text = Intercept on\n\
@@ -216,11 +220,12 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "settle\nexpect intercept-count text = 1 held\n\
-         expect intercept-tab-queue-count text = 1\n\
-         expect intercept-r1-path text = /a\n\
-         expect intercept-r1-phase text = Request\n\
-         expect-a11y intercept-queue:r1 states contains selected",
+        &format!(
+            "settle\nexpect intercept-queue:r1-url text = http://{server}/a\n\
+             expect intercept-queue:r1-direction text = Request\n\
+             expect intercept-queue:r1-type text = HTTP\n\
+             expect-a11y intercept-queue:r1 states contains selected"
+        ),
     );
     let b = get(proxy, server, "/b");
     until(&mut rt, "two held", |app| app.intercept.held == 2);
@@ -231,20 +236,23 @@ fn the_queue_over_a_live_proxy() {
         &mut rt,
         &shots,
         &format!(
-            "settle\nexpect intercept-count text = 3 held\n\
-             expect intercept-r3-path text = /c.json\n\
-             expect intercept-r2-method text = GET\n\
-             expect intercept-r2-host text = {server}\n\
-             expect intercept-target-url text = http://{server}/a\n\
+            "settle\nexpect intercept-queue:r3-url text = http://{server}/c.json\n\
+             expect intercept-queue:r2-method text = GET\n\
+             expect intercept-target text = Request to http://{server}/a\n\
              expect-a11y intercept-queue:r1 states contains selected\n\
-             press intercept-editor:copy\n\
+             press intercept-request-copy\n\
              expect-clipboard GET /a HTTP/1.1\\nhost: {server}\\nconnection: close\\n\\n\n\
-             expect-missing intercept-skip-ext\n\
              focus intercept-queue\nkey ArrowDown\ntick 100\nsettle\n\
              expect-a11y intercept-queue:r2 states contains selected\n\
              key End\ntick 100\nsettle\n\
              expect-a11y intercept-queue:r3 states contains selected\n\
-             expect intercept-skip-ext label = Skip .json\n\
+             press intercept-toolbar-more\ntick 100\nsettle\n\
+             expect intercept-toolbar-more:menu:4 label = Skip this host (the path is /)\n\
+             expect intercept-toolbar-more:menu:5 label = Skip .json\n\
+             key Escape\ntick 100\nsettle\n\
+             press intercept-action\ntick 100\nsettle\n\
+             key Escape\ntick 100\nsettle\n\
+             focus intercept-queue\n\
              key Home\ntick 100\nsettle\n\
              expect-a11y intercept-queue:r1 states contains selected\n\
              {}",
@@ -262,7 +270,7 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "settle\nexpect intercept-count text = 2 held\nexpect-missing intercept-queue:r1\n\
+        "settle\nexpect-missing intercept-queue:r1\n\
          expect-a11y intercept-queue:r2 states contains selected",
     );
 
@@ -270,9 +278,9 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "focus intercept-editor:input\nclick-letter 0 left\nkey End shift\n\
+        "focus intercept-request-edit:input\nclick-letter 0 left\nkey End shift\n\
          type GET /b-edited HTTP/1.1\ntick 100\nsettle\n\
-         expect intercept-editor:input value contains GET /b-edited HTTP/1.1\n\
+         expect intercept-request-edit:input value contains GET /b-edited HTTP/1.1\n\
          key f cmd shift\ntick 100\nsettle",
     );
     assert!(reply(&b).ends_with("hello /b-edited"));
@@ -287,13 +295,12 @@ fn the_queue_over_a_live_proxy() {
         &mut rt,
         &shots,
         "settle\nexpect-a11y intercept-queue:r3 states contains selected\n\
-         focus intercept-editor:input\nclick-letter 0 left\nkey End shift\n\
+         focus intercept-request-edit:input\nclick-letter 0 left\nkey End shift\n\
          type GET http://elsewhere.example/ HTTP/1.1\ntick 100\nsettle\n\
          expect intercept-forward disabled = true\n\
-         expect intercept-forward-hold disabled = true\n\
          expect intercept-target-error w > 10\n\
          key f cmd shift\ntick 100\nsettle\n\
-         expect intercept-count text = 1 held",
+         expect-a11y intercept-queue:r3 states contains selected",
     );
     still_waiting(&c);
     let tree = format!("{:?}", rt.tree());
@@ -320,8 +327,9 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "settle\nexpect intercept-responses checked = false\n\
-         press intercept-forward-hold\ntick 100\nsettle",
+        "settle\npress intercept-toolbar-more\ntick 100\nsettle\n\
+         expect intercept-toolbar-more:menu:0 label = Forward and hold response\n\
+         press intercept-toolbar-more:menu:0\ntick 100\nsettle",
     );
     until(&mut rt, "the response held", |app| {
         app.intercept
@@ -334,19 +342,35 @@ fn the_queue_over_a_live_proxy() {
         &mut rt,
         &shots,
         &format!(
-            "settle\nexpect intercept-r5-phase text = Response 200\n\
-             expect intercept-held-by-you w > 10\n\
-             expect-missing intercept-forward-hold\n\
-             press intercept-sent-request:copy\n\
+            "settle\nexpect intercept-queue:r5-direction text = Response\n\
+             expect intercept-queue:r5-status text = 200\n\
+             press intercept-request-copy\n\
              expect-clipboard GET /pair HTTP/1.1\\nhost: {server}\\nconnection: close\\n\\n\n\
-             press intercept-editor:copy\n\
+             press intercept-response-copy\n\
              expect-clipboard HTTP/1.1 200 OK\\ncontent-type: text/plain\\ncontent-length: 11\\nconnection: close\\n\\nhello /pair\n\
              {}\n\
+             press intercept-response-mode\ntick 100\nsettle\n\
+             press intercept-response-mode:menu:1\ntick 100\nsettle\n\
+             expect intercept-response-inspector-resp-headers-0-value:input value = text/plain\n\
+             scroll-to-end intercept-response-inspector-scroll\ntick 100\n\
+             focus intercept-response-inspector-resp-headers-new-name:input\ntype X-Frame-Options\ntick 100\n\
+             focus intercept-response-inspector-resp-headers-new-value:input\ntype DENY\ntick 100\n\
+             press intercept-response-inspector-resp-headers-add\ntick 100\nsettle\n\
+             expect intercept-response-inspector-resp-headers-3-name:input value = X-Frame-Options\n\
+             {}\n\
              press intercept-forward\ntick 100\nsettle",
-            shots_of(&shots, "pair")
+            shots_of(&shots, "pair"),
+            shots_of(&shots, "pair-inspector")
         ),
     );
-    assert!(reply(&pair).ends_with("hello /pair"));
+    let answered = reply(&pair);
+    assert!(answered.ends_with("hello /pair"), "{answered}");
+    assert!(
+        answered
+            .to_ascii_lowercase()
+            .contains("x-frame-options: deny"),
+        "the header added in the Inspector went to the client: {answered}"
+    );
     until(&mut rt, "the queue empty", |app| app.intercept.held == 0);
 
     // Forward all releases every held message unchanged; Drop all answers each with a 502.
@@ -367,7 +391,9 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "settle\npress intercept-drop-all\ntick 100\nsettle",
+        "settle\npress intercept-toolbar-more\ntick 100\nsettle\n\
+         expect intercept-toolbar-more:menu:1 label = Drop all\n\
+         press intercept-toolbar-more:menu:1\ntick 100\nsettle",
     );
     assert!(reply(&h).starts_with("HTTP/1.1 502"));
     assert!(reply(&i).starts_with("HTTP/1.1 502"));
@@ -379,7 +405,8 @@ fn the_queue_over_a_live_proxy() {
     step(
         &mut rt,
         &shots,
-        "settle\npress intercept-skip-ext\ntick 100\nsettle",
+        "settle\npress intercept-toolbar-more\ntick 100\nsettle\n\
+         press intercept-toolbar-more:menu:5\ntick 100\nsettle",
     );
     assert!(reply(&j).ends_with("hello /j.json"));
     assert!(reply(&get(proxy, server, "/k.json")).ends_with("hello /k.json"));
@@ -390,34 +417,34 @@ fn the_queue_over_a_live_proxy() {
         saved_rules(&folder)
     );
 
-    // The Rules tab lists it first; deleting it saves the list without it.
+    // The Rules dialog lists it first; deleting it saves the list without it.
     step(
         &mut rt,
         &shots,
         &format!(
-            "press intercept-tab-rules\ntick 100\nsettle\n\
-             expect intercept-tab-rules-count text = 2\n\
+            "press intercept-rules-open\ntick 100\nsettle\n\
              expect intercept-rule-1-match text = .json\n\
              expect intercept-rule-2-match text = .gif .jpg .jpeg .png .svg .ico .webp .css .js .mjs .map .woff .woff2 .ttf .otf .eot .mp4 .webm\n\
              {}\n\
              press intercept-rule-1-delete\ntick 100\nsettle\n\
-             expect intercept-tab-rules-count text = 1",
-            shots_of(&shots, "rules")
+             expect-missing intercept-rule-2\n\
+             key Escape\ntick 100\nsettle",
+            shots_of(&shots, "rules-dialog")
         ),
     );
     assert!(!saved_rules(&folder).contains("\"json\""));
 
-    // The History tab lists every decision, newest first.
+    // Handled lists every decision, newest first.
     step(
         &mut rt,
         &shots,
         &format!(
-            "press intercept-tab-history\ntick 100\nsettle\n\
+            "press intercept-mode:1\ntick 100\nsettle\n\
              expect intercept-decision-0-outcome text = Forwarded\n\
-             expect intercept-decision-0-url text = http://{server}/j.json\n\
+             expect intercept-decision-0-url text = {server}/j.json\n\
              expect intercept-decision-1-outcome text = Dropped\n\
              {}\n\
-             press intercept-tab-queue\ntick 100\nsettle",
+             press intercept-mode:0\ntick 100\nsettle",
             shots_of(&shots, "history")
         ),
     );
@@ -439,8 +466,8 @@ fn the_queue_over_a_live_proxy() {
         &shots,
         "settle\nexpect-missing shell-held\n\
          expect intercept-empty label = Intercept is off\n\
-         press shell-proxy\ntick 100\nsettle\n\
-         expect intercept-empty label = Proxy is off",
+         press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle\n\
+         expect intercept-empty label = The proxy is not running",
     );
 }
 
@@ -496,7 +523,7 @@ fn seed_captures(folder: &Path) {
 }
 
 #[test]
-fn rewrite_rules_apply_through_the_proxy_and_the_capture_tabs_read_the_store() {
+fn match_and_replace_applies_through_the_proxy_and_the_capture_views_read_the_store() {
     let (server, seen) = server();
     let folder = workspace(server, "tabs");
     seed_captures(&folder);
@@ -511,35 +538,38 @@ fn rewrite_rules_apply_through_the_proxy_and_the_capture_tabs_read_the_store() {
     );
     crate::setup(&mut rt, true);
 
-    // A variable, then a rule that uses it, both from the Rewrite tab.
+    // A variable from More, then a rule that uses it, both in Match and replace.
     step(
         &mut rt,
         &shots,
         "size 1512 949\na11y on\nkey 2 cmd\ntick 100\nsettle\n\
-         press shell-proxy\ntick 100\nsettle\n\
-         press intercept-tab-rewrite\ntick 100\nsettle\n\
-         expect intercept-rewrite-empty label = No match & replace rules\n\
+         press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle\n\
+         press shell-island-proxy-tabs:3\ntick 100\nsettle\n\
+         expect intercept-rewrite-empty label = No match and replace rules\n\
+         press match-replace-toolbar-more\ntick 100\nsettle\n\
+         expect match-replace-toolbar-more:menu:0 label = Variables…\n\
+         press match-replace-toolbar-more:menu:0\ntick 100\nsettle\n\
          expect intercept-var-save disabled = true\n\
          press intercept-var-add\ntick 50\nsettle\n\
          focus intercept-var-1-name:input\ntype token\n\
          focus intercept-var-1-value:input\ntype abc\ntick 50\nsettle\n\
          press intercept-var-save\ntick 100\nsettle\n\
          expect intercept-var-save disabled = true\n\
-         press intercept-rewrite-add\ntick 100\nsettle\n\
+         key Escape\ntick 100\nsettle\n\
+         expect-missing intercept-vars-dialog\n\
+         press match-replace-add\ntick 100\nsettle\n\
          focus intercept-rewrite-name:input\ntype Rename path\n\
          press intercept-rewrite-kind\ntick 50\nsettle\n\
          press intercept-rewrite-kind:list:4\ntick 50\nsettle\n\
          focus intercept-rewrite-target:input\ntype ^/before\n\
          focus intercept-rewrite-value:input\ntype /after-{{token}}\ntick 50\nsettle\n\
          press intercept-rewrite-save\ntick 100\nsettle\n\
-         expect-missing intercept-rewrite-dialog\n\
          expect intercept-rewrite-1-name text = Rename path\n\
          expect intercept-rewrite-1-match text = any\n\
-         expect intercept-rewrite-1-action text = Replace path (regex) ^/before → /after-{{token}}\n\
-         expect intercept-tab-rewrite-count text = 1",
+         expect intercept-rewrite-1-action text = Replace path (regex) ^/before → /after-{{token}}",
     );
     until(&mut rt, "the rule stored", |app| {
-        app.intercept.rewrite.rules.len() == 1
+        app.match_replace.http.rules.len() == 1
     });
     let proxy: SocketAddr = rt.state().proxy_addr.clone().unwrap().parse().unwrap();
     assert!(reply(&get(proxy, server, "/before?q=1")).ends_with("hello /after-abc?q=1"));
@@ -552,14 +582,14 @@ fn rewrite_rules_apply_through_the_proxy_and_the_capture_tabs_read_the_store() {
     step(
         &mut rt,
         &shots,
-        "press intercept-rewrite-add\ntick 100\nsettle\n\
+        "press match-replace-add\ntick 100\nsettle\n\
          focus intercept-rewrite-name:input\ntype Tag\n\
          focus intercept-rewrite-target:input\ntype X-Tag\n\
          focus intercept-rewrite-value:input\ntype penta\ntick 50\nsettle\n\
          press intercept-rewrite-save\ntick 100\nsettle",
     );
     until(&mut rt, "both rules stored", |app| {
-        app.intercept.rewrite.rules.len() == 2
+        app.match_replace.http.rules.len() == 2
     });
     step(
         &mut rt,
@@ -567,46 +597,260 @@ fn rewrite_rules_apply_through_the_proxy_and_the_capture_tabs_read_the_store() {
         &format!(
             "tick 100\nsettle\n\
              expect intercept-rewrite-2-name text = Tag\n\
-             press intercept-rewrite-2-up\ntick 100\nsettle\n\
+             press intercept-rewrite-up\ntick 100\nsettle\n\
              expect intercept-rewrite-1-name text = Tag\n\
              expect intercept-rewrite-1-action text = Set X-Tag: penta\n\
              expect intercept-rewrite-2-name text = Rename path\n\
              {}\n\
-             press intercept-rewrite-2-edit\ntick 100\nsettle\n\
+             press intercept-rewrite-2\ntick 100\nsettle\n\
              expect intercept-rewrite-target:input value = ^/before\n\
-             {}\n\
              press intercept-rewrite-cancel\ntick 100\nsettle\n\
+             expect intercept-rewrite-editor-empty w > 10\n\
              press intercept-rewrite-1-on\ntick 100\nsettle\n\
              expect intercept-rewrite-1-on checked = false\n\
-             press intercept-rewrite-1-delete\ntick 100\nsettle\n\
-             expect intercept-tab-rewrite-count text = 1\n\
-             expect intercept-rewrite-1-name text = Rename path",
+             press intercept-rewrite-1\ntick 100\nsettle\n\
+             press intercept-rewrite-delete\ntick 100\nsettle\n\
+             expect-missing intercept-rewrite-2\n\
+             expect intercept-rewrite-1-name text = Rename path\n\
+             press match-replace-toolbar-more\ntick 100\nsettle\n\
+             press match-replace-toolbar-more:menu:0\ntick 100\nsettle\n\
+             {}\n\
+             key Escape\ntick 100\nsettle",
             shots_of(&shots, "rewrite"),
-            shots_of(&shots, "rewrite-dialog"),
+            shots_of(&shots, "vars-dialog"),
         ),
     );
     until(&mut rt, "the delete stored", |app| {
-        app.intercept.rewrite.rules.len() == 1
+        app.match_replace.http.rules.len() == 1
     });
 
-    // Captured frames and events, then the saved hook, read only.
+    // Server-sent events in the WebSockets pane, then the saved hook in Script, read only.
     step(
         &mut rt,
         &shots,
         &format!(
-            "press intercept-tab-ws\ntick 100\nsettle\n\
-             expect intercept-tab-ws-count text = 3\n\
-             expect intercept-ws-1-direction text = client\n\
-             expect intercept-ws-1-payload text = {{\"op\":\"subscribe\",\"topic\":\"orders\"}}\n\
+            "press shell-island-proxy-tabs:2\ntick 100\nsettle\n\
+             press websockets-mode:1\ntick 100\nsettle\n\
              expect intercept-sse-2-type text = update\n\
              {}\n\
-             press intercept-tab-luau\ntick 100\nsettle\n\
+             press shell-island-proxy-tabs:3\ntick 100\nsettle\n\
+             press match-replace-mode:2\ntick 100\nsettle\n\
              expect intercept-hook-tag-requests w > 10\n\
              expect intercept-hooks-note w > 10\n\
+             expect intercept-hook-script w > 10\n\
              {}",
-            shots_of(&shots, "websockets"),
+            shots_of(&shots, "sse"),
             shots_of(&shots, "luau"),
         ),
     );
-    step(&mut rt, &shots, "press shell-proxy\ntick 100\nsettle");
+    step(
+        &mut rt,
+        &shots,
+        "press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle",
+    );
+}
+
+/// A server that reads each request whole, head and body, and keeps its bytes.
+fn upload_server() -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let log = Arc::clone(&log);
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                let mut chunk = [0_u8; 65536];
+                let need = loop {
+                    let Some(head_end) = got.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        match conn.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                got.extend_from_slice(&chunk[..n]);
+                                continue;
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    break head_end + 4 + length;
+                };
+                while got.len() < need {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                log.lock().unwrap().push(got);
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// A 1 MiB request held by the queue, edited in the head of the editor and forwarded, reaches
+/// the server byte for byte: the headers with the edit, then the body as it was. Copy all and
+/// Find's Replace all act on the whole of it.
+#[test]
+fn a_large_held_request_is_forwarded_exactly() {
+    let (server, seen) = upload_server();
+    let folder = workspace(server, "large");
+    let shots = folder.parent().unwrap().join("shots");
+    std::fs::create_dir_all(shots.join("trees")).unwrap();
+    let mut rt = Runtime::new(
+        App::new(&folder, true),
+        crate::view,
+        (1512.0, 949.0),
+        1.0,
+        false,
+    );
+    crate::setup(&mut rt, true);
+    step(
+        &mut rt,
+        &shots,
+        "size 1512 949\na11y on\nkey 2 cmd\ntick 100\nsettle\n\
+         press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle\n\
+         press intercept-enabled\ntick 100\nsettle\n\
+         expect intercept-enabled checked = true",
+    );
+    let proxy: SocketAddr = rt.state().proxy_addr.clone().unwrap().parse().unwrap();
+    let mut body = String::new();
+    let mut n = 0;
+    while body.len() < 1 << 20 {
+        body.push_str(&format!("{{\"row\":{n},\"v\":\"caf\u{e9} \u{20ac}\"}}\n"));
+        n += 1;
+    }
+    // A tail with a bare CR and a CRLF: the editor cannot carry them, the server must still get them.
+    body.push_str("tail\rbare\r\nmixed\rend\r");
+    let sent = format!(
+        "POST http://{server}/up HTTP/1.1\r\nHost: {server}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (tx, rx) = channel();
+    let proxy_in = proxy;
+    thread::spawn(move || {
+        let mut stream = TcpStream::connect(proxy_in).unwrap();
+        stream.write_all(sent.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = stream.read_to_string(&mut out);
+        let _ = tx.send(out);
+    });
+    until(&mut rt, "the upload held", |app| app.intercept.held == 1);
+    step(
+        &mut rt,
+        &shots,
+        "settle\nexpect intercept-request-edit-capped w > 10",
+    );
+
+    // The editor's header stays where it is while a long body scrolls to its end.
+    let head_y = rt.rect_of("intercept-request-strip").unwrap().y;
+    step(
+        &mut rt,
+        &shots,
+        "scroll-to-end intercept-request-edit-scroll\ntick 100\nsettle",
+    );
+    assert_eq!(
+        rt.rect_of("intercept-request-strip").unwrap().y,
+        head_y,
+        "the header moved with the body"
+    );
+    step(
+        &mut rt,
+        &shots,
+        "scroll intercept-request-edit-scroll -1000000\ntick 100\nsettle",
+    );
+
+    // The views keep their width whichever is chosen.
+    let mut widths = Vec::new();
+    for i in 0..4 {
+        assert!(rt.press_key(&format!("intercept-request-mode:{i}")));
+        step(&mut rt, &shots, "tick 50\nsettle");
+        widths.push(rt.rect_of("intercept-request-mode").unwrap().w);
+    }
+    assert!(
+        widths.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01),
+        "{widths:?}"
+    );
+    assert!(rt.press_key("intercept-request-mode:2"));
+    step(&mut rt, &shots, "tick 50\nsettle");
+
+    // Edit a header at the top of the editor.
+    assert!(rt.focus("intercept-request-edit:input"));
+    for key in [
+        weft::KeyEvent::new("ArrowUp").cmd(),
+        weft::KeyEvent::new("ArrowDown"),
+    ] {
+        rt.key_down(&key);
+        rt.run_proxied();
+        rt.frame();
+    }
+    assert!(rt.ime_insert("X-Edit: 1\n", None));
+    rt.run_proxied();
+    rt.frame();
+    step(&mut rt, &shots, "tick 100\nsettle");
+
+    // Copy all puts the whole message on the clipboard.
+    assert!(rt.press_key("intercept-request-copy"));
+    step(&mut rt, &shots, "tick 100\nsettle");
+    let copied = rt.clipboard().unwrap_or_default();
+    assert!(
+        copied.contains("X-Edit: 1")
+            && copied.ends_with(&body.replace("\r\n", "\n").replace('\r', "\n"))
+    );
+
+    // Only a header was edited: the held body goes as it is, and nothing is said of line ends.
+    assert!(rt.rect_of("intercept-eol-note").is_none());
+
+    // Replace all reaches the part the editor does not show.
+    let held = crate::panes::intercept::queue::find_held(rt.state())
+        .unwrap()
+        .to_string();
+    let lines = body.replace("\r\n", "\n").replace('\r', "\n");
+    assert!(held.len() > 1 << 20 && held.ends_with(&lines));
+    let (all, count) = crate::shell::find::matching::Finder::new(
+        "row",
+        crate::shell::find::matching::Options::default(),
+    )
+    .unwrap()
+    .unwrap()
+    .replace_all(&held, "ROW");
+    assert_eq!(count, n);
+    rt.update(|app, _| crate::panes::intercept::queue::find_set_held(app, &all));
+    step(&mut rt, &shots, "tick 100\nsettle");
+    let held = crate::panes::intercept::queue::find_held(rt.state())
+        .unwrap()
+        .to_string();
+    assert_eq!(held, all, "the replaced text is the message");
+    // One byte of the body's head changes; its tail, bare CRs and CRLFs, must go out as held.
+    let edited = copied.replacen("\"row\":0,", "\"row\":7,", 1);
+    assert_ne!(edited, copied);
+    rt.update(|app, _| crate::panes::intercept::queue::find_set_held(app, &edited));
+    step(&mut rt, &shots, "tick 100\nsettle");
+    assert!(
+        rt.rect_of("intercept-eol-note").is_some(),
+        "the edited body keeps held line ends: the editor says so"
+    );
+
+    // Forward: the server reads the head with the edit, the body's edited byte and the rest as it was.
+    assert!(rt.press_key("intercept-forward"));
+    step(&mut rt, &shots, "tick 100\nsettle");
+    let _ = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    let got = seen.lock().unwrap()[0].clone();
+    let head_end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
+    assert!(head.contains("x-edit: 1"), "{head}");
+    let want = body.replacen("\"row\":0,", "\"row\":7,", 1);
+    assert_eq!(got.len() - head_end, want.len(), "the body's length");
+    assert!(got[head_end..] == *want.as_bytes(), "the body's bytes");
 }

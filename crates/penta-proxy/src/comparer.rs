@@ -6,13 +6,94 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 const MAX_DIFF_LINES: usize = 2000;
 const MAX_DIFF_TOKENS: usize = 50_000;
 const MAX_DIFF_BYTES: usize = 1024 * 1024;
 const MAX_LCS_CELLS: usize = 4_000_000;
+/// Masks a diff takes, and the compiled size each may reach.
+pub const MAX_DIFF_MASKS: usize = 32;
+const MAX_MASK_REGEX_BYTES: usize = 1 << 20;
+/// What a masked run compares as: any two masked runs are equal.
+const MASKED: &str = "\u{fffc}";
+
+/// Regular expressions whose matches a text diff ignores: a matched run on one side equals any
+/// matched run on the other (timestamps, CSRF tokens, request ids). The text shown is the
+/// original. `^` and `$` match at line ends.
+#[derive(Debug, Clone, Default)]
+pub struct DiffMasks {
+    rules: Vec<Regex>,
+}
+
+impl DiffMasks {
+    /// Compile `patterns`; blank ones are skipped.
+    pub fn compile<S: AsRef<str>>(patterns: &[S]) -> Result<DiffMasks, String> {
+        let patterns: Vec<&str> = patterns
+            .iter()
+            .map(|p| p.as_ref().trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if patterns.len() > MAX_DIFF_MASKS {
+            return Err(format!("at most {MAX_DIFF_MASKS} masks"));
+        }
+        let rules = patterns
+            .iter()
+            .map(|p| {
+                regex::RegexBuilder::new(p)
+                    .multi_line(true)
+                    .size_limit(MAX_MASK_REGEX_BYTES)
+                    .build()
+                    .map_err(|e| format!("mask `{p}` is not a valid regex: {e}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(DiffMasks { rules })
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// The byte ranges of `text` any mask matches, merged and in order.
+    fn ranges(&self, text: &str) -> Vec<Range<usize>> {
+        let mut out: Vec<Range<usize>> = self
+            .rules
+            .iter()
+            .flat_map(|r| r.find_iter(text).map(|m| m.range()))
+            .filter(|r| !r.is_empty())
+            .collect();
+        out.sort_by_key(|r| r.start);
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(out.len());
+        for r in out {
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        merged
+    }
+
+    /// `text` with each masked run replaced by one marker, borrowed when nothing matches.
+    fn apply<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let ranges = self.ranges(text);
+        if ranges.is_empty() {
+            return Cow::Borrowed(text);
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        for r in ranges {
+            out.push_str(&text[at..r.start]);
+            out.push_str(MASKED);
+            at = r.end;
+        }
+        out.push_str(&text[at..]);
+        Cow::Owned(out)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +227,17 @@ fn diff_sequences<T: PartialEq>(a: &[T], b: &[T]) -> (Vec<DiffOp>, bool) {
 /// Compute a line diff between `left` and `right` (bounded at 2000 lines per side).
 #[must_use]
 pub fn compute_text_diff(left: &str, right: &str, ignore_whitespace: bool) -> DiffResult {
+    compute_text_diff_masked(left, right, ignore_whitespace, &DiffMasks::default())
+}
+
+/// [`compute_text_diff`], lines compared with `masks`' matches ignored.
+#[must_use]
+pub fn compute_text_diff_masked(
+    left: &str,
+    right: &str,
+    ignore_whitespace: bool,
+    masks: &DiffMasks,
+) -> DiffResult {
     let mut left_iter = left.lines();
     let a: Vec<&str> = left_iter.by_ref().take(MAX_DIFF_LINES).collect();
     let left_truncated = left_iter.next().is_some();
@@ -156,8 +248,8 @@ pub fn compute_text_diff(left: &str, right: &str, ignore_whitespace: bool) -> Di
     // Intern normalized lines into compact IDs so the alignment compares integers.
     let mut interner: HashMap<Cow<'_, str>, u32> = HashMap::with_capacity(a.len() + b.len());
     let mut next_id = 0_u32;
-    let a_ids = intern_lines(&a, ignore_whitespace, &mut interner, &mut next_id);
-    let b_ids = intern_lines(&b, ignore_whitespace, &mut interner, &mut next_id);
+    let a_ids = intern_lines(&a, ignore_whitespace, masks, &mut interner, &mut next_id);
+    let b_ids = intern_lines(&b, ignore_whitespace, masks, &mut interner, &mut next_id);
     let (ops, _) = diff_sequences(&a_ids, &b_ids);
 
     let mut lines = Vec::with_capacity(ops.len());
@@ -204,16 +296,17 @@ pub fn compute_text_diff(left: &str, right: &str, ignore_whitespace: bool) -> Di
 fn intern_lines<'a>(
     lines: &[&'a str],
     ignore_whitespace: bool,
+    masks: &DiffMasks,
     interner: &mut HashMap<Cow<'a, str>, u32>,
     next_id: &mut u32,
 ) -> Vec<u32> {
     lines
         .iter()
         .map(|&s| {
-            let key: Cow<'a, str> = if ignore_whitespace {
-                Cow::Owned(s.split_whitespace().collect::<Vec<_>>().join(" "))
-            } else {
-                Cow::Borrowed(s)
+            let masked = masks.apply(s);
+            let key: Cow<'a, str> = match (ignore_whitespace, masked) {
+                (true, m) => Cow::Owned(m.split_whitespace().collect::<Vec<_>>().join(" ")),
+                (false, m) => m,
             };
             if let Some(&id) = interner.get(&key) {
                 id
@@ -270,14 +363,74 @@ fn tokenize(text: &str) -> Vec<&str> {
 /// compare equal.
 #[must_use]
 pub fn compute_word_diff(left: &str, right: &str, ignore_whitespace: bool) -> WordDiffResult {
-    let mut a = tokenize(left);
-    let mut b = tokenize(right);
-    let truncated = a.len() > MAX_DIFF_TOKENS || b.len() > MAX_DIFF_TOKENS;
-    a.truncate(MAX_DIFF_TOKENS);
-    b.truncate(MAX_DIFF_TOKENS);
-    let blank = |t: &str| ignore_whitespace && t.chars().all(char::is_whitespace);
-    let ka: Vec<&str> = a.iter().map(|&t| if blank(t) { " " } else { t }).collect();
-    let kb: Vec<&str> = b.iter().map(|&t| if blank(t) { " " } else { t }).collect();
+    compute_word_diff_masked(left, right, ignore_whitespace, &DiffMasks::default())
+}
+
+/// The tokens of `text`, each flagged when it is a masked run: the tokens a mask's match
+/// touches are joined into one, so masked runs of any length align as one unit.
+fn masked_tokens<'a>(text: &'a str, masks: &DiffMasks) -> Vec<(&'a str, bool)> {
+    let tokens = tokenize(text);
+    if masks.is_empty() {
+        return tokens.into_iter().map(|t| (t, false)).collect();
+    }
+    let ranges = masks.ranges(text);
+    let base = text.as_ptr() as usize;
+    let mut out: Vec<(&'a str, bool)> = Vec::with_capacity(tokens.len());
+    let mut run = 0;
+    // Start offset of the joined token of the current masked run, and that run's index.
+    let mut open: Option<(usize, usize)> = None;
+    for t in tokens {
+        let at = t.as_ptr() as usize - base;
+        let end = at + t.len();
+        while run < ranges.len() && ranges[run].end <= at {
+            run += 1;
+        }
+        let inside = ranges.get(run).is_some_and(|r| r.start < end);
+        match (inside, open) {
+            (true, Some((start, r))) if r == run => {
+                if let Some(last) = out.last_mut() {
+                    *last = (&text[start..end], true);
+                }
+            }
+            (true, _) => {
+                open = Some((at, run));
+                out.push((t, true));
+            }
+            (false, _) => {
+                open = None;
+                out.push((t, false));
+            }
+        }
+    }
+    out
+}
+
+/// [`compute_word_diff`], with `masks`' matches ignored.
+#[must_use]
+pub fn compute_word_diff_masked<'a>(
+    left: &'a str,
+    right: &'a str,
+    ignore_whitespace: bool,
+    masks: &DiffMasks,
+) -> WordDiffResult {
+    let mut ta = masked_tokens(left, masks);
+    let mut tb = masked_tokens(right, masks);
+    let truncated = ta.len() > MAX_DIFF_TOKENS || tb.len() > MAX_DIFF_TOKENS;
+    ta.truncate(MAX_DIFF_TOKENS);
+    tb.truncate(MAX_DIFF_TOKENS);
+    let key = |&(t, masked): &(&'a str, bool)| -> &'a str {
+        if masked {
+            MASKED
+        } else if ignore_whitespace && t.chars().all(char::is_whitespace) {
+            " "
+        } else {
+            t
+        }
+    };
+    let ka: Vec<&str> = ta.iter().map(key).collect();
+    let kb: Vec<&str> = tb.iter().map(key).collect();
+    let a: Vec<&str> = ta.iter().map(|&(t, _)| t).collect();
+    let b: Vec<&str> = tb.iter().map(|&(t, _)| t).collect();
     let (ops, coarse) = diff_sequences(&ka, &kb);
 
     let is_word = |t: &str| !t.chars().all(char::is_whitespace);
@@ -384,6 +537,40 @@ pub fn compute_byte_diff(left: &[u8], right: &[u8]) -> ByteDiffResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masks_hide_matching_runs_in_line_and_word_diffs() -> Result<(), String> {
+        let left = "Date: Mon, 01 Jan 2024 10:00:00 GMT\ncsrf=abc123\nrole=user";
+        let right = "Date: Tue, 02 Jan 2024 11:30:59 GMT\ncsrf=zz-99-yy\nrole=admin";
+        let masks = DiffMasks::compile(&["^Date: .*$", r"csrf=[\w-]+", "  "])?;
+        let lines = compute_text_diff_masked(left, right, false, &masks);
+        assert_eq!(
+            (lines.equal_lines, lines.removed_lines, lines.added_lines),
+            (2, 1, 1)
+        );
+        assert_eq!(lines.lines[0].text, "Date: Tue, 02 Jan 2024 11:30:59 GMT");
+        let plain = compute_text_diff(left, right, false);
+        assert_eq!(plain.equal_lines, 0);
+
+        let words = compute_word_diff_masked(left, right, false, &masks);
+        assert_eq!((words.removed_words, words.added_words), (1, 1));
+        let changed: Vec<&str> = words
+            .spans
+            .iter()
+            .filter(|s| s.op != DiffOp::Equal)
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(changed, ["user", "admin"]);
+        Ok(())
+    }
+
+    #[test]
+    fn masks_refuse_bad_or_too_many_patterns() {
+        assert!(DiffMasks::compile(&["("]).is_err());
+        let many = vec!["a"; MAX_DIFF_MASKS + 1];
+        assert!(DiffMasks::compile(&many).is_err());
+        assert!(DiffMasks::compile::<&str>(&[]).is_ok_and(|m| m.is_empty()));
+    }
 
     #[test]
     fn computes_line_diff_and_whitespace_mode() {

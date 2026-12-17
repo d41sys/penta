@@ -342,6 +342,8 @@ pub struct InterceptDecision {
 pub enum QuickExclusion {
     Host,
     Extension,
+    /// The held request's directory on its host: the path up to its last `/`.
+    Directory,
 }
 
 /// Whether a request carries parameters: a non-empty query string or a form/JSON body.
@@ -370,6 +372,35 @@ pub fn decode_body_b64(body_b64: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD
         .decode(body_b64)
         .map_err(|err| format!("body is not valid base64: {err}"))
+}
+
+/// The path rules match: dot segments, encoded separators and repeated slashes resolved (so
+/// `/api/../admin` is `/admin`), the query kept. `None` when the path does not normalise.
+fn rule_path(path: &str) -> Option<String> {
+    let canonical = penta_policy::normalize_url_path(path).ok()?;
+    let rest = path.find(['?', '#']).map_or("", |at| &path[at..]);
+    Some(format!("{}{rest}", canonical.as_str()))
+}
+
+/// The directory of an origin-form path, normalised: everything up to and including the last
+/// `/` (`/api/v1/users?id=1` gives `/api/v1/`, `/api/../admin/x` gives `/admin/`). `None` for
+/// the root, for `*` and for anything that is not a normalisable `/` path, so "this directory"
+/// never stands for a whole host.
+#[must_use]
+pub fn path_directory(path: &str) -> Option<String> {
+    let canonical = penta_policy::normalize_url_path(path).ok()?;
+    let canonical = canonical.as_str();
+    // The canonical form drops a trailing slash; `/api/v1/` is its own directory.
+    if path
+        .split(['?', '#'])
+        .next()
+        .is_some_and(|p| p.ends_with('/'))
+        && canonical != "/"
+    {
+        return Some(format!("{canonical}/"));
+    }
+    let end = canonical.rfind('/')?;
+    (end > 0).then(|| canonical[..=end].to_string())
 }
 
 /// Lowercase extension of the last path segment, without the dot.
@@ -495,10 +526,17 @@ impl CompiledRule {
         if !self.methods.is_empty() && !self.methods.iter().any(|m| m.as_str() == ex.method) {
             return false;
         }
-        if self.host.as_ref().is_some_and(|re| !re.is_match(ex.host))
-            || self.path.as_ref().is_some_and(|re| !re.is_match(ex.path))
-        {
+        if self.host.as_ref().is_some_and(|re| !re.is_match(ex.host)) {
             return false;
+        }
+        if let Some(re) = &self.path {
+            match rule_path(ex.path) {
+                Some(path) if re.is_match(&path) => {}
+                // A path that does not normalise is never excluded by its path, so no
+                // encoding trick slips a request past Intercept.
+                None if self.action != InterceptRuleAction::Exclude && re.is_match(ex.path) => {}
+                _ => return false,
+            }
         }
         if !self.extensions.is_empty()
             && !path_extension(ex.path).is_some_and(|e| self.extensions.contains(&e))
@@ -922,9 +960,10 @@ impl InterceptController {
         count
     }
 
-    /// Put an exclude rule for the held message's host or file extension at the top of the
-    /// rule list, then forward every held message the new rules no longer pause, including
-    /// this one. Returns the new rule, or `None` when the message is gone or has no extension.
+    /// Put an exclude rule for the held message's host, directory (on that host) or file
+    /// extension at the top of the rule list, then forward every held message the new rules no
+    /// longer pause, including this one. Returns the new rule, or `None` when the message is
+    /// gone or has no extension.
     pub fn add_quick_exclusion(&self, id: u64, kind: QuickExclusion) -> Option<InterceptRule> {
         let (host, path) = {
             let map = lock(&self.pending);
@@ -935,13 +974,16 @@ impl InterceptController {
             format!("quick-{}-{id}", now_ms()),
             InterceptRuleAction::Exclude,
         );
+        let bare = host
+            .rsplit_once(':')
+            .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+            .map_or(host.as_str(), |(h, _)| h);
+        let host_regex = format!("^{}(:\\d+)?$", regex::escape(bare));
         match kind {
-            QuickExclusion::Host => {
-                let bare = host
-                    .rsplit_once(':')
-                    .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
-                    .map_or(host.as_str(), |(h, _)| h);
-                rule.host_regex = Some(format!("^{}(:\\d+)?$", regex::escape(bare)));
+            QuickExclusion::Host => rule.host_regex = Some(host_regex),
+            QuickExclusion::Directory => {
+                rule.host_regex = Some(host_regex);
+                rule.path_regex = Some(format!("^{}", regex::escape(&path_directory(&path)?)));
             }
             QuickExclusion::Extension => rule.extensions = vec![path_extension(&path)?],
         }
@@ -1550,6 +1592,123 @@ mod tests {
         assert_eq!(reasons.len(), 3);
         assert!(reasons.contains(&"queue_full".to_string()));
         Ok(())
+    }
+
+    #[test]
+    fn path_directory_keeps_the_path_up_to_its_last_slash() {
+        assert_eq!(
+            path_directory("/api/v1/users?id=1/2").as_deref(),
+            Some("/api/v1/")
+        );
+        assert_eq!(path_directory("/api/v1/").as_deref(), Some("/api/v1/"));
+        assert_eq!(
+            path_directory("/api/../admin/x").as_deref(),
+            Some("/admin/")
+        );
+        // Never a whole host: the root, `*` and paths that are not `/` paths have none.
+        for whole_host in ["/index.php", "/", "", "*", "api/x", "/api/../x"] {
+            assert_eq!(path_directory(whole_host), None, "{whole_host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_exclusion_releases_held_requests_under_that_directory_on_that_host()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ctrl = InterceptController::new(EventBus::new());
+        ctrl.set_enabled(true);
+        let pause = |host: &'static str, path: &'static str| {
+            let c = ctrl.clone();
+            tokio::spawn(async move {
+                c.maybe_pause(
+                    InterceptPhase::Request,
+                    &InterceptExchange {
+                        host,
+                        ..exchange(path)
+                    },
+                    None,
+                    &HeaderList::new(),
+                    b"",
+                )
+                .await
+            })
+        };
+        let first = pause("lab.local:80", "/api/v1/users?id=1");
+        let sibling = pause("lab.local:80", "/api/v1/orders");
+        let other_dir = pause("lab.local:80", "/api/v2/users");
+        let other_host = pause("evil.local:80", "/api/v1/users");
+        let escaped = pause("lab.local:80", "/api/v1/../../admin");
+        while ctrl.list_pending().len() < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let id = ctrl
+            .list_pending()
+            .iter()
+            .find(|p| p.path == "/api/v1/users?id=1")
+            .map(|p| p.id)
+            .ok_or("held request missing")?;
+        let rule = ctrl
+            .add_quick_exclusion(id, QuickExclusion::Directory)
+            .ok_or("no rule")?;
+        assert_eq!(rule.action, InterceptRuleAction::Exclude);
+        assert_eq!(rule.path_regex.as_deref(), Some("^/api/v1/"));
+        assert_eq!(first.await?, Some(InterceptResolution::FORWARD));
+        assert_eq!(sibling.await?, Some(InterceptResolution::FORWARD));
+        let mut left: Vec<String> = ctrl
+            .list_pending()
+            .into_iter()
+            .map(|p| format!("{}{}", p.host, p.path))
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "evil.local:80/api/v1/users",
+                "lab.local:80/api/v1/../../admin",
+                "lab.local:80/api/v2/users"
+            ]
+        );
+        ctrl.set_enabled(false);
+        assert!(
+            other_dir
+                .await?
+                .is_none_or(|r| r == InterceptResolution::FORWARD)
+        );
+        for held in [other_host, escaped] {
+            assert!(
+                held.await?
+                    .is_none_or(|r| r == InterceptResolution::FORWARD)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_held_root_request_gives_no_directory_exclusion() {
+        let ctrl = InterceptController::new(EventBus::new());
+        ctrl.set_enabled(true);
+        let c = ctrl.clone();
+        let held = tokio::spawn(async move {
+            c.maybe_pause(
+                InterceptPhase::Request,
+                &exchange("/index.php"),
+                None,
+                &HeaderList::new(),
+                b"",
+            )
+            .await
+        });
+        while ctrl.list_pending().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let id = ctrl.list_pending()[0].id;
+        assert!(
+            ctrl.add_quick_exclusion(id, QuickExclusion::Directory)
+                .is_none(),
+            "a root request must not exclude its whole host"
+        );
+        assert!(ctrl.rules().is_empty());
+        ctrl.set_enabled(false);
+        let _ = held.await;
     }
 
     #[tokio::test]

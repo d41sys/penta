@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use penta_core::{EventBus, EventKind};
 use penta_plugins::{
-    EphemeralPluginDir, PluginManifest, PluginRegistry, RunnerError, build_tier2_container_argv,
-    render_and_gate_action_args, verify_plugin_bundle, verify_plugin_collection,
+    EphemeralPluginDir, PluginManifest, PluginRegistry, RunnerError, build_tier2_run_argv,
+    container_name_for, render_and_gate_action_args, verify_plugin_bundle,
+    verify_plugin_collection,
 };
 use penta_policy::{ActionRisk, ScopePolicy};
 use penta_protect::{
@@ -299,12 +300,13 @@ fn genai_plugins_enforce_tier2_sandbox_digest_and_no_host_leak_boundaries()
             );
         }
 
-        // Verify hardened OCI container argv and strict proxy_required fail-closed behavior.
-        let argv = build_tier2_container_argv(
+        // The hardened argv a real run gets.
+        let argv = build_tier2_run_argv(
             &manifest,
             &["--help".to_string()],
             ws.path(),
-            Some("http://127.0.0.1:8788"),
+            ws.path(),
+            &container_name_for(&manifest.id, "check"),
         )?;
         assert!(argv.contains(&"--rm".to_string()));
         assert!(argv.contains(&"--cap-drop=ALL".to_string()));
@@ -324,24 +326,17 @@ fn genai_plugins_enforce_tier2_sandbox_digest_and_no_host_leak_boundaries()
         assert!(!argv.iter().any(|a| a.contains("--network=host")));
         assert!(!argv.iter().any(|a| a.contains("docker.sock")));
 
-        // Only HTTP_PROXY and HTTPS_PROXY may be injected via `-e`; zero host env passthrough.
-        let injected_envs: Vec<&str> = argv
-            .windows(2)
-            .filter(|w| w[0] == "-e")
-            .map(|w| w[1].as_str())
-            .collect();
-        assert_eq!(
-            injected_envs,
-            vec![
-                "HTTP_PROXY=http://127.0.0.1:8788",
-                "HTTPS_PROXY=http://127.0.0.1:8788",
-            ]
-        );
-
-        assert!(matches!(
-            build_tier2_container_argv(&manifest, &[], ws.path(), None),
-            Err(RunnerError::PolicyDenied(_))
-        ));
+        // A container cannot reach the host-loopback proxy: no network, no proxy variables,
+        // and `-e` only for the variables the manifest declares (no host env passthrough).
+        assert!(argv.contains(&"--network=none".to_string()));
+        for injected in argv.windows(2).filter(|w| w[0] == "-e").map(|w| &w[1]) {
+            let name = injected.split('=').next().unwrap_or_default();
+            assert!(
+                manifest.env.contains_key(name),
+                "'{plugin_id}' passes undeclared variable '{injected}'"
+            );
+            assert!(!name.contains("PROXY"));
+        }
     }
 
     Ok(())
@@ -387,11 +382,12 @@ fn genai_redteam_canary_correlates_with_penta_protect_and_enforces_scope()
         assert!(rendered_args.contains(&in_scope_target.to_string()));
 
         // Verify the rendered args compose cleanly into a hardened Tier-2 container command.
-        let container_argv = build_tier2_container_argv(
+        let container_argv = build_tier2_run_argv(
             &manifest,
             &rendered_args,
             ws.path(),
-            Some("http://127.0.0.1:8788"),
+            ws.path(),
+            &container_name_for(&manifest.id, "canary"),
         )?;
         assert!(container_argv.contains(&format!("PENTA_CANARY_TOKEN={canary_token}")));
 

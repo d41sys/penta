@@ -8,9 +8,10 @@ use weft::{Act, FileChoice};
 
 use super::Axis;
 use super::appearance::Appearance;
+use super::workspace::{GateError, GateField};
 use crate::App;
 use crate::backend::workspace_catalog::{
-    WorkspaceCatalog, create_workspace_dir, desktop_config_path,
+    CreateField, WorkspaceCatalog, create_workspace_dir, desktop_config_path,
 };
 use crate::panes::{self, Pane};
 
@@ -18,12 +19,83 @@ impl App {
     /// Tell every pane of the active tab it is in view and keep its tab visible in the strip.
     pub(crate) fn opened_active(&mut self, act: &mut Act) {
         panes::repeater::flush(self);
+        self.save_tabs();
+        if let Some(tab) = self.shell.active_tab()
+            && let Some(group) = tab.focus.group()
+        {
+            let focus = tab.focus;
+            self.shell.chrome.last_member.insert(group, focus);
+        }
         let active = self.shell.active_tab().map(|t| (t.id, t.panes()));
         if let Some((tab_id, panes)) = active {
             act.scroll_into_view(format!("shell-tab-{tab_id}"));
             for pane in panes {
                 panes::opened(pane, self, act);
             }
+        }
+    }
+
+    /// Show or hide the files panel, and keep the choice for the workspace.
+    pub fn toggle_files_panel(&mut self, act: &mut Act) {
+        crate::panes::files::toggle_panel(self, act);
+        self.save_files_panel();
+    }
+
+    /// Show the files panel with the cursor in its filter.
+    pub fn focus_files_filter(&mut self, act: &mut Act) {
+        crate::panes::files::focus_filter(self, act);
+        self.save_files_panel();
+    }
+
+    /// Keep whether the files panel is open, and how wide, with the workspace.
+    pub(crate) fn save_files_panel(&mut self) {
+        let (open, w) = (self.files.panel_open, self.files.panel_w);
+        if let Some(host) = &self.host
+            && let Err(e) = host.save_files_panel(open, w)
+        {
+            self.toast(
+                weft::kit::Tone::Danger,
+                format!("Files panel not saved: {e}"),
+            );
+        }
+    }
+
+    /// The tabs of the workspace just opened: the ones it saved, else one HTTP History tab.
+    pub(crate) fn enter_workspace_tabs(&mut self, act: &mut Act) {
+        if !self.shell.appearance.restore_tabs || !self.restore_tabs() {
+            let shell = &mut self.shell;
+            shell.tabs.clear();
+            shell.groups.clear();
+            shell.active = 0;
+            shell.next_id = 0;
+            shell.forget_saved();
+            shell.reveal(Pane::History);
+        }
+        self.opened_active(act);
+    }
+
+    /// Show the workspace at `path` under `name` from now on; an empty name takes it back to
+    /// the workspace's own.
+    pub fn rename_workspace(&mut self, path: &Path, name: &str) {
+        if !self.headless()
+            && let Some(cfg_path) = desktop_config_path()
+        {
+            let mut catalog = WorkspaceCatalog::load(&cfg_path);
+            catalog.rename(path, name);
+            if let Err(err) = catalog.save(&cfg_path) {
+                self.toast(
+                    Tone::Danger,
+                    format!("Could not rename the workspace: {err}"),
+                );
+            }
+            self.shell.workspace_recent = catalog.list_recent().to_vec();
+        } else {
+            let mut catalog = WorkspaceCatalog {
+                recent: std::mem::take(&mut self.shell.workspace_recent),
+                ..WorkspaceCatalog::default()
+            };
+            catalog.rename(path, name);
+            self.shell.workspace_recent = catalog.list_recent().to_vec();
         }
     }
 
@@ -40,11 +112,24 @@ impl App {
     }
 
     pub fn close_tab(&mut self, act: &mut Act, at: usize) {
+        crate::panes::organizer::flush_pending(self);
+        if self
+            .shell
+            .tabs
+            .get(at)
+            .is_some_and(|t| t.panes().contains(&Pane::Note))
+        {
+            crate::panes::note::flush_pending(self);
+        }
         self.shell.close_tab(at);
         self.opened_active(act);
     }
 
     pub fn close_pane(&mut self, act: &mut Act, pane: Pane) {
+        crate::panes::organizer::flush_pending(self);
+        if pane == Pane::Note {
+            crate::panes::note::flush_pending(self);
+        }
         let before = self.shell.active_tab().map(|t| t.id);
         self.shell.close_pane(pane);
         if self.shell.active_tab().map(|t| t.id) != before {
@@ -70,12 +155,8 @@ impl App {
 
     /// Apply `next` to the window and save it.
     pub fn set_appearance(&mut self, act: &mut Act, next: Appearance) {
-        let themes_changed = next.look != self.shell.appearance.look;
-        let scheme_changed = next.theme != self.shell.appearance.theme;
         self.shell.appearance = next;
-        if themes_changed || scheme_changed {
-            next.apply(act);
-        }
+        next.apply(act);
         let Some(host) = self.host.clone() else {
             return;
         };
@@ -86,9 +167,20 @@ impl App {
         });
     }
 
+    /// Flip between dark and light themes from the currently rendered scheme.
+    pub fn toggle_theme(&mut self, act: &mut Act, currently_dark: bool) {
+        let mut next = self.shell.appearance;
+        next.theme = Appearance::flipped(if currently_dark {
+            weft::Scheme::Dark
+        } else {
+            weft::Scheme::Light
+        });
+        self.set_appearance(act, next);
+    }
+
     /// The top bar's Open browser (React's `handleOpenBrowser`).
     pub fn open_browser(&mut self) {
-        let Some(host) = self.host.clone() else {
+        let Some(host) = self.tool_host() else {
             return;
         };
         if self.shell.opening_browser {
@@ -116,7 +208,7 @@ impl App {
 
     /// CA certificate › Copy CA certificate (PEM).
     pub fn copy_ca(&mut self) {
-        let Some(host) = self.host.clone() else {
+        let Some(host) = self.tool_host() else {
             return;
         };
         self.spawn(host.proxy_settings(), |app, act, result| match result {
@@ -133,7 +225,7 @@ impl App {
 
     /// CA certificate › Show CA certificate in Finder.
     pub fn reveal_ca(&mut self) {
-        let Some(host) = self.host.clone() else {
+        let Some(host) = self.tool_host() else {
             return;
         };
         self.spawn(host.proxy_settings(), |app, act, result| match result {
@@ -151,6 +243,7 @@ impl App {
             self.shell.workspace_recent = catalog.list_recent().to_vec();
         }
         self.shell.workspace_gate_error = None;
+        self.shell.chrome.gate_kind = Default::default();
         self.shell.workspace_gate_open = true;
     }
 
@@ -179,7 +272,8 @@ impl App {
         }
     }
 
-    /// Validate and initialize a new workspace directory from the modal form, then switch to it.
+    /// Validate and initialize a new workspace directory from the dialog's create row, then
+    /// switch to it. A failure stands under the field it is about.
     pub fn create_and_open_workspace(&mut self, act: &mut Act) {
         let raw_path = self.shell.workspace_create_path.trim().to_owned();
         let raw_name = self.shell.workspace_create_name.trim().to_owned();
@@ -189,8 +283,13 @@ impl App {
                 self.switch_workspace(act, created);
             }
             Err(err) => {
-                self.shell.workspace_gate_error = Some(err.clone());
-                self.toast(Tone::Danger, err);
+                self.shell.workspace_gate_error = Some(GateError {
+                    field: match err.field {
+                        CreateField::Path => GateField::Path,
+                        CreateField::Name => GateField::Name,
+                    },
+                    message: err.message,
+                });
             }
         }
     }

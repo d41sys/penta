@@ -1,28 +1,20 @@
-//! Task Detail panel: task lifecycle controls, live progress strip, and 3 segmented tabs
-//! (`Overview & Issues`, `Discovered`, `Live Log`) with async proof-exchange inspection.
+//! The selected scan: a summary row with its controls, the progress line, then Issues (with
+//! the chosen issue's evidence and proof exchange), Requests and Log.
 
 use penta_proxy::active::{AuditIssue, Confidence};
 use penta_proxy::api_scan::EndpointFinding;
-use penta_proxy::browser::BrowserCrawlReport;
-use penta_proxy::crawler::CrawlReport;
-use penta_proxy::discovery::DiscoveredPath;
-use penta_proxy::param_miner::DiscoveredParam;
-use weft::kit::{Banner, CodeEditor, MenuOption, ProgressBar, Tone};
-use weft::{Align, Cx, El, col, row, wrap_row};
+use weft::kit::{Banner, ContextMenu, MenuOption, ProgressBar, Tone};
+use weft::{Act, Align, Builtin, ContextEvent, Cx, El, col, row};
 
 use super::model::{
-    DetailTab, SEVERITIES, ScanControlAction, ScanKind, ScanLogLine, ScanState, ScanTaskDetail,
-    ScanTaskSummary, SelectedFinding, evidence_snippets, format_param_location, format_time_ms,
-    issue_total, progress_fraction, severity_name_from_api, severity_tone, state_tone,
+    DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSummary,
+    SelectedFinding, evidence_snippets, format_param_location, issue_total, progress_fraction,
+    severity_name_from_api, state_tone,
 };
 use crate::App;
-use crate::theme;
-use crate::ui::{self, Item, Kind, Size, Tokens, color, space, text as role, text_w};
-
-fn control_w(t: &weft::Theme, label: &str) -> f32 {
-    let tk = Tokens::of(t);
-    text_w(tk.text.label.size, label) + 2.0 * space::MD + space::XS
-}
+use crate::panes::editor::pair::{Half, Pair, Which};
+use crate::panes::message::{self, MenuKind, Message};
+use crate::ui::{self, FadeScroll, Kind, Size, Tokens, grid, space, text as role};
 
 fn confidence_label(c: Confidence) -> &'static str {
     match c {
@@ -32,1234 +24,918 @@ fn confidence_label(c: Confidence) -> &'static str {
     }
 }
 
-fn log_level_tone(level: &str) -> Tone {
-    match level {
-        "error" => Tone::Danger,
-        "issue" | "warn" => Tone::Warning,
-        "info" => Tone::Accent,
-        _ => Tone::Neutral,
-    }
-}
-
 pub fn select_finding(app: &mut App, sel: SelectedFinding, traffic_id: Option<i64>) {
     app.scans.selected_finding = Some(sel);
-    app.scans.proof_detail = None;
+    app.scans.proof = None;
     app.scans.proof_error = None;
     let (Some(host), Some(tid)) = (app.host.clone(), traffic_id) else {
         return;
     };
-    app.spawn(host.traffic_detail(tid), move |app, _, result| {
-        if app.scans.selected_finding != Some(sel) {
+    // Finding indices repeat across tasks: the proof lands only on the task it was asked for.
+    let task_id = app.scans.selected_id;
+    app.spawn(host.history_detail(tid), move |app, _, result| {
+        if app.scans.selected_finding != Some(sel) || app.scans.selected_id != task_id {
             return;
         }
         match result {
-            Ok(detail) => app.scans.proof_detail = Some(detail),
+            Ok(detail) => {
+                app.scans.proof_rev = app.scans.proof_rev.wrapping_add(1);
+                app.scans.proof = Some(detail);
+            }
             Err(err) => app.scans.proof_error = Some(err),
         }
     });
 }
 
-fn discovered_count(summary: &ScanTaskSummary, detail: Option<&ScanTaskDetail>) -> usize {
-    match summary.kind {
-        ScanKind::Discovery | ScanKind::ParamDiscovery => summary.paths_found,
-        ScanKind::Crawl | ScanKind::CrawlAndAudit => detail
-            .and_then(|d| d.crawl.as_ref())
-            .map_or(summary.pages_crawled, |c| {
-                c.discovered_urls.len() + c.forms_discovered.len()
-            }),
-        ScanKind::BrowserCrawl | ScanKind::BrowserCrawlAndAudit => detail
-            .and_then(|d| d.browser.as_ref())
-            .map_or(summary.pages_crawled, |b| {
-                b.pages.len() + b.script_requests.len() + b.forms.len() + b.dom_hits.len()
-            }),
-        ScanKind::Api | ScanKind::Desync => detail.map_or(0, |d| d.endpoint_findings.len()),
-        ScanKind::Audit => detail.map_or(0, |d| {
-            d.spec.seeds.len() + d.spec.traffic_ids.len() + d.spec.requests.len()
-        }),
+/// The recorded exchange `id`, read when a menu item needs it.
+fn recorded(method: &str, url: &str, id: i64) -> Message {
+    Message {
+        method: method.to_string(),
+        host: Message::from_raw(url, String::new(), None, "Scans").host,
+        url: url.to_string(),
+        record: Some(id),
+        source: "Scans".to_string(),
+        ..Message::default()
     }
 }
 
-pub fn view(app: &App, cx: &Cx, size: Size, detail_width: f32) -> El<App> {
+/// `el` opens the message menu for `msg` on a right press.
+fn with_menu(el: El<App>, msg: Message) -> El<App> {
+    el.on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
+        app.scans.menu_msg = Some(msg.clone());
+        app.scans.menu_url = None;
+        app.scans.menu.open_at(ev.at);
+    })
+}
+
+/// A row's menu: the message menu when a recorded exchange can be read; else only Copy URL
+/// when there is a URL; else none.
+fn row_menu(el: El<App>, method: &str, url: &str, record: Option<i64>) -> El<App> {
+    match record {
+        Some(id) => with_menu(el, recorded(method, url, id)),
+        None if !url.is_empty() => {
+            let url = url.to_string();
+            el.on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
+                app.scans.menu_msg = None;
+                app.scans.menu_url = Some(url.clone());
+                app.scans.menu.open_at(ev.at);
+            })
+        }
+        None => el,
+    }
+}
+
+/// One row of the Requests tab: what was found, as a request the tools can load.
+struct RequestRow {
+    method: String,
+    url: String,
+    status: String,
+    note: String,
+    record: Option<i64>,
+}
+
+fn request_rows(detail: &ScanTaskDetail) -> (Vec<RequestRow>, String) {
+    let get = |url: &str, status: String, note: String| RequestRow {
+        method: "GET".to_string(),
+        url: url.to_string(),
+        status,
+        note,
+        record: None,
+    };
+    let mut rows = Vec::new();
+    let mut summary = String::new();
+    match detail.summary.kind {
+        ScanKind::Discovery => {
+            for p in &detail.discovered {
+                let mut note = if p.is_directory { "Directory" } else { "File" }.to_string();
+                note.push_str(&format!(", {} bytes", p.length));
+                if let Some(loc) = &p.location {
+                    note.push_str(&format!(", redirects to {loc}"));
+                }
+                rows.push(get(&p.url, p.status.to_string(), note));
+            }
+        }
+        ScanKind::ParamDiscovery => {
+            for p in &detail.params {
+                rows.push(RequestRow {
+                    method: p.method.clone(),
+                    url: p.url.clone(),
+                    status: String::new(),
+                    note: format!(
+                        "{} parameter {}: {}",
+                        format_param_location(p.location),
+                        p.name,
+                        p.reason
+                    ),
+                    record: None,
+                });
+            }
+        }
+        ScanKind::Crawl | ScanKind::CrawlAndAudit => {
+            if let Some(c) = &detail.crawl {
+                summary = format!(
+                    "{} pages crawled, {} skipped out of scope{}",
+                    c.pages_crawled,
+                    c.skipped_out_of_scope,
+                    if c.truncated {
+                        ", page limit reached"
+                    } else {
+                        ""
+                    }
+                );
+                for u in &c.discovered_urls {
+                    rows.push(get(u, String::new(), "Link".to_string()));
+                }
+                for f in &c.forms_discovered {
+                    rows.push(RequestRow {
+                        method: f.method.to_ascii_uppercase(),
+                        url: f.action_url.clone(),
+                        status: String::new(),
+                        note: format!("Form: {}", f.field_names.join(", ")),
+                        record: None,
+                    });
+                }
+            }
+        }
+        ScanKind::BrowserCrawl | ScanKind::BrowserCrawlAndAudit => {
+            if let Some(b) = &detail.browser {
+                summary = format!(
+                    "{} pages, {} DOM sink hits, {} skipped out of scope{}",
+                    b.pages.len(),
+                    b.dom_hits.len(),
+                    b.skipped_out_of_scope,
+                    if b.truncated {
+                        ", page limit reached"
+                    } else {
+                        ""
+                    }
+                );
+                for p in &b.pages {
+                    rows.push(get(&p.url, String::new(), format!("Page: {}", p.title)));
+                }
+                for r in &b.script_requests {
+                    rows.push(RequestRow {
+                        method: r.method.clone(),
+                        url: r.url.clone(),
+                        status: String::new(),
+                        note: format!("{} from {}", r.kind, r.page_url),
+                        record: None,
+                    });
+                }
+                for f in &b.forms {
+                    rows.push(RequestRow {
+                        method: f.method.to_ascii_uppercase(),
+                        url: f.action.clone(),
+                        status: String::new(),
+                        note: format!("Form: {}", f.fields.join(", ")),
+                        record: None,
+                    });
+                }
+                for h in &b.dom_hits {
+                    rows.push(get(
+                        &h.page_url,
+                        String::new(),
+                        format!("DOM sink {} from {}", h.sink, h.source),
+                    ));
+                }
+            }
+        }
+        ScanKind::Api | ScanKind::Desync => {
+            for f in &detail.endpoint_findings {
+                rows.push(RequestRow {
+                    method: f.method.clone(),
+                    url: f.url.clone(),
+                    status: String::new(),
+                    note: f.title.clone(),
+                    record: f.traffic_id,
+                });
+            }
+        }
+        ScanKind::Audit | ScanKind::Passive => {
+            for url in &detail.spec.seeds {
+                rows.push(get(url, String::new(), "Seed URL".to_string()));
+            }
+            for r in &detail.spec.requests {
+                rows.push(RequestRow {
+                    method: r.method.clone(),
+                    url: r.url.clone(),
+                    status: String::new(),
+                    note: "Request".to_string(),
+                    record: None,
+                });
+            }
+            if !detail.spec.traffic_ids.is_empty() {
+                summary = format!(
+                    "{} History exchanges {}",
+                    if detail.summary.kind == ScanKind::Passive {
+                        "Reads"
+                    } else {
+                        "Also audits"
+                    },
+                    detail
+                        .spec
+                        .traffic_ids
+                        .iter()
+                        .map(|id| format!("#{id}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+    }
+    (rows, summary)
+}
+
+/// The lower area: the chosen scan as a part, and under it the chosen issue when one is.
+pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
+    let t = cx.theme();
+    let s = &app.scans;
+    let summary = s.selected_id.and_then(|id| {
+        s.tasks
+            .iter()
+            .find(|x| x.id == id)
+            .cloned()
+            .or_else(|| s.detail.as_ref().map(|d| d.summary.clone()))
+    });
+    let Some(summary) = summary else {
+        return ui::part("scans-detail")
+            .title("Scan")
+            .body([ui::empty_state(
+                cx,
+                "scans-detail-missing",
+                "Scan removed",
+                Some("This scan is no longer in the list."),
+                None,
+            )])
+            .build(t);
+    };
+    let detail = s.detail.as_ref().filter(|d| d.summary.id == summary.id);
+    let scan = scan_part(app, cx, size, &summary, detail, span.0);
+    let (Some(sel), DetailTab::Overview) = (s.selected_finding, s.detail_tab) else {
+        return scan;
+    };
+    let issues: &[AuditIssue] = detail.map_or(&[], |d| d.issues.as_slice());
+    let endpoints: &[EndpointFinding] = detail.map_or(&[], |d| d.endpoint_findings.as_slice());
+    let split = ui::split(
+        "scans-issues-split",
+        "Resize the scan and the selected issue",
+        &s.split_issues,
+        span,
+    )
+    .over(0.5);
+    let finding = finding_area(app, cx, sel, issues, endpoints, size, split.layout().second);
+    split.build(cx, scan, finding, |app| &mut app.scans.split_issues)
+}
+
+/// The scan's controls, at the end of its strip: what applies to its state, then Rename and
+/// Delete.
+fn controls(cx: &Cx, summary: &ScanTaskSummary) -> Vec<El<App>> {
+    let task_id = summary.id;
+    let running = summary.state.is_running();
+    let control =
+        |key: &'static str, label: &'static str, icon: Builtin, action: ScanControlAction| {
+            ui::icon_button(cx, key, label, icon)
+                .on_press(move |app: &mut App, _| super::control_task(app, Some(task_id), action))
+                .build(cx)
+        };
+    let mut out = Vec::new();
+    if summary.state == ScanState::Paused {
+        out.push(control(
+            "scans-task-resume",
+            "Resume",
+            Builtin::Play,
+            ScanControlAction::Resume,
+        ));
+    } else if running {
+        out.push(control(
+            "scans-task-pause",
+            "Pause",
+            Builtin::Pause,
+            ScanControlAction::Pause,
+        ));
+    }
+    if running {
+        out.push(control(
+            "scans-task-stop",
+            "Stop",
+            Builtin::CircleX,
+            ScanControlAction::Stop,
+        ));
+    } else {
+        out.push(
+            ui::icon_button(cx, "scans-task-rerun", "Rerun", Builtin::Refresh)
+                .on_press(move |app: &mut App, _| super::rerun_task(app, task_id))
+                .build(cx),
+        );
+    }
+    let rename_to = summary.name.clone();
+    out.push(
+        ui::icon_button(cx, "scans-task-rename", "Rename", Builtin::Pencil)
+            .on_press(move |app: &mut App, _| {
+                app.scans.renaming = Some((task_id, rename_to.clone()));
+            })
+            .build(cx),
+    );
+    out.push(
+        ui::icon_button(cx, "scans-task-delete", "Delete scan", Builtin::Trash)
+            .on_press(move |app: &mut App, _| super::delete_task(app, task_id))
+            .build(cx),
+    );
+    out
+}
+
+/// The chosen scan: its name, state and controls in the strip, then its progress and the
+/// Issues, Requests and Log of its results.
+fn scan_part(
+    app: &App,
+    cx: &Cx,
+    size: Size,
+    summary: &ScanTaskSummary,
+    detail: Option<&ScanTaskDetail>,
+    width: f32,
+) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scans;
+    let task_id = summary.id;
 
-    let Some(task_id) = s.selected_id else {
-        return ui::empty_state(
-            cx,
-            "scans-detail-empty",
-            "Select a scan",
-            Some(
-                "Pick a scan task to inspect its issues, discovered items, and live log, or start a new scan.",
-            ),
-            Some(
-                ui::button(cx, "scans-empty-new", "+ New Scan", Kind::Primary)
-                    .on_press(|app: &mut App, _| super::open_wizard(app))
-                    .build(cx),
-            ),
+    let strip = ui::part::title_strip(
+        t,
+        "scans-detail-strip",
+        Some(&summary.name),
+        None,
+        Some((
+            format!("{}, {}", summary.kind.label(), summary.state.label()),
+            state_tone(summary.state),
+        )),
+        controls(cx, summary),
+    );
+
+    // The progress line: the bar, then the counts as separate words.
+    let frac = progress_fraction(summary);
+    let mut progress = row()
+        .key("scans-progress-strip")
+        .w_full()
+        .shrink(0.0)
+        .h(tk.control_h)
+        .pad_xy(tk.inset, 0.0)
+        .gap(tk.block)
+        .align(Align::Center)
+        .child(
+            ProgressBar::new("scans-task-progress", "Scan progress")
+                .value(Some(frac))
+                .value_text(format!("{}%", (frac * 100.0).round() as usize))
+                .tone(state_tone(summary.state))
+                .build(cx)
+                .w(0.0)
+                .grow(1.0)
+                .min_w(120.0),
         );
+    if size != Size::Compact {
+        for c in [
+            format!("{} pages", summary.pages_crawled),
+            format!("{} found", summary.paths_found),
+            format!("{} requests", summary.requests_sent),
+        ] {
+            progress = progress.child(role::label(t, c).color(t.colors.text_muted).shrink(0.0));
+        }
+    }
+    let mut top = col().w_full().shrink(0.0).pad_xy(0.0, space::XS);
+    top = match &s.renaming {
+        Some((rid, draft)) if *rid == task_id => top.child(rename_bar(cx, draft)),
+        _ => top.child(progress),
     };
-
-    let summary = s
-        .tasks
-        .iter()
-        .find(|x| x.id == task_id)
-        .cloned()
-        .or_else(|| s.detail.as_ref().map(|d| d.summary.clone()));
-    let Some(summary) = summary else {
-        return ui::empty_state(
-            cx,
-            "scans-detail-missing",
-            "Scan removed",
-            Some("This scan task is no longer in the session list."),
-            None,
-        );
+    let edges = weft::Edges {
+        top: 0.0,
+        right: tk.inset,
+        bottom: space::SM,
+        left: tk.inset,
     };
-
-    let detail = s.detail.as_ref().filter(|d| d.summary.id == task_id);
-    let running = summary.state.is_running();
-
-    // 1. Header bar (inline rename OR name + badges + action toolbar)
-    let header_bar = if let Some((rid, ref draft_name)) = s.renaming
-        && rid == task_id
+    if let Some(url) = summary
+        .current_url
+        .as_ref()
+        .filter(|_| summary.state.is_running())
     {
-        row()
-            .key("scans-rename-bar")
-            .w_full()
-            .shrink(0.0)
-            .h(tk.control_h + 2.0 * space::SM)
-            .pad_xy(tk.inset, 0.0)
-            .gap(tk.gap)
-            .align(Align::Center)
-            .child(
-                ui::field(
-                    cx,
-                    "scans-rename-input",
-                    "Rename scan task",
-                    draft_name.clone(),
-                )
+        top = top.child(
+            row()
+                .w_full()
+                .pad_edges(edges)
+                .gap(tk.gap)
+                .child(role::label(t, "Now").color(t.colors.text_muted).shrink(0.0))
+                .child(
+                    role::data_muted(t, url.clone())
+                        .tooltip(url.clone())
+                        .min_w(0.0),
+                ),
+        );
+    }
+    if let Some(err) = &summary.error {
+        top = top.child(
+            col()
+                .w_full()
+                .pad_edges(edges)
+                .child(Banner::callout("scans-task-error", Tone::Danger, err.clone()).build(cx)),
+        );
+    }
+
+    let issues_n = detail.map_or(issue_total(summary), |d| {
+        d.issues.len() + d.endpoint_findings.len()
+    });
+    let requests = detail.map(request_rows);
+    let requests_n = requests.as_ref().map_or(0, |(r, _)| r.len());
+    let log_n = detail.map_or(0, |d| d.log.len());
+    let tab_idx = DetailTab::ALL
+        .iter()
+        .position(|&x| x == s.detail_tab)
+        .unwrap_or(0);
+    let tabs = ui::segmented(
+        "scans-detail-tabs",
+        "Scan results view",
+        [
+            format!("Issues {issues_n}"),
+            format!("Requests {requests_n}"),
+            format!("Log {log_n}"),
+        ],
+    )
+    .selected(Some(tab_idx))
+    .on_select(|app: &mut App, _, i| {
+        app.scans.detail_tabs_open = false;
+        if let Some(&tab) = DetailTab::ALL.get(i) {
+            app.scans.detail_tab = tab;
+        }
+    })
+    .fold(size, s.detail_tabs_open, |app: &mut App, open| {
+        app.scans.detail_tabs_open = open;
+    })
+    .build(cx);
+    let tab_row = row()
+        .key("scans-detail-tab-row")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::XS)
+        .child(tabs);
+
+    let table_w = width;
+    let body = match s.detail_tab {
+        DetailTab::Overview => issues_view(app, cx, detail, table_w),
+        DetailTab::Discovered => requests_view(cx, requests, table_w),
+        DetailTab::Log => log_view(cx, detail),
+    };
+    let items = match (&s.menu_msg, &s.menu_url) {
+        (Some(m), _) => message::menu(app, cx, m, MenuKind::default()),
+        (None, Some(url)) => {
+            let url = url.clone();
+            vec![MenuOption::new("Copy URL").icon(Builtin::Copy).on_press(
+                move |app: &mut App, act| {
+                    act.copy(url.clone());
+                    app.toast(Tone::Success, "Copied the URL.");
+                },
+            )]
+        }
+        (None, None) => Vec::new(),
+    };
+    let results = ContextMenu::new(
+        "scans-message-menu",
+        col().w_full().grow(1.0).h(0.0).child(body),
+    )
+    .items(items)
+    .bind(&s.menu, |app: &mut App| &mut app.scans.menu)
+    .build(cx);
+
+    ui::part("scans-detail")
+        .bar(strip)
+        .body([top, tab_row, results.grow(1.0).h(0.0)])
+        .build(t)
+}
+
+fn rename_bar(cx: &Cx, draft: &str) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    row()
+        .key("scans-rename-bar")
+        .w_full()
+        .shrink(0.0)
+        .h(tk.control_h)
+        .pad_xy(tk.inset, 0.0)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            ui::field(cx, "scans-rename-input", "Scan name", draft)
                 .on_change(|app: &mut App, _, v| {
                     if let Some((_, name)) = app.scans.renaming.as_mut() {
                         *name = v;
                     }
                 })
+                .on_submit(|app: &mut App, _| super::commit_rename(app))
                 .build(cx)
                 .w(0.0)
                 .grow(1.0),
-            )
-            .child(
-                ui::button(cx, "scans-rename-save", "Save", Kind::Primary)
-                    .on_press(move |app: &mut App, _| super::commit_rename(app))
-                    .build(cx),
-            )
-            .child(
-                ui::button(cx, "scans-rename-cancel", "Cancel", Kind::Ghost)
-                    .on_press(|app: &mut App, _| app.scans.renaming = None)
-                    .build(cx),
-            )
-    } else {
-        let mut tb = ui::toolbar("scans-detail-toolbar", detail_width);
-        let name_label = summary.name.clone();
-        let name_w = text_w(tk.text.body.size, &name_label).clamp(72.0, 220.0);
-        tb = tb.start(Item::new(
-            role::body_strong(t, name_label.clone())
-                .tooltip(name_label)
-                .min_w(0.0)
-                .max_w(220.0),
-            name_w,
-        ));
-        let kind_label = summary.kind.short_label();
-        tb = tb.start(Item::new(
-            ui::tag(cx, kind_label, Tone::Neutral),
-            text_w(tk.text.caption.size, kind_label) + space::LG,
-        ));
-        let state_label = summary.state.label();
-        tb = tb.start(Item::new(
-            ui::tag(cx, state_label, state_tone(summary.state)),
-            text_w(tk.text.caption.size, state_label) + space::LG,
-        ));
-
-        if running && summary.state != ScanState::Paused {
-            tb = tb.end(
-                Item::new(
-                    ui::button(cx, "scans-task-pause", "Pause", Kind::Quiet)
-                        .on_press(move |app: &mut App, _| {
-                            super::control_task(app, Some(task_id), ScanControlAction::Pause);
-                        })
-                        .build(cx),
-                    control_w(t, "Pause"),
-                )
-                .fold(
-                    3,
-                    MenuOption::new("Pause").on_press(move |app, _| {
-                        super::control_task(app, Some(task_id), ScanControlAction::Pause);
-                    }),
-                ),
-            );
-        }
-        if summary.state == ScanState::Paused {
-            tb = tb.end(
-                Item::new(
-                    ui::button(cx, "scans-task-resume", "Resume", Kind::Quiet)
-                        .on_press(move |app: &mut App, _| {
-                            super::control_task(app, Some(task_id), ScanControlAction::Resume);
-                        })
-                        .build(cx),
-                    control_w(t, "Resume"),
-                )
-                .fold(
-                    3,
-                    MenuOption::new("Resume").on_press(move |app, _| {
-                        super::control_task(app, Some(task_id), ScanControlAction::Resume);
-                    }),
-                ),
-            );
-        }
-        if running {
-            tb = tb.end(
-                Item::new(
-                    ui::button(cx, "scans-task-stop", "Stop", Kind::Danger)
-                        .on_press(move |app: &mut App, _| {
-                            super::control_task(app, Some(task_id), ScanControlAction::Stop);
-                        })
-                        .build(cx),
-                    control_w(t, "Stop"),
-                )
-                .fold(
-                    4,
-                    MenuOption::new("Stop").on_press(move |app, _| {
-                        super::control_task(app, Some(task_id), ScanControlAction::Stop);
-                    }),
-                ),
-            );
-        } else {
-            tb = tb.end(
-                Item::new(
-                    ui::button(cx, "scans-task-rerun", "Rerun", Kind::Quiet)
-                        .on_press(move |app: &mut App, _| super::rerun_task(app, task_id))
-                        .build(cx),
-                    control_w(t, "Rerun"),
-                )
-                .fold(
-                    3,
-                    MenuOption::new("Rerun")
-                        .on_press(move |app, _| super::rerun_task(app, task_id)),
-                ),
-            );
-        }
-        let current_name = summary.name.clone();
-        let current_name_menu = summary.name.clone();
-        tb = tb.end(
-            Item::new(
-                ui::button(cx, "scans-task-rename", "Rename", Kind::Ghost)
-                    .on_press(move |app: &mut App, _| {
-                        app.scans.renaming = Some((task_id, current_name.clone()));
-                    })
-                    .build(cx),
-                control_w(t, "Rename"),
-            )
-            .fold(
-                1,
-                MenuOption::new("Rename").on_press(move |app: &mut App, _| {
-                    app.scans.renaming = Some((task_id, current_name_menu.clone()));
-                }),
-            ),
-        );
-        tb = tb.end(
-            Item::new(
-                ui::button(cx, "scans-task-delete", "Delete", Kind::Danger)
-                    .on_press(move |app: &mut App, _| super::delete_task(app, task_id))
-                    .build(cx),
-                control_w(t, "Delete"),
-            )
-            .fold(
-                2,
-                MenuOption::new("Delete").on_press(move |app, _| super::delete_task(app, task_id)),
-            ),
-        );
-        tb.build(app, cx)
-    };
-
-    // 2. Progress & counters strip
-    let frac = progress_fraction(&summary);
-    let pct_label = format!("{}%", (frac * 100.0).round() as usize);
-    let counters_text = format!(
-        "#{} · {} pages · {} found · {}/{} items · {} req · {} issues",
-        summary.id,
-        summary.pages_crawled,
-        summary.paths_found,
-        summary.items_done,
-        summary.items_total,
-        summary.requests_sent,
-        issue_total(&summary),
-    );
-
-    let mut progress_block = col()
-        .key("scans-progress-strip")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
-        .gap(space::XS)
-        .child(
-            row().w_full().gap(tk.gap).align(Align::Center).child(
-                ProgressBar::new("scans-task-progress", "Scan progress")
-                    .value(Some(frac))
-                    .value_text(pct_label)
-                    .tone(state_tone(summary.state))
-                    .build(cx)
-                    .w(0.0)
-                    .grow(1.0),
-            ),
         )
         .child(
-            role::caption(t, counters_text.clone())
-                .tooltip(counters_text)
-                .min_w(0.0),
-        );
-
-    if let Some(url) = &summary.current_url {
-        let now_str = format!("Now: {url}");
-        progress_block = progress_block.child(
-            role::data_muted(t, now_str.clone())
-                .tooltip(now_str)
-                .min_w(0.0),
-        );
-    }
-    if let Some(err) = &summary.error {
-        progress_block = progress_block
-            .child(Banner::callout("scans-task-error", Tone::Danger, err.clone()).build(cx));
-    }
-
-    // 3. Detail tabs header (`Overview & Issues`, `Discovered`, `Live Log`)
-    let total_issues = detail.map_or(issue_total(&summary), |d| {
-        d.issues.len() + d.endpoint_findings.len()
-    });
-    let disc_count = discovered_count(&summary, detail);
-    let log_count = detail.map_or(0, |d| d.log.len());
-
-    let tab_labels = [
-        format!("Overview & Issues ({total_issues})"),
-        format!("Discovered ({disc_count})"),
-        format!("Live Log ({log_count})"),
-    ];
-    let tab_idx = DetailTab::ALL
-        .iter()
-        .position(|&x| x == s.detail_tab)
-        .unwrap_or(0);
-    let tab_size = if detail_width < 520.0 {
-        Size::Compact
-    } else {
-        size
-    };
-    let tabs_seg = ui::segmented("scans-detail-tabs", "Scan detail view", tab_labels)
-        .selected(Some(tab_idx))
-        .on_select(|app: &mut App, _, i| {
-            app.scans.detail_tabs_open = false;
-            if let Some(&tab) = DetailTab::ALL.get(i) {
-                app.scans.detail_tab = tab;
-            }
-        })
-        .fold(tab_size, s.detail_tabs_open, |app: &mut App, open| {
-            app.scans.detail_tabs_open = open;
-        })
-        .build(cx);
-
-    let tabs_header = ui::section_header(cx, "scans-detail-tab-head", "Details", [tabs_seg]);
-
-    // 4. Tab content
-    let body = match s.detail_tab {
-        DetailTab::Overview => overview_and_issues_view(app, cx, &summary, detail, size),
-        DetailTab::Discovered => discovered_view(cx, &summary, detail),
-        DetailTab::Log => live_log_view(cx, detail),
-    };
-
-    col()
-        .key("scans-detail")
-        .w_full()
-        .grow(1.0)
-        .h_full()
-        .child(header_bar)
-        .child(ui::divider(t))
-        .child(progress_block)
-        .child(ui::divider(t))
-        .child(tabs_header)
-        .child(body)
+            ui::button_row("scans-rename-actions")
+                .button("scans-rename-cancel", "Cancel", Kind::Ghost, |b| {
+                    b.on_press(|app: &mut App, _| app.scans.renaming = None)
+                })
+                .button("scans-rename-save", "Save", Kind::Primary, |b| {
+                    b.on_press(|app: &mut App, _| super::commit_rename(app))
+                })
+                .build(cx),
+        )
 }
 
-fn overview_and_issues_view(
-    app: &App,
-    cx: &Cx,
-    summary: &ScanTaskSummary,
-    detail: Option<&ScanTaskDetail>,
-    size: Size,
-) -> El<App> {
+/// The Issues tab: the scan's issues and endpoint findings on the shared table.
+fn issues_view(app: &App, cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
-
-    // Severity summary strip
-    let mut sev_row = wrap_row()
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
-        .gap(tk.gap)
-        .align(Align::Center)
-        .child(role::label(t, "Severity summary:"));
-
-    let mut any_sev = false;
-    for sev in SEVERITIES {
-        let count = summary.issue_counts.get(sev).copied().unwrap_or(0);
-        if count > 0 {
-            any_sev = true;
-            let mut label = sev.to_string();
-            if let Some(first) = label.get_mut(0..1) {
-                first.make_ascii_uppercase();
-            }
-            sev_row = sev_row.child(ui::tag(cx, format!("{label}: {count}"), severity_tone(sev)));
-        }
-    }
-    if !any_sev {
-        sev_row = sev_row.child(role::caption(t, "No issues recorded yet"));
-    }
-
+    let s = &app.scans;
     let issues: &[AuditIssue] = detail.map_or(&[], |d| d.issues.as_slice());
     let endpoints: &[EndpointFinding] = detail.map_or(&[], |d| d.endpoint_findings.as_slice());
-
+    if detail.is_none() {
+        return ui::loading_state(cx, "scans-issues-loading", "Reading the scan…");
+    }
     if issues.is_empty() && endpoints.is_empty() {
-        return col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(sev_row)
-            .child(ui::divider(t))
-            .child(ui::empty_state(
-                cx,
-                "scans-issues-empty",
-                "No issues confirmed yet",
-                Some(
-                    "Confirmed vulnerabilities, API findings, smuggling probes, and DOM sink hits appear here as the scan runs.",
-                ),
-                None,
-            ));
+        return ui::empty_state(
+            cx,
+            "scans-issues-empty",
+            "No issues yet",
+            Some("Confirmed issues appear here as the scan finds them."),
+            None,
+        );
     }
 
-    let mut list_col = col()
-        .key("scans-issues-list")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
+    let ink = grid::Ink::of(t);
+    let cols = [
+        grid::Col::text("Severity", 96.0),
+        grid::Col::fill("Issue", 180.0),
+        grid::Col::text("Confidence", 120.0).drops(1),
+        grid::Col::fill("Where", 200.0),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(width);
 
+    let sev_color = |sev: &str| match sev.to_ascii_lowercase().as_str() {
+        "critical" | "high" => t.colors.danger,
+        "medium" => t.colors.warning,
+        _ => ink.body,
+    };
+
+    let mut rows = Vec::new();
     for (idx, issue) in issues.iter().enumerate() {
         let sel = SelectedFinding::AuditIssue(idx);
-        let selected = app.scans.selected_finding == Some(sel);
-        let proof_tid = issue.traffic_ids.first().copied();
-        let meta = format!(
-            "{} · {}:{} · {} {}",
-            confidence_label(issue.confidence),
-            format!("{:?}", issue.insertion_point.kind).to_ascii_lowercase(),
-            issue.insertion_point.name,
-            issue.method,
-            issue.url
-        );
-        let mut item = col()
+        let proof = issue.traffic_ids.first().copied();
+        let cells = [
+            grid::words(
+                &ink,
+                ui::text::capitalize(&issue.severity),
+                sev_color(&issue.severity),
+            ),
+            grid::words(&ink, issue.title.clone(), ink.body),
+            grid::words(&ink, confidence_label(issue.confidence), ink.body),
+            grid::mono(
+                &ink,
+                format!(
+                    "{} {} ({})",
+                    issue.method, issue.url, issue.insertion_point.name
+                ),
+                ink.muted,
+            ),
+        ];
+        let row = table
+            .row(s.selected_finding == Some(sel), cells.into_iter().map(Some))
             .key(format!("scans-issue-{idx}"))
-            .w_full()
-            .shrink(0.0)
-            .pad_xy(tk.inset, space::SM)
-            .gap(space::XS)
-            .hover_fill(if selected {
-                color::selection(t)
-            } else {
-                color::hover(t)
-            })
-            .on_press(move |app: &mut App| select_finding(app, sel, proof_tid))
-            .child(
-                row()
-                    .w_full()
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(ui::tag(
-                        cx,
-                        issue.severity.clone(),
-                        severity_tone(&issue.severity),
-                    ))
-                    .child(
-                        role::body_strong(t, issue.title.clone())
-                            .tooltip(issue.title.clone())
-                            .min_w(0.0)
-                            .grow(1.0),
-                    )
-                    .child(ui::tag(
-                        cx,
-                        confidence_label(issue.confidence),
-                        Tone::Neutral,
-                    )),
-            )
-            .child(role::data_muted(t, meta.clone()).tooltip(meta).min_w(0.0));
-        if selected {
-            item = item.fill(color::selection(t));
-        }
-        list_col = list_col.child(item).child(ui::divider(t));
+            .on_press(move |app: &mut App| select_finding(app, sel, proof));
+        rows.push(row_menu(row, &issue.method, &issue.url, proof));
     }
-
     for (idx, finding) in endpoints.iter().enumerate() {
         let sel = SelectedFinding::EndpointFinding(idx);
-        let selected = app.scans.selected_finding == Some(sel);
-        let sev_str = severity_name_from_api(finding.severity);
-        let proof_tid = finding.traffic_id;
-        let meta = format!(
-            "{} · {} · {} {}",
-            finding.category, finding.rule_id, finding.method, finding.url
-        );
-        let mut item = col()
+        let sev = severity_name_from_api(finding.severity);
+        let proof = finding.traffic_id;
+        let cells = [
+            grid::words(&ink, ui::text::capitalize(&sev), sev_color(&sev)),
+            grid::words(&ink, finding.title.clone(), ink.body),
+            grid::words(&ink, finding.category.clone(), ink.body),
+            grid::mono(
+                &ink,
+                format!("{} {}", finding.method, finding.url),
+                ink.muted,
+            ),
+        ];
+        let row = table
+            .row(s.selected_finding == Some(sel), cells.into_iter().map(Some))
             .key(format!("scans-ep-finding-{idx}"))
-            .w_full()
-            .shrink(0.0)
-            .pad_xy(tk.inset, space::SM)
-            .gap(space::XS)
-            .hover_fill(if selected {
-                color::selection(t)
-            } else {
-                color::hover(t)
-            })
-            .on_press(move |app: &mut App| select_finding(app, sel, proof_tid))
-            .child(
-                row()
-                    .w_full()
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(ui::tag(cx, sev_str.clone(), severity_tone(&sev_str)))
-                    .child(
-                        role::body_strong(t, finding.title.clone())
-                            .tooltip(finding.title.clone())
-                            .min_w(0.0)
-                            .grow(1.0),
-                    )
-                    .child(ui::tag(cx, finding.category.clone(), Tone::Neutral)),
-            )
-            .child(role::data_muted(t, meta.clone()).tooltip(meta).min_w(0.0));
-        if selected {
-            item = item.fill(color::selection(t));
-        }
-        list_col = list_col.child(item).child(ui::divider(t));
+            .on_press(move |app: &mut App| select_finding(app, sel, proof));
+        rows.push(row_menu(row, &finding.method, &finding.url, proof));
     }
-
-    let inspector = finding_inspector(app, cx, issues, endpoints, size);
-
-    col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(sev_row)
-        .child(ui::divider(t))
-        .child(col().w_full().grow(1.0).h(0.0).child(list_col))
-        .child(ui::divider(t))
-        .child(col().w_full().grow(1.0).h(0.0).child(inspector))
+    table.list(cx, "scans-issues-table", "scans-issues-list", rows, None)
 }
 
-fn finding_inspector(
+/// A labelled line of the inspector: the name muted on the left, the words after it.
+fn fact(cx: &Cx, name: &str, value: El<App>) -> El<App> {
+    let t = cx.theme();
+    row()
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Start)
+        .child(
+            role::label(t, name)
+                .color(t.colors.text_muted)
+                .w(88.0)
+                .shrink(0.0),
+        )
+        .child(value.w(0.0).grow(1.0).min_w(0.0))
+}
+
+/// The chosen issue: its words as a part, beside its proof exchange on the shared pair when it
+/// has one.
+fn finding_area(
     app: &App,
     cx: &Cx,
+    sel: SelectedFinding,
     issues: &[AuditIssue],
     endpoints: &[EndpointFinding],
     size: Size,
+    span: (f32, f32),
 ) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let s = &app.scans;
 
-    let Some(sel) = s.selected_finding else {
-        return ui::empty_state(
-            cx,
-            "scans-inspector-empty",
-            "Select an issue",
-            Some("Click an issue or finding above to view its evidence and proof HTTP exchange."),
-            None,
-        );
-    };
-
-    let mut summary_box = col()
+    let mut facts = col()
         .key("scans-finding-meta")
         .w_full()
         .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
+        .pad_xy(tk.inset, tk.block)
         .gap(space::XS);
-
-    let proof_tid: Option<i64>;
-
-    match sel {
+    let (title, proof, method, url) = match sel {
         SelectedFinding::AuditIssue(idx) => {
             let Some(issue) = issues.get(idx) else {
-                return ui::empty_state(
-                    cx,
-                    "scans-inspector-none",
-                    "Issue unavailable",
-                    None,
-                    None,
-                );
+                return ui::part("scans-finding")
+                    .title("Issue")
+                    .body([ui::empty_state(
+                        cx,
+                        "scans-inspector-none",
+                        "Issue gone",
+                        None,
+                        None,
+                    )])
+                    .build(t);
             };
-            proof_tid = issue.traffic_ids.first().copied();
-            summary_box = summary_box
-                .child(
-                    wrap_row()
-                        .w_full()
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .child(role::body_strong(t, issue.title.clone()))
-                        .child(ui::tag(
-                            cx,
-                            issue.severity.clone(),
-                            severity_tone(&issue.severity),
-                        ))
-                        .child(ui::tag(
-                            cx,
-                            confidence_label(issue.confidence),
-                            Tone::Neutral,
-                        )),
-                )
-                .child(role::body(t, issue.detail.clone()));
+            facts = facts
+                .child(role::body_strong(t, issue.title.clone()))
+                .child(role::body(t, issue.detail.clone()).color(t.colors.text_muted));
             if !issue.payload.is_empty() {
-                let payload_str = format!("Payload: {}", issue.payload);
-                summary_box = summary_box.child(
-                    role::data(t, payload_str.clone())
-                        .tooltip(payload_str)
-                        .min_w(0.0),
-                );
-            }
-            if let Some(custom_id) = &issue.custom_id {
-                summary_box = summary_box.child(role::caption(
-                    t,
-                    format!("Custom YAML template: {custom_id}"),
+                facts = facts.child(fact(
+                    cx,
+                    "Payload",
+                    role::data(t, issue.payload.clone()).tooltip(issue.payload.clone()),
                 ));
             }
-            if let Some(fid) = &issue.finding_id {
-                summary_box =
-                    summary_box.child(role::caption(t, format!("Saved to Findings as {fid}")));
-            }
-            if let Some(detail) = &s.proof_detail {
+            if let Some(d) = &app.scans.proof {
                 for (before, matched, after) in
-                    evidence_snippets(&detail.response_text, &issue.evidence, 60)
+                    evidence_snippets(&d.detail.response_text, &issue.evidence, 60)
                 {
-                    let snip = format!("Evidence: {before}[{matched}]{after}");
-                    summary_box = summary_box
-                        .child(role::data_muted(t, snip.clone()).tooltip(snip).min_w(0.0));
+                    let snip = format!("{before}[{matched}]{after}");
+                    facts = facts.child(fact(
+                        cx,
+                        "Evidence",
+                        role::data_muted(t, snip.clone()).tooltip(snip),
+                    ));
                 }
             } else if !issue.evidence.is_empty() {
-                let ev = format!("Evidence: {}", issue.evidence.join(" | "));
-                summary_box =
-                    summary_box.child(role::data_muted(t, ev.clone()).tooltip(ev).min_w(0.0));
+                let ev = issue.evidence.join(", ");
+                facts = facts.child(fact(
+                    cx,
+                    "Evidence",
+                    role::data_muted(t, ev.clone()).tooltip(ev),
+                ));
             }
+            if let Some(custom) = &issue.custom_id {
+                facts = facts.child(fact(cx, "Template", role::body(t, custom.clone())));
+            }
+            if let Some(fid) = &issue.finding_id {
+                facts = facts.child(fact(cx, "Finding", role::body(t, fid.clone())));
+            }
+            (
+                "Issue",
+                issue.traffic_ids.first().copied(),
+                issue.method.clone(),
+                issue.url.clone(),
+            )
         }
         SelectedFinding::EndpointFinding(idx) => {
-            let Some(finding) = endpoints.get(idx) else {
-                return ui::empty_state(
+            let Some(f) = endpoints.get(idx) else {
+                return ui::part("scans-finding")
+                    .title("Finding")
+                    .body([ui::empty_state(
+                        cx,
+                        "scans-inspector-ep-none",
+                        "Finding gone",
+                        None,
+                        None,
+                    )])
+                    .build(t);
+            };
+            facts = facts
+                .child(role::body_strong(t, f.title.clone()))
+                .child(fact(
                     cx,
-                    "scans-inspector-ep-none",
-                    "Finding unavailable",
-                    None,
-                    None,
-                );
-            };
-            proof_tid = finding.traffic_id;
-            let sev_str = severity_name_from_api(finding.severity);
-            let meta = if finding.cwe.is_empty() {
-                format!("{} · {}", finding.category, finding.rule_id)
-            } else {
-                format!(
-                    "{} · {} · {}",
-                    finding.category, finding.cwe, finding.rule_id
-                )
-            };
-            summary_box = summary_box
-                .child(
-                    wrap_row()
-                        .w_full()
-                        .gap(tk.gap)
-                        .align(Align::Center)
-                        .child(role::body_strong(t, finding.title.clone()))
-                        .child(ui::tag(cx, sev_str.clone(), severity_tone(&sev_str)))
-                        .child(role::caption(t, meta.clone()).tooltip(meta).min_w(0.0)),
-                )
-                .child(
-                    role::data(t, finding.evidence.clone())
-                        .tooltip(finding.evidence.clone())
-                        .min_w(0.0),
-                );
-            if !finding.remediation.is_empty() {
-                summary_box =
-                    summary_box.child(role::body(t, format!("Fix: {}", finding.remediation)));
+                    "Rule",
+                    role::body(
+                        t,
+                        if f.cwe.is_empty() {
+                            format!("{}, {}", f.category, f.rule_id)
+                        } else {
+                            format!("{}, {}, {}", f.category, f.cwe, f.rule_id)
+                        },
+                    ),
+                ));
+            if !f.evidence.is_empty() {
+                facts = facts.child(fact(
+                    cx,
+                    "Evidence",
+                    role::data(t, f.evidence.clone()).tooltip(f.evidence.clone()),
+                ));
             }
-            if let Some(fid) = &finding.finding_id {
-                summary_box =
-                    summary_box.child(role::caption(t, format!("Saved to Findings as {fid}")));
+            if !f.remediation.is_empty() {
+                facts = facts.child(fact(cx, "Fix", role::body(t, f.remediation.clone())));
             }
+            if let Some(fid) = &f.finding_id {
+                facts = facts.child(fact(cx, "Finding", role::body(t, fid.clone())));
+            }
+            ("Finding", f.traffic_id, f.method.clone(), f.url.clone())
         }
-    }
+    };
 
-    let exchange_view = if let Some(err) = &s.proof_error {
-        col()
-            .w_full()
-            .grow(1.0)
-            .pad(tk.inset)
-            .child(Banner::callout("scans-proof-err", Tone::Danger, err.clone()).build(cx))
-    } else if proof_tid.is_none() {
-        ui::empty_state(
-            cx,
-            "scans-proof-none",
-            "No proof exchange recorded",
-            None,
-            None,
-        )
-    } else {
-        let (req_text, resp_text) = match &s.proof_detail {
-            Some(d) => (d.request_text.clone(), d.response_text.clone()),
-            None => (
-                "Loading proof request…".to_string(),
-                "Loading proof response…".to_string(),
-            ),
+    let scroll = col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "scans-finding-scroll", ui::Surface::Island)
+        .child(facts);
+    let Some(id) = proof else {
+        return ui::part("scans-finding")
+            .title(title)
+            .body([
+                scroll,
+                role::label(
+                    t,
+                    "This one was not recorded with a request, so there is no exchange to show.",
+                )
+                .color(t.colors.text_muted)
+                .max_lines(3)
+                .key("scans-proof-none")
+                .pad_xy(tk.inset, tk.block),
+            ])
+            .build(t);
+    };
+    let facts = ui::part("scans-finding")
+        .title(title)
+        .body([scroll])
+        .build(t);
+    let split = ui::split(
+        "scans-proof-split",
+        "Resize the issue and its exchange",
+        &app.scans.split_proof,
+        span,
+    )
+    .stack(size == Size::Compact)
+    .initial(0.34)
+    .min(280.0, 360.0);
+    let pair_w = split.layout().second.0;
+    split.build(
+        cx,
+        facts,
+        proof_pair(app, cx, id, &method, &url, pair_w),
+        |app| &mut app.scans.split_proof,
+    )
+}
+
+/// The issue's proof exchange: its request as sent and the response it got.
+fn proof_pair(app: &App, cx: &Cx, id: i64, method: &str, url: &str, width: f32) -> El<App> {
+    let s = &app.scans;
+    let shown = s.proof.as_ref().filter(|d| d.detail.record.id == id);
+    let failed = s
+        .proof_error
+        .as_ref()
+        .map(|e| format!("The exchange could not be read: {e}. Choose the issue again to retry."));
+    let msg = match shown {
+        Some(d) => Message::from_detail(&d.detail, "Scans"),
+        None => recorded(method, url, id),
+    };
+    let half = |which: Which| {
+        let (words, model, get): (&str, _, fn(&mut App) -> &mut weft::kit::ContextMenuModel) =
+            match which {
+                Which::Request => ("Reading the request…", &s.proof_request_menu, |app| {
+                    &mut app.scans.proof_request_menu
+                }),
+                Which::Response => ("Reading the response…", &s.proof_response_menu, |app| {
+                    &mut app.scans.proof_response_menu
+                }),
+            };
+        let words = failed.as_deref().unwrap_or(words);
+        let half = match shown {
+            Some(d) => Half::read(&d.view, which, s.proof_rev, words),
+            None => Half::empty(words),
         };
-        let key_id = proof_tid.unwrap_or(0);
-        let req_panel = col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(ui::section_header(
-                cx,
-                "scans-proof-req-head",
-                "Request",
-                [],
-            ))
-            .child(ui::code_editor(
-                cx,
-                &format!("scans-proof-req-{key_id}"),
-                CodeEditor::new(
-                    format!("scans-proof-req-code-{key_id}"),
-                    "Proof request",
-                    req_text,
-                )
-                .language("http")
-                .read_only(true),
-            ));
-        let resp_panel = col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(ui::section_header(
-                cx,
-                "scans-proof-resp-head",
-                "Response",
-                [],
-            ))
-            .child(ui::code_editor(
-                cx,
-                &format!("scans-proof-resp-{key_id}"),
-                CodeEditor::new(
-                    format!("scans-proof-resp-code-{key_id}"),
-                    "Proof response",
-                    resp_text,
-                )
-                .language("http")
-                .read_only(true),
-            ));
-
-        if size == Size::Compact {
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .child(req_panel)
-                .child(ui::divider(t))
-                .child(resp_panel)
+        let items = if model.is_open() {
+            message::menu(app, cx, &msg, MenuKind::default())
         } else {
+            Vec::new()
+        };
+        half.menu(model, get, items)
+    };
+    Pair::new("scans-proof", &s.pair, |app| &mut app.scans.pair)
+        .width(width)
+        .hide(hide_finding)
+        .request(half(Which::Request))
+        .response(half(Which::Response))
+        .build(cx)
+}
+
+/// Hide: the issue and its exchange go.
+fn hide_finding(app: &mut App, _: &mut Act) {
+    let s = &mut app.scans;
+    s.selected_finding = None;
+    s.proof = None;
+    s.proof_error = None;
+}
+
+/// The Requests tab: what the scan found, as requests the tools can load.
+fn requests_view(cx: &Cx, requests: Option<(Vec<RequestRow>, String)>, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let Some((rows, summary)) = requests else {
+        return ui::loading_state(cx, "scans-disc-loading", "Reading the scan…");
+    };
+    if rows.is_empty() {
+        return ui::empty_state(
+            cx,
+            "scans-disc-empty",
+            "No requests yet",
+            Some("Pages, forms, paths and parameters the scan finds appear here as requests."),
+            None,
+        );
+    }
+    let ink = grid::Ink::of(t);
+    let cols = [
+        grid::Col::text("Method", 88.0),
+        grid::Col::fill("URL", 240.0),
+        grid::Col::num("Status", 80.0),
+        grid::Col::fill("Found as", 160.0),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(width);
+    let lines: Vec<El<App>> = rows
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let cells = [
+                grid::mono(&ink, r.method.clone(), ink.body),
+                grid::mono(&ink, r.url.clone(), ink.body),
+                grid::figure(&ink, r.status.clone()),
+                grid::words(&ink, r.note.clone(), ink.muted),
+            ];
+            let line = table
+                .row(false, cells.into_iter().map(Some))
+                .key(format!("scans-req-{idx}"));
+            row_menu(line, &r.method, &r.url, r.record)
+        })
+        .collect();
+    let mut out = col().w_full().grow(1.0).h(0.0);
+    if !summary.is_empty() {
+        out = out.child(
             row()
+                .key("scans-disc-summary")
                 .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .child(col().w(0.0).grow(1.0).h_full().child(req_panel))
-                .child(ui::vdivider(t))
-                .child(col().w(0.0).grow(1.0).h_full().child(resp_panel))
-        }
-    };
-
-    col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(summary_box)
-        .child(ui::divider(t))
-        .child(exchange_view)
+                .shrink(0.0)
+                .h(tk.row_h)
+                .pad_xy(tk.inset, 0.0)
+                .align(Align::Center)
+                .child(
+                    role::label(t, summary.clone())
+                        .color(t.colors.text_muted)
+                        .tooltip(summary),
+                ),
+        );
+    }
+    out.child(table.list(cx, "scans-disc-table", "scans-disc-list", lines, None))
 }
 
-fn discovered_view(cx: &Cx, summary: &ScanTaskSummary, detail: Option<&ScanTaskDetail>) -> El<App> {
-    let Some(detail) = detail else {
-        return ui::empty_state(
-            cx,
-            "scans-disc-loading",
-            "Loading scan details…",
-            None,
-            None,
-        );
-    };
-
-    match summary.kind {
-        ScanKind::Discovery => discovered_paths_view(cx, &detail.discovered),
-        ScanKind::ParamDiscovery => discovered_params_view(cx, &detail.params),
-        ScanKind::BrowserCrawl | ScanKind::BrowserCrawlAndAudit => {
-            browser_report_view(cx, detail.browser.as_ref())
-        }
-        ScanKind::Crawl | ScanKind::CrawlAndAudit => crawl_report_view(cx, detail.crawl.as_ref()),
-        ScanKind::Api | ScanKind::Desync => {
-            endpoint_findings_summary_view(cx, &detail.endpoint_findings)
-        }
-        ScanKind::Audit => audit_targets_view(cx, detail),
-    }
-}
-
-fn discovered_paths_view(cx: &Cx, items: &[DiscoveredPath]) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    if items.is_empty() {
-        return ui::empty_state(
-            cx,
-            "scans-disc-paths-empty",
-            "No paths discovered yet",
-            Some(
-                "Files and directories that respond differently from soft-404 baselines appear here.",
-            ),
-            None,
-        );
-    }
-    let mut list = col()
-        .key("scans-disc-paths")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-    for (idx, item) in items.iter().enumerate() {
-        let status_color = theme::status_color(t, Some(item.status));
-        let url_line = match &item.location {
-            Some(loc) => format!("{} -> {loc}", item.url),
-            None => item.url.clone(),
-        };
-        let kind_tag = if item.is_directory { "dir" } else { "file" };
-        list = list
-            .child(
-                row()
-                    .key(format!("scans-path-{idx}"))
-                    .w_full()
-                    .shrink(0.0)
-                    .h(tk.row_h)
-                    .pad_xy(tk.inset, 0.0)
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(role::data(t, item.status.to_string()).color(status_color))
-                    .child(
-                        role::data(t, url_line.clone())
-                            .tooltip(url_line)
-                            .min_w(0.0)
-                            .grow(1.0),
-                    )
-                    .child(role::figure(t, format!("{} B", item.length)))
-                    .child(ui::tag(cx, kind_tag, Tone::Neutral)),
-            )
-            .child(ui::divider(t));
-    }
-    list
-}
-
-fn discovered_params_view(cx: &Cx, params: &[DiscoveredParam]) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    if params.is_empty() {
-        return ui::empty_state(
-            cx,
-            "scans-disc-params-empty",
-            "No hidden parameters discovered yet",
-            Some(
-                "Candidate query, header, and body parameter names that alter responses appear here.",
-            ),
-            None,
-        );
-    }
-    let mut list = col()
-        .key("scans-disc-params")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-    for (idx, param) in params.iter().enumerate() {
-        let req_str = format!("{} {}", param.method, param.url);
-        list = list
-            .child(
-                col()
-                    .key(format!("scans-param-row-{idx}"))
-                    .w_full()
-                    .shrink(0.0)
-                    .pad_xy(tk.inset, space::SM)
-                    .gap(space::XS)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(tk.gap)
-                            .align(Align::Center)
-                            .child(ui::tag(
-                                cx,
-                                format_param_location(param.location),
-                                Tone::Accent,
-                            ))
-                            .child(role::body_strong(t, param.name.clone()))
-                            .child(ui::tag(cx, param.reason.clone(), Tone::Warning))
-                            .child(
-                                role::caption(t, param.detail.clone())
-                                    .tooltip(param.detail.clone())
-                                    .min_w(0.0)
-                                    .grow(1.0),
-                            ),
-                    )
-                    .child(
-                        role::data_muted(t, req_str.clone())
-                            .tooltip(req_str)
-                            .min_w(0.0),
-                    ),
-            )
-            .child(ui::divider(t));
-    }
-    list
-}
-
-fn crawl_report_view(cx: &Cx, report: Option<&CrawlReport>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let Some(report) = report else {
-        return ui::empty_state(
-            cx,
-            "scans-crawl-empty",
-            "Crawl report not ready yet",
-            Some("Discovered URLs and HTML forms appear once the crawl phase completes."),
-            None,
-        );
-    };
-
-    let summary_str = format!(
-        "{} pages crawled · {} URLs · {} forms · {} out-of-scope skipped{}",
-        report.pages_crawled,
-        report.discovered_urls.len(),
-        report.forms_discovered.len(),
-        report.skipped_out_of_scope,
-        if report.truncated {
-            " · limit reached"
-        } else {
-            ""
-        }
-    );
-
-    let mut out = col()
-        .key("scans-crawl-report")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.gap)
-        .child(
-            role::caption(t, summary_str.clone())
-                .tooltip(summary_str)
-                .min_w(0.0),
-        )
-        .child(role::body_strong(
-            t,
-            format!("Discovered URLs ({})", report.discovered_urls.len()),
-        ));
-
-    if report.discovered_urls.is_empty() {
-        out = out.child(role::caption(t, "No URLs discovered."));
-    } else {
-        for (idx, url) in report.discovered_urls.iter().enumerate() {
-            out = out.child(
-                role::data(t, url.clone())
-                    .key(format!("scans-crawl-url-{idx}"))
-                    .tooltip(url.clone())
-                    .min_w(0.0),
-            );
-        }
-    }
-
-    out = out.child(ui::divider(t)).child(role::body_strong(
-        t,
-        format!("Discovered Forms ({})", report.forms_discovered.len()),
-    ));
-    if report.forms_discovered.is_empty() {
-        out = out.child(role::caption(t, "No forms discovered."));
-    } else {
-        for (idx, form) in report.forms_discovered.iter().enumerate() {
-            let line = format!(
-                "{} {} ({})",
-                form.method.to_ascii_uppercase(),
-                form.action_url,
-                form.field_names.join(", ")
-            );
-            out = out.child(
-                role::data(t, line.clone())
-                    .key(format!("scans-crawl-form-{idx}"))
-                    .tooltip(line)
-                    .min_w(0.0),
-            );
-        }
-    }
-    out
-}
-
-fn browser_report_view(cx: &Cx, report: Option<&BrowserCrawlReport>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let Some(report) = report else {
-        return ui::empty_state(
-            cx,
-            "scans-browser-empty",
-            "No browser crawl report yet",
-            Some(
-                "Visited pages, XHR/fetch calls, forms, and DOM sink hits appear once browser crawl finishes.",
-            ),
-            None,
-        );
-    };
-
-    let summary_str = format!(
-        "{} pages · {} XHR/fetch · {} forms · {} DOM hits · {} out-of-scope skipped{}",
-        report.pages.len(),
-        report.script_requests.len(),
-        report.forms.len(),
-        report.dom_hits.len(),
-        report.skipped_out_of_scope,
-        if report.truncated {
-            " · limit reached"
-        } else {
-            ""
-        }
-    );
-
-    let mut out = col()
-        .key("scans-browser-report")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.gap)
-        .child(
-            role::caption(t, summary_str.clone())
-                .tooltip(summary_str)
-                .min_w(0.0),
-        )
-        .child(role::body_strong(
-            t,
-            format!("Pages ({})", report.pages.len()),
-        ));
-
-    for (idx, page) in report.pages.iter().enumerate() {
-        let line = format!("[d={}] {} — {}", page.depth, page.url, page.title);
-        out = out.child(
-            role::data(t, line.clone())
-                .key(format!("scans-bp-{idx}"))
-                .tooltip(line)
-                .min_w(0.0),
-        );
-    }
-
-    out = out.child(ui::divider(t)).child(role::body_strong(
-        t,
-        format!("XHR / Fetch Calls ({})", report.script_requests.len()),
-    ));
-    for (idx, req) in report.script_requests.iter().enumerate() {
-        let line = format!(
-            "[{}] {} {} (from {})",
-            req.kind, req.method, req.url, req.page_url
-        );
-        out = out.child(
-            role::data(t, line.clone())
-                .key(format!("scans-bxhr-{idx}"))
-                .tooltip(line)
-                .min_w(0.0),
-        );
-    }
-
-    out = out.child(ui::divider(t)).child(role::body_strong(
-        t,
-        format!("Forms ({})", report.forms.len()),
-    ));
-    for (idx, form) in report.forms.iter().enumerate() {
-        let line = format!(
-            "{} {} ({})",
-            form.method,
-            form.action,
-            form.fields.join(", ")
-        );
-        out = out.child(
-            role::data(t, line.clone())
-                .key(format!("scans-bform-{idx}"))
-                .tooltip(line)
-                .min_w(0.0),
-        );
-    }
-
-    out = out.child(ui::divider(t)).child(role::body_strong(
-        t,
-        format!("DOM Sink Hits ({})", report.dom_hits.len()),
-    ));
-    for (idx, hit) in report.dom_hits.iter().enumerate() {
-        let line = format!(
-            "{} <- {} at {} (unencoded: {})",
-            hit.sink, hit.source, hit.page_url, hit.unencoded
-        );
-        out = out.child(
-            role::data(t, line.clone())
-                .key(format!("scans-bdom-{idx}"))
-                .tooltip(line)
-                .min_w(0.0),
-        );
-    }
-    out
-}
-
-fn endpoint_findings_summary_view(cx: &Cx, findings: &[EndpointFinding]) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    if findings.is_empty() {
-        return ui::empty_state(
-            cx,
-            "scans-ep-disc-empty",
-            "No endpoint findings yet",
-            Some("API schema checks, CORS/GraphQL probes, and smuggling findings appear here."),
-            None,
-        );
-    }
-    let mut list = col()
-        .key("scans-ep-disc-list")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y();
-    for (idx, f) in findings.iter().enumerate() {
-        let sev = severity_name_from_api(f.severity);
-        let req_line = format!("{} {} · {} · {}", f.method, f.url, f.category, f.rule_id);
-        list = list
-            .child(
-                col()
-                    .key(format!("scans-ep-disc-{idx}"))
-                    .w_full()
-                    .shrink(0.0)
-                    .pad_xy(tk.inset, space::SM)
-                    .gap(space::XS)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(tk.gap)
-                            .align(Align::Center)
-                            .child(ui::tag(cx, sev.clone(), severity_tone(&sev)))
-                            .child(
-                                role::body_strong(t, f.title.clone())
-                                    .tooltip(f.title.clone())
-                                    .min_w(0.0)
-                                    .grow(1.0),
-                            ),
-                    )
-                    .child(
-                        role::data_muted(t, req_line.clone())
-                            .tooltip(req_line)
-                            .min_w(0.0),
-                    )
-                    .child(
-                        role::data(t, f.evidence.clone())
-                            .tooltip(f.evidence.clone())
-                            .min_w(0.0),
-                    ),
-            )
-            .child(ui::divider(t));
-    }
-    list
-}
-
-fn audit_targets_view(cx: &Cx, detail: &ScanTaskDetail) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let mut out = col()
-        .key("scans-audit-targets")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .pad_xy(tk.inset, tk.block)
-        .gap(space::XS)
-        .child(role::body_strong(t, "Configured audit targets"));
-
-    for (idx, url) in detail.spec.seeds.iter().enumerate() {
-        out = out.child(
-            role::data(t, format!("GET {url}"))
-                .key(format!("scans-audit-seed-{idx}"))
-                .tooltip(url.clone())
-                .min_w(0.0),
-        );
-    }
-    for (idx, tid) in detail.spec.traffic_ids.iter().enumerate() {
-        out = out.child(
-            role::data_muted(t, format!("History exchange #{tid}"))
-                .key(format!("scans-audit-tid-{idx}")),
-        );
-    }
-    for (idx, req) in detail.spec.requests.iter().enumerate() {
-        let line = format!("{} {}", req.method, req.url);
-        out = out.child(
-            role::data(t, line.clone())
-                .key(format!("scans-audit-req-{idx}"))
-                .tooltip(line)
-                .min_w(0.0),
-        );
-    }
-    out
-}
-
-fn live_log_view(cx: &Cx, detail: Option<&ScanTaskDetail>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let lines: &[ScanLogLine] = detail.map_or(&[], |d| d.log.as_slice());
-    if lines.is_empty() {
+/// The Log tab: what the scan did, as the code view shows text.
+fn log_view(cx: &Cx, detail: Option<&ScanTaskDetail>) -> El<App> {
+    let Some(lines) = detail.map(|d| &d.log).filter(|l| !l.is_empty()) else {
         return ui::empty_state(
             cx,
             "scans-log-empty",
             "No log entries yet",
-            Some("Timestamped scan activity, progress milestones, and errors stream here."),
+            Some("What the scan does, its milestones and its errors appear here as it runs."),
             None,
         );
-    }
-
-    let mut out = col()
-        .key("scans-live-log")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .scroll_y()
-        .fill(color::well(t))
-        .pad_xy(tk.inset, space::SM)
-        .gap(space::XS);
-
-    for line in lines {
-        let ts = format_time_ms(line.time_ms);
-        out = out.child(
-            row()
-                .key(format!("scans-log-{}", line.seq))
-                .w_full()
-                .shrink(0.0)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(role::data_muted(t, ts))
-                .child(ui::tag(cx, line.level.clone(), log_level_tone(&line.level)))
-                .child(
-                    role::data(t, line.message.clone())
-                        .tooltip(line.message.clone())
-                        .min_w(0.0)
-                        .grow(1.0),
-                ),
-        );
-    }
-    out
+    };
+    let text = lines
+        .iter()
+        .map(|l| format!("{}  {:<5}  {}", ui::clock(l.time_ms), l.level, l.message))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let version = ui::text_version(&text);
+    ui::part::well(
+        cx.theme(),
+        "scans-log-well",
+        [ui::code_view("scans-live-log", text, version).build(cx)],
+    )
 }

@@ -1,20 +1,22 @@
 //! Async host operations for the Findings pane: loading joined issues/alerts/coverage,
 //! bulk triage & delete, inline triage & PoE evidence binding, live HTTP finding retest,
-//! passive alert promotion, coverage ledger upsert, and redacted report export & saving.
+//! passive alert promotion, coverage ledger upsert, lanes, the workspace's remediation SLA, and
+//! redacted report export & saving.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use penta_core::{
-    CoverageEntryRecord, FindingEvidenceRecord, FindingRecord, FindingRetestRecord,
-    FindingTriageRecord, HeaderList, PassiveAlertRecord, TrafficScheme,
+    CoverageEntryRecord, FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestRecord,
+    HeaderList, PassiveAlertRecord, SlaPolicy, TrafficRecord, TrafficScheme,
 };
 use penta_protect::SecretScanner;
 use penta_proxy::{ReplayRequest, replay_request};
 
 use super::model::{
-    ExportFormat, IssueRow, RedactedExport, TRIAGE_STATES, build_retest_evidence_blob,
-    classify_retest_status, extract_request_from_poc, load_issue_rows,
-    promote_passive_alert_in_store, render_redacted_export,
+    ExportFormat, IssueRow, RedactedExport, TRIAGE_STATES, bind_evidence_in_store,
+    build_retest_evidence_blob, classify_retest_status, load_issue_rows, origin_of, poc_request,
+    promote_passive_alert_in_store, render_redacted_export, retest_request,
     upsert_finding_triage_preserving_fingerprint, validated_report_path,
 };
 use crate::host::{Host, now_ms};
@@ -25,6 +27,19 @@ pub struct FindingsSnapshot {
     pub issues: Vec<IssueRow>,
     pub passive_alerts: Vec<PassiveAlertRecord>,
     pub coverage: Vec<CoverageEntryRecord>,
+    /// The recorded exchanges the issues point at (their own and their evidence), by id.
+    pub exchanges: HashMap<i64, TrafficRecord>,
+    /// The workspace's remediation SLA.
+    pub sla: SlaPolicy,
+}
+
+/// How a hand-written finding's save went.
+#[derive(Debug)]
+pub enum SaveOutcome {
+    /// The finding and its triage row are stored.
+    Saved(FindingRecord),
+    /// The finding is stored; its triage state, PoE level and note are not (the error says why).
+    TriageNotSaved(FindingRecord, String),
 }
 
 impl Host {
@@ -42,10 +57,28 @@ impl Host {
                 let coverage = store
                     .list_coverage_entries()
                     .map_err(|e| format!("list coverage entries: {e}"))?;
+                let mut exchanges = HashMap::new();
+                let ids = issues.iter().flat_map(|i| {
+                    i.finding
+                        .traffic_id
+                        .into_iter()
+                        .chain(i.evidence.iter().map(|e| e.traffic_id))
+                });
+                for id in ids {
+                    if exchanges.contains_key(&id) {
+                        continue;
+                    }
+                    if let Some(r) = store.get_traffic_by_id(id).map_err(|e| e.to_string())? {
+                        exchanges.insert(id, r);
+                    }
+                }
+                let sla = store.finding_sla_policy().map_err(|e| e.to_string())?;
                 Ok(FindingsSnapshot {
                     issues,
                     passive_alerts,
                     coverage,
+                    exchanges,
+                    sla,
                 })
             })
             .await
@@ -74,6 +107,41 @@ impl Host {
         }
     }
 
+    /// Put a set of findings in `lane`.
+    pub fn findings_set_lane(
+        &self,
+        ids: Vec<String>,
+        lane: FindingLane,
+    ) -> impl Future<Output = Result<usize, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .set_findings_lane(&ids, lane)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Store the workspace's remediation SLA.
+    pub fn findings_save_sla(
+        &self,
+        policy: SlaPolicy,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .set_finding_sla_policy(&policy)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
     /// Bulk-delete findings (keeping underlying recorded traffic intact).
     pub fn findings_delete(
         &self,
@@ -89,23 +157,31 @@ impl Host {
         }
     }
 
-    /// Save inline triage state, PoE level, and verification note for one finding.
-    pub fn findings_upsert_triage(
+    /// Save a finding written or edited by hand, with its triage state, PoE level and note. The
+    /// store has no transaction spanning both rows, so a triage write that fails after the
+    /// finding is stored comes back as [`SaveOutcome::TriageNotSaved`], not as an error.
+    pub fn findings_save(
         &self,
-        finding_id: String,
+        finding: FindingRecord,
         poe_level: String,
         triage_status: String,
         verification_note: String,
-    ) -> impl Future<Output = Result<FindingTriageRecord, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<SaveOutcome, String>> + Send + 'static {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                upsert_finding_triage_preserving_fingerprint(
-                    &store,
-                    finding_id,
-                    poe_level,
-                    triage_status,
-                    verification_note,
+                store.upsert_finding(&finding).map_err(|e| e.to_string())?;
+                Ok(
+                    match upsert_finding_triage_preserving_fingerprint(
+                        &store,
+                        finding.id.clone(),
+                        poe_level,
+                        triage_status,
+                        verification_note,
+                    ) {
+                        Ok(_) => SaveOutcome::Saved(finding),
+                        Err(e) => SaveOutcome::TriageNotSaved(finding, e),
+                    },
                 )
             })
             .await
@@ -124,19 +200,7 @@ impl Host {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                let mut rec = FindingEvidenceRecord {
-                    id: 0,
-                    finding_id,
-                    traffic_id,
-                    poe_level,
-                    note,
-                    created_at_ms: now_ms(),
-                };
-                let id = store
-                    .bind_finding_evidence(&rec)
-                    .map_err(|e| e.to_string())?;
-                rec.id = id;
-                Ok(rec)
+                bind_evidence_in_store(&store, finding_id, traffic_id, poe_level, note)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -164,6 +228,7 @@ impl Host {
             let mut headers = HeaderList::new();
             let mut body = Vec::new();
             let mut fallback_req: Option<(String, String)> = None;
+            let mut recorded_origin = None;
 
             if let Some(tid) = finding.traffic_id
                 && let Ok(Some(traffic)) = store.get_traffic_by_id(tid)
@@ -187,32 +252,34 @@ impl Host {
                     TrafficScheme::Unknown => "http",
                 };
                 if !traffic.host.trim().is_empty() {
-                    fallback_req = Some((
-                        traffic.method.clone(),
-                        format!("{scheme}://{}{}", traffic.host, traffic.path),
-                    ));
+                    let url = format!("{scheme}://{}{}", traffic.host, traffic.path);
+                    recorded_origin = origin_of(&url);
+                    fallback_req = Some((traffic.method.clone(), url));
                 }
             }
 
-            let (method, url) = finding
-                .poc_script
-                .as_deref()
-                .and_then(extract_request_from_poc)
-                .or(fallback_req)
-                .ok_or_else(|| {
-                    "Finding has neither a replayable HTTP PoC URL nor a recorded proof exchange."
-                        .to_string()
-                })?;
+            let from_poc = match finding.poc_script.as_deref() {
+                Some(poc) => poc_request(poc)?,
+                None => None,
+            };
+            let (method, url) = from_poc.or(fallback_req).ok_or_else(|| {
+                "Finding has neither a replayable HTTP PoC URL nor a recorded proof exchange."
+                    .to_string()
+            })?;
 
+            // The recorded credentials go only where they were recorded: a PoC that names
+            // another address gets the request without them.
+            let sent = retest_request(recorded_origin.as_ref(), &url, headers, body)?;
+            let left_out = sent.left_out;
             let policy = scope.lock().await.for_operator();
             let req = ReplayRequest {
                 method,
-                url,
-                headers,
-                body,
+                url: sent.url,
+                headers: sent.headers,
+                body: sent.body,
             };
             let ts = now_ms();
-            let (verdict, status_code, summary, evidence_blob_hash) =
+            let (verdict, status_code, mut summary, evidence_bytes) =
                 match replay_request(&req, &policy, &store, Some(&blobs), Some(&bus)).await {
                     Ok(resp) => {
                         let (verdict_str, summary_str) = classify_retest_status(
@@ -220,13 +287,11 @@ impl Host {
                             resp.body_utf8.len(),
                             resp.duration_ms,
                         );
-                        let blob_bytes = build_retest_evidence_blob(&resp);
-                        let blob_hash = blobs.put(&blob_bytes).ok();
                         (
                             verdict_str.to_string(),
                             Some(resp.status_code),
                             summary_str,
-                            blob_hash,
+                            Some(build_retest_evidence_blob(&resp)),
                         )
                     }
                     Err(err) => (
@@ -237,16 +302,22 @@ impl Host {
                     ),
                 };
 
-            let row_id = store
-                .record_finding_retest(
-                    &finding_id,
-                    ts,
-                    &verdict,
-                    status_code,
-                    &summary,
-                    evidence_blob_hash.as_deref(),
-                )
-                .map_err(|e| e.to_string())?;
+            if let Some(words) = left_out {
+                summary = format!("{summary} {words}");
+            }
+            // Pinned from writing the evidence until the retest row names it.
+            let pin = penta_core::blobs::pin();
+            let evidence_blob_hash = evidence_bytes.and_then(|bytes| blobs.put(&bytes, &pin).ok());
+            let recorded = store.record_finding_retest(
+                &finding_id,
+                ts,
+                &verdict,
+                status_code,
+                &summary,
+                evidence_blob_hash.as_deref(),
+            );
+            drop(pin);
+            let row_id = recorded.map_err(|e| e.to_string())?;
             Ok(FindingRetestRecord {
                 id: row_id,
                 finding_id,
@@ -297,12 +368,27 @@ impl Host {
     ) -> impl Future<Output = Result<RedactedExport, String>> + Send + 'static {
         let store = self.store.clone();
         let workspace_name = self.name.clone();
+        let scope = Arc::clone(&self.scope);
         async move {
+            let hosts = scope.lock().await.allow_hosts().to_vec();
             tokio::task::spawn_blocking(move || {
-                render_redacted_export(&store, &workspace_name, format)
+                render_redacted_export(&store, &workspace_name, &hosts, format)
             })
             .await
             .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Whether a report named `file_name` is already saved under the workspace's reports.
+    pub fn findings_report_exists(
+        &self,
+        file_name: String,
+    ) -> impl Future<Output = Result<bool, String>> + Send + 'static {
+        let workspace_dir = self.workspace_dir.clone();
+        async move {
+            tokio::task::spawn_blocking(move || report_exists(&workspace_dir, &file_name))
+                .await
+                .map_err(|e| e.to_string())?
         }
     }
 
@@ -320,8 +406,7 @@ impl Host {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .ok_or_else(|| "invalid report filename".to_string())?;
-                // Always enforce redaction gate right before writing to disk.
-                let (safe_content, _) = SecretScanner::new().redact_text_for_export(&content);
+                let safe_content = report_content_to_write(&path, &content)?;
                 let root = penta_policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace root: {e}"))?;
                 let rel = std::path::Path::new("reports").join(clean_name);
@@ -334,3 +419,46 @@ impl Host {
         }
     }
 }
+
+/// The redaction gate run right before a report is written: secret-like text is redacted, except
+/// in a PDF, whose cross-reference table records byte offsets so it cannot be edited after
+/// layout. Its fields were redacted before, and anything found now refuses the save.
+pub(super) fn report_content_to_write(
+    path: &std::path::Path,
+    content: &str,
+) -> Result<String, String> {
+    let (safe_content, found) = SecretScanner::new().redact_text_for_export(content);
+    if found > 0 && path.extension().is_some_and(|e| e == "pdf") {
+        return Err(
+            "The PDF still holds secret-like text after redaction; export it again.".to_string(),
+        );
+    }
+    Ok(safe_content)
+}
+
+/// Whether the report `file_name` is already saved under the workspace's `reports` folder.
+pub(super) fn report_exists(
+    workspace_dir: &std::path::Path,
+    file_name: &str,
+) -> Result<bool, String> {
+    let path = validated_report_path(workspace_dir, file_name)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid report filename".to_string())?;
+    let root = penta_policy::WorkspaceRoot::open(workspace_dir)
+        .map_err(|e| format!("open workspace root: {e}"))?;
+    match root.read_dir(Some(std::path::Path::new("reports")), REPORT_LISTING_CAP) {
+        // A volume that ignores case makes `Report.html` the file `report.html`: when in doubt, ask.
+        Ok(entries) => Ok(entries.iter().any(|e| e.name.eq_ignore_ascii_case(name))),
+        Err(penta_policy::FsConfinementError::Io(e))
+            if e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(format!("list reports: {e}")),
+    }
+}
+
+/// The most entries of the reports folder looked through for a name.
+const REPORT_LISTING_CAP: usize = 100_000;

@@ -502,6 +502,10 @@ pub struct ScopePolicy {
     deny_hosts: Vec<String>,
     allow_loopback_lab: bool,
     /// Hard NIST SP 800-82 Rev. 3 passive-only safety lock (denies all Active/Intrusive actions).
+    ///
+    /// The lock checks the commands as written, not the files they run: a script or program
+    /// file written by an earlier, separate command, or run by `make`, `npm run`, `cargo` or
+    /// git hooks, cannot be inspected.
     #[serde(default)]
     passive_only_lock: bool,
     /// Optional URL path prefix allowlist (normalized segment-boundary prefixes; empty = allow all paths on allowed hosts).
@@ -621,6 +625,14 @@ impl ScopePolicy {
     #[must_use]
     pub fn rules(&self) -> &[ScopeRule] {
         &self.rules
+    }
+
+    /// Whether `raw_url` is in a scope the workspace declared: [`Self::url_in_scope`], but an
+    /// empty scope (no host allowlist entry, no enabled include rule) holds nothing, even for
+    /// the operator. For rules that act only on in-scope traffic.
+    #[must_use]
+    pub fn url_in_declared_scope(&self, raw_url: &str) -> bool {
+        !self.is_unscoped() && self.url_in_scope(raw_url)
     }
 
     /// No host allowlist entry and no enabled include rule.
@@ -1439,5 +1451,16 @@ mod tests {
         assert!(serde_json::from_str::<Vec<ScopeRule>>(bad).is_err());
         let empty_host = r#"[{"kind":"include","host":"  "}]"#;
         assert!(serde_json::from_str::<Vec<ScopeRule>>(empty_host).is_err());
+    }
+
+    #[test]
+    fn an_empty_scope_declares_nothing_even_for_the_operator() {
+        let empty = ScopePolicy::new(vec![], vec![], true).for_operator();
+        assert!(empty.url_in_scope("https://third.party/x"));
+        assert!(!empty.url_in_declared_scope("https://third.party/x"));
+        assert!(!empty.url_in_declared_scope("wss://third.party/socket"));
+        let shop = ScopePolicy::new(vec!["shop.test".to_string()], vec![], true).for_operator();
+        assert!(shop.url_in_declared_scope("wss://shop.test/socket"));
+        assert!(!shop.url_in_declared_scope("https://third.party/x"));
     }
 }

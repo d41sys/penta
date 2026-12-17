@@ -38,12 +38,21 @@ CREATE TABLE organizer_items (
 CREATE INDEX idx_organizer_items_collection ON organizer_items(collection_id, id);
 "#;
 
+/// An item's highlight colour ("" for none), as History's annotations name colours.
+pub(super) const MIGRATION_0024_NAME: &str = "0024_organizer_highlight";
+pub(super) const MIGRATION_0024_SQL: &str =
+    "ALTER TABLE organizer_items ADD COLUMN highlight TEXT NOT NULL DEFAULT '';";
+
+/// Longest highlight colour name stored.
+const MAX_HIGHLIGHT_CHARS: usize = 32;
+
 /// Collection every workspace starts with; it cannot be deleted and receives the items of
 /// deleted collections.
 pub const ORGANIZER_DEFAULT_COLLECTION_ID: i64 = 1;
 
 const ITEM_COLUMNS: &str = "id, collection_id, status, notes, tool, method, url, status_code, \
-     response_len, request_blob_hash, response_blob_hash, source_traffic_id, created_ms, updated_ms";
+     response_len, request_blob_hash, response_blob_hash, source_traffic_id, created_ms, updated_ms, \
+     highlight";
 
 /// Review state of an Organizer item.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +132,9 @@ pub struct OrganizerItem {
     pub source_traffic_id: Option<i64>,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// Highlight colour name ("" for none).
+    #[serde(default)]
+    pub highlight: String,
 }
 
 /// Item filter; empty lists and empty text match everything.
@@ -153,6 +165,7 @@ fn map_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrganizerItem> {
         source_traffic_id: row.get(11)?,
         created_ms: row.get(12)?,
         updated_ms: row.get(13)?,
+        highlight: row.get(14)?,
     })
 }
 
@@ -344,6 +357,24 @@ impl WorkspaceStore {
         self.organizer_item(id)
     }
 
+    /// Set the highlight colour of items `ids` ("" clears it); how many changed.
+    pub fn set_organizer_highlight(&self, ids: &[i64], color: &str) -> Result<usize, StoreError> {
+        let color = color.trim();
+        if color.chars().count() > MAX_HIGHLIGHT_CHARS
+            || !color.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(StoreError::InvalidInput(
+                "highlight colour must be a short colour name".into(),
+            ));
+        }
+        let conn = self.organizer_conn();
+        Ok(conn.execute(
+            "UPDATE organizer_items SET highlight = ?2, updated_ms = ?3
+             WHERE id IN (SELECT value FROM json_each(?1))",
+            params![ids_json(ids)?, color, current_epoch_ms()],
+        )?)
+    }
+
     pub fn move_organizer_items(
         &self,
         ids: &[i64],
@@ -404,8 +435,41 @@ mod tests {
     }
 
     #[test]
-    fn stashed_item_survives_purging_its_source_traffic() -> Result<(), StoreError> {
+    fn highlight_is_stored_per_item_and_cleared_with_empty() -> Result<(), StoreError> {
         let store = WorkspaceStore::open_in_memory()?;
+        let a = stash(
+            &store,
+            ORGANIZER_DEFAULT_COLLECTION_ID,
+            "proxy",
+            "https://a.test/",
+        )?;
+        let b = stash(
+            &store,
+            ORGANIZER_DEFAULT_COLLECTION_ID,
+            "proxy",
+            "https://b.test/",
+        )?;
+        assert_eq!(a.highlight, "");
+        assert_eq!(store.set_organizer_highlight(&[a.id], "red")?, 1);
+        assert_eq!(found(store.organizer_item(a.id)?)?.highlight, "red");
+        assert_eq!(found(store.organizer_item(b.id)?)?.highlight, "");
+        store.set_organizer_highlight(&[a.id], "")?;
+        assert_eq!(found(store.organizer_item(a.id)?)?.highlight, "");
+        assert!(
+            store
+                .set_organizer_highlight(&[a.id], "red'; DROP TABLE x;--")
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stashed_item_survives_purging_its_source_traffic() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let store = WorkspaceStore::open_in_memory()?;
+        let blob_dir =
+            std::env::temp_dir().join(format!("penta-organizer-purge-{}", std::process::id()));
+        let blobs = crate::blobs::BlobStore::open(&blob_dir)?;
         let traffic_id = store.record_traffic(&TrafficRecord {
             id: 0,
             timestamp_ms: 1,
@@ -435,13 +499,14 @@ mod tests {
             source_traffic_id: Some(traffic_id),
         })?;
 
-        store.purge_all_traffic()?;
+        store.purge_all_traffic(&blobs)?;
         assert!(store.get_traffic_by_id(traffic_id)?.is_none());
 
         let kept = found(store.organizer_item(item.id)?)?;
         assert_eq!(kept, item);
         let referenced = store.referenced_blob_hashes()?;
         assert!(referenced.contains("req-hash") && referenced.contains("resp-hash"));
+        let _ = std::fs::remove_dir_all(&blob_dir);
         Ok(())
     }
 

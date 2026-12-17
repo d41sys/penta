@@ -311,15 +311,17 @@ pub fn import_traffic_har(
             resp_raw_text.as_bytes().to_vec()
         };
 
+        // Held until the row naming the bodies is stored.
+        let pin = crate::blobs::pin();
         let request_blob_hash = if req_body_text.is_empty() {
             None
         } else {
-            blobs.and_then(|b| b.put(req_body_text.as_bytes()).ok())
+            blobs.and_then(|b| b.put(req_body_text.as_bytes(), &pin).ok())
         };
         let response_blob_hash = if resp_bytes.is_empty() {
             None
         } else {
-            blobs.and_then(|b| b.put(&resp_bytes).ok())
+            blobs.and_then(|b| b.put(&resp_bytes, &pin).ok())
         };
 
         let ts_ms = std::time::SystemTime::now()
@@ -351,6 +353,7 @@ pub fn import_traffic_har(
             req_body_text,
             &String::from_utf8_lossy(&resp_bytes),
         )?;
+        drop(pin);
         if id > 0 {
             imported += 1;
         }
@@ -482,8 +485,11 @@ mod tests {
         );
         binary_resp.extend_from_slice(&[0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
 
-        let req_hash = blobs.put(format!("token={vault_secret}&card={pan}").as_bytes())?;
-        let resp_hash = blobs.put(&binary_resp)?;
+        let req_hash = blobs.put(
+            format!("token={vault_secret}&card={pan}").as_bytes(),
+            &crate::blobs::pin(),
+        )?;
+        let resp_hash = blobs.put(&binary_resp, &crate::blobs::pin())?;
 
         let record = TrafficRecord {
             id: 1,

@@ -3,6 +3,7 @@
 pub mod approval_rules;
 pub mod dns_pin;
 pub mod fs_root;
+pub mod host_policy;
 pub mod identity;
 pub mod nonce;
 pub mod pace;
@@ -19,7 +20,15 @@ pub use approval_rules::{
     is_always_allow_denylisted, parse_approval_rule, validate_always_allow_prefix,
 };
 pub use dns_pin::{DnsPinError, PinnedResolver};
-pub use fs_root::{FsConfinementError, WorkspaceRoot};
+pub use fs_root::{
+    DirEntry, EntryKind, FsConfinementError, PickedFileError, WorkspaceLock, WorkspaceRoot,
+    read_picked_file,
+};
+pub use host_policy::{
+    HostPolicyDecision, HostPolicyError, MAX_HOSTNAME_LEN, MAX_USERNAME_LEN, ValidatedRemoteHost,
+    evaluate_remote_host, is_denied_metadata_hostname, is_denied_metadata_ip, validate_hostname,
+    validate_username,
+};
 pub use identity::{AssessmentIdentity, validate_upstream_proxy_url};
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
 pub use pace::{
@@ -31,8 +40,10 @@ pub use risk::{
     StatefulLeaseRegistry, evaluate_asset_intercept_rules, score_command_risk,
 };
 pub use sandbox::{
-    SandboxBackend, SandboxError, SandboxOutcome, SandboxProfile, detect_sandbox_backend,
-    render_macos_seatbelt_profile, run_sandboxed_command,
+    OutputCallback, OutputStream, SandboxBackend, SandboxError, SandboxOutcome, SandboxProfile,
+    StreamedOutcome, clean_stream_line, detect_sandbox_backend, is_invisible_format_char,
+    loopback_proxy_port, proxy_only_enforced, render_macos_seatbelt_profile, run_sandboxed_command,
+    run_sandboxed_command_streaming,
 };
 pub use scope::{
     ActionRisk, CanonicalPath, MAX_SCOPE_PATH_BYTES, PathNormalizationError, PolicyDecision,
@@ -40,8 +51,8 @@ pub use scope::{
     normalize_url_path,
 };
 pub use shell_ast::{
-    ExtractedCommand, evaluate_shell_command, evaluate_shell_command_with_policy,
-    parse_shell_commands,
+    ExtractedCommand, evaluate_argv_with_policy, evaluate_shell_command,
+    evaluate_shell_command_with_policy, parse_shell_commands,
 };
 pub use shell_launch::{ShellLaunch, ShellLaunchError, resolve_shell_launch, resolve_start_folder};
 pub use signing::{

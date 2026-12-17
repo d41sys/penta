@@ -1,0 +1,150 @@
+== asset-empty
+tick 200
+settle
+== filter-open
+press graph-filter
+tick 100
+settle
+== exploration-empty
+key Escape
+tick 100
+press graph-tabs:1
+tick 200
+settle
+== exploration-filter-open
+press graph-filter
+tick 100
+settle
+== hypotheses-empty
+key Escape
+tick 100
+press graph-tabs:2
+tick 200
+settle
+== hypotheses-filled
+focus graph-hyp-statement:input
+type Invoice download lacks a tenant check on every export format the billing service offers
+focus graph-hyp-direction:input
+type IDOR / AuthZ
+press graph-hyp-add
+tick 300
+settle
+focus graph-hyp-statement:input
+type Search reflects input
+press graph-hyp-add
+tick 300
+settle
+tick 10000
+settle
+== hypothesis-closed
+focus graph-hyp-note:input
+type Reflected value is HTML-escaped in every context
+press graph-hyp-toggle
+tick 300
+settle
+== ingest
+press graph-tabs:3
+tick 200
+settle
+== ingest-kind-open
+press graph-ingest-kind
+tick 100
+settle
+== ingest-api-done
+key Escape
+tick 100
+press graph-ingest-run
+tick 600
+settle
+tick 10000
+settle
+== ingest-nmap-done
+press graph-ingest-kind
+tick 100
+press graph-ingest-kind:list:1
+tick 100
+press graph-ingest-sample
+press graph-ingest-run
+tick 600
+settle
+press graph-ingest-kind
+tick 100
+press graph-ingest-kind:list:2
+tick 100
+press graph-ingest-sample
+press graph-ingest-run
+tick 600
+settle
+tick 10000
+settle
+== asset-filled
+press graph-tabs:0
+tick 300
+settle
+== asset-node
+press graph-asset-view-node-0
+tick 100
+settle
+== asset-legend-collapsed
+press graph-asset-view-legend-toggle
+tick 100
+settle
+== asset-legend-open
+press graph-asset-view-legend-toggle
+tick 100
+settle
+== asset-node-closed
+press graph-detail-close
+tick 100
+settle
+== asset-zoomed
+press graph-asset-view:in
+press graph-asset-view:in
+tick 100
+settle
+== asset-overview
+press graph-asset-view:out
+press graph-asset-view:out
+press graph-asset-view:out
+press graph-asset-view:out
+press graph-asset-view:out
+press graph-asset-view:out
+tick 100
+settle
+== asset-fit
+press graph-asset-view:fit
+tick 100
+settle
+== asset-node-list
+press graph-nodes
+tick 100
+settle
+== asset-filter-open
+press graph-filter
+tick 100
+settle
+== asset-dsl
+key Escape
+press graph-nodes
+tick 100
+tick 100
+focus graph-dsl-query:input
+type method=GET
+press graph-dsl-apply
+tick 200
+settle
+== asset-dsl-error
+focus graph-dsl-query:input
+key a cmd
+type status_code >= nope
+press graph-dsl-apply
+tick 200
+settle
+== more-open
+press graph-toolbar-more
+tick 100
+settle
+== asset-dsl-cleared
+press graph-toolbar-more:menu:0
+tick 200
+settle

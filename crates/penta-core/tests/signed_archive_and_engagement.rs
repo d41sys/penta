@@ -82,8 +82,8 @@ fn real_workspace_sqlite_exports_verifies_and_restores_all_rows_intact()
     let blobs = BlobStore::open(&layout.blobs_dir)?;
     let req_body = b"GET /api/v1/accounts/42 HTTP/1.1\r\nHost: api.lab.internal\r\n\r\n";
     let resp_body = b"{\"account_id\":42,\"owner\":\"alice\",\"status\":\"active\"}";
-    let req_hash = blobs.put(req_body)?;
-    let resp_hash = blobs.put(resp_body)?;
+    let req_hash = blobs.put(req_body, &penta_core::blobs::pin())?;
+    let resp_hash = blobs.put(resp_body, &penta_core::blobs::pin())?;
 
     // Open a real WorkspaceStore backed by `workspace.sqlite` (WAL mode) and populate rows.
     let store = WorkspaceStore::open(&layout.db_file)?;

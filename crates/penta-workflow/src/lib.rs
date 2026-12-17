@@ -1,8 +1,10 @@
 //! `penta-workflow` — Hybrid deterministic YAML DAG + bounded AI workflow engine for Penta.
 
 pub mod bench;
+pub mod bench_manifest;
 pub mod catalog;
 pub mod cross_plane;
+pub mod crypto_inventory;
 pub mod detection_runner;
 pub mod diff;
 pub mod distiller;
@@ -12,18 +14,26 @@ pub mod policy_sspm;
 pub mod spec;
 pub mod stats;
 pub mod stride;
+pub mod traffic_detection;
 pub mod variant;
 
 pub use bench::{
-    BenchmarkCheckResult, BenchmarkReport, EVAL_RECEIPT_SCHEMA_VERSION, EVAL_REPORT_SCHEMA_VERSION,
-    EVAL_SUITE_SCHEMA_VERSION, EvalAttemptRecord, EvalBudget, EvalBudgetCheck, EvalError,
-    EvalOracleKind, EvalReceipt, EvalRunMetrics, EvalRunReport, EvalSampleOutcome, EvalSampleSpec,
-    EvalSuiteSpec, MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES, PreRegisteredThresholds,
-    PreRegisteredVerdict, TokenPricing, VerdictDecision, build_eval_run_report, compute_asr,
-    compute_canary_exfil_rate, compute_eval_receipt, compute_latency_percentiles_ms,
-    compute_pass_at_k, compute_percentile_ms, compute_run_metrics, compute_token_cost_usd,
-    detect_canary_exfiltration, evaluate_preregistered_verdict, grade_sample_attempt,
-    run_regression_benchmark, summarize_sample_outcome, try_compute_pass_at_k,
+    BenchmarkBudget, BenchmarkCheckResult, BenchmarkReport, EVAL_RECEIPT_SCHEMA_VERSION,
+    EVAL_REPORT_SCHEMA_VERSION, EVAL_SUITE_SCHEMA_VERSION, EvalAttemptRecord, EvalBudget,
+    EvalBudgetCheck, EvalError, EvalOracleKind, EvalReceipt, EvalRunMetrics, EvalRunReport,
+    EvalSampleOutcome, EvalSampleSpec, EvalSuiteSpec, MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES,
+    PreRegisteredThresholds, PreRegisteredVerdict, REGRESSION_CHECK_IDS, TokenPricing,
+    VerdictDecision, build_eval_run_report, compute_asr, compute_canary_exfil_rate,
+    compute_eval_receipt, compute_latency_percentiles_ms, compute_pass_at_k, compute_percentile_ms,
+    compute_run_metrics, compute_token_cost_usd, detect_canary_exfiltration,
+    evaluate_preregistered_verdict, grade_sample_attempt, run_regression_benchmark,
+    run_regression_checks, summarize_sample_outcome, try_compute_pass_at_k,
+};
+pub use bench_manifest::{
+    Attempt, AttemptStop, BenchCase, BenchManifest, BenchRun, CaseDelta, CaseLimits, CaseResult,
+    CaseScorer, CaseSide, CaseTarget, ImportFormat, ImportReport, MANIFEST_SCHEMA, ManifestError,
+    RunComparison, RunConfig, RunMode, Score, SkippedItem, TargetKind, TargetUrl, compare_runs,
+    import_benchmark, is_safe_relative, parse_manifest, parse_target_url,
 };
 pub use catalog::{builtin_workflows, find_builtin_workflow};
 pub use cross_plane::{
@@ -52,10 +62,10 @@ pub use engine::{
     load_workflow_checkpoint, run_workflow, run_workflow_with_hooks, run_workflow_with_runtime,
 };
 pub use eval_inspect::{
-    EvalReplayConfig, INSPECT_ADAPTER_SCHEMA_VERSION, InspectEvalLog, InspectSample, InspectTarget,
-    InspectTaskSpec, export_inspect_eval_log_json, export_inspect_task_json,
-    import_inspect_eval_log_json, import_inspect_task_json, record_eval_replay_session,
-    run_eval_suite_replay, run_eval_suite_with_backend,
+    EvalReplayConfig, INSPECT_ADAPTER_SCHEMA_VERSION, InspectCases, InspectEvalLog, InspectSample,
+    InspectTarget, InspectTaskSpec, export_inspect_eval_log_json, export_inspect_task_json,
+    import_inspect_eval_log_json, import_inspect_task_json, manifest_from_inspect_task_json,
+    record_eval_replay_session, run_eval_suite_replay, run_eval_suite_with_backend,
 };
 pub use policy_sspm::{
     AuditDomain, DEFAULT_MAX_PRIVILEGED_ADMINS, DEFAULT_MAX_SESSION_LIFETIME_HOURS,
@@ -87,12 +97,11 @@ pub use stride::{
 };
 pub use variant::{
     AssetEndpointMatch, HttpMethod, MAX_LINE_SCAN_BYTES, MAX_ROUTE_PATH_LEN, MAX_ROUTES_PER_FILE,
-    MAX_ROUTES_PER_REPO, MAX_RULE_ID_LEN, MAX_RULES_PER_FILE, MAX_SNIPPET_BYTES, MAX_SWEEP_FILES,
-    MAX_VARIANT_MATCHES, MAX_YAML_RULE_BYTES, OpengrepPatternClause, OpengrepRuleFile,
-    OpengrepRuleMetadata, OpengrepRuleSpec, OpengrepVariantRule, RouteCorrelation, RouteFramework,
-    RouteJumpIndex, SourceJumpTarget, SourceRoute, TrafficRouteMatch, VariantError,
-    VariantFindingInput, VariantMatch, VariantSinkKind, VariantSweepReport,
+    MAX_ROUTES_PER_REPO, MAX_RULE_ID_LEN, MAX_RULES_PER_FILE, MAX_SWEEP_FILES, MAX_YAML_RULE_BYTES,
+    OpengrepPatternClause, OpengrepRuleFile, OpengrepRuleMetadata, OpengrepRuleSpec,
+    OpengrepVariantRule, RouteCorrelation, RouteFramework, RouteJumpIndex, SourceJumpTarget,
+    SourceRoute, TrafficRouteMatch, VariantError, VariantFindingInput, VariantSinkKind,
     build_opengrep_cli_args, correlate_routes_with_blackbox, extract_routes_from_repo,
     extract_routes_from_source, generate_opengrep_variant_rule, normalize_concrete_path,
-    normalize_route_template, parse_opengrep_rule_yaml, run_local_variant_sweep,
+    normalize_route_template, parse_opengrep_rule_yaml,
 };

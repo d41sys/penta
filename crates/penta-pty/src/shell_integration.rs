@@ -44,22 +44,111 @@ const FILES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Write the scripts under `<app_root>/shell-integration` (only files whose content changed, each
-/// replaced atomically, so a shell starting meanwhile never reads a half-written file) and
-/// return that folder.
+/// Installs the scripts under `<app_root>/shell-integration` and returns that folder, which is
+/// then the `ZDOTDIR` of zsh and the home of bash's bootstrap.
 ///
-/// Writes go through [`WorkspaceRoot`], which confines them to `app_root` and refuses symlink
-/// escapes, so a planted link under the app folder cannot redirect them.
+/// `app_root` is Penta's per-user folder, never a workspace: a shell reads these files and runs
+/// them, so nothing a cloned repository could have placed may be among them (zsh also loads a
+/// compiled `.zwc` beside a startup file when it is newer). Every install therefore makes the
+/// folder what [`FILES`] says and nothing else: folders are `0700`, an entry not in [`FILES`]
+/// (a stray file, a `*.zwc`, a link, a folder) is removed, and every file is written again (mode
+/// `0600`, replaced atomically so a shell starting meanwhile never reads half a file). A symlink
+/// where the folder or one of its subfolders should be is refused, not followed.
 pub fn install_shell_integration(app_root: &Path) -> Result<PathBuf, PtyError> {
-    let root = WorkspaceRoot::open(app_root).map_err(|e| PtyError::Integration(e.to_string()))?;
-    for (rel, content) in FILES {
-        let rel = Path::new(DIR).join(rel);
-        if root.read_to_string(&rel).ok().as_deref() != Some(*content) {
-            root.write_bytes_atomic(&rel, content.as_bytes())
-                .map_err(|e| PtyError::Integration(e.to_string()))?;
+    // Two installs at once (two tabs opening) must not remove each other's temporary files.
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = INSTALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fail =
+        |what: &str, e: &dyn std::fmt::Display| PtyError::Integration(format!("{what}: {e}"));
+    let dir = app_root.join(DIR);
+    if std::fs::symlink_metadata(app_root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(PtyError::Integration(format!(
+            "{} is a link; the shell's hooks are not installed through links",
+            app_root.display()
+        )));
+    }
+    std::fs::create_dir_all(app_root).map_err(|e| fail("creating the app folder", &e))?;
+    let mut folders: Vec<PathBuf> = vec![dir.clone()];
+    folders.extend(
+        FILES
+            .iter()
+            .filter_map(|(rel, _)| Path::new(rel).parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| dir.join(p)),
+    );
+    folders.dedup();
+    for folder in &folders {
+        private_folder(folder)?;
+    }
+    for folder in &folders {
+        let wanted: Vec<&std::ffi::OsStr> = FILES
+            .iter()
+            .map(|(rel, _)| Path::new(rel))
+            .filter(|rel| dir.join(rel).parent() == Some(folder))
+            .filter_map(Path::file_name)
+            .chain(
+                folders
+                    .iter()
+                    .filter(|f| f.parent() == Some(folder))
+                    .filter_map(|f| f.file_name()),
+            )
+            .collect();
+        for entry in std::fs::read_dir(folder).map_err(|e| fail("reading the folder", &e))? {
+            let entry = entry.map_err(|e| fail("reading the folder", &e))?;
+            let path = entry.path();
+            let meta =
+                std::fs::symlink_metadata(&path).map_err(|e| fail("reading an entry", &e))?;
+            let is_wanted_folder = meta.is_dir() && wanted.contains(&entry.file_name().as_os_str());
+            let is_wanted_file = meta.is_file() && wanted.contains(&entry.file_name().as_os_str());
+            if is_wanted_folder || is_wanted_file {
+                continue;
+            }
+            let removed = if meta.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            removed.map_err(|e| fail("removing a stray entry", &e))?;
         }
     }
-    Ok(app_root.join(DIR))
+    let root = WorkspaceRoot::open(&dir).map_err(|e| fail("opening the folder", &e))?;
+    for (rel, content) in FILES {
+        root.write_private_atomic(rel, content.as_bytes())
+            .map_err(|e| fail("writing a script", &e))?;
+    }
+    Ok(dir)
+}
+
+/// `folder` as a directory only the owner can enter, created if missing. A symlink, or a file,
+/// in its place is refused.
+fn private_folder(folder: &Path) -> Result<(), PtyError> {
+    let fail = |e: std::io::Error| PtyError::Integration(format!("{}: {e}", folder.display()));
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(PtyError::Integration(format!(
+                "{} is a symbolic link; remove it and start the terminal again",
+                folder.display()
+            )));
+        }
+        Ok(_) => std::fs::remove_file(folder).map_err(fail)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(fail(e)),
+    }
+    if !folder.is_dir() {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(folder).map_err(fail)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).map_err(fail)?;
+    }
+    Ok(())
 }
 
 /// How a shell is started with integration: its arguments and the variables to set.
@@ -124,6 +213,76 @@ fn skips_zsh_rcs(arg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_install_leaves_only_the_scripts_private_and_refuses_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let scratch =
+            std::env::temp_dir().join(format!("penta-pty-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch)?;
+        let root = scratch.join("app");
+        let dir = install_shell_integration(&root)?;
+        // What a cloned repository (or anything else) could leave beside the scripts.
+        std::fs::write(dir.join("zsh/.zshenv.zwc"), b"compiled")?;
+        std::fs::write(dir.join("zsh/penta-integration.zsh.zwc"), b"compiled")?;
+        std::fs::write(dir.join("stray.sh"), b"evil")?;
+        std::fs::create_dir_all(dir.join("bash/extra"))?;
+        std::fs::write(dir.join("bash/extra/x"), b"evil")?;
+        symlink("/etc/passwd", dir.join("zsh/.zlogout"))?;
+        std::fs::write(dir.join("zsh/.zshenv"), b"tampered")?;
+        std::fs::set_permissions(dir.join("zsh"), std::fs::Permissions::from_mode(0o777))?;
+
+        install_shell_integration(&root)?;
+        let mut found: Vec<String> = Vec::new();
+        for folder in [dir.clone(), dir.join("zsh"), dir.join("bash")] {
+            for entry in std::fs::read_dir(&folder)? {
+                found.push(entry?.path().strip_prefix(&dir)?.display().to_string());
+            }
+        }
+        found.sort();
+        let mut want: Vec<String> = FILES.iter().map(|(rel, _)| (*rel).to_string()).collect();
+        want.extend(["zsh".to_string(), "bash".to_string()]);
+        want.sort();
+        assert_eq!(found, want);
+        for (rel, content) in FILES {
+            let path = dir.join(rel);
+            assert_eq!(
+                std::fs::read_to_string(&path)?,
+                *content,
+                "{rel} was not rewritten"
+            );
+            assert_eq!(
+                std::fs::metadata(&path)?.permissions().mode() & 0o777,
+                0o600,
+                "{rel}"
+            );
+        }
+        for folder in [dir.clone(), dir.join("zsh"), dir.join("bash")] {
+            assert_eq!(
+                std::fs::metadata(&folder)?.permissions().mode() & 0o777,
+                0o700
+            );
+        }
+
+        // A link where a folder belongs is refused, and nothing is written through it.
+        let outside = scratch.join("outside");
+        std::fs::create_dir_all(&outside)?;
+        std::fs::remove_dir_all(dir.join("zsh"))?;
+        symlink(&outside, dir.join("zsh"))?;
+        assert!(install_shell_integration(&root).is_err());
+        assert_eq!(std::fs::read_dir(&outside)?.count(), 0);
+
+        // The same for the app folder itself.
+        let linked = scratch.join("linked-root");
+        symlink(&outside, &linked)?;
+        assert!(install_shell_integration(&linked).is_err());
+        assert_eq!(std::fs::read_dir(&outside)?.count(), 0);
+        std::fs::remove_dir_all(&scratch)?;
+        Ok(())
+    }
 
     #[test]
     fn bash_with_arguments_the_bootstrap_cannot_honour_runs_without_integration() {

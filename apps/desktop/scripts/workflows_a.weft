@@ -1,0 +1,32 @@
+# Workflows & Suites, first launch: a run with a one-byte context cap, which fails the distiller.
+size 1280 800
+a11y on
+settle
+
+key k cmd
+tick 100
+settle
+type Workflows
+tick 100
+key Enter
+tick 200
+settle
+press workflows-tabs:2
+tick 100
+settle
+press workflows-bench-budgets
+tick 100
+settle
+focus workflows-bench-budget-context:input
+key a cmd
+type 1
+tick 100
+settle
+press workflows-bench-budgets-dialog-primary
+tick 100
+settle
+press workflows-bench-run
+tick 100
+settle
+expect workflows-bench-run-1 w > 100
+expect workflows-bench-differs text contains It missed: result, context.

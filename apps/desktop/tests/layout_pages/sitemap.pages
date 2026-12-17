@@ -1,0 +1,91 @@
+== selected
+press sitemap-node-https://shop.example:443/
+tick 300
+settle
+== request-chosen
+press sitemap-req-3
+tick 300
+settle
+== request-headers
+press sitemap-request-mode:1
+tick 100
+settle
+== request-hidden
+press sitemap-hide
+tick 100
+settle
+== row-menu
+secondary-press-at 150 284
+tick 100
+settle
+== row-menu-site-map
+expect sitemap-context-menu:menu:8 label = Site map
+hover sitemap-context-menu:menu:8
+tick 600
+settle
+== delete-host
+expect sitemap-context-menu:menu:8:sub:5 label = Delete host…
+press sitemap-context-menu:menu:8:sub:5
+tick 100
+settle
+== expanded-all
+key Escape
+tick 100
+secondary-press-at 150 284
+tick 100
+expect sitemap-context-menu:menu:8 label = Site map
+hover sitemap-context-menu:menu:8
+tick 600
+expect sitemap-context-menu:menu:8:sub:3 label = Expand branch
+press sitemap-context-menu:menu:8:sub:3
+tick 100
+settle
+== expanded
+press sitemap-node-https://shop.example:443/
+key Right
+tick 100
+settle
+== filter
+press sitemap-filter
+tick 100
+settle
+== filter-responded
+press sitemap-filter-responded
+tick 100
+settle
+== filter-hide-empty
+press sitemap-filter-responded
+press sitemap-filter-hide-empty
+tick 100
+settle
+== filter-no-match
+press sitemap-filter-status-2xx
+press sitemap-filter-status-3xx
+press sitemap-filter-status-4xx
+press sitemap-filter-status-5xx
+press sitemap-filter-status-none
+tick 100
+settle
+== more
+key Escape
+tick 100
+press sitemap-filter
+tick 100
+press sitemap-filter-status-2xx
+press sitemap-filter-status-3xx
+press sitemap-filter-status-4xx
+press sitemap-filter-status-5xx
+press sitemap-filter-status-none
+press sitemap-filter-hide-empty
+key Escape
+tick 100
+press sitemap-toolbar-more
+tick 100
+settle
+== no-match
+key Escape
+tick 100
+focus sitemap-search:input
+type zzzz-no-such-node
+tick 100
+settle

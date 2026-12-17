@@ -1,4 +1,4 @@
-# Code Review, Variant Analysis (W13) & Triage/Threat-Model (W14) smoke & interaction script.
+# Code review: the Review section's three parts, then each section's body, narrow and dark.
 size 1280 800
 a11y on
 settle
@@ -14,42 +14,65 @@ tick 200
 settle
 expect shell-island-code-review w > 300
 expect code-review-root w > 300
-expect code-review-repo-diff-body w > 300
+expect code-review-files-pane w > 200
+expect code-review-viewer-pane w > 300
+expect code-review-detail-pane w > 300
 
-# Switch right inspector to Unified Diff and verify parsed sample diff renders
-press code-review-repo-right-mode:1
+# Scan the folder under review: the findings list and its counts
+press code-review-scan
+tick 500
+settle
+tick 500
+settle
+press code-review-left-view:1
 tick 100
 settle
-expect code-review-diff-results w > 200
+expect code-review-files-pane w > 200
 
-# Tab 2: Hotspots & Annotations
+# Import dialog (export is off until there are findings), then back out
+press code-review-import
+tick 200
+settle
+expect code-review-sarif-dialog w > 300
+press code-review-sarif-dialog-dismiss
+tick 100
+settle
+
+# Diff: empty until a diff is run or loaded
 press code-review-tabs:1
 tick 100
 settle
-expect code-review-hotspots-body w > 300
-expect code-review-ann-pane w > 200
+expect code-review-root w > 300
 
-# Tab 3: Routes & Variants (W13) + generate Opengrep YAML rule
+# Hotspots: prompts beside the finding strip
 press code-review-tabs:2
 tick 100
 settle
-expect code-review-routes-variants-body w > 300
-press code-review-variant-generate
-tick 100
-settle
-expect code-review-variant-yaml-view w > 200
+expect code-review-hotspots-body w > 300
 
-# Tab 4: Triage & Threat Model (W14) — Triage Queue & STRIDE/ATLAS sub-tabs
+# Rules: the built-in rules, then the variant rule, then routes
 press code-review-tabs:3
 tick 100
 settle
-expect code-review-triage-threat-body w > 300
-expect code-review-triage-list w > 200
-
-press code-review-w14-subtab:1
+expect code-review-rules-body w > 300
+press code-review-rules-view:1
 tick 100
 settle
-expect code-review-threat-results w > 200
+expect code-review-variant-pane w > 200
+press code-review-rules-view:2
+tick 100
+settle
+expect code-review-routes-pane w > 200
+
+# Intake and Threat model
+press code-review-tabs:4
+tick 100
+settle
+expect code-review-triage-body w > 300
+press code-review-tabs:5
+tick 100
+settle
+expect code-review-root w > 300
 
 # Narrow resize + dark theme smoke check
 size 900 600

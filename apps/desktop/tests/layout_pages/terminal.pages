@@ -1,0 +1,66 @@
+== idle-prompt
+tick 100
+settle
+expect terminal-checking w > 0
+== blocks
+press terminal-session:1
+tick 100
+settle
+expect terminal-block-1-status w > 0
+== refused
+expect terminal-block-2-refused w > 0
+== program-output
+expect terminal-block-3-status w > 0
+== find
+key f cmd
+tick 100
+settle
+expect find-bar w > 0
+type hello
+tick 300
+settle
+expect terminal-lines w > 0
+== folded
+key Escape
+tick 100
+settle
+press terminal-session:2
+tick 100
+settle
+hover terminal-block-1-bar
+press terminal-block-1-fold
+tick 300
+settle
+expect terminal-block-1-folded w > 0
+== unchecked
+press terminal-session:3
+tick 100
+settle
+expect terminal-checking w > 0
+== second-shell
+press terminal-new-shell
+tick 100
+settle
+== session-two
+press terminal-session:0
+tick 100
+settle
+== exited
+press terminal-session:4
+tick 100
+settle
+expect terminal-exited w > 0
+== closed-all
+press terminal-close-tab
+tick 100
+press terminal-close-tab
+tick 100
+press terminal-close-tab
+tick 100
+press terminal-close-tab
+tick 100
+press terminal-close-tab
+tick 100
+press terminal-close-tab
+tick 100
+settle

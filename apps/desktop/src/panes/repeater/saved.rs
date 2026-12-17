@@ -1,7 +1,8 @@
-//! The workspace's saved Repeater tabs, in the JSON React keeps under the KV key
-//! `repeater_tabs_v2` (`serializeRepeaterTabs` / `deserializeRepeaterTabs` in
-//! `lib/repeater.ts`), so both apps open the same tabs. Responses are kept as History traffic
-//! ids and read back when shown.
+//! The workspace's saved Repeater tabs, under the KV key `repeater_tabs_v2`. Version 2 is the
+//! JSON React wrote (`serializeRepeaterTabs` in `lib/repeater.ts`); version 3 adds tab groups
+//! (`groups`, and each tab's `group`), `processCookies` and `unpack`, and reads version 2 as
+//! ungrouped tabs with both on. Responses are kept as History traffic ids and read back when
+//! shown.
 
 use std::sync::Arc;
 
@@ -10,10 +11,13 @@ use penta_proxy::replay::{HttpVersion, RedirectMode, RedirectStop};
 use penta_proxy::{decode_body_b64, encode_body_b64};
 use serde_json::{Map, Value, json};
 
+use super::groups::TabGroup;
 use super::wire::{HeldBody, body_text_unedited, draft_from_request};
 use super::{Hop, MAX_SENDS, Restored, Sent, Tab};
 use crate::http_text::parse_request;
 
+/// The format [`serialize`] writes.
+const VERSION: u64 = 3;
 /// Held exact bodies above this much base64 are not saved.
 const HELD_BODY_SAVE_CAP: usize = 256 * 1024;
 
@@ -26,10 +30,22 @@ pub struct SavedTab {
     pub raw: String,
     pub held: Option<HeldBody>,
     pub redirect: RedirectMode,
+    pub redirect_cookies: bool,
+    pub unpack: bool,
+    pub group: Option<String>,
     pub auto_length: bool,
     pub http2: bool,
+    pub reuse_connection: bool,
     pub sends: Vec<Sent>,
     pub cursor: Option<usize>,
+}
+
+/// What [`deserialize`] reads.
+#[derive(Debug, Default, PartialEq)]
+pub struct SavedTabs {
+    pub tabs: Vec<SavedTab>,
+    pub groups: Vec<TabGroup>,
+    pub active: Option<String>,
 }
 
 /// The held body worth saving: small enough, and still what the editor's body says.
@@ -47,6 +63,7 @@ fn mode_name(mode: RedirectMode) -> &'static str {
     match mode {
         RedirectMode::Never => "never",
         RedirectMode::SameHost => "same_host",
+        RedirectMode::InScope => "in_scope",
         RedirectMode::Always => "always",
     }
 }
@@ -56,6 +73,7 @@ fn stop_name(stop: RedirectStop) -> &'static str {
         RedirectStop::Final => "final",
         RedirectStop::NotFollowed => "not_followed",
         RedirectStop::CrossHost => "cross_host",
+        RedirectStop::OutOfScope => "out_of_scope",
         RedirectStop::HopLimit => "hop_limit",
         RedirectStop::InvalidLocation => "invalid_location",
         RedirectStop::Failed => "failed",
@@ -69,13 +87,18 @@ fn version_name(v: HttpVersion) -> &'static str {
     }
 }
 
-/// The tabs as React's `serializeRepeaterTabs` writes them (same keys, same order).
-pub fn serialize(tabs: &[Tab], active: Option<&str>) -> String {
+/// The tabs and groups as version 3: React's keys, in its order, then the group keys.
+pub fn serialize(tabs: &[Tab], groups: &[TabGroup], active: Option<&str>) -> String {
     let tabs: Vec<Value> = tabs.iter().map(tab_json).collect();
+    let groups: Vec<Value> = groups
+        .iter()
+        .map(|g| json!({ "id": g.id, "name": g.name, "color": g.color, "collapsed": g.collapsed }))
+        .collect();
     let mut root = Map::new();
-    root.insert("version".into(), json!(2));
+    root.insert("version".into(), json!(VERSION));
     root.insert("activeTabId".into(), json!(active));
     root.insert("tabs".into(), Value::Array(tabs));
+    root.insert("groups".into(), Value::Array(groups));
     Value::Object(root).to_string()
 }
 
@@ -97,6 +120,9 @@ fn tab_json(tab: &Tab) -> Value {
                     h.insert("durationMs".into(), json!(hop.duration_ms));
                     if let Some(v) = hop.version {
                         h.insert("httpVersion".into(), json!(version_name(v)));
+                    }
+                    if let Some(reused) = hop.reused {
+                        h.insert("connectionReused".into(), json!(reused));
                     }
                     Value::Object(h)
                 })
@@ -123,10 +149,14 @@ fn tab_json(tab: &Tab) -> Value {
     t.insert("redirectMode".into(), json!(mode_name(tab.redirect)));
     t.insert("autoContentLength".into(), json!(tab.auto_length));
     t.insert("http2".into(), json!(tab.http2));
+    t.insert("reuseConnection".into(), json!(tab.reuse_connection));
     t.insert(
         "history".into(),
         json!({ "cursor": cursor, "entries": entries }),
     );
+    t.insert("processCookies".into(), json!(tab.redirect_cookies));
+    t.insert("unpack".into(), json!(tab.unpack));
+    t.insert("group".into(), json!(tab.group));
     Value::Object(t)
 }
 
@@ -170,6 +200,7 @@ fn read_draft(row: &Map<String, Value>) -> Option<SavedTab> {
     };
     let redirect = match str_of(row, "redirectMode") {
         Some("same_host") => RedirectMode::SameHost,
+        Some("in_scope") => RedirectMode::InScope,
         Some("always") => RedirectMode::Always,
         _ => RedirectMode::Never,
     };
@@ -181,7 +212,11 @@ fn read_draft(row: &Map<String, Value>) -> Option<SavedTab> {
         raw,
         held,
         redirect,
+        redirect_cookies: row.get("processCookies") != Some(&Value::Bool(false)),
+        unpack: row.get("unpack") != Some(&Value::Bool(false)),
+        group: str_of(row, "group").map(str::to_string),
         http2: row.get("http2") == Some(&Value::Bool(true)),
+        reuse_connection: row.get("reuseConnection") != Some(&Value::Bool(false)),
         auto_length: row.get("autoContentLength") != Some(&Value::Bool(false)),
         sends,
         cursor,
@@ -207,6 +242,7 @@ fn read_hop(value: &Value) -> Option<Hop> {
         body_len: num("bodyLen").unwrap_or(0.0) as usize,
         duration_ms: num("durationMs").unwrap_or(0.0) as u64,
         version,
+        reused: row.get("connectionReused").and_then(Value::as_bool),
         restored: Restored::Pending,
     })
 }
@@ -217,6 +253,7 @@ fn read_send(value: &Value) -> Option<Sent> {
         Some("final") => RedirectStop::Final,
         Some("not_followed") => RedirectStop::NotFollowed,
         Some("cross_host") => RedirectStop::CrossHost,
+        Some("out_of_scope") => RedirectStop::OutOfScope,
         Some("hop_limit") => RedirectStop::HopLimit,
         Some("invalid_location") => RedirectStop::InvalidLocation,
         _ => RedirectStop::Failed,
@@ -259,13 +296,25 @@ fn read_history(value: Option<&Value>) -> (Vec<Sent>, Option<usize>) {
     (sends, Some(cursor))
 }
 
-/// Tabs saved by [`serialize`] (or by React); unreadable tabs and sends are skipped.
-pub fn deserialize(json: &str) -> (Vec<SavedTab>, Option<String>) {
+fn read_group(value: &Value) -> Option<TabGroup> {
+    let row = value.as_object()?;
+    let color = str_of(row, "color").filter(|c| crate::theme::HIGHLIGHTS.contains(c));
+    Some(TabGroup {
+        id: str_of(row, "id")?.to_string(),
+        name: str_of(row, "name")?.to_string(),
+        color: color.unwrap_or(crate::theme::HIGHLIGHTS[0]).to_string(),
+        collapsed: row.get("collapsed") == Some(&Value::Bool(true)),
+    })
+}
+
+/// Tabs saved by [`serialize`] (version 3) or by React (version 2, no groups); unreadable
+/// tabs, groups and sends are skipped.
+pub fn deserialize(json: &str) -> SavedTabs {
     let Ok(value) = serde_json::from_str::<Value>(json) else {
-        return (Vec::new(), None);
+        return SavedTabs::default();
     };
     let Some(tabs) = value.get("tabs").and_then(Value::as_array) else {
-        return (Vec::new(), None);
+        return SavedTabs::default();
     };
     let tabs: Vec<SavedTab> = tabs
         .iter()
@@ -276,7 +325,16 @@ pub fn deserialize(json: &str) -> (Vec<SavedTab>, Option<String>) {
         .and_then(Value::as_str)
         .filter(|id| tabs.iter().any(|t| t.id == *id))
         .map(str::to_string);
-    (tabs, active)
+    let groups = value
+        .get("groups")
+        .and_then(Value::as_array)
+        .map(|g| g.iter().filter_map(read_group).collect())
+        .unwrap_or_default();
+    SavedTabs {
+        tabs,
+        groups,
+        active,
+    }
 }
 
 #[cfg(test)]
@@ -293,21 +351,28 @@ mod tests {
         tab.text = saved.raw;
         tab.held = saved.held;
         tab.redirect = saved.redirect;
+        tab.redirect_cookies = saved.redirect_cookies;
+        tab.unpack = saved.unpack;
+        tab.group = saved.group;
         tab.auto_length = saved.auto_length;
         tab.http2 = saved.http2;
+        tab.reuse_connection = saved.reuse_connection;
         tab.sends = saved.sends;
         tab.cursor = saved.cursor;
         tab
     }
 
     #[test]
-    fn react_tabs_read_and_write_back_the_same() {
-        let (tabs, active) = deserialize(REACT);
-        assert_eq!(active.as_deref(), Some("rep-2"));
+    fn version_2_tabs_migrate_to_version_3_ungrouped() {
+        let saved = deserialize(REACT);
+        assert_eq!(saved.active.as_deref(), Some("rep-2"));
+        assert!(saved.groups.is_empty());
+        let tabs = saved.tabs;
         assert_eq!(tabs.len(), 2);
         let login = &tabs[1];
         assert_eq!(login.redirect, RedirectMode::SameHost);
         assert!(login.http2 && !login.auto_length);
+        assert!(login.redirect_cookies && login.unpack && login.group.is_none());
         assert_eq!(login.held.as_ref().unwrap().bytes, [0, 1]);
         assert_eq!(login.cursor, Some(0));
         assert_eq!(
@@ -320,37 +385,83 @@ mod tests {
         assert_eq!(hops[1].version, None);
         assert_eq!(hops[1].restored, Restored::Pending);
         let tabs: Vec<Tab> = tabs.into_iter().map(tab_of).collect();
-        let written = serialize(&tabs, active.as_deref());
-        let want: Value = serde_json::from_str(REACT).unwrap();
-        let mut want_tabs = want["tabs"].as_array().unwrap().clone();
-        want_tabs.pop();
+        let written = serialize(&tabs, &[], saved.active.as_deref());
         let have: Value = serde_json::from_str(&written).unwrap();
-        assert_eq!(have["tabs"], Value::Array(want_tabs));
+        assert_eq!(have["version"], 3);
+        assert_eq!(have["groups"], json!([]));
+        // Every version 2 key is written as it was read; version 3 adds its own.
+        let want: Value = serde_json::from_str(REACT).unwrap();
+        for (old, new) in want["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(have["tabs"].as_array().unwrap())
+        {
+            for (key, value) in old.as_object().unwrap() {
+                assert_eq!(&new[key], value, "{key}");
+            }
+            assert_eq!(new["processCookies"], true);
+            assert_eq!(new["unpack"], true);
+            assert_eq!(new["group"], Value::Null);
+        }
         assert_eq!(have["activeTabId"], "rep-2");
     }
 
     #[test]
+    fn version_3_groups_and_settings_round_trip() {
+        let saved = deserialize(REACT);
+        let mut tabs: Vec<Tab> = saved.tabs.into_iter().map(tab_of).collect();
+        tabs[0].group = Some("grp-1".into());
+        tabs[1].redirect = RedirectMode::InScope;
+        tabs[1].redirect_cookies = false;
+        tabs[1].unpack = false;
+        tabs[1].reuse_connection = false;
+        Arc::make_mut(&mut tabs[1].sends[1].hops[0]).reused = Some(true);
+        let groups = vec![TabGroup {
+            id: "grp-1".into(),
+            name: "Checkout".into(),
+            color: "blue".into(),
+            collapsed: true,
+        }];
+        let again = deserialize(&serialize(&tabs, &groups, Some("rep-1")));
+        assert_eq!(again.groups, groups);
+        assert_eq!(again.tabs[0].group.as_deref(), Some("grp-1"));
+        let login = &again.tabs[1];
+        assert_eq!(login.redirect, RedirectMode::InScope);
+        assert!(!login.redirect_cookies && !login.unpack);
+        assert!(!login.reuse_connection && again.tabs[0].reuse_connection);
+        let hops = &login.sends[1].hops;
+        assert_eq!((hops[0].reused, hops[1].reused), (Some(true), None));
+        let junk = deserialize(
+            r#"{"version":3,"tabs":[],"groups":[{"id":"g","name":"G","color":"plaid"},{"name":"no id"}]}"#,
+        );
+        assert_eq!(junk.groups.len(), 1);
+        assert_eq!(junk.groups[0].color, "red", "an unknown colour falls back");
+    }
+
+    #[test]
     fn an_edited_held_body_is_not_saved() {
-        let (tabs, _) = deserialize(REACT);
+        let tabs = deserialize(REACT).tabs;
         let mut tab = tab_of(tabs.into_iter().nth(1).unwrap());
         tab.text.push('!');
-        let have: Value = serde_json::from_str(&serialize(&[tab], None)).unwrap();
+        let have: Value = serde_json::from_str(&serialize(&[tab], &[], None)).unwrap();
         assert!(have["tabs"][0].get("heldBody").is_none());
         assert_eq!(have["activeTabId"], Value::Null);
     }
 
     #[test]
     fn legacy_rows_and_junk() {
-        let (tabs, active) = deserialize(
+        let saved = deserialize(
             r#"{"tabs":[{"id":"rep-1","name":"Old","method":"PUT","url":"https://a.test/x","authHeader":" Bearer t ","body":"b"}],"activeTabId":"gone"}"#,
         );
-        assert_eq!(active, None);
+        assert_eq!(saved.active, None);
+        let tabs = saved.tabs;
         assert_eq!(tabs[0].target, "https://a.test");
         assert_eq!(
             tabs[0].raw,
             "PUT /x HTTP/1.1\nHost: a.test\nAuthorization: Bearer t\n\nb"
         );
-        assert!(deserialize("not json").0.is_empty());
-        assert!(deserialize("[]").0.is_empty());
+        assert!(deserialize("not json").tabs.is_empty());
+        assert!(deserialize("[]").tabs.is_empty());
     }
 }

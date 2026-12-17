@@ -1,0 +1,130 @@
+== tls-demo
+press blue-crypto-tls-demo
+tick 100
+settle
+expect blue-crypto-tls-result w > 100
+== tls-suites
+press blue-crypto-tls-section:1
+tick 100
+settle
+== tls-certificates
+press blue-crypto-tls-section:2
+tick 100
+settle
+== tls-findings
+press blue-crypto-tls-section:3
+tick 100
+settle
+== tls-grade
+press blue-crypto-tls-section:4
+tick 100
+settle
+== tls-error-over-result
+press blue-crypto-tls-run
+tick 100
+settle
+== inventory
+press blue-crypto-tabs:1
+tick 300
+settle
+expect blue-crypto-inv-root w > 100
+== inventory-demo
+press blue-crypto-inv-demo
+tick 100
+settle
+expect blue-crypto-inv-grid w > 100
+== inventory-row-chosen
+press blue-crypto-inv-row-0
+tick 100
+settle
+== inventory-weak-only
+press blue-crypto-inv-show:1
+tick 100
+settle
+== detection-empty
+press blue-crypto-tabs:2
+tick 100
+settle
+== detection-demo
+press blue-crypto-det-demo
+tick 400
+settle
+== detection-cases
+press blue-crypto-det-view:1
+tick 100
+settle
+== detection-fields
+press blue-crypto-det-view:2
+tick 100
+settle
+== detection-yara
+press blue-crypto-det-lang:1
+tick 100
+settle
+== detection-yara-demo
+press blue-crypto-det-subset-demo
+tick 100
+settle
+== detection-falco
+press blue-crypto-det-lang:2
+tick 100
+settle
+== audit-empty
+press blue-crypto-tabs:3
+tick 100
+settle
+== audit-demo
+press blue-crypto-audit-empty-demo
+tick 100
+settle
+expect blue-crypto-finding-0 w > 100
+== audit-finding-picked
+press blue-crypto-finding-1
+tick 100
+settle
+== audit-tool-open
+press blue-crypto-tool-select
+tick 100
+settle
+== audit-nonce-timing
+press blue-crypto-tool-select:list:2
+tick 100
+settle
+press blue-crypto-input-bar-more
+press blue-crypto-input-bar-more:menu:0
+tick 100
+settle
+== audit-kat
+press blue-crypto-run-kat
+tick 100
+settle
+== cti-empty
+press blue-crypto-tabs:4
+tick 100
+settle
+== cti-demo
+press blue-crypto-cti-idle-demo
+tick 100
+settle
+== cti-audit-log
+press blue-crypto-cti-view
+press blue-crypto-cti-view:list:1
+tick 100
+settle
+== cti-audit-demo
+press blue-crypto-audit-idle-demo
+tick 100
+settle
+== cti-purple
+press blue-crypto-cti-view
+press blue-crypto-cti-view:list:2
+tick 100
+settle
+== cti-purple-demo
+press blue-crypto-purple-idle-demo
+tick 100
+settle
+== tabletop
+press blue-crypto-tabs:5
+tick 100
+settle

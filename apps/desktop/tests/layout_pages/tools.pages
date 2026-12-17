@@ -1,0 +1,98 @@
+== guide-second
+press tools-plugin-row-ffuf
+tick 100
+settle
+expect tools-guide w > 100
+expect tools-run w > 100
+expect tools-install w > 50
+== installed
+press tools-plugin-row-nmap
+tick 100
+settle
+expect-missing tools-install
+expect tools-run w > 100
+== form-filled
+press tools-plugin-row-ffuf
+focus tools-opt-target_url:input
+type http://127.0.0.1:3000
+focus tools-opt-wordlist:input
+type words.txt
+tick 100
+settle
+expect-missing tools-run-problem
+== form-quoted
+focus tools-opt-wordlist:input
+key a cmd
+type my words; id
+tick 100
+settle
+== list-keys
+press tools-plugin-row-httpx
+key ArrowDown
+tick 100
+settle
+expect-a11y tools-plugin-row-ffuf states contains selected
+== filter-empty
+focus tools-plugin-search:input
+type zz-no-such-tool
+tick 100
+settle
+== filter-hides-selected
+focus tools-plugin-search:input
+key a cmd
+type nuclei
+tick 100
+settle
+expect tools-guide-empty w > 100
+expect tools-run-empty w > 100
+== filter-panel
+focus tools-plugin-search:input
+key a cmd
+key Backspace
+press tools-plugin-filter
+tick 100
+settle
+== category-chosen
+press tools-category-dfir-purple
+tick 100
+settle
+== filter-cleared
+press tools-category-all
+press tools-filter-path
+tick 100
+settle
+== custom-tools
+press tools-category-all
+press tools-filter-all
+key Escape
+press tools-subtab:1
+tick 100
+settle
+== custom-dryrun
+press tools-ct-dryrun
+tick 300
+settle
+== custom-saved
+press tools-ct-save
+tick 300
+settle
+== custom-command
+press tools-ct-kind
+tick 100
+settle
+== remote-mcp
+key Escape
+press tools-subtab:2
+tick 100
+settle
+== practice-labs
+press tools-subtab:3
+tick 100
+settle
+== licence-noncommercial
+key Escape
+press tools-subtab:0
+tick 100
+press tools-plugin-row-blackbird
+tick 100
+settle

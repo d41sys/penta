@@ -11,7 +11,7 @@ name = "penta-weft"
 path = "src/main.rs"
 
 [dependencies]
-weft = { git = "https://github.com/d41sys/weft.git", rev = "e8e15ba45afd9d9d29154abdb067efccf9344e13", features = ["kit", "md"] }
+weft = { git = "https://github.com/d41sys/weft.git", rev = "7da572caa10c1e543e61ea5939ff968b798851c4", features = ["kit", "md"] }
 penta-core = { path = "../../crates/penta-core" }
 penta-proxy = { path = "../../crates/penta-proxy" }
 penta-policy = { path = "../../crates/penta-policy" }
@@ -24,9 +24,29 @@ penta-lab = { path = "../../crates/penta-lab" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rand = "0.9"
+regex = "1"
 tempfile = "3"
+# The vault keeps a shown secret in memory that is wiped when it drops (the version penta-protect uses).
+zeroize = "1"
+url = "2"
+# The Terminal's screen: a VT emulator fed with the PTY's bytes (MIT).
+vt100 = "0.18"
+# The status bar's memory in use and the avatar menu's machine name.
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 # Toolbars measure their words with the fonts Weft draws them with.
-weft-text = { git = "https://github.com/d41sys/weft.git", rev = "e8e15ba45afd9d9d29154abdb067efccf9344e13" }
+weft-text = { git = "https://github.com/d41sys/weft.git", rev = "7da572caa10c1e543e61ea5939ff968b798851c4" }
+# Symbol names are shown demangled: Rust (legacy and v0) and Itanium C++ (MIT or Apache-2.0).
+rustc-demangle = "0.1.28"
+cpp_demangle = "0.6.0"
+
+[dev-dependencies]
+# Small ELF, Mach-O and PE executables assembled in code for the Reverse pane's tests.
+penta-core = { path = "../../crates/penta-core", features = ["samples"] }
+# Local TLS servers with certificates made at test time, for the Crypto & Blue Ops pane's tests.
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
+tokio-rustls = "0.26"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -36,3 +56,22 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace]
+
+# The terminal's emulator reads every byte a shell prints: unoptimized it parses about 2 MB/s
+# in a dev build, optimized about 7 MB/s.
+[profile.dev.package.vt100]
+opt-level = 3
+
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+# The build to use the app with day to day: optimized, quick to link. A dev build is several
+# times slower per frame. `make run-desktop` builds and starts it.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = false

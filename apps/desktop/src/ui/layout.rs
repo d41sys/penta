@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use weft::kit::{CodeEditor, Dropdown, MenuOption};
-use weft::{Align, Builtin, Cross, Cx, El, Justify, Role, Side, Theme, col, el, row};
+use weft::kit::{Banner, CodeEditor, MenuOption, Tone};
+use weft::{Act, Align, Builtin, Cross, Cx, El, Justify, Role, Side, Theme, col, el, row};
 use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 
-use super::controls::{chrome_button, icon_button};
+use super::controls::icon_button;
+use super::scroll::{FadeScroll, Surface};
 use super::text;
 use super::tokens::{Tokens, color, space};
 use crate::App;
@@ -16,6 +17,8 @@ use crate::App;
 pub struct Item {
     el: El<App>,
     width: f32,
+    /// Takes the room the other items leave ([`Item::fill`]).
+    grows: bool,
     /// `None`: always shown. Otherwise the lowest number leaves first, into "More".
     fold: Option<(u8, MenuOption<App>)>,
 }
@@ -26,6 +29,18 @@ impl Item {
         Item {
             el,
             width,
+            grows: false,
+            fold: None,
+        }
+    }
+
+    /// A thing that takes the room the others leave (a URL field beside a select and a button),
+    /// at least `min_w` wide. A start cluster with one has no spacer after it.
+    pub fn fill(el: El<App>, min_w: f32) -> Item {
+        Item {
+            el: el.w(0.0).grow(1.0).min_w(min_w),
+            width: min_w,
+            grows: true,
             fold: None,
         }
     }
@@ -35,6 +50,12 @@ impl Item {
     pub fn fold(mut self, priority: u8, entry: MenuOption<App>) -> Item {
         self.fold = Some((priority, entry));
         self
+    }
+
+    /// An item that only says something (a count, a score): when the toolbar is too narrow it
+    /// leaves for "More" as `words`, an entry that reads but takes no press.
+    pub fn fold_info(self, priority: u8, words: impl Into<String>) -> Item {
+        self.fold(priority, MenuOption::new(words).disabled(true))
     }
 }
 
@@ -49,22 +70,36 @@ pub fn fonts() -> FontSystem {
 
 /// How wide one line of regular sans `words` of `size` px is, as Weft lays it out.
 pub fn text_w(size: f32, words: &str) -> f32 {
-    measure(words, "system-ui", size, false)
+    measure(words, "system-ui", size, false, super::tokens::REGULAR)
+}
+
+/// How wide one line of semibold sans `words` of `size` px is: what a segment keeps for its
+/// words so that choosing it (the words go bold) moves nothing.
+pub fn strong_w(size: f32, words: &str) -> f32 {
+    measure(words, "system-ui", size, false, super::tokens::SEMIBOLD)
+}
+
+/// How wide one line of medium-weight sans `words` of `size` px is: what a tab keeps for its
+/// words so that choosing it (the words go medium) moves nothing.
+pub fn medium_w(size: f32, words: &str) -> f32 {
+    measure(words, "system-ui", size, false, super::tokens::MEDIUM)
 }
 
 /// How wide one line of mono `words` with tabular figures ([`super::text::data`]) is.
 pub fn data_w(size: f32, words: &str) -> f32 {
-    measure(words, "ui-monospace", size, true)
+    measure(words, "ui-monospace", size, true, super::tokens::REGULAR)
 }
 
-type MeasureKey = (String, bool, u32, bool);
+type MeasureKey = (String, bool, u32, bool, u16);
 const MEASURE_CACHE_CAP: usize = 4096;
 static MEASURE_CACHE: LazyLock<Mutex<HashMap<MeasureKey, f32>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn measure(words: &str, family: &str, size: f32, tabular: bool) -> f32 {
+fn measure(words: &str, family: &str, size: f32, tabular: bool, weight: u16) -> f32 {
+    let clean = text::sanitize_display(words);
+    let words = clean.as_str();
     let mono = family == "ui-monospace";
-    let key = (words.to_string(), mono, size.to_bits(), tabular);
+    let key = (clean.clone(), mono, size.to_bits(), tabular, weight);
     if let Ok(cache) = MEASURE_CACHE.lock()
         && let Some(&w) = cache.get(&key)
     {
@@ -73,7 +108,7 @@ fn measure(words: &str, family: &str, size: f32, tabular: bool) -> f32 {
     let style = TextStyle {
         families: Arc::new(vec![family.to_string()]),
         size,
-        weight: super::tokens::REGULAR,
+        weight,
         features: FontFeatures {
             tabular_nums: tabular,
             ..FontFeatures::NONE
@@ -100,13 +135,14 @@ fn measure(words: &str, family: &str, size: f32, tabular: bool) -> f32 {
 }
 
 /// A row of controls one control high that never wraps: a start cluster, an end cluster, and
-/// a trailing "More" menu that takes the items that do not fit.
+/// a trailing "More" menu that takes the items that do not fit and the entries that always
+/// live there.
 pub struct Toolbar {
     key: String,
     width: f32,
     start: Vec<Item>,
     end: Vec<Item>,
-    chrome: bool,
+    more: Vec<MenuOption<App>>,
 }
 
 /// A toolbar keyed `key`, laid out for `width` px (the region it spans, inset included).
@@ -117,8 +153,59 @@ pub fn toolbar(key: &str, width: f32) -> Toolbar {
         width,
         start: Vec::new(),
         end: Vec::new(),
-        chrome: false,
+        more: Vec::new(),
     }
+}
+
+/// A toolbar button that opens a panel ([`super::popover_panel`]): an icon button keyed
+/// `key`, with `count` (when not 0) as a small numeral on its corner, pressed and with
+/// `panel` hung under it while the panel is open (`Some`).
+fn panel_button(
+    cx: &Cx,
+    key: &str,
+    label: &str,
+    glyph: impl Into<weft::Icon>,
+    count: usize,
+    on_open: impl Fn(&mut App, bool) + 'static,
+    panel: Option<El<App>>,
+) -> El<App> {
+    let t = cx.theme();
+    let open = panel.is_some();
+    let name = if count > 0 {
+        format!("{label}, {count} on")
+    } else {
+        label.to_string()
+    };
+    let mut b = icon_button(cx, key, &name, glyph)
+        .selected(open)
+        .expanded(open)
+        .on_press(move |s: &mut App, _| on_open(s, !open))
+        .build(cx)
+        .shrink(0.0);
+    if count > 0 {
+        let tk = Tokens::of(t);
+        b = b.child(
+            row()
+                .key(format!("{key}-count"))
+                .absolute()
+                .top(-space::XXS)
+                .right(-space::XXS)
+                .min_w(tk.text.caption.line)
+                .h(tk.text.caption.line)
+                .pad_xy(space::XXS, 0.0)
+                .radius(tk.text.caption.line / 2.0)
+                .fill(t.colors.accent)
+                .align(Align::Center)
+                .justify(Justify::Center)
+                .a11y_hidden(true)
+                .child(
+                    text::caption(t, count.to_string())
+                        .color(t.colors.on_accent)
+                        .tabular_nums(),
+                ),
+        );
+    }
+    b.children(panel)
 }
 
 impl Toolbar {
@@ -132,10 +219,46 @@ impl Toolbar {
         self
     }
 
-    /// A cluster of the top bar or an island's header: chrome controls a small gap apart, no
-    /// inset of its own, as high as the bar it is in.
-    pub fn chrome(mut self) -> Self {
-        self.chrome = true;
+    /// The standard Filter button at the end, keyed `key` (a funnel): `active` is how many
+    /// filters are in force, `panel` the pane's filter panel while it is open.
+    pub fn filter(
+        self,
+        cx: &Cx,
+        key: &str,
+        active: usize,
+        on_open: impl Fn(&mut App, bool) + 'static,
+        panel: Option<El<App>>,
+    ) -> Self {
+        let b = panel_button(cx, key, "Filter", Builtin::Filter, active, on_open, panel);
+        let w = Tokens::of(cx.theme()).control_h;
+        self.end(Item::new(b, w))
+    }
+
+    /// The standard Table settings button at the end, keyed `key` (columns), its panel
+    /// ([`super::table_settings`] in a [`super::popover_panel`]) while it is open.
+    pub fn table_settings(
+        self,
+        cx: &Cx,
+        key: &str,
+        on_open: impl Fn(&mut App, bool) + 'static,
+        panel: Option<El<App>>,
+    ) -> Self {
+        let b = panel_button(
+            cx,
+            key,
+            "Table settings",
+            Builtin::Sliders,
+            0,
+            on_open,
+            panel,
+        );
+        let w = Tokens::of(cx.theme()).control_h;
+        self.end(Item::new(b, w))
+    }
+
+    /// An entry that always lives in "More", after the items that folded into it.
+    pub fn more(mut self, entry: MenuOption<App>) -> Self {
+        self.more.push(entry);
         self
     }
 
@@ -147,13 +270,9 @@ impl Toolbar {
             width,
             start,
             end,
-            chrome,
+            more,
         } = self;
-        let (inset, gap, more_w) = if chrome {
-            (0.0, space::XS, tk.chrome_h)
-        } else {
-            (tk.inset, tk.gap, tk.control_h)
-        };
+        let (inset, gap, more_w) = (tk.inset, tk.gap, tk.control_h);
         let mut items: Vec<(bool, Item)> = start
             .into_iter()
             .map(|i| (true, i))
@@ -167,7 +286,7 @@ impl Toolbar {
             widths + n.saturating_sub(1) as f32 * gap + if more { more_w } else { 0.0 }
         };
         let mut folded: Vec<(usize, MenuOption<App>)> = Vec::new();
-        while used(&items, !folded.is_empty()) > room {
+        while used(&items, !folded.is_empty() || !more.is_empty()) > room {
             let Some(at) = items
                 .iter()
                 .enumerate()
@@ -190,12 +309,9 @@ impl Toolbar {
             .shrink(0.0)
             .pad_xy(inset, 0.0)
             .gap(gap)
-            .align(Align::Center);
-        bar = if chrome {
-            bar.h_full()
-        } else {
-            bar.h(tk.control_h + 2.0 * space::SM)
-        };
+            .align(Align::Center)
+            .h(tk.control_h + 2.0 * space::SM);
+        let filled = items.iter().any(|(first, i)| *first && i.grows);
         let mut ends = Vec::new();
         for (first, item) in items {
             let el = item.el.shrink(0.0);
@@ -205,25 +321,26 @@ impl Toolbar {
                 ends.push(el);
             }
         }
-        if !chrome {
+        if !filled {
             bar = bar.child(el().grow(1.0));
         }
         bar = bar.children(ends);
-        if !folded.is_empty() {
+        if !folded.is_empty() || !more.is_empty() {
+            let mut entries: Vec<MenuOption<App>> =
+                folded.into_iter().rev().map(|(_, e)| e).collect();
+            if !entries.is_empty() && !more.is_empty() {
+                entries.push(MenuOption::separator());
+            }
+            entries.extend(more);
             let more_key = format!("{key}-more");
             let open = app.shell.overflow.as_deref() == Some(more_key.as_str());
-            let trigger = if chrome {
-                chrome_button(&more_key, "More", Builtin::Dots)
-            } else {
-                icon_button(cx, &more_key, "More", Builtin::Dots)
-            }
-            .build(cx)
-            .shrink(0.0);
+            let trigger = icon_button(cx, &more_key, "More", Builtin::Dots)
+                .build(cx)
+                .shrink(0.0);
             let shut = more_key.clone();
             bar = bar.child(
-                Dropdown::custom(more_key.as_str(), "More", trigger)
-                    .items(folded.into_iter().rev().map(|(_, e)| e).collect())
-                    .open(open)
+                super::dropdown(cx, &more_key, "More", trigger, open)
+                    .items(entries)
                     .placement(Side::Bottom, Cross::End)
                     .on_open(move |s: &mut App, o| {
                         s.shell.overflow = o.then(|| shut.clone());
@@ -235,30 +352,20 @@ impl Toolbar {
     }
 }
 
-/// The header of a region (Request, Response, a list): `title` on the inset, `trailing` (view
-/// tabs, a count, a tool) at the end, a hairline under it.
+/// The window's smallest size, which every pane lays out in.
+pub const MIN_WINDOW: (f32, f32) = (900.0, 600.0);
+
+/// The title strip of a part (Request, Response, a list): `title` on the inset, `trailing` (view
+/// tabs, a count, a tool) at the end, on the strip's tint. No rule under it. Prefer
+/// [`super::part`], which builds the strip with its body; this is for a strip that goes to
+/// [`super::part::Part::bar`].
 pub fn section_header(
     cx: &Cx,
     key: &str,
     title: &str,
     trailing: impl IntoIterator<Item = El<App>>,
 ) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    col()
-        .key(key)
-        .shrink(0.0)
-        .child(
-            row()
-                .h(tk.control_h + 2.0 * space::XS)
-                .pad_xy(tk.inset, 0.0)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(text::body_strong(t, title).role(Role::Heading))
-                .child(el().grow(1.0))
-                .children(trailing),
-        )
-        .child(divider(t))
+    super::part::title_strip(cx.theme(), key, Some(title), None, None, trailing)
 }
 
 /// The line between regions: 1 px across its parent.
@@ -302,6 +409,111 @@ pub fn empty_state(
         )
 }
 
+/// A region: a [`super::part`] with a title strip (`title`, `trailing`) over `body`.
+pub fn region(cx: &Cx, key: &str, title: &str, trailing: Vec<El<App>>, body: El<App>) -> El<App> {
+    super::part::part(key)
+        .title(title)
+        .actions(trailing)
+        .body([body])
+        .build(cx.theme())
+}
+
+/// A detail strip under a table or over a viewer: the chosen row's words on the inset, in a
+/// column the caller fills.
+pub fn strip(cx: &Cx, key: &str) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    col()
+        .key(key)
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, tk.block)
+        .gap(space::XS)
+}
+
+/// A strip's first line: `lead` (a tag, a location) and `actions` at its end.
+pub fn strip_head(cx: &Cx, lead: Vec<El<App>>, actions: Vec<El<App>>) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    row()
+        .w_full()
+        .min_h(tk.control_h)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .children(lead)
+        .child(el().grow(1.0))
+        .children(actions)
+}
+
+/// A dialog's closing row: its `actions` at its end, the primary last.
+pub fn dialog_footer(cx: &Cx, actions: Vec<El<App>>) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    row()
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(el().grow(1.0))
+        .children(actions)
+}
+
+/// A region's loading state: what it waits for, as one line in the middle.
+pub fn loading_state(cx: &Cx, key: &str, words: &str) -> El<App> {
+    empty_state(cx, key, words, None, None)
+}
+
+/// A region's error state in place of its content: what failed, the message, and Try again
+/// (`<key>-retry`).
+pub fn error_state(
+    cx: &Cx,
+    key: &str,
+    message: &str,
+    retry: impl Fn(&mut App, &mut Act) + 'static,
+) -> El<App> {
+    empty_state(
+        cx,
+        key,
+        "This did not finish",
+        Some(message),
+        Some(retry_button(cx, key, retry)),
+    )
+}
+
+/// An error inside a region that keeps its other content: the danger callout, Try again
+/// (`<key>-retry`) beside it.
+pub fn error_line(
+    cx: &Cx,
+    key: &str,
+    message: impl Into<String>,
+    retry: impl Fn(&mut App, &mut Act) + 'static,
+) -> El<App> {
+    row()
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Center)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(Banner::callout(key, Tone::Danger, message.into()).build(cx)),
+        )
+        .child(retry_button(cx, key, retry).shrink(0.0))
+}
+
+fn retry_button(cx: &Cx, key: &str, retry: impl Fn(&mut App, &mut Act) + 'static) -> El<App> {
+    super::button(cx, &format!("{key}-retry"), "Try again", super::Kind::Quiet)
+        .on_press(retry)
+        .build(cx)
+}
+
+/// The width a button needs for `words` in the body size, with its `icon` when it has one.
+pub fn control_w(t: &Theme, words: &str, icon: bool) -> f32 {
+    let tk = Tokens::of(t);
+    text_w(tk.text.body.size, words) + 2.0 * tk.block + if icon { tk.icon + tk.gap } else { 0.0 }
+}
+
+/// "1 scan", "3 scans": a count before its noun, `plural` past one.
+pub fn count_label(n: usize, one: &str, plural: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { plural })
+}
+
 /// The kit code editor's header strip (language, lines, Copy) and the line under it.
 const CODE_HEADER_H: f32 = 37.0;
 
@@ -312,16 +524,17 @@ const CODE_HEADER_H: f32 = 37.0;
 pub fn code_editor(cx: &Cx, key: &str, editor: CodeEditor<App>) -> El<App> {
     let well = color::well(cx.theme());
     let scroll = format!("{key}-scroll");
-    let editor = match cx.scroll(&scroll) {
-        Some(view) => editor.min_height(view.viewport.h - CODE_HEADER_H),
+    // The region's height as its fades last said it (`scroll::track`): asking the window for
+    // its scroll state would run the view for every line scrolled.
+    let editor = match super::scroll::viewport(&scroll) {
+        Some((_, h)) => editor.min_height(h - CODE_HEADER_H),
         None => editor,
     };
     col()
-        .key(scroll)
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .scroll_y()
+        .fade_scroll_y(cx, &scroll, Surface::Well)
         .fill(well)
         .child(
             editor
@@ -329,4 +542,16 @@ pub fn code_editor(cx: &Cx, key: &str, editor: CodeEditor<App>) -> El<App> {
                 .border(0.0, weft::Color::TRANSPARENT)
                 .radius(0.0),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_label;
+
+    #[test]
+    fn a_count_of_one_takes_the_singular() {
+        assert_eq!(count_label(1, "scan", "scans"), "1 scan");
+        assert_eq!(count_label(0, "scan", "scans"), "0 scans");
+        assert_eq!(count_label(3, "scan", "scans"), "3 scans");
+    }
 }

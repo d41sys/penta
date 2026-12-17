@@ -231,6 +231,46 @@ async fn an_upstream_that_hangs_up_fails_the_row() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_pending_exchange_deleted_before_its_response_queues_the_response_body_for_removal()
+-> TestResult {
+    let release = std::sync::Arc::new(Notify::new());
+    let up = delayed_upstream(release.clone()).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let bus = EventBus::new();
+    let proxy = proxy_for(up, &store, &bus, "deleted-pending").await?;
+
+    let client = tokio::spawn(send(proxy.addr, get(up, "/deleted")));
+    let pending = row_when(&store, "/deleted", |_| true).await?;
+    let elsewhere = std::env::temp_dir().join(format!(
+        "penta-traffic-lifecycle-deleted-elsewhere-{}",
+        std::process::id()
+    ));
+    let gone = store.delete_traffic(&[pending.id], &BlobStore::open(&elsewhere)?)?;
+    assert_eq!(gone.deleted, 1);
+
+    release.notify_one();
+    let resp = tokio::time::timeout(STEP, client).await???;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    // The response body was written for a row that no longer exists: it waits for removal
+    // (just written, so within the grace) instead of staying on disk unreferenced.
+    let body = blake3::hash(b"slow").to_hex().to_string();
+    tokio::time::timeout(STEP, async {
+        while !store
+            .queued_blob_removals()
+            .is_ok_and(|queued| queued.contains(&body))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| "the response body was never queued for removal")?;
+    assert!(store.list_traffic(50)?.is_empty(), "no row comes back");
+    proxy.shutdown();
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_client_that_goes_away_fails_the_row() -> TestResult {
     let release = std::sync::Arc::new(Notify::new());
     let up = delayed_upstream(release.clone()).await?;

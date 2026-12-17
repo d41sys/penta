@@ -142,16 +142,30 @@ pub fn export_workspace_archive(
     // digests + byte sizes without buffering file contents in memory.
     let mut entries: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
     let mut digests: BTreeMap<String, String> = BTreeMap::new();
+    let mut snapshots = Snapshots(Vec::new());
+    // The blobs the packed databases name (every one of them: a legacy `workspace.db` may sit
+    // beside a `workspace.sqlite`); `None` when no SQLite database is packed, and then nothing
+    // tells which blobs are live, so all are.
+    let mut referenced: Option<HashSet<String>> = None;
 
     for name in ["workspace.sqlite", "workspace.db", "notes.md", "penta.yaml"] {
         let full = workspace_dir.join(name);
         if is_regular_non_symlink_file(&full) {
-            if matches!(name, "workspace.sqlite" | "workspace.db") {
-                checkpoint_sqlite_wal_if_present(&full);
-            }
-            let (size, digest) = hash_file_streaming(&full)?;
+            let packed =
+                if matches!(name, "workspace.sqlite" | "workspace.db") && is_sqlite_file(&full) {
+                    // The database is packed as one snapshot, and its blob references are read
+                    // from that very snapshot, so they agree.
+                    let snapshot = snapshot_sqlite(&full, &mut snapshots)?;
+                    referenced
+                        .get_or_insert_with(HashSet::new)
+                        .extend(referenced_blobs(&snapshot)?);
+                    snapshot
+                } else {
+                    full
+                };
+            let (size, digest) = hash_file_streaming(&packed)?;
             digests.insert(name.to_string(), digest);
-            entries.insert(name.to_string(), (full, size));
+            entries.insert(name.to_string(), (packed, size));
         }
     }
 
@@ -169,7 +183,12 @@ pub fn export_workspace_archive(
                     continue;
                 }
                 let fname = entry.file_name().to_string_lossy().to_string();
-                if fname.contains(".tmp.") || fname.ends_with(".tmp") {
+                if fname.contains(".tmp.") || fname.ends_with(".tmp") || fname.contains(".del.") {
+                    continue;
+                }
+                // A body no row names (a deleted exchange's, waiting for its removal) never
+                // leaves the workspace.
+                if referenced.as_ref().is_some_and(|r| !r.contains(&fname)) {
                     continue;
                 }
                 let rel = format!("blobs/{pref_name}/{fname}");
@@ -284,30 +303,67 @@ fn push_len_prefixed_str(buf: &mut Vec<u8>, value: &str) {
     buf.extend_from_slice(value.as_bytes());
 }
 
-fn checkpoint_sqlite_wal_if_present(db_path: &Path) {
-    let mut wal_os = db_path.as_os_str().to_os_string();
-    wal_os.push("-wal");
-    let wal_path = PathBuf::from(wal_os);
-    let wal_non_empty = fs::symlink_metadata(&wal_path)
-        .map(|m| m.file_type().is_file() && m.len() > 0)
-        .unwrap_or(false);
-    if !wal_non_empty {
-        return;
+/// The database snapshots one export wrote, removed when the export ends, however it ends.
+struct Snapshots(Vec<PathBuf>);
+
+impl Drop for Snapshots {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
     }
-    let is_sqlite = File::open(db_path)
+}
+
+/// Copy SQLite database `db`, with whatever its write-ahead log holds, into a private file
+/// beside it as one consistent snapshot (`VACUUM INTO` reads in a single transaction).
+fn snapshot_sqlite(db: &Path, snapshots: &mut Snapshots) -> Result<PathBuf, ArchiveError> {
+    let sqlite_err = |e: rusqlite::Error| io::Error::other(format!("{}: {e}", db.display()));
+    let name = db
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let snapshot = db.with_file_name(format!(".{name}.export-{}-{nanos}", std::process::id()));
+    let target = snapshot
+        .to_str()
+        .ok_or_else(|| io::Error::other(format!("{}: path is not UTF-8", snapshot.display())))?
+        .to_string();
+    // `VACUUM INTO` fills an empty file it finds, so the snapshot is private from the start.
+    create_private_file(&snapshot)?;
+    snapshots.0.push(snapshot.clone());
+    // Read-write, so a database in WAL mode whose `-shm` file is missing still opens.
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sqlite_err)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(sqlite_err)?;
+    conn.execute("VACUUM INTO ?1", [target])
+        .map_err(sqlite_err)?;
+    Ok(snapshot)
+}
+
+/// The blob hashes the database at `db` names, read without changing it.
+fn referenced_blobs(db: &Path) -> Result<HashSet<String>, ArchiveError> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| io::Error::other(format!("cannot read {}: {e}", db.display())))?;
+    crate::store::referenced_blob_hashes_in(&conn)
+        .map_err(|e| io::Error::other(format!("cannot read {}: {e}", db.display())).into())
+}
+
+fn is_sqlite_file(path: &Path) -> bool {
+    File::open(path)
         .and_then(|mut f| {
             let mut magic = [0_u8; 16];
             f.read_exact(&mut magic)?;
             Ok(&magic == b"SQLite format 3\0")
         })
-        .unwrap_or(false);
-    if !is_sqlite {
-        return;
-    }
-    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
-    if let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) {
-        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA wal_checkpoint(TRUNCATE);");
-    }
+        .unwrap_or(false)
 }
 
 /// Non-destructively verify a `.tar.gz` workspace archive strictly in memory without creating
@@ -1100,6 +1156,71 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dst.join("notes.md"))?,
             "# Engagement Notes\n"
+        );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+        let _ = fs::remove_file(&tar_path);
+        Ok(())
+    }
+
+    #[test]
+    fn export_packs_only_the_bodies_the_database_names() -> Result<(), Box<dyn std::error::Error>> {
+        let src = unique_tmp("referenced-src");
+        let tar_path = unique_tmp("referenced.tar.gz");
+        let dst = unique_tmp("referenced-dst");
+        fs::create_dir_all(&src)?;
+        let blobs = crate::blobs::BlobStore::open(src.join("blobs"))?;
+        let pin = crate::blobs::pin();
+        let live = blobs.put(b"live body", &pin)?;
+        let deleted = blobs.put(b"deleted password body", &pin)?;
+        drop(pin);
+        // A legacy workspace: its rows live in `workspace.db`, and a CLI run left an empty
+        // `workspace.sqlite` beside it.
+        drop(crate::store::WorkspaceStore::open(
+            src.join("workspace.sqlite"),
+        )?);
+        let store = crate::store::WorkspaceStore::open(src.join("workspace.db"))?;
+        let row = store.record_traffic(&crate::store::TrafficRecord {
+            method: "GET".to_string(),
+            host: "live.test".to_string(),
+            path: "/".to_string(),
+            response_blob_hash: Some(live.clone()),
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            ..crate::store::TrafficRecord::default()
+        })?;
+        // A removal that stopped halfway left a moved-aside copy too.
+        let tomb = src
+            .join("blobs")
+            .join(&live[..2])
+            .join(format!("{live}.del.1.1"));
+        fs::write(&tomb, b"live body")?;
+
+        // Exported while the store is open, its row perhaps still only in the write-ahead log.
+        export_workspace_archive(&src, &tar_path, 1)?;
+        drop(store);
+        restore_workspace_archive(&tar_path, &dst)?;
+        let restored = crate::store::WorkspaceStore::open(dst.join("workspace.db"))?;
+        assert!(restored.get_traffic_by_id(row)?.is_some());
+        drop(restored);
+        assert!(dst.join("blobs").join(&live[..2]).join(&live).exists());
+        let leftovers = fs::read_dir(&src)?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".export-"))
+            .count();
+        assert_eq!(leftovers, 0, "the export's snapshots are removed");
+        assert!(
+            !dst.join("blobs")
+                .join(&deleted[..2])
+                .join(&deleted)
+                .exists()
+        );
+        assert!(
+            !dst.join("blobs")
+                .join(&live[..2])
+                .join(format!("{live}.del.1.1"))
+                .exists()
         );
 
         let _ = fs::remove_dir_all(&src);

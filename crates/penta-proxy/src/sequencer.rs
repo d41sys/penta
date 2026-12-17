@@ -92,18 +92,118 @@ pub struct EntropyReport {
     pub bits_per_symbol: usize,
     pub bit_stream_len: usize,
     pub fips: Vec<FipsTestResult>,
+    /// The spectral, correlation and compression tests over the same bit stream.
+    pub stream_tests: Vec<FipsTestResult>,
     pub char_positions: Vec<CharPositionStat>,
     pub bit_positions: Vec<BitPositionStat>,
+}
+
+/// How samples are prepared before they are analysed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisOptions {
+    /// Read each sample as Base64 (or Base64URL) and analyse its bytes, written as hex. A sample
+    /// that is not Base64 is analysed as it is.
+    #[serde(default)]
+    pub base64_decode: bool,
+    /// Leave out samples whose length differs from the most common length by more than this.
+    #[serde(default)]
+    pub ignore_length_deviation: Option<usize>,
+    /// Pad samples shorter than the longest with this character, so positions line up.
+    #[serde(default)]
+    pub pad: Option<Padding>,
+}
+
+/// Where and with what [`AnalysisOptions::pad`] fills short samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Padding {
+    pub at_start: bool,
+    pub with: char,
 }
 
 /// Analyze captured token samples for entropy and predictability signals.
 #[must_use]
 pub fn analyze_token_samples(samples: &[String]) -> EntropyReport {
-    let mut clean: Vec<&str> = samples
+    analyze_token_samples_with(samples, &AnalysisOptions::default())
+}
+
+/// The samples as the analysis sees them, and what preparing them changed, for the findings.
+fn prepare_samples(samples: &[String], options: &AnalysisOptions) -> (Vec<String>, Vec<String>) {
+    use base64::Engine as _;
+    let lenient = base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true);
+    let b64 = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, lenient);
+    let mut notes = Vec::new();
+    let mut undecoded = 0_usize;
+    let mut out: Vec<String> = samples
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
+        .map(|s| {
+            if !options.base64_decode {
+                return s.to_string();
+            }
+            let standard = s.replace('-', "+").replace('_', "/");
+            match b64.decode(standard) {
+                Ok(bytes) if !bytes.is_empty() => hex::encode(bytes),
+                _ => {
+                    undecoded += 1;
+                    s.to_string()
+                }
+            }
+        })
         .collect();
+    if undecoded > 0 {
+        notes.push(format!(
+            "{undecoded} samples were not Base64 and were analyzed as they are."
+        ));
+    }
+    if let Some(deviation) = options.ignore_length_deviation {
+        let mut lengths: BTreeMap<usize, usize> = BTreeMap::new();
+        for s in &out {
+            *lengths.entry(s.chars().count()).or_insert(0) += 1;
+        }
+        // The most common length; on a tie the longer one.
+        if let Some((&usual, _)) = lengths.iter().max_by_key(|&(len, n)| (*n, *len)) {
+            let before = out.len();
+            out.retain(|s| s.chars().count().abs_diff(usual) <= deviation);
+            let left_out = before - out.len();
+            if left_out > 0 {
+                notes.push(format!(
+                    "{left_out} samples were left out: their length is more than {deviation} from the usual {usual}."
+                ));
+            }
+        }
+    }
+    if let Some(pad) = options.pad {
+        let longest = out.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+        let mut padded = 0_usize;
+        for s in &mut out {
+            let short = longest - s.chars().count();
+            if short > 0 {
+                padded += 1;
+                let fill: String = std::iter::repeat_n(pad.with, short).collect();
+                *s = if pad.at_start {
+                    format!("{fill}{s}")
+                } else {
+                    format!("{s}{fill}")
+                };
+            }
+        }
+        if padded > 0 {
+            notes.push(format!(
+                "{padded} short samples were padded to {longest} characters."
+            ));
+        }
+    }
+    (out, notes)
+}
+
+/// [`analyze_token_samples`] after preparing the samples as `options` asks.
+#[must_use]
+pub fn analyze_token_samples_with(samples: &[String], options: &AnalysisOptions) -> EntropyReport {
+    let (prepared, notes) = prepare_samples(samples, options);
+    let mut clean: Vec<&str> = prepared.iter().map(String::as_str).collect();
     let dropped = clean.len().saturating_sub(MAX_SEQUENCER_SAMPLES);
     clean.truncate(MAX_SEQUENCER_SAMPLES);
 
@@ -145,6 +245,7 @@ pub fn analyze_token_samples(samples: &[String]) -> EntropyReport {
     let char_positions = char_position_stats(&clean, max_len, alphabet.len());
     let bit_positions = bit_position_stats(&rows, max_len, &alphabet);
     let fips = fips_tests(&stream);
+    let stream_tests = stream_tests(&stream);
 
     let mut report = EntropyReport {
         sample_count: clean.len(),
@@ -163,9 +264,11 @@ pub fn analyze_token_samples(samples: &[String]) -> EntropyReport {
         bits_per_symbol: alphabet.stream_bits(),
         bit_stream_len: stream.len(),
         fips,
+        stream_tests,
         char_positions,
         bit_positions,
     };
+    report.findings.extend(notes);
     if dropped > 0 {
         report.findings.push(format!(
             "Only the first {MAX_SEQUENCER_SAMPLES} samples were analyzed ({dropped} ignored)."
@@ -227,6 +330,19 @@ pub fn analyze_token_samples(samples: &[String]) -> EntropyReport {
         findings.push(format!(
             "FIPS 140-2 statistical tests failed: {}.",
             failed.join(", ")
+        ));
+    }
+    let failed_more: Vec<&str> = report
+        .stream_tests
+        .iter()
+        .filter(|t| t.status == FipsStatus::Fail)
+        .map(|t| t.test.as_str())
+        .collect();
+    if !failed_more.is_empty() {
+        weak = true;
+        findings.push(format!(
+            "Bit stream tests failed: {}.",
+            failed_more.join(", ")
         ));
     }
     let biased = report.bit_positions.iter().filter(|b| b.biased).count();
@@ -523,6 +639,162 @@ fn fips_tests(bits: &[u8]) -> Vec<FipsTestResult> {
     vec![monobit, poker, runs_result, long_run]
 }
 
+/// The spectral (discrete Fourier transform), lag-1 serial correlation and compression tests
+/// over the symbol bit stream. Each passes at p ≥ 0.001, as the bit table does.
+fn stream_tests(bits: &[u8]) -> Vec<FipsTestResult> {
+    let n = bits.len();
+    if n < MIN_FIPS_BITS {
+        let detail = format!("Needs at least {MIN_FIPS_BITS} bits of token data (have {n}).");
+        return ["spectral", "correlation", "compression"]
+            .into_iter()
+            .map(|test| FipsTestResult {
+                test: test.to_string(),
+                status: FipsStatus::InsufficientData,
+                statistic: 0.0,
+                bounds: String::new(),
+                detail: detail.clone(),
+            })
+            .collect();
+    }
+    let status = |pass: bool| {
+        if pass {
+            FipsStatus::Pass
+        } else {
+            FipsStatus::Fail
+        }
+    };
+
+    // NIST SP 800-22 2.6: peaks of the transform of ±1 values under the 95% threshold.
+    let m = 1_usize << floor_log2(n);
+    let (under, half) = spectral_peaks_under(&bits[..m]);
+    let expected = 0.95 * half as f64;
+    let d = (under as f64 - expected) / (m as f64 * 0.95 * 0.05 / 4.0).sqrt();
+    let p_spectral = erfc(d.abs() / std::f64::consts::SQRT_2);
+    let spectral = FipsTestResult {
+        test: "spectral".into(),
+        status: status(p_spectral >= 0.001),
+        statistic: round_to(p_spectral, 10_000.0),
+        bounds: "p-value ≥ 0.001".into(),
+        detail: format!(
+            "{under} of {half} frequency peaks under the threshold (expected {expected:.0}); {m} bits."
+        ),
+    };
+
+    // Lag-1 serial correlation; under independence it is about normal with sd 1/sqrt(n).
+    let ones = bits.iter().filter(|&&b| b == 1).count() as f64;
+    let pairs = bits
+        .iter()
+        .zip(bits.iter().cycle().skip(1))
+        .filter(|&(&a, &b)| a == 1 && b == 1)
+        .count() as f64;
+    let nf = n as f64;
+    let den = nf * ones - ones * ones;
+    let r = if den == 0.0 {
+        1.0
+    } else {
+        (nf * pairs - ones * ones) / den
+    };
+    let limit = BIT_BIAS_Z / nf.sqrt();
+    let correlation = FipsTestResult {
+        test: "correlation".into(),
+        status: status(r.abs() < limit),
+        statistic: round_to(r, 10_000.0),
+        bounds: format!("|r| < {limit:.4}"),
+        detail: "Correlation of each bit with the next; near 0 means no linear dependence.".into(),
+    };
+
+    // Random bits do not compress: deflate the packed stream.
+    let packed: Vec<u8> = bits
+        .chunks(8)
+        .map(|c| c.iter().fold(0_u8, |acc, &b| (acc << 1) | b))
+        .collect();
+    let compressed = {
+        use std::io::Write as _;
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(&packed)
+            .and_then(|()| enc.finish())
+            .map_or(packed.len(), |v| v.len())
+    };
+    let ratio = compressed as f64 / packed.len().max(1) as f64;
+    let compression = FipsTestResult {
+        test: "compression".into(),
+        status: status(ratio >= 0.95),
+        statistic: round_to(ratio, 1000.0),
+        bounds: "compressed / original ≥ 0.95".into(),
+        detail: format!(
+            "{} bytes of token bits deflate to {compressed} bytes.",
+            packed.len()
+        ),
+    };
+    vec![spectral, correlation, compression]
+}
+
+/// How many of the first `bits.len() / 2` peaks of the transform of `bits` (as ±1, length a
+/// power of two) are under `sqrt(ln(1/0.05) n)`, and how many peaks were looked at.
+fn spectral_peaks_under(bits: &[u8]) -> (usize, usize) {
+    let n = bits.len();
+    let mut re: Vec<f64> = bits
+        .iter()
+        .map(|&b| if b == 1 { 1.0 } else { -1.0 })
+        .collect();
+    let mut im = vec![0.0_f64; n];
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let angle = -2.0 * std::f64::consts::PI / len as f64;
+        let (wr, wi) = (angle.cos(), angle.sin());
+        for start in (0..n).step_by(len) {
+            let (mut cr, mut ci) = (1.0, 0.0);
+            for k in 0..len / 2 {
+                let (u, v) = (start + k, start + k + len / 2);
+                let xr = re[v] * cr - im[v] * ci;
+                let xi = re[v] * ci + im[v] * cr;
+                re[v] = re[u] - xr;
+                im[v] = im[u] - xi;
+                re[u] += xr;
+                im[u] += xi;
+                let next = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = next;
+            }
+        }
+        len <<= 1;
+    }
+    let threshold = ((1.0_f64 / 0.05).ln() * n as f64).sqrt();
+    let half = n / 2;
+    let under = (0..half)
+        .filter(|&k| re[k].hypot(im[k]) < threshold)
+        .count();
+    (under, half)
+}
+
+/// Complementary error function (Numerical Recipes `erfcc`, relative error < 1.2e-7).
+fn erfc(x: f64) -> f64 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let poly = -z * z - 1.265_512_23
+        + t * (1.000_023_68
+            + t * (0.374_091_96
+                + t * (0.096_784_18
+                    + t * (-0.186_288_06
+                        + t * (0.278_868_07
+                            + t * (-1.135_203_98
+                                + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77))))))));
+    let r = t * poly.exp();
+    if x >= 0.0 { r } else { 2.0 - r }
+}
+
 fn char_position_stats(
     samples: &[&str],
     max_len: usize,
@@ -674,11 +946,13 @@ fn shannon_entropy_from_counts<K>(freq: &BTreeMap<K, usize>, total: usize) -> f6
         return 0.0;
     }
     let denom = total as f64;
+    // One symbol only sums to -0.0 (`-1.0 * 0.0`); adding 0.0 makes it the 0.0 a reader expects.
     freq.values()
         .map(|&count| count as f64 / denom)
         .filter(|&p| p > 0.0)
         .map(|p| -p * p.log2())
-        .sum()
+        .sum::<f64>()
+        + 0.0
 }
 
 fn is_sequential_numeric(samples: &[&str]) -> bool {
@@ -940,5 +1214,123 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    fn stream_status(report: &EntropyReport, test: &str) -> Option<FipsStatus> {
+        report
+            .stream_tests
+            .iter()
+            .find(|t| t.test == test)
+            .map(|t| t.status)
+    }
+
+    #[test]
+    fn spectral_correlation_and_compression_pass_random_tokens() {
+        let mut rng = TestRng(0x0123_4567_89AB_CDEF);
+        let samples: Vec<String> = (0..200).map(|_| rng.hex_token(32)).collect();
+        let report = analyze_token_samples(&samples);
+        for test in ["spectral", "correlation", "compression"] {
+            assert_eq!(
+                stream_status(&report, test),
+                Some(FipsStatus::Pass),
+                "{test}: {:?}",
+                report.stream_tests
+            );
+        }
+    }
+
+    #[test]
+    fn stream_tests_flag_periodic_and_sticky_bits() {
+        let mut rng = TestRng(0xDEAD_BEEF_CAFE_F00D);
+        // One random byte repeated: a strong period of 8 bits, and very compressible.
+        let byte: Vec<u8> = (0..8).map(|_| (rng.next() >> 63) as u8).collect();
+        let periodic: Vec<u8> = byte.iter().copied().cycle().take(FIPS_BLOCK_BITS).collect();
+        let tests = stream_tests(&periodic);
+        assert_eq!(tests[0].status, FipsStatus::Fail, "{tests:?}");
+        assert_eq!(tests[2].status, FipsStatus::Fail, "{tests:?}");
+        // Each bit repeats the one before three times in four: strongly correlated.
+        let mut bit = 0_u8;
+        let sticky: Vec<u8> = (0..FIPS_BLOCK_BITS)
+            .map(|_| {
+                if rng.next() >> 62 == 0 {
+                    bit ^= 1;
+                }
+                bit
+            })
+            .collect();
+        let tests = stream_tests(&sticky);
+        assert_eq!(tests[1].test, "correlation");
+        assert_eq!(tests[1].status, FipsStatus::Fail, "{tests:?}");
+        assert!(tests[1].statistic > 0.3);
+        // A biased token set fails them through the report too and is graded weak.
+        let biased: Vec<String> = (0..200)
+            .map(|i| format!("{:08x}{}", i, "0".repeat(24)))
+            .collect();
+        let report = analyze_token_samples(&biased);
+        assert_eq!(
+            stream_status(&report, "compression"),
+            Some(FipsStatus::Fail)
+        );
+        assert_eq!(report.grade, "Weak");
+        assert!(
+            stream_tests(&[1, 0, 1])
+                .iter()
+                .all(|t| t.status == FipsStatus::InsufficientData)
+        );
+    }
+
+    #[test]
+    fn options_decode_base64_drop_odd_lengths_and_pad_short_tokens() {
+        use base64::Engine as _;
+        let mut rng = TestRng(0x5555_AAAA_1234_9876);
+        let raw: Vec<Vec<u8>> = (0..150)
+            .map(|_| (0..16).map(|_| (rng.next() >> 56) as u8).collect())
+            .collect();
+        let encoded: Vec<String> = raw
+            .iter()
+            .map(|b| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b))
+            .collect();
+        let decoded = analyze_token_samples_with(
+            &encoded,
+            &AnalysisOptions {
+                base64_decode: true,
+                ..AnalysisOptions::default()
+            },
+        );
+        assert_eq!(decoded.alphabet, "hex (16 symbols)");
+        assert_eq!(decoded.max_length, 32);
+        assert_eq!(decoded.grade, "Strong", "{:?}", decoded.findings);
+
+        let mut mixed: Vec<String> = (0..20).map(|_| rng.hex_token(32)).collect();
+        mixed.push("abc".into());
+        mixed.push(rng.hex_token(30));
+        let trimmed = analyze_token_samples_with(
+            &mixed,
+            &AnalysisOptions {
+                ignore_length_deviation: Some(2),
+                ..AnalysisOptions::default()
+            },
+        );
+        assert_eq!(trimmed.sample_count, 21);
+        assert_eq!(trimmed.min_length, 30);
+        assert!(
+            trimmed
+                .findings
+                .iter()
+                .any(|f| f.contains("1 samples were left out"))
+        );
+
+        let padded = analyze_token_samples_with(
+            &["ab".to_string(), "ab".to_string(), "abcd".to_string()],
+            &AnalysisOptions {
+                pad: Some(Padding {
+                    at_start: true,
+                    with: '0',
+                }),
+                ..AnalysisOptions::default()
+            },
+        );
+        assert_eq!(padded.min_length, 4);
+        assert_eq!(padded.char_positions[0].top_char, "0");
     }
 }

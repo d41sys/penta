@@ -1,51 +1,24 @@
-//! WebSockets pane: History, Intercept, Rewrite Rules, and WS Repeater with live backend wiring
-//! into `penta-core`, `penta-policy`, and `penta-proxy`.
+//! WebSockets pane: one toolbar (search, Filter, Table settings, WebSocket or SSE, More), the
+//! captured connections beside the chosen connection's frames, and the selected frame's
+//! detail below: its payload as text or hex, Resend (the WS Repeater, seeded from the
+//! connection and frame), and the passive security findings of its connection. Holding frames
+//! is Intercept's queue; rewriting them is Match and replace.
 
 mod history;
-mod host;
-mod intercept;
+pub(crate) mod host;
 mod repeater;
-mod rules;
+mod sse;
 
 use std::fmt::Write as _;
 
 use penta_core::{EventKind, HeaderList, WorkspaceEvent};
-use weft::{Act, Align, Cx, El, Family, Theme, col, row};
+use weft::kit::MenuOption;
+use weft::{Act, Builtin, Cx, El, Role, col};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Size, Tokens, grid, space, text_w};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Tab {
-    #[default]
-    History,
-    Intercept,
-    Rules,
-    Repeater,
-}
-
-impl Tab {
-    const ALL: [Tab; 4] = [Tab::History, Tab::Intercept, Tab::Rules, Tab::Repeater];
-
-    fn id(self) -> &'static str {
-        match self {
-            Tab::History => "history",
-            Tab::Intercept => "intercept",
-            Tab::Rules => "rules",
-            Tab::Repeater => "repeater",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Tab::History => "History",
-            Tab::Intercept => "Intercept",
-            Tab::Rules => "Rewrite Rules",
-            Tab::Repeater => "WS Repeater",
-        }
-    }
-}
+use crate::panes::intercept::table::segmented_w;
+use crate::ui::{self, Column, Item, Size, Tokens};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PayloadViewMode {
@@ -54,202 +27,516 @@ pub enum PayloadViewMode {
     Hex,
 }
 
-#[derive(Default)]
-pub struct State {
-    pub tab: Tab,
-    pub tabs_open: bool,
-    pub history: history::State,
-    pub intercept: intercept::State,
-    pub rules: rules::State,
-    pub repeater: repeater::State,
+/// What the pane lists: WebSocket connections and frames, or server-sent events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    WebSocket,
+    Sse,
 }
 
-pub fn opened(app: &mut App, _act: &mut Act) {
+const MODES: [&str; 2] = ["WebSocket", "SSE"];
+
+/// Which frames the frame table shows (the Filter panel); everything by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Filter {
+    pub to_server: bool,
+    pub to_client: bool,
+    pub text: bool,
+    pub binary: bool,
+    /// Ping, pong and close.
+    pub control: bool,
+    pub continuation: bool,
+    /// Only connections whose URL is in the workspace scope.
+    pub in_scope_only: bool,
+    /// Only frames with a note, and only highlighted frames.
+    pub with_notes: bool,
+    pub highlighted: bool,
+    /// The search is a regular expression, and case-sensitive.
+    pub regex: bool,
+    pub case_sensitive: bool,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Filter {
+            to_server: true,
+            to_client: true,
+            text: true,
+            binary: true,
+            control: true,
+            continuation: true,
+            in_scope_only: false,
+            with_notes: false,
+            highlighted: false,
+            regex: false,
+            case_sensitive: false,
+        }
+    }
+}
+
+/// A payload search: whether a payload matches.
+pub type Matcher = Box<dyn Fn(&str) -> bool>;
+
+/// The search as a test over a payload: words (case-folded unless case-sensitive) or a
+/// regular expression. `Err` holds why the expression does not compile.
+pub fn search_matcher(query: &str, regex: bool, case_sensitive: bool) -> Result<Matcher, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Box::new(|_| true));
+    }
+    if regex {
+        let re = regex::RegexBuilder::new(q)
+            .case_insensitive(!case_sensitive)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| e.to_string())?;
+        return Ok(Box::new(move |s| re.is_match(s)));
+    }
+    if case_sensitive {
+        let q = q.to_string();
+        Ok(Box::new(move |s| s.contains(&q)))
+    } else {
+        let q = q.to_lowercase();
+        Ok(Box::new(move |s| s.to_lowercase().contains(&q)))
+    }
+}
+
+impl Filter {
+    /// How many filters are in force, for the Filter button's count.
+    fn active(self) -> usize {
+        let hidden = [
+            self.to_server,
+            self.to_client,
+            self.text,
+            self.binary,
+            self.control,
+            self.continuation,
+        ]
+        .iter()
+        .filter(|on| !**on)
+        .count();
+        let narrowing = [
+            self.in_scope_only,
+            self.with_notes,
+            self.highlighted,
+            self.regex,
+            self.case_sensitive,
+        ]
+        .iter()
+        .filter(|on| **on)
+        .count();
+        hidden + narrowing
+    }
+
+    /// Whether a frame of `direction` and `opcode` (as the store words them) passes.
+    pub fn passes(self, direction: &str, opcode: &str) -> bool {
+        let dir = if direction == "server_to_client" {
+            self.to_client
+        } else {
+            self.to_server
+        };
+        let kind = match opcode {
+            "text" => self.text,
+            "binary" => self.binary,
+            "continuation" => self.continuation,
+            _ => self.control,
+        };
+        dir && kind
+    }
+}
+
+/// The frame table's optional columns (Table settings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Columns {
+    pub direction: bool,
+    pub length: bool,
+    pub time: bool,
+    pub edited: bool,
+    pub notes: bool,
+    pub tls: bool,
+    pub connection: bool,
+}
+
+impl Default for Columns {
+    fn default() -> Self {
+        Columns {
+            direction: true,
+            length: true,
+            time: true,
+            edited: false,
+            notes: false,
+            tls: false,
+            connection: false,
+        }
+    }
+}
+
+impl Columns {
+    /// The optional columns in Table settings order: id, title, shown.
+    fn list(self) -> [(&'static str, &'static str, bool); 7] {
+        [
+            ("direction", "Direction", self.direction),
+            ("length", "Length", self.length),
+            ("time", "Time", self.time),
+            ("edited", "Edited", self.edited),
+            ("notes", "Notes", self.notes),
+            ("tls", "TLS", self.tls),
+            ("connection", "Connection id", self.connection),
+        ]
+    }
+
+    fn toggle(&mut self, i: usize) {
+        let flag = match i {
+            0 => &mut self.direction,
+            1 => &mut self.length,
+            2 => &mut self.time,
+            3 => &mut self.edited,
+            4 => &mut self.notes,
+            5 => &mut self.tls,
+            _ => &mut self.connection,
+        };
+        *flag = !*flag;
+    }
+}
+
+/// The detail area's share of the body when nothing was dragged.
+const SPLIT: f32 = 0.5;
+
+pub struct State {
+    pub mode: Mode,
+    /// Searched words over the frames' payloads (and the SSE events in SSE mode).
+    pub search: String,
+    pub filter: Filter,
+    pub filter_open: bool,
+    pub columns: Columns,
+    pub columns_open: bool,
+    /// The tables' share of the body, as last dragged.
+    pub split: ui::SplitState,
+    /// The connections' share of the tables, as last dragged.
+    pub tables_split: ui::SplitState,
+    pub history: history::State,
+    pub repeater: repeater::State,
+    pub sse: sse::State,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            mode: Mode::default(),
+            search: String::new(),
+            filter: Filter::default(),
+            filter_open: false,
+            columns: Columns::default(),
+            columns_open: false,
+            split: ui::SplitState::new(SPLIT),
+            tables_split: ui::SplitState::default(),
+            history: history::State::default(),
+            repeater: repeater::State::default(),
+            sse: sse::State::default(),
+        }
+    }
+}
+
+fn refresh(app: &mut App) {
     history::refresh_connections(app);
     history::refresh_frames(app);
-    intercept::refresh(app);
-    rules::load(app);
+    if let Some(conn_id) = app.websockets.history.selected_connection {
+        history::refresh_security(app, conn_id);
+    }
     repeater::refresh_frames(app);
+    sse::load(app);
 }
 
+pub fn opened(app: &mut App, act: &mut Act) {
+    refresh(app);
+    history::load_wrap(app);
+    act.focus("websockets-search");
+}
+
+/// The proxy started or stopped: Intercept's held frames follow it.
 pub fn refresh_proxy(app: &mut App) {
-    intercept::refresh(app);
+    crate::panes::intercept::refresh_frames(app);
 }
 
 pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
-    match ev.kind {
-        EventKind::WebSocketFrameCaptured => {
-            history::refresh_connections(app);
-            history::refresh_frames(app);
-            if let Some(conn_id) = app.websockets.history.selected_connection {
-                history::refresh_security(app, conn_id);
-            }
-            intercept::refresh(app);
-            repeater::refresh_frames(app);
+    if ev.kind == EventKind::WebSocketFrameCaptured {
+        history::refresh_connections(app);
+        history::refresh_frames(app);
+        if let Some(conn_id) = app.websockets.history.selected_connection {
+            history::refresh_security(app, conn_id);
         }
-        EventKind::TrafficInterceptPaused | EventKind::TrafficInterceptResolved => {
-            intercept::refresh(app);
-        }
-        _ => {}
+        repeater::refresh_frames(app);
     }
 }
 
-fn set_tab(app: &mut App, tab: Tab) {
-    app.websockets.tab = tab;
-    match tab {
-        Tab::History => {
-            history::refresh_connections(app);
-            history::refresh_frames(app);
-        }
-        Tab::Intercept => intercept::refresh(app),
-        Tab::Rules => rules::load(app),
-        Tab::Repeater => repeater::refresh_frames(app),
+/// The island header's actions (`panes::header_actions`): this pane has none.
+pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
+    Vec::new()
+}
+
+fn filter_panel(app: &App, cx: &Cx) -> El<App> {
+    let f = app.websockets.filter;
+    ui::popover_panel(
+        "websockets-filter-panel",
+        "websockets-filter",
+        "Filter frames",
+    )
+    .child(
+        ui::option_list("websockets-filter-show", "Show")
+            .option(
+                "websockets-filter-scope",
+                "In scope only",
+                "Connections whose URL is in scope",
+                f.in_scope_only,
+            )
+            .option(
+                "websockets-filter-notes",
+                "With notes",
+                "Frames you wrote a note on",
+                f.with_notes,
+            )
+            .option(
+                "websockets-filter-highlighted",
+                "Highlighted",
+                "Frames with a highlight colour",
+                f.highlighted,
+            )
+            .on_toggle(|s: &mut App, _, i, on| {
+                let f = &mut s.websockets.filter;
+                match i {
+                    0 => f.in_scope_only = on,
+                    1 => f.with_notes = on,
+                    _ => f.highlighted = on,
+                }
+            })
+            .build(cx),
+    )
+    .child(
+        ui::option_list("websockets-filter-search", "Search")
+            .option(
+                "websockets-filter-regex",
+                "Regex",
+                "The search is a regular expression",
+                f.regex,
+            )
+            .option(
+                "websockets-filter-case",
+                "Case-sensitive",
+                "Upper and lower case differ",
+                f.case_sensitive,
+            )
+            .on_toggle(|s: &mut App, _, i, on| {
+                let f = &mut s.websockets.filter;
+                if i == 0 {
+                    f.regex = on;
+                } else {
+                    f.case_sensitive = on;
+                }
+            })
+            .build(cx),
+    )
+    .child(
+        ui::option_list("websockets-filter-dir", "Direction")
+            .option(
+                "websockets-filter-c2s",
+                "Client to server",
+                "Frames the client sent",
+                f.to_server,
+            )
+            .option(
+                "websockets-filter-s2c",
+                "Server to client",
+                "Frames the server sent",
+                f.to_client,
+            )
+            .on_toggle(|s: &mut App, _, i, on| {
+                let f = &mut s.websockets.filter;
+                if i == 0 {
+                    f.to_server = on;
+                } else {
+                    f.to_client = on;
+                }
+            })
+            .build(cx),
+    )
+    .child(
+        ui::option_list("websockets-filter-type", "Type")
+            .option("websockets-filter-text", "Text", "UTF-8 messages", f.text)
+            .option(
+                "websockets-filter-binary",
+                "Binary",
+                "Byte messages",
+                f.binary,
+            )
+            .option(
+                "websockets-filter-control",
+                "Control",
+                "Ping, pong and close frames",
+                f.control,
+            )
+            .option(
+                "websockets-filter-continuation",
+                "Continuation",
+                "Later fragments of a message",
+                f.continuation,
+            )
+            .on_toggle(|s: &mut App, _, i, on| {
+                let f = &mut s.websockets.filter;
+                match i {
+                    0 => f.text = on,
+                    1 => f.binary = on,
+                    2 => f.control = on,
+                    _ => f.continuation = on,
+                }
+            })
+            .build(cx),
+    )
+    .on_reset(f != Filter::default(), |s: &mut App, _| {
+        s.websockets.filter = Filter::default();
+    })
+    .on_close(|s: &mut App, _| s.websockets.filter_open = false)
+    .build(cx)
+}
+
+fn columns_panel(app: &App, cx: &Cx) -> El<App> {
+    let c = app.websockets.columns;
+    ui::popover_panel(
+        "websockets-columns-panel",
+        "websockets-columns",
+        "Table settings",
+    )
+    .child(ui::table_settings(
+        cx,
+        "websockets-columns-list",
+        &c.list()
+            .map(|(id, title, shown)| Column { id, title, shown }),
+        |s: &mut App, _, i| s.websockets.columns.toggle(i),
+    ))
+    .on_reset(c != Columns::default(), |s: &mut App, _| {
+        s.websockets.columns = Columns::default();
+    })
+    .on_close(|s: &mut App, _| s.websockets.columns_open = false)
+    .build(cx)
+}
+
+fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.websockets;
+    let ws = s.mode == Mode::WebSocket;
+    let modes_w = segmented_w(t, &MODES);
+    let search_w =
+        (width - 2.0 * tk.inset - modes_w - 3.0 * tk.control_h - 4.0 * tk.gap).clamp(160.0, 320.0);
+    let search = ui::field(cx, "websockets-search", "Search payloads", &s.search)
+        .placeholder(if ws {
+            "Search frame payloads"
+        } else {
+            "Search events"
+        })
+        .on_change(|s: &mut App, _, v: String| s.websockets.search = v)
+        .build(cx)
+        .w(search_w);
+    let mode = ui::segmented("websockets-mode", "Stream kind", MODES)
+        .selected(Some(s.mode as usize))
+        .on_select(|s: &mut App, _, i| {
+            s.websockets.mode = if i == 1 { Mode::Sse } else { Mode::WebSocket };
+        })
+        .build(cx);
+    let mut bar = ui::toolbar("websockets-toolbar", width)
+        .start(Item::new(search, search_w))
+        .end(Item::new(mode, modes_w));
+    if ws {
+        bar = bar
+            .filter(
+                cx,
+                "websockets-filter",
+                s.filter.active(),
+                |s: &mut App, open| s.websockets.filter_open = open,
+                s.filter_open.then(|| filter_panel(app, cx)),
+            )
+            .table_settings(
+                cx,
+                "websockets-columns",
+                |s: &mut App, open| s.websockets.columns_open = open,
+                s.columns_open.then(|| columns_panel(app, cx)),
+            );
     }
+    let conn = s.history.selected_connection;
+    bar.more(
+        MenuOption::new("Refresh")
+            .icon(Builtin::Refresh)
+            .on_press(|s: &mut App, _| refresh(s)),
+    )
+    .more(
+        MenuOption::new("Security findings")
+            .disabled(conn.is_none() || !ws)
+            .on_press(|s: &mut App, _| history::show_security(s)),
+    )
+    .more(
+        MenuOption::new("Resend from this connection")
+            .disabled(conn.is_none() || !ws)
+            .on_press(move |s: &mut App, _| {
+                if let Some(id) = conn {
+                    repeater::seed_from_connection(s, id, None);
+                }
+            }),
+    )
+    .build(app, cx)
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::WebSockets);
     let size = Size::of(width);
-
-    let tab_idx = Tab::ALL
-        .iter()
-        .position(|&x| x == app.websockets.tab)
-        .unwrap_or(0);
-    let labels = Tab::ALL.map(|tab| match tab {
-        Tab::Intercept if !app.websockets.intercept.held.is_empty() => {
-            format!("{} ({})", tab.label(), app.websockets.intercept.held.len())
-        }
-        _ => tab.label().to_string(),
-    });
-    let full_tabs_w: f32 = labels
-        .iter()
-        .map(|l| text_w(tk.text.label.size, l) + 2.0 * space::MD + space::XXS)
-        .sum::<f32>()
-        + space::SM;
-    let tabs_size = if full_tabs_w > (width - 2.0 * tk.inset).max(0.0) {
-        Size::Compact
-    } else {
-        size
-    };
-    let tabs_w = if tabs_size == Size::Compact {
-        160.0
-    } else {
-        full_tabs_w
-    };
-    let tabs = ui::segmented("websockets-tabs", "WebSockets view", labels)
-        .selected(Some(tab_idx))
-        .on_select(|s: &mut App, _, i| {
-            s.websockets.tabs_open = false;
-            if let Some(&tab) = Tab::ALL.get(i) {
-                set_tab(s, tab);
+    let s = &app.websockets;
+    let body = match s.mode {
+        Mode::Sse => sse::view(app, cx, size),
+        Mode::WebSocket => {
+            let height = app.below_toolbar(cx, Pane::WebSockets);
+            // The tables take the whole body until a frame (or Resend, or Security) is chosen.
+            if s.history.open {
+                let split = ui::split(
+                    "websockets-split",
+                    "Resize frames and detail",
+                    &s.split,
+                    (width, height),
+                )
+                .over(SPLIT);
+                let top = split.layout().first;
+                split.build(
+                    cx,
+                    ui::part("websockets-tables")
+                        .body([history::tables(app, cx, size, top)])
+                        .build(cx.theme()),
+                    history::detail(app, cx, size, width),
+                    |s| &mut s.websockets.split,
+                )
+            } else {
+                history::tables(app, cx, size, (width, height))
             }
-        })
-        .fold(tabs_size, app.websockets.tabs_open, |s: &mut App, open| {
-            s.websockets.tabs_open = open;
-        })
-        .build(cx);
-
-    let header = ui::toolbar("websockets-toolbar", width)
-        .start(Item::new(tabs, tabs_w))
-        .build(app, cx);
-
-    let body = match app.websockets.tab {
-        Tab::History => history::view(app, cx, size, width),
-        Tab::Intercept => intercept::view(app, cx, size, width),
-        Tab::Rules => rules::view(app, cx, size, width),
-        Tab::Repeater => repeater::view(app, cx, size, width),
+        }
     };
-
     col()
         .key("websockets-pane")
         .w_full()
         .h_full()
-        .child(header)
-        .child(ui::divider(t))
+        .child(toolbar(app, cx, width))
         .child(
             col()
-                .key(format!("websockets-body-{}", app.websockets.tab.id()))
+                .key(match s.mode {
+                    Mode::WebSocket => "websockets-body-history",
+                    Mode::Sse => "websockets-body-sse",
+                })
+                .role(Role::Region)
                 .w_full()
                 .grow(1.0)
                 .h(0.0)
                 .child(body),
         )
+        .children(history::overlays(app, cx))
 }
 
-// ---- Shared formatting & grid helpers ----------------------------------------------------
-
-pub(super) fn control_w(t: &Theme, label: &str, icon: bool) -> f32 {
-    let tk = Tokens::of(t);
-    let glyph = if icon { tk.icon + space::SM } else { 0.0 };
-    text_w(tk.text.body.size, label) + 2.0 * space::MD + glyph
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum W {
-    Px(f32),
-    Share(f32),
-}
-
-pub(super) fn fit(ink: &grid::Ink, column: usize, widest: &str) -> W {
-    let before = if column == 0 { ink.inset } else { ink.pad };
-    W::Px(ui::data_w(ink.size, widest) + before + ink.pad + space::XS)
-}
-
-fn sized(el: El<App>, w: W) -> El<App> {
-    match w {
-        W::Px(px) => el.w(px).shrink(0.0),
-        W::Share(share) => el.w(0.0).grow(share).min_w(0.0),
-    }
-}
-
-fn px(w: W) -> f32 {
-    match w {
-        W::Px(px) => px,
-        W::Share(_) => 0.0,
-    }
-}
-
-pub(super) fn table_head(key: &str, cx: &Cx, ink: &grid::Ink, cols: &[(&str, W)]) -> El<App> {
-    col()
-        .key(key.to_string())
-        .w_full()
-        .shrink(0.0)
-        .child(
-            row().w_full().h(ink.row_h).align(Align::Center).children(
-                cols.iter().enumerate().map(|(i, (label, w))| {
-                    sized(grid::header_cell(ink, i, px(*w), label, false), *w)
-                }),
-            ),
-        )
-        .child(ui::divider(cx.theme()))
-}
-
-pub(super) fn cell(ink: &grid::Ink, column: usize, w: W, inner: El<App>) -> El<App> {
-    sized(grid::cell(ink, column, px(w), Some(inner)), w)
-}
-
-pub(super) fn table_row(
-    key: impl Into<String>,
-    ink: &grid::Ink,
-    selected: bool,
-    cells: impl IntoIterator<Item = El<App>>,
-) -> El<App> {
-    grid::row_of(ink, selected, None, 0.0, cells).key(key.into())
-}
-
-pub(super) fn words(ink: &grid::Ink, s: impl Into<String>, color: weft::Color) -> El<App> {
-    let s = s.into();
-    grid::data(ink, s.clone(), color)
-        .family(Family::Text)
-        .tooltip(s)
-}
-
-pub(super) fn data(ink: &grid::Ink, s: impl Into<String>, color: weft::Color) -> El<App> {
-    let s = s.into();
-    grid::data(ink, s.clone(), color).tooltip(s)
-}
+// ---- Shared formatting helpers -----------------------------------------------------------
 
 pub(super) fn direction_arrow(dir: &str) -> &'static str {
     if dir == "server_to_client" {
@@ -282,7 +569,7 @@ pub(super) fn format_frame_preview(raw: &str, max_chars: usize) -> String {
         if ch == '\n' || ch == '\r' || ch == '\t' {
             out.push(' ');
         } else if ch.is_control() {
-            out.push('·');
+            out.push('.');
         } else {
             out.push(ch);
         }
@@ -306,21 +593,13 @@ pub(super) fn format_bytes(len: Option<i64>) -> String {
     }
 }
 
+/// The UTC time of day to the millisecond.
 pub(super) fn format_clock(ms: i64) -> String {
-    let total_secs = ms.div_euclid(1000).rem_euclid(86_400);
-    let rem_ms = ms.rem_euclid(1000);
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        total_secs / 3600,
-        (total_secs / 60) % 60,
-        total_secs % 60,
-        rem_ms
-    )
+    format!("{}.{:03}", ui::clock(ms), ms.rem_euclid(1000))
 }
 
 /// Classic 16-byte-per-row hex dump: offset, two 8-byte hex groups, printable ASCII.
-pub(super) fn format_hex_dump(hex: &str) -> String {
-    let bytes = decode_hex(hex).unwrap_or_default();
+pub(super) fn format_hex_dump(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "(empty)".to_string();
     }
@@ -348,7 +627,7 @@ pub(super) fn format_hex_dump(hex: &str) -> String {
     rows.join("\n")
 }
 
-pub(super) fn spaced_hex(hex: &str) -> String {
+pub(crate) fn spaced_hex(hex: &str) -> String {
     let digits: Vec<u8> = hex.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
     let mut out = String::new();
     for (i, pair) in digits.chunks(2).enumerate() {
@@ -362,7 +641,7 @@ pub(super) fn spaced_hex(hex: &str) -> String {
     out
 }
 
-pub(super) fn text_to_hex(text: &str) -> String {
+pub(crate) fn text_to_hex(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     for b in text.as_bytes() {
         let _ = write!(out, "{b:02x}");
@@ -370,7 +649,7 @@ pub(super) fn text_to_hex(text: &str) -> String {
     out
 }
 
-pub(super) fn hex_error(input: &str) -> Option<String> {
+pub(crate) fn hex_error(input: &str) -> Option<String> {
     let digits: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if digits.iter().any(|b| !b.is_ascii_hexdigit()) {
         return Some("Hex may only contain 0-9 and a-f.".to_string());
@@ -381,7 +660,7 @@ pub(super) fn hex_error(input: &str) -> Option<String> {
     None
 }
 
-pub(super) fn decode_hex(input: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_hex(input: &str) -> Result<Vec<u8>, String> {
     if let Some(err) = hex_error(input) {
         return Err(err);
     }
@@ -399,7 +678,7 @@ pub(super) fn decode_hex(input: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-pub(super) fn hex_to_text(input: &str) -> Option<String> {
+pub(crate) fn hex_to_text(input: &str) -> Option<String> {
     let bytes = decode_hex(input).ok()?;
     String::from_utf8(bytes).ok()
 }
@@ -453,6 +732,7 @@ mod tests {
                 pattern: "guest".to_string(),
                 replacement: "admin".to_string(),
                 comment: "role swap".to_string(),
+                in_scope_only: false,
             },
             WsRewriteRule {
                 id: "r2".to_string(),
@@ -462,6 +742,7 @@ mod tests {
                 pattern: r"token=([a-z0-9]+)".to_string(),
                 replacement: "token=redacted".to_string(),
                 comment: String::new(),
+                in_scope_only: true,
             },
         ];
         save_ws_rewrite_rules(&store, &valid).unwrap();
@@ -475,6 +756,7 @@ mod tests {
             pattern: String::new(),
             replacement: "x".to_string(),
             comment: String::new(),
+            in_scope_only: false,
         }];
         assert!(save_ws_rewrite_rules(&store, &empty_pat).is_err());
 
@@ -486,8 +768,28 @@ mod tests {
             pattern: "[unclosed".to_string(),
             replacement: String::new(),
             comment: String::new(),
+            in_scope_only: false,
         }];
         assert!(save_ws_rewrite_rules(&store, &bad_regex).is_err());
+    }
+
+    #[test]
+    fn frame_search_honours_regex_and_case() {
+        let words = search_matcher("Token", false, false).unwrap();
+        assert!(words("a token=1") && !words("nothing"));
+        let cased = search_matcher("Token", false, true).unwrap();
+        assert!(!cased("a token=1") && cased("Token"));
+        let re = search_matcher(r"id=\d+", true, false).unwrap();
+        assert!(re("ID=42") && !re("id=x"));
+        assert!(search_matcher("(", true, false).is_err());
+        assert!(search_matcher("  ", true, false).unwrap()("anything"));
+        let f = Filter {
+            regex: true,
+            with_notes: true,
+            to_client: false,
+            ..Filter::default()
+        };
+        assert_eq!(f.active(), 3);
     }
 
     #[test]
@@ -495,7 +797,7 @@ mod tests {
         assert_eq!(format_frame_preview("", 40), "(empty)");
         assert_eq!(
             format_frame_preview("line1\nline2\t\x07end", 40),
-            "line1 line2 ·end"
+            "line1 line2 .end"
         );
         assert_eq!(format_frame_preview("abcdefghij", 5), "abcde…");
 
@@ -506,10 +808,42 @@ mod tests {
         assert!(hex_error("zz").is_some());
         assert!(hex_error("abc").is_some());
 
-        let dump = format_hex_dump("48692100");
+        let dump = format_hex_dump(b"Hi!\0");
         assert!(dump.contains("00000000"));
         assert!(dump.contains("48 69 21 00"));
         assert!(dump.contains("|Hi!.|"));
+    }
+
+    #[test]
+    fn a_recorded_frame_replays_with_its_opcode_and_bytes() {
+        use super::host::WsPayload;
+        use super::repeater::composer_seed;
+        use penta_proxy::WsOpcode;
+
+        // A binary frame is replayed as the same bytes, binary: not as the composer's last text.
+        let png = WsPayload::from_bytes(&[0x89, b'P', b'N', b'G', 0xff]);
+        assert_eq!(
+            composer_seed("binary", &png),
+            (
+                WsOpcode::Binary,
+                PayloadViewMode::Hex,
+                "89 50 4e 47 ff".to_string()
+            )
+        );
+        let ping = WsPayload::from_bytes(b"hb");
+        assert_eq!(
+            composer_seed("ping", &ping),
+            (WsOpcode::Ping, PayloadViewMode::Text, "hb".to_string())
+        );
+        let text = WsPayload::from_bytes(b"{\"op\":1}");
+        assert_eq!(
+            composer_seed("text", &text),
+            (
+                WsOpcode::Text,
+                PayloadViewMode::Text,
+                "{\"op\":1}".to_string()
+            )
+        );
     }
 
     #[test]

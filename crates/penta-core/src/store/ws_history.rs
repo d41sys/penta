@@ -1,9 +1,11 @@
 //! WebSocket history: connections, their frames, and the ordered frame rewrite rules.
 
+use std::collections::HashMap;
+
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::{StoreError, TrafficTool, WorkspaceStore, clamp_query_limit};
+use super::{DeletedTraffic, StoreError, TrafficTool, WorkspaceStore, clamp_query_limit};
 
 pub(super) const MIGRATION_0013_NAME: &str = "0013_websocket_connections";
 pub(super) const MIGRATION_0013_SQL: &str = r#"
@@ -43,6 +45,30 @@ CREATE TABLE ws_rewrite_rules (
     rule_json TEXT NOT NULL
 );
 "#;
+
+/// A note and a highlight colour per WebSocket message, removed with the message.
+pub(super) const MIGRATION_0022_NAME: &str = "0022_ws_frame_annotations";
+pub(super) const MIGRATION_0022_SQL: &str = r#"
+CREATE TABLE ws_frame_annotations (
+    frame_id INTEGER PRIMARY KEY,
+    note TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TRIGGER trg_websocket_frames_after_delete_cleanup
+AFTER DELETE ON websocket_frames
+BEGIN
+    DELETE FROM ws_frame_annotations WHERE frame_id = OLD.id;
+END;
+"#;
+
+/// The note and highlight colour of one WebSocket message.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsFrameAnnotation {
+    pub note: String,
+    /// A highlight colour name (`red`, `blue`…), `""` for none.
+    pub color: String,
+}
 
 const FRAME_COLUMNS: &str = "id, traffic_id, timestamp_ms, direction, opcode, payload_preview, \
      payload_blob_hash, connection_id, payload_len, edited";
@@ -253,6 +279,154 @@ impl WorkspaceStore {
         .map_err(StoreError::from)
     }
 
+    /// Frames stored without a connection (captured before connections were recorded), in
+    /// capture order.
+    pub fn list_ws_unowned_frames(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<WebSocketFrameRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {FRAME_COLUMNS} FROM websocket_frames
+             WHERE connection_id IS NULL ORDER BY id ASC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![clamp_query_limit(limit)], map_ws_row)?;
+        rows.collect::<Result<_, _>>().map_err(StoreError::from)
+    }
+
+    /// How many frames are stored without a connection.
+    pub fn count_ws_unowned_frames(&self) -> Result<u64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM websocket_frames WHERE connection_id IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// Notes and highlights of the frames of `connection_id` (`None`: frames without one).
+    pub fn ws_frame_annotations(
+        &self,
+        connection_id: Option<i64>,
+    ) -> Result<HashMap<i64, WsFrameAnnotation>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT a.frame_id, a.note, a.color FROM ws_frame_annotations a
+             JOIN websocket_frames f ON f.id = a.frame_id
+             WHERE f.connection_id IS ?1",
+        )?;
+        let rows = stmt.query_map(params![connection_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                WsFrameAnnotation {
+                    note: row.get(1)?,
+                    color: row.get(2)?,
+                },
+            ))
+        })?;
+        rows.collect::<Result<_, _>>().map_err(StoreError::from)
+    }
+
+    /// Set the note and/or colour (`None` keeps it) of frames `ids`; an annotation left empty
+    /// is removed. All or nothing: an unknown frame fails the call.
+    pub fn patch_ws_frame_annotations(
+        &self,
+        ids: &[i64],
+        note: Option<&str>,
+        color: Option<&str>,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction()?;
+        for &id in ids {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM websocket_frames WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StoreError::InvalidInput(format!(
+                    "WebSocket message #{id} does not exist"
+                )));
+            }
+            let (old_note, old_color) = tx
+                .query_row(
+                    "SELECT note, color FROM ws_frame_annotations WHERE frame_id = ?1",
+                    params![id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?
+                .unwrap_or_default();
+            let note = note.map_or(old_note, |n| n.trim().to_string());
+            let color = color.map_or(old_color, str::to_string);
+            if note.is_empty() && color.is_empty() {
+                tx.execute(
+                    "DELETE FROM ws_frame_annotations WHERE frame_id = ?1",
+                    params![id],
+                )?;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO ws_frame_annotations (frame_id, note, color, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(frame_id) DO UPDATE SET
+                   note = excluded.note, color = excluded.color,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![id, note, color, updated_at_ms],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete frames `ids` with their annotations, then remove from `blobs` the payloads
+    /// nothing stored references any more, as [`WorkspaceStore::delete_traffic`] does.
+    pub fn delete_ws_frames(
+        &self,
+        ids: &[i64],
+        blobs: &crate::blobs::BlobStore,
+    ) -> Result<DeletedTraffic, StoreError> {
+        let deleted = {
+            let mut conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = conn.transaction()?;
+            let mut deleted = 0;
+            for &id in ids {
+                tx.execute(
+                    "INSERT INTO blob_removal_retries (hash, due_ms)
+                     SELECT payload_blob_hash, 0 FROM websocket_frames
+                     WHERE id = ?1 AND payload_blob_hash IS NOT NULL
+                     ON CONFLICT(hash) DO UPDATE SET due_ms = 0",
+                    params![id],
+                )?;
+                deleted += tx.execute("DELETE FROM websocket_frames WHERE id = ?1", params![id])?;
+            }
+            tx.commit()?;
+            deleted
+        };
+        Ok(DeletedTraffic {
+            deleted,
+            ..self.finish_blob_removals(blobs)?
+        })
+    }
+
     /// Ordered WebSocket rewrite rules as stored JSON documents.
     pub fn list_ws_rewrite_rules(&self) -> Result<Vec<String>, StoreError> {
         let conn = self
@@ -367,6 +541,118 @@ mod tests {
             store
                 .list_ws_connection_frames(a, Some(last_a), 10)?
                 .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn frame_notes_highlights_unowned_frames_and_delete() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let store = WorkspaceStore::open_in_memory()?;
+        let dir = std::env::temp_dir().join(format!("penta-ws-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blobs = crate::blobs::BlobStore::open(&dir)?;
+        let (blob_a, blob_b) = (
+            blobs.put(b"a", &crate::blobs::pin())?,
+            blobs.put(b"b", &crate::blobs::pin())?,
+        );
+        for hash in [&blob_a, &blob_b] {
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(&hash[..2]).join(hash))?
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        }
+        let c = store.open_ws_connection(&NewWsConnection {
+            traffic_id: None,
+            url: "ws://a/".to_string(),
+            tool: TrafficTool::Proxy,
+            source_connection_id: None,
+            opened_ms: 1,
+            request_headers_json: "[]".to_string(),
+        })?;
+        let owned = store.record_ws_frame(&WebSocketFrameRecord {
+            payload_blob_hash: Some(blob_a.clone()),
+            ..frame(c, "client_to_server", 2)
+        })?;
+        let loose = store.record_ws_frame(&WebSocketFrameRecord {
+            connection_id: None,
+            payload_blob_hash: Some(blob_b.clone()),
+            ..frame(c, "server_to_client", 3)
+        })?;
+
+        store.patch_ws_frame_annotations(&[owned], Some("  token here "), Some("red"), 9)?;
+        store.patch_ws_frame_annotations(&[loose], None, Some("blue"), 9)?;
+        let notes = store.ws_frame_annotations(Some(c))?;
+        assert_eq!(
+            notes.get(&owned),
+            Some(&WsFrameAnnotation {
+                note: "token here".to_string(),
+                color: "red".to_string()
+            })
+        );
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            store
+                .ws_frame_annotations(None)?
+                .get(&loose)
+                .map(|a| a.color.as_str()),
+            Some("blue")
+        );
+        // Clearing both fields removes the annotation; an unknown frame fails the call.
+        store.patch_ws_frame_annotations(&[loose], Some(""), Some(""), 10)?;
+        assert!(store.ws_frame_annotations(None)?.is_empty());
+        assert!(
+            store
+                .patch_ws_frame_annotations(&[loose, 999], Some("x"), None, 10)
+                .is_err()
+        );
+        assert!(store.ws_frame_annotations(None)?.is_empty());
+
+        assert_eq!(store.count_ws_unowned_frames()?, 1);
+        let unowned = store.list_ws_unowned_frames(10)?;
+        assert_eq!(
+            unowned.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![loose]
+        );
+
+        let gone = store.delete_ws_frames(&[owned, loose], &blobs)?;
+        assert_eq!(gone.deleted, 2);
+        let mut both = vec![blob_a.clone(), blob_b.clone()];
+        both.sort();
+        assert_eq!(gone.orphaned, both);
+        assert!(gone.blob_failures.is_empty());
+        assert!(blobs.get(&blob_a).is_err() && blobs.get(&blob_b).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(store.ws_frame_annotations(Some(c))?.is_empty());
+        assert_eq!(store.count_ws_unowned_frames()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_0022_annotates_frames_recorded_before_it() -> Result<(), StoreError> {
+        let mut conn = rusqlite::Connection::open_in_memory()?;
+        conn.execute_batch(super::super::MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in super::super::MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name != MIGRATION_0022_NAME)
+        {
+            super::super::apply_migration(&mut conn, name, sql)?;
+        }
+        conn.execute(
+            "INSERT INTO websocket_frames (timestamp_ms, direction, opcode, payload_preview)
+             VALUES (5, 'client_to_server', 'text', 'old')",
+            [],
+        )?;
+        let old = conn.last_insert_rowid();
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        assert!(store.ws_frame_annotations(None)?.is_empty());
+        store.patch_ws_frame_annotations(&[old], Some("before 0022"), None, 1)?;
+        assert_eq!(
+            store
+                .ws_frame_annotations(None)?
+                .get(&old)
+                .map(|a| a.note.as_str()),
+            Some("before 0022")
         );
         Ok(())
     }

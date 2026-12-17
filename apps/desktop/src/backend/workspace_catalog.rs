@@ -28,8 +28,19 @@ pub struct WorkspaceCatalog {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RecentWorkspace {
     pub path: PathBuf,
+    /// The workspace's own name (its manifest's).
     pub name: String,
+    /// A name the person gave it here; shown instead of [`RecentWorkspace::name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
     pub opened_at_ms: i64,
+}
+
+impl RecentWorkspace {
+    /// The name to show: the person's, else the workspace's own.
+    pub fn title(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// Location of Penta's shared desktop catalog (`~/.penta/desktop.json`).
@@ -96,16 +107,45 @@ impl WorkspaceCatalog {
     /// Mark `folder` (`name`) as the current workspace and move it to the front of [`Self::recent`].
     pub fn select(&mut self, folder: &Path, name: &str, opened_at_ms: i64) {
         self.current = folder.to_path_buf();
+        let alias = self
+            .recent
+            .iter()
+            .find(|e| e.path == folder)
+            .and_then(|e| e.alias.clone());
         self.forget(folder);
         self.recent.insert(
             0,
             RecentWorkspace {
                 path: folder.to_path_buf(),
                 name: name.to_owned(),
+                alias,
                 opened_at_ms,
             },
         );
         self.recent.truncate(MAX_RECENT);
+    }
+
+    /// Put `folder` (`name`) in the list, after the others, when it is not in it: a workspace
+    /// that was open before it was ever listed.
+    pub fn keep(&mut self, folder: &Path, name: &str, opened_at_ms: i64) {
+        if self.recent.iter().any(|e| e.path == folder) {
+            return;
+        }
+        self.recent.push(RecentWorkspace {
+            path: folder.to_path_buf(),
+            name: name.to_owned(),
+            alias: None,
+            opened_at_ms,
+        });
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    /// Give the workspace at `path` the name `alias`; an empty one takes it back.
+    pub fn rename(&mut self, path: &Path, alias: &str) {
+        let alias = alias.trim();
+        if let Some(e) = self.recent.iter_mut().find(|e| e.path == path) {
+            e.alias = (!alias.is_empty() && alias != e.name).then(|| alias.to_owned());
+        }
     }
 
     /// Consume the one-shot skip-chooser flag.
@@ -140,18 +180,46 @@ pub fn require_empty_dir(path: &Path) -> Result<(), String> {
     }
 }
 
+/// The field of the new-workspace form an error is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateField {
+    Path,
+    Name,
+}
+
+/// Why a workspace was not created, and which field to fix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateError {
+    pub field: CreateField,
+    pub message: String,
+}
+
+impl CreateError {
+    fn path(message: impl Into<String>) -> CreateError {
+        CreateError {
+            field: CreateField::Path,
+            message: message.into(),
+        }
+    }
+}
+
 /// Create and initialize a named Penta workspace at `path`, returning its canonical path.
-pub fn create_workspace_dir(path: &Path, name: &str) -> Result<PathBuf, String> {
+pub fn create_workspace_dir(path: &Path, name: &str) -> Result<PathBuf, CreateError> {
     if !path.is_absolute() {
-        return Err("Enter an absolute workspace directory path.".to_owned());
+        return Err(CreateError::path("Enter an absolute folder path."));
     }
     let name = name.trim();
     if name.is_empty() || name.chars().any(char::is_control) {
-        return Err("Enter a workspace name without control characters.".to_owned());
+        return Err(CreateError {
+            field: CreateField::Name,
+            message: "Enter a name without control characters.".to_owned(),
+        });
     }
-    require_empty_dir(path)?;
-    init_workspace(path, name, &[]).map_err(|err| format!("Cannot create workspace: {err}"))?;
-    path.canonicalize().map_err(|err| err.to_string())
+    require_empty_dir(path).map_err(CreateError::path)?;
+    init_workspace(path, name, &[])
+        .map_err(|err| CreateError::path(format!("Cannot create workspace: {err}")))?;
+    path.canonicalize()
+        .map_err(|err| CreateError::path(err.to_string()))
 }
 
 #[cfg(test)]
@@ -185,9 +253,34 @@ mod tests {
             &[RecentWorkspace {
                 path: dir,
                 name: "Client Review".into(),
+                alias: None,
                 opened_at_ms: 123,
             }]
         );
+    }
+
+    #[test]
+    fn a_renamed_workspace_keeps_its_name_when_opened_again_and_can_take_its_own_back() {
+        let a = Path::new("/w/a");
+        let b = Path::new("/w/b");
+        let mut catalog = WorkspaceCatalog::default();
+        catalog.select(a, "Alpha", 1);
+        catalog.keep(b, "Beta", 2);
+        catalog.keep(a, "Alpha again", 3);
+        assert_eq!(
+            catalog.list_recent().len(),
+            2,
+            "kept once, after the others"
+        );
+        assert_eq!(catalog.list_recent()[1].title(), "Beta");
+
+        catalog.rename(a, "  Client  ");
+        assert_eq!(catalog.list_recent()[0].title(), "Client");
+        catalog.select(b, "Beta", 4);
+        catalog.select(a, "Alpha", 5);
+        assert_eq!(catalog.list_recent()[0].title(), "Client");
+        catalog.rename(a, "");
+        assert_eq!(catalog.list_recent()[0].title(), "Alpha");
     }
 
     #[test]
@@ -276,9 +369,22 @@ mod tests {
     #[test]
     fn create_workspace_dir_validates_and_initializes_manifest() {
         let temp = tempfile::tempdir().unwrap();
-        assert!(create_workspace_dir(Path::new("relative/dir"), "Name").is_err());
-        assert!(create_workspace_dir(&temp.path().join("empty-name"), "   ").is_err());
-        assert!(create_workspace_dir(&temp.path().join("ctrl-name"), "Bad\nName").is_err());
+        let field = |r: Result<PathBuf, CreateError>| r.unwrap_err().field;
+        assert_eq!(
+            field(create_workspace_dir(Path::new("relative/dir"), "Name")),
+            CreateField::Path
+        );
+        assert_eq!(
+            field(create_workspace_dir(&temp.path().join("empty-name"), "   ")),
+            CreateField::Name
+        );
+        assert_eq!(
+            field(create_workspace_dir(
+                &temp.path().join("ctrl-name"),
+                "Bad\nName"
+            )),
+            CreateField::Name
+        );
 
         let non_empty = temp.path().join("non-empty");
         fs::create_dir(&non_empty).unwrap();

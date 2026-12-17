@@ -1,41 +1,35 @@
-//! Settings page 08: Agent & AI (LLM providers, circuit breakers, ACP agents, outbound alerts).
+//! The Agents section's model rows: LLM providers, their circuit breakers, and ACP agents.
 
 use std::collections::BTreeMap;
 
 use penta_agent::BreakerStatus;
-use penta_core::{AlertChannelConfig, AlertChannelKind, AlertDeliveryRecord};
-use weft::kit::{Switch, Tone};
-use weft::{Align, Builtin, Cx, El, col, el, row};
+use weft::kit::Tone;
+use weft::{Align, Builtin, Cx, col, el, row};
 
 use crate::App;
 use crate::host::now_ms;
+use crate::panes::agent::limits::RunLimits;
 use crate::panes::agent::settings::{
     AcpAgentConfig, AgentSettings, AgentSettingsView, LlmKind, LlmProvider, get_settings_view,
     save_settings,
 };
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use crate::ui::{self, Kind, Tokens, space, text};
 
-use super::prefs::{
-    ALERT_KIND_CHOICES, ALERT_SEVERITY_CHOICES, alert_kind_label, load_alert_channels,
-    save_alert_channels,
-};
-use super::{controls, list, setting, stacked};
+use super::page::{Row, controls};
 
 #[derive(Debug, Default)]
 pub(super) struct AgentPageState {
     pub loaded: bool,
     pub view: Option<AgentSettingsView>,
     pub breakers: Vec<BreakerStatus>,
-    pub alert_channels: Vec<AlertChannelConfig>,
-    pub alert_deliveries: Vec<AlertDeliveryRecord>,
     pub saving: bool,
+    /// The run limits, once read.
+    pub limits: Option<RunLimits>,
 
     // Select dropdown open flags
     pub default_provider_open: bool,
     pub default_acp_open: bool,
     pub provider_kind_open: bool,
-    pub alert_kind_open: bool,
-    pub alert_sev_open: bool,
 
     // Provider editor (inline)
     pub editing_provider: bool,
@@ -52,13 +46,6 @@ pub(super) struct AgentPageState {
     pub acp_name: String,
     pub acp_command: String,
     pub acp_model: String,
-
-    // Outbound alert channel quick-add
-    pub alert_form_open: bool,
-    pub alert_name: String,
-    pub alert_kind_idx: usize,
-    pub alert_url: String,
-    pub alert_sev_idx: usize,
 }
 
 impl AgentPageState {
@@ -139,23 +126,18 @@ pub(super) fn load_agent_page(app: &mut App) {
                     .map(|p| p.id.clone())
                     .collect();
                 let breakers = host.llm_breakers.snapshot(&ids, now_ms());
-                let channels = load_alert_channels(&host.store)?;
-                let deliveries = host
-                    .store
-                    .list_alert_deliveries(50)
-                    .map_err(|e| e.to_string())?;
-                Ok::<_, String>((view, breakers, channels, deliveries))
+                let limits = RunLimits::load(&host.store).unwrap_or_default();
+                Ok::<_, String>((view, breakers, limits))
             })
             .await
             .map_err(|e| e.to_string())?
         },
         |app, _, res| match res {
-            Ok((view, breakers, channels, deliveries)) => {
+            Ok((view, breakers, limits)) => {
                 let s = &mut app.scope.agent_page;
                 s.view = Some(view);
                 s.breakers = breakers;
-                s.alert_channels = channels;
-                s.alert_deliveries = deliveries;
+                s.limits = Some(limits);
             }
             Err(e) => app.toast(Tone::Danger, format!("Agent settings: {e}")),
         },
@@ -376,69 +358,6 @@ fn delete_acp_agent(app: &mut App, id: String) {
     persist_agent_settings(app, settings, BTreeMap::new(), "ACP agent removed.");
 }
 
-fn persist_alert_channels(
-    app: &mut App,
-    channels: Vec<AlertChannelConfig>,
-    toast_msg: &'static str,
-) {
-    let Some(host) = app.host.clone() else { return };
-    app.spawn(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                save_alert_channels(&host.store, &channels)?;
-                Ok::<_, String>(channels)
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        },
-        move |app, _, res| match res {
-            Ok(channels) => {
-                app.scope.agent_page.alert_channels = channels;
-                app.toast(Tone::Success, toast_msg);
-            }
-            Err(e) => app.toast(Tone::Danger, format!("Alert channels not saved: {e}")),
-        },
-    );
-}
-
-fn add_alert_channel(app: &mut App) {
-    let s = &app.scope.agent_page;
-    let name = s.alert_name.trim().to_string();
-    let url = s.alert_url.trim().to_string();
-    if name.is_empty() || url.is_empty() {
-        app.toast(
-            Tone::Danger,
-            "Alert channel needs both a name and endpoint URL.",
-        );
-        return;
-    }
-    let kind = ALERT_KIND_CHOICES
-        .get(s.alert_kind_idx)
-        .map_or(AlertChannelKind::Webhook, |(k, _)| *k);
-    let min_severity = ALERT_SEVERITY_CHOICES
-        .get(s.alert_sev_idx)
-        .copied()
-        .unwrap_or("high")
-        .to_string();
-    let mut channels = s.alert_channels.clone();
-    let existing: Vec<String> = channels.iter().map(|c| c.id.clone()).collect();
-    let id = unique_id(&slugify(&name, "alert"), &existing);
-    channels.push(AlertChannelConfig {
-        id,
-        name,
-        kind,
-        endpoint_url: url,
-        min_severity,
-        enabled: true,
-        vulnclass_include: Vec::new(),
-        vulnclass_exclude: Vec::new(),
-    });
-    app.scope.agent_page.alert_form_open = false;
-    app.scope.agent_page.alert_name.clear();
-    app.scope.agent_page.alert_url.clear();
-    persist_alert_channels(app, channels, "Alert channel added.");
-}
-
 // ---- View ---------------------------------------------------------------------------------
 
 const LLM_KINDS: [(LlmKind, &str); 3] = [
@@ -447,7 +366,7 @@ const LLM_KINDS: [(LlmKind, &str); 3] = [
     (LlmKind::Ollama, "Ollama"),
 ];
 
-fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<El<App>> {
+fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.agent_page;
@@ -500,7 +419,7 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
             let prov_edit = prov.clone();
             let del_id = prov.id.clone();
             let clear_id = prov.id.clone();
-            let detail = format!("{} · {}", prov.model, prov.base_url);
+            let detail = format!("{} at {}", prov.model, prov.base_url);
 
             let mut badges = controls(cx)
                 .child(ui::tag(cx, prov.kind.label(), Tone::Neutral))
@@ -591,7 +510,7 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
             .pad(tk.block)
             .gap(tk.gap)
             .radius(tk.radius.control)
-            .border(1.0, ui::color::hairline(t))
+            .fill(ui::color::well(t))
             .child(text::body_strong(
                 t,
                 if s.edit_provider_id.is_some() {
@@ -655,7 +574,7 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
             .child(
                 controls(cx)
                     .child(
-                        Switch::new("settings-prov-fallback", "Use as failover backup")
+                        ui::switch("settings-prov-fallback", "Use as failover backup")
                             .on(s.prov_fallback)
                             .on_change(|app: &mut App, _, on| {
                                 app.scope.agent_page.prov_fallback = on;
@@ -664,16 +583,19 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
                     )
                     .child(el().grow(1.0))
                     .child(
-                        ui::button(cx, "settings-prov-cancel", "Cancel", Kind::Ghost)
-                            .on_press(|app: &mut App, _| {
-                                app.scope.agent_page.reset_provider_editor();
+                        ui::button_row("settings-prov-actions")
+                            .button("settings-prov-cancel", "Cancel", Kind::Ghost, |b| {
+                                b.on_press(|app: &mut App, _| {
+                                    app.scope.agent_page.reset_provider_editor();
+                                })
                             })
-                            .build(cx),
-                    )
-                    .child(
-                        ui::button(cx, "settings-prov-save", "Save provider", Kind::Primary)
-                            .loading(s.saving)
-                            .on_press(|app: &mut App, _| save_provider_form(app))
+                            .button("settings-prov-save", "Save provider", Kind::Primary, {
+                                let saving = s.saving;
+                                move |b| {
+                                    b.loading(saving)
+                                        .on_press(|app: &mut App, _| save_provider_form(app))
+                                }
+                            })
                             .build(cx),
                     ),
             );
@@ -690,25 +612,25 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
     }
 
     vec![
-        setting(
-            "settings-row-agent-default-provider",
+        Row::inline(
             cx,
-            size,
-            "Default LLM provider",
-            "Primary model used for autonomous pentest runs and /btw assistant queries.",
+            "settings-row-agent-default-provider",
+            "Default provider",
+            "The model the autonomous agent and side questions use.",
             default_picker,
         ),
-        stacked(
-            "settings-row-agent-providers",
+        Row::stacked(
             cx,
-            "LLM providers",
-            "Saved in ~/.penta/agent-settings.json; API keys live separately in owner-only (0600) storage.",
+            "settings-row-agent-providers",
+            "Providers",
+            "Where the models run. Settings are saved in ~/.penta/agent-settings.json; API keys are kept apart in owner-only storage.",
             list_col,
-        ),
+        )
+        .also("LLM openai anthropic ollama api key base url model failover fallback"),
     ]
 }
 
-fn breakers_section(app: &App, cx: &Cx) -> El<App> {
+fn breakers_section(app: &App, cx: &Cx) -> Row {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let breakers = &app.scope.agent_page.breakers;
@@ -721,11 +643,11 @@ fn breakers_section(app: &App, cx: &Cx) -> El<App> {
             let id_reset = b.profile_id.clone();
             let detail = match &b.last_error {
                 Some(err) => format!(
-                    "trips: {} · failures: {} · {err}",
+                    "Tripped {} times, {} failures: {err}",
                     b.trip_count, b.consecutive_failures
                 ),
                 None => format!(
-                    "trips: {} · consecutive failures: {}",
+                    "Tripped {} times, {} failures in a row",
                     b.trip_count, b.consecutive_failures
                 ),
             };
@@ -782,16 +704,16 @@ fn breakers_section(app: &App, cx: &Cx) -> El<App> {
         );
     }
 
-    stacked(
-        "settings-row-agent-breakers",
+    Row::stacked(
         cx,
+        "settings-row-agent-breakers",
         "Circuit breakers",
-        "Cooldown ladder (1m → 5m → 30m) protecting LLM failover pools from rate limits and auth errors.",
+        "A provider that keeps failing with rate limit or auth errors rests for 1, then 5, then 30 minutes while the others take over.",
         body,
     )
 }
 
-fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<El<App>> {
+fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.agent_page;
@@ -839,7 +761,7 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
             let detail = if ag.model.is_empty() {
                 ag.command.clone()
             } else {
-                format!("{} · model: {}", ag.command, ag.model)
+                format!("{}, model {}", ag.command, ag.model)
             };
             body = body.child(
                 row()
@@ -934,7 +856,7 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
             .pad(tk.block)
             .gap(tk.gap)
             .radius(tk.radius.control)
-            .border(1.0, ui::color::hairline(t))
+            .fill(ui::color::well(t))
             .child(text::body_strong(t, "Add custom ACP agent"))
             .child(
                 controls(cx)
@@ -966,25 +888,23 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
                     .w_full(),
             )
             .child(
-                controls(cx)
-                    .child(el().grow(1.0))
-                    .child(
-                        ui::button(cx, "settings-acp-cancel", "Cancel", Kind::Ghost)
-                            .on_press(|app: &mut App, _| {
+                controls(cx).child(el().grow(1.0)).child(
+                    ui::button_row("settings-acp-actions")
+                        .button("settings-acp-cancel", "Cancel", Kind::Ghost, |b| {
+                            b.on_press(|app: &mut App, _| {
                                 app.scope.agent_page.acp_form_open = false;
                             })
-                            .build(cx),
-                    )
-                    .child(
-                        ui::button(cx, "settings-acp-save", "Add agent", Kind::Primary)
-                            .on_press(|app: &mut App, _| {
+                        })
+                        .button("settings-acp-save", "Add agent", Kind::Primary, |b| {
+                            b.on_press(|app: &mut App, _| {
                                 let name = app.scope.agent_page.acp_name.clone();
                                 let cmd = app.scope.agent_page.acp_command.clone();
                                 let model = app.scope.agent_page.acp_model.clone();
                                 add_acp_agent(app, name.clone(), name, cmd, model);
                             })
-                            .build(cx),
-                    ),
+                        })
+                        .build(cx),
+                ),
             );
         body = body.child(form);
     } else {
@@ -1004,244 +924,37 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
     }
 
     vec![
-        setting(
-            "settings-row-agent-default-acp",
+        Row::inline(
             cx,
-            size,
+            "settings-row-agent-default-acp",
             "Default ACP agent",
-            "External coding/pentest CLI launched by default in the Agent Bridge.",
+            "The coding or pentest tool the Agent pane's bridge starts.",
             acp_picker,
         ),
-        stacked(
+        Row::stacked(
+            cx,
             "settings-row-agent-acp",
-            cx,
-            "ACP agents & detected presets",
-            "Adapters resolved via penta-policy on your login PATH without invoking a shell.",
+            "ACP agents",
+            "Tools that speak the Agent Client Protocol, found on your login PATH and started without a shell.",
             body,
-        ),
+        )
+        .also("Claude Code Codex Gemini Copilot omp adapter preset"),
     ]
 }
 
-fn alerts_section(app: &App, cx: &Cx) -> Vec<El<App>> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.scope.agent_page;
-
-    let mut ch_body = col().w_full().gap(space::SM);
-    if s.alert_channels.is_empty() {
-        ch_body = ch_body.child(text::label(
-            t,
-            "No outbound alert channels configured in alert_channels_json.",
-        ));
-    } else {
-        for (i, ch) in s.alert_channels.iter().enumerate() {
-            let masked = ch.masked_target();
-            let meta = format!(
-                "{} · min {} · {masked}",
-                alert_kind_label(ch.kind),
-                ch.min_severity
-            );
-            let toggle_idx = i;
-            let del_idx = i;
-            ch_body = ch_body.child(
-                row()
-                    .key(format!("settings-alert-ch-{i}"))
-                    .w_full()
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(space::XXS)
-                            .child(text::body_strong(t, &ch.name).tooltip(&ch.name))
-                            .child(text::data_muted(t, meta.clone()).tooltip(meta)),
-                    )
-                    .child(
-                        Switch::new(format!("settings-alert-toggle-{i}"), "Channel enabled")
-                            .hide_label()
-                            .on(ch.enabled)
-                            .on_change(move |app: &mut App, _, on| {
-                                let mut next = app.scope.agent_page.alert_channels.clone();
-                                if let Some(item) = next.get_mut(toggle_idx) {
-                                    item.enabled = on;
-                                }
-                                persist_alert_channels(app, next, "Alert channel updated.");
-                            })
-                            .build(cx),
-                    )
-                    .child(
-                        ui::icon_button(
-                            cx,
-                            &format!("settings-alert-del-{i}"),
-                            "Remove channel",
-                            Builtin::Trash,
-                        )
-                        .on_press(move |app: &mut App, _| {
-                            let mut next = app.scope.agent_page.alert_channels.clone();
-                            if del_idx < next.len() {
-                                next.remove(del_idx);
-                            }
-                            persist_alert_channels(app, next, "Alert channel removed.");
-                        })
-                        .build(cx),
-                    ),
-            );
-        }
-    }
-
-    if s.alert_form_open {
-        let form = col()
-            .key("settings-alert-add-form")
-            .w_full()
-            .pad(tk.block)
-            .gap(tk.gap)
-            .radius(tk.radius.control)
-            .border(1.0, ui::color::hairline(t))
-            .child(text::body_strong(t, "Add alert channel"))
-            .child(
-                controls(cx)
-                    .child(
-                        ui::field(
-                            cx,
-                            "settings-alert-name",
-                            "Channel name",
-                            s.alert_name.clone(),
-                        )
-                        .placeholder("SecOps Slack")
-                        .on_change(|app: &mut App, _, v| app.scope.agent_page.alert_name = v)
-                        .build(cx)
-                        .w(180.0),
-                    )
-                    .child(
-                        ui::select("settings-alert-kind", "Channel type")
-                            .options(ALERT_KIND_CHOICES.iter().map(|(_, l)| *l))
-                            .selected(Some(s.alert_kind_idx))
-                            .open(s.alert_kind_open)
-                            .on_open(|app: &mut App, open| {
-                                app.scope.agent_page.alert_kind_open = open;
-                            })
-                            .on_choose(|app: &mut App, i| app.scope.agent_page.alert_kind_idx = i)
-                            .build(cx),
-                    )
-                    .child(
-                        ui::select("settings-alert-sev", "Min severity")
-                            .options(ALERT_SEVERITY_CHOICES)
-                            .selected(Some(s.alert_sev_idx))
-                            .open(s.alert_sev_open)
-                            .on_open(|app: &mut App, open| {
-                                app.scope.agent_page.alert_sev_open = open;
-                            })
-                            .on_choose(|app: &mut App, i| app.scope.agent_page.alert_sev_idx = i)
-                            .build(cx),
-                    ),
-            )
-            .child(
-                ui::field(cx, "settings-alert-url", "Webhook URL", s.alert_url.clone())
-                    .placeholder("https://hooks.slack.com/services/…")
-                    .on_change(|app: &mut App, _, v| app.scope.agent_page.alert_url = v)
-                    .on_submit(|app: &mut App, _| add_alert_channel(app))
-                    .build(cx)
-                    .w_full(),
-            )
-            .child(
-                controls(cx)
-                    .child(el().grow(1.0))
-                    .child(
-                        ui::button(cx, "settings-alert-cancel", "Cancel", Kind::Ghost)
-                            .on_press(|app: &mut App, _| {
-                                app.scope.agent_page.alert_form_open = false;
-                            })
-                            .build(cx),
-                    )
-                    .child(
-                        ui::button(cx, "settings-alert-save", "Add channel", Kind::Primary)
-                            .on_press(|app: &mut App, _| add_alert_channel(app))
-                            .build(cx),
-                    ),
-            );
-        ch_body = ch_body.child(form);
-    } else {
-        ch_body = ch_body.child(
-            row().child(
-                ui::button(cx, "settings-alert-add", "Add alert channel", Kind::Quiet)
-                    .icon(Builtin::Plus)
-                    .on_press(|app: &mut App, _| {
-                        app.scope.agent_page.alert_form_open = true;
-                        app.scope.agent_page.alert_sev_idx = 3; // high
-                    })
-                    .build(cx),
-            ),
-        );
-    }
-
-    let mut del_body = col().w_full().gap(space::XS);
-    if s.alert_deliveries.is_empty() {
-        del_body = del_body.child(text::label(t, "No recent alert deliveries recorded."));
-    } else {
-        for (i, d) in s.alert_deliveries.iter().take(15).enumerate() {
-            let tone = if d.status.eq_ignore_ascii_case("delivered")
-                || d.status.eq_ignore_ascii_case("ok")
-            {
-                Tone::Success
-            } else {
-                Tone::Danger
-            };
-            let code = d
-                .http_status
-                .map_or_else(|| "—".to_string(), |c| format!("HTTP {c}"));
-            let detail = if d.error_text.is_empty() {
-                format!("{code} · {}ms", d.latency_ms)
-            } else {
-                format!("{code} · {}ms · {}", d.latency_ms, d.error_text)
-            };
-            del_body = del_body.child(
-                row()
-                    .key(format!("settings-alert-delivery-{i}"))
-                    .w_full()
-                    .gap(tk.gap)
-                    .align(Align::Center)
-                    .child(ui::tag(cx, &d.status, tone))
-                    .child(
-                        text::body_strong(t, &d.channel_name)
-                            .tooltip(&d.channel_name)
-                            .shrink(0.0),
-                    )
-                    .child(
-                        text::data_muted(t, detail.clone())
-                            .tooltip(detail)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    ),
-            );
-        }
-    }
-
-    vec![
-        stacked(
-            "settings-row-agent-alerts",
+/// The provider, breaker and ACP rows; a placeholder row while the settings load.
+pub(super) fn model_rows(app: &App, cx: &Cx) -> Vec<Row> {
+    let Some(view) = app.scope.agent_page.view.as_ref() else {
+        return vec![Row::stacked(
             cx,
-            "Outbound alert channels",
-            "Severity-filtered Slack, Discord, Telegram, DingTalk, Feishu, WeCom, or custom webhook alerts.",
-            ch_body,
-        ),
-        stacked(
-            "settings-row-agent-deliveries",
-            cx,
-            "Recent alert deliveries",
-            "Latest 50 outbound alert dispatch records stored in this workspace.",
-            del_body,
-        ),
-    ]
-}
-
-pub(super) fn agent_page(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let Some(view) = &app.scope.agent_page.view else {
-        return text::label(cx.theme(), "Loading agent settings…").key("settings-agent-loading");
+            "settings-row-agent-providers",
+            "Providers",
+            "Where the models run.",
+            text::label(cx.theme(), "Reading the agent settings…").key("settings-agent-loading"),
+        )];
     };
-    let mut rows = providers_section(app, cx, size, view);
+    let mut rows = providers_section(app, cx, view);
     rows.push(breakers_section(app, cx));
-    rows.extend(acp_section(app, cx, size, view));
-    rows.extend(alerts_section(app, cx));
-    list("settings-agent", cx, rows)
+    rows.extend(acp_section(app, cx, view));
+    rows
 }

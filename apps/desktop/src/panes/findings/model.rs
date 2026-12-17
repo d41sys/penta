@@ -1,16 +1,25 @@
-//! Pure domain logic for the Findings pane: issue enrichment & joining, triage/severity filtering,
-//! PoC URL extraction, retest verdict classification, passive alert promotion, coverage ledger
-//! validation, and redacted multi-format report export.
+//! Pure domain logic for the Findings pane: issue enrichment & joining, triage/severity/lane
+//! filtering, PoC URL extraction, retest verdict classification, passive alert promotion,
+//! coverage ledger validation, the exploitation queue and its lane moves, SLA due dates and MTTR, and redacted
+//! multi-format report export.
+
+use std::borrow::Borrow;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use url::Url;
 
-use penta_agent::{CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome, compute_finding_fingerprint};
+use penta_agent::{
+    CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome, OwaspTop10, compute_finding_fingerprint,
+    owasp_top10_for_cwe, owasp_top10_for_vuln_class,
+};
 use penta_core::{
-    CoverageEntryRecord, FindingEvidenceRecord, FindingRecord, FindingRetestRecord,
-    FindingTriageRecord, PassiveAlertRecord, WorkspaceStore, default_cvss4_for_finding,
-    enrich_findings, export_executive_report_html, export_findings_csv, export_findings_json,
-    export_findings_markdown, export_findings_sarif,
+    AttestationInput, CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane,
+    FindingRecord, FindingRetestRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord,
+    SlaPolicy, WorkspaceStore, default_cvss4_for_finding, enrich_findings,
+    enrich_findings_with_retests, export_attestation_markdown, export_executive_report_html,
+    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_pdf,
+    export_findings_sarif, finding_is_open, redact_enriched_findings,
 };
 use penta_protect::SecretScanner;
 use penta_proxy::ReplayResponse;
@@ -23,14 +32,16 @@ use crate::host::now_ms;
 pub enum FindingsTab {
     #[default]
     Issues,
+    Queue,
     PassiveAlerts,
     Coverage,
     Export,
 }
 
 impl FindingsTab {
-    pub const ALL: [FindingsTab; 4] = [
+    pub const ALL: [FindingsTab; 5] = [
         FindingsTab::Issues,
+        FindingsTab::Queue,
         FindingsTab::PassiveAlerts,
         FindingsTab::Coverage,
         FindingsTab::Export,
@@ -39,60 +50,20 @@ impl FindingsTab {
     pub const fn label(self) -> &'static str {
         match self {
             FindingsTab::Issues => "Issues",
-            FindingsTab::PassiveAlerts => "Passive Alerts",
-            FindingsTab::Coverage => "Coverage Ledger",
+            FindingsTab::Queue => "Exploitation queue",
+            FindingsTab::PassiveAlerts => "Passive alerts",
+            FindingsTab::Coverage => "Coverage",
             FindingsTab::Export => "Export",
         }
     }
 }
 
-/// Severity filter values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SeverityFilter {
-    #[default]
-    All,
-    Critical,
-    High,
-    Medium,
-    Low,
-    Info,
-}
+/// The severity buckets the filter shows or hides, most severe first.
+pub const SEVERITIES: [&str; 5] = ["Critical", "High", "Medium", "Low", "Info"];
 
-impl SeverityFilter {
-    pub const ALL: [SeverityFilter; 6] = [
-        SeverityFilter::All,
-        SeverityFilter::Critical,
-        SeverityFilter::High,
-        SeverityFilter::Medium,
-        SeverityFilter::Low,
-        SeverityFilter::Info,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            SeverityFilter::All => "All",
-            SeverityFilter::Critical => "Critical",
-            SeverityFilter::High => "High",
-            SeverityFilter::Medium => "Medium",
-            SeverityFilter::Low => "Low",
-            SeverityFilter::Info => "Info",
-        }
-    }
-
-    pub fn matches(self, severity: &str) -> bool {
-        let s = severity.trim().to_ascii_lowercase();
-        match self {
-            SeverityFilter::All => true,
-            SeverityFilter::Critical => matches!(s.as_str(), "critical" | "crit"),
-            SeverityFilter::High => s == "high",
-            SeverityFilter::Medium => matches!(s.as_str(), "medium" | "med"),
-            SeverityFilter::Low => s == "low",
-            SeverityFilter::Info => !matches!(
-                s.as_str(),
-                "critical" | "crit" | "high" | "medium" | "med" | "low"
-            ),
-        }
-    }
+/// Which of [`SEVERITIES`] `severity` falls in: anything off the scale is info.
+pub fn severity_bucket(severity: &str) -> usize {
+    usize::from(severity_rank(severity))
 }
 
 /// Canonical triage states supported by `WorkspaceStore::set_findings_triage_state`.
@@ -114,53 +85,22 @@ pub fn triage_label(state: &str) -> &'static str {
     }
 }
 
-/// Triage filter option (`All` or one of the 5 triage states).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TriageFilter {
-    #[default]
-    All,
-    Pending,
-    Confirmed,
-    FalsePositive,
-    Fixed,
-    Duplicate,
-}
-
-impl TriageFilter {
-    pub const ALL: [TriageFilter; 6] = [
-        TriageFilter::All,
-        TriageFilter::Pending,
-        TriageFilter::Confirmed,
-        TriageFilter::FalsePositive,
-        TriageFilter::Fixed,
-        TriageFilter::Duplicate,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            TriageFilter::All => "All states",
-            TriageFilter::Pending => "New",
-            TriageFilter::Confirmed => "Confirmed",
-            TriageFilter::FalsePositive => "False positive",
-            TriageFilter::Fixed => "Fixed",
-            TriageFilter::Duplicate => "Duplicate",
-        }
-    }
-
-    pub fn matches(self, state: &str) -> bool {
-        match self {
-            TriageFilter::All => true,
-            TriageFilter::Pending => state.eq_ignore_ascii_case("pending") || state.is_empty(),
-            TriageFilter::Confirmed => state.eq_ignore_ascii_case("confirmed"),
-            TriageFilter::FalsePositive => state.eq_ignore_ascii_case("false_positive"),
-            TriageFilter::Fixed => state.eq_ignore_ascii_case("fixed"),
-            TriageFilter::Duplicate => state.eq_ignore_ascii_case("duplicate"),
-        }
-    }
+/// Which of [`TRIAGE_STATES`] `state` is: an empty or unknown state is new (`pending`).
+pub fn triage_bucket(state: &str) -> usize {
+    let s = state.trim().to_ascii_lowercase();
+    TRIAGE_STATES.iter().position(|&t| t == s).unwrap_or(0)
 }
 
 /// PoE levels selectable in triage and evidence binding.
 pub const POE_LEVELS: [&str; 5] = ["L0", "L1", "L2", "L3", "L4"];
+
+/// The lanes the filter shows or hides, in [`FindingLane::ALL`] order.
+pub fn lane_bucket(lane: FindingLane) -> usize {
+    FindingLane::ALL
+        .iter()
+        .position(|&l| l == lane)
+        .unwrap_or(0)
+}
 
 /// Multi-format export choices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -171,31 +111,38 @@ pub enum ExportFormat {
     Json,
     Csv,
     Sarif,
+    Pdf,
+    Attestation,
 }
 
 impl ExportFormat {
-    pub const ALL: [ExportFormat; 5] = [
+    pub const ALL: [ExportFormat; 7] = [
         ExportFormat::Html,
+        ExportFormat::Pdf,
         ExportFormat::Markdown,
         ExportFormat::Json,
         ExportFormat::Csv,
         ExportFormat::Sarif,
+        ExportFormat::Attestation,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
-            ExportFormat::Html => "HTML Executive Report",
+            ExportFormat::Html => "HTML report",
+            ExportFormat::Pdf => "PDF report",
             ExportFormat::Markdown => "Markdown",
             ExportFormat::Json => "JSON",
             ExportFormat::Csv => "CSV",
             ExportFormat::Sarif => "SARIF",
+            ExportFormat::Attestation => "Attestation report",
         }
     }
 
     pub const fn extension(self) -> &'static str {
         match self {
             ExportFormat::Html => "html",
-            ExportFormat::Markdown => "md",
+            ExportFormat::Pdf => "pdf",
+            ExportFormat::Markdown | ExportFormat::Attestation => "md",
             ExportFormat::Json => "json",
             ExportFormat::Csv => "csv",
             ExportFormat::Sarif => "sarif",
@@ -205,15 +152,19 @@ impl ExportFormat {
     pub const fn code_language(self) -> &'static str {
         match self {
             ExportFormat::Html => "html",
-            ExportFormat::Markdown => "markdown",
+            ExportFormat::Markdown | ExportFormat::Attestation => "markdown",
             ExportFormat::Json | ExportFormat::Sarif => "json",
-            ExportFormat::Csv => "text",
+            ExportFormat::Csv | ExportFormat::Pdf => "text",
         }
     }
 
     pub fn default_filename(self, timestamp_ms: i64) -> String {
         let secs = (timestamp_ms / 1000).max(0);
-        format!("penta-findings-{secs}.{}", self.extension())
+        let stem = match self {
+            ExportFormat::Attestation => "penta-attestation",
+            _ => "penta-findings",
+        };
+        format!("{stem}-{secs}.{}", self.extension())
     }
 }
 
@@ -241,9 +192,31 @@ pub struct IssueRow {
     pub retests: Vec<FindingRetestRecord>,
     pub cvss_score: f64,
     pub cvss_vector: String,
+    /// When the finding, its triage, evidence or a retest last changed.
+    pub updated_ms: i64,
+    pub lane: FindingLane,
+    /// When it was closed: `None` while open, or when no close time is on record.
+    pub closed_at_ms: Option<i64>,
 }
 
 impl IssueRow {
+    /// Still to fix: not resolved and not refuted.
+    pub fn is_open(&self) -> bool {
+        finding_is_open(&self.finding.status, &self.triage_state, self.lane)
+    }
+
+    /// When an open finding is due under `policy`: created plus its severity's SLA days.
+    pub fn due_ms(&self, policy: &SlaPolicy) -> Option<i64> {
+        self.is_open().then(|| {
+            self.finding.created_at_ms
+                + i64::from(sla_days(policy, &self.finding.severity)) * DAY_MS
+        })
+    }
+
+    pub fn is_overdue(&self, policy: &SlaPolicy, now_ms: i64) -> bool {
+        self.due_ms(policy).is_some_and(|due| now_ms > due)
+    }
+
     pub fn location_label(&self) -> String {
         match (&self.host, &self.path) {
             (Some(h), Some(p)) => format!("{h}{p}"),
@@ -257,9 +230,276 @@ impl IssueRow {
     }
 }
 
-/// Build joined [`IssueRow`] items from the workspace store, mirroring `issues_cmds::list_issues`.
+pub const DAY_MS: i64 = 86_400_000;
+const WEEK_MS: i64 = 7 * DAY_MS;
+
+/// The SLA days `policy` gives a finding of `severity`.
+pub fn sla_days(policy: &SlaPolicy, severity: &str) -> u32 {
+    match severity_bucket(severity) {
+        0 => policy.critical_days,
+        1 => policy.high_days,
+        2 => policy.medium_days,
+        3 => policy.low_days,
+        _ => policy.info_days,
+    }
+}
+
+/// `policy` with the days of [`SEVERITIES`]`[bucket]` set to `days`.
+pub fn with_sla_days(policy: SlaPolicy, bucket: usize, days: u32) -> SlaPolicy {
+    let mut p = policy;
+    match bucket {
+        0 => p.critical_days = days,
+        1 => p.high_days = days,
+        2 => p.medium_days = days,
+        3 => p.low_days = days,
+        _ => p.info_days = days,
+    }
+    p
+}
+
+/// Mean time to remediate one severity: the mean of close minus open over its fixed findings
+/// that have a close time on record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mttr {
+    pub mean_ms: i64,
+    pub fixed: usize,
+}
+
+/// [`Mttr`] per [`SEVERITIES`] bucket, `None` where nothing was fixed with a close time.
+pub fn mttr_by_severity<T: Borrow<IssueRow>>(rows: &[T]) -> [Option<Mttr>; 5] {
+    let mut sums = [(0i64, 0usize); 5];
+    for row in rows {
+        let row: &IssueRow = row.borrow();
+        let fixed = row.finding.status.trim().eq_ignore_ascii_case("fixed")
+            || row.triage_state.trim().eq_ignore_ascii_case("fixed");
+        if let (true, Some(closed)) = (fixed, row.closed_at_ms) {
+            let slot = &mut sums[severity_bucket(&row.finding.severity)];
+            slot.0 += (closed - row.finding.created_at_ms).max(0);
+            slot.1 += 1;
+        }
+    }
+    sums.map(|(sum, n)| {
+        (n > 0).then(|| Mttr {
+            mean_ms: sum / i64::try_from(n).unwrap_or(i64::MAX),
+            fixed: n,
+        })
+    })
+}
+
+/// Findings opened and closed in one week (Monday 00:00 UTC onward).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeekCount {
+    pub start_ms: i64,
+    pub opened: usize,
+    pub closed: usize,
+}
+
+/// The last `weeks` weeks up to the one holding `now_ms`, oldest first.
+pub fn weekly_trend(rows: &[IssueRow], now_ms: i64, weeks: usize) -> Vec<WeekCount> {
+    // 1970-01-01 was a Thursday: Monday-aligned weeks start 3 days before the epoch's week.
+    let monday = |ms: i64| (ms + 3 * DAY_MS).div_euclid(WEEK_MS) * WEEK_MS - 3 * DAY_MS;
+    let last = monday(now_ms);
+    let span = i64::try_from(weeks).unwrap_or(0);
+    let first = last - (span - 1) * WEEK_MS;
+    let mut out: Vec<WeekCount> = (0..span)
+        .map(|i| WeekCount {
+            start_ms: first + i * WEEK_MS,
+            opened: 0,
+            closed: 0,
+        })
+        .collect();
+    let slot = |ms: i64| -> Option<usize> {
+        (ms >= first && ms < last + WEEK_MS)
+            .then(|| usize::try_from((ms - first) / WEEK_MS).ok())
+            .flatten()
+    };
+    for row in rows {
+        if let Some(i) = slot(row.finding.created_at_ms) {
+            out[i].opened += 1;
+        }
+        if let Some(i) = row.closed_at_ms.and_then(slot) {
+            out[i].closed += 1;
+        }
+    }
+    out
+}
+
+/// The OWASP Top 10 (2021) class of a finding's `vuln_class`: a `CWE-n` it names, else the CWE
+/// of the Penta check whose id it is (active check slugs, API rule ids, passive rule ids).
+pub fn owasp_class_of(vuln_class: &str) -> Option<OwaspTop10> {
+    owasp_top10_for_vuln_class(vuln_class).or_else(|| {
+        penta_proxy::issue_defs::find(vuln_class.trim())
+            .and_then(|d| d.cwe)
+            .and_then(owasp_top10_for_cwe)
+    })
+}
+
+/// Whether the exploitation queue lists `row`: triage has not closed it as fixed, a false
+/// positive or a duplicate. Its lane says where it stands on proof, so a finding proven or
+/// shown not exploitable stays in the queue, where it can be reopened.
+pub fn in_queue(row: &IssueRow) -> bool {
+    finding_is_open(
+        &row.finding.status,
+        &row.triage_state,
+        FindingLane::Candidate,
+    )
+}
+
+/// The positions in `rows` of what the exploitation queue lists in `lane` (every lane for
+/// `None`) and `class` (every class for `None`; see [`class_slot`]), most severe first, the
+/// oldest first within a severity.
+pub fn queue_rows<T: Borrow<IssueRow>>(
+    rows: &[T],
+    lane: Option<FindingLane>,
+    class: Option<usize>,
+) -> Vec<usize> {
+    let mut out: Vec<usize> = (0..rows.len())
+        .filter(|&i| {
+            let r: &IssueRow = rows[i].borrow();
+            in_queue(r)
+                && lane.is_none_or(|l| r.lane == l)
+                && class.is_none_or(|c| class_slot(&r.finding.vuln_class) == c)
+        })
+        .collect();
+    out.sort_by(|&a, &b| {
+        let (a, b): (&IssueRow, &IssueRow) = (rows[a].borrow(), rows[b].borrow());
+        (
+            severity_rank(&a.finding.severity),
+            a.finding.created_at_ms,
+            &a.finding.id,
+        )
+            .cmp(&(
+                severity_rank(&b.finding.severity),
+                b.finding.created_at_ms,
+                &b.finding.id,
+            ))
+    });
+    out
+}
+
+/// Where a finding's class sits among the OWASP Top 10 (the place in [`OwaspTop10::ALL`]), or
+/// [`OTHER_CLASS`] for one outside it.
+pub fn class_slot(vuln_class: &str) -> usize {
+    owasp_class_of(vuln_class)
+        .and_then(|c| OwaspTop10::ALL.iter().position(|&x| x == c))
+        .unwrap_or(OTHER_CLASS)
+}
+
+/// The class slot of a finding outside the OWASP Top 10.
+pub const OTHER_CLASS: usize = OwaspTop10::ALL.len();
+
+/// What the queue's class filter offers: every class, each class of the Top 10, then the rest.
+/// The first choice is every class; choice `n` is class slot `n - 1`.
+pub fn class_choices() -> Vec<String> {
+    std::iter::once("All classes".to_string())
+        .chain(
+            OwaspTop10::ALL
+                .iter()
+                .map(|c| format!("{} {}", &c.id()[..3], class_name(*c))),
+        )
+        .chain(std::iter::once("Not in the Top 10".to_string()))
+        .collect()
+}
+
+/// A class's name short enough for a table cell and a filter.
+pub const fn class_name(class: OwaspTop10) -> &'static str {
+    match class {
+        OwaspTop10::A01BrokenAccessControl => "Access control",
+        OwaspTop10::A02CryptographicFailures => "Cryptography",
+        OwaspTop10::A03Injection => "Injection",
+        OwaspTop10::A04InsecureDesign => "Insecure design",
+        OwaspTop10::A05SecurityMisconfiguration => "Misconfiguration",
+        OwaspTop10::A06VulnerableComponents => "Old components",
+        OwaspTop10::A07AuthenticationFailures => "Authentication",
+        OwaspTop10::A08IntegrityFailures => "Integrity",
+        OwaspTop10::A09LoggingFailures => "Logging",
+        OwaspTop10::A10Ssrf => "SSRF",
+    }
+}
+
+/// A finding's class as the queue's Class column shows it: `A03 Injection`, or `Other`.
+pub fn class_cell(vuln_class: &str) -> String {
+    match owasp_class_of(vuln_class) {
+        Some(c) => format!("{} {}", &c.id()[..3], class_name(c)),
+        None => "Other".to_string(),
+    }
+}
+
+/// A change of a queue item's lane, as a button names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueMove {
+    MarkExploited,
+    MarkNotExploitable,
+    Reopen,
+}
+
+impl QueueMove {
+    pub const fn label(self) -> &'static str {
+        match self {
+            QueueMove::MarkExploited => "Mark exploited",
+            QueueMove::MarkNotExploitable => "Mark not exploitable",
+            QueueMove::Reopen => "Reopen",
+        }
+    }
+
+    /// The word a button's key ends with.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            QueueMove::MarkExploited => "exploited",
+            QueueMove::MarkNotExploitable => "not-exploitable",
+            QueueMove::Reopen => "reopen",
+        }
+    }
+
+    /// The lane the item is in afterwards.
+    pub const fn lane(self) -> FindingLane {
+        match self {
+            QueueMove::MarkExploited => FindingLane::Exploited,
+            QueueMove::MarkNotExploitable => FindingLane::Refuted,
+            QueueMove::Reopen => FindingLane::Candidate,
+        }
+    }
+}
+
+/// What may be done to an item in `lane`: a candidate is proven or ruled out; a proven or ruled
+/// out item goes back to the candidates. Nothing moves a lane to itself.
+pub const fn queue_moves(lane: FindingLane) -> &'static [QueueMove] {
+    match lane {
+        FindingLane::Candidate => &[QueueMove::MarkExploited, QueueMove::MarkNotExploitable],
+        FindingLane::Exploited | FindingLane::Refuted => &[QueueMove::Reopen],
+    }
+}
+
+/// The queue's states in words: a lane as the queue and the issue list name it.
+pub const fn lane_label(lane: FindingLane) -> &'static str {
+    match lane {
+        FindingLane::Candidate => "Candidate",
+        FindingLane::Exploited => "Exploited",
+        FindingLane::Refuted => "Not exploitable",
+    }
+}
+
+/// Where a severity sorts: critical first, anything off the scale with info, last.
+pub fn severity_rank(severity: &str) -> u8 {
+    match severity.trim().to_ascii_lowercase().as_str() {
+        "critical" | "crit" => 0,
+        "high" => 1,
+        "medium" | "med" => 2,
+        "low" => 3,
+        _ => 4,
+    }
+}
+
+/// Build joined [`IssueRow`] items from the workspace store, mirroring `issues_cmds::list_issues`,
+/// most severe first (the store's order kept within a severity).
 pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> {
     let findings = store.list_findings().map_err(|e| e.to_string())?;
+    let mut lifecycles: HashMap<String, (FindingLane, Option<i64>)> = store
+        .list_finding_lifecycles()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|l| (l.finding_id, (l.lane, l.closed_at_ms)))
+        .collect();
     let mut triages: HashMap<String, FindingTriageRecord> = store
         .list_finding_triages()
         .map_err(|e| e.to_string())?
@@ -288,7 +528,7 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
     }
     let mut locations: BTreeMap<i64, Option<(String, String)>> = BTreeMap::new();
 
-    findings
+    let mut rows = findings
         .into_iter()
         .map(|finding| {
             let location = match finding.traffic_id {
@@ -307,6 +547,7 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
             };
             let (host, path) = location.unzip();
             let triage = triages.remove(&finding.id);
+            let triage_updated = triage.as_ref().map(|t| t.updated_at_ms);
             let poc_req = finding
                 .poc_script
                 .as_deref()
@@ -349,7 +590,16 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
             let cvss = default_cvss4_for_finding(&finding.vuln_class, &finding.severity);
             let evidence = evidence_map.remove(&finding.id).unwrap_or_default();
             let retests = retest_map.remove(&finding.id).unwrap_or_default();
+            let updated_ms = evidence
+                .iter()
+                .map(|e| e.created_at_ms)
+                .chain(retests.iter().map(|r| r.timestamp_ms))
+                .chain(triage_updated)
+                .fold(finding.created_at_ms, i64::max);
+            let (lane, closed_at_ms) = lifecycles.remove(&finding.id).unwrap_or_default();
             Ok(IssueRow {
+                lane,
+                closed_at_ms,
                 finding,
                 triage_state,
                 poe_level,
@@ -361,24 +611,30 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 retests,
                 cvss_score: cvss.score,
                 cvss_vector: cvss.vector,
+                updated_ms,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    rows.sort_by_key(|row| severity_rank(&row.finding.severity));
+    Ok(rows)
 }
 
-/// Filter issue rows by severity, triage state, and search text.
-pub fn filter_issues<'a>(
-    issues: &'a [IssueRow],
-    sev: SeverityFilter,
-    triage: TriageFilter,
+/// The positions in `issues` of the rows whose severity, triage state and lane are shown and
+/// that hold the search text.
+pub fn filter_issues<T: Borrow<IssueRow>>(
+    issues: &[T],
+    severities: &[bool; 5],
+    states: &[bool; 5],
+    lanes: &[bool; 3],
     query: &str,
-) -> Vec<&'a IssueRow> {
+) -> Vec<usize> {
     let needle = query.trim().to_ascii_lowercase();
-    issues
-        .iter()
-        .filter(|row| {
-            sev.matches(&row.finding.severity)
-                && triage.matches(&row.triage_state)
+    (0..issues.len())
+        .filter(|&i| {
+            let row: &IssueRow = issues[i].borrow();
+            severities[severity_bucket(&row.finding.severity)]
+                && states[triage_bucket(&row.triage_state)]
+                && lanes[lane_bucket(row.lane)]
                 && (needle.is_empty()
                     || row.finding.title.to_ascii_lowercase().contains(&needle)
                     || row
@@ -393,38 +649,269 @@ pub fn filter_issues<'a>(
         .collect()
 }
 
+/// Whether `alert` holds the search text `needle` (lower case, trimmed; empty matches all).
+pub fn alert_matches(alert: &PassiveAlertRecord, needle: &str) -> bool {
+    needle.is_empty()
+        || alert.title.to_ascii_lowercase().contains(needle)
+        || alert.rule_id.to_ascii_lowercase().contains(needle)
+        || alert.host.to_ascii_lowercase().contains(needle)
+        || alert.path.to_ascii_lowercase().contains(needle)
+        || alert.evidence.to_ascii_lowercase().contains(needle)
+        || alert.severity.to_ascii_lowercase().contains(needle)
+}
+
+/// The search text as [`alert_matches`] takes it.
+pub fn alert_needle(query: &str) -> String {
+    query.trim().to_ascii_lowercase()
+}
+
 /// Filter passive alerts by search query.
 pub fn filter_passive_alerts<'a>(
     alerts: &'a [PassiveAlertRecord],
     query: &str,
 ) -> Vec<&'a PassiveAlertRecord> {
-    let needle = query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return alerts.iter().collect();
-    }
+    let needle = alert_needle(query);
     alerts
         .iter()
-        .filter(|a| {
-            a.title.to_ascii_lowercase().contains(&needle)
-                || a.rule_id.to_ascii_lowercase().contains(&needle)
-                || a.host.to_ascii_lowercase().contains(&needle)
-                || a.path.to_ascii_lowercase().contains(&needle)
-                || a.evidence.to_ascii_lowercase().contains(&needle)
-                || a.severity.to_ascii_lowercase().contains(&needle)
-        })
+        .filter(|a| alert_matches(a, &needle))
         .collect()
 }
 
-/// Extract `(method, url)` from a PoC command or script (e.g. `curl -X POST https://...`).
+/// Where a request goes: its scheme, host (lower case, punycode for a name outside ASCII) and
+/// port (the scheme's own when the URL names none), as the HTTP client reads the URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+/// `url` as the HTTP client parses it: an `http(s)` URL with a host, or the words that refuse
+/// it. Everything that decides where a request goes reads this value, never the text again.
+pub fn parse_target(url: &str) -> Result<Url, String> {
+    let parsed =
+        Url::parse(url.trim()).map_err(|e| format!("'{url}' is not a valid address: {e}."))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!("'{url}' is not an http(s) address with a host."));
+    }
+    Ok(parsed)
+}
+
+fn origin_of_url(url: &Url) -> Option<Origin> {
+    Some(Origin {
+        scheme: url.scheme().to_string(),
+        host: url.host_str()?.to_ascii_lowercase(),
+        port: url.port_or_known_default()?,
+    })
+}
+
+/// The origin of an `http(s)` URL; `None` for any other text.
+pub fn origin_of(url: &str) -> Option<Origin> {
+    origin_of_url(&parse_target(url).ok()?)
+}
+
+/// The only headers a retest sends to an address that is not the recorded exchange's.
+const NEUTRAL_HEADERS: [&str; 4] = ["accept", "accept-language", "content-type", "user-agent"];
+
+/// What a retest says when the recorded exchange has no host to compare the address with.
+pub const RETEST_UNKNOWN_ORIGIN: &str = "Replayed with only Accept, Accept-Language, Content-Type and User-Agent and no body: the recorded exchange has no known origin to compare the PoC's address with.";
+
+/// What a retest says when it did not replay the recorded request as it was.
+pub const RETEST_WITHOUT_CREDENTIALS: &str = "Replayed with only Accept, Accept-Language, Content-Type and User-Agent and no body: the PoC's address is not the recorded exchange's.";
+
+/// A retest as it goes out: the address (the serialised form of the URL that was compared),
+/// the headers and body, and the words to say when it is not the recorded request.
+#[derive(Debug)]
+pub struct RetestRequest {
+    pub url: String,
+    pub headers: HeaderList,
+    pub body: Vec<u8>,
+    pub left_out: Option<&'static str>,
+}
+
+/// What a retest sends to `url`. At the `recorded` exchange's scheme, host and port it is the
+/// recorded headers and body; anywhere else only the neutral headers and no body, so no
+/// credential of any name goes there. A recorded origin that is not known counts as another
+/// one. An address that does not parse is refused.
+pub fn retest_request(
+    recorded: Option<&Origin>,
+    url: &str,
+    headers: HeaderList,
+    body: Vec<u8>,
+) -> Result<RetestRequest, String> {
+    let parsed = parse_target(url)?;
+    let same = recorded.is_some_and(|r| origin_of_url(&parsed).as_ref() == Some(r));
+    let url = parsed.to_string();
+    if same {
+        return Ok(RetestRequest {
+            url,
+            headers,
+            body,
+            left_out: None,
+        });
+    }
+    let (kept, left_out) = (
+        recorded.is_some(),
+        recorded.is_none() && (!headers.is_empty() || !body.is_empty()),
+    );
+    let headers = headers
+        .into_iter()
+        .filter(|(k, _)| NEUTRAL_HEADERS.iter().any(|n| k.eq_ignore_ascii_case(n)))
+        .collect();
+    Ok(RetestRequest {
+        url,
+        headers,
+        body: Vec::new(),
+        left_out: if kept {
+            Some(RETEST_WITHOUT_CREDENTIALS)
+        } else if left_out {
+            Some(RETEST_UNKNOWN_ORIGIN)
+        } else {
+            None
+        },
+    })
+}
+
+/// Bind the recorded exchange `traffic_id` to the finding `finding_id` as proof at `poe_level`.
+/// An exchange that was never recorded, or a level off the scale, is an error.
+pub fn bind_evidence_in_store(
+    store: &WorkspaceStore,
+    finding_id: String,
+    traffic_id: i64,
+    poe_level: String,
+    note: String,
+) -> Result<FindingEvidenceRecord, String> {
+    if !POE_LEVELS.contains(&poe_level.as_str()) {
+        return Err(format!("'{poe_level}' is not a PoE level."));
+    }
+    if store
+        .get_traffic_by_id(traffic_id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        return Err(format!("Exchange #{traffic_id} is not in History."));
+    }
+    let mut rec = FindingEvidenceRecord {
+        id: 0,
+        finding_id,
+        traffic_id,
+        poe_level,
+        note,
+        created_at_ms: now_ms(),
+    };
+    rec.id = store
+        .bind_finding_evidence(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+/// `(method, url)` of the request a PoC makes, for showing; `None` when it has no address or
+/// one a retest would refuse (see [`poc_request`]).
 pub fn extract_request_from_poc(poc: &str) -> Option<(String, String)> {
-    let start = poc.find("https://").or_else(|| poc.find("http://"))?;
-    let rest = &poc[start..];
-    let end = rest
-        .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | '`' | ';'))
-        .unwrap_or(rest.len());
-    let url = rest[..end].trim().to_string();
-    if url.is_empty() {
-        return None;
+    poc_request(poc).ok().flatten()
+}
+
+/// The options of curl whose next word is their value, not an address.
+const CURL_VALUE_OPTIONS: [&str; 16] = [
+    "-H",
+    "--header",
+    "-d",
+    "--data",
+    "--data-raw",
+    "--data-binary",
+    "--data-urlencode",
+    "-X",
+    "--request",
+    "-e",
+    "--referer",
+    "-b",
+    "--cookie",
+    "-u",
+    "--user",
+    "-A",
+];
+
+/// The words of a shell line, quotes taken off and nothing else unescaped; the `\` that
+/// continues a line is no word.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut open = false;
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                open = true;
+            }
+            None if c.is_whitespace() => {
+                if open || !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                open = false;
+            }
+            None => word.push(c),
+        }
+    }
+    if open || !word.is_empty() {
+        words.push(word);
+    }
+    words.retain(|w| w != "\\");
+    words
+}
+
+fn is_http_address(word: &str) -> bool {
+    let head = word.get(..8).unwrap_or(word).to_ascii_lowercase();
+    head.starts_with("https://") || head.starts_with("http://")
+}
+
+/// The address of a PoC. In a curl line it is curl's own address argument; in any other text
+/// the first `http(s)://` word. An address with a backslash is refused with a message, not cut:
+/// the shell and the HTTP client read a backslash differently, so what would be sent is unclear.
+pub fn poc_request(poc: &str) -> Result<Option<(String, String)>, String> {
+    let words = shell_words(poc);
+    let url = match words
+        .iter()
+        .position(|w| w == "curl" || w.ends_with("/curl"))
+    {
+        Some(at) => {
+            let mut rest = words[at + 1..].iter();
+            let mut found = None;
+            while let Some(word) = rest.next() {
+                if word == "--url" {
+                    found = rest.next().cloned();
+                    break;
+                }
+                if CURL_VALUE_OPTIONS.contains(&word.as_str()) {
+                    rest.next();
+                } else if is_http_address(word) {
+                    // A `;` or `)` after the word ends the command, not the address.
+                    found = Some(word.trim_end_matches([';', ')', '`']).to_string());
+                    break;
+                }
+            }
+            found
+        }
+        None => {
+            let Some(start) = poc.find("https://").or_else(|| poc.find("http://")) else {
+                return Ok(None);
+            };
+            let rest = &poc[start..];
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | '`' | ';'))
+                .unwrap_or(rest.len());
+            Some(rest[..end].to_string())
+        }
+    };
+    let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if url.contains('\\') {
+        return Err(format!(
+            "The PoC's address '{url}' has a backslash, which a shell and an HTTP client read differently: write it without one."
+        ));
     }
     let method = extract_curl_method(poc).unwrap_or_else(|| {
         if poc.contains(" -d ") || poc.contains(" --data ") || poc.contains(" --data-raw ") {
@@ -433,7 +920,7 @@ pub fn extract_request_from_poc(poc: &str) -> Option<(String, String)> {
             "GET".to_string()
         }
     });
-    Some((method, url))
+    Ok(Some((method, url)))
 }
 
 fn extract_curl_method(poc: &str) -> Option<String> {
@@ -640,10 +1127,24 @@ pub fn upsert_finding_triage_preserving_fingerprint(
     Ok(rec)
 }
 
+/// [`SecretScanner`] as the redactor of structured finding fields.
+struct ScannerRedactor(SecretScanner);
+
+impl ExportRedactor for ScannerRedactor {
+    fn redact(&self, input: &str) -> (String, usize) {
+        self.0.redact_text_for_export(input)
+    }
+}
+
 /// Render workspace findings in `format` and ALWAYS pass through `SecretScanner::redact_text_for_export`.
+///
+/// PDF and the attestation report are laid out from fields redacted one by one before
+/// rendering: redacting a PDF afterwards would move the byte offsets its cross-reference table
+/// records. `scope` is the workspace's in-scope hosts, which the attestation report lists.
 pub fn render_redacted_export(
     store: &WorkspaceStore,
     workspace_name: &str,
+    scope: &[String],
     format: ExportFormat,
 ) -> Result<RedactedExport, String> {
     let findings = store.list_findings().map_err(|e| e.to_string())?;
@@ -654,14 +1155,25 @@ pub fn render_redacted_export(
     let enriched = enrich_findings(&findings, &triages, &evidence);
     let rendered = match format {
         ExportFormat::Html => {
-            let coverage = store.list_coverage_entries().unwrap_or_default();
-            let passive = store.list_passive_alerts(500).unwrap_or_default();
+            let coverage = store
+                .list_coverage_entries()
+                .map_err(|e| format!("list coverage entries: {e}"))?;
+            let passive = store
+                .list_passive_alerts(500)
+                .map_err(|e| format!("list passive alerts: {e}"))?;
             export_executive_report_html(workspace_name, &enriched, &coverage, &passive)
         }
         ExportFormat::Markdown => export_findings_markdown(&enriched),
         ExportFormat::Json => export_findings_json(&enriched),
         ExportFormat::Csv => export_findings_csv(&enriched),
         ExportFormat::Sarif => export_findings_sarif(&enriched),
+        ExportFormat::Pdf | ExportFormat::Attestation => {
+            let retests = store
+                .list_finding_retests(None)
+                .map_err(|e| e.to_string())?;
+            let enriched = enrich_findings_with_retests(&findings, &triages, &evidence, &retests);
+            return render_laid_out(store, workspace_name, scope, format, &enriched);
+        }
     };
     let (redacted, secrets_redacted) = SecretScanner::new().redact_text_for_export(&rendered);
     Ok(RedactedExport {
@@ -672,7 +1184,50 @@ pub fn render_redacted_export(
     })
 }
 
-const REPORT_EXTENSIONS: &[&str] = &["html", "md", "json", "csv", "sarif"];
+/// PDF or the attestation report of `enriched`, its fields redacted before layout.
+fn render_laid_out(
+    store: &WorkspaceStore,
+    workspace_name: &str,
+    scope: &[String],
+    format: ExportFormat,
+    enriched: &[penta_core::EnrichedFinding],
+) -> Result<RedactedExport, String> {
+    let lanes: HashMap<String, FindingLane> = store
+        .list_finding_lifecycles()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|l| (l.finding_id, l.lane))
+        .collect();
+    let (redacted, secrets_redacted) =
+        redact_enriched_findings(enriched, &ScannerRedactor(SecretScanner::new()));
+    let content = if format == ExportFormat::Pdf {
+        export_findings_pdf(workspace_name, &redacted, &lanes, now_ms())
+    } else {
+        let systems = store.tested_systems().map_err(|e| e.to_string())?;
+        let coverage = store
+            .list_coverage_entries()
+            .map_err(|e| format!("list coverage entries: {e}"))?;
+        let markdown = export_attestation_markdown(&AttestationInput {
+            workspace_name,
+            scope,
+            systems: &systems,
+            coverage: &coverage,
+            findings: &redacted,
+            lanes: &lanes,
+            generated_at_ms: now_ms(),
+        });
+        // Hosts and coverage notes are not finding fields; the whole text is redacted too.
+        SecretScanner::new().redact_text_for_export(&markdown).0
+    };
+    Ok(RedactedExport {
+        format,
+        content,
+        secrets_redacted,
+        findings_count: enriched.len(),
+    })
+}
+
+const REPORT_EXTENSIONS: &[&str] = &["html", "md", "json", "csv", "sarif", "pdf"];
 const MAX_REPORT_NAME_LEN: usize = 120;
 
 /// Validate a plain report filename inside `<workspace_dir>/reports/` to prevent path traversal.
@@ -690,7 +1245,7 @@ pub fn validated_report_path(workspace_dir: &Path, file_name: &str) -> Result<Pa
         || file_name.len() > MAX_REPORT_NAME_LEN
     {
         return Err(format!(
-            "report file name '{file_name}' must be a plain name ending in .html, .md, .json, .csv, or .sarif"
+            "report file name '{file_name}' must be a plain name ending in .html, .md, .json, .csv, .sarif, or .pdf"
         ));
     }
     Ok(workspace_dir.join("reports").join(file_name))

@@ -1,0 +1,72 @@
+# The workspace switcher: the palette's Workspaces category switches to another workspace in
+# the same window and shows its own tabs and History; switching back finds the first as it was
+# left. `{second}` is the other workspace's folder, filled in by the test.
+size 1512 949
+a11y on
+settle
+expect history-count text = 6 exchanges
+
+# The first workspace gets a second tab.
+press shell-add
+tick 100
+settle
+press shell-add:open-decoder
+tick 100
+settle
+expect shell-tab-2 label = Decoder & JWT
+
+# Open the other workspace through the switcher's Open folder.
+press shell-workspace
+tick 100
+settle
+expect shell-palette-row-workspace-current w > 200
+expect shell-palette-tabs-workspace-current text = 2 tabs
+press shell-palette-row-open-folder
+tick 100
+expect-panel open
+panel-pick {second}
+tick 500
+settle
+expect-missing shell-palette:search
+expect-missing shell-tab-2
+expect shell-tab-1 label = Proxy
+expect history-count text = 48 exchanges
+
+# It gets a tab of its own.
+press shell-add
+tick 100
+settle
+press shell-add:open-repeater
+tick 100
+settle
+expect shell-tab-2 label = Repeater
+
+# The switcher lists both: the open one marked, the first with the tabs it saved.
+press shell-workspace
+tick 100
+settle
+expect shell-palette-tabs-workspace-current text = 2 tabs
+expect shell-palette-row-workspace-1 w > 200
+expect shell-palette-tabs-workspace-1 text = 2 tabs
+press shell-palette-row-workspace-1
+tick 500
+settle
+expect-missing shell-palette:search
+expect shell-tab-2 label = Decoder & JWT
+press shell-tab-1
+tick 100
+settle
+expect history-count text = 6 exchanges
+
+# And back: the second workspace's Repeater tab and 48 exchanges.
+press shell-workspace
+tick 100
+settle
+press shell-palette-row-workspace-1
+tick 500
+settle
+expect shell-tab-2 label = Repeater
+press shell-tab-1
+tick 100
+settle
+expect history-count text = 48 exchanges

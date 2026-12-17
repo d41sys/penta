@@ -9,13 +9,13 @@
 //! has no font size, weight, family, padding or clip. Those are inferred:
 //! - a text's size and weight from its width and height, measured with Weft's own text engine
 //!   at every candidate size, weight and family (a text whose box is wider or narrower than its
-//!   glyphs is only checked by its line height);
+//!   glyphs, or sits under a tooltip, is only checked by its line height);
 //! - a clip from the window, the island and every scroll view in an axis it does not scroll.
 //!
 //! The rules, numbered as `local://penta-weft-hallmark.md` § 6:
 //! 1. `control-size`: a control is 32 high in a pane body, 28 in the top bar and an island
 //!    header; a control in a row is centred on the row within 0.5 px.
-//! 2. `type`: a text's size is on the scale (11, 12, 13, 15, 17, 22) and its weight is 400 or 600.
+//! 2. `type`: a text's size is on the scale (11, 12, 13, 15, 17, 22) and its weight is 400 or 600 (500 is only looked for inside a tab, a button, a toggle or a tag: a width cannot tell it from 400 elsewhere).
 //! 3. `spacing`: gaps between siblings, and a row's leading inset, are on the scale
 //!    (0, 2, 4, 8, 12, 16, 24, 40).
 //! 4. `inset`: what starts within 28 px of a region's left edge (the island's inside edge, or a
@@ -25,17 +25,49 @@
 //!    sideways at rest (a clipped placeholder, a half-cut column).
 //! 6. `stretch`: a segmented control's segments and a select hug their labels.
 //!
+//! 7. `rules`: a boundary has one device. Two parallel rules within 24 px of each other with
+//!    nothing but padding between them are one too many, and a rule directly under a section or
+//!    region title (a heading, or 15+ px at 600) draws a line under a name for the content it
+//!    names. The island header's rule is the one structural rule and is exempt from the second.
+//!    The tree has no fill or border field (Weft's `tree` step is outside this repo), so a rule is
+//!    a childless box at most 1.5 px high and 24 px wide, and "a rule plus a surface step" is not
+//!    detected.
+//!
+//! Parts (Settings › Appearance › Parts, `ui::part`); every case runs in both looks, Lines and
+//! Surfaces (`LAYOUT_LINT_PARTS=lines|surfaces` runs one), and a finding of the Surfaces look says
+//! `surfaces` after its case:
+//! 8. `parts`: a side of a split is a part; two parts are told apart by a divider (Lines) or a
+//!    gap (Surfaces), never by touching, and a look draws nothing of the other; no title strip
+//!    is made by hand (a `Role::Heading` in a pane's source).
+//! 9. `fill`: every grey fill (`color::well`, `color::strip`, `color::surface`, the theme's
+//!    sunken or raised fills) has a radius. `ui::part` gives a well its radius, its 1 px line
+//!    and its look. The tree has no fill or radius, so this reads a pane's source for a fill
+//!    with no `.radius(` in its builder chain.
+//! 10. `segment`: a segmented control's segments keep the room of their semibold words, so a
+//!    segment's width is the same chosen or not.
+//! 11. `alone`: a switch or a select is at the end of its label's line, not alone on a line
+//!    under it.
+//!
 //! § 6's rule 7 (copy: middle dots, eyebrows) is waived: the owner keeps React's words.
 //!
-//! Pane cases still waiting for their restyle are listed in `tests/layout_lint.allow`: their
-//! findings print but do not fail. A listed pane with no findings fails, so the line goes.
+//! Rules 1 to 7 are 0 for every pane. Rules 8 to 11 are 0 too, except what `tests/layout_lint.allow`
+//! lists for a pane still waiting for its restyle: `<pane> <lines|surfaces|source> <8-12>
+//! <count>`, the findings it has in that look today (`source` is the scan of its source). The
+//! found count must equal the listed one, so a count goes down and never up: more fails, fewer
+//! fails with the line to write, and a clean one fails until its line is deleted. A run of one
+//! look (`LAYOUT_LINT_PARTS`) compares only that look's lines.
 //! `LAYOUT_LINT_SHOTS=<dir>` also writes a picture of each case (`<case>-<W>x<H>-<theme>.png`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/fill.rs"]
+mod fill;
+mod net;
+#[path = "common/panes.rs"]
+mod pane_seed;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -50,21 +82,36 @@ use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 const TYPE_SCALE: [f32; 6] = [11.0, 12.0, 13.0, 15.0, 17.0, 22.0];
 /// The line heights `ui::text` gives its roles, px.
 const ROLE_LINES: [f32; 6] = [14.0, 16.0, 18.0, 20.0, 24.0, 28.0];
+/// The weights text is set in: regular and semibold.
 const WEIGHTS: [u16; 2] = [400, 600];
+/// The weight of the words of a tab (`ui::tab_words`) and of weft's own buttons, toggles and tags.
+const TAB_WEIGHT: u16 = 500;
 const SPACE_SCALE: [f32; 8] = [0.0, 2.0, 4.0, 8.0, 12.0, 16.0, 24.0, 40.0];
 const INSET: f32 = 16.0;
+/// The width of a well's line in Lines (`ui::part`'s `LINE`).
+const WELL_LINE: f32 = 1.0;
 const CONTROL_H: f32 = 32.0;
 const CHROME_CONTROL_H: f32 = 28.0;
 /// A segment's room each side of its label.
 const SEGMENT_PAD: f32 = 12.0;
 /// How much wider than its shown label a select may be: room for a longer option.
-const SELECT_SLACK: f32 = 96.0;
+const SELECT_SLACK: f32 = 160.0;
 const SIZES: [(u32, u32); 3] = [(900, 600), (1280, 800), (1512, 949)];
 const EPS: f32 = 0.5;
 /// A grid cell's padding at its end.
 const CELL_PAD: f32 = 8.0;
+/// The longest thing a label calls a word.
+const DATA_TOKEN: usize = 32;
 /// The panes, by the prefix of their keys.
-const PANES: [&str; 4] = ["history", "intercept", "repeater", "settings"];
+static PANES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    panes()
+        .into_iter()
+        .map(|(id, _)| id)
+        .chain(["settings".to_string()])
+        .collect()
+});
+/// One echo server for every page that sends a request.
+static ECHO: LazyLock<u16> = LazyLock::new(net::echo_server);
 
 // ---- Cases -------------------------------------------------------------------------------
 
@@ -82,29 +129,17 @@ const HISTORY_PAGES: &[(&str, &str)] = &[
     ("filter", "press history-chip-filter\n"),
     ("columns", "press history-chip-columns\n"),
 ];
-const SETTINGS_PAGES: &[(&str, &str)] = &[
-    ("appearance", "press settings-nav-appearance\n"),
-    ("target", "press settings-nav-target\n"),
-    ("proxy", "press settings-nav-proxy\n"),
-];
-/// Intercept with the proxy off: every tab the store or a file fills, and the rewrite dialog.
+/// Intercept with the proxy off: the held and handled lists, and the rules panel.
 const INTERCEPT_PAGES: &[(&str, &str)] = &[
-    ("queue", "press intercept-tab-queue\n"),
-    ("rules", "press intercept-tab-rules\n"),
-    ("history", "press intercept-tab-history\n"),
-    ("rewrite", "press intercept-tab-rewrite\n"),
+    ("queue", "press intercept-mode:0\n"),
+    ("rules", "press intercept-rules-open\ntick 100\nsettle\n"),
     (
-        "rewrite-dialog",
-        "press intercept-rewrite-add\ntick 100\nsettle\n",
+        "history",
+        "key Escape\ntick 100\nsettle\npress intercept-mode:1\n",
     ),
-    (
-        "ws",
-        "press intercept-rewrite-cancel\ntick 100\nsettle\npress intercept-tab-ws\n",
-    ),
-    ("luau", "press intercept-tab-luau\n"),
 ];
 
-const CASES: [Case; 6] = [
+const CASES: [Case; 4] = [
     Case {
         name: "history",
         setup: "",
@@ -121,21 +156,38 @@ const CASES: [Case; 6] = [
         pages: ONE_PAGE,
     },
     Case {
-        name: "settings",
-        setup: "key , cmd\n",
-        pages: SETTINGS_PAGES,
-    },
-    Case {
         name: "split",
         setup: "press shell-add\ntick 100\nsettle\npress shell-add:right-repeater\n",
         pages: ONE_PAGE,
     },
-    Case {
-        name: "settings-split",
-        setup: "key , cmd\ntick 100\nsettle\npress shell-split-right\ntick 100\nsettle\npress shell-split-right:menu:0\ntick 100\nsettle\npress shell-island-settings\n",
-        pages: SETTINGS_PAGES,
-    },
 ];
+
+/// How the window tells its parts apart (Settings › Appearance › Parts). Every case runs in
+/// both; `LAYOUT_LINT_PARTS=lines` or `surfaces` runs one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Look {
+    Lines,
+    Surfaces,
+}
+
+impl Look {
+    const ALL: [Look; 2] = [Look::Lines, Look::Surfaces];
+
+    fn id(self) -> &'static str {
+        match self {
+            Look::Lines => "lines",
+            Look::Surfaces => "surfaces",
+        }
+    }
+
+    /// The looks this run lints.
+    fn wanted() -> Vec<Look> {
+        match std::env::var("LAYOUT_LINT_PARTS").ok().as_deref() {
+            Some(only) => Look::ALL.into_iter().filter(|l| l.id() == only).collect(),
+            None => Look::ALL.to_vec(),
+        }
+    }
+}
 
 /// One dumped tree and where it came from.
 struct Shot {
@@ -143,6 +195,7 @@ struct Shot {
     page: String,
     size: (u32, u32),
     dark: bool,
+    look: Look,
     tree: Node,
 }
 
@@ -154,38 +207,87 @@ impl Shot {
             s.push('/');
             s.push_str(&self.page);
         }
+        if self.look == Look::Surfaces {
+            s.push_str(" surfaces");
+        }
         s
     }
 }
 
-/// The seeded workspace a case runs over: History's exchanges and two Repeater tabs.
-fn workspace(case: &str) -> PathBuf {
-    let folder = seed_history(&format!("lint-{case}"));
+/// The seeded workspace a case runs over: History's exchanges and two Repeater tabs, with the
+/// Appearance › Parts look saved the way Settings saves it.
+fn workspace(case: &str, look: Look) -> PathBuf {
+    // One folder per process: two runs at once must not wipe each other's workspace and trees.
+    let folder = seed_history(&format!("lint-{case}-{}-{}", look.id(), std::process::id()));
+    pane_seed::seed_panes(&folder);
     let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
-    let tab = |id: &str, name: &str, raw: &str| {
-        serde_json::json!({
-            "id": id, "name": name, "target": "https://shop.example", "raw": raw,
-            "redirectMode": "never", "autoContentLength": true, "http2": false,
-            "history": { "cursor": -1, "entries": [] },
-        })
-    };
-    let tabs = serde_json::json!({
-        "version": 2,
-        "activeTabId": "rep-1",
-        "tabs": [
-            tab("rep-1", "Request 1", "GET /api/products?q=apple HTTP/1.1\nHost: shop.example\nAccept: application/json\n\n"),
-            tab("rep-2", "Request 2", "POST /rest/user/login HTTP/1.1\nHost: shop.example\nContent-Type: application/json\n\n{\"email\":\"alice@shop.example\"}\n"),
-        ],
-    });
+    // The proxy on a port of the case's own: the default one may be the owner's running app's.
+    let listener = format!(
+        r#"{{"bind_address":"127.0.0.1","port":{}}}"#,
+        net::free_port()
+    );
+    store.set_kv("proxy_listener_json", &listener, T0).unwrap();
     store
-        .set_kv("repeater_tabs_v2", &tabs.to_string(), T0)
+        .set_kv(
+            "weft_appearance",
+            &serde_json::json!({ "parts": look.id() }).to_string(),
+            T0,
+        )
         .unwrap();
     folder
 }
 
-fn run_case(case: &'static Case) -> Vec<Shot> {
-    let folder = workspace(case.name);
+fn run_case(case: &'static Case, look: Look) -> Vec<Shot> {
+    run(case.name, case.name, case.setup, case.pages, false, look)
+}
+
+/// Runs `setup` then each page's steps once, in the light theme, over a fresh seeded workspace
+/// named for `slot`, and reads back the trees: one per page, theme and size. Shots are reported
+/// under `case`.
+fn run(
+    slot: &str,
+    case: &str,
+    setup: &str,
+    pages: &[(&str, &str)],
+    unreadable: bool,
+    look: Look,
+) -> Vec<Shot> {
+    let folder = workspace(slot, look);
+    if unreadable {
+        // What a pane keeps in the store, saved as something it cannot read.
+        let layout =
+            penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+        let store = WorkspaceStore::open(&layout.db_file).unwrap();
+        for kv in ["blue_incidents_v1", "remote_mcp_servers_json"] {
+            store.set_kv(kv, "{ not json", T0).unwrap();
+        }
+        // Policy & GRC: a chosen framework whose saved posture does not parse.
+        store.set_kv("grc.active", "nist_csf_2", T0).unwrap();
+        store
+            .set_kv("grc.posture.nist_csf_2", "{ not json", T0)
+            .unwrap();
+        // A vault row with no key file to open it: the vault reads "Unreadable".
+        store
+            .upsert_vault_secret_row(&penta_core::VaultSecretRow {
+                canonical_key: "engagement/api/token".into(),
+                env: "engagement".into(),
+                folder: "api".into(),
+                name: "token".into(),
+                sealed_record_json: "{}".into(),
+                updated_at_ms: T0,
+            })
+            .unwrap();
+        // A repository whose configuration includes another file, as a CI checkout's does: the
+        // Files panel says why it shows no git marks.
+        let git = folder.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(
+            git.join("config"),
+            "[includeIf \"gitdir:/\"]\n\tpath = elsewhere\n",
+        )
+        .unwrap();
+    }
     let dir = folder.parent().unwrap().join("trees");
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
@@ -198,23 +300,21 @@ fn run_case(case: &'static Case) -> Vec<Shot> {
         std::fs::create_dir_all(s).unwrap();
     }
     let (widest_w, widest_h) = SIZES[SIZES.len() - 1];
-    let mut script = format!(
-        "size {widest_w} {widest_h}\na11y on\nsettle\n{}tick 100\nsettle\n",
-        case.setup
-    );
+    let mut script =
+        format!("size {widest_w} {widest_h}\na11y on\nsettle\n{setup}tick 100\nsettle\n");
     let mut wanted = Vec::new();
-    for dark in [false, true] {
-        script.push_str(if dark { "dark on\n" } else { "dark off\n" });
-        let theme = if dark { "dark" } else { "light" };
-        for (page, steps) in case.pages {
-            script.push_str(&format!(
-                "size {widest_w} {widest_h}\nsettle\n{steps}tick 100\nsettle\n"
-            ));
+    for (page, steps) in pages {
+        script.push_str(&format!(
+            "dark off\nsize {widest_w} {widest_h}\nsettle\n{steps}tick 100\nsettle\n"
+        ));
+        for dark in [false, true] {
+            script.push_str(if dark { "dark on\n" } else { "dark off\n" });
+            let theme = if dark { "dark" } else { "light" };
             for (w, h) in SIZES {
                 let name = if page.is_empty() {
-                    format!("{}-{w}x{h}-{theme}", case.name)
+                    format!("{case}-{w}x{h}-{theme}")
                 } else {
-                    format!("{}-{page}-{w}x{h}-{theme}", case.name)
+                    format!("{case}-{page}-{w}x{h}-{theme}")
                 };
                 let file = dir.join(format!("{name}.json"));
                 script.push_str(&format!("size {w} {h}\nsettle\ntree {}\n", file.display()));
@@ -228,48 +328,187 @@ fn run_case(case: &'static Case) -> Vec<Shot> {
             }
         }
     }
-    let path = dir.join(format!("{}.weft", case.name));
+    let path = dir.join(format!("{case}.weft"));
     std::fs::write(&path, script).unwrap();
-    let out = app(&folder)
-        .env("HOME", &home)
+    let mut command = app(&folder);
+    command.env("HOME", &home);
+    if slot.starts_with("pane-terminal") {
+        // The terminal's pages replay recorded sessions: a shell's speed is no part of a layout.
+        command.env(
+            "PENTA_TERMINAL_REPLAY",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/layout_pages/terminal-replay"
+            ),
+        );
+    }
+    let out = command
         .args(["--script", &path.display().to_string()])
         .output()
         .expect("the app starts");
     assert!(
         out.status.success(),
-        "the {} case did not run:\n{}",
-        case.name,
+        "the {case} case did not run:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    wanted
+    let shots = wanted
         .into_iter()
         .map(|(page, size, dark, file)| {
             let raw = std::fs::read_to_string(&file).unwrap();
             let json: Value = serde_json::from_str(&raw).unwrap();
             Shot {
-                case: case.name.to_string(),
+                case: case.to_string(),
                 page: page.to_string(),
                 size,
                 dark,
+                look,
                 tree: Node::from(&json),
             }
         })
+        .collect();
+    // A case that ran leaves nothing behind: its workspace, home and trees are tens of
+    // megabytes, and there is one per pane. One that failed above keeps them to be read.
+    std::fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+    shots
+}
+
+/// Every pane the app has, as (id, title), read from the `Pane` enum's own tables so a new pane
+/// is linted the day it is added.
+fn panes() -> Vec<(String, String)> {
+    let src = std::fs::read_to_string("src/panes/mod.rs").unwrap();
+    let src = src.split("impl Pane {").nth(1).unwrap();
+    let table = |func: &str| -> Vec<(String, String)> {
+        let body = src.split(func).nth(1).unwrap();
+        body[..body.find("\n    }\n").unwrap()]
+            .lines()
+            .filter_map(|l| {
+                let (variant, value) = l.trim().strip_prefix("Pane::")?.split_once(" => \"")?;
+                Some((variant.to_string(), value.strip_suffix("\",")?.to_string()))
+            })
+            .collect()
+    };
+    let titles: HashMap<String, String> = table("pub fn title(self)").into_iter().collect();
+    table("pub fn id(self)")
+        .into_iter()
+        .map(|(variant, id)| (id, titles[&variant].clone()))
         .collect()
 }
 
+/// A pane's pages beyond the one it opens on: `tests/layout_pages/<id>.pages`, blocks of
+/// `== name` over the script steps that reach the page from the one before. In the steps,
+/// `{echo}` is the port of a server that answers every request, and `{free1}` and `{free2}` are
+/// ports nothing listens on: a page never names a port of its own. `{fixtures}` is the
+/// absolute path of `tests/fixtures`: a page never names a path of the machine it was written on.
+fn pane_pages(id: &str) -> Vec<(String, String)> {
+    let mut pages = vec![(String::new(), String::new())];
+    let files = std::iter::once(id).chain(
+        SUB_PAGES
+            .iter()
+            .filter(|(pane, _)| *pane == id)
+            .map(|(_, sub)| *sub),
+    );
+    for name in files {
+        pages_of(name, &mut pages);
+    }
+    pages
+}
+
+/// Panes that host another surface: the pages of `.1` (`tests/layout_pages/<.1>.pages`) are
+/// walked in the pane `.0` after its own, each file's first page opening its sub-tab.
+const SUB_PAGES: [(&str, &str); 1] = [("dynamic-re", "protocols")];
+
+/// Adds the pages of `tests/layout_pages/<name>.pages` to `pages`.
+fn pages_of(name: &str, pages: &mut Vec<(String, String)>) {
+    let id = name;
+    let file = Path::new("tests/layout_pages").join(format!("{id}.pages"));
+    let steps = std::fs::read_to_string(file).unwrap_or_default();
+    assert!(
+        !steps.contains("/Users/") && !steps.contains("/home/"),
+        "{id}.pages names a path of one machine; use {{fixtures}} or the workspace"
+    );
+    let steps = if steps.contains('{') {
+        steps
+            .replace("{echo}", &ECHO.to_string())
+            .replace("{jwt}", &fill::lab_jwt())
+            .replace("{free1}", &net::free_port().to_string())
+            .replace("{free2}", &net::free_port().to_string())
+            .replace(
+                "{fixtures}",
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures")
+                    .display()
+                    .to_string(),
+            )
+    } else {
+        steps
+    };
+    let mut open = false;
+    for line in steps.lines() {
+        match line.strip_prefix("== ") {
+            Some(name) => {
+                open = true;
+                pages.push((name.trim().to_string(), String::new()));
+            }
+            None if open => {
+                let steps = &mut pages.last_mut().unwrap().1;
+                steps.push_str(line);
+                steps.push('\n');
+            }
+            None => {}
+        }
+    }
+}
+
+/// Opens `title` from the command palette, walks the pages of `id` (a pane, or `shell` for the
+/// chrome's own menus, palette and tab strip) and lints them for what `id` draws. A pane with a
+/// `<id>.unreadable.pages` file is walked a second time, over a workspace whose stored lists do
+/// not parse, for the notices only that state shows.
+fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
+    let setup =
+        format!("key k cmd\ntick 100\nsettle\ntype {title}\ntick 100\nkey Enter\ntick 200\n");
+    let mut typer = Typer::new();
+    let mut found = Vec::new();
+    for look in Look::wanted() {
+        for (name, unreadable) in [(id.to_string(), false), (format!("{id}.unreadable"), true)] {
+            let pages = pane_pages(&name);
+            if unreadable && pages.len() == 1 {
+                continue;
+            }
+            let pages: Vec<(&str, &str)> = pages.iter().map(|(n, s)| (&**n, &**s)).collect();
+            found.extend(
+                run(
+                    &format!("pane-{name}"),
+                    &name,
+                    &setup,
+                    &pages,
+                    unreadable,
+                    look,
+                )
+                .iter()
+                .flat_map(|shot| lint_shot(&mut typer, shot))
+                .filter(|f| f.owner == id),
+            );
+        }
+    }
+    found.extend(source_findings(id));
+    found
+}
+
 /// Each case runs once however many tests read it.
-static RUNS: [LazyLock<Vec<Shot>>; 6] = [
-    LazyLock::new(|| run_case(&CASES[0])),
-    LazyLock::new(|| run_case(&CASES[1])),
-    LazyLock::new(|| run_case(&CASES[2])),
-    LazyLock::new(|| run_case(&CASES[3])),
-    LazyLock::new(|| run_case(&CASES[4])),
-    LazyLock::new(|| run_case(&CASES[5])),
+static RUNS: [LazyLock<Vec<Shot>>; 8] = [
+    LazyLock::new(|| run_case(&CASES[0], Look::Lines)),
+    LazyLock::new(|| run_case(&CASES[0], Look::Surfaces)),
+    LazyLock::new(|| run_case(&CASES[1], Look::Lines)),
+    LazyLock::new(|| run_case(&CASES[1], Look::Surfaces)),
+    LazyLock::new(|| run_case(&CASES[2], Look::Lines)),
+    LazyLock::new(|| run_case(&CASES[2], Look::Surfaces)),
+    LazyLock::new(|| run_case(&CASES[3], Look::Lines)),
+    LazyLock::new(|| run_case(&CASES[3], Look::Surfaces)),
 ];
 
-fn shots(name: &str) -> &'static [Shot] {
+fn shots(name: &str, look: Look) -> &'static [Shot] {
     let at = CASES.iter().position(|c| c.name == name).unwrap();
-    &RUNS[at]
+    &RUNS[at * 2 + Look::ALL.iter().position(|l| *l == look).unwrap()]
 }
 
 // ---- The tree ----------------------------------------------------------------------------
@@ -327,6 +566,8 @@ struct Node {
     placeholder: Option<String>,
     value: Option<String>,
     multiline: bool,
+    /// It reads pressed or not (a toggle or a chip): the kit sets its words medium.
+    toggle: bool,
     overlay: bool,
     leaving: bool,
     /// The scroll's (max_x, max_y), for a scroll view.
@@ -349,6 +590,7 @@ impl Node {
             placeholder: s("placeholder"),
             value: s("value"),
             multiline: v.get("multiline").and_then(Value::as_bool) == Some(true),
+            toggle: v.get("checked").is_some_and(|c| !c.is_null()),
             overlay: v.get("overlay").and_then(Value::as_bool) == Some(true),
             leaving: v.get("leaving").and_then(Value::as_bool) == Some(true),
             scroll: v.get("scroll").map(|sc| (f(sc, "max_x"), f(sc, "max_y"))),
@@ -493,27 +735,36 @@ impl Typer {
         out
     }
 
-    /// The face whose glyphs are exactly `b` wide, on the scale first.
-    fn identify(&mut self, s: &str, b: Rect) -> Ident {
+    /// The face whose glyphs are exactly `b` wide, on the scale first; `medium` (inside a tab)
+    /// also tries the tab weight.
+    fn identify(&mut self, s: &str, b: Rect, medium: bool) -> Ident {
         if s.contains('\n') {
             return Ident::Unknown;
         }
         let fits = |nw: f32, nh: f32, size: f32| (nw - b.w).abs() <= 0.35 && line_ok(b.h, nh, size);
+        // A box up to a pixel wider than a scale face's glyphs was given their width rounded up.
+        let mut stretched = false;
         for size in TYPE_SCALE {
-            for weight in WEIGHTS {
+            for weight in WEIGHTS.into_iter().chain([TAB_WEIGHT]) {
                 for mono in [false, true] {
                     for tabular in [false, true] {
                         let face = Face { size, weight, mono };
                         let (nw, nh) = self.measure(s, face, tabular, 0.0);
-                        if fits(nw, nh, size) {
+                        if weight == TAB_WEIGHT && !medium {
+                            continue;
+                        }
+                        if line_ok(b.h, nh, size) && (-0.35..=1.0).contains(&(b.w - nw)) {
                             return Ident::Known(face);
                         }
+                        stretched |= line_ok(b.h, nh, size) && nw < b.w;
                     }
                 }
             }
         }
-        // A text wider than its box at every scale size its line fits is cut, not small.
-        if self.narrowest(s, b.h).is_some_and(|n| n > b.w + EPS) {
+        // A text wider than its box at every scale size its line fits is cut, not small; one
+        // whose box has room for a scale face on its line may be that face, stretched by its
+        // column (a wrapping paragraph's last measure), not a larger one.
+        if stretched || self.narrowest(s, b.h).is_some_and(|n| n > b.w + EPS) {
             return Ident::Unknown;
         }
         for weight in [400, 500, 600, 700] {
@@ -609,16 +860,28 @@ enum Rule {
     Inset,
     Clip,
     Stretch,
+    Rules,
+    Parts,
+    Fill,
+    Segment,
+    Alone,
+    Card,
 }
 
 impl Rule {
-    const ALL: [Rule; 6] = [
+    const ALL: [Rule; 12] = [
         Rule::ControlSize,
         Rule::Type,
         Rule::Spacing,
         Rule::Inset,
         Rule::Clip,
         Rule::Stretch,
+        Rule::Rules,
+        Rule::Parts,
+        Rule::Fill,
+        Rule::Segment,
+        Rule::Alone,
+        Rule::Card,
     ];
 
     fn name(self) -> &'static str {
@@ -629,13 +892,34 @@ impl Rule {
             Rule::Inset => "4 inset",
             Rule::Clip => "5 clip",
             Rule::Stretch => "6 stretch",
+            Rule::Rules => "7 rules",
+            Rule::Parts => "8 parts",
+            Rule::Fill => "9 fill",
+            Rule::Segment => "10 segment",
+            Rule::Alone => "11 alone",
+            Rule::Card => "12 card",
         }
+    }
+
+    fn number(self) -> u8 {
+        Rule::ALL
+            .iter()
+            .position(|r| *r == self)
+            .map_or(0, |i| i as u8 + 1)
+    }
+
+    /// Rules 8 to 12 have a baseline; rules 1 to 7 are 0 for every pane, always.
+    fn baselined(self) -> bool {
+        self.number() >= 8
     }
 }
 
+#[derive(Debug)]
 struct Finding {
     owner: String,
     place: String,
+    /// The look it was found in; `None` for what the source scan finds, which has no look.
+    look: Option<Look>,
     rule: Rule,
     element: String,
     detail: String,
@@ -662,8 +946,14 @@ struct Ctx {
     /// In a select, whose shown option sits in a box as wide as its longest option.
     in_select: bool,
     tip: bool,
+    /// How many levels up the nearest tooltip is (0: the node's own).
+    tip_dist: Option<u8>,
     overlay: bool,
     in_cell: bool,
+    /// Inside a tab: its close button is 24 px.
+    in_tab: bool,
+    /// Inside a tab, a button or a tag: the kit's own words there are medium weight.
+    medium: bool,
     /// The grid cell a node is in.
     cell: Option<Rect>,
     /// Inside a kit component's parts: its spacing is the kit's.
@@ -676,6 +966,8 @@ struct Lint<'a> {
     typer: &'a mut Typer,
     lines: Vec<f32>,
     place: String,
+    window: Rect,
+    look: Look,
     out: Vec<Finding>,
 }
 
@@ -684,10 +976,50 @@ impl Lint<'_> {
         self.out.push(Finding {
             owner: ctx.owner.clone(),
             place: self.place.clone(),
+            look: Some(self.look),
             rule,
             element: node.name(),
             detail,
         });
+    }
+
+    /// Rule 5, an open menu: its panel is inside the window and every item of its own inside
+    /// the panel (a menu the kit cut to the room beside the pointer draws its last items past
+    /// its edge).
+    fn menu(&mut self, menu: &Node, ctx: &Ctx) {
+        fn items<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+            for k in &n.kids {
+                // A submenu is a menu of its own.
+                if k.role == "menu" || k.leaving {
+                    continue;
+                }
+                if k.role == "menuitem" && !k.b.empty() {
+                    out.push(k);
+                }
+                items(k, out);
+            }
+        }
+        let inside = |inner: &Rect, outer: &Rect| {
+            inner.x >= outer.x - EPS
+                && inner.y >= outer.y - EPS
+                && inner.right() <= outer.right() + EPS
+                && inner.bottom() <= outer.bottom() + EPS
+        };
+        if !inside(&menu.b, &self.window) {
+            self.report(ctx, Rule::Clip, menu, "leaves the window".to_string());
+        }
+        let mut own = Vec::new();
+        items(menu, &mut own);
+        for item in own {
+            if !inside(&item.b, &menu.b) {
+                self.report(
+                    ctx,
+                    Rule::Clip,
+                    item,
+                    "drawn past its menu's panel".to_string(),
+                );
+            }
+        }
     }
 
     fn walk(&mut self, n: &Node, ctx: &Ctx) {
@@ -712,9 +1044,14 @@ impl Lint<'_> {
         if ctx.owner == "shell"
             && let Some(pane) = PANES
                 .iter()
-                .find(|p| n.key.strip_prefix(**p).is_some_and(|k| k.starts_with('-')))
+                .filter(|p| {
+                    n.key
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|k| k.starts_with('-'))
+                })
+                .max_by_key(|p| p.len())
         {
-            ctx.owner = (*pane).to_string();
+            ctx.owner = pane.clone();
         }
         if n.key.starts_with("shell-island-")
             && !n.key.contains("-bar")
@@ -734,8 +1071,56 @@ impl Lint<'_> {
             };
             ctx.clip_by = "window".to_string();
         }
+        if n.role == "menu" {
+            self.menu(n, &ctx);
+        }
+        // Rule 5, a scroll fade: it is drawn from a point of the view it fades, in that view's
+        // own layer. One lifted to the window is drawn under the popup that holds its view,
+        // and over whatever lies beside a view scrolled out of sight.
+        for fade in n.kids.iter().filter(|k| k.key.contains("-fade-")) {
+            let b = &fade.b;
+            let inside = b.x >= n.b.x - EPS
+                && b.y >= n.b.y - EPS
+                && b.x <= n.b.right() + EPS
+                && b.y <= n.b.bottom() + EPS;
+            if fade.overlay {
+                self.report(
+                    &ctx,
+                    Rule::Clip,
+                    fade,
+                    "a fade lifted out of its scroll view's layer".to_string(),
+                );
+            } else if !inside {
+                self.report(
+                    &ctx,
+                    Rule::Clip,
+                    fade,
+                    format!("a fade drawn outside the view it fades ({})", n.key),
+                );
+            }
+        }
+        // The Settings popup is a page of its own: its panel is judged as a pane's body is.
+        if n.key == "settings-popup" {
+            ctx.overlay = false;
+            ctx.zone = Zone::Body;
+            ctx.clip = n.b;
+            ctx.clip_by = n.key.clone();
+        } else if n.key == "settings-head" {
+            ctx.zone = Zone::Chrome;
+        }
+        // The words a tooltip repeats are its element's own or that element's one child.
+        ctx.tip_dist = match n.tooltip {
+            Some(_) => Some(0),
+            None => ctx.tip_dist.map(|d| d.saturating_add(1)),
+        };
         if n.tooltip.is_some() {
             ctx.tip = true;
+        }
+        if n.role == "tab" {
+            ctx.in_tab = true;
+        }
+        if n.role == "tab" || n.control() || n.toggle || pill(n) {
+            ctx.medium = true;
         }
         if n.role == "cell" || n.role == "columnheader" {
             ctx.in_cell = true;
@@ -753,6 +1138,9 @@ impl Lint<'_> {
         }
         if ctx.in_control.is_none() && !ctx.in_kit {
             self.spacing(n, &ctx);
+            if matches!(ctx.zone, Zone::Body) && !ctx.overlay {
+                self.alone(n, &ctx);
+            }
         }
         self.stretch(n, &ctx);
 
@@ -795,14 +1183,17 @@ impl Lint<'_> {
             inner.clip_by = n.name();
         }
         // A field's frame, not its inner box, is the control: through its parts (`<key>:body`).
+        // A wrapper with no key of its own is still inside the frame.
         if field(n) {
             inner.frame = Some(n.b);
-        } else if !n.key.contains(':') {
+        } else if !n.key.is_empty() && !n.key.contains(':') {
             inner.frame = None;
         }
         // A kit code editor (`ui::code_editor`) is checked as one well: its gutter, line
         // paragraphs, header strip and the field laid over its lines are the kit's.
-        if code_editor(n) {
+        // Rendered Markdown is its content's typography and a pan-and-zoom canvas its own
+        // space: the kit lays both out, the pane only places them.
+        if code_editor(n) || markdown(n) || canvas(n) {
             return;
         }
         for k in &n.kids {
@@ -824,10 +1215,11 @@ impl Lint<'_> {
         let fills_cell = ctx
             .cell
             .is_some_and(|c| c.right() - n.b.right() <= CELL_PAD + EPS);
-        let ident = if ctx.in_select || fills_cell {
+        // Words under a tooltip are meant to be cut: their box is the room they were given.
+        let ident = if ctx.in_select || fills_cell || ctx.tip_dist.is_some_and(|d| d <= 1) {
             Ident::Unknown
         } else {
-            self.typer.identify(t, n.b)
+            self.typer.identify(t, n.b, ctx.medium)
         };
         match ident {
             Ident::Known(face) => {
@@ -842,7 +1234,9 @@ impl Lint<'_> {
                             if face.mono { "mono" } else { "sans" }
                         ),
                     );
-                } else if !WEIGHTS.contains(&face.weight) {
+                } else if !WEIGHTS.contains(&face.weight)
+                    && !(face.weight == TAB_WEIGHT && ctx.medium)
+                {
                     self.report(
                         ctx,
                         Rule::Type,
@@ -873,6 +1267,9 @@ impl Lint<'_> {
                         format!("a {} px line is no scale size's", n.b.h),
                     );
                 } else if single
+                    // A height that is also a whole number of smaller lines may be a wrapped
+                    // text, which is not cut.
+                    && !multi
                     && !t.contains('\n')
                     && let Some(narrow) = self.typer.narrowest(t, n.b.h)
                     && narrow > n.b.w + EPS
@@ -947,7 +1344,9 @@ impl Lint<'_> {
 
     // Rule 1.
     fn control(&mut self, n: &Node, ctx: &Ctx) {
-        if ctx.overlay || ctx.in_cell {
+        // A tab's close button is the tab's own part, 24 px; every other control in a tab is
+        // measured.
+        if ctx.overlay || ctx.in_cell || (ctx.in_tab && n.key.ends_with("-close")) {
             return;
         }
         let want = match ctx.zone {
@@ -959,7 +1358,15 @@ impl Lint<'_> {
         if matches!(n.role.as_str(), "switch" | "checkbox" | "slider") || n.multiline {
             return;
         }
-        let b = ctx.frame.unwrap_or(n.b);
+        // A tab strip is as high as the strip it is in: its tabs end on the strip's rule.
+        if n.role == "tablist" {
+            return;
+        }
+        // A part of a field (its input, a toggle in it) is as high as the field's frame.
+        let b = match ctx.frame {
+            Some(frame) if n.key.contains(':') => frame,
+            _ => n.b,
+        };
         if (b.h - want).abs() > EPS {
             self.report(
                 ctx,
@@ -981,7 +1388,7 @@ impl Lint<'_> {
         {
             return;
         }
-        let kids: Vec<&Node> = n.kids.iter().filter(|k| !k.leaving).collect();
+        let kids: Vec<&Node> = n.kids.iter().filter(|k| !k.leaving && !k.overlay).collect();
         if n.horizontal_kids() {
             let mut sorted = kids.clone();
             sorted.sort_by(|a, b| a.b.x.total_cmp(&b.b.x));
@@ -1018,13 +1425,23 @@ impl Lint<'_> {
             }
             // Centres: the controls and texts of a row that has a control in it.
             let has_control = kids.iter().any(|k| unwrap_control(k).is_some());
+            // A form row of fields under their labels: its button sits on the fields' line, the
+            // row's bottom.
+            let stacked = kids.iter().any(|k| {
+                unwrap_control(k).is_none() && k.vertical_kids() && k.kids.iter().any(field)
+            });
             if has_control && matches!(ctx.zone, Zone::Body | Zone::Chrome) && !ctx.in_cell {
                 for k in &kids {
-                    let item = unwrap_control(k)
-                        .map(|c| c.b)
-                        .or_else(|| (k.role == "text" && !k.b.empty()).then_some(k.b));
+                    let control = unwrap_control(k).map(|c| c.b);
+                    let on_fields_line = stacked
+                        && control.is_some_and(|b| {
+                            b.h <= CONTROL_H + EPS && (b.bottom() - n.b.bottom()).abs() <= EPS
+                        });
+                    let item =
+                        control.or_else(|| (k.role == "text" && !k.b.empty()).then_some(k.b));
                     if let Some(b) = item
                         && (b.cy() - n.b.cy()).abs() > EPS
+                        && !on_fields_line
                     {
                         self.report(
                             ctx,
@@ -1057,6 +1474,40 @@ impl Lint<'_> {
         }
     }
 
+    // Rule 11: a switch or a select goes at the end of its label's line (a settings row), not
+    // alone on a line of its own under the label.
+    fn alone(&mut self, n: &Node, ctx: &Ctx) {
+        if n.control() || n.kit() || !n.vertical_kids() {
+            return;
+        }
+        let mut kids: Vec<&Node> = n
+            .kids
+            .iter()
+            .filter(|k| !k.leaving && !k.overlay && !k.b.empty())
+            .collect();
+        kids.sort_by(|a, b| a.b.y.total_cmp(&b.b.y));
+        for pair in kids.windows(2) {
+            let (label, line) = (pair[0], pair[1]);
+            let Some(control) = unwrap_control(line) else {
+                continue;
+            };
+            if !matches!(control.role.as_str(), "switch" | "combobox") {
+                continue;
+            }
+            if words_only(label) && line.b.y >= label.b.bottom() - EPS {
+                self.report(
+                    ctx,
+                    Rule::Alone,
+                    control,
+                    format!(
+                        "alone on its line under {}; put it at the end of the label's line",
+                        label.name()
+                    ),
+                );
+            }
+        }
+    }
+
     // Rule 6.
     fn stretch(&mut self, n: &Node, ctx: &Ctx) {
         if n.role == "radiogroup" && n.horizontal_kids() {
@@ -1065,14 +1516,35 @@ impl Lint<'_> {
                     continue;
                 };
                 let words = label.text.as_deref().unwrap_or("");
-                let content = self.content_width(label, words);
-                let room = seg.b.w - content;
-                if room > 2.0 * SEGMENT_PAD + 2.0 {
+                // A segment's words are the body size, and semibold when it is chosen: every
+                // segment keeps the room of its bold words (the kit's 13 px either side), so
+                // its width is the same chosen or not, and hugs them.
+                let bold = Face {
+                    size: 13.0,
+                    weight: 600,
+                    mono: false,
+                };
+                let (bold_w, _) = self.typer.measure(words, bold, false, 0.0);
+                let want = bold_w + 2.0 * (SEGMENT_PAD + 1.0);
+                if seg.b.w + EPS < want {
+                    self.report(
+                        ctx,
+                        Rule::Segment,
+                        seg,
+                        format!(
+                            "segment {:.1} px but its bold label needs {want:.1} px: choosing it moves the others",
+                            seg.b.w
+                        ),
+                    );
+                    return;
+                }
+                // The kit measures its words to a whole pixel more.
+                if seg.b.w > want + 1.0 + EPS {
                     self.report(
                         ctx,
                         Rule::Stretch,
                         seg,
-                        format!("segment {:.0} px for a {:.0} px label", seg.b.w, content),
+                        format!("segment {:.0} px for a {:.0} px label", seg.b.w, bold_w),
                     );
                     return;
                 }
@@ -1099,11 +1571,16 @@ impl Lint<'_> {
         }
     }
 
-    /// The box is narrower than the text's longest word at the smallest scale size.
+    /// The box is narrower than the text's longest word at the smallest scale size. A run of
+    /// [`DATA_TOKEN`] characters or more is data (a URL, a hash, minified JSON), which a box is
+    /// right to break.
     fn breaks_a_word(&mut self, t: &str, w: f32) -> bool {
         let Some(word) = t.split_whitespace().max_by_key(|w| w.chars().count()) else {
             return false;
         };
+        if word.chars().count() >= DATA_TOKEN {
+            return false;
+        }
         let face = Face {
             size: TYPE_SCALE[0],
             weight: 400,
@@ -1114,11 +1591,26 @@ impl Lint<'_> {
     }
 
     fn content_width(&mut self, label: &Node, words: &str) -> f32 {
-        match self.typer.identify(words, label.b) {
+        match self.typer.identify(words, label.b, false) {
             Ident::Known(..) => label.b.w,
             Ident::Unknown => self.typer.narrowest(words, label.b.h).unwrap_or(label.b.w),
         }
     }
+}
+
+/// A label: text and boxes round it, no control and nothing but words in it.
+fn words_only(n: &Node) -> bool {
+    fn walk(n: &Node, words: &mut bool) -> bool {
+        if n.control() || n.role == "image" {
+            return false;
+        }
+        if n.role == "text" && n.text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            *words = true;
+        }
+        n.kids.iter().all(|k| walk(k, words))
+    }
+    let mut words = false;
+    walk(n, &mut words) && words
 }
 
 fn first_text(n: &Node) -> Option<&Node> {
@@ -1156,25 +1648,64 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
         clip_by: String::new(),
         in_control: None,
         tip: false,
+        tip_dist: None,
         overlay: false,
         in_cell: false,
+        in_tab: false,
+        medium: false,
         cell: None,
         in_kit: false,
         in_select: false,
         frame: None,
     };
-    for (_, leaf, _) in leaves {
+    let mut centred = Vec::new();
+    collect_centred(body, &mut centred);
+    let mut continued = Vec::new();
+    collect_continued(body, &mut continued);
+    let mut cut_tabs = Vec::new();
+    collect_cut_tabs(body, body.b, &mut cut_tabs);
+    // Only what is inside a cut tab (its own words and close button).
+    let mut in_cut_tab = Vec::new();
+    for tab in cut_tabs {
+        collect_all(tab, &mut in_cut_tab);
+    }
+    for (shown, leaf, _) in leaves {
+        // What is centred lands where its width puts it, not on the inset; a run that starts
+        // where the one before it ends is the same line of text going on.
+        if centred.iter().any(|c| std::ptr::eq(*c, leaf))
+            || continued.iter().any(|c| std::ptr::eq(*c, leaf))
+        {
+            continue;
+        }
         let b = leaf.b;
+        // Something a sideways scroll has cut on the left is scrolled content, not laid out
+        // there.
+        if shown.x > b.x + EPS || in_cut_tab.iter().any(|p| std::ptr::eq(*p, leaf)) {
+            continue;
+        }
         for (edge, top, bottom) in &edges {
-            if b.cy() < *top || b.cy() > *bottom {
+            // A leaf a scroll view cuts is in the region its shown part is in.
+            if shown.cy() < *top || shown.cy() > *bottom {
                 continue;
             }
             let off = b.x - edge;
-            if !(-EPS..28.0).contains(&off) {
+            // Up to 28: a region's words 12 in a well that is itself 16 in are double padding.
+            if !(-EPS..29.0).contains(&off) {
                 continue;
             }
-            let flush_well = (leaf.multiline || code_editor(leaf)) && off.abs() <= EPS;
-            if !flush_well && (off - INSET).abs() > EPS {
+            // An icon 28 in is an indent among rows, not words in a padded well.
+            if leaf.role == "image" && off >= 28.0 - EPS {
+                continue;
+            }
+            // A well and a pan-and-zoom canvas may fill their region edge to edge.
+            let flush_well =
+                (leaf.multiline || code_editor(leaf) || canvas(leaf)) && off.abs() <= EPS;
+            // A well in Lines is held in by the inset and its own 1 px line: its text area or
+            // editor starts inside that line.
+            let in_a_line = (leaf.multiline || code_editor(leaf))
+                && lint.look == Look::Lines
+                && (off - INSET - WELL_LINE).abs() <= EPS;
+            if !flush_well && !in_a_line && (off - INSET).abs() > EPS {
                 lint.report(
                     &ctx,
                     Rule::Inset,
@@ -1186,11 +1717,81 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
     }
 }
 
+/// The text runs of a row that start where the run before them ends, on its line: one line of
+/// text in several colours (a terminal row).
+fn collect_continued<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+    if !n.vertical_kids() {
+        let kids: Vec<&Node> = n.kids.iter().filter(|k| !k.b.empty()).collect();
+        for p in kids.windows(2) {
+            if p[1].kids.is_empty()
+                && (p[0].b.right() - p[1].b.x).abs() <= EPS
+                && (p[0].b.y - p[1].b.y).abs() <= EPS
+            {
+                out.push(p[1]);
+            }
+        }
+    }
+    for k in &n.kids {
+        collect_continued(k, out);
+    }
+}
+
+/// The tabs a sideways scroll has cut on the left: what is left of one in view is scrolled
+/// content, not laid out at the region's edge.
+fn collect_cut_tabs<'a>(n: &'a Node, clip: Rect, out: &mut Vec<&'a Node>) {
+    if n.role == "tab" && n.b.x < clip.x - EPS && n.b.right() > clip.x {
+        out.push(n);
+    }
+    let clip = if n.scroll.is_some() {
+        clip.clip(&n.b)
+    } else {
+        clip
+    };
+    for k in &n.kids {
+        collect_cut_tabs(k, clip, out);
+    }
+}
+
+/// `n` and everything under it.
+fn collect_all<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+    out.push(n);
+    for k in &n.kids {
+        collect_all(k, out);
+    }
+}
+
+/// The children of every column that centres them (an empty state's title over its message).
+fn collect_centred<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+    let kids: Vec<&Node> = n.kids.iter().filter(|k| !k.b.empty()).collect();
+    let cx = |k: &Node| k.b.x + k.b.w / 2.0;
+    if n.vertical_kids()
+        && kids.windows(2).all(|p| (cx(p[0]) - cx(p[1])).abs() <= EPS)
+        && kids.windows(2).any(|p| (p[0].b.w - p[1].b.w).abs() > EPS)
+    {
+        out.extend(kids.iter().copied());
+    }
+    for k in &n.kids {
+        collect_centred(k, out);
+    }
+}
+
 fn collect_vlines(n: &Node, out: &mut Vec<(f32, f32, f32)>) {
     if n.overlay || n.leaving {
         return;
     }
     for k in &n.kids {
+        // An editor's parts (its one-pixel source node, its caret) are not rules of the pane.
+        if code_editor(k) || markdown(k) || canvas(k) {
+            continue;
+        }
+        // A split's divider is a bar with its rule in the middle: the region on its far side
+        // starts where the bar ends, as the one before it ends where the bar starts.
+        if k.role == "splitter" {
+            if k.b.h > k.b.w {
+                out.push((k.b.right(), k.b.y, k.b.bottom()));
+            }
+            continue;
+        }
         if k.vline() || k.role == "separator" && k.b.h > k.b.w {
             out.push((k.b.right(), k.b.y, k.b.bottom()));
         }
@@ -1217,11 +1818,31 @@ fn code_editor(n: &Node) -> bool {
     !n.key.is_empty() && part("copy") && (part("source") || part("input"))
 }
 
-/// A tag or a badge: a small box round one text, which starts where the box does.
+/// A kit Markdown view: its blocks are keyed `<key>/b<n>`.
+fn markdown(n: &Node) -> bool {
+    !n.key.is_empty()
+        && n.kids.iter().any(|k| {
+            k.key
+                .strip_prefix(&n.key)
+                .is_some_and(|rest| rest.starts_with("/b"))
+        })
+}
+
+/// A kit pan-and-zoom view: it holds its canvas and its `<key>:reset` button.
+fn canvas(n: &Node) -> bool {
+    fn holds(n: &Node, key: &str) -> bool {
+        n.kids.iter().any(|k| k.key == key || holds(k, key))
+    }
+    !n.key.is_empty() && !n.key.contains(':') && holds(n, &format!("{}:reset", n.key))
+}
+
+/// A tag or a badge: a small box hugging one text, which starts where the box does. A full-width
+/// row holding one text (an editor's line) is not one.
 fn pill(n: &Node) -> bool {
     matches!(n.kids.as_slice(), [only] if only.role == "text")
         && n.b.h <= 24.0
         && n.b.h > n.kids[0].b.h + 2.0
+        && n.b.w <= n.kids[0].b.w + 2.0 * SEGMENT_PAD + EPS
 }
 
 fn find<'a>(n: &'a Node, pred: &dyn Fn(&Node) -> bool, out: &mut Vec<&'a Node>) {
@@ -1235,17 +1856,19 @@ fn find<'a>(n: &'a Node, pred: &dyn Fn(&Node) -> bool, out: &mut Vec<&'a Node>) 
 
 fn lint_shot(typer: &mut Typer, shot: &Shot) -> Vec<Finding> {
     let lines = single_lines(typer);
-    let mut lint = Lint {
-        typer,
-        lines,
-        place: shot.place(),
-        out: Vec::new(),
-    };
     let window = Rect {
         x: 0.0,
         y: 0.0,
         w: shot.size.0 as f32,
         h: shot.size.1 as f32,
+    };
+    let mut lint = Lint {
+        typer,
+        lines,
+        place: shot.place(),
+        window,
+        look: shot.look,
+        out: Vec::new(),
     };
     let ctx = Ctx {
         owner: "shell".to_string(),
@@ -1254,8 +1877,11 @@ fn lint_shot(typer: &mut Typer, shot: &Shot) -> Vec<Finding> {
         clip_by: "window".to_string(),
         in_control: None,
         tip: false,
+        tip_dist: None,
         overlay: false,
         in_cell: false,
+        in_tab: false,
+        medium: false,
         cell: None,
         in_kit: false,
         in_select: false,
@@ -1277,7 +1903,767 @@ fn lint_shot(typer: &mut Typer, shot: &Shot) -> Vec<Finding> {
         insets(&mut lint, body, &owner);
     }
     overlaps(&mut lint, &shot.tree, window);
+    let mut scopes = Vec::new();
+    rule_scopes(&shot.tree, "shell", &mut scopes);
+    for (scope, owner) in scopes {
+        rules(&mut lint, scope, &owner);
+        part_rules(&mut lint, scope, &owner);
+        if shot.look == Look::Lines {
+            cards(&mut lint, scope, &owner);
+        }
+    }
     lint.out
+}
+
+/// What rule 7 looks at as one piece: an island (its header, toolbar and body) or an overlay (a
+/// popover, a dialog, a menu), with its owner. Overlays are scopes of their own and are not part
+/// of what they open from.
+fn rule_scopes<'a>(n: &'a Node, owner: &str, out: &mut Vec<(&'a Node, String)>) {
+    if n.leaving {
+        return;
+    }
+    let body = n
+        .kids
+        .iter()
+        .find(|k| k.key.starts_with("shell-island-") && k.key.ends_with("-body"));
+    let mut owner = owner.to_string();
+    if let Some(body) = body {
+        owner = body
+            .key
+            .trim_start_matches("shell-island-")
+            .trim_end_matches("-body")
+            .to_string();
+        out.push((n, owner.clone()));
+    } else if n.overlay {
+        let pane = PANES
+            .iter()
+            .filter(|p| {
+                n.key
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|k| k.starts_with('-'))
+            })
+            .max_by_key(|p| p.len());
+        owner = pane.cloned().unwrap_or_else(|| "shell".to_string());
+        out.push((n, owner.clone()));
+    }
+    for k in &n.kids {
+        rule_scopes(k, &owner, out);
+    }
+}
+
+/// Whether `n` is a part (`ui::part`): it has a body keyed `<its key>-body`.
+fn is_part(n: &Node) -> bool {
+    !n.key.is_empty() && n.kids.iter().any(|k| k.key == format!("{}-body", n.key))
+}
+
+/// The part `n` is or opens with: through wrappers that hold one thing, to a depth of five. A
+/// nested split (three regions: one beside two) counts when both its sides do; the gutter round
+/// it is the split's own, a rule in Lines and the gap in Surfaces.
+fn opening_part(n: &Node) -> Option<&Node> {
+    if is_part(n) {
+        return Some(n);
+    }
+    for (i, bar) in n.kids.iter().enumerate() {
+        if bar.role == "splitter" && bar.key.ends_with(":divider") {
+            let side = |j: Option<usize>| j.and_then(|j| n.kids.get(j)).and_then(opening_part);
+            return (side(i.checked_sub(1)).is_some() && side(Some(i + 1)).is_some()).then_some(n);
+        }
+    }
+    let kids: Vec<&Node> = n.kids.iter().filter(|k| !k.b.nothing()).collect();
+    match kids.as_slice() {
+        [only] => opening_part(only),
+        _ => None,
+    }
+}
+
+/// Rule 8, over an island or an overlay: every side of a split is a part; two parts are told
+/// apart by a divider (Lines) or a gap (Surfaces), never by touching; a look draws nothing of
+/// the other (no rule between surfaces, no gap between lines).
+fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
+    let ctx = Ctx {
+        owner: owner.to_string(),
+        zone: Zone::Body,
+        clip: scope.b,
+        clip_by: scope.key.clone(),
+        in_control: None,
+        tip: false,
+        tip_dist: None,
+        overlay: false,
+        in_cell: false,
+        in_tab: false,
+        medium: false,
+        cell: None,
+        in_kit: false,
+        in_select: false,
+        frame: None,
+    };
+    fn walk(lint: &mut Lint, n: &Node, ctx: &Ctx) {
+        if n.leaving || n.b.empty() {
+            return;
+        }
+        // Another scope (an overlay) is judged as its own.
+        if n.overlay {
+            return;
+        }
+        // A split: side, bar, side.
+        for (i, bar) in n.kids.iter().enumerate() {
+            if bar.role != "splitter" || !bar.key.ends_with(":divider") {
+                continue;
+            }
+            for side in [i.checked_sub(1), Some(i + 1)]
+                .into_iter()
+                .flatten()
+                .filter_map(|j| n.kids.get(j))
+            {
+                if opening_part(side).is_none() {
+                    lint.report(
+                        ctx,
+                        Rule::Parts,
+                        side,
+                        format!(
+                            "a side of {} is not a part",
+                            bar.key.trim_end_matches(":divider")
+                        ),
+                    );
+                }
+            }
+        }
+        // Two parts side by side in one box with nothing between them.
+        for pair in n.kids.windows(2) {
+            if is_part(&pair[0]) && is_part(&pair[1]) {
+                let gap_y = pair[1].b.y - pair[0].b.bottom();
+                let gap_x = pair[1].b.x - pair[0].b.right();
+                if gap_y.abs() < 1.0 + EPS && pair[0].b.overlaps_x(&pair[1].b)
+                    || gap_x.abs() < 1.0 + EPS && pair[0].b.overlaps_y(&pair[1].b)
+                {
+                    lint.report(
+                        ctx,
+                        Rule::Parts,
+                        &pair[1],
+                        format!("touches {}: no divider and no gap", pair[0].name()),
+                    );
+                }
+            }
+        }
+        if lint.look == Look::Surfaces && n.key.ends_with(":divider") && n.b.w.min(n.b.h) <= 1.5 {
+            lint.report(ctx, Rule::Parts, n, "a line between surfaces".to_string());
+        }
+        for k in &n.kids {
+            walk(lint, k, ctx);
+        }
+    }
+    walk(lint, scope, &ctx);
+}
+
+/// Rules 8 and 9 for what a pane's source draws by hand: a strip made from a heading (the part's
+/// title strip is `ui::part`'s), and a grey fill or surface that is not a well or a part (a
+/// fill the kit gave no radius, border or look). Each is a finding at its line in the pane's
+/// files. `owner` is a pane id, `shell`, or `settings`.
+fn source_findings(owner: &str) -> Vec<Finding> {
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let id_of = |p: &Path| -> Option<String> {
+        let rel = p.strip_prefix("src").ok()?;
+        let mut parts = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string());
+        match parts.next()?.as_str() {
+            "shell" => Some("shell".to_string()),
+            "panes" => {
+                let first = parts.next()?;
+                let stem = first
+                    .strip_suffix(".rs")
+                    .unwrap_or(&first)
+                    .replace('_', "-");
+                PANES.contains(&stem).then_some(stem)
+            }
+            _ => None,
+        }
+    };
+    let mut all = Vec::new();
+    files(Path::new("src/panes"), &mut all);
+    files(Path::new("src/shell"), &mut all);
+    let mut out = Vec::new();
+    for path in all {
+        if id_of(&path).as_deref() != Some(owner) {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        // Test modules draw nothing the window shows.
+        let live = src.split("#[cfg(test)]").next().unwrap_or("");
+        let lines: Vec<&str> = live.lines().collect();
+        let mut hits: Vec<(usize, Rule, &str)> = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if line
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .contains("Role::Heading")
+            {
+                hits.push((
+                    i + 1,
+                    Rule::Parts,
+                    "a title strip made by hand: use ui::part",
+                ));
+            }
+        }
+        for at in unrounded_fills(live) {
+            hits.push((at, Rule::Fill, "a grey fill with no radius: use ui::part"));
+        }
+        for (line, rule, detail) in hits {
+            out.push(Finding {
+                owner: owner.to_string(),
+                place: format!("{}:{line}", path.display()),
+                look: None,
+                rule,
+                element: lines[line - 1].trim().chars().take(60).collect(),
+                detail: detail.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// The lines (1-based) of the grey fills (`color::well`, `color::strip`, `color::surface`, the
+/// theme's sunken or raised colours) that have no `.radius(` in their own builder chain: the
+/// same parenthesis group and the same statement, so a `.fill(` split over lines is read whole
+/// and a radius in another statement or another call does not count.
+///
+/// What it cannot see: a radius given by a helper the builder is passed to, or by the caller
+/// the builder is returned to; a fill by a colour that does not carry one of those names; a
+/// chain split over two statements (`let a = col().fill(..); a.radius(..)`) is a finding.
+fn unrounded_fills(src: &str) -> Vec<usize> {
+    const GREY: [&str; 5] = [
+        "color::well",
+        "color::strip",
+        "color::surface",
+        "colors.sunken",
+        "colors.raised",
+    ];
+    // Comments and the insides of strings are blanked, so their brackets and words count for nothing.
+    let mut c: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '/' && c.get(i + 1) == Some(&'/') {
+            while i < c.len() && c[i] != '\n' {
+                c[i] = ' ';
+                i += 1;
+            }
+        } else if c[i] == '"' {
+            i += 1;
+            while i < c.len() && c[i] != '"' {
+                if c[i] == '\\' && i + 1 < c.len() {
+                    c[i] = ' ';
+                    i += 1;
+                }
+                if c[i] != '\n' {
+                    c[i] = ' ';
+                }
+                i += 1;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    let text: String = c.iter().collect();
+    let starts = |at: usize, pat: &str| text[at..].starts_with(pat);
+    // Each position's chain: the innermost bracket group it is in and that group's statement.
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    let mut groups = 0;
+    let mut fills: Vec<((usize, usize), usize, usize)> = Vec::new();
+    let mut rounded: HashSet<(usize, usize)> = HashSet::new();
+    for (at, ch) in text.char_indices() {
+        let top = stack.last().copied().unwrap_or((0, 0));
+        match ch {
+            '(' | '[' | '{' => {
+                groups += 1;
+                stack.push((groups, 0));
+            }
+            ')' | ']' | '}' => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            ';' => {
+                if let Some(t) = stack.last_mut() {
+                    t.1 += 1;
+                }
+            }
+            '.' if starts(at, ".radius(") => {
+                rounded.insert(top);
+            }
+            '.' if starts(at, ".fill(") => fills.push((top, at, at + ".fill(".len())),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (chain, at, arg_from) in fills {
+        let mut depth = 1;
+        let mut end = arg_from;
+        for (k, ch) in text[arg_from..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                end = arg_from + k;
+                break;
+            }
+        }
+        let arg = &text[arg_from..end];
+        if GREY.iter().any(|m| arg.contains(m)) && !rounded.contains(&chain) {
+            out.push(text[..at].matches('\n').count() + 1);
+        }
+    }
+    out
+}
+
+/// Where the source draws a filled or bordered box with a radius that has a key: the file and
+/// line, the key's literal start, and whether the key goes on past it (a `format!` key).
+struct CardKey {
+    place: String,
+    key: String,
+    prefix: bool,
+}
+
+/// Every keyed box the panes, the shell and the kit draw with a fill or a border and a radius
+/// (in either look: which look draws it is not told by the source).
+static CARD_KEYS: LazyLock<Vec<CardKey>> = LazyLock::new(|| {
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    for dir in ["src/panes", "src/shell", "src/ui"] {
+        files(Path::new(dir), &mut all);
+    }
+    let mut out = Vec::new();
+    for path in all {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let live = src.split("#[cfg(test)]").next().unwrap_or("");
+        for (line, key, prefix) in card_chains(live) {
+            out.push(CardKey {
+                place: format!("{}:{line}", path.display()),
+                key,
+                prefix,
+            });
+        }
+    }
+    out
+});
+
+/// The keyed builder chains of `src` that give a fill or a border and a radius above 0: the
+/// line of the radius, the key's literal start and whether it goes on (`format!("{k}-x")` is
+/// the empty start, so it is no key). A chain is the same parenthesis group and the same
+/// statement, as in [`unrounded_fills`], with the same limits: a key or a radius given by a
+/// helper the chain is passed to, or by the caller it is returned to, is not seen.
+fn card_chains(src: &str) -> Vec<(usize, String, bool)> {
+    let orig: Vec<char> = src.chars().collect();
+    let mut c = orig.clone();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '/' && c.get(i + 1) == Some(&'/') {
+            while i < c.len() && c[i] != '\n' {
+                c[i] = ' ';
+                i += 1;
+            }
+        } else if c[i] == '"' {
+            i += 1;
+            while i < c.len() && c[i] != '"' {
+                if c[i] == '\\' && i + 1 < c.len() {
+                    c[i] = ' ';
+                    i += 1;
+                }
+                if c[i] != '\n' {
+                    c[i] = ' ';
+                }
+                i += 1;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    let starts = |at: usize, pat: &str| {
+        pat.chars()
+            .enumerate()
+            .all(|(k, ch)| c.get(at + k) == Some(&ch))
+    };
+    #[derive(Default)]
+    struct Chain {
+        key: Option<usize>,
+        fill: bool,
+        radius: Option<usize>,
+    }
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    let mut groups = 0;
+    let mut chains: HashMap<(usize, usize), Chain> = HashMap::new();
+    for (at, &ch) in c.iter().enumerate() {
+        let top = stack.last().copied().unwrap_or((0, 0));
+        match ch {
+            '(' | '[' | '{' => {
+                groups += 1;
+                stack.push((groups, 0));
+            }
+            ')' | ']' | '}' => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            ';' => {
+                if let Some(t) = stack.last_mut() {
+                    t.1 += 1;
+                }
+            }
+            '.' if starts(at, ".key(") => chains.entry(top).or_default().key = Some(at + 5),
+            '.' if starts(at, ".fill(") || starts(at, ".border(") => {
+                chains.entry(top).or_default().fill = true
+            }
+            '.' if starts(at, ".radius(") && !starts(at, ".radius(0.0)") => {
+                chains.entry(top).or_default().radius = Some(at)
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for chain in chains.into_values() {
+        let (Some(key), true, Some(radius)) = (chain.key, chain.fill, chain.radius) else {
+            continue;
+        };
+        // The key's words: `"abc"`, `&format!("abc{x}")`, `format!("abc")`.
+        let mut at = key;
+        while orig
+            .get(at)
+            .is_some_and(|ch| ch.is_whitespace() || *ch == '&')
+        {
+            at += 1;
+        }
+        let rest: String = orig[at..orig.len().min(at + 8)].iter().collect();
+        if rest.starts_with("format!(") {
+            at += "format!(".len();
+        }
+        if orig.get(at) != Some(&'"') {
+            continue;
+        }
+        let mut word = String::new();
+        let mut prefix = false;
+        for ch in &orig[at + 1..] {
+            match ch {
+                '"' => break,
+                '{' => {
+                    prefix = true;
+                    break;
+                }
+                _ => word.push(*ch),
+            }
+        }
+        if word.is_empty() {
+            continue;
+        }
+        let line = orig[..radius].iter().filter(|ch| **ch == '\n').count() + 1;
+        out.push((line, word, prefix));
+    }
+    out.sort();
+    out
+}
+
+/// The room a box has inside its region on each side (left, top, right, bottom), and on how
+/// many sides it is more than a hairline's.
+fn room_round(b: &Rect, region: &Rect) -> ([f32; 4], usize) {
+    let gaps = [
+        b.x - region.x,
+        b.y - region.y,
+        region.right() - b.right(),
+        region.bottom() - b.bottom(),
+    ];
+    (gaps, gaps.iter().filter(|g| **g > 1.5).count())
+}
+
+/// What the kit calls what it frames as a box: a part's well, a group of settings rows, a card.
+const CARD_SUFFIXES: [&str; 3] = ["-well", "-group", "-card"];
+
+/// The least a box is to be a card: wider than 160 px and taller than 96.
+const CARD_MIN: (f32, f32) = (160.0, 96.0);
+
+/// Rule 12, Lines only: a keyed box the source fills or outlines with a radius, large, with room
+/// round it on two sides or more inside its region, is a card; Lines has parts flush to their
+/// region and told apart by a hairline. A control (a field, a button, a chip), a floating
+/// thing (a popover, a menu, a dialog) and what is in one are not looked at.
+fn cards(lint: &mut Lint, scope: &Node, owner: &str) {
+    if scope.overlay {
+        return;
+    }
+    fn walk<'a>(lint: &mut Lint, n: &'a Node, up: &mut Vec<&'a Node>, ctx: &Ctx) {
+        if n.leaving || n.overlay || n.b.empty() {
+            return;
+        }
+        if n.b.w > CARD_MIN.0 && n.b.h > CARD_MIN.1 && !n.control() && !n.multiline {
+            let hit = CARD_KEYS
+                .iter()
+                .find(|k| {
+                    if k.prefix {
+                        n.key.starts_with(&k.key)
+                    } else {
+                        n.key == k.key
+                    }
+                })
+                .map(|k| k.place.as_str())
+                .or_else(|| {
+                    // The kit keys what it frames: a well, a settings group, a card.
+                    CARD_SUFFIXES
+                        .iter()
+                        .any(|s| n.key.ends_with(s))
+                        .then_some("the kit")
+                });
+            // The region: the nearest box that is bigger than this one.
+            let region = up.iter().rev().find(|a| {
+                a.b.x < n.b.x - EPS
+                    || a.b.y < n.b.y - EPS
+                    || a.b.right() > n.b.right() + EPS
+                    || a.b.bottom() > n.b.bottom() + EPS
+            });
+            if let (Some(hit), Some(region)) = (hit, region) {
+                let (gaps, room) = room_round(&n.b, &region.b);
+                if room >= 2 {
+                    lint.report(
+                        ctx,
+                        Rule::Card,
+                        n,
+                        format!(
+                            "{} draws a filled, rounded box {:.0}x{:.0} inset in `{}` (room {:.0}/{:.0}/{:.0}/{:.0}): a part is flush in Lines",
+                            hit, n.b.w, n.b.h, region.key, gaps[0], gaps[1], gaps[2], gaps[3]
+                        ),
+                    );
+                }
+            }
+        }
+        up.push(n);
+        for k in &n.kids {
+            walk(lint, k, up, ctx);
+        }
+        up.pop();
+    }
+    let ctx = Ctx {
+        owner: owner.to_string(),
+        zone: Zone::Body,
+        clip: scope.b,
+        clip_by: String::new(),
+        in_control: None,
+        tip: false,
+        tip_dist: None,
+        overlay: false,
+        in_cell: false,
+        in_tab: false,
+        medium: false,
+        cell: None,
+        in_kit: false,
+        in_select: false,
+        frame: None,
+    };
+    walk(lint, scope, &mut Vec::new(), &ctx);
+}
+
+/// A rule: a box with nothing in it, at most 1.5 px high and 24 px wide.
+fn hline(n: &Node) -> bool {
+    n.kids.is_empty()
+        && n.b.h > 0.0
+        && n.b.h <= 1.5
+        && n.b.w >= 24.0
+        && n.role != "splitter"
+        && !n.key.contains("-fade")
+}
+
+/// What a rule sits among: its rules and what shows between them.
+#[derive(Default)]
+struct Drawn {
+    rules: Vec<(Rect, String)>,
+    content: Vec<Rect>,
+}
+
+fn collect_rules(n: &Node, anchor: &str, root: bool, clip: Rect, out: &mut Drawn) {
+    if n.leaving || n.b.empty() && !n.kids.is_empty() || (n.overlay && !root) {
+        return;
+    }
+    // What a scroll view cuts is not drawn: a rule scrolled out of its body is not a rule.
+    let clip = if n.scroll.is_some() {
+        clip.clip(&n.b)
+    } else {
+        clip
+    };
+    let shown = n.b.clip(&clip);
+    if code_editor(n) || markdown(n) || canvas(n) {
+        if !shown.empty() {
+            out.content.push(shown);
+        }
+        return;
+    }
+    let anchor = if n.key.is_empty() { anchor } else { &n.key };
+    if hline(n) {
+        if !shown.empty() {
+            out.rules
+                .push((n.b, format!("{anchor}/rule@y{:.0}", n.b.y)));
+        }
+        return;
+    }
+    if (n.content()
+        || matches!(
+            n.role.as_str(),
+            "menuitem" | "row" | "cell" | "gridcell" | "listitem" | "option" | "tab" | "image"
+        ))
+        && !shown.empty()
+    {
+        out.content.push(shown);
+    }
+    for k in &n.kids {
+        collect_rules(k, anchor, false, clip, out);
+    }
+}
+
+/// Rule 7. See the module comment.
+fn rules(lint: &mut Lint, scope: &Node, owner: &str) {
+    let mut seen = Drawn::default();
+    collect_rules(scope, &scope.key, true, scope.b, &mut seen);
+    let mut sorted: Vec<&(Rect, String)> = seen.rules.iter().collect();
+    sorted.sort_by(|a, b| a.0.y.total_cmp(&b.0.y).then(a.0.x.total_cmp(&b.0.x)));
+    let ctx = Ctx {
+        owner: owner.to_string(),
+        zone: Zone::Other,
+        clip: lint.window,
+        clip_by: "window".to_string(),
+        in_control: None,
+        tip: false,
+        tip_dist: None,
+        overlay: false,
+        in_cell: false,
+        in_tab: false,
+        medium: false,
+        cell: None,
+        in_kit: false,
+        in_select: false,
+        frame: None,
+    };
+    for (i, (a, an)) in sorted.iter().enumerate() {
+        for (b, bn) in &sorted[i + 1..] {
+            let dy = (b.y - a.bottom()).max(0.0);
+            if dy >= 24.0 {
+                break;
+            }
+            let shared = a.right().min(b.right()) - a.x.max(b.x);
+            if shared < 0.5 * a.w.min(b.w) {
+                continue;
+            }
+            let (lo, hi) = (a.x.max(b.x), a.right().min(b.right()));
+            let between = seen.content.iter().any(|c| {
+                c.bottom() > a.bottom() + EPS
+                    && c.y < b.y - EPS
+                    && c.x < hi - EPS
+                    && c.right() > lo + EPS
+                    && !c.nothing()
+            });
+            if between {
+                continue;
+            }
+            lint.out.push(Finding {
+                owner: ctx.owner.clone(),
+                place: lint.place.clone(),
+                look: Some(lint.look),
+                rule: Rule::Rules,
+                element: an.clone(),
+                detail: format!(
+                    "parallel rules {dy:.0} px apart with only padding between them: {an} and {bn}"
+                ),
+            });
+        }
+    }
+    title_rules(lint, scope, &ctx);
+}
+
+/// A title in `n` that ends within 24 px above `y`: a heading, or text of 15+ px at 600.
+fn title_above(lint: &mut Lint, n: &Node, y: f32) -> Option<String> {
+    if n.leaving || n.overlay || n.b.empty() && !n.kids.is_empty() {
+        return None;
+    }
+    let near = n.b.bottom() <= y + EPS && y - n.b.bottom() <= 24.0;
+    if near && n.role == "heading" {
+        return Some(n.name());
+    }
+    if near
+        && n.role == "text"
+        && let Some(t) = n.text.as_deref().filter(|t| !t.trim().is_empty())
+        && let Ident::Known(face) = lint.typer.identify(t, n.b, false)
+        && face.size >= 15.0
+        && face.weight >= 600
+    {
+        return Some(n.name());
+    }
+    n.kids.iter().find_map(|k| title_above(lint, k, y))
+}
+
+fn title_rules(lint: &mut Lint, n: &Node, ctx: &Ctx) {
+    if n.leaving || n.b.empty() && !n.kids.is_empty() {
+        return;
+    }
+    if code_editor(n) || markdown(n) || canvas(n) {
+        return;
+    }
+    // The rule under an island's header is its one structural rule.
+    let tile = n
+        .kids
+        .iter()
+        .any(|k| k.key.starts_with("shell-island-") && k.key.ends_with("-body"));
+    if !tile {
+        let mut before: Option<&Node> = None;
+        for k in &n.kids {
+            if k.b.nothing() {
+                continue;
+            }
+            if hline(k)
+                && let Some(p) = before
+                && !hline(p)
+                && let Some(title) = title_above(lint, p, k.b.y)
+            {
+                let anchor = if n.key.is_empty() { "row" } else { &n.key };
+                lint.out.push(Finding {
+                    owner: ctx.owner.clone(),
+                    place: lint.place.clone(),
+                    look: Some(lint.look),
+                    rule: Rule::Rules,
+                    element: format!("{anchor}/rule@y{:.0}", k.b.y),
+                    detail: format!("a rule directly under the title {title}"),
+                });
+            }
+            before = Some(k);
+        }
+    }
+    for k in &n.kids {
+        if !(k.overlay && !n.overlay) {
+            title_rules(lint, k, ctx);
+        }
+    }
 }
 
 /// Rule 5, drawn over: two things that show do not cover one another (a segment's words over
@@ -1302,8 +2688,11 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
                     clip_by: String::new(),
                     in_control: None,
                     tip: false,
+                    tip_dist: None,
                     overlay: false,
                     in_cell: false,
+                    in_tab: false,
+                    medium: false,
                     cell: None,
                     in_kit: false,
                     in_select: false,
@@ -1317,7 +2706,8 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
 
 /// What shows: each text, picture and control, cut to the scroll views and the island it is in.
 fn collect_seen<'a>(n: &'a Node, clip: Rect, owner: &str, out: &mut Vec<(Rect, &'a Node, String)>) {
-    if n.overlay || n.leaving || n.b.empty() {
+    // A tab's hover copy of its words sits exactly over the words it replaces.
+    if n.overlay || n.leaving || n.b.empty() || n.key.starts_with("tab-ink:") {
         return;
     }
     let owner = n
@@ -1336,6 +2726,8 @@ fn collect_seen<'a>(n: &'a Node, clip: Rect, owner: &str, out: &mut Vec<(Rect, &
     let unit = n.control()
         || field(n)
         || code_editor(n)
+        || markdown(n)
+        || canvas(n)
         || (n.kit() && unwrap_control(n).is_some())
         || pill(n);
     if unit || n.content() {
@@ -1354,34 +2746,170 @@ fn collect_seen<'a>(n: &'a Node, clip: Rect, owner: &str, out: &mut Vec<(Rect, &
 
 // ---- The tests ----------------------------------------------------------------------------
 
-fn allowed() -> Vec<String> {
-    std::fs::read_to_string(Path::new("tests/layout_lint.allow"))
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_string)
-        .collect()
+/// Where a baselined finding was made: in one of the looks, or in a pane's source (which has no
+/// look and is scanned once).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Scope {
+    Look(Look),
+    Source,
+}
+
+impl Scope {
+    fn id(self) -> &'static str {
+        match self {
+            Scope::Look(l) => l.id(),
+            Scope::Source => "source",
+        }
+    }
+}
+
+/// One line of `tests/layout_lint.allow`: `<pane> <lines|surfaces|source> <8..11> <count>`, the
+/// findings of rule 8 to 11 the pane has in that look today.
+struct Entry {
+    pane: String,
+    scope: Scope,
+    rule: Rule,
+    count: usize,
+}
+
+/// The baseline. It holds counts for rules 8 to 12 only: rules 1 to 7 are 0 for every pane,
+/// with no baseline. A line that is not four words, names an unknown look or rule, has a count
+/// that is not a number above 0, or repeats another, is an error.
+fn parse_baseline(text: &str) -> Result<Vec<Entry>, String> {
+    let mut out: Vec<Entry> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = |why: &str| format!("tests/layout_lint.allow: `{line}`: {why}");
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [pane, look, rule, count] = words[..] else {
+            return Err(bad("want `<pane> <lines|surfaces|source> <8-12> <count>`"));
+        };
+        let scope = match look {
+            "lines" => Scope::Look(Look::Lines),
+            "surfaces" => Scope::Look(Look::Surfaces),
+            "source" => Scope::Source,
+            _ => return Err(bad("the look is lines, surfaces or source")),
+        };
+        let rule = rule
+            .parse::<u8>()
+            .ok()
+            .and_then(|n| Rule::ALL.into_iter().find(|r| r.number() == n))
+            .filter(|r| r.baselined())
+            .ok_or_else(|| bad("only rules 8 to 12 have a baseline"))?;
+        let count: usize = count
+            .parse()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| bad("the count is a number above 0; delete the line at 0"))?;
+        if out
+            .iter()
+            .any(|e| e.pane == pane && e.scope == scope && e.rule == rule)
+        {
+            return Err(bad("listed twice"));
+        }
+        out.push(Entry {
+            pane: pane.to_string(),
+            scope,
+            rule,
+            count,
+        });
+    }
+    Ok(out)
+}
+
+/// What is wrong with `owner`'s `found` against the baseline `allow`, run in `looks`: any
+/// finding of rule 1 to 7; and for each pane, look and rule from 8 to 12, a count that is not
+/// the listed one (an unlisted one is 0). It must match both ways, so the baseline goes down
+/// when a pane does and never up. A run of one look compares only that look's lines (and the
+/// source's). A run of a few of a pane's cases (`exact` false) sees only part of what the full
+/// run of the pane counts, so it fails only on more findings than listed.
+fn judge(owner: &str, found: &[Finding], looks: &[Look], allow: &str, exact: bool) -> Vec<String> {
+    let entries = match parse_baseline(allow) {
+        Ok(e) => e,
+        Err(e) => return vec![e],
+    };
+    let mut problems = Vec::new();
+    let mut hard: BTreeMap<u8, usize> = BTreeMap::new();
+    let mut have: BTreeMap<(Scope, u8), usize> = BTreeMap::new();
+    for f in found {
+        if f.rule.baselined() {
+            let scope = f.look.map_or(Scope::Source, Scope::Look);
+            *have.entry((scope, f.rule.number())).or_default() += 1;
+        } else {
+            *hard.entry(f.rule.number()).or_default() += 1;
+        }
+    }
+    for (rule, n) in hard {
+        problems.push(format!(
+            "rule {rule} has {n} findings: rules 1 to 7 are never baselined"
+        ));
+    }
+    let runs = |scope: Scope| match scope {
+        Scope::Look(l) => looks.contains(&l),
+        Scope::Source => true,
+    };
+    let mut listed: BTreeMap<(Scope, u8), usize> = BTreeMap::new();
+    for e in entries.iter().filter(|e| e.pane == owner && runs(e.scope)) {
+        listed.insert((e.scope, e.rule.number()), e.count);
+    }
+    let keys: BTreeSet<(Scope, u8)> = have.keys().chain(listed.keys()).copied().collect();
+    for key in keys {
+        let (scope, rule) = key;
+        let (found, listed) = (
+            have.get(&key).copied().unwrap_or(0),
+            listed.get(&key).copied().unwrap_or(0),
+        );
+        let line = |n: usize| format!("{owner} {} {rule} {n}", scope.id());
+        match (found, listed) {
+            (f, l) if f == l => {}
+            (f, l) if !exact && f < l => {}
+            (f, 0) => problems.push(format!(
+                "rule {rule} in {}: {f} findings and no line in tests/layout_lint.allow",
+                scope.id()
+            )),
+            (0, l) => problems.push(format!(
+                "rule {rule} in {} is clean: delete `{}` from tests/layout_lint.allow",
+                scope.id(),
+                line(l)
+            )),
+            (f, l) if f < l => problems.push(format!(
+                "rule {rule} in {}: {f} findings, listed {l}: lower it to `{}`",
+                scope.id(),
+                line(f)
+            )),
+            (f, l) => problems.push(format!(
+                "rule {rule} in {}: {f} findings, over the {l} listed",
+                scope.id()
+            )),
+        }
+    }
+    problems
 }
 
 /// Lints `cases` for what `owner` draws; fails unless clean or allow-listed.
 fn check(owner: &str, cases: &[&str]) {
     let mut typer = Typer::new();
     let mut found = Vec::new();
-    for case in cases {
-        for shot in shots(case) {
-            found.extend(
-                lint_shot(&mut typer, shot)
-                    .into_iter()
-                    .filter(|f| f.owner == owner),
-            );
+    for look in Look::wanted() {
+        for case in cases {
+            for shot in shots(case, look) {
+                found.extend(
+                    lint_shot(&mut typer, shot)
+                        .into_iter()
+                        .filter(|f| f.owner == owner),
+                );
+            }
         }
     }
-    verdict(owner, &found);
+    found.extend(source_findings(owner));
+    verdict(owner, &found, &Look::wanted(), false);
 }
 
-/// Prints `owner`'s findings; fails unless they are none or the owner is allow-listed.
-fn verdict(owner: &str, found: &[Finding]) {
+/// Prints `owner`'s findings and the baseline lines they would make; fails on what `judge`
+/// finds in them.
+fn verdict(owner: &str, found: &[Finding], looks: &[Look], exact: bool) {
     let mut counts: BTreeMap<Rule, usize> = BTreeMap::new();
     for f in found {
         *counts.entry(f.rule).or_default() += 1;
@@ -1391,6 +2919,14 @@ fn verdict(owner: &str, found: &[Finding]) {
         .map(|r| format!("{}={}", r.name(), counts.get(r).copied().unwrap_or(0)))
         .collect();
     println!("{owner}: {} findings: {}", found.len(), summary.join(", "));
+    let mut lines: BTreeMap<(Scope, u8), usize> = BTreeMap::new();
+    for f in found.iter().filter(|f| f.rule.baselined()) {
+        let scope = f.look.map_or(Scope::Source, Scope::Look);
+        *lines.entry((scope, f.rule.number())).or_default() += 1;
+    }
+    for ((scope, rule), n) in lines {
+        println!("baseline: {owner} {} {rule} {n}", scope.id());
+    }
     for f in found {
         println!(
             "{}@{}: {}: {}: {}",
@@ -1401,35 +2937,14 @@ fn verdict(owner: &str, found: &[Finding]) {
             f.detail
         );
     }
-    let listed = allowed().iter().any(|a| a == owner);
-    if listed {
-        assert!(
-            !found.is_empty(),
-            "{owner} is clean: delete its line from tests/layout_lint.allow"
-        );
-    } else {
-        assert!(found.is_empty(), "{owner}: {} layout findings", found.len());
-    }
+    let allow = std::fs::read_to_string(Path::new("tests/layout_lint.allow")).unwrap_or_default();
+    let problems = judge(owner, found, looks, &allow, exact);
+    assert!(problems.is_empty(), "{owner}:\n  {}", problems.join("\n  "));
 }
 
 #[test]
 fn shell() {
-    check(
-        "shell",
-        &[
-            "history",
-            "intercept",
-            "repeater",
-            "settings",
-            "split",
-            "settings-split",
-        ],
-    );
-}
-
-#[test]
-fn settings() {
-    check("settings", &["settings", "settings-split"]);
+    check("shell", &["history", "intercept", "repeater", "split"]);
 }
 
 #[test]
@@ -1447,8 +2962,61 @@ fn repeater() {
     check("repeater", &["repeater", "split"]);
 }
 
+/// Every pane, every page it lists, at every size and theme: `LAYOUT_LINT_PANE=<id>` runs one.
+#[test]
+fn every_pane() {
+    let only = std::env::var("LAYOUT_LINT_PANE").ok();
+    // The shell's own pages are walked over HTTP History; Settings is the popup the palette's
+    // Settings row opens.
+    let panes: Vec<(String, String)> = panes()
+        .into_iter()
+        .chain([
+            ("shell".to_string(), "HTTP History".to_string()),
+            ("settings".to_string(), "Settings".to_string()),
+        ])
+        .filter(|(id, _)| only.as_deref().is_none_or(|o| o == id))
+        .collect();
+    assert!(!panes.is_empty(), "no pane is named {only:?}");
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found = std::sync::Mutex::new(BTreeMap::new());
+    let broken = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..workers.min(panes.len()) {
+            s.spawn(|| {
+                while let Some((id, title)) =
+                    panes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    // A pane whose script cannot run is reported with the rest, not instead of them.
+                    match std::panic::catch_unwind(|| pane_findings(id, title)) {
+                        Ok(list) => {
+                            found.lock().unwrap().insert(id.clone(), list);
+                        }
+                        Err(_) => broken.lock().unwrap().push(id.clone()),
+                    }
+                }
+            });
+        }
+    });
+    let found = found.into_inner().unwrap();
+    let failed: Vec<&String> = found
+        .iter()
+        .filter(|(owner, list)| {
+            std::panic::catch_unwind(|| verdict(owner, list, &Look::wanted(), true)).is_err()
+        })
+        .map(|(owner, _)| owner)
+        .collect();
+    let broken = broken.into_inner().unwrap();
+    assert!(
+        broken.is_empty(),
+        "the script of {broken:?} did not run (layout findings in {failed:?})"
+    );
+    assert!(failed.is_empty(), "layout findings in {failed:?}");
+}
+
 /// Lints tree files another test wrote (the `tree` step's JSON, named
-/// `<state>-<W>x<H>-<light|dark>.json`) for states a script cannot reach, such as a live proxy's
+/// `<state>-<W>x<H>-<light|dark>.json`; a state ending in `surfaces` is the Surfaces look) for
+/// states a script cannot reach, such as a live proxy's
 /// held rows: `LAYOUT_LINT_TREES=<dir> [LAYOUT_LINT_OWNER=<owner>] cargo test --test layout_lint
 /// trees -- --ignored`. Without an owner, every owner found is judged.
 #[test]
@@ -1468,6 +3036,7 @@ fn trees() {
         Path::new(&dir).display()
     );
     let mut typer = Typer::new();
+    let mut looks: Vec<Look> = Vec::new();
     let mut found: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
     for file in files {
         let stem = file.file_stem().unwrap().to_string_lossy().into_owned();
@@ -1488,8 +3057,16 @@ fn trees() {
             page: String::new(),
             size: (w.parse().unwrap(), h.parse().unwrap()),
             dark,
+            look: if state.ends_with("surfaces") {
+                Look::Surfaces
+            } else {
+                Look::Lines
+            },
             tree: Node::from(&json),
         };
+        if !looks.contains(&shot.look) {
+            looks.push(shot.look);
+        }
         for f in lint_shot(&mut typer, &shot) {
             if only.as_deref().is_none_or(|o| o == f.owner) {
                 found.entry(f.owner.clone()).or_default().push(f);
@@ -1499,7 +3076,312 @@ fn trees() {
     if let Some(owner) = &only {
         found.entry(owner.clone()).or_default();
     }
-    for (owner, list) in &found {
-        verdict(owner, list);
+    // Every owner prints before any fails, so one run shows the whole app.
+    let failed: Vec<&String> = found
+        .iter()
+        .filter(|(owner, list)| {
+            std::panic::catch_unwind(|| verdict(owner, list, &looks, false)).is_err()
+        })
+        .map(|(owner, _)| owner)
+        .collect();
+    assert!(failed.is_empty(), "layout findings in {failed:?}");
+}
+
+#[cfg(test)]
+mod baseline {
+    use super::*;
+
+    #[test]
+    fn a_box_inset_on_two_sides_is_room_and_a_flush_one_is_not() {
+        let region = Rect {
+            x: 0.0,
+            y: 40.0,
+            w: 800.0,
+            h: 500.0,
+        };
+        let inset = Rect {
+            x: 16.0,
+            y: 56.0,
+            w: 768.0,
+            h: 400.0,
+        };
+        let flush = Rect {
+            x: 0.0,
+            y: 40.0,
+            w: 800.0,
+            h: 400.0,
+        };
+        assert_eq!(room_round(&inset, &region).1, 4);
+        // Flush on the left, top and right, with the foot of the region below it: one side.
+        assert_eq!(room_round(&flush, &region).1, 1);
+    }
+
+    #[test]
+    fn a_keyed_chain_with_a_fill_and_a_radius_is_a_card_and_the_rest_is_not() {
+        let src = "fn a() {\n    col().key(\"card-a\").fill(color::well(t)).radius(8.0);\n    col().key(format!(\"card-{i}-x\")).border(1.0, c).radius(r);\n    col().key(\"square\").fill(c).radius(0.0);\n    col().key(\"bare\").radius(8.0);\n    col().fill(c).radius(8.0);\n    col().key(format!(\"{k}-w\")).fill(c).radius(8.0);\n    // col().key(\"gone\").fill(c).radius(8.0);\n}\n";
+        assert_eq!(
+            card_chains(src),
+            vec![
+                (2, "card-a".to_string(), false),
+                (3, "card-".to_string(), true)
+            ]
+        );
+    }
+
+    fn found(rule: Rule, look: Option<Look>, n: usize) -> Vec<Finding> {
+        (0..n)
+            .map(|i| Finding {
+                owner: "p".to_string(),
+                place: format!("place{i}"),
+                look,
+                rule,
+                element: String::new(),
+                detail: String::new(),
+            })
+            .collect()
+    }
+
+    const BOTH: [Look; 2] = [Look::Lines, Look::Surfaces];
+
+    #[test]
+    fn a_pane_with_a_spacing_or_inset_finding_fails_even_when_listed() {
+        let mut list = found(Rule::Inset, Some(Look::Lines), 1);
+        list.extend(found(Rule::Parts, Some(Look::Lines), 2));
+        let allow = "p lines 8 2\np lines 4 1\n";
+        assert!(parse_baseline(allow).is_err(), "rule 4 cannot be listed");
+        let problems = judge("p", &list, &BOTH, "p lines 8 2\n", true);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("rules 1 to 7"));
+    }
+
+    #[test]
+    fn fewer_or_more_findings_than_listed_fail() {
+        let allow = "p lines 8 3\n";
+        let few = found(Rule::Parts, Some(Look::Lines), 2);
+        let more = found(Rule::Parts, Some(Look::Lines), 4);
+        let same = found(Rule::Parts, Some(Look::Lines), 3);
+        assert!(judge("p", &same, &[Look::Lines], allow, true).is_empty());
+        let p = judge("p", &few, &[Look::Lines], allow, true);
+        assert!(
+            p.len() == 1 && p[0].contains("lower it to `p lines 8 2`"),
+            "{p:?}"
+        );
+        let p = judge("p", &more, &[Look::Lines], allow, true);
+        assert!(p.len() == 1 && p[0].contains("over the 3 listed"), "{p:?}");
+        let p = judge("p", &[], &[Look::Lines], allow, true);
+        assert!(
+            p.len() == 1 && p[0].contains("delete `p lines 8 3`"),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn a_run_of_some_cases_fails_only_on_more_than_listed() {
+        let allow = "p lines 8 3\n";
+        let few = found(Rule::Parts, Some(Look::Lines), 1);
+        let more = found(Rule::Parts, Some(Look::Lines), 4);
+        assert!(judge("p", &few, &[Look::Lines], allow, false).is_empty());
+        assert!(judge("p", &[], &[Look::Lines], allow, false).is_empty());
+        assert_eq!(judge("p", &more, &[Look::Lines], allow, false).len(), 1);
+    }
+
+    #[test]
+    fn an_unlisted_pane_with_a_parts_finding_fails() {
+        let list = found(Rule::Parts, Some(Look::Surfaces), 1);
+        let p = judge("p", &list, &BOTH, "other lines 8 5\n", true);
+        assert!(p.len() == 1 && p[0].contains("no line"), "{p:?}");
+        let src = found(Rule::Fill, None, 1);
+        assert_eq!(judge("p", &src, &BOTH, "", true).len(), 1);
+    }
+
+    #[test]
+    fn a_malformed_line_fails() {
+        for bad in [
+            "p lines 8",
+            "p lines 8 0",
+            "p lines x 3",
+            "p sideways 8 3",
+            "p lines 8 3 extra",
+            "p lines 13 3",
+            "p lines 8 3\np lines 8 4",
+        ] {
+            assert!(parse_baseline(bad).is_err(), "{bad}");
+            assert_eq!(judge("p", &[], &BOTH, bad, true).len(), 1, "{bad}");
+        }
+        assert!(parse_baseline("# a note\n\np source 9 2\np lines 12 1\n").is_ok());
+    }
+
+    #[test]
+    fn a_run_of_one_look_compares_only_that_looks_lines() {
+        let allow = "p lines 8 2\np surfaces 8 5\n";
+        let list = found(Rule::Parts, Some(Look::Lines), 2);
+        assert!(judge("p", &list, &[Look::Lines], allow, true).is_empty());
+        assert_eq!(judge("p", &list, &BOTH, allow, true).len(), 1);
+    }
+
+    #[test]
+    fn a_fill_is_rounded_by_a_radius_in_its_own_chain_only() {
+        let rounded = "fn a() { col().radius(8.0).fill(ui::color::well(t)).child(x) }";
+        assert!(unrounded_fills(rounded).is_empty());
+        let split = "fn a() {\n    col()\n        .fill(\n            ui::color::well(t),\n        )\n        .child(x)\n}";
+        assert_eq!(unrounded_fills(split), vec![3]);
+        let elsewhere = "fn a() {\n    let a = col().fill(ui::color::well(t));\n    let b = col().radius(8.0);\n}";
+        assert_eq!(unrounded_fills(elsewhere), vec![2]);
+        let inner = "fn a() { col().radius(8.0).child(el().fill(ui::color::well(t))) }";
+        assert_eq!(unrounded_fills(inner), vec![1]);
+        let commented =
+            "fn a() {\n    // .fill(color::well(t))\n    let s = \".fill(color::well(t))\";\n}";
+        assert!(unrounded_fills(commented).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod rules_self {
+    use super::*;
+    use serde_json::json;
+
+    fn ctx(zone: Zone, in_tab: bool) -> Ctx {
+        Ctx {
+            owner: "p".to_string(),
+            zone,
+            clip: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 2000.0,
+                h: 2000.0,
+            },
+            clip_by: "window".to_string(),
+            in_control: None,
+            tip: false,
+            tip_dist: None,
+            overlay: false,
+            in_cell: false,
+            in_tab,
+            medium: in_tab,
+            cell: None,
+            in_kit: false,
+            in_select: false,
+            frame: None,
+        }
+    }
+
+    fn b(x: f32, y: f32, w: f32, h: f32) -> Value {
+        json!({ "x": x, "y": y, "w": w, "h": h })
+    }
+
+    fn with_lint<T>(f: impl FnOnce(&mut Lint) -> T) -> (T, Vec<Finding>) {
+        let mut typer = Typer::new();
+        let lines = single_lines(&mut typer);
+        let mut lint = Lint {
+            typer: &mut typer,
+            lines,
+            place: "1280x800 light t".to_string(),
+            window: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 2000.0,
+                h: 2000.0,
+            },
+            look: Look::Lines,
+            out: Vec::new(),
+        };
+        let r = f(&mut lint);
+        (r, lint.out)
+    }
+
+    fn words_at(weight: u16, in_tab: bool) -> Vec<Finding> {
+        with_lint(|lint| {
+            let face = Face {
+                size: 13.0,
+                weight,
+                mono: false,
+            };
+            let (w, h) = lint.typer.measure("Request", face, false, 0.0);
+            let n = Node::from(&json!({
+                "role": "text", "text": "Request", "bounds": b(16.0, 10.0, w, h)
+            }));
+            lint.text(&n, &ctx(Zone::Body, in_tab));
+        })
+        .1
+    }
+
+    #[test]
+    fn medium_weight_words_are_only_looked_for_where_the_kit_sets_them() {
+        let mut typer = Typer::new();
+        let face = Face {
+            size: 13.0,
+            weight: 500,
+            mono: false,
+        };
+        let (w, h) = typer.measure("Request", face, false, 0.0);
+        let at = Rect {
+            x: 16.0,
+            y: 10.0,
+            w,
+            h,
+        };
+        assert!(matches!(typer.identify("Request", at, true), Ident::Known(f) if f.weight == 500));
+        assert!(
+            !matches!(typer.identify("Request", at, false), Ident::Known(f) if f.weight == 500),
+            "outside a tab, button, toggle or tag a width cannot say 500"
+        );
+        assert!(!WEIGHTS.contains(&500), "rule 2 allows 400 and 600 only");
+        assert_eq!(words_at(500, true).len(), 0);
+        assert_eq!(words_at(400, false).len() + words_at(600, false).len(), 0);
+    }
+
+    #[test]
+    fn a_control_in_a_tab_is_measured_unless_it_is_the_close_button() {
+        let measured = |key: &str| {
+            with_lint(|lint| {
+                let n = Node::from(&json!({
+                    "role": "button", "key": key, "bounds": b(100.0, 0.0, 24.0, 24.0)
+                }));
+                lint.control(&n, &ctx(Zone::Body, true));
+            })
+            .1
+        };
+        assert!(measured("t-tab-1-close").is_empty());
+        let out = measured("t-tab-1-pin");
+        assert!(
+            out.len() == 1 && out[0].rule == Rule::ControlSize,
+            "{out:?}"
+        );
+    }
+
+    /// A body 800 wide with one sideways-scrolling strip holding a tab scrolled out on the
+    /// left (its close button at 17.5 px) and a stray word at 5 px.
+    fn inset_findings(stray_at: f32, cut_tab: bool) -> Vec<Finding> {
+        let text = |t: &str, x: f32| json!({ "role": "text", "text": t, "bounds": b(x, 10.0, 40.0, 16.0) });
+        let tab_x = if cut_tab { -100.0 } else { 100.0 };
+        let tab_inner = if cut_tab { 17.5 } else { 116.0 };
+        let strip = json!({
+            "role": "generic", "key": "strip", "scroll": { "max_x": 300.0, "max_y": 0.0 },
+            "bounds": b(0.0, 0.0, 800.0, 40.0),
+            "children": [
+                { "role": "tab", "key": "tab", "bounds": b(tab_x, 0.0, 200.0, 40.0),
+                  "children": [text("close", tab_inner)] },
+                text("stray", stray_at),
+            ]
+        });
+        let body = Node::from(&json!({
+            "role": "generic", "key": "shell-island-t-body", "bounds": b(0.0, 0.0, 800.0, 400.0),
+            "children": [strip]
+        }));
+        with_lint(|lint| insets(lint, &body, "t")).1
+    }
+
+    #[test]
+    fn the_inset_rule_skips_only_what_a_sideways_scroll_cut_on_the_left() {
+        // Nothing cut: both a tab's words at 17.5 and a stray word at 5 are findings.
+        let out = inset_findings(5.0, false);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].detail.contains("5.0 px"), "{out:?}");
+        // The cut tab's own words are skipped; the stray word in the same scroll view is not.
+        let out = inset_findings(5.0, true);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].detail.contains("5.0 px"), "{out:?}");
+        // With nothing stray, the cut tab alone is clean; an uncut tab's words at 17.5 are not.
+        assert!(inset_findings(16.0, true).is_empty());
     }
 }

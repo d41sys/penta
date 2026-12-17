@@ -2,7 +2,7 @@
 # Toolchain is pinned in rust-toolchain.toml.
 DESKTOP := apps/desktop/Cargo.toml
 
-.PHONY: check fmt rust desktop spec
+.PHONY: check fmt rust desktop spec run-desktop
 
 check: fmt rust desktop spec
 
@@ -23,3 +23,7 @@ desktop:
 
 spec:
 	python3 scripts/check_spec.py
+
+# The optimized desktop app, for using it. Dev builds are several times slower per frame.
+run-desktop:
+	cargo run --manifest-path $(DESKTOP) --profile fast --bin penta-weft

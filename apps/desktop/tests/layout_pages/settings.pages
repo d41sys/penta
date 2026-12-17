@@ -1,0 +1,108 @@
+== general
+press settings-nav-general
+tick 100
+settle
+== appearance
+press settings-nav-appearance
+tick 100
+settle
+== layout
+press settings-nav-layout
+tick 100
+settle
+== rendering
+press settings-nav-rendering
+tick 100
+settle
+== sessions
+press settings-nav-sessions
+tick 100
+settle
+== hosts
+press settings-nav-hosts
+tick 100
+settle
+== proxy
+press settings-nav-proxy
+tick 100
+settle
+== scope
+press settings-nav-scope
+tick 100
+settle
+== agents
+press settings-nav-agents
+tick 100
+settle
+== assistant
+press settings-nav-assistant
+tick 100
+settle
+== terminal
+press settings-nav-terminal
+tick 100
+settle
+== keyboard
+press settings-nav-keyboard
+tick 100
+settle
+== logs
+press settings-nav-logs
+tick 100
+settle
+== monitoring
+press settings-nav-monitoring
+tick 100
+settle
+== advanced
+press settings-nav-advanced
+tick 100
+settle
+== search-results
+focus settings-search:input
+type corn
+tick 100
+settle
+== search-many
+focus settings-search:input
+select-all
+type proxy
+tick 100
+settle
+== search-keys
+select-all
+type palette
+tick 100
+settle
+== search-none
+focus settings-search:input
+select-all
+type plaid
+tick 100
+settle
+== error
+focus settings-search:input
+select-all
+key Backspace
+tick 100
+press settings-nav-terminal
+tick 100
+settle
+focus settings-terminal-shell:input
+type /nonexistent/penta-shell
+tick 100
+settle
+== corners-sharp
+press settings-nav-appearance
+tick 100
+press settings-corners:0
+tick 100
+settle
+== corners-soft
+press settings-corners:1
+tick 100
+settle
+== corners-round
+press settings-corners:2
+tick 100
+settle

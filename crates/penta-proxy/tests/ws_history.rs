@@ -177,6 +177,7 @@ async fn proxied_websocket_is_recorded_rewritten_held_and_repeated() -> TestResu
         pattern: "secret".to_string(),
         replacement: "REDACTED".to_string(),
         comment: String::new(),
+        in_scope_only: false,
     }])?;
 
     let mut client = WsClient::connect_via_proxy(proxy.addr, echo_addr).await?;
@@ -318,6 +319,7 @@ fn invalid_rules_are_rejected_and_keep_the_previous_list() -> TestResult {
         pattern: pattern.to_string(),
         replacement: "<$1>".to_string(),
         comment: String::new(),
+        in_scope_only: false,
     };
     control.set_rules(vec![rule(r"id=(\d+)", WsMatchKind::Regex)])?;
     assert!(
@@ -331,10 +333,13 @@ fn invalid_rules_are_rejected_and_keep_the_previous_list() -> TestResult {
             .is_err()
     );
     assert_eq!(
-        control.rewrite(WsDirection::ServerToClient, b"id=42;id=7"),
+        control.rewrite(WsDirection::ServerToClient, b"id=42;id=7", true),
         Some(b"<42>;<7>".to_vec())
     );
-    assert_eq!(control.rewrite(WsDirection::ServerToClient, b"none"), None);
+    assert_eq!(
+        control.rewrite(WsDirection::ServerToClient, b"none", true),
+        None
+    );
     Ok(())
 }
 

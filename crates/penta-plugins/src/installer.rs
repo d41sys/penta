@@ -163,6 +163,10 @@ pub enum InstallError {
     EntrypointNotFound(String),
     #[error("no artifact published for current platform '{0}'")]
     UnsupportedPlatform(String),
+    #[error("plugins/{0} is already installed; confirm to replace it")]
+    AlreadyInstalled(String),
+    #[error("'{0}' is not a plugin id")]
+    InvalidPluginId(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1193,6 +1197,643 @@ pub async fn execute_tier1_plugin_action(
     })
 }
 
+// ---- Install into the workspace plugin area (bundles and Git sources) ---------------------
+
+static INCOMING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Longest a single `git` step may take (fetching a shallow commit).
+pub const GIT_STEP_TIMEOUT_SECS: u64 = 300;
+
+/// An install being prepared under `<workspace>/plugins/.incoming-…`, moved into
+/// `plugins/<id>` by [`finalize_install`] or removed by [`discard_incoming`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingInstall {
+    /// Relative to the workspace.
+    pub rel: String,
+    /// Canonical absolute path.
+    pub dir: PathBuf,
+}
+
+/// Create an empty staging directory in the workspace plugin area.
+pub fn stage_install(workspace: &Path) -> Result<IncomingInstall, InstallError> {
+    let root = penta_policy::WorkspaceRoot::open(workspace)
+        .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = INCOMING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let rel = format!("plugins/.incoming-{}-{seq}-{nanos}", std::process::id());
+    root.write_bytes(format!("{rel}/.penta-incoming"), b"")
+        .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
+    let dir = crate::runner::confine_dir(workspace, &workspace.join(&rel))
+        .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
+    Ok(IncomingInstall { rel, dir })
+}
+
+/// Most entries [`plugin_tree_digest`] walks before it gives up on a plugin folder.
+pub const MAX_TREE_ENTRIES: usize = 200_000;
+
+/// A fingerprint of every file, folder and symlink under `plugin_dir` and, for a plugin with a
+/// skill, under `skill_dir` (`<workspace>/skills/<id>`, whose scripts the tool may run): each
+/// entry's path, kind, size, mode, inode and change time (`ctime`, which a process cannot set
+/// back), and a symlink's target text. A symlink that points out of its tree also adds the
+/// metadata of what it points to (or a marker when that cannot be read), so swapping the
+/// file behind it is seen too. Any write, replacement or chmod of a script after it was
+/// approved changes it, so an approval bound to it is asked again. Cheap: it reads metadata
+/// only, so a large virtualenv costs a directory walk, not a full read.
+pub fn plugin_tree_digest(plugin_dir: &Path, skill_dir: Option<&Path>) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut seen = 0_usize;
+    hash_tree(&mut hasher, plugin_dir, &mut seen)?;
+    if let Some(skill) = skill_dir.filter(|d| d.exists()) {
+        hasher.update(b"\0skill\0");
+        hash_tree(&mut hasher, skill, &mut seen)?;
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn hash_metadata(hasher: &mut sha2::Sha256, meta: &fs::Metadata) {
+    use sha2::Digest;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    hasher.update(meta.len().to_le_bytes());
+    #[cfg(unix)]
+    {
+        hasher.update(meta.mode().to_le_bytes());
+        hasher.update(meta.ino().to_le_bytes());
+        hasher.update(meta.ctime().to_le_bytes());
+        hasher.update(meta.ctime_nsec().to_le_bytes());
+    }
+    #[cfg(not(unix))]
+    if let Ok(modified) = meta.modified()
+        && let Ok(since) = modified.duration_since(UNIX_EPOCH)
+    {
+        hasher.update(since.as_nanos().to_le_bytes());
+    }
+}
+
+fn hash_tree(hasher: &mut sha2::Sha256, plugin_dir: &Path, seen: &mut usize) -> Result<(), String> {
+    use sha2::Digest;
+    let root = fs::canonicalize(plugin_dir)
+        .map_err(|e| format!("cannot read {}: {e}", plugin_dir.display()))?;
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let dir = plugin_dir.join(&rel);
+        let mut entries: Vec<_> = fs::read_dir(&dir)
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            *seen += 1;
+            if *seen > MAX_TREE_ENTRIES {
+                return Err(format!(
+                    "the plugin folder holds more than {MAX_TREE_ENTRIES} entries"
+                ));
+            }
+            let child = rel.join(entry.file_name());
+            let meta = fs::symlink_metadata(entry.path())
+                .map_err(|e| format!("cannot read {}: {e}", child.display()))?;
+            let kind = if meta.file_type().is_symlink() {
+                b'l'
+            } else if meta.is_dir() {
+                b'd'
+            } else {
+                b'f'
+            };
+            hasher.update(child.to_string_lossy().as_bytes());
+            hasher.update([0, kind]);
+            hash_metadata(hasher, &meta);
+            match kind {
+                b'l' => {
+                    let target = fs::read_link(entry.path())
+                        .map_err(|e| format!("cannot read {}: {e}", child.display()))?;
+                    hasher.update(target.to_string_lossy().as_bytes());
+                    match fs::canonicalize(entry.path()) {
+                        Ok(resolved) if resolved.starts_with(&root) => {}
+                        Ok(resolved) => match fs::metadata(&resolved) {
+                            Ok(target_meta) => {
+                                hasher.update(b"\0outside\0");
+                                hasher.update(resolved.to_string_lossy().as_bytes());
+                                hash_metadata(hasher, &target_meta);
+                            }
+                            Err(_) => hasher.update(b"\0unreadable\0"),
+                        },
+                        Err(_) => hasher.update(b"\0dangling\0"),
+                    }
+                }
+                b'd' => stack.push(child),
+                _ => {}
+            }
+            hasher.update(b"\n");
+        }
+    }
+    Ok(())
+}
+
+/// Remove a staging directory that will not be installed.
+pub fn discard_incoming(workspace: &Path, incoming: &IncomingInstall) {
+    if crate::runner::confine_dir(workspace, &incoming.dir).is_ok() {
+        let _ = fs::remove_dir_all(&incoming.dir);
+    }
+}
+
+/// Copy a plugin bundle's `plugin.yaml` and guide into the staging directory.
+pub fn stage_bundle_files(
+    incoming: &IncomingInstall,
+    bundle_dir: &Path,
+) -> Result<PluginManifest, InstallError> {
+    let (manifest, guide) = PluginManifest::load_from_dir(bundle_dir)
+        .map_err(|e| InstallError::Archive(e.to_string()))?;
+    let raw = fs::read(fs::canonicalize(bundle_dir)?.join("plugin.yaml"))?;
+    write_new_file(&incoming.dir.join("plugin.yaml"), &raw)?;
+    let guide_path = incoming.dir.join(&manifest.guide);
+    if let Some(parent) = guide_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_new_file(&guide_path, guide.as_bytes())?;
+    Ok(manifest)
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    f.write_all(bytes)?;
+    Ok(())
+}
+
+/// The `git` invocations [`clone_git_source`] runs, as shown in the approval dialog. They run
+/// in `<staging>/src` without a shell, with the host's Git configuration ignored.
+#[must_use]
+pub fn git_clone_steps(source: &crate::manifest::GitSource) -> Vec<Vec<String>> {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    vec![
+        s(&["git", "init", "--quiet"]),
+        vec![
+            "git".to_string(),
+            "-c".to_string(),
+            "protocol.allow=never".to_string(),
+            "-c".to_string(),
+            "protocol.https.allow=always".to_string(),
+            // A public host must not send the fetch on to a private one.
+            "-c".to_string(),
+            "http.followRedirects=false".to_string(),
+            "fetch".to_string(),
+            "--quiet".to_string(),
+            "--depth=1".to_string(),
+            "--no-tags".to_string(),
+            "--".to_string(),
+            source.git.clone(),
+            source.commit.clone(),
+        ],
+        s(&[
+            "git",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.process=",
+            "checkout",
+            "--quiet",
+            "--detach",
+            "FETCH_HEAD",
+        ]),
+        s(&["git", "rev-parse", "HEAD"]),
+    ]
+}
+
+/// The message for a failed `git` step. A fetch refused because the host answered with a
+/// redirect (redirects are off, so a public host cannot send it to a private one) says what to
+/// do about it.
+fn git_failure_words(step: &[String], exit_code: i32, detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    let redirected = step.iter().any(|a| a == "fetch")
+        && (lower.contains("redirect")
+            || ["301", "302", "303", "307", "308"]
+                .iter()
+                .any(|c| lower.contains(&format!("error: {c}"))));
+    if redirected {
+        return "The host redirected the fetch; use the repository's current HTTPS address"
+            .to_string();
+    }
+    let name = step
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-') && !a.contains('='))
+        .map_or("", String::as_str);
+    format!("git {name} failed (exit {exit_code}): {detail}")
+}
+
+/// Fetch `source` at its pinned commit into `<staging>/src` through the policy sandbox runner:
+/// env cleared, writes confined to the checkout, no hooks, symlinks checked out as plain files.
+/// The checked-out commit must equal the pinned one; `.git` is removed afterwards.
+pub async fn clone_git_source(
+    incoming: &IncomingInstall,
+    source: &crate::manifest::GitSource,
+) -> Result<String, InstallError> {
+    crate::manifest::validate_git_source(source).map_err(InstallError::InsecureUrl)?;
+    let src = incoming.dir.join("src");
+    fs::create_dir(&src)?;
+    let mut env = BTreeMap::new();
+    env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
+    // HOME is the checkout: a `.gitconfig` in the repository must not become global config.
+    env.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
+    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    let profile = SandboxProfile {
+        working_dir: src.clone(),
+        allow_network: true,
+        use_os_sandbox: true,
+        proxy_url: None,
+        timeout_secs: GIT_STEP_TIMEOUT_SECS,
+        max_output_bytes: 64 * 1024,
+        env_allowlist: env,
+        proxy_only: false,
+        deny_read: Vec::new(),
+        allow_read: Vec::new(),
+    };
+    let mut head = String::new();
+    for step in git_clone_steps(source) {
+        let outcome = run_sandboxed_command(&step[0], &step[1..], &profile)
+            .await
+            .map_err(|e| InstallError::Archive(format!("git could not run: {e}")))?;
+        if outcome.exit_code != 0 {
+            let detail: String = outcome.stderr.trim().chars().take(400).collect();
+            return Err(InstallError::Archive(git_failure_words(
+                &step,
+                outcome.exit_code,
+                &detail,
+            )));
+        }
+        head = outcome.stdout.trim().to_string();
+    }
+    if head != source.commit {
+        return Err(InstallError::Archive(format!(
+            "the checkout is at {head}, not the pinned commit {}",
+            source.commit
+        )));
+    }
+    let git_dir = src.join(".git");
+    if fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_dir()) {
+        fs::remove_dir_all(&git_dir)?;
+    }
+    ensure_no_symlinks_in_existing_tree(&src)?;
+    Ok(head)
+}
+
+/// The manifest of a checked-out repository: its own `plugin.yaml` (paths rewritten to the
+/// `src/` layout and pinned to `source`), or one made from a bare skill's `SKILL.md`. The
+/// second value says whether the manifest was made up from the skill.
+pub fn checkout_manifest(
+    incoming: &IncomingInstall,
+    source: &crate::manifest::GitSource,
+) -> Result<(PluginManifest, bool), InstallError> {
+    let src = incoming.dir.join("src");
+    if fs::symlink_metadata(src.join("plugin.yaml")).is_ok_and(|m| m.is_file()) {
+        let (mut manifest, _) = PluginManifest::load_from_dir(&src)
+            .map_err(|e| InstallError::Archive(e.to_string()))?;
+        manifest.guide = format!("src/{}", manifest.guide);
+        manifest.source = Some(source.clone());
+        manifest
+            .validate()
+            .map_err(|e| InstallError::Archive(e.to_string()))?;
+        return Ok((manifest, false));
+    }
+    let skill_dir = find_skill_dir(&src).ok_or_else(|| {
+        InstallError::Archive("the repository has neither a plugin.yaml nor a SKILL.md".to_string())
+    })?;
+    Ok((synthesize_skill_manifest(&src, &skill_dir, source)?, true))
+}
+
+/// `SKILL.md` at the root, else the first `skills/<name>/SKILL.md` (sorted), as a relative dir.
+fn find_skill_dir(src: &Path) -> Option<String> {
+    if fs::symlink_metadata(src.join("SKILL.md")).is_ok_and(|m| m.is_file()) {
+        return Some(".".to_string());
+    }
+    let mut names: Vec<String> = fs::read_dir(src.join("skills"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| {
+            fs::symlink_metadata(src.join("skills").join(n).join("SKILL.md"))
+                .is_ok_and(|m| m.is_file())
+        })
+        .collect();
+    names.sort();
+    names.into_iter().next().map(|n| format!("skills/{n}"))
+}
+
+/// The `name` and `description` of a `SKILL.md` front matter.
+fn skill_front_matter(markdown: &str) -> (Option<String>, Option<String>) {
+    let mut lines = markdown.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return (None, None);
+    }
+    let (mut name, mut description) = (None, None);
+    for line in lines.take(64) {
+        if line.trim() == "---" {
+            break;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let v = v.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if v.is_empty() {
+            continue;
+        }
+        match k.trim() {
+            "name" => name = Some(v.to_string()),
+            "description" => description = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    (name, description)
+}
+
+/// The SPDX id of a licence text's opening, where it is one of the common ones.
+#[must_use]
+pub fn detect_license_spdx(text: &str) -> Option<&'static str> {
+    let head: String = text
+        .chars()
+        .take(2000)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let head = head.split_whitespace().collect::<Vec<_>>().join(" ");
+    let table: &[(&str, &str)] = &[
+        (
+            "attribution-noncommercial-sharealike 4.0",
+            "CC-BY-NC-SA-4.0",
+        ),
+        ("attribution-noncommercial 4.0", "CC-BY-NC-4.0"),
+        ("attribution-sharealike 4.0", "CC-BY-SA-4.0"),
+        (
+            "gnu affero general public license version 3",
+            "AGPL-3.0-only",
+        ),
+        (
+            "gnu lesser general public license version 3",
+            "LGPL-3.0-only",
+        ),
+        ("gnu general public license version 3", "GPL-3.0-only"),
+        ("gnu general public license version 2", "GPL-2.0-only"),
+        ("mozilla public license version 2.0", "MPL-2.0"),
+        ("apache license version 2.0", "Apache-2.0"),
+        ("mit license", "MIT"),
+        ("permission is hereby granted, free of charge", "MIT"),
+        ("isc license", "ISC"),
+        ("this is free and unencumbered software", "Unlicense"),
+        (
+            "redistribution and use in source and binary forms",
+            "BSD-3-Clause",
+        ),
+    ];
+    let head = head.replace(", ", ",").replace(',', ", ");
+    table
+        .iter()
+        .find(|(needle, _)| head.contains(needle))
+        .map(|(_, id)| *id)
+}
+
+fn read_small_text(path: &Path, max: u64) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn synthesize_skill_manifest(
+    src: &Path,
+    skill_dir: &str,
+    source: &crate::manifest::GitSource,
+) -> Result<PluginManifest, InstallError> {
+    let skill_md = src.join(skill_dir).join("SKILL.md");
+    let markdown = read_small_text(&skill_md, 256 * 1024)
+        .ok_or_else(|| InstallError::Archive("SKILL.md is missing or too large".to_string()))?;
+    let (fm_name, fm_desc) = skill_front_matter(&markdown);
+    let repo_name = source
+        .git
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .rsplit('/')
+        .next()
+        .unwrap_or("skill")
+        .to_string();
+    let slug = |raw: &str| -> String {
+        let mut s: String = raw
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        while s.contains("--") {
+            s = s.replace("--", "-");
+        }
+        s.trim_matches('-')
+            .chars()
+            .take(48)
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string()
+    };
+    let id = [fm_name.as_deref().map(slug), Some(slug(&repo_name))]
+        .into_iter()
+        .flatten()
+        .find(|s| s.len() >= 2)
+        .ok_or_else(|| InstallError::Archive("cannot derive a plugin id".to_string()))?;
+    let license = [
+        "LICENSE",
+        "LICENSE.md",
+        "LICENSE.txt",
+        "COPYING",
+        ".github/LICENSE",
+    ]
+    .iter()
+    .find_map(|n| read_small_text(&src.join(n), 256 * 1024))
+    .and_then(|t| detect_license_spdx(&t))
+    .unwrap_or("NOASSERTION");
+    let mut summary = fm_desc.unwrap_or_else(|| format!("Coding-agent skill from {repo_name}"));
+    summary = summary.chars().filter(|c| !c.is_control()).collect();
+    if summary.chars().count() > 120 {
+        summary = summary.chars().take(119).collect::<String>() + "…";
+    }
+    let guide = if skill_dir == "." {
+        "src/SKILL.md".to_string()
+    } else {
+        format!("src/{skill_dir}/SKILL.md")
+    };
+    let skill_rel = if skill_dir == "." { "." } else { skill_dir };
+    let manifest = PluginManifest {
+        api_version: "penta/v1".to_string(),
+        id: id.clone(),
+        name: fm_name.unwrap_or(id),
+        version: format!("0.0.0+{}", &source.commit[..12]),
+        summary,
+        suite: None,
+        license: license.to_string(),
+        capabilities: vec!["agent-skill".to_string()],
+        suggest_when: crate::manifest::SuggestTriggers::default(),
+        risk: ActionRisk::Passive,
+        runtime: crate::manifest::PluginRuntime {
+            tier: 3,
+            ephemeral_supported: false,
+            network: "none".to_string(),
+            filesystem: "workspace_ro".to_string(),
+            binary: None,
+            mcp: None,
+            container: None,
+            host: None,
+            skill: Some(crate::manifest::SkillRuntime {
+                dir: skill_rel.to_string(),
+                entry: "SKILL.md".to_string(),
+            }),
+        },
+        parser: None,
+        actions: Vec::new(),
+        guide,
+        env: BTreeMap::new(),
+        source: Some(source.clone()),
+    };
+    manifest
+        .validate()
+        .map_err(|e| InstallError::Archive(e.to_string()))?;
+    Ok(manifest)
+}
+
+/// Write `manifest` as the staged `plugin.yaml` and move the staging directory to
+/// `plugins/<id>`. An earlier install of the same id is refused with
+/// [`InstallError::AlreadyInstalled`] unless `replace` (the operator confirmed); it is then
+/// swapped out and kept until the new one is in place, so a failed move loses nothing.
+/// Returns the plugin directory.
+pub fn finalize_install(
+    workspace: &Path,
+    incoming: &IncomingInstall,
+    manifest: &PluginManifest,
+    replace: bool,
+) -> Result<PathBuf, InstallError> {
+    manifest
+        .validate()
+        .map_err(|e| InstallError::Archive(e.to_string()))?;
+    let yaml =
+        serde_yaml_ng::to_string(manifest).map_err(|e| InstallError::Archive(e.to_string()))?;
+    let staged = crate::runner::confine_dir(workspace, &incoming.dir)
+        .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
+    let yaml_path = staged.join("plugin.yaml");
+    if fs::symlink_metadata(&yaml_path).is_ok() {
+        fs::remove_file(&yaml_path)?;
+    }
+    write_new_file(&yaml_path, yaml.as_bytes())?;
+    let _ = fs::remove_file(staged.join(".penta-incoming"));
+    let plugins = crate::runner::confine_dir(workspace, &workspace.join("plugins"))
+        .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
+    let target = plugins.join(&manifest.id);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(InstallError::ArchiveEscape(format!(
+                "plugins/{} is a symlink",
+                manifest.id
+            )));
+        }
+        Ok(_) if !replace => return Err(InstallError::AlreadyInstalled(manifest.id.clone())),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::rename(&staged, &target)?;
+            PluginManifest::load_from_dir(&target)
+                .map_err(|e| InstallError::Archive(e.to_string()))?;
+            return Ok(target);
+        }
+        Err(e) => return Err(InstallError::Io(e)),
+    }
+    let old = plugins.join(format!(".old-{}", manifest.id));
+    if fs::symlink_metadata(&old).is_ok() {
+        fs::remove_dir_all(&old)?;
+    }
+    fs::rename(&target, &old)?;
+    if let Err(e) = fs::rename(&staged, &target) {
+        fs::rename(&old, &target)?;
+        return Err(InstallError::Io(e));
+    }
+    let _ = fs::remove_dir_all(&old);
+    PluginManifest::load_from_dir(&target).map_err(|e| InstallError::Archive(e.to_string()))?;
+    Ok(target)
+}
+
+/// Remove the installed plugin `plugins/<id>` and everything in it. `id` must be an id a
+/// manifest allows ([`crate::manifest::is_valid_plugin_id`], the rule install uses; no path),
+/// the folder a real directory (never a symlink) directly under the workspace's `plugins/`;
+/// anything else is refused and nothing is deleted. A folder that is already gone counts as
+/// removed, so a retry after a partial removal succeeds.
+pub fn remove_installed(workspace: &Path, id: &str) -> Result<(), InstallError> {
+    if !crate::manifest::is_valid_plugin_id(id) {
+        return Err(InstallError::InvalidPluginId(id.to_string()));
+    }
+    let plugins_dir = workspace.join("plugins");
+    match fs::symlink_metadata(&plugins_dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let plugins = crate::runner::confine_dir(workspace, &plugins_dir)
+        .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
+    let target = plugins.join(id);
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(InstallError::ArchiveEscape(format!(
+            "plugins/{id} is a symlink"
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!("plugins/{id} is not a folder")).into());
+    }
+    let canon = crate::runner::confine_dir(workspace, &target)
+        .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
+    if canon.parent() != Some(plugins.as_path()) {
+        return Err(InstallError::ArchiveEscape(format!(
+            "plugins/{id} is not directly under plugins/"
+        )));
+    }
+    fs::remove_dir_all(&canon)?;
+    Ok(())
+}
+
+/// Every plugin installed in the workspace (`plugins/<id>/plugin.yaml`), with its guide. A
+/// directory whose manifest does not load is reported with the reason.
+#[must_use]
+pub fn list_installed_plugins(
+    workspace: &Path,
+) -> Vec<Result<(PluginManifest, String), (String, String)>> {
+    let Ok(plugins) = crate::runner::confine_dir(workspace, &workspace.join("plugins")) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&plugins) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .take(512)
+        .map(|name| {
+            PluginManifest::load_from_dir(plugins.join(&name)).map_err(|e| (name, e.to_string()))
+        })
+        .collect()
+}
+
 fn sanitize_relative_path(raw: &Path) -> Result<PathBuf, InstallError> {
     let raw_str = raw.to_string_lossy();
     if raw_str.contains('\\') || raw_str.contains('\0') {
@@ -1551,5 +2192,127 @@ mod tests {
         ));
         let _ = server.await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod remove_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A fresh folder under the system temp directory, removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "penta-plugins-remove-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn workspace_with(id: &str) -> TempDir {
+        let dir = TempDir::new();
+        let plugin = dir.path().join("plugins").join(id);
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(plugin.join("plugin.yaml"), "x").unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_id_with_an_underscore_removes_as_the_manifest_rule_allows_it() {
+        let ws = workspace_with("foo_bar");
+        assert!(crate::manifest::is_valid_plugin_id("foo_bar"));
+        remove_installed(ws.path(), "foo_bar").unwrap();
+        assert!(!ws.path().join("plugins/foo_bar").exists());
+    }
+
+    #[test]
+    fn removing_what_is_already_gone_succeeds_so_a_retry_can_finish() {
+        let ws = workspace_with("alpha");
+        remove_installed(ws.path(), "alpha").unwrap();
+        remove_installed(ws.path(), "alpha").unwrap();
+        let empty = TempDir::new();
+        remove_installed(empty.path(), "alpha").unwrap();
+    }
+
+    #[test]
+    fn a_bad_id_is_not_labelled_an_archive_escape_but_a_symlink_is() {
+        let ws = workspace_with("alpha");
+        assert!(matches!(
+            remove_installed(ws.path(), "../alpha"),
+            Err(InstallError::InvalidPluginId(_))
+        ));
+        assert!(matches!(
+            remove_installed(ws.path(), "Alpha"),
+            Err(InstallError::InvalidPluginId(_))
+        ));
+        let elsewhere = TempDir::new();
+        std::os::unix::fs::symlink(elsewhere.path(), ws.path().join("plugins/link")).unwrap();
+        assert!(matches!(
+            remove_installed(ws.path(), "link"),
+            Err(InstallError::ArchiveEscape(_))
+        ));
+        assert!(ws.path().join("plugins/alpha").exists());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod git_step_tests {
+    use super::*;
+
+    #[test]
+    fn a_fetch_refused_for_a_redirect_says_to_use_the_current_address() {
+        let source = crate::manifest::GitSource {
+            git: "https://example.com/o/r".to_string(),
+            commit: "a".repeat(40),
+        };
+        let steps = git_clone_steps(&source);
+        let said = "The host redirected the fetch; use the repository's current HTTPS address";
+        for detail in [
+            "fatal: unable to update url base from redirection:\n  asked for: https://x/info/refs\n   redirect: http://y/info/refs",
+            "fatal: unable to access 'https://x/o/r/': The requested URL returned error: 301",
+            "warning: redirecting to https://x/o/r.git/",
+        ] {
+            assert_eq!(git_failure_words(&steps[1], 128, detail), said, "{detail}");
+        }
+        // Another failure, or a redirect word in a step that is not the fetch, keeps its detail.
+        assert_eq!(
+            git_failure_words(&steps[1], 128, "fatal: repository not found"),
+            "git fetch failed (exit 128): fatal: repository not found"
+        );
+        assert!(git_failure_words(&steps[3], 1, "redirect").starts_with("git rev-parse failed"));
+    }
+
+    #[test]
+    fn the_fetch_refuses_redirects_and_every_other_protocol() {
+        let source = crate::manifest::GitSource {
+            git: "https://example.com/o/r".to_string(),
+            commit: "a".repeat(40),
+        };
+        let fetch = &git_clone_steps(&source)[1];
+        let has = |flag: &str| fetch.windows(2).any(|w| w[0] == "-c" && w[1] == flag);
+        assert!(has("http.followRedirects=false"));
+        assert!(has("protocol.allow=never"));
+        assert!(has("protocol.https.allow=always"));
+        let config_end = fetch.iter().position(|a| a == "fetch").unwrap();
+        assert!(fetch[..config_end].contains(&"http.followRedirects=false".to_string()));
     }
 }

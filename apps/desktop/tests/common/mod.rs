@@ -97,6 +97,13 @@ pub fn seed(test: &str) -> PathBuf {
     }
     let data = folder.join(".penta").join("workspace");
     let layout = init_workspace(&data, "acme-shop", &[]).unwrap();
+    // A small arm64 Mach-O for Reverse Engineering to open from the workspace folder.
+    std::fs::create_dir_all(data.join("samples")).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reverse/hello"),
+        data.join("samples/hello"),
+    )
+    .unwrap();
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
     for (i, ex) in EXCHANGES.iter().enumerate() {
@@ -107,7 +114,13 @@ pub fn seed(test: &str) -> PathBuf {
         if !ex.content_type.is_empty() {
             response_headers.push("Content-Type", ex.content_type);
         }
-        let put = |body: &str| (!body.is_empty()).then(|| blobs.put(body.as_bytes()).unwrap());
+        let put = |body: &str| {
+            (!body.is_empty()).then(|| {
+                blobs
+                    .put(body.as_bytes(), &penta_core::blobs::pin())
+                    .unwrap()
+            })
+        };
         let record = TrafficRecord {
             timestamp_ms: T0 + i as i64 * 1000,
             method: ex.method.to_string(),
@@ -145,6 +158,8 @@ pub fn seed(test: &str) -> PathBuf {
 pub fn app(folder: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_penta-weft"));
     cmd.env("PENTA_WEFT_WORKSPACE", folder);
+    // Which tools the Tools pane lists as installed: a fixed table, not this machine's PATH.
+    cmd.env("PENTA_TOOLS_ON_PATH", "httpx,nmap,lldb,sample,log");
     cmd
 }
 
@@ -232,9 +247,13 @@ fn seed_history_extra(folder: &Path) {
             host: host.to_string(),
             path,
             status_code: if answered { status } else { 0 },
-            request_blob_hash: (!request_body.is_empty())
-                .then(|| blobs.put(request_body.as_bytes()).unwrap()),
-            response_blob_hash: answered.then(|| blobs.put(&body).unwrap()),
+            request_blob_hash: (!request_body.is_empty()).then(|| {
+                blobs
+                    .put(request_body.as_bytes(), &penta_core::blobs::pin())
+                    .unwrap()
+            }),
+            response_blob_hash: answered
+                .then(|| blobs.put(&body, &penta_core::blobs::pin()).unwrap()),
             request_headers_json: request_headers.to_json(),
             response_headers_json: response_headers.to_json(),
             scheme: if host.ends_with(":443") {

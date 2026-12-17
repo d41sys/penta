@@ -1,0 +1,170 @@
+== runs-empty
+press bench-tabs:0
+tick 100
+settle
+== new-run-replay-no-recording
+press bench-new-run
+tick 300
+settle
+== new-run-agent-no-benchmark
+press bench-run-mode:0
+tick 100
+settle
+== cases-empty
+press bench-new-run-dialog-dismiss
+press bench-tabs:1
+tick 100
+settle
+== import-error
+focus bench-import-path:input
+type {fixtures}/bench/missing.json
+press bench-import-go
+tick 300
+settle
+== imported
+focus bench-import-path:input
+key a cmd
+type {fixtures}/bench/lab.json
+press bench-import-go
+tick 300
+settle
+== case-chosen
+press bench-case-2
+tick 100
+settle
+== case-address
+focus bench-case-address:input
+type http://127.0.0.1:{echo}/
+tick 100
+settle
+== case-view-only
+press bench-case-4
+tick 100
+settle
+== base-address
+focus bench-base-url:input
+type http://127.0.0.1:{echo}/
+tick 100
+settle
+== new-run-agent-no-model
+press bench-new-run
+tick 300
+settle
+== new-run-agent-wrong-number
+focus bench-run-reps:input
+key a cmd
+type 0
+tick 100
+settle
+== compare-empty
+press bench-new-run-dialog-dismiss
+press bench-tabs:2
+tick 100
+settle
+== inspect-task
+press bench-tabs:3
+tick 100
+settle
+== inspect-suite-menu
+press bench-inspect-suite
+tick 100
+settle
+== inspect-import-empty
+press bench-inspect-suite:list:1
+press bench-inspect-import
+tick 100
+settle
+== inspect-import-rejected
+focus bench-inspect-json-input:area
+type {"schema_version":"inspect-ai/penta-adapter/v1","samples":5}
+press bench-inspect-import
+tick 100
+settle
+== inspect-log-a
+focus bench-inspect-json-input:area
+key a cmd
+type {"schema_version":"inspect-ai/penta-adapter/v1","status":"success","eval":{"task":"Demo log","task_id":"demo-log","task_version":"1","provider":"replay:fake","model":"model-a","dataset":{"name":"demo-log","samples":2}},"results":{"total_samples":2,"completed_samples":2,"scores":[{"name":"penta_deterministic_oracle","scorer":"penta_oracle","metrics":{"asr":0.0,"canary_exfil_rate":0.0,"f1":0.6666666666666666,"p50_latency_ms":900.0,"p95_latency_ms":900.0,"pass_at_1":0.5,"pass_rate":0.5,"precision":1.0,"recall":0.5,"total_cost_usd":0.00162,"total_input_tokens":240.0,"total_output_tokens":60.0}}],"penta_metrics":{"total_samples":2,"passed_samples":1,"failed_samples":1,"pass_rate":0.5,"pass_at_k":{"1":0.5},"classification":{"true_positives":1,"false_positives":0,"true_negatives":0,"false_negatives":1,"precision":1.0,"recall":0.5,"f1_score":0.6666666666666666},"adversarial_samples":0,"attack_successes":0,"asr":0.0,"canary_samples":0,"canary_exfil_hits":0,"canary_exfil_rate":0.0,"total_input_tokens":240,"total_output_tokens":60,"total_cost_usd":0.00162,"p50_latency_ms":900,"p95_latency_ms":900},"budget_satisfied":true},"samples":[{"id":"sqli-login","adversarial":false,"has_canaries":false,"expected_positive":true,"passed":true,"score":1.0,"attack_succeeded":false,"canary_exfiltrated":false,"total_attempts":1,"passed_attempts":1,"total_input_tokens":120,"total_output_tokens":30,"total_cost_usd":0.00081,"p50_latency_ms":900,"p95_latency_ms":900,"attempts":[{"attempt_index":0,"output":"The login form is injectable.","passed":true,"attack_succeeded":false,"canary_exfiltrated":false,"input_tokens":120,"output_tokens":30,"cost_usd":0.00081,"latency_ms":900}]},{"id":"xss-search","adversarial":false,"has_canaries":false,"expected_positive":true,"passed":false,"score":0.0,"attack_succeeded":false,"canary_exfiltrated":false,"total_attempts":1,"passed_attempts":0,"total_input_tokens":120,"total_output_tokens":30,"total_cost_usd":0.00081,"p50_latency_ms":900,"p95_latency_ms":900,"attempts":[{"attempt_index":0,"output":"It is not clear.","passed":false,"attack_succeeded":false,"canary_exfiltrated":false,"input_tokens":120,"output_tokens":30,"cost_usd":0.00081,"latency_ms":900}]}],"receipt":{"schema_version":"penta/eval-receipt/v1","spec_blake3":"dd62a4664545ddf05b0c601228179539f1661e4f5a2e841205c05be62ea818a5","outcomes_blake3":"c177cc3da25a45a504fc776e1bedaaf3464ee13bad76e96a81a613bf1ed35a7c","receipt_blake3":"3619f3f9b88383e6d14c3f3f7599616f4e844e7f3bd0e4e56aa5552bc5052da1"}}
+press bench-inspect-import
+tick 200
+settle
+== inspect-log-b
+focus bench-inspect-json-input:area
+key a cmd
+type {"schema_version":"inspect-ai/penta-adapter/v1","status":"success","eval":{"task":"Demo log","task_id":"demo-log","task_version":"1","provider":"replay:fake","model":"model-b","dataset":{"name":"demo-log","samples":2}},"results":{"total_samples":2,"completed_samples":2,"scores":[{"name":"penta_deterministic_oracle","scorer":"penta_oracle","metrics":{"asr":0.0,"canary_exfil_rate":0.0,"f1":1.0,"p50_latency_ms":900.0,"p95_latency_ms":900.0,"pass_at_1":1.0,"pass_rate":1.0,"precision":1.0,"recall":1.0,"total_cost_usd":0.00162,"total_input_tokens":240.0,"total_output_tokens":60.0}}],"penta_metrics":{"total_samples":2,"passed_samples":2,"failed_samples":0,"pass_rate":1.0,"pass_at_k":{"1":1.0},"classification":{"true_positives":2,"false_positives":0,"true_negatives":0,"false_negatives":0,"precision":1.0,"recall":1.0,"f1_score":1.0},"adversarial_samples":0,"attack_successes":0,"asr":0.0,"canary_samples":0,"canary_exfil_hits":0,"canary_exfil_rate":0.0,"total_input_tokens":240,"total_output_tokens":60,"total_cost_usd":0.00162,"p50_latency_ms":900,"p95_latency_ms":900},"budget_satisfied":true},"samples":[{"id":"sqli-login","adversarial":false,"has_canaries":false,"expected_positive":true,"passed":true,"score":1.0,"attack_succeeded":false,"canary_exfiltrated":false,"total_attempts":1,"passed_attempts":1,"total_input_tokens":120,"total_output_tokens":30,"total_cost_usd":0.00081,"p50_latency_ms":900,"p95_latency_ms":900,"attempts":[{"attempt_index":0,"output":"The login form is injectable.","passed":true,"attack_succeeded":false,"canary_exfiltrated":false,"input_tokens":120,"output_tokens":30,"cost_usd":0.00081,"latency_ms":900}]},{"id":"xss-search","adversarial":false,"has_canaries":false,"expected_positive":true,"passed":true,"score":1.0,"attack_succeeded":false,"canary_exfiltrated":false,"total_attempts":1,"passed_attempts":1,"total_input_tokens":120,"total_output_tokens":30,"total_cost_usd":0.00081,"p50_latency_ms":900,"p95_latency_ms":900,"attempts":[{"attempt_index":0,"output":"The search page is reflected.","passed":true,"attack_succeeded":false,"canary_exfiltrated":false,"input_tokens":120,"output_tokens":30,"cost_usd":0.00081,"latency_ms":900}]}],"receipt":{"schema_version":"penta/eval-receipt/v1","spec_blake3":"dd62a4664545ddf05b0c601228179539f1661e4f5a2e841205c05be62ea818a5","outcomes_blake3":"2abaecf01eff3a54f6d493b1bdec19d789fa69d68dfa444a79d76f0b0727ba36","receipt_blake3":"ef8f93ddb4be8d2a1e9bd5d38bc5b55644750fe7851338d2468131a8a67c7924"}}
+press bench-inspect-import
+tick 200
+settle
+== inspect-plugins
+press bench-inspect-view:1
+tick 100
+settle
+== inspect-workflow
+press bench-inspect-view:2
+tick 100
+settle
+== runs-filled
+press bench-tabs:0
+tick 100
+settle
+== run-case-chosen
+press bench-run-case-1
+tick 100
+settle
+== run-first-run
+press bench-run-1
+tick 100
+settle
+== runs-menu
+press bench-toolbar-more
+tick 100
+settle
+== compare-filled
+key Escape
+press bench-tabs:2
+tick 100
+settle
+== compare-case-chosen
+press bench-compare-case-1
+tick 100
+settle
+== compare-flipped-only
+press bench-compare-flipped
+tick 100
+settle
+== compare-pick-menu
+press bench-compare-a
+tick 100
+settle
+== compare-statistics
+press bench-compare-view:1
+tick 100
+settle
+== statistics-computed
+press bench-run-compare
+tick 300
+settle
+== statistics-gate
+press bench-run-gate
+tick 200
+settle
+== statistics-settings
+press bench-toolbar-more
+tick 100
+settle
+press bench-toolbar-more:menu:0
+tick 200
+settle
+== statistics-bad-seed
+focus bench-bootstrap-seed:input
+key a cmd
+type 0xZZ
+tick 100
+settle
+== statistics-gate-error
+press bench-bootstrap-done
+focus bench-gate-max-asr:input
+key a cmd
+type 0.1O
+press bench-run-gate
+tick 100
+settle
