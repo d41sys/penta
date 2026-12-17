@@ -261,7 +261,7 @@ generic #shell @0,0,900,600
  generic #settings-popup:scrim @0,0,900,600 ovl
  dialog #settings-popup @24,24,852,552 lb="Settings" ovl
   generic #settings-frame @24,24,852,552
-   navigation #settings-nav @24,24,220,552 lb="Settings sections" sc=0,0,0,0 end
+   navigation #settings-nav @24,24,220,552 lb="Settings sections" sc=0,0,0,34
     generic @32,40,204,32
      generic #settings-search @40,40,188,32
       textbox #settings-search:input @50,41,168,30 lb="Search settings" v="" ph="Search settings" tab sc=0,0,0,0 end
@@ -293,21 +293,48 @@ generic #shell @0,0,900,600
     link #settings-nav-agents @32,358,204,32 lb="Agents" tab
      image @40,366,16,16 deco
      text @64,365,164,18 t="Agents" tip="Agents"
-    link #settings-nav-terminal @32,392,204,32 lb="Terminal" tab
+    link #settings-nav-assistant @32,392,204,32 lb="Assistant" tab
      image @40,400,16,16 deco
-     text @64,399,164,18 t="Terminal" tip="Terminal"
-    link #settings-nav-keyboard @32,426,204,32 lb="Keyboard" tab
+     text @64,399,164,18 t="Assistant" tip="Assistant"
+    link #settings-nav-terminal @32,426,204,32 lb="Terminal" tab
      image @40,434,16,16 deco
-     text @64,433,164,18 t="Keyboard" tip="Keyboard"
-    link #settings-nav-logs @32,460,204,32 lb="Logs" tab
+     text @64,433,164,18 t="Terminal" tip="Terminal"
+    link #settings-nav-keyboard @32,460,204,32 lb="Keyboard" tab
      image @40,468,16,16 deco
-     text @64,467,164,18 t="Logs" tip="Logs"
-    link #settings-nav-monitoring @32,494,204,32 lb="Monitoring" tab
+     text @64,467,164,18 t="Keyboard" tip="Keyboard"
+    link #settings-nav-logs @32,494,204,32 lb="Logs" tab
      image @40,502,16,16 deco
-     text @64,501,164,18 t="Monitoring" tip="Monitoring"
-    link #settings-nav-advanced @32,528,204,32 lb="Advanced" tab
+     text @64,501,164,18 t="Logs" tip="Logs"
+    link #settings-nav-monitoring @32,528,204,32 lb="Monitoring" tab
      image @40,536,16,16 deco
-     text @64,535,164,18 t="Advanced" tip="Advanced"
+     text @64,535,164,18 t="Monitoring" tip="Monitoring"
+    link #settings-nav-advanced @32,562,204,32 lb="Advanced" tab
+     image @40,570,16,16 deco
+     text @64,569,164,18 t="Advanced" tip="Advanced"
+    generic #settings-nav-fades @24,24,0,0
+     generic #settings-nav-fade-bottom @24,554,0,0
+      image @24,554.5,220,0 deco trim_end=1 trim_start=0
+      image @24,555.5,220,0 deco trim_end=1 trim_start=0
+      image @24,556.5,220,0 deco trim_end=1 trim_start=0
+      image @24,557.5,220,0 deco trim_end=1 trim_start=0
+      image @24,558.5,220,0 deco trim_end=1 trim_start=0
+      image @24,559.5,220,0 deco trim_end=1 trim_start=0
+      image @24,560.5,220,0 deco trim_end=1 trim_start=0
+      image @24,561.5,220,0 deco trim_end=1 trim_start=0
+      image @24,562.5,220,0 deco trim_end=1 trim_start=0
+      image @24,563.5,220,0 deco trim_end=1 trim_start=0
+      image @24,564.5,220,0 deco trim_end=1 trim_start=0
+      image @24,565.5,220,0 deco trim_end=1 trim_start=0
+      image @24,566.5,220,0 deco trim_end=1 trim_start=0
+      image @24,567.5,220,0 deco trim_end=1 trim_start=0
+      image @24,568.5,220,0 deco trim_end=1 trim_start=0
+      image @24,569.5,220,0 deco trim_end=1 trim_start=0
+      image @24,570.5,220,0 deco trim_end=1 trim_start=0
+      image @24,571.5,220,0 deco trim_end=1 trim_start=0
+      image @24,572.5,220,0 deco trim_end=1 trim_start=0
+      image @24,573.5,220,0 deco trim_end=1 trim_start=0
+      image @24,574.5,220,0 deco trim_end=1 trim_start=0
+      image @24,575.5,220,0 deco trim_end=1 trim_start=0
    generic #settings-section @244,24,632,552
     generic #settings-head @244,24,632,60
      text #settings-title @260,42,103.2,24 t="Target scope"
