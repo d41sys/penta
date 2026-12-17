@@ -12,6 +12,8 @@ mod agent_page;
 mod agents;
 mod appearance;
 mod general;
+mod keyboard;
+mod layout;
 mod network;
 mod page;
 mod prefs;
@@ -49,6 +51,7 @@ pub enum Section {
     #[default]
     General,
     Appearance,
+    Layout,
     Proxy,
     Scope,
     Agents,
@@ -71,7 +74,7 @@ struct Spec {
 }
 
 /// The sections, in [`Section`]'s order.
-const SPECS: [Spec; 8] = [
+const SPECS: [Spec; 9] = [
     Spec {
         id: "general",
         label: "General",
@@ -87,6 +90,14 @@ const SPECS: [Spec; 8] = [
         load: |_| {},
         groups: appearance::groups,
         actions: appearance::actions,
+    },
+    Spec {
+        id: "layout",
+        label: "Layout",
+        icon: || weft::Builtin::Layout.icon(),
+        load: layout::load,
+        groups: layout::groups,
+        actions: layout::actions,
     },
     Spec {
         id: "proxy",
@@ -124,9 +135,9 @@ const SPECS: [Spec; 8] = [
         id: "keyboard",
         label: "Keyboard",
         icon: || weft::Builtin::CommandKey.icon(),
-        load: |_| {},
-        groups: workbench::keyboard_groups,
-        actions: |_, _| None,
+        load: keyboard::load,
+        groups: keyboard::groups,
+        actions: keyboard::actions,
     },
     Spec {
         id: "advanced",
@@ -139,9 +150,10 @@ const SPECS: [Spec; 8] = [
 ];
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Section::General,
         Section::Appearance,
+        Section::Layout,
         Section::Proxy,
         Section::Scope,
         Section::Agents,
@@ -214,6 +226,8 @@ pub struct State {
     browser_open: bool,
     profile_open: bool,
     workbench: workbench::WorkbenchState,
+    layout: layout::LayoutSettingsState,
+    keyboard: keyboard::KeyboardState,
     agent_page: agent_page::AgentPageState,
     workspace_page: workspace_page::WorkspacePageState,
 }

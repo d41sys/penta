@@ -287,24 +287,27 @@ generic #shell @0,0,1280,800
     link #settings-nav-appearance @208,186,204,32 lb="Appearance" tab
      image @216,194,16,16 deco
      text @240,193,164,18 t="Appearance" tip="Appearance"
-    link #settings-nav-proxy @208,220,204,32 lb="Proxy and TLS" tab
+    link #settings-nav-layout @208,220,204,32 lb="Layout" tab
      image @216,228,16,16 deco
-     text @240,227,164,18 t="Proxy and TLS" tip="Proxy and TLS"
-    link #settings-nav-scope @208,254,204,32 lb="Target scope" tab
+     text @240,227,164,18 t="Layout" tip="Layout"
+    link #settings-nav-proxy @208,254,204,32 lb="Proxy and TLS" tab
      image @216,262,16,16 deco
-     text @240,261,164,18 t="Target scope" tip="Target scope"
-    link #settings-nav-agents @208,288,204,32 lb="Agents" tab
+     text @240,261,164,18 t="Proxy and TLS" tip="Proxy and TLS"
+    link #settings-nav-scope @208,288,204,32 lb="Target scope" tab
      image @216,296,16,16 deco
-     text @240,295,164,18 t="Agents" tip="Agents"
-    link #settings-nav-terminal @208,322,204,32 lb="Terminal" tab
+     text @240,295,164,18 t="Target scope" tip="Target scope"
+    link #settings-nav-agents @208,322,204,32 lb="Agents" tab
      image @216,330,16,16 deco
-     text @240,329,164,18 t="Terminal" tip="Terminal"
-    link #settings-nav-keyboard @208,356,204,32 lb="Keyboard" tab
+     text @240,329,164,18 t="Agents" tip="Agents"
+    link #settings-nav-terminal @208,356,204,32 lb="Terminal" tab
      image @216,364,16,16 deco
-     text @240,363,164,18 t="Keyboard" tip="Keyboard"
-    link #settings-nav-advanced @208,390,204,32 lb="Advanced" tab
+     text @240,363,164,18 t="Terminal" tip="Terminal"
+    link #settings-nav-keyboard @208,390,204,32 lb="Keyboard" tab
      image @216,398,16,16 deco
-     text @240,397,164,18 t="Advanced" tip="Advanced"
+     text @240,397,164,18 t="Keyboard" tip="Keyboard"
+    link #settings-nav-advanced @208,424,204,32 lb="Advanced" tab
+     image @216,432,16,16 deco
+     text @240,431,164,18 t="Advanced" tip="Advanced"
    generic #settings-section @420,90,660,620
     generic #settings-head @420,90,660,60
      text #settings-title @436,108,103.2,24 t="Target scope"

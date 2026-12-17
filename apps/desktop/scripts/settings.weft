@@ -20,6 +20,10 @@ press settings-nav-appearance
 tick 100
 settle
 expect settings-title text = Appearance
+press settings-nav-layout
+tick 100
+settle
+expect settings-title text = Layout
 press settings-nav-proxy
 tick 100
 settle
@@ -60,7 +64,8 @@ tick 100
 settle
 expect settings-nav-proxy w > 100
 expect settings-nav-appearance w > 100
-expect-missing settings-nav-keyboard
+expect settings-nav-keyboard w > 100
+expect-missing settings-nav-terminal
 select-all
 type plaid
 type plaid
@@ -151,7 +156,7 @@ expect-missing settings-nav-general
 press settings-nav-select
 tick 100
 settle
-press settings-nav-select:list:5
+press settings-nav-select:list:6
 tick 100
 settle
 expect-missing settings-title
