@@ -136,6 +136,11 @@ pub enum PocOracle {
         stdout_contains: Vec<String>,
         #[serde(default)]
         stderr_contains: Vec<String>,
+        /// For a script that drives the target through the proxy: an HTTP oracle that must hold
+        /// on the response of an exchange the run recorded. Without it the script's own words
+        /// are the only evidence and the run is `Inconclusive`.
+        #[serde(default)]
+        confirm: Option<Oracle>,
         /// The crash fingerprint (`domain::CrashTriageReport::fingerprint`) the run must give.
         #[serde(default)]
         crash_fingerprint: Option<String>,
@@ -325,6 +330,7 @@ pub fn parse_poc(src: &PocSource, oracle: Option<PocOracle>) -> Result<PocArtifa
             {
                 art.notes.push(format!("crash report: {}", report.summary));
                 implied = Some(PocOracle::ProcessExit {
+                    confirm: None,
                     signal: None,
                     exit_code: None,
                     stdout_contains: Vec::new(),
@@ -371,8 +377,12 @@ pub fn parse_poc(src: &PocSource, oracle: Option<PocOracle>) -> Result<PocArtifa
             exit_code,
             stdout_contains,
             stderr_contains,
+            confirm,
             crash_fingerprint,
         }) => {
+            if let Some(c) = confirm {
+                require_marker(c)?;
+            }
             let named = |v: &[String]| v.iter().any(|s| !s.trim().is_empty());
             if signal.is_none()
                 && exit_code.is_none()
@@ -637,6 +647,14 @@ fn parse_nuclei(text: &str) -> Result<(PocRequest, Oracle), PocError> {
         .is_some_and(|c| c.eq_ignore_ascii_case("or"));
     let mut terms = Vec::new();
     for m in matchers {
+        if m.get("negative")
+            .and_then(serde_yaml_ng::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Err(PocError::BadOracle(
+                "a `negative: true` matcher says what must be absent; an oracle only names what must hold, so the template cannot be used as written".into(),
+            ));
+        }
         let part = m.get("part").and_then(|p| p.as_str()).unwrap_or("body");
         match m.get("type").and_then(|t| t.as_str()).unwrap_or("") {
             "status" => {
@@ -784,6 +802,7 @@ mod tests {
         );
 
         let proc_oracle = Some(PocOracle::ProcessExit {
+            confirm: None,
             signal: None,
             exit_code: Some(0),
             stdout_contains: vec!["pwned".into()],
@@ -845,6 +864,15 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_nuclei_matcher_is_refused_not_read_as_positive() {
+        let tpl = "http:\n  - path: [\"{{BaseURL}}/x\"]\n    matchers-condition: and\n    matchers:\n      - type: status\n        status: [200]\n      - type: word\n        words: [\"error\"]\n        negative: true\n";
+        assert!(matches!(
+            parse_poc(&PocSource::NucleiTemplate(tpl.into()), None),
+            Err(PocError::BadOracle(why)) if why.contains("negative")
+        ));
+    }
+
+    #[test]
     fn an_empty_status_only_or_missing_oracle_is_refused() {
         let curl = PocSource::Curl("curl http://a/x?q=1".into());
         assert!(matches!(
@@ -868,6 +896,7 @@ mod tests {
             Err(PocError::BadOracle(_))
         ));
         let blank = Some(PocOracle::ProcessExit {
+            confirm: None,
             signal: None,
             exit_code: None,
             stdout_contains: vec![" ".into()],

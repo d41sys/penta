@@ -1207,6 +1207,10 @@ async fn forward_http_exchange(
         .get_all(CRAWLER_TOOL_HEADER)
         .any(|v| v == CRAWLER_TOKEN.as_str());
     req_headers.remove(CRAWLER_TOOL_HEADER);
+    let from_poc = has_poc_identity(&req_headers);
+    if from_poc {
+        req_headers.remove("proxy-authorization");
+    }
     let (parts, body) = req.into_parts();
     let mut req_bytes =
         match read_incoming_body_bounded(&parts.headers, body, MAX_PROXY_BODY_BYTES).await {
@@ -1279,6 +1283,8 @@ async fn forward_http_exchange(
         || initial_policy.url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"));
     let traffic_tool = if from_crawler {
         TrafficTool::Crawler
+    } else if from_poc {
+        TrafficTool::Poc
     } else {
         TrafficTool::Proxy
     };
@@ -2556,6 +2562,25 @@ pub(crate) fn redact_response_with_vault(
 /// exchange as crawler traffic and never holds it for interception.
 pub const CRAWLER_TOOL_HEADER: &str = "x-penta-tool";
 
+/// The user name a PoC run puts in its proxy URL. Clients send it as `Proxy-Authorization`;
+/// the proxy strips it and records the exchange as PoC traffic.
+pub const POC_PROXY_USER: &str = "penta-poc";
+
+/// Whether `headers` carry the PoC proxy identity (HTTP basic with [`POC_PROXY_USER`]).
+fn has_poc_identity(headers: &HeaderList) -> bool {
+    use base64::Engine as _;
+    headers.get_all("proxy-authorization").any(|v| {
+        v.strip_prefix("Basic ")
+            .and_then(|b| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b.trim())
+                    .ok()
+            })
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .is_some_and(|c| c.split(':').next() == Some(POC_PROXY_USER))
+    })
+}
+
 /// Per-process secret value of [`CRAWLER_TOOL_HEADER`], so pages cannot claim to be the crawler.
 pub static CRAWLER_TOKEN: LazyLock<String> = LazyLock::new(|| {
     use std::hash::BuildHasher;
@@ -2937,6 +2962,27 @@ mod traffic_provenance;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_poc_identity_is_basic_auth_with_the_poc_user_and_nothing_else() {
+        use base64::Engine as _;
+        let basic = |c: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(c)
+            )
+        };
+        let with = |value: String| {
+            let mut h = HeaderList::new();
+            h.push("Proxy-Authorization", value);
+            h
+        };
+        assert!(has_poc_identity(&with(basic("penta-poc:run"))));
+        assert!(has_poc_identity(&with(basic("penta-poc:"))));
+        assert!(!has_poc_identity(&with(basic("someone:else"))));
+        assert!(!has_poc_identity(&with("Bearer penta-poc".into())));
+        assert!(!has_poc_identity(&HeaderList::new()));
+    }
     use std::fs;
 
     #[test]

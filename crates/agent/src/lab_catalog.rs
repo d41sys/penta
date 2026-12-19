@@ -20,6 +20,10 @@ pub struct CatalogEntry {
     pub image: String,
     /// Container ports the product listens on.
     pub ports: Vec<u16>,
+    /// What the product's `Server` header must contain for the running image to count as this
+    /// version. The tag is only a claim; the running service has to say it too.
+    #[serde(default)]
+    pub banner: Option<String>,
     /// Page that answers when the product is up.
     #[serde(default = "root_path")]
     pub ready_path: String,
@@ -29,8 +33,21 @@ fn root_path() -> String {
     "/".to_string()
 }
 
+impl CatalogEntry {
+    /// Whether a `Server` header from the running image confirms this entry's version. An
+    /// entry with no banner cannot be confirmed.
+    #[must_use]
+    pub fn confirms(&self, server_header: Option<&str>) -> bool {
+        match (&self.banner, server_header) {
+            (Some(want), Some(got)) => got.contains(want.as_str()),
+            _ => false,
+        }
+    }
+}
+
 fn entry(names: &[&str], version: &str, image: &str, ports: &[u16]) -> CatalogEntry {
     CatalogEntry {
+        banner: Some(format!("Apache/{version}")),
         names: names.iter().map(|n| (*n).to_string()).collect(),
         version: version.to_string(),
         image: image.to_string(),
@@ -132,6 +149,9 @@ mod tests {
         let e = choose(&a, &catalog).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(e.version, "2.4.49");
         assert!(e.image.contains("@sha256:"));
+        assert!(e.confirms(Some("Apache/2.4.49 (Unix)")));
+        assert!(!e.confirms(Some("Apache/2.4.51 (Unix)")));
+        assert!(!e.confirms(None));
         // A product the catalog does not know.
         let other = advisory("log4j-core", "2.0", "2.15.0");
         assert!(matches!(

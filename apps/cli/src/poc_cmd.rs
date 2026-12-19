@@ -558,6 +558,7 @@ async fn up(a: UpArgs) -> Result<(), String> {
     let ws = open(&a.workspace)?;
     let mut ports = a.ports.clone();
     let mut ready_path = a.ready_path.clone();
+    let mut catalog_entry: Option<agent::lab_catalog::CatalogEntry> = None;
     let spec = match (&a.compose, &a.image, &a.cve) {
         (None, None, Some(cve)) => {
             let advisory = load_advisory(&ws, cve)?;
@@ -572,6 +573,7 @@ async fn up(a: UpArgs) -> Result<(), String> {
             let entry =
                 agent::lab_catalog::choose(&advisory, &catalog).map_err(|e| e.to_string())?;
             println!("{cve}: using {} (version {})", entry.image, entry.version);
+            catalog_entry = Some(entry.clone());
             ports.clone_from(&entry.ports);
             ready_path.clone_from(&entry.ready_path);
             TargetSpec::Image {
@@ -620,7 +622,7 @@ async fn up(a: UpArgs) -> Result<(), String> {
         .join("poc-targets")
         .join(format!("{}-run", a.name));
     std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
-    let target = lab::stand_up(
+    let mut target = lab::stand_up(
         &client,
         &spec,
         &ready,
@@ -632,6 +634,23 @@ async fn up(a: UpArgs) -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())?;
+    if let Some(entry) = &catalog_entry {
+        // The image tag is a claim; the running service has to say the version too.
+        let banner = match target.ports.first() {
+            Some(p) => server_header(p.host_port).await,
+            None => None,
+        };
+        if entry.confirms(banner.as_deref()) {
+            target.fingerprint.observed_version = Some(entry.version.clone());
+        } else {
+            let _ = lab::tear_down(&client, &target).await;
+            return Err(format!(
+                "the running image did not confirm version {}: its Server header is {}; the target was taken down",
+                entry.version,
+                banner.as_deref().unwrap_or("missing")
+            ));
+        }
+    }
     std::fs::write(
         &file,
         serde_json::to_string_pretty(&target).map_err(|e| e.to_string())?,
@@ -639,6 +658,33 @@ async fn up(a: UpArgs) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     println!("target '{}' is up: {}", a.name, target.urls.join(", "));
     Ok(())
+}
+
+/// The `Server` header a loopback port answers `GET /` with.
+async fn server_header(port: u16) -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        s.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .ok()?;
+        let mut buf = Vec::new();
+        s.take(16 * 1024).read_to_end(&mut buf).await.ok()?;
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        text.lines()
+            .take_while(|l| !l.trim().is_empty())
+            .find_map(|l| {
+                let (n, v) = l.split_once(':')?;
+                n.eq_ignore_ascii_case("server")
+                    .then(|| v.trim().to_string())
+            })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), probe)
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn down(workspace: &Path, name: &str) -> Result<(), String> {
@@ -667,7 +713,11 @@ async fn run_poc(a: RunArgs) -> Result<(), String> {
         (Some(advisory), Some(package)) => Some(AffectedCheck {
             advisory,
             package,
-            observed_version: a.observed_version.as_deref(),
+            observed_version: a.observed_version.as_deref().or(live
+                .target
+                .fingerprint
+                .observed_version
+                .as_deref()),
         }),
         _ => None,
     };
@@ -913,6 +963,29 @@ fn cwe_for(ws: &Ws, poc: &PocArtifact, flag: Option<&str>) -> Option<String> {
     })
 }
 
+/// The exchanges a rule is written from, tuned on and tested on must be different ones.
+fn check_detect_ids(
+    attacks: &[i64],
+    control: i64,
+    benign: &[i64],
+    tune: &[i64],
+) -> Result<(), String> {
+    if let Some(id) = attacks
+        .iter()
+        .find(|x| benign.contains(x) || tune.contains(x) || **x == control)
+    {
+        return Err(format!(
+            "exchange #{id} is listed as an attack and also as benign, tuning or control; a rule cannot be tested against itself"
+        ));
+    }
+    if let Some(id) = tune.iter().find(|t| benign.contains(t) || **t == control) {
+        return Err(format!(
+            "exchange #{id} is both a tuning sample and held out for testing; the hold-out set must be unseen"
+        ));
+    }
+    Ok(())
+}
+
 async fn detect(a: DetectArgs) -> Result<(), String> {
     let ws = open(&a.workspace)?;
     let poc = load_poc(&ws, &a.poc)?;
@@ -939,15 +1012,7 @@ async fn detect(a: DetectArgs) -> Result<(), String> {
             })
             .collect()
     };
-    if let Some(id) = a
-        .tune
-        .iter()
-        .find(|t| a.benign.contains(t) || **t == a.control)
-    {
-        return Err(format!(
-            "exchange #{id} is both a tuning sample and held out for testing; the hold-out set must be unseen"
-        ));
-    }
+    check_detect_ids(&a.attacks, a.control, &a.benign, &a.tune)?;
     let (attacks, benign) = (fetch(&a.attacks)?, fetch(&a.benign)?);
     let control = fetch(&[a.control])?.pop().ok_or("no control exchange")?;
     let tuning = fetch(&a.tune)?;
@@ -1001,6 +1066,7 @@ async fn detect(a: DetectArgs) -> Result<(), String> {
                 client: &client,
                 workspace_dir: &inputs,
                 run_dir: &out,
+                config: &path.join("suricata.yaml"),
             };
             match test_suricata(&runner, &suricata, &sids, &attacks, &control, &benign).await {
                 Ok(r) => reports.push(r),
@@ -1128,4 +1194,18 @@ async fn nuclei(a: NucleiArgs) -> Result<(), String> {
         println!("validation: {verdict:?}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_exchange_sets_of_a_detection_test_must_not_overlap() {
+        assert!(check_detect_ids(&[1, 2], 3, &[4, 5, 6], &[7]).is_ok());
+        assert!(check_detect_ids(&[1, 2], 3, &[2, 5, 6], &[7]).is_err());
+        assert!(check_detect_ids(&[1], 3, &[4], &[1]).is_err());
+        assert!(check_detect_ids(&[3], 3, &[4], &[7]).is_err());
+        assert!(check_detect_ids(&[1], 3, &[4, 5], &[5]).is_err());
+    }
 }

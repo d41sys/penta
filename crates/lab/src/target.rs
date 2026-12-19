@@ -213,6 +213,12 @@ const DANGEROUS_KEYS: &[(&str, &str)] = &[
 
 /// The service that is the only thing reachable from the host, and the only thing on the
 /// network that reaches the outside. It forwards each published TCP port to its service (one `socat` per port).
+///
+/// Readiness: the gateway listens as soon as it starts, so a bare TCP connect to a published
+/// port succeeds before the service behind it does (the forwarded connection is then closed).
+/// A target is ready when its HTTP probe ([`Readiness::http`]) gets the expected page; give
+/// one for every service that must be up. The gateway restarts itself if it exits, so a
+/// service that comes up late is reached without recreating the project.
 pub const GATEWAY_SERVICE: &str = "penta-gw";
 const FORWARD_LABEL_PREFIX: &str = "penta.forward.";
 const LAB_NETWORK: &str = "penta_lab";
@@ -516,6 +522,7 @@ pub fn validate_compose(yaml: &str, opts: TargetOptions) -> Result<ValidatedComp
             Value::Sequence(vec![text(LAB_NETWORK), text(EDGE_NETWORK)]),
         );
         gw.insert(text("read_only"), Value::Bool(true));
+        gw.insert(text("restart"), text("unless-stopped"));
         let mut labels = Mapping::new();
         labels.insert(
             Value::String(CONTAINER_OWNER_LABEL.into()),
@@ -1097,6 +1104,7 @@ mod tests {
         }
         let gw = &doc["services"][GATEWAY_SERVICE];
         assert_eq!(gw["networks"].as_sequence().map(Vec::len), Some(2));
+        assert_eq!(gw["restart"].as_str(), Some("unless-stopped"));
         assert_eq!(gw["labels"]["penta.forward.80"].as_str(), Some("web"));
         assert_eq!(gw["labels"]["penta.forward.5432"].as_str(), Some("db"));
         let cmd = gw["entrypoint"][2].as_str().unwrap_or("");

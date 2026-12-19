@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use domain::blobs::BlobStore;
-use domain::{HeaderList, PoeLevel, WorkspaceStore, parse_crash_trace};
+use domain::{HeaderList, PoeLevel, TrafficRecord, TrafficTool, WorkspaceStore, parse_crash_trace};
 use lab::{EnvFingerprint, RunningTarget};
 use policy::ScopePolicy;
 use policy::sandbox::{
@@ -288,6 +288,7 @@ fn process_oracle_fired(
     stderr: &str,
 ) -> bool {
     let PocOracle::ProcessExit {
+        confirm: None,
         signal: want_signal,
         exit_code: want_code,
         stdout_contains,
@@ -390,8 +391,8 @@ async fn run_process(
                 vec![
                     ("PENTA_TARGET", base.clone()),
                     ("PENTA_MODE", mode.as_str().to_string()),
-                    ("HTTP_PROXY", proxy.to_string()),
-                    ("http_proxy", proxy.to_string()),
+                    ("HTTP_PROXY", poc_proxy_url(proxy)),
+                    ("http_proxy", poc_proxy_url(proxy)),
                 ],
             )
         }
@@ -452,22 +453,36 @@ async fn run_process(
         Err(e) => return Ok(Ran::Blocked(format!("the sandbox could not run it: {e}"))),
     };
     let fired = process_oracle_fired(oracle, out.exit_code, out.signal, &out.stdout, &out.stderr);
-    // What the run's own output says is the PoC's word. It counts when an exchange with the
-    // target was recorded while it ran (a script through the proxy), or when the operating
-    // system saw the signal the oracle names (a crash).
+    // What the run's own output says is the PoC's word. It counts only with evidence the
+    // process cannot write: for a crash input, the signal the operating system saw; for a
+    // script, an exchange its own proxy identity recorded whose response satisfies the
+    // `confirm` oracle.
     let exchange = exchange_since(env.store, before, &base);
-    let os_signal = matches!(
-        oracle,
-        PocOracle::ProcessExit { signal: Some(s), .. } if out.signal == Some(*s)
-    ) && poc.kind != PocKind::Script;
-    let self_reported = fired && exchange.is_none() && !os_signal;
+    let os_signal = poc.kind == PocKind::Crash
+        && matches!(
+            oracle,
+            PocOracle::ProcessExit { signal: Some(s), .. } if out.signal == Some(*s)
+        );
+    let confirmed = match (oracle, &exchange, env.blobs) {
+        (
+            PocOracle::ProcessExit {
+                confirm: Some(c), ..
+            },
+            Some(rec),
+            Some(blobs),
+        ) if poc.kind == PocKind::Script => c
+            .evaluate(&recorded_observation(blobs, rec))
+            .unwrap_or(false),
+        _ => false,
+    };
+    let self_reported = fired && !os_signal && !confirmed;
     Ok(Ran::Done(RunLog {
         mode,
         fired,
         self_reported,
         http_status: None,
         exit_code: Some(out.exit_code),
-        traffic_id: exchange,
+        traffic_id: exchange.map(|t| t.id),
         elapsed_ms: out.duration_ms,
         summary: format!(
             "exit {}, {} stdout bytes, {} stderr bytes{}",
@@ -491,16 +506,55 @@ fn newest_traffic_id(store: &WorkspaceStore) -> i64 {
         .unwrap_or(0)
 }
 
-/// The newest exchange recorded after `before` with the target's host and port.
-fn exchange_since(store: &WorkspaceStore, before: i64, base: &str) -> Option<i64> {
+/// The newest exchange this run's own PoC traffic recorded after `before` with the target's
+/// host and port: the proxy tags only traffic that carries the run's identity as `Poc`, so
+/// browsing or another tool in the same minutes does not count.
+fn exchange_since(store: &WorkspaceStore, before: i64, base: &str) -> Option<TrafficRecord> {
     let url = Url::parse(base).ok()?;
     let authority = format!("{}:{}", url.host_str()?, url.port_or_known_default()?);
-    store
-        .list_traffic(500)
-        .ok()?
-        .into_iter()
-        .find(|t| t.id > before && (t.host == authority || t.host == url.host_str().unwrap_or("")))
-        .map(|t| t.id)
+    store.list_traffic(500).ok()?.into_iter().find(|t| {
+        t.id > before
+            && t.tool == TrafficTool::Poc
+            && (t.host == authority || t.host == url.host_str().unwrap_or(""))
+    })
+}
+
+/// The response a stored exchange recorded, as the oracles read it.
+fn recorded_observation(blobs: &BlobStore, rec: &TrafficRecord) -> Observation {
+    let headers = HeaderList::from_json(&rec.response_headers_json).unwrap_or_default();
+    let encoding = headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.to_string());
+    let raw = rec
+        .response_blob_hash
+        .as_deref()
+        .and_then(|h| blobs.get(h).ok())
+        .unwrap_or_default();
+    let mut body = proxy::decode_body_for_text(encoding.as_deref(), &raw).into_bytes();
+    if body.is_empty() {
+        body = raw;
+    }
+    Observation {
+        status: rec.status_code,
+        headers: headers
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+        body,
+        elapsed: std::time::Duration::ZERO,
+    }
+}
+
+/// `proxy_url` with the identity the proxy tags `Poc` traffic by.
+fn poc_proxy_url(proxy_url: &str) -> String {
+    let Ok(mut u) = Url::parse(proxy_url) else {
+        return proxy_url.to_string();
+    };
+    match u.set_username(proxy::POC_PROXY_USER) {
+        Ok(()) => u.to_string(),
+        Err(()) => proxy_url.to_string(),
+    }
 }
 
 /// How the runs and the control add up. `range` is the advisory check's verdict: `Some(true)`
@@ -528,7 +582,7 @@ fn classify(
     if fired == attacks.len() && !attacks.is_empty() {
         if attacks.iter().any(|r| r.self_reported) {
             return ReproStatus::Inconclusive {
-                reason: "the oracle is self-reported: the process said it worked, but no exchange with the target was recorded and the operating system saw no crash signal".into(),
+                reason: "process claim: the oracle is self-reported. The process said it worked, but the run recorded no response from the target that satisfies the confirming oracle, and the operating system saw no crash signal".into(),
             };
         }
         return ReproStatus::Reproduced { runs: n };
@@ -1186,6 +1240,7 @@ mod tests {
                 b"#!/bin/sh\nif [ \"$PENTA_MODE\" = attack ]; then echo pwned; fi\n".to_vec(),
             ),
             Some(PocOracle::ProcessExit {
+                confirm: None,
                 signal: None,
                 exit_code: Some(0),
                 stdout_contains: vec!["pwned".into()],
@@ -1240,6 +1295,53 @@ mod tests {
     }
 
     #[test]
+    fn only_exchanges_the_run_tagged_as_poc_count_and_the_response_must_satisfy_the_oracle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use domain::{TrafficRecord, TrafficScheme};
+        let dir = std::env::temp_dir().join(format!("penta-confirm-{}", std::process::id()));
+        let blobs = BlobStore::open(&dir)?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let body = blobs.put(b"uid=0(root)", &domain::blobs::pin())?;
+        let row = |tool: TrafficTool| TrafficRecord {
+            method: "GET".into(),
+            host: "127.0.0.1:9".into(),
+            path: "/x".into(),
+            status_code: 200,
+            request_headers_json: "[]".into(),
+            response_headers_json: "[]".into(),
+            response_blob_hash: Some(body.clone()),
+            scheme: TrafficScheme::Http,
+            tool,
+            http_version: "HTTP/1.1".into(),
+            ..TrafficRecord::default()
+        };
+        let browsing = store.record_traffic(&row(TrafficTool::Proxy))?;
+        assert!(exchange_since(&store, 0, "http://127.0.0.1:9").is_none());
+        let own = store.record_traffic(&row(TrafficTool::Poc))?;
+        store.record_traffic(&row(TrafficTool::Proxy))?;
+        let rec = exchange_since(&store, 0, "http://127.0.0.1:9").ok_or("no poc exchange")?;
+        assert_eq!(rec.id, own);
+        assert_ne!(rec.id, browsing);
+        assert!(exchange_since(&store, own, "http://127.0.0.1:9").is_none());
+        let obs = recorded_observation(&blobs, &rec);
+        let holds = |p: &str| {
+            Oracle::BodyRegex { pattern: p.into() }
+                .evaluate(&obs)
+                .unwrap_or(false)
+        };
+        assert!(holds("uid=0"));
+        assert!(!holds("uid=1000"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn the_run_gives_the_script_the_proxy_identity() {
+        let url = poc_proxy_url("http://127.0.0.1:8080");
+        assert!(url.starts_with("http://penta-poc@127.0.0.1:8080"), "{url}");
+    }
+
+    #[test]
     fn the_scope_of_a_run_is_the_targets_published_port_and_no_other_loopback_port() {
         let policy = target_policy(&target_for("http://127.0.0.1:40123"));
         assert!(policy.in_scope("127.0.0.1:40123"));
@@ -1257,6 +1359,7 @@ mod tests {
     #[test]
     fn process_oracles_need_every_stated_condition() {
         let o = PocOracle::ProcessExit {
+            confirm: None,
             signal: Some(11),
             exit_code: None,
             stdout_contains: vec![],

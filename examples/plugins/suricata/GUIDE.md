@@ -6,6 +6,9 @@
 ## What It Does
 `suricata` runs Suricata 7 inside a zero-network, read-only Tier-2 OCI container (`--network=none`, `--read-only`, `--cap-drop=ALL`) to dissect offline PCAP/PCAPNG captures (including IT and OT/ICS protocols), emit structured EVE JSON metadata and alerts, and validate custom IDS signature sets without opening raw host sockets.
 
+## Image Provenance
+The container image is third-party, not published by the Suricata project: `jasonish/suricata` 7.0.8, maintained by a Suricata developer and pinned by the digest of the 7.0.8 multi-arch index. Review the pin before bumping it. The image's own `suricata.yaml` is readable only by its service user, which a container with every capability dropped cannot be, so the plugin ships a minimal `suricata.yaml` (alerts, HTTP, DNS and TLS to `eve.json`) and every action passes it with `-c`.
+
 ## When to Use
 - Auditing captured OT/ICS or enterprise PCAP traffic under NIST SP 800-82 passive-only constraints.
 - Verifying that newly authored Suricata IDS signatures compile cleanly and trigger accurately on recorded traffic captures.

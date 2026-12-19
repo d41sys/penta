@@ -296,17 +296,32 @@ pub struct SandboxOutcome {
     pub duration_ms: u64,
 }
 
-/// The signal that ended `status`, on platforms that report one.
-fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+/// The signal that ended `status`, on platforms that report one. Bubblewrap runs the program
+/// as a child and exits `128 + n` itself when that child dies of signal `n`, so under it the
+/// shell convention is all there is to read; a program that exits 139 by choice looks the same
+/// there. On the other backends only a real signal counts.
+fn exit_signal(backend: SandboxBackend, status: &std::process::ExitStatus) -> Option<i32> {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
-        status.signal()
+        signal_of(backend, status.signal(), status.code())
     }
     #[cfg(not(unix))]
     {
-        let _ = status;
+        let _ = (backend, status);
         None
+    }
+}
+
+fn signal_of(backend: SandboxBackend, signal: Option<i32>, code: Option<i32>) -> Option<i32> {
+    match (signal, code) {
+        (Some(s), _) => Some(s),
+        (None, Some(c))
+            if backend == SandboxBackend::LinuxBubblewrap && (129..=159).contains(&c) =>
+        {
+            Some(c - 128)
+        }
+        _ => None,
     }
 }
 
@@ -966,7 +981,7 @@ pub async fn run_sandboxed_command(
     Ok(SandboxOutcome {
         backend,
         exit_code: status.code().unwrap_or(-1),
-        signal: exit_signal(&status),
+        signal: exit_signal(backend, &status),
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         truncated: out_trunc || err_trunc,
@@ -1079,7 +1094,7 @@ pub async fn run_sandboxed_command_streaming(
             Ok(StreamedOutcome::Exited(SandboxOutcome {
                 backend,
                 exit_code: status.code().unwrap_or(-1),
-                signal: exit_signal(&status),
+                signal: exit_signal(backend, &status),
                 stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
                 stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
                 truncated: out_trunc || err_trunc,
@@ -1593,6 +1608,16 @@ fn which_in_path(binary: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_bubblewrap_reads_a_signal_from_the_exit_code() {
+        use SandboxBackend::{LinuxBubblewrap, MacOsSeatbelt};
+        assert_eq!(signal_of(LinuxBubblewrap, None, Some(139)), Some(11));
+        assert_eq!(signal_of(LinuxBubblewrap, None, Some(1)), None);
+        assert_eq!(signal_of(LinuxBubblewrap, None, Some(0)), None);
+        assert_eq!(signal_of(MacOsSeatbelt, None, Some(139)), None);
+        assert_eq!(signal_of(MacOsSeatbelt, Some(6), None), Some(6));
+    }
+
     use super::*;
 
     #[test]

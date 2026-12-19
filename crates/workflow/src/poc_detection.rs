@@ -655,6 +655,8 @@ pub struct SuricataRunner<'a> {
     pub workspace_dir: &'a Path,
     /// Mounted read-write at `/out`.
     pub run_dir: &'a Path,
+    /// The plugin's own `suricata.yaml`, copied next to the capture.
+    pub config: &'a Path,
 }
 
 /// Write the capture and the rules, run Suricata over them and test `rules` against the
@@ -682,8 +684,12 @@ pub async fn test_suricata(
     std::fs::write(inputs.join("capture.pcap"), build_http_pcap(&all))
         .map_err(|e| e.to_string())?;
     std::fs::write(inputs.join("poc.rules"), rules).map_err(|e| e.to_string())?;
+    std::fs::copy(runner.config, inputs.join("suricata.yaml"))
+        .map_err(|e| format!("{}: {e}", runner.config.display()))?;
     let _ = std::fs::remove_file(runner.run_dir.join("eve.json"));
     let args = [
+        "-c",
+        "/workspace/suricata-inputs/suricata.yaml",
         "-r",
         "/workspace/suricata-inputs/capture.pcap",
         "-S",

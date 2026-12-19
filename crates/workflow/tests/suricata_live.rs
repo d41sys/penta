@@ -1,6 +1,5 @@
 //! A generated Suricata rule run in a real container over a capture. Ignored by default: it
-//! needs a Docker daemon and a Suricata image. Set `PENTA_SURICATA_IMAGE` to the image
-//! reference (pinned by digest) to run the rule in, then
+//! needs a Docker daemon and the plugin's pinned image (`docker pull` it first):
 //! `cargo test -p workflow --test suricata_live -- --ignored`.
 
 use std::path::Path;
@@ -18,15 +17,11 @@ fn exchange(path: &str, status: u16) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[tokio::test]
-#[ignore = "needs a Docker daemon and PENTA_SURICATA_IMAGE"]
+#[ignore = "needs a Docker daemon and the pinned Suricata image"]
 async fn a_generated_rule_alerts_on_the_attack_and_on_nothing_benign()
 -> Result<(), Box<dyn std::error::Error>> {
-    let image = std::env::var("PENTA_SURICATA_IMAGE")?;
     let plugin_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/suricata");
-    let (mut manifest, _) = PluginManifest::load_from_dir(&plugin_dir)?;
-    if let Some(c) = manifest.runtime.container.as_mut() {
-        c.image = image;
-    }
+    let (manifest, _) = PluginManifest::load_from_dir(&plugin_dir)?;
     let poc = parse_poc(
         &PocSource::Curl(
             "curl 'http://shop.test/api/products/search?q=%27%20OR%201%3D1--&page=2'".into(),
@@ -60,6 +55,7 @@ async fn a_generated_rule_alerts_on_the_attack_and_on_nothing_benign()
         client: &client,
         workspace_dir: &inputs,
         run_dir: &out,
+        config: &plugin_dir.join("suricata.yaml"),
     };
     let attacks = [
         exchange("/api/products/search?q=%27%20OR%201%3D1--&page=2", 500),

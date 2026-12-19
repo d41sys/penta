@@ -497,8 +497,8 @@
       "capabilities": ["pcap-dissection", "ids-rules", "dfir-triage"],
       "suggest_tech": ["pcap", "pcapng", "suricata-rules", "ot-ics"],
       "manifest_path": "examples/plugins/suricata/plugin.yaml",
-      "manifest_sha256": "ce12518004b4ae1d09b756814cde2943fd8b30a00fa8602244d20709b63e94a0",
-      "bundle_sha256": "a4c58997f18cc03d0f65a42f8f9220fa0f35eb866fa1d83c68fc0b366d7d6346",
+      "manifest_sha256": "d4cc1d4708dd8c66ff4913b66a824cd80eb7c089f7405843c176b31e961838ab",
+      "bundle_sha256": "921f18c878ec51b1d2b664f01324cd078d84ade781b0ede157d98d31426da993",
       "ephemeral_supported": true
     },
     {
