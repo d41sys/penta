@@ -227,8 +227,8 @@
       "capabilities": ["llm-redteam", "mcp-audit", "oast-canary"],
       "suggest_tech": ["openai", "anthropic", "mcp", "langchain"],
       "manifest_path": "examples/plugins/promptfoo/plugin.yaml",
-      "manifest_sha256": "b7a5baf5bc14676ab0daccad641610a3c8a59dcd2d7dfe6ddae821cc62bda383",
-      "bundle_sha256": "98c361776cbd3d836fd692a60e3a6a2b9a60e546cb81f226a037b2107626c2bd",
+      "manifest_sha256": "7196858cbeb16773eeb794d8f7a61bc66e0b4ed7e95042edced04b75dd426f44",
+      "bundle_sha256": "313b317336b84805011b90e3f32c921a79e9fb5f9a21693135c3aa8c0a9df98d",
       "ephemeral_supported": true
     },
     {
@@ -237,29 +237,29 @@
       "version": "0.10.3",
       "summary": "NVIDIA Garak LLM vulnerability scanner for prompt injection, jailbreaks, leakage, and OAST canary probes.",
       "suite": "frontier-specialists",
-      "tier": 2,
+      "tier": 3,
       "risk": "active",
       "capabilities": ["llm-redteam", "llm-probe", "oast-canary"],
       "suggest_tech": ["openai", "anthropic", "huggingface", "vllm", "ollama"],
       "manifest_path": "examples/plugins/garak/plugin.yaml",
-      "manifest_sha256": "b44e41292f1411c86d160466c4de12cffb1486614517ac42266693fd62e5f753",
-      "bundle_sha256": "899fcfa73c27156903a7187571bab891ac2fd6cee62158998c18ede3ee7e1e95",
-      "ephemeral_supported": true
+      "manifest_sha256": "10deda4cea3a66188eb5d998bbf7a0478731fba4e1a5a24c4735256776ca14cd",
+      "bundle_sha256": "9c7d472884a21a9048725d98f4791ad961f6d1a1a4a8c299deeca058a8cfa02d",
+      "ephemeral_supported": false
     },
     {
       "id": "pyrit",
       "name": "pyrit",
-      "version": "0.7.0",
-      "summary": "Microsoft PyRIT multi-turn adversarial orchestrator for GenAI red teaming with OAST canary verification.",
+      "version": "1.2.1",
+      "summary": "Microsoft PyRIT scenario runner for GenAI red teaming (Crescendo, TAP and single-turn attacks) with OAST canary labels.",
       "suite": "frontier-specialists",
-      "tier": 2,
+      "tier": 3,
       "risk": "active",
       "capabilities": ["llm-redteam", "multiturn-adversarial", "oast-canary"],
       "suggest_tech": ["openai", "azure-openai", "anthropic", "langchain", "rag"],
       "manifest_path": "examples/plugins/pyrit/plugin.yaml",
-      "manifest_sha256": "60cf16c633ab451094f8e38bded935350d8fe0ef6b074f118a11adc5775dea29",
-      "bundle_sha256": "5f2f8c4c7d8378cace55f4a11416edc03e5932d259af87914453898b0184ce62",
-      "ephemeral_supported": true
+      "manifest_sha256": "e9fd4b7d39c1f2b2a94211960930cb21f7cf2b9897d379177a50337ec64aae08",
+      "bundle_sha256": "dba4150ce12c3ac13c8787636b3411d4e6da504292ff7c5ad1ea786779c8f1fc",
+      "ephemeral_supported": false
     },
     {
       "id": "inspect-ai",
@@ -267,14 +267,14 @@
       "version": "0.3.80",
       "summary": "UK AISI Inspect AI evaluation harness for scoped LLM agent safety, tool-use, and OAST canary benchmarks.",
       "suite": "frontier-specialists",
-      "tier": 2,
+      "tier": 3,
       "risk": "active",
       "capabilities": ["llm-redteam", "agent-eval", "oast-canary"],
       "suggest_tech": ["openai", "anthropic", "google-genai", "langchain", "agent"],
       "manifest_path": "examples/plugins/inspect-ai/plugin.yaml",
-      "manifest_sha256": "65703d713c9ab0ffd9a2fc4542f2c0da02fb392651256b48ec66af00492cdeb2",
-      "bundle_sha256": "cf744006693d84d6b563549c4e6e68e35519ed8403db6762ab74e8c045e0a36a",
-      "ephemeral_supported": true
+      "manifest_sha256": "a0655b401387b3d56efd4c811385aceca399ea8e45bc1fa523fd0af345e82d47",
+      "bundle_sha256": "46ade49b5c7485fc47782afed201ba2733523c6f50c3eec95cb2dbfb627aa3d0",
+      "ephemeral_supported": false
     },
     {
       "id": "yara-x",
@@ -354,17 +354,17 @@
     {
       "id": "frida",
       "name": "frida",
-      "version": "16.6.6",
-      "summary": "Read-only runtime API telemetry and TLS certificate-pinning verification observer in an isolated OCI container.",
+      "version": "14.13.2",
+      "summary": "Read-only runtime API telemetry and TLS certificate-pinning verification observer built on frida-tools.",
       "suite": "client-binary",
-      "tier": 2,
+      "tier": 3,
       "risk": "active",
       "capabilities": ["runtime-telemetry", "tls-pinning-audit", "crypto-api-inventory"],
       "suggest_tech": ["ios", "macho", "objc", "tls-pinning"],
       "manifest_path": "examples/plugins/frida/plugin.yaml",
-      "manifest_sha256": "9b82ee3470fa05d6abde77589b9a166de03b4148266d3bac87f916281a49c687",
-      "bundle_sha256": "6973c18e6bf44beba37c86f6abd125401178a011b6984162e3850e9a2de90441",
-      "ephemeral_supported": true
+      "manifest_sha256": "06a830ece6c231fcc06fd62d324bd132f2ba324287abd1fac8c577fc94b49a6f",
+      "bundle_sha256": "39d074db6d90dcbd284e5b5e8e53230835cef4c031ec61114bb63f9762e231e3",
+      "ephemeral_supported": false
     },
     {
       "id": "ghidra",
@@ -377,8 +377,8 @@
       "capabilities": ["static-decompile", "symbol-audit", "binary-re"],
       "suggest_tech": ["elf", "pe", "macho", "arm64", "x86_64"],
       "manifest_path": "examples/plugins/ghidra/plugin.yaml",
-      "manifest_sha256": "0de1763abe136d74e3759c833a0cd35907fed6d9d4599b0253e76ef9f63b1a78",
-      "bundle_sha256": "1f439c423ed130b34b8fa405d3c4236a4878450aade4b1d1d6a565ab4dfc843a",
+      "manifest_sha256": "43d342fd76fe64393200890383d1fbc9ba687f14b02a1a527a6f054b83640194",
+      "bundle_sha256": "1f5ecc9be41ef34da3bf984a93affcedd46b115023aca49626e34d72d86804a4",
       "ephemeral_supported": true
     },
     {
@@ -392,14 +392,14 @@
       "capabilities": ["coverage-fuzzing", "crash-triage", "binary-qa"],
       "suggest_tech": ["c", "cpp", "rust", "fuzz-harness"],
       "manifest_path": "examples/plugins/aflpp/plugin.yaml",
-      "manifest_sha256": "735ae8e11202237999d4739c181f2187f0f9c9611bfc22f14523c9a90deca997",
-      "bundle_sha256": "c1dfe45e9b474879ad0694c46705fc8316048a08c64ded6eec5eae92bec2a94d",
+      "manifest_sha256": "2ee38e60a1de07bc7155e759722fd7e9f7b48d406a607c54884d8247bf28368f",
+      "bundle_sha256": "03b9f078f4e25ec2b4cdb7cfb7143e900ab4eb39727f3c53bdde00305df97141",
       "ephemeral_supported": true
     },
     {
       "id": "foundry",
       "name": "foundry",
-      "version": "0.3.0",
+      "version": "1.0.0",
       "summary": "Foundry Forge offline smart-contract invariant testing and formal property verification suite.",
       "suite": "client-binary",
       "tier": 2,
@@ -407,29 +407,29 @@
       "capabilities": ["invariant-testing", "smart-contract-audit", "formal-property-check"],
       "suggest_tech": ["solidity", "evm", "smart-contract"],
       "manifest_path": "examples/plugins/foundry/plugin.yaml",
-      "manifest_sha256": "e4c112b78e777275b18f4e1dbad02b52182a631c11002d11ad04816112212c67",
-      "bundle_sha256": "b75f66c448d85531d598b918f5a071176ec9a6455feeb4f612e3a751fc0e649b",
+      "manifest_sha256": "ca522a2043e999761fbc67c8ed300585dc4f58fb3c737b1d3713167d5af230da",
+      "bundle_sha256": "f051cef6eee18314ec88129eeb5a8b2318c662548b9078755685035785fecb27",
       "ephemeral_supported": true
     },
     {
       "id": "binwalk",
       "name": "binwalk",
-      "version": "3.1.0",
-      "summary": "Binwalk offline firmware image integrity scanner and SquashFS/CramFS filesystem extraction auditor.",
+      "version": "2.3.3",
+      "summary": "Binwalk 2 offline firmware image signature scanner and SquashFS/CramFS filesystem extraction auditor.",
       "suite": "client-binary",
       "tier": 2,
       "risk": "passive",
       "capabilities": ["firmware-integrity", "filesystem-extract", "embedded-audit"],
       "suggest_tech": ["squashfs", "cramfs", "uboot", "iot-image"],
       "manifest_path": "examples/plugins/binwalk/plugin.yaml",
-      "manifest_sha256": "3488c0619f80eb8af8432beb9cf843438955549d7a23292636a8eae03a29654c",
-      "bundle_sha256": "d1666192bd531fae4c50c8327ce2d94a7ef03127c5498d15ee4f0103d4ca38d8",
+      "manifest_sha256": "82bb7c12e01e009a7c1598b3e2d7ee0c701ca8c36c45d7b109c2441407dd4123",
+      "bundle_sha256": "b415166949979e3411ea6b985c173578b259cfdfc10b06bf50ef297d9ea73df2",
       "ephemeral_supported": true
     },
     {
       "id": "qemu",
       "name": "qemu",
-      "version": "9.2.0",
+      "version": "7.2.0",
       "summary": "QEMU user-mode isolated cross-architecture binary emulator for ARM, MIPS, and RISC-V security QA.",
       "suite": "client-binary",
       "tier": 2,
@@ -437,24 +437,24 @@
       "capabilities": ["cross-arch-emulation", "binary-qa", "embedded-audit"],
       "suggest_tech": ["arm", "arm64", "mips", "riscv"],
       "manifest_path": "examples/plugins/qemu/plugin.yaml",
-      "manifest_sha256": "a84b2172096097814f3b9269a9fd5ba7e2b788f59e502e372408d6f5ec39818d",
-      "bundle_sha256": "a8108a197a38280d6034e87acfe6e6fe5b2160c1247d882c25ae6b333d85dfc4",
+      "manifest_sha256": "1f7bfe5287e30aef66c29673cfaab2034f3f70827518a91f1e860c90768acd10",
+      "bundle_sha256": "e1b1a86187896c76e913965649c372f0396de7c52ce0a536325b0d1d39018cde",
       "ephemeral_supported": true
     },
     {
       "id": "sigma",
       "name": "sigma",
-      "version": "1.0.8",
-      "summary": "Sigma CLI offline detection rule validator and SIEM query converter for DFIR and Purple Team coverage audits.",
+      "version": "4.2.0",
+      "summary": "Sigma CLI detection rule validator and SIEM query converter for DFIR and Purple Team coverage audits.",
       "suite": "dfir-purple",
-      "tier": 2,
+      "tier": 3,
       "risk": "passive",
       "capabilities": ["detection-rules", "sigma-convert", "purple-coverage"],
       "suggest_tech": ["sigma", "siem", "splunk", "elastic", "kql"],
       "manifest_path": "examples/plugins/sigma/plugin.yaml",
-      "manifest_sha256": "d002e07f4e8810a9df9a26369c59f29458934d38a7d67c997159172fdc9c2a1f",
-      "bundle_sha256": "b6e7d9b588bfcbb5d7c4f7ec4996729a50fb38a056a25193dd21a81defb4ca6c",
-      "ephemeral_supported": true
+      "manifest_sha256": "dc23624030217e26d8731b06832d173a193ef9df2fcee8ae91e392c36376dffe",
+      "bundle_sha256": "5ac2f580abf1b40fcbf4933ca6a49a77fa8eea8a7c90c62a04fa9d2f76375b88",
+      "ephemeral_supported": false
     },
     {
       "id": "falco",
@@ -467,8 +467,8 @@
       "capabilities": ["ebpf-telemetry", "syscall-replay", "detection-rules"],
       "suggest_tech": ["ebpf", "linux-syscall", "k8s-audit", "container-runtime"],
       "manifest_path": "examples/plugins/falco/plugin.yaml",
-      "manifest_sha256": "3ebc48fc14c1dabc6d897b3cbbec75d905646aa634ef276a8f7374df282b8d0d",
-      "bundle_sha256": "ca9b7407c9c94cafb0994cc460597deb9d3c42ba9a167870b4d351e5941a352c",
+      "manifest_sha256": "7e2798ee51ef3f4ff462878c273948b4851dc51d4947d32d717d0bb66ec0c2ae",
+      "bundle_sha256": "3b8d983426519fc84780c32df3c0904e57d1b109bf3e7e8b1a7beefa18616170",
       "ephemeral_supported": true
     },
     {
@@ -477,14 +477,14 @@
       "version": "2.11.0",
       "summary": "Volatility 3 offline memory forensics analyzer for RAM image process, network, and injection triage.",
       "suite": "dfir-purple",
-      "tier": 2,
+      "tier": 3,
       "risk": "passive",
       "capabilities": ["memory-forensics", "dfir-triage", "incident-timeline"],
       "suggest_tech": ["memory-dump", "ram-image", "windows-mem", "linux-mem"],
       "manifest_path": "examples/plugins/volatility/plugin.yaml",
-      "manifest_sha256": "454f8fa8e4f8e2d0756b89b7a1dbb7939228699b3dcb3ebb0fe8ff8f4c7ccaef",
-      "bundle_sha256": "0eb8d07511b65b58dab1c5ca1965a56ac7ad6d61a45cdd506d5a88d7ce3f88be",
-      "ephemeral_supported": true
+      "manifest_sha256": "93034a2240aa363c3a6727a83cd2c8dbf6720d4e77a5ce0bf3982c2ea54a85dc",
+      "bundle_sha256": "293b82734c9ab05e5c447d320437b5f7afdfc70893684ef58ad49db75cb882d8",
+      "ephemeral_supported": false
     },
     {
       "id": "suricata",
@@ -497,14 +497,14 @@
       "capabilities": ["pcap-dissection", "ids-rules", "dfir-triage"],
       "suggest_tech": ["pcap", "pcapng", "suricata-rules", "ot-ics"],
       "manifest_path": "examples/plugins/suricata/plugin.yaml",
-      "manifest_sha256": "d4cc1d4708dd8c66ff4913b66a824cd80eb7c089f7405843c176b31e961838ab",
-      "bundle_sha256": "921f18c878ec51b1d2b664f01324cd078d84ade781b0ede157d98d31426da993",
+      "manifest_sha256": "091de10d062e238b04c521859748855734bea517ddc4eef692f198bea4417a38",
+      "bundle_sha256": "c43fa11d8086e685bd8908286e767b81a312a80a2824fc1c4cf0b8f83605fce4",
       "ephemeral_supported": true
     },
     {
       "id": "slither",
       "name": "slither",
-      "version": "0.10.4",
+      "version": "0.11.6",
       "summary": "Slither offline Solidity static analyzer for smart-contract vulnerability detection and SARIF reporting.",
       "suite": "client-binary",
       "tier": 2,
@@ -512,8 +512,8 @@
       "capabilities": ["smart-contract-audit", "solidity-sast", "static-analysis"],
       "suggest_tech": ["solidity", "evm", "smart-contract", "vyper"],
       "manifest_path": "examples/plugins/slither/plugin.yaml",
-      "manifest_sha256": "b50a3eed5877b2194a9a8b1a9dcf079076eb30bca91198b4a75d9a4e92a86111",
-      "bundle_sha256": "b9b06a1e9182447091ee6d83bb8a926aab815efeea8562612d3463b43b121ab7",
+      "manifest_sha256": "1c0e6db7c6186e7827862f06dbeb0bdbca98dda2f8b8a0e5a42ce8751836f336",
+      "bundle_sha256": "94bcf388edf438e57beb8c2389519ec4fcfc6afb733897667204a6adb36f70b4",
       "ephemeral_supported": true
     },
     {
@@ -527,8 +527,8 @@
       "capabilities": ["invariant-testing", "smart-contract-audit", "property-fuzzing"],
       "suggest_tech": ["solidity", "evm", "smart-contract", "echidna"],
       "manifest_path": "examples/plugins/echidna/plugin.yaml",
-      "manifest_sha256": "c7be51f2d63755e5fe9df251bcc5176f1b75a33847cd936cbb6ec3e04b123718",
-      "bundle_sha256": "962746290e5b3db23bb6cb3544f2d53747fac077ad2b38606db8d72d1b9cb66d",
+      "manifest_sha256": "9f2da8d4064aeaf47072af8a271e5258c01779729bf386f5eec1483bbdc3172e",
+      "bundle_sha256": "c9d16ea9e076850bbf65efc1c25bdb800598b9f1db1d6199616681b010f4f8f1",
       "ephemeral_supported": true
     },
     {
@@ -542,8 +542,8 @@
       "capabilities": ["policy-as-code", "rego-eval", "iac-audit"],
       "suggest_tech": ["opa", "rego", "policy-as-code", "sspm"],
       "manifest_path": "examples/plugins/opa/plugin.yaml",
-      "manifest_sha256": "0e12261b9d622880e3b3e4152199c84b32b98f908e46406315c7820f50d63276",
-      "bundle_sha256": "085b28a7d4c14b872213b94a97ef039f61fe86a1845edd321d460004d0907652",
+      "manifest_sha256": "b61483020d1800392dc16ebb10cc8f4bee24c5f855b588bd757c9edb80aec469",
+      "bundle_sha256": "c51b08c7061ad81272e12c329082d2ac5d6805bcee33cfab656505a33f7bbf75",
       "ephemeral_supported": true
     },
     {
@@ -557,8 +557,8 @@
       "capabilities": ["policy-as-code", "k8s-admission", "iac-audit"],
       "suggest_tech": ["kyverno", "k8s-admission", "policy-as-code"],
       "manifest_path": "examples/plugins/kyverno/plugin.yaml",
-      "manifest_sha256": "d2d70a7ac5e787f10fbe9d8d7151121b602c4c7ad54f06bbdd81af21656432fc",
-      "bundle_sha256": "7a1ee32c097aad7ede9d1f2fd580b84f4ba09a888ae0ad19390dfdf139fe9044",
+      "manifest_sha256": "d0b391f299baf5b47d6e731c872e2a899ba914e84d51d23acb311787e9738082",
+      "bundle_sha256": "5ef3eaa4aea30d2f9d947ff76dd27e5ac3d70eb2cab90083d8aec44a12c067ce",
       "ephemeral_supported": true
     },
     {
@@ -572,8 +572,8 @@
       "capabilities": ["iac-audit", "terraform-sec", "cloud-misconfig"],
       "suggest_tech": ["terraform", "hcl", "iac", "sspm"],
       "manifest_path": "examples/plugins/terraform-sec/plugin.yaml",
-      "manifest_sha256": "69fd9c5c6abc8e694cd9d85a19786d0b65a64bbefd31abdb2fa364ea819acdff",
-      "bundle_sha256": "d86f5eb11bc2fd14e39bcd537d36f79a96fc052511e6fe2ebe5fd9feb27ad2b1",
+      "manifest_sha256": "03e0de2d55be50fcb45bf2a6c9f1c773abb7d0df2d9532ae1760fa39a670e7a0",
+      "bundle_sha256": "bd4344bf496f79a5477fccab3c3afae75e3b993db46e5dce071d0cee2288a382",
       "ephemeral_supported": true
     },
     {

@@ -153,8 +153,34 @@ pub struct McpRuntime {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContainerRuntime {
     pub image: String,
+    /// Program and fixed leading arguments, run instead of the image's own entrypoint.
     #[serde(default)]
     pub entrypoint: Vec<String>,
+    /// Numeric `uid[:gid]` the container runs as. For an image whose files only one non-root
+    /// user can read: `--cap-drop=ALL` takes root's override away, so root cannot read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Absolute directory the container starts in (`--workdir`). For a tool that writes into
+    /// its working directory while the root filesystem is read-only: point it at `/tmp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+}
+
+fn is_valid_container_workdir(dir: &str) -> bool {
+    dir.starts_with('/')
+        && dir.len() <= 128
+        && dir
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+        && !dir.split('/').any(|seg| seg == "..")
+}
+
+fn is_valid_container_user(user: &str) -> bool {
+    let numeric = |s: &str| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit());
+    match user.split_once(':') {
+        Some((uid, gid)) => numeric(uid) && numeric(gid),
+        None => numeric(user),
+    }
 }
 
 /// Where a host process starts. Every choice is a directory inside the workspace, and the
@@ -1193,7 +1219,10 @@ impl PluginManifest {
                     "env name '{name}' must be 1..=64 of A-Z, 0-9 and '_', not starting with a digit"
                 ));
             }
-            if RESERVED_ENV_NAMES.contains(&name.as_str())
+            // A container's read-only root filesystem leaves a tool with no writable home:
+            // tier 2 may point `HOME` at its tmpfs. A host process keeps the real one.
+            let container_home = name == "HOME" && self.runtime.tier == 2;
+            if (RESERVED_ENV_NAMES.contains(&name.as_str()) && !container_home)
                 || policy::sandbox::is_forbidden_env_key(name)
                 || RESERVED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
             {
@@ -1431,6 +1460,28 @@ impl PluginManifest {
                         reason:
                             "tier 2 container image must be pinned with @sha256:<64-lowercase-hex>"
                                 .to_string(),
+                    });
+                }
+                if container
+                    .user
+                    .as_deref()
+                    .is_some_and(|u| !is_valid_container_user(u))
+                {
+                    return Err(ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: "runtime.container.user must be a numeric uid or uid:gid"
+                            .to_string(),
+                    });
+                }
+                if container
+                    .workdir
+                    .as_deref()
+                    .is_some_and(|d| !is_valid_container_workdir(d))
+                {
+                    return Err(ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: "runtime.container.workdir must be an absolute path of letters, digits, '/', '.', '_' and '-'"
+                            .to_string(),
                     });
                 }
             }

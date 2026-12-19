@@ -29,20 +29,19 @@ runtime:
   network: none
   filesystem: workspace_ro
   container:
-    image: ghcr.io/penta-plugins/kyverno@sha256:18307f1c479eccb1e1f86efc1d4efddc31bf6902dc9ba00b5233fff05ae8517a
-    entrypoint: ["kyverno"]
+    # Official Kyverno CLI image (tag v1.13.4); digest is the multi-arch index of that tag. The binary is kubectl-kyverno.
+    image: ghcr.io/kyverno/kyverno-cli@sha256:cbff7f69822804b4331539372941b1a458bb79da4dce899ea3149095435feccc
+    entrypoint: ["kubectl-kyverno"]
 
 actions:
   - name: apply_policies
-    description: Dry-run Kyverno ClusterPolicies against local Kubernetes YAML manifests offline without cluster access.
+    description: Dry-run Kyverno ClusterPolicies against local Kubernetes YAML manifests offline and print a PolicyReport (YAML).
     risk: passive
     args_template:
       - "apply"
       - "--resource"
       - "{{resource_path}}"
       - "--policy-report"
-      - "--output-format"
-      - "json"
       - "--"
       - "{{policy_path}}"
     params:
@@ -55,16 +54,14 @@ actions:
         required: true
         scope_checked: false
     output:
-      format: json
+      format: text
       ingest_as: policy_findings
 
   - name: test_policies
-    description: Execute offline Kyverno policy unit tests against fixture manifests in JSON format.
+    description: Execute offline Kyverno policy unit tests against fixture manifests and print the result table.
     risk: passive
     args_template:
       - "test"
-      - "--output-format"
-      - "json"
       - "--"
       - "{{test_dir}}"
     params:
@@ -73,7 +70,7 @@ actions:
         required: true
         scope_checked: false
     output:
-      format: json
+      format: text
       ingest_as: policy_validation
 
 guide: GUIDE.md

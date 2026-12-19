@@ -1,11 +1,12 @@
 """Spec hygiene: plugins, beginner guides and the registry agree; the UI crates stay strict."""
 
-import hashlib
 import json
 import pathlib
 import re
 import sys
 import tomllib
+
+from plugin_digests import bundle_digests
 
 MIN_PLUGINS = 14
 REQUIRED = ("plugin.yaml", "GUIDE.md")
@@ -38,20 +39,6 @@ errors = []
 def is_digest_placeholder(digest):
     return len(set(digest.lower())) == 1 or re.fullmatch(r"0{40,}[0-9a-f]*", digest.lower()) is not None
 
-def bundle_digests(plugin_dir):
-    files = {
-        str(p.relative_to(plugin_dir)): p.read_bytes()
-        for p in sorted(plugin_dir.rglob("*"))
-        if p.is_file()
-    }
-    bundle = hashlib.sha256()
-    for name in sorted(files):
-        bundle.update(name.encode())
-        bundle.update(b"\0")
-        bundle.update(len(files[name]).to_bytes(8, "big"))
-        bundle.update(files[name])
-    return hashlib.sha256(files["plugin.yaml"]).hexdigest(), bundle.hexdigest()
-
 plugin_dirs = [d for d in sorted(PLUGINS.iterdir()) if d.is_dir()]
 if len(plugin_dirs) < MIN_PLUGINS:
     errors.append(f"expected at least {MIN_PLUGINS} plugins in {PLUGINS}, found {len(plugin_dirs)}")
@@ -76,12 +63,45 @@ for plugin_dir in plugin_dirs:
     if placeholders:
         errors.append(f"{manifest} pins a placeholder sha256 ({placeholders[0]}); pin the real release digest")
 
+# Registries and namespaces an anonymous `docker pull` is known to work for. A new entry needs a
+# real pull first: the `ghcr.io/penta-plugins` namespace once held 19 pins nobody could fetch.
+PULLABLE_IMAGE_PREFIXES = (
+    "docker.io/aflplusplus/",
+    "docker.io/aquasec/",
+    "docker.io/blacktop/",
+    "docker.io/cincan/",
+    "docker.io/falcosecurity/",
+    "docker.io/instrumentisto/",
+    "docker.io/jasonish/",
+    "docker.io/multiarch/",
+    "docker.io/openpolicyagent/",
+    "ghcr.io/crytic/",
+    "ghcr.io/foundry-rs/",
+    "ghcr.io/kyverno/",
+    "ghcr.io/promptfoo/",
+    "mcr.microsoft.com/playwright",
+)
+UNPULLABLE_IMAGE_PREFIXES = ("ghcr.io/penta-plugins/",)
+
+for plugin_dir in plugin_dirs:
+    manifest = plugin_dir / "plugin.yaml"
+    if not manifest.is_file():
+        continue
+    for image in re.findall(r"(?m)^\s+image:\s*(\S+)", manifest.read_text(encoding="utf-8")):
+        if image.startswith(UNPULLABLE_IMAGE_PREFIXES):
+            errors.append(f"{manifest} pins {image}, a namespace that refuses anonymous pulls; use an official or maintained image")
+        elif not image.startswith(PULLABLE_IMAGE_PREFIXES):
+            errors.append(
+                f"{manifest} pins {image}, outside the pullable registries in scripts/check_spec.py; "
+                "pull it anonymously, then add its namespace to PULLABLE_IMAGE_PREFIXES"
+            )
+
 for entry in entries:
     plugin_dir = PLUGINS / entry["id"]
     if (plugin_dir / "plugin.yaml").is_file() and (plugin_dir / "GUIDE.md").is_file():
         manifest_sha, bundle_sha = bundle_digests(plugin_dir)
         if entry.get("manifest_sha256") != manifest_sha or entry.get("bundle_sha256") != bundle_sha:
-            errors.append(f"registry digests of {entry['id']} do not match its files; regenerate the entry")
+            errors.append(f"registry digests of {entry['id']} do not match its files; run python3 scripts/regen_registry.py")
     if entry["id"] not in {d.name for d in plugin_dirs}:
         errors.append(f"registry lists {entry['id']} but {PLUGINS / entry['id']} does not exist")
 for plugin_dir in plugin_dirs:

@@ -7,7 +7,7 @@
 `suricata` runs Suricata 7 inside a zero-network, read-only Tier-2 OCI container (`--network=none`, `--read-only`, `--cap-drop=ALL`) to dissect offline PCAP/PCAPNG captures (including IT and OT/ICS protocols), emit structured EVE JSON metadata and alerts, and validate custom IDS signature sets without opening raw host sockets.
 
 ## Image Provenance
-The container image is third-party, not published by the Suricata project: `jasonish/suricata` 7.0.8, maintained by a Suricata developer and pinned by the digest of the 7.0.8 multi-arch index. Review the pin before bumping it. The image's own `suricata.yaml` is readable only by its service user, which a container with every capability dropped cannot be, so the plugin ships a minimal `suricata.yaml` (alerts, HTTP, DNS and TLS to `eve.json`) and every action passes it with `-c`.
+The container image is third-party, not published by the Suricata project: `jasonish/suricata` 7.0.8, maintained by a Suricata developer and pinned by the digest of the 7.0.8 multi-arch index. Review the pin before bumping it. The image keeps `/etc/suricata` readable by uid 994 only, so the manifest runs the container as `994:994` (`runtime.container.user`); root cannot read it once `--cap-drop=ALL` removes its override. Even so, the plugin ships a minimal `suricata.yaml` (alerts, HTTP, DNS and TLS to `eve.json`) and every action passes it with `-c`.
 
 ## When to Use
 - Auditing captured OT/ICS or enterprise PCAP traffic under NIST SP 800-82 passive-only constraints.
@@ -19,7 +19,7 @@ The container image is third-party, not published by the Suricata project: `jaso
 |---|---|
 | `-r <pcap>` | Read packets offline from a `.pcap` or `.pcapng` capture file in `/workspace` |
 | `-S <rules>` | Load only the specified Suricata rules file for deterministic signature testing |
-| `-l <dir>` | Write `eve.json` and engine logs strictly into `/tmp/suricata-logs` |
+| `-l <dir>` | Write `eve.json` and engine logs into `/out`, the run directory |
 | `-k none` | Ignore TCP/UDP checksum offload artifacts common in SPAN/TAP packet captures |
 | `-T` | Run configuration and signature self-test mode without reading live interfaces |
 
@@ -30,8 +30,8 @@ The container image is third-party, not published by the Suricata project: `jaso
 ## Scoped Example
 ```bash
 # Validate a custom Suricata ruleset offline
-suricata -T -S /workspace/detections/suricata/ot.rules -l /tmp/suricata-logs
+suricata -T -S /workspace/detections/suricata/ot.rules -l /out
 
-# Analyze a captured PCAP file against a ruleset and write EVE JSON logs to /tmp
-suricata -r /workspace/captures/plant-span.pcap -S /workspace/detections/suricata/ot.rules -l /tmp/suricata-logs -k none
+# Analyze a captured PCAP file against a ruleset and write EVE JSON logs to the run directory
+suricata -r /workspace/captures/plant-span.pcap -S /workspace/detections/suricata/ot.rules -l /out -k none
 ```

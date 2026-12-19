@@ -31,12 +31,15 @@ runtime:
   container:
     # Third-party image (jasonish/suricata 7.0.8, maintained by a Suricata developer, not the
     # Suricata project); digest is the multi-arch index of that tag.
+    # The image keeps /etc/suricata readable by uid 994 only, which root cannot read once
+    # capabilities are dropped, so the container runs as that user.
     image: docker.io/jasonish/suricata@sha256:89b300fb5d00f182359a1305543e828a804ede7f1685e75b05f607f7372428c6
     entrypoint: ["suricata"]
+    user: "994:994"
 
 actions:
   - name: analyze_pcap
-    description: Replay an offline PCAP capture against Suricata rules and write EVE JSON alerts to /tmp/suricata-logs.
+    description: Replay an offline PCAP capture against Suricata rules and write eve.json to the run directory.
     risk: passive
     args_template:
       - "-c"
@@ -46,7 +49,7 @@ actions:
       - "-S"
       - "{{rules_path}}"
       - "-l"
-      - "/tmp/suricata-logs"
+      - "/out"
       - "-k"
       - "none"
     params:
@@ -72,7 +75,7 @@ actions:
       - "-S"
       - "{{rules_path}}"
       - "-l"
-      - "/tmp/suricata-logs"
+      - "/out"
     params:
       rules_path:
         type: string

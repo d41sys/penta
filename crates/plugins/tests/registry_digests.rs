@@ -720,9 +720,9 @@ fn track7_policy_as_code_plugins_pass_conformance_digests_sandbox_and_passive_lo
             .as_ref()
             .ok_or_else(|| format!("plugin '{plugin_id}' missing runtime.container"))?;
         assert!(
-            container
-                .image
-                .starts_with(&format!("ghcr.io/penta-plugins/{plugin_id}@sha256:"))
+            !container.image.starts_with("ghcr.io/penta-plugins/"),
+            "'{plugin_id}' pins an image nobody can pull: {}",
+            container.image
         );
         validate_oci_image_digest(&container.image)?;
         let (_, digest) = container

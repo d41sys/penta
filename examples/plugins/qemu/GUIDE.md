@@ -6,6 +6,9 @@
 ## What It Does
 `qemu` runs static QEMU user-mode emulators (`qemu-aarch64-static`, `qemu-arm-static`, `qemu-mips-static`, `qemu-riscv64-static`) inside a network-isolated, rootless Tier-2 OCI container (`--network=none`, `--cap-drop=ALL`, `--read-only`) to execute and trace cross-architecture ELF binaries against a read-only sysroot without needing target hardware or polluting the host OS.
 
+## Image Provenance
+The container image is third-party, not published by the QEMU project: `multiarch/qemu-user-static` 7.2.0 (amd64 only; Docker emulates it on Apple Silicon), pinned by the digest of its `latest` manifest. It holds a static `qemu-<arch>-static` binary for every target; this plugin runs `qemu-aarch64-static`. Review the pin before bumping it.
+
 ## When to Use
 - Running cross-architecture unit tests, CLI self-checks, or syscall traces (`-strace`) on ARM, ARM64, MIPS, or RISC-V binaries extracted during authorized embedded QA audits.
 - Pairing QEMU's loopback-only `-g` GDB stub with Penta's `DebuggerBatchPlan` (`penta_plugins::dynamic_re`) to collect deterministic crash backtraces in batch mode.

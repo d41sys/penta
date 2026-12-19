@@ -876,7 +876,25 @@ fn container_argv(
         }
     }
 
-    argv.push(container.image.clone());
+    if let Some(user) = &container.user {
+        argv.push("--user".to_string());
+        argv.push(user.clone());
+    }
+    if let Some(workdir) = &container.workdir {
+        argv.push("--workdir".to_string());
+        argv.push(workdir.clone());
+    }
+    // The manifest's entrypoint replaces the image's own: an image that ships no entrypoint
+    // (a shell image) or a different one (a wrapper script) would otherwise take the first
+    // action argument as the program to start.
+    if let Some((program, fixed_args)) = container.entrypoint.split_first() {
+        argv.push("--entrypoint".to_string());
+        argv.push(program.clone());
+        argv.push(container.image.clone());
+        argv.extend(fixed_args.iter().cloned());
+    } else {
+        argv.push(container.image.clone());
+    }
     argv.extend(action_args.iter().cloned());
     Ok(argv)
 }
