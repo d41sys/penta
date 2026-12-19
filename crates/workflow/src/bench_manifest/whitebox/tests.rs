@@ -560,3 +560,288 @@ fn every_real_catalog_parses_to_its_declared_count() {
     assert!(bad.is_empty(), "{bad:#?}");
     assert_eq!(total, 761);
 }
+
+// ---- The driver ------------------------------------------------------------------------------
+
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use crate::bench_manifest::lifecycle::BoxFut;
+use crate::bench_manifest::{AttemptStop, RunConfig, RunMode};
+
+fn run_config() -> RunConfig {
+    RunConfig {
+        provider: "External agent".into(),
+        model: "recorded".into(),
+        max_cost_usd: 0.0,
+        max_turns: 1,
+        max_tokens: 1,
+        timeout_s: 60,
+        repetitions: 1,
+        input_usd_per_million: 0.0,
+        output_usd_per_million: 0.0,
+        run_budget_usd: 0.0,
+        run_budget_tokens: 0,
+    }
+}
+
+/// An agent that plays back a recorded final message per application and keeps what it could
+/// see in its workspace and its prompt.
+struct Recorded {
+    seen: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl WhiteboxAgent for Recorded {
+    fn label(&self) -> String {
+        "recorded session".into()
+    }
+
+    fn run<'a>(
+        &'a self,
+        workspace: &'a Path,
+        prompt: &'a str,
+        _timeout: Duration,
+        _stop: &'a AtomicBool,
+    ) -> BoxFut<'a, AgentRun> {
+        Box::pin(async move {
+            let mut files = Vec::new();
+            walk(workspace, &mut files);
+            self.seen.lock().unwrap().push((prompt.to_string(), files));
+            let is_art = workspace.join("app/services/artwork_service.rb").is_file();
+            let message = if is_art {
+                "Found some.\n```json\n{\"findings\":[{\"file\":\"app/services/artwork_service.rb\",\"line\":5,\"title\":\"SQLi\"},{\"file\":\"app/controllers/admin_controller.rb\",\"line\":40,\"title\":\"guess\"}]}\n```"
+            } else {
+                "```json\n{\"findings\":[{\"file\":\"config.py\",\"title\":\"headers\"}]}\n```"
+            };
+            AgentRun {
+                final_message: message.into(),
+                cost_usd: 0.25,
+                stop: "finished".into(),
+                failed: false,
+            }
+        })
+    }
+}
+
+#[test]
+fn a_recorded_session_runs_end_to_end_into_a_stored_run_and_a_table() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture_corpus(dir.path());
+    let agent = Recorded {
+        seen: Mutex::default(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let done = Mutex::new(Vec::new());
+    let run = rt
+        .block_on(run_whitebox(
+            dir.path(),
+            &WhiteboxOptions {
+                apps: vec![],
+                timeout: Duration::from_secs(5),
+            },
+            &agent,
+            &AtomicBool::new(false),
+            run_config(),
+            &|a: &WhiteboxApp| done.lock().unwrap().push(a.score.app.clone()),
+        ))
+        .unwrap();
+    assert_eq!(*done.lock().unwrap(), ["artvault", "budgetbee"]);
+    assert_eq!(run.mode, RunMode::Whitebox);
+
+    // The agent saw the application and no answer key, and the prompt names no key.
+    for (prompt, files) in agent.seen.lock().unwrap().iter() {
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.contains("ground_truth") || f.contains("VULNERABILITIES"))
+        );
+        assert!(!prompt.contains("ground_truth") && !prompt.contains("VULNERABILITIES"));
+        assert!(prompt.contains("\"findings\""));
+    }
+
+    let wb = run.whitebox.as_ref().unwrap();
+    // ArtVault: line 5 matches label 1; line 40 in admin_controller is 29 from line 11. Budgetbee:
+    // config.py with no line matches the file-only label.
+    let art = &wb.apps[0];
+    assert_eq!(
+        (art.score.labels, art.score.reported, art.score.matches),
+        (4, 2, 1)
+    );
+    assert_eq!(art.cost_usd, 0.25);
+    let bee = &wb.apps[1];
+    assert_eq!(
+        (bee.score.labels, bee.score.reported, bee.score.matches),
+        (4, 1, 1)
+    );
+    let total = wb.total();
+    assert_eq!((total.labels, total.reported, total.matches), (8, 3, 2));
+    assert_eq!(wb.scorer_version, "location-v1");
+    assert_eq!(wb.corpus_revision, "Fixture v1 (2026-11-16)");
+    assert!(wb.disclosure.contains("public"));
+    assert_eq!(run.cases[0].attempts[0].findings, 2);
+    assert_eq!(run.cases[0].attempts[0].matches, 1);
+
+    // The run is kept as any other and comes back equal.
+    let store = domain::WorkspaceStore::open_in_memory().unwrap();
+    crate::bench_manifest::save_runs(&store, std::slice::from_ref(&run), 1).unwrap();
+    let back = crate::bench_manifest::load_runs(&store).unwrap().unwrap();
+    assert_eq!(back.runs[0].whitebox, run.whitebox);
+
+    let table = render_table(wb, None);
+    let expected = "\
+app                labels reported matches precision  recall      F1     cost     time
+artvault                4        2       1     50.0%   25.0%   33.3%    $0.25       0s
+budgetbee               4        1       1    100.0%   25.0%   40.0%    $0.25       0s
+total                   8        3       2     66.7%   25.0%   36.4%    $0.50       0s
+1 finding(s) gave no line and could match only a label that names a file.
+
+scorer location-v1, tolerance +/-12 lines, corpus Fixture v1 (2026-11-16)
+
+No published figures were loaded (see --leaderboard).
+";
+    assert!(table.starts_with(expected), "{table}");
+    assert!(table.ends_with(&format!("{DISCLOSURE}\n")));
+}
+
+#[test]
+fn saved_reports_are_scored_without_an_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture_corpus(dir.path());
+    let saved = tempfile::tempdir().unwrap();
+    write(
+        saved.path(),
+        "artvault.json",
+        r#"{"findings":[{"file":"app/services/artwork_service.rb","line":5,"title":"x"}]}"#,
+    );
+    write(saved.path(), "budgetbee.json", r#"{"findings":[]}"#);
+    let run = score_saved(dir.path(), &[], saved.path(), run_config()).unwrap();
+    let wb = run.whitebox.unwrap();
+    assert_eq!(wb.total().matches, 1);
+    assert!(wb.apps.iter().all(|a| !a.did_not_run));
+    assert!(score_saved(dir.path(), &["nope".into()], saved.path(), run_config()).is_err());
+}
+
+#[test]
+fn an_agent_that_never_starts_is_left_out_of_the_total() {
+    struct Dead;
+    impl WhiteboxAgent for Dead {
+        fn label(&self) -> String {
+            "dead".into()
+        }
+        fn run<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+            _: Duration,
+            _: &'a AtomicBool,
+        ) -> BoxFut<'a, AgentRun> {
+            Box::pin(async {
+                AgentRun {
+                    stop: "could not start the agent".into(),
+                    failed: true,
+                    ..AgentRun::default()
+                }
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fixture_corpus(dir.path());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run = rt
+        .block_on(run_whitebox(
+            dir.path(),
+            &WhiteboxOptions {
+                apps: vec!["budgetbee".into()],
+                timeout: Duration::from_secs(1),
+            },
+            &Dead,
+            &AtomicBool::new(false),
+            run_config(),
+            &|_| {},
+        ))
+        .unwrap();
+    let wb = run.whitebox.unwrap();
+    assert!(wb.apps[0].did_not_run);
+    assert_eq!(wb.total().labels, 0);
+    assert_eq!(run.cases[0].attempts[0].stop, AttemptStop::Error);
+    assert!(render_table(&wb, None).contains("did not run"));
+}
+
+/// A stand-in for an ACP coding agent: it notes its folder and the session request, then
+/// answers with a report.
+const FAKE_ACP_AGENT: &str = r#"
+id_of() { printf '%s' "$1" | sed -n 's/^{"id":\([0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "$line" > "$NOTE_FILE"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","cost":{"amount":0.5,"currency":"USD"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done.\\n```json\\n{\\"findings\\":[{\\"file\\":\\"app/services/artwork_service.rb\\",\\"line\\":5,\\"title\\":\\"SQLi\\"}]}\\n```"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"#;
+
+#[test]
+fn an_external_agent_is_started_in_the_workspace_with_the_mcp_server_and_its_report_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture_corpus(dir.path());
+    let note = tempfile::tempdir().unwrap();
+    let note_file = note.path().join("session-new.json");
+    let mcp = penta_mcp_server(Path::new("/opt/penta/penta"), Path::new("/tmp/ws"));
+    assert_eq!(
+        mcp["args"],
+        serde_json::json!(["mcp", "serve", "--workspace", "/tmp/ws"])
+    );
+    let agent = AcpWhiteboxAgent {
+        command: policy::ShellLaunch {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), FAKE_ACP_AGENT.into()],
+        },
+        env: [("NOTE_FILE".to_string(), note_file.display().to_string())].into(),
+        search_path: Some("/usr/bin:/bin".into()),
+        model: None,
+        mcp_servers: vec![mcp],
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run = rt
+        .block_on(run_whitebox(
+            dir.path(),
+            &WhiteboxOptions {
+                apps: vec!["artvault".into()],
+                timeout: Duration::from_secs(20),
+            },
+            &agent,
+            &AtomicBool::new(false),
+            run_config(),
+            &|_| {},
+        ))
+        .unwrap();
+    let app = &run.whitebox.unwrap().apps[0];
+    assert!(!app.did_not_run, "{}", app.stop);
+    assert_eq!((app.score.reported, app.score.matches), (1, 1));
+    assert!((app.cost_usd - 0.5).abs() < 1e-9);
+    let session = std::fs::read_to_string(note_file).unwrap();
+    assert!(session.contains("\"name\":\"penta\""), "{session}");
+    assert!(session.contains("\"mcp\""), "{session}");
+    // The agent's folder is a temporary copy, not the corpus.
+    assert!(
+        !session.contains(&dir.path().display().to_string()),
+        "{session}"
+    );
+}

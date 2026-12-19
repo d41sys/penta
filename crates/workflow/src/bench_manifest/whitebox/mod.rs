@@ -7,21 +7,27 @@
 //! ([`corpus`]), parsed by [`catalog`], and never copied into an agent's workspace
 //! ([`corpus::prepare_workspace`]). [`report`] prints the table and the disclosure.
 
+pub mod acp;
 pub mod catalog;
 pub mod corpus;
 pub mod findings;
 pub mod report;
+pub mod run;
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use acp::{AcpWhiteboxAgent, penta_mcp_server};
 pub use catalog::{parse_catalog_json, parse_catalog_markdown};
 pub use corpus::{
     CorpusInfo, load_app_key, load_corpus_info, load_rules, parse_rules, prepare_workspace,
 };
 pub use findings::{AGENT_REPORT_SCHEMA, parse_findings};
 pub use report::{DISCLOSURE, Leaderboard, LeaderboardRow, parse_leaderboard, render_table};
+pub use run::{
+    AgentRun, WhiteboxAgent, WhiteboxOptions, run_whitebox, score_saved, whitebox_prompt,
+};
 
 /// The scorer's name, stored with every result.
 pub const SCORER_VERSION: &str = "location-v1";

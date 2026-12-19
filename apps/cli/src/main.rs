@@ -1,5 +1,6 @@
 //! Native cross-OS `penta` CLI entry point.
 
+pub mod bench_cmd;
 pub mod describe_cmd;
 pub mod doctor;
 pub mod openapi_cmd;
@@ -411,6 +412,22 @@ enum CtlCommands {
 enum BenchCommands {
     /// Run the deterministic `penta-bench` agent & protection regression suite.
     Run,
+    /// Run an agent over the white-box corpus and score the findings by file and line.
+    Pentestbench(bench_cmd::PentestbenchArgs),
+    /// Run a benchmark folder unattended, optionally starting each case's containers, and keep the results.
+    RunSuite(bench_cmd::RunSuiteArgs),
+    /// List the bench runs kept in a workspace.
+    Runs {
+        #[arg(long)]
+        workspace: PathBuf,
+    },
+    /// Compare two kept bench runs case by case.
+    CompareRuns {
+        #[arg(long)]
+        workspace: PathBuf,
+        a: u64,
+        b: u64,
+    },
     /// Compare a baseline and candidate eval report using paired bootstrap CI, McNemar's test, and pass@k deltas.
     Compare {
         /// Path to the baseline verified `EvalRunReport` or Inspect AI `InspectEvalLog` JSON file.
@@ -3312,6 +3329,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 }
                 Ok(())
             }
+            BenchCommands::Pentestbench(args) => bench_cmd::pentestbench(args).await,
+            BenchCommands::RunSuite(args) => bench_cmd::run_suite(args).await,
+            BenchCommands::Runs { workspace } => bench_cmd::runs(&workspace),
+            BenchCommands::CompareRuns { workspace, a, b } => bench_cmd::compare(&workspace, a, b),
             BenchCommands::Compare {
                 baseline,
                 candidate,
