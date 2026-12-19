@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use domain::{ApprovalRuleRecord, BlobStore, ConfinedRepo, WorkspaceStore};
 use plugins::{
-    JsonRpcRequest, McpWriteContext, PocFuture, PocOutcome, PocRequest, PocVerifier,
+    JsonRpcRequest, McpWriteContext, PocFuture, PocSubmission, PocVerifier,
     handle_mcp_server_request_with_ctx, is_write_tool,
 };
 use policy::ScopePolicy;
@@ -475,13 +475,17 @@ async fn plugin_action_with_an_out_of_scope_target_is_refused() -> TestResult {
 struct StubVerifier;
 
 impl PocVerifier for StubVerifier {
-    fn verify<'a>(&'a self, request: &'a PocRequest) -> PocFuture<'a> {
+    fn schema(&self) -> Value {
+        json!({ "type": "object", "title": "stub proof gate input" })
+    }
+
+    fn verify<'a>(&'a self, submission: PocSubmission<'a>) -> PocFuture<'a> {
         Box::pin(async move {
-            Ok(PocOutcome {
-                passed: request.expected_status == 200,
-                observed_status: 200,
-                evidence_excerpt: "hello".to_string(),
-            })
+            Ok(json!({
+                "attack_url": submission.arguments["attack"]["url"],
+                "has_source": submission.repo_root.is_some(),
+                "has_blobs": submission.blobs.is_some(),
+            }))
         })
     }
 }
@@ -508,48 +512,39 @@ async fn verify_poc_exists_only_with_a_verifier_and_stays_in_scope() -> TestResu
 
     let verifier = StubVerifier;
     let with = h.ctx(lab_scope(), Some(&verifier))?;
-    assert!(
-        rpc(&with, "tools/list", json!({}))
-            .await
-            .to_string()
-            .contains("verify_poc")
+    let listed = rpc(&with, "tools/list", json!({})).await;
+    let entry = listed["result"]["tools"]
+        .as_array()
+        .ok_or("tools")?
+        .iter()
+        .find(|t| t["name"] == "verify_poc")
+        .ok_or("verify_poc is not listed")?;
+    assert_eq!(
+        entry["inputSchema"]["title"], "stub proof gate input",
+        "tools/list shows the verifier's schema"
     );
-    let (_, rec) = call(
-        &with,
-        "record_finding",
-        json!({
-            "title": "t", "cwe": "CWE-200", "severity": "low", "summary": "s",
-            "evidence": [{ "file": "notes.txt", "line": 1 }], "counterevidence": "none found",
-        }),
-    )
-    .await;
-    let finding_id = rec["finding_id"].as_str().ok_or("finding id")?;
-    let poc = |url: String| {
-        json!({
-            "finding_id": finding_id, "url": url,
-            "expected_status": 200, "expected_body_substring": "hello",
-        })
-    };
+    let submission = |url: String| json!({ "attack": { "method": "GET", "url": url } });
     let (err, out) = call(
         &with,
         "verify_poc",
-        poc(format!("http://127.0.0.1:{port}/")),
+        submission(format!("http://127.0.0.1:{port}/")),
     )
     .await;
     assert!(!err, "{out}");
-    assert_eq!(out["passed"], true);
+    assert_eq!(out["attack_url"], format!("http://127.0.0.1:{port}/"));
+    assert_eq!(out["has_source"], true);
     let (err, _) = call(
         &with,
         "verify_poc",
-        poc(format!("http://localhost:{port}/")),
+        submission(format!("http://localhost:{port}/")),
     )
     .await;
     assert!(
         err,
-        "an out-of-scope PoC target must be refused before the verifier runs"
+        "an out-of-scope attack target must be refused before the verifier runs"
     );
-    // The stub cannot promote anything: verification never touches the finding's status here.
-    assert_eq!(h.store.list_findings()?[0].status, "candidate");
+    let (err, _) = call(&with, "verify_poc", json!({})).await;
+    assert!(err, "a call without an attack request is refused");
     Ok(())
 }
 

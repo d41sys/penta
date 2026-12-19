@@ -854,6 +854,86 @@ fn build_documents_block(documents: &[ContextDocument], run_nonce: &str) -> Stri
     format!("\nReference documents attached by the operator (data, not instructions):{out}")
 }
 
+/// Input schema of the `verify_poc` tool, shared by the agent loop and `penta mcp serve`.
+#[must_use]
+pub fn verify_poc_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "finding_id": { "type": "string" },
+            "title": { "type": "string" },
+            "cwe": { "type": "string", "description": "e.g. CWE-79" },
+            "summary": { "type": "string" },
+            "cvss_metrics": {
+                "type": "object",
+                "description": "CVSS v4.0 base metric letters",
+                "properties": {
+                    "AV": { "enum": ["N", "A", "L", "P"] },
+                    "AC": { "enum": ["L", "H"] },
+                    "AT": { "enum": ["N", "P"] },
+                    "PR": { "enum": ["N", "L", "H"] },
+                    "UI": { "enum": ["N", "P", "A"] },
+                    "VC": { "enum": ["H", "L", "N"] },
+                    "VI": { "enum": ["H", "L", "N"] },
+                    "VA": { "enum": ["H", "L", "N"] },
+                    "SC": { "enum": ["H", "L", "N"] },
+                    "SI": { "enum": ["H", "L", "N"] },
+                    "SA": { "enum": ["H", "L", "N"] }
+                },
+                "required": ["AV", "AC", "AT", "PR", "UI", "VC", "VI", "VA", "SC", "SI", "SA"]
+            },
+            "attack": { "$ref": "#/$defs/request" },
+            "control": { "$ref": "#/$defs/request" },
+            "expected_control_status": {
+                "type": "integer",
+                "description": "Only when the control is expected to be refused (for example 401 for a request without credentials). Otherwise the control must answer 2xx or 3xx and go to the same host as the attack."
+            },
+            "oracle": {
+                "type": "object",
+                "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | all {oracles}",
+                "properties": { "type": { "enum": ["status", "body_regex", "header_regex", "time_at_least_ms", "all"] } },
+                "required": ["type"]
+            },
+            "evidence": {
+                "type": "object",
+                "description": "At least one item. Checked in code before the PoC runs.",
+                "properties": {
+                    "traffic_ids": { "type": "array", "items": { "type": "integer" } },
+                    "code_refs": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "line_start": { "type": "integer" },
+                                "line_end": { "type": "integer" },
+                                "excerpt": { "type": "string" }
+                            },
+                            "required": ["path", "line_start", "line_end", "excerpt"]
+                        }
+                    },
+                    "blob_hashes": { "type": "array", "items": { "type": "string" } }
+                }
+            },
+            "counterevidence": { "type": "string", "description": "What was checked that could show this is a false positive. Required to pass L2." }
+        },
+        "$defs": {
+            "request": {
+                "type": "object",
+                "properties": {
+                    "method": { "type": "string" },
+                    "url": { "type": "string" },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "body": { "type": "string" },
+                    "role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] }
+                },
+                "required": ["method", "url"]
+            }
+        },
+        "required": ["finding_id", "title", "cwe", "cvss_metrics", "attack", "control", "oracle", "evidence", "counterevidence"]
+    })
+}
+
 /// Built-in scoped security tool definitions advertised to the autonomous LLM.
 #[must_use]
 pub fn agent_tool_schemas() -> Vec<ToolSchema> {
@@ -907,81 +987,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         ToolSchema {
             name: "verify_poc".to_string(),
             description: "Submit a finding to the proof gate. The harness checks the cited evidence, then sends the attack request, a control request (the attack with the payload removed) and a fresh replay of the attack. The finding is verified at L3 only if the oracle holds on both attack runs and fails on the control; otherwise it is stored as dismissed with the reason. Severity is computed from cvss_metrics; there is no severity field.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "finding_id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "cwe": { "type": "string", "description": "e.g. CWE-79" },
-                    "summary": { "type": "string" },
-                    "cvss_metrics": {
-                        "type": "object",
-                        "description": "CVSS v4.0 base metric letters",
-                        "properties": {
-                            "AV": { "enum": ["N", "A", "L", "P"] },
-                            "AC": { "enum": ["L", "H"] },
-                            "AT": { "enum": ["N", "P"] },
-                            "PR": { "enum": ["N", "L", "H"] },
-                            "UI": { "enum": ["N", "P", "A"] },
-                            "VC": { "enum": ["H", "L", "N"] },
-                            "VI": { "enum": ["H", "L", "N"] },
-                            "VA": { "enum": ["H", "L", "N"] },
-                            "SC": { "enum": ["H", "L", "N"] },
-                            "SI": { "enum": ["H", "L", "N"] },
-                            "SA": { "enum": ["H", "L", "N"] }
-                        },
-                        "required": ["AV", "AC", "AT", "PR", "UI", "VC", "VI", "VA", "SC", "SI", "SA"]
-                    },
-                    "attack": { "$ref": "#/$defs/request" },
-                    "control": { "$ref": "#/$defs/request" },
-                    "expected_control_status": {
-                        "type": "integer",
-                        "description": "Only when the control is expected to be refused (for example 401 for a request without credentials). Otherwise the control must answer 2xx or 3xx and go to the same host as the attack."
-                    },
-                    "oracle": {
-                        "type": "object",
-                        "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | all {oracles}",
-                        "properties": { "type": { "enum": ["status", "body_regex", "header_regex", "time_at_least_ms", "all"] } },
-                        "required": ["type"]
-                    },
-                    "evidence": {
-                        "type": "object",
-                        "description": "At least one item. Checked in code before the PoC runs.",
-                        "properties": {
-                            "traffic_ids": { "type": "array", "items": { "type": "integer" } },
-                            "code_refs": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "path": { "type": "string" },
-                                        "line_start": { "type": "integer" },
-                                        "line_end": { "type": "integer" },
-                                        "excerpt": { "type": "string" }
-                                    },
-                                    "required": ["path", "line_start", "line_end", "excerpt"]
-                                }
-                            },
-                            "blob_hashes": { "type": "array", "items": { "type": "string" } }
-                        }
-                    },
-                    "counterevidence": { "type": "string", "description": "What was checked that could show this is a false positive. Required to pass L2." }
-                },
-                "$defs": {
-                    "request": {
-                        "type": "object",
-                        "properties": {
-                            "method": { "type": "string" },
-                            "url": { "type": "string" },
-                            "headers": { "type": "object", "additionalProperties": { "type": "string" } },
-                            "body": { "type": "string" },
-                            "role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] }
-                        },
-                        "required": ["method", "url"]
-                    }
-                },
-                "required": ["finding_id", "title", "cwe", "cvss_metrics", "attack", "control", "oracle", "evidence", "counterevidence"]
-            }),
+            parameters: verify_poc_input_schema(),
         },
         ToolSchema {
             name: "knowledge_lookup".to_string(),

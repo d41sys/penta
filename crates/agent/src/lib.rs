@@ -53,6 +53,7 @@ pub use autonomous::{
     compute_remote_mcp_tool_pin_sha256, estimate_request_tokens, frame_untrusted_mcp_output,
     preview_request, qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
     run_autonomous_loop_with_options, run_autonomous_loop_with_vault, tool_reaches_target,
+    verify_poc_input_schema,
 };
 pub use compaction::CompactionReport;
 pub use cti_refresh::{

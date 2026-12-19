@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -69,35 +69,33 @@ const PLUGIN_RUN_OUTPUT_BYTES: usize = 256 * 1024;
 const AUDIT_SUMMARY_CHARS: usize = 300;
 const AUDIT_ACTOR: &str = "mcp";
 
-/// Request a [`PocVerifier`] replays: the HTTP request and the response that proves the finding.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PocRequest {
-    pub finding_id: String,
-    pub method: String,
-    pub url: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
-    pub expected_status: u16,
-    pub expected_body_substring: String,
+/// One `verify_poc` call, handed to the [`PocVerifier`] after the authorize step. Everything the
+/// proof gate reads or writes comes from here, so the verifier holds no workspace state.
+#[derive(Debug, Clone, Copy)]
+pub struct PocSubmission<'a> {
+    /// The tool arguments as the caller sent them; the verifier parses them against its schema.
+    pub arguments: &'a Value,
+    /// The scope read for this call.
+    pub policy: &'a ScopePolicy,
+    pub store: &'a WorkspaceStore,
+    pub blobs: Option<&'a BlobStore>,
+    /// The source folder cited code references are read from.
+    pub repo_root: Option<&'a Path>,
+    pub proxy_url: Option<&'a str>,
 }
 
-/// What a [`PocVerifier`] saw when it replayed a [`PocRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PocOutcome {
-    pub passed: bool,
-    pub observed_status: u16,
-    pub evidence_excerpt: String,
-}
-
-/// Future of one verification.
-pub type PocFuture<'a> = Pin<Box<dyn Future<Output = Result<PocOutcome, String>> + 'a>>;
+/// Future of one verification; `Ok` is the verdict the caller reads, `Err` means nothing was
+/// decided.
+pub type PocFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>>;
 
 /// The proof gate behind `verify_poc`. `plugins` cannot depend on the crate that holds the
 /// gate, so the binary that links both attaches an implementation; without one `verify_poc` is
 /// neither listed nor callable. The verifier alone decides whether a finding is promoted, and
 /// this server never writes a verified status itself.
 pub trait PocVerifier {
-    fn verify<'a>(&'a self, request: &'a PocRequest) -> PocFuture<'a>;
+    /// The input schema `tools/list` shows for `verify_poc`.
+    fn schema(&self) -> Value;
+    fn verify<'a>(&'a self, submission: PocSubmission<'a>) -> PocFuture<'a>;
 }
 
 /// Everything the write tools need; built once by `penta mcp serve`.
@@ -230,13 +228,15 @@ static WRITE_TOOLS: &[WriteTool] = &[
     },
     WriteTool {
         name: "verify_poc",
-        description: "Replay a proof of concept against its target through the workspace's proof \
-                      gate and report whether the expected response came back.",
+        description: "Submit a finding to the workspace's proof gate. The gate checks the cited \
+                      evidence, then sends the attack request, a control request and a replay of \
+                      the attack, and stores the finding as verified (L3) or dismissed with the \
+                      reason. Severity is computed from the CVSS metrics.",
         schema: verify_poc_schema,
         mutating: true,
         needs_verifier: true,
         intent: verify_poc_intent,
-        call: |ctx, args, _| Box::pin(verify_poc(ctx, args)),
+        call: |ctx, args, policy| Box::pin(verify_poc(ctx, args, policy)),
     },
 ];
 
@@ -251,10 +251,14 @@ pub fn write_tool_descriptors(ctx: &McpWriteContext<'_>) -> Vec<Value> {
         .iter()
         .filter_map(|t| offered(ctx, t))
         .map(|t| {
+            let schema = match ctx.verifier {
+                Some(v) if t.needs_verifier => v.schema(),
+                _ => (t.schema)(),
+            };
             json!({
                 "name": t.name,
                 "description": t.description,
-                "inputSchema": (t.schema)(),
+                "inputSchema": schema,
             })
         })
         .collect()
@@ -1490,70 +1494,50 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
 // verify_poc
 // ---------------------------------------------------------------------------
 
+/// Stands in until a verifier is attached; `tools/list` shows the verifier's own schema.
 fn verify_poc_schema() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["finding_id", "url", "expected_status", "expected_body_substring"],
-        "properties": {
-            "finding_id": { "type": "string" },
-            "method": { "type": "string", "default": "GET" },
-            "url": { "type": "string" },
-            "headers": { "type": "object", "additionalProperties": { "type": "string" } },
-            "body": { "type": "string" },
-            "expected_status": { "type": "integer", "minimum": 100, "maximum": 599 },
-            "expected_body_substring": { "type": "string", "minLength": 1 }
-        }
-    })
-}
-
-fn parse_poc(args: &Value) -> Result<PocRequest, String> {
-    let expected = args
-        .get("expected_status")
-        .and_then(Value::as_u64)
-        .and_then(|s| u16::try_from(s).ok())
-        .filter(|s| (100..=599).contains(s))
-        .ok_or("'expected_status' must be an HTTP status code")?;
-    let substring = str_arg(args, "expected_body_substring")?;
-    if substring.trim().is_empty() {
-        return Err("'expected_body_substring' must not be empty".to_string());
-    }
-    Ok(PocRequest {
-        finding_id: str_arg(args, "finding_id")?.to_string(),
-        method: method_arg(args)?,
-        url: canonical_url(str_arg(args, "url")?)?,
-        headers: headers_arg(args, "headers")?,
-        body: opt_str_arg(args, "body")?.map(str::to_string),
-        expected_status: expected,
-        expected_body_substring: substring.to_string(),
-    })
+    json!({ "type": "object" })
 }
 
 fn verify_poc_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
-    let poc = parse_poc(args)?;
+    let attack = args
+        .get("attack")
+        .and_then(Value::as_object)
+        .ok_or("missing 'attack' request object")?;
+    let url = canonical_url(
+        attack
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or("missing 'attack.url'")?,
+    )?;
+    let method = attack
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
     Ok(Intent {
-        risk: ActionRisk::from_http_method(&poc.method),
-        subject: http_subject(&poc.method, &poc.url),
-        url: Some(poc.url),
+        risk: ActionRisk::from_http_method(&method),
+        subject: http_subject(&method, &url),
+        url: Some(url),
     })
 }
 
-async fn verify_poc(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String> {
+async fn verify_poc(
+    ctx: &McpWriteContext<'_>,
+    args: &Value,
+    policy: &ScopePolicy,
+) -> Result<Value, String> {
     let verifier = ctx
         .verifier
         .ok_or("no proof gate is attached to this server")?;
-    let poc = parse_poc(args)?;
-    ctx.store
-        .get_finding(&poc.finding_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no finding with id '{}'", poc.finding_id))?;
-    let outcome = verifier.verify(&poc).await?;
-    let (excerpt, truncated) = framed_excerpt("poc_response", &outcome.evidence_excerpt);
-    Ok(json!({
-        "finding_id": poc.finding_id,
-        "passed": outcome.passed,
-        "observed_status": outcome.observed_status,
-        "evidence_excerpt": excerpt,
-        "evidence_truncated": truncated,
-    }))
+    verifier
+        .verify(PocSubmission {
+            arguments: args,
+            policy,
+            store: ctx.store,
+            blobs: ctx.blobs,
+            repo_root: ctx.repo.as_ref().map(ConfinedRepo::root_path),
+            proxy_url: ctx.proxy_url.as_deref(),
+        })
+        .await
 }
