@@ -23,8 +23,9 @@ use domain::{
     TrafficScheme, WorkspaceStore, compute_finding_fingerprint, validate_confined_relative_path,
 };
 use policy::{
-    ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, PolicyDecision, ScopePolicy,
-    StreamedOutcome, evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce,
+    ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, EffectAction, EffectRules,
+    Engagement, PolicyDecision, ScopePolicy, StreamedOutcome, ToolAction, evaluate_effect,
+    evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce,
 };
 use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use proxy::suite::ToolSource;
@@ -112,6 +113,10 @@ pub struct McpWriteContext<'a> {
     /// The recording proxy, handed to plugins that must send their traffic through it.
     pub proxy_url: Option<String>,
     pub verifier: Option<&'a dyn PocVerifier>,
+    /// The workspace's engagement record, read on every call like the scope. The tools that act
+    /// on a target refuse to run without one in force, and its effect rules decide which
+    /// requests run, need approval or are refused.
+    pub engagement: Box<dyn Fn() -> Result<Option<Engagement>, String> + 'a>,
     /// The docker client for tier 2 plugins; `None` prepares the user's `docker` on demand.
     pub docker: Option<DockerClient>,
 }
@@ -369,6 +374,67 @@ fn load_rules(store: &WorkspaceStore) -> Result<Vec<ApprovalRule>, String> {
         .collect())
 }
 
+/// The tools that send to a target or start a process; they need an engagement in force.
+const ACTING_TOOLS: &[&str] = &[
+    "send_http",
+    "repeat_request",
+    "run_plugin_action",
+    "verify_poc",
+];
+
+const ENGAGEMENT_HINT: &str =
+    "Set one with `penta engagement set` (who authorized the testing, what it covers, until when).";
+
+/// What the engagement says about one call of an acting tool: a refusal, or whether the
+/// request needs approval.
+fn engagement_verdict(
+    ctx: &McpWriteContext<'_>,
+    tool: &WriteTool,
+    intent: &Intent,
+    policy: &ScopePolicy,
+) -> Result<bool, String> {
+    let engagement = (ctx.engagement)()
+        .map_err(|e| format!("the engagement record could not be read ({e}); refused"))?
+        .ok_or_else(|| format!("no engagement record: {ENGAGEMENT_HINT}"))?;
+    engagement
+        .check_active(now_ms())
+        .map_err(|e| format!("the engagement does not allow this now ({e}). {ENGAGEMENT_HINT}"))?;
+    let Some(method) = intent
+        .url
+        .as_ref()
+        .filter(|_| tool.name != "run_plugin_action")
+        .and_then(|_| intent.subject.split_whitespace().next())
+    else {
+        // A plugin's own effect class is judged where its command is planned.
+        return Ok(false);
+    };
+    let url = intent.url.as_deref().unwrap_or_default();
+    let verdict = evaluate_effect(
+        &ToolAction::Http {
+            method,
+            url,
+            headers: &[],
+            body: None,
+        },
+        &engagement.rules.effects,
+        policy,
+    );
+    match verdict.action {
+        EffectAction::Allow => Ok(false),
+        EffectAction::Ask => Ok(true),
+        EffectAction::Block => Err(verdict.reason),
+    }
+}
+
+/// The effect rules a plugin action is planned under.
+fn engagement_effects(ctx: &McpWriteContext<'_>) -> EffectRules {
+    (ctx.engagement)()
+        .ok()
+        .flatten()
+        .map(|e| e.rules.effects)
+        .unwrap_or_default()
+}
+
 /// The one gate before every handler. Returns the scope the handler must reuse, or the reason
 /// the call is refused. The decision is written to the audit trail before anything runs.
 fn authorize(
@@ -394,6 +460,13 @@ fn authorize_phase(
         None => policy.evaluate_action_risk(intent.risk, &intent.subject),
     };
     let mut approval_needed = intent.risk != ActionRisk::Passive;
+    let mut engagement_refused = None;
+    if ACTING_TOOLS.contains(&tool.name) {
+        match engagement_verdict(ctx, tool, intent, &policy) {
+            Ok(ask) => approval_needed |= ask,
+            Err(reason) => engagement_refused = Some(reason),
+        }
+    }
     let mut verdict: Result<(), (&'static str, String)> = match scope {
         PolicyDecision::Allow => Ok(()),
         PolicyDecision::Deny { reason } => Err(("deny", reason)),
@@ -402,6 +475,11 @@ fn authorize_phase(
             Err(("ask", reason))
         }
     };
+    if let Some(reason) = engagement_refused
+        && !matches!(verdict, Err(("deny", _)))
+    {
+        verdict = Err(("deny", reason));
+    }
     if verdict.is_ok() || matches!(verdict, Err(("ask", _))) {
         match load_rules(ctx.store) {
             Err(e) => {
@@ -1042,7 +1120,7 @@ async fn run_plugin_action(
                 &values,
                 &dirs,
                 policy,
-                &policy::EffectRules::default(),
+                &engagement_effects(ctx),
                 false,
             )
             .map_err(refuse)?;

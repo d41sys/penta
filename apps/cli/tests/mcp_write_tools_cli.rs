@@ -200,6 +200,7 @@ fn mcp_verify_poc_verifies_a_reflected_xss_and_dismisses_an_always_matching_page
         String::from_utf8_lossy(&init.stderr)
     );
 
+    set_engagement(&ws_arg)?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_cli"))
         .args(["mcp", "serve", "--workspace", &ws_arg, "--source"])
         .arg(&src)
@@ -280,5 +281,119 @@ fn mcp_verify_poc_verifies_a_reflected_xss_and_dismisses_an_always_matching_page
     drop(stdin);
     let status = child.wait()?;
     assert!(status.success());
+    Ok(())
+}
+
+fn set_engagement(ws: &str) -> Result<(), Box<dyn Error>> {
+    let out = Command::new(env!("CARGO_BIN_EXE_cli"))
+        .args([
+            "engagement",
+            "set",
+            "--workspace",
+            ws,
+            "--authorizer",
+            "Test Authorizer",
+            "--target",
+            "127.0.0.1",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The scope is the engagement's, and the targets here are loopback lab servers.
+    let layout = domain::WorkspaceLayout::from_root(std::path::Path::new(ws));
+    let mut manifest = domain::load_manifest(&layout)?;
+    manifest
+        .engagement
+        .as_mut()
+        .ok_or("engagement saved")?
+        .rules
+        .allow_loopback_lab = true;
+    domain::save_manifest(&layout, &manifest)?;
+    Ok(())
+}
+
+/// One `penta mcp serve` session: each request in turn, the tool's `(is_error, text)` back.
+fn mcp_session(ws: &str, calls: Vec<(&str, Value)>) -> Result<Vec<(bool, String)>, Box<dyn Error>> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cli"))
+        .args(["mcp", "serve", "--workspace", ws])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    let mut stdout = BufReader::new(child.stdout.take().ok_or("stdout")?);
+    let mut results = Vec::new();
+    for (id, (name, arguments)) in calls.into_iter().enumerate() {
+        writeln!(stdin, "{}", call(id as u64 + 1, name, arguments))?;
+        let mut line = String::new();
+        stdout.read_line(&mut line)?;
+        let reply: Value = serde_json::from_str(&line)?;
+        results.push((
+            reply["result"]["isError"] == true,
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+        ));
+    }
+    drop(stdin);
+    assert!(child.wait()?.success());
+    Ok(results)
+}
+
+#[test]
+fn mcp_acting_tools_need_an_engagement_and_follow_its_effect_rules() -> Result<(), Box<dyn Error>> {
+    use domain::{WorkspaceLayout, load_manifest, save_manifest};
+    use policy::{EffectAction, EffectClass, EffectRules};
+
+    let ws = temp_dir("eng-ws")?;
+    let ws_arg = ws.display().to_string();
+    let init = Command::new(env!("CARGO_BIN_EXE_cli"))
+        .args(["init", &ws_arg, "--scope", "127.0.0.1"])
+        .output()?;
+    assert!(init.status.success());
+    let addr = serve_pages(reflect_q)?;
+    let url = format!("http://{addr}/");
+    let get = || ("send_http", json!({ "url": url.clone() }));
+    let post = || ("send_http", json!({ "method": "POST", "url": url.clone() }));
+
+    // No engagement record: nothing that reaches the target runs.
+    let refused = mcp_session(&ws_arg, vec![get()])?;
+    assert!(
+        refused[0].0 && refused[0].1.contains("no engagement record"),
+        "{refused:?}"
+    );
+
+    // An active engagement that blocks `mutate`: the read runs, the POST is refused.
+    set_engagement(&ws_arg)?;
+    let layout = WorkspaceLayout::from_root(&ws);
+    let mut manifest = load_manifest(&layout)?;
+    let engagement = manifest.engagement.as_mut().ok_or("engagement saved")?;
+    engagement.rules.effects = EffectRules::from(
+        [(EffectClass::Mutate, EffectAction::Block)]
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    );
+    save_manifest(&layout, &manifest)?;
+    let ran = mcp_session(&ws_arg, vec![get(), post()])?;
+    assert!(!ran[0].0, "{ran:?}");
+    assert!(ran[0].1.contains("results for"), "{ran:?}");
+    assert!(ran[1].0 && ran[1].1.contains("refused"), "{ran:?}");
+    assert!(ran[1].1.contains("mutate"), "{ran:?}");
+
+    // An engagement that has ended refuses the read too.
+    let mut manifest = load_manifest(&layout)?;
+    let engagement = manifest.engagement.as_mut().ok_or("engagement saved")?;
+    engagement.not_before_ms = 1;
+    engagement.not_after_ms = 2;
+    save_manifest(&layout, &manifest)?;
+    let expired = mcp_session(&ws_arg, vec![get()])?;
+    assert!(
+        expired[0].0 && expired[0].1.contains("expired"),
+        "{expired:?}"
+    );
     Ok(())
 }

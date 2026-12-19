@@ -4076,6 +4076,7 @@ async fn serve_mcp_stdio(
     let verifier = proof_verifier::ProofGateVerifier;
     // The scope is read again on every call, so a change made in the desktop app applies at once.
     let scope_layout = layout.clone();
+    let engagement_layout = layout.clone();
     let ctx = McpWriteContext {
         scope: Box::new(move || {
             load_manifest(&scope_layout)
@@ -4088,6 +4089,11 @@ async fn serve_mcp_stdio(
         workspace: layout.root.clone(),
         proxy_url: proxy_url.or_else(|| std::env::var("PENTA_PROXY_URL").ok()),
         verifier: Some(&verifier),
+        engagement: Box::new(move || {
+            load_manifest(&engagement_layout)
+                .map(|m| m.engagement)
+                .map_err(|e| e.to_string())
+        }),
         docker: None,
     };
     let stdin = io::stdin();
@@ -4494,6 +4500,7 @@ mod tests {
             workspace: PathBuf::new(),
             proxy_url: None,
             verifier: None,
+            engagement: Box::new(|| Ok(None)),
             docker: None,
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)
