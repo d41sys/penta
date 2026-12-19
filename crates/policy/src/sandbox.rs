@@ -624,6 +624,18 @@ pub fn build_linux_bwrap_args_with_reads(
         "--proc".to_string(),
         "/proc".to_string(),
     ]);
+    // Every other Unix socket on the host's filesystem is covered too, after the folders
+    // bound back in above, so the process cannot connect to a service through a path it can
+    // still see.
+    if proxy_socket.is_some() && cfg!(target_os = "linux") {
+        let mut covered = proxy_only_masks.clone();
+        covered.extend(masked_dirs.iter().cloned());
+        bwrap_args.extend(socket_mask_args(
+            &host_unix_sockets(),
+            &covered,
+            working_dir,
+        ));
+    }
     // A credential path inside a folder bound back (a workspace that is the home folder) is
     // hidden again: the later mount wins.
     for path in masked_dirs {
@@ -643,6 +655,112 @@ pub fn build_linux_bwrap_args_with_reads(
         bwrap_args.push("--unshare-net".to_string());
     }
     bwrap_args
+}
+
+/// How long the host's socket list is reused, how long and how deep one walk may go, and how
+/// many sockets it keeps.
+const SOCKET_SCAN_TTL: Duration = Duration::from_secs(60);
+const SOCKET_SCAN_BUDGET: Duration = Duration::from_secs(5);
+const SOCKET_SCAN_DEPTH: usize = 10;
+const SOCKET_SCAN_MAX: usize = 512;
+/// A folder with this many sockets in it is covered whole instead of socket by socket.
+const SOCKETS_PER_FOLDER_MASK: usize = 8;
+
+/// The Unix sockets on the host's root filesystem (not `/proc`, `/sys`, `/dev`, and not other
+/// mounts, network ones included), found once per minute and shared by every profile built in
+/// the meantime. The walk is bounded in time, depth and count: what it misses the in-sandbox
+/// probe still reports.
+#[must_use]
+pub fn host_unix_sockets() -> Arc<Vec<PathBuf>> {
+    static CACHE: std::sync::Mutex<Option<(Instant, Arc<Vec<PathBuf>>)>> =
+        std::sync::Mutex::new(None);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, found)) = cache.as_ref()
+        && at.elapsed() < SOCKET_SCAN_TTL
+    {
+        return Arc::clone(found);
+    }
+    let found = Arc::new(scan_unix_sockets(Path::new("/")));
+    *cache = Some((Instant::now(), Arc::clone(&found)));
+    found
+}
+
+#[cfg(unix)]
+fn scan_unix_sockets(root: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(root_meta) = std::fs::metadata(root) else {
+        return Vec::new();
+    };
+    let root_dev = root_meta.dev();
+    let skip = ["/proc", "/sys", "/dev", "/run", "/var/run", "/tmp"].map(Path::new);
+    let deadline = Instant::now() + SOCKET_SCAN_BUDGET;
+    let mut found = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0_usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if Instant::now() > deadline || found.len() >= SOCKET_SCAN_MAX {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_socket() {
+                found.push(path);
+            } else if kind.is_dir()
+                && depth < SOCKET_SCAN_DEPTH
+                && !skip.iter().any(|s| path == *s)
+                && entry.metadata().is_ok_and(|m| m.dev() == root_dev)
+            {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[cfg(not(unix))]
+fn scan_unix_sockets(_root: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// The mounts that hide `sockets`: a socket is covered with `/dev/null`, a folder holding
+/// many of them with an empty tmpfs (unless it holds the working folder or is a top-level
+/// folder). Sockets already under a hidden folder in `covered` are left out.
+fn socket_mask_args(sockets: &[PathBuf], covered: &[PathBuf], working_dir: &Path) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut per_folder: BTreeMap<&Path, Vec<&PathBuf>> = BTreeMap::new();
+    for socket in sockets
+        .iter()
+        .filter(|s| !covered.iter().any(|c| s.starts_with(c)))
+    {
+        if let Some(parent) = socket.parent() {
+            per_folder.entry(parent).or_default().push(socket);
+        }
+    }
+    for (folder, group) in per_folder {
+        if group.len() >= SOCKETS_PER_FOLDER_MASK
+            && folder.components().count() > 2
+            && !working_dir.starts_with(folder)
+        {
+            args.extend(["--tmpfs".to_string(), folder.display().to_string()]);
+        } else {
+            for socket in group {
+                args.extend([
+                    "--ro-bind".to_string(),
+                    "/dev/null".to_string(),
+                    socket.display().to_string(),
+                ]);
+            }
+        }
+    }
+    args
 }
 
 /// The command a Linux sandbox runs for a proxy-only process: `relay_helper` listens on the
@@ -749,8 +867,8 @@ pub async fn verify_confinement(
     // refuses the connection itself), so only there is the filesystem searched for them.
     let sockets = if backend == SandboxBackend::LinuxBubblewrap {
         format!(
-            "echo sockets=$({{ find / -xdev \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o -type s -print; \
-             find /run /var/run \"${{HOME:-/nonexistent}}/.penta\" -type s; }} 2>/dev/null \
+            "echo sockets=$({{ find / -xdev \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o -type s -exec test -S {{}} \\; -print; \
+             find /run /var/run \"${{HOME:-/nonexistent}}/.penta\" -type s -exec test -S {{}} \\; -print; }} 2>/dev/null \
              | grep -vxF '{EGRESS_SOCKET_IN_SANDBOX}' | wc -l)"
         )
     } else {
@@ -1636,6 +1754,24 @@ mod tests {
                 .ok_or("ca")?;
             assert!(mask_at < ca_at, "{with_ca:?}");
             assert_eq!(with_ca[ca_at - 2], "--ro-bind");
+            // Host sockets elsewhere on the filesystem are covered: a few one by one, many by
+            // their folder, none under a folder that is hidden anyway.
+            let sockets: Vec<PathBuf> = (0..3)
+                .map(|i| PathBuf::from(format!("/var/lib/svc/s{i}.sock")))
+                .chain((0..9).map(|i| PathBuf::from(format!("/opt/many/m{i}.sock"))))
+                .chain([PathBuf::from("/var/lib/svc/hidden/h.sock")])
+                .collect();
+            let args = socket_mask_args(
+                &sockets,
+                &[PathBuf::from("/var/lib/svc/hidden")],
+                Path::new("/w"),
+            );
+            assert_eq!(args.iter().filter(|a| *a == "--tmpfs").count(), 1);
+            assert!(args.contains(&"/opt/many".to_string()));
+            assert!(args.windows(3).any(|w| w[0] == "--ro-bind"
+                && w[1] == "/dev/null"
+                && w[2] == "/var/lib/svc/s1.sock"));
+            assert!(!args.iter().any(|a| a.ends_with("h.sock")));
             // Without a proxy socket and with network allowed there is no namespace.
             let open =
                 build_linux_bwrap_args_with_reads(Path::new("/w"), true, &[], &[], &[], None);

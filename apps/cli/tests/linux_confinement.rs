@@ -50,6 +50,11 @@ async fn sandboxed_tool_reaches_only_its_job_socket_through_the_relay()
         }
     });
 
+    // A host socket outside `/run` and `/tmp`, made before the first sandbox is built (the
+    // host's socket list is read once a minute).
+    let stray =
+        std::path::PathBuf::from(format!("/var/tmp/penta-stray-{}.sock", std::process::id()));
+    let _listener = std::os::unix::net::UnixListener::bind(&stray)?;
     let dir = std::env::temp_dir().join(format!("penta-linux-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let store = WorkspaceStore::open_in_memory()?;
@@ -126,15 +131,42 @@ echo HOSTSOCKETS=$(find /run /var/run -type s 2>/dev/null | wc -l)
             .all(|r| r.tool_call_id.as_deref() == Some("call-1"))
     );
 
-    // The pre-run probe holds, and notices a host socket anywhere on the root filesystem.
-    let clean = policy::verify_confinement(&profile).await?;
-    assert!(clean.holds(), "{clean:?}");
-    let stray =
-        std::path::PathBuf::from(format!("/var/tmp/penta-stray-{}.sock", std::process::id()));
-    let _listener = std::os::unix::net::UnixListener::bind(&stray)?;
-    let seen = policy::verify_confinement(&profile).await?;
+    // A host socket elsewhere on the filesystem is covered when the sandbox is built: the run
+    // is allowed, and the probe from inside finds nothing it could connect to.
+    let mut covered = profile.clone();
+    covered.allow_read.clear();
+    let mut cmd = wrap_command(
+        "/bin/bash",
+        &[
+            "-c".to_string(),
+            format!(
+                "if [ -S '{p}' ]; then echo STRAY=visible; else echo STRAY=hidden; fi",
+                p = stray.display()
+            ),
+        ],
+        &covered,
+    )?;
+    let out = cmd.output().await?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("STRAY=hidden"), "{text}");
+    let started = std::time::Instant::now();
+    let report = policy::verify_confinement(&profile).await?;
+    eprintln!("probe wall time: {:?}", started.elapsed());
+    let listing = if report.holds() {
+        String::new()
+    } else {
+        let mut cmd = wrap_command(
+            "/bin/bash",
+            &[
+                "-c".to_string(),
+                "{ find / -xdev \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o -type s -exec test -S {} \\; -print; find /run /var/run \"${HOME:-/nonexistent}/.penta\" -type s -exec test -S {} \\; -print; } 2>&1 | cat -A".to_string(),
+            ],
+            &profile,
+        )?;
+        String::from_utf8_lossy(&cmd.output().await?.stdout).into_owned()
+    };
     std::fs::remove_file(&stray).ok();
-    assert!(seen.host_sockets_visible >= 1 && !seen.holds(), "{seen:?}");
+    assert!(report.holds(), "{report:?} sockets: {listing}");
     running.shutdown();
     std::fs::remove_dir_all(&dir).ok();
     Ok(())
