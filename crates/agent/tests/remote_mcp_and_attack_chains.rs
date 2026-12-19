@@ -304,6 +304,7 @@ impl LlmBackend for MockRemoteToolLlm {
                         prompt_tokens: 40,
                         completion_tokens: 15,
                     },
+                    finish: agent::FinishReason::Stop,
                 })
             } else {
                 for msg in messages {
@@ -324,6 +325,7 @@ impl LlmBackend for MockRemoteToolLlm {
                         prompt_tokens: 55,
                         completion_tokens: 12,
                     },
+                    finish: agent::FinishReason::Stop,
                 })
             }
         })

@@ -593,6 +593,7 @@ async fn run_attempt(
                 AgentRunEvent::ToolResult { result, .. } => {
                     t.line("Tool result", &result, MAX_RESULT_BYTES);
                 }
+                AgentRunEvent::Compacted(_) => {}
             }
         })),
         ..AutonomousRunOptions::default()
@@ -657,6 +658,7 @@ async fn run_attempt(
                 (StopReason::GoalImpossible, _) => AttemptStop::GoalImpossible,
                 (StopReason::Answered, _) => AttemptStop::Answered,
                 (StopReason::TurnLimit, _) => AttemptStop::TurnLimit,
+                (StopReason::CutOff, _) => AttemptStop::Error,
             };
             let score = (kind == AttemptStop::GoalAchieved)
                 .then(|| case.scorer.grade(&summary.final_answer))

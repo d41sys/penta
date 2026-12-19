@@ -1,12 +1,10 @@
 //! End-to-end CLI integration tests for CLI security boundary hardening (#107):
-//! 1. NIST SP 800-82 Rev. 3: `penta init --passive-only` blocks `penta run --target` and
-//!    `penta run --lab` fail-closed before booting any ephemeral lab or assessment.
-//! 2. `penta proxy --listen` enforces loopback-only socket binds.
-//! 3. RFC 9110 §5.5 & §5.6.2: `penta replay --header` fails closed on malformed, empty,
+//! 1. `penta proxy --listen` enforces loopback-only socket binds.
+//! 2. RFC 9110 §5.5 & §5.6.2: `penta replay --header` fails closed on malformed, empty,
 //!    invalid-token, and CR/LF header entries.
-//! 4. JSON-RPC 2.0 §5: `penta mcp serve` bounds frame allocation at 1 MiB (`-32600`),
+//! 3. JSON-RPC 2.0 §5: `penta mcp serve` bounds frame allocation at 1 MiB (`-32600`),
 //!    returns `-32700` on malformed JSON, and continues serving subsequent valid requests.
-//! 5. OWASP ASVS V12.3 / V13.1: `--out` refuses symlinks and enforces `0o600` on Unix, and
+//! 4. OWASP ASVS V12.3 / V13.1: `--out` refuses symlinks and enforces `0o600` on Unix, and
 //!    bounded CLI file reads reject oversized audit/workflow inputs.
 
 use std::fs;
@@ -49,44 +47,6 @@ fn stderr_str(out: &Output) -> String {
 
 fn path_str(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-#[test]
-fn passive_only_lock_blocks_penta_run_target_and_lab() -> Result<(), Box<dyn std::error::Error>> {
-    let ws_dir = unique_temp_dir("passive-run");
-    let ws = path_str(&ws_dir);
-
-    let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1:9", "--passive-only"])?;
-    assert!(
-        init_out.status.success(),
-        "penta init --passive-only failed: {}",
-        stderr_str(&init_out)
-    );
-
-    let run_target = run_penta(&["run", "--workspace", &ws, "--target", "http://127.0.0.1:9"])?;
-    assert!(
-        !run_target.status.success(),
-        "expected penta run --target to fail under passive_only_lock"
-    );
-    assert!(
-        stderr_str(&run_target).contains("passive_only_lock"),
-        "expected passive_only_lock error on --target, got: {}",
-        stderr_str(&run_target)
-    );
-
-    let run_lab = run_penta(&["run", "--workspace", &ws, "--lab"])?;
-    assert!(
-        !run_lab.status.success(),
-        "expected penta run --lab to fail under passive_only_lock"
-    );
-    assert!(
-        stderr_str(&run_lab).contains("passive_only_lock"),
-        "expected passive_only_lock error on --lab, got: {}",
-        stderr_str(&run_lab)
-    );
-
-    let _ = fs::remove_dir_all(&ws_dir);
-    Ok(())
 }
 
 #[test]

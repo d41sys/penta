@@ -277,6 +277,7 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
                 provider: cfg.provider.into(),
                 base_url: cfg.base_url.clone(),
                 model: cfg.model.clone(),
+                limits_override: None,
             },
             (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key.clone()),
         )

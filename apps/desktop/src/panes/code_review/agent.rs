@@ -258,8 +258,16 @@ pub(super) fn open(app: &mut App) {
                     api_key: (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key.clone()),
                     enabled: true,
                     priority: 0,
+                    limits_override: None,
                 };
-                let body = request_body(entry.provider, &entry.model, None, &messages, &[]);
+                let body = request_body(
+                    entry.provider,
+                    &entry.model,
+                    entry.limits(),
+                    None,
+                    &messages,
+                    &[],
+                );
                 let bytes = serde_json::to_vec(&body).map_or(0, |b| b.len());
                 Ok::<_, String>(Preview {
                     file,
@@ -339,6 +347,7 @@ pub(super) fn send(app: &mut App) {
                         api_key: (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key.clone()),
                         enabled: true,
                         priority: 0,
+                        limits_override: None,
                     };
                     Ok::<_, String>((settings::llm_pool_entries(&host, entry), cfg))
                 }

@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use agent::{
-    AgentMessage, LlmProviderKind, ReasoningEffort, RequestPreview, estimate_request_tokens,
-    preview_request, request_body,
+    AgentMessage, LlmProviderKind, ModelLimits, ReasoningEffort, RequestPreview,
+    estimate_request_tokens, preview_request, request_body,
 };
 
 use super::autonomous::{FALLBACK_MODEL, RunPlan, plan_for, run_config};
@@ -33,6 +33,7 @@ pub struct Meter {
 pub struct Target {
     pub kind: LlmProviderKind,
     pub model: String,
+    pub limits: agent::ModelLimits,
     pub effort: Option<ReasoningEffort>,
 }
 
@@ -47,6 +48,7 @@ pub fn count(host: &Host, plan: &RunPlan, target: &Target) -> Meter {
         estimate_request_tokens(&request_body(
             target.kind,
             &target.model,
+            target.limits,
             target.effort,
             messages,
             tools,
@@ -121,11 +123,13 @@ pub fn refresh(app: &mut App) {
                 || Target {
                     kind: LlmProviderKind::Ollama,
                     model: FALLBACK_MODEL.to_string(),
+                    limits: ModelLimits::for_model(LlmProviderKind::Ollama, FALLBACK_MODEL),
                     effort,
                 },
                 |p| Target {
                     kind: p.profile_kind(),
                     model: p.model.clone(),
+                    limits: ModelLimits::for_model(p.profile_kind(), &p.model),
                     effort,
                 },
             )

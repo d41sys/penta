@@ -468,13 +468,6 @@ pub fn build_capability_manifest() -> CapabilityManifest {
             true,
         ),
         cmd(
-            "run",
-            "Run a scoped two-phase assessment or ephemeral --lab demo.",
-            false,
-            true,
-            true,
-        ),
-        cmd(
             "proxy",
             "Start the local scoped MITM recording proxy.",
             false,

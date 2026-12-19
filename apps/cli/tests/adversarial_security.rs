@@ -4,11 +4,8 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agent::{
-    AuthRole, CredentialVault, VaultError, evaluate_acp_permission, redact_acp_payload,
-    run_two_phase_assessment,
-};
-use domain::{EventBus, HeaderList, WorkspaceStore};
+use agent::{AuthRole, CredentialVault, VaultError, evaluate_acp_permission, redact_acp_payload};
+use domain::{HeaderList, WorkspaceStore};
 use lab::start_practice_lab;
 use plugins::{LuauError, RegistryError, run_sandboxed_parser, sha256_hex, verify_sha256};
 use policy::{
@@ -169,20 +166,6 @@ async fn adversarial_redirect_to_metadata_blocked_and_lab_end_to_end_verified()
             .is_err()
     );
 
-    // Full end-to-end 2-phase assessment against loopback practice lab succeeds with 4 verified findings
-    let store = WorkspaceStore::open_in_memory()?;
-    let bus = EventBus::new();
-    let mut vault = CredentialVault::generate_ephemeral();
-    vault.store_role_secret(
-        "alice",
-        AuthRole::UserA,
-        "Authorization",
-        "Bearer demo-token-alice",
-    )?;
-    let report =
-        run_two_phase_assessment(&lab.base_url(), &policy, &store, &bus, &vault, None, None)
-            .await?;
-    assert_eq!(report.verified_findings.len(), 4);
     lab.shutdown();
     Ok(())
 }

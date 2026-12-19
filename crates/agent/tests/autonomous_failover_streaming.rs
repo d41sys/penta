@@ -113,6 +113,7 @@ async fn live_openai_sse_streaming_delivers_incremental_chunks_and_telemetry()
             api_key: Some("sk-live-test".to_string()),
             enabled: true,
             priority: 1,
+            limits_override: None,
         }],
         BreakerRegistry::new(),
     );
@@ -191,6 +192,7 @@ async fn live_anthropic_sse_streaming_delivers_incremental_chunks()
             api_key: Some("sk-ant-test".to_string()),
             enabled: true,
             priority: 1,
+            limits_override: None,
         }],
         BreakerRegistry::new(),
     );
@@ -266,6 +268,7 @@ async fn safe_window_failover_on_429_and_500_streams_from_secondary_with_exact_t
                     api_key: Some("k1".to_string()),
                     enabled: true,
                     priority: 1,
+                    limits_override: None,
                 },
                 LlmPoolEntry {
                     id: "secondary".to_string(),
@@ -276,6 +279,7 @@ async fn safe_window_failover_on_429_and_500_streams_from_secondary_with_exact_t
                     api_key: Some("k2".to_string()),
                     enabled: true,
                     priority: 2,
+                    limits_override: None,
                 },
             ],
             BreakerRegistry::new(),
@@ -358,6 +362,7 @@ async fn mid_stream_abort_after_first_chunk_does_not_failover_to_secondary()
                 api_key: None,
                 enabled: true,
                 priority: 1,
+                limits_override: None,
             },
             LlmPoolEntry {
                 id: "secondary".to_string(),
@@ -368,6 +373,7 @@ async fn mid_stream_abort_after_first_chunk_does_not_failover_to_secondary()
                 api_key: None,
                 enabled: true,
                 priority: 2,
+                limits_override: None,
             },
         ],
         BreakerRegistry::new(),
@@ -482,6 +488,7 @@ async fn stagnation_detector_triggers_and_resets_and_redirects_autonomous_loop()
             api_key: None,
             enabled: true,
             priority: 1,
+            limits_override: None,
         }],
         BreakerRegistry::new(),
     );
@@ -716,6 +723,7 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
             api_key: None,
             enabled: true,
             priority: 1,
+            limits_override: None,
         }],
         BreakerRegistry::new(),
     );
@@ -770,7 +778,7 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
         .lock()
         .map_err(|_| "mutex poisoned")?
         .clone();
-    assert!(bodies[1].contains("record_coverage error: invalid outcome 'tested'"));
+    assert!(bodies[1].contains("field 'outcome' must be one of"));
     assert!(bodies[2].contains("requires a non-empty 'close_reason'"));
     assert!(
         bodies[3].contains("requires both non-empty 'new_evidence' and non-empty 'reopen_reason'")
@@ -845,6 +853,7 @@ async fn workspace_skills_and_active_task_goals_injected_with_shared_pacer_and_s
             api_key: Some("sk-test".to_string()),
             enabled: true,
             priority: 1,
+            limits_override: None,
         }],
         BreakerRegistry::new(),
     );
@@ -963,6 +972,7 @@ async fn pooled_btw_side_question_fails_over_with_zero_tools_and_nonce_framing()
                 api_key: Some("k1".to_string()),
                 enabled: true,
                 priority: 1,
+                limits_override: None,
             },
             LlmPoolEntry {
                 id: "btw-secondary".to_string(),
@@ -973,6 +983,7 @@ async fn pooled_btw_side_question_fails_over_with_zero_tools_and_nonce_framing()
                 api_key: Some("k2".to_string()),
                 enabled: true,
                 priority: 2,
+                limits_override: None,
             },
         ],
         BreakerRegistry::new(),
