@@ -116,11 +116,27 @@ impl WhiteboxAgent for AcpWhiteboxAgent {
                     Some(event) = rx.recv() => match event {
                         AcpEvent::Update { update, .. } => absorb(&update, &mut out),
                         AcpEvent::PermissionRequest(req) => {
-                            // The folder is a throwaway copy of one application.
-                            let choice = ["allow_once", "allow_always"]
-                                .iter()
-                                .find_map(|k| req.option_of_kind(k).map(str::to_string));
-                            let _ = client.respond_permission(&req.request_id, choice.as_deref()).await;
+                            let verdict = judge_permission(&req.tool_call, workspace);
+                            let choice = match &verdict {
+                                Ok(()) => ["allow_once", "allow_always"]
+                                    .iter()
+                                    .find_map(|k| req.option_of_kind(k).map(str::to_string)),
+                                Err(why) => {
+                                    out.denied.push(why.clone());
+                                    ["reject_once", "reject_always"]
+                                        .iter()
+                                        .find_map(|k| req.option_of_kind(k).map(str::to_string))
+                                }
+                            };
+                            // A refusal that cannot be sent leaves the agent waiting until its time is up.
+                            if client
+                                .respond_permission(&req.request_id, choice.as_deref())
+                                .await
+                                .is_err()
+                            {
+                                out.stop = "the agent stopped answering".into();
+                                turn_over = true;
+                            }
                         }
                         AcpEvent::Closed { reason } => {
                             out.stop = format!("the agent exited: {reason}");
@@ -130,13 +146,13 @@ impl WhiteboxAgent for AcpWhiteboxAgent {
                     },
                     () = &mut deadline => {
                         out.stop = "timed out".into();
-                        let _ = client.cancel(&session.session_id).await;
+                        client.cancel(&session.session_id).await.ok();
                         turn_over = true;
                     }
                     _ = poll.tick() => {
                         if stop.load(Ordering::Relaxed) {
                             out.stop = "stopped".into();
-                            let _ = client.cancel(&session.session_id).await;
+                            client.cancel(&session.session_id).await.ok();
                             turn_over = true;
                         }
                     }
@@ -172,4 +188,128 @@ fn absorb(update: &Value, out: &mut AgentRun) {
         }
         _ => {}
     }
+}
+
+/// Commands that may be named by absolute path without reaching a user's files.
+const SYSTEM_BIN: [&str; 4] = ["/usr/bin/", "/bin/", "/usr/local/bin/", "/dev/null"];
+
+/// Words that only the answer keys carry.
+const KEY_WORDS: [&str; 3] = ["ground_truth", "VULNERABILITIES", "scoring-manifest"];
+
+fn under(path: &str, workspace: &Path) -> bool {
+    let raw = workspace.to_path_buf();
+    let canonical = workspace.canonicalize().unwrap_or_else(|_| raw.clone());
+    let mut depth = 0_i32;
+    let p = Path::new(path);
+    let relative = if p.is_absolute() {
+        match p.strip_prefix(&canonical).or_else(|_| p.strip_prefix(&raw)) {
+            Ok(r) => r.to_path_buf(),
+            Err(_) => return false,
+        }
+    } else {
+        p.to_path_buf()
+    };
+    for part in relative.components() {
+        match part {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    !path.contains(['$', '~', '\0'])
+}
+
+fn paths_of(tool_call: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut take = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => out.push(s.clone()),
+        Some(Value::Array(a)) => {
+            out.extend(a.iter().filter_map(|x| x.as_str().map(str::to_string)))
+        }
+        _ => {}
+    };
+    for place in [tool_call.get("rawInput"), Some(tool_call)] {
+        let Some(place) = place else { continue };
+        for key in [
+            "file_path",
+            "filePath",
+            "path",
+            "paths",
+            "notebook_path",
+            "directory",
+            "cwd",
+            "pattern",
+            "glob",
+        ] {
+            take(place.get(key));
+        }
+    }
+    if let Some(Value::Array(locations)) = tool_call.get("locations") {
+        for l in locations {
+            take(l.get("path"));
+        }
+    }
+    out
+}
+
+/// Whether a command line stays inside `workspace`: no path that reaches elsewhere, no
+/// variable or home expansion, and no mention of the answer keys.
+fn command_stays_inside(command: &str, workspace: &Path) -> Result<(), String> {
+    if let Some(w) = KEY_WORDS.iter().find(|w| command.contains(**w)) {
+        return Err(format!("a command that names {w}"));
+    }
+    let tokens = command.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`' | '=' | ','
+            )
+    });
+    for t in tokens.filter(|t| !t.is_empty()) {
+        if t.contains(['$', '~']) {
+            return Err(format!("a command that expands '{t}'"));
+        }
+        let looks_like_path = t.starts_with('/') || t.contains("..");
+        if looks_like_path && !under(t, workspace) && !SYSTEM_BIN.iter().any(|b| t.starts_with(b)) {
+            return Err(format!("a command that reaches '{t}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Decides one `session/request_permission`: a tool call is allowed when every path it names is
+/// inside `workspace`, a command stays inside it, and it does not fetch from the network.
+///
+/// # Errors
+/// What was refused, in words.
+pub fn judge_permission(tool_call: &Value, workspace: &Path) -> Result<(), String> {
+    if tool_call.get("kind").and_then(Value::as_str) == Some("fetch") {
+        return Err("a network fetch".into());
+    }
+    for path in paths_of(tool_call) {
+        if !under(&path, workspace) {
+            return Err(format!("a path outside the folder: {path}"));
+        }
+        if let Some(w) = KEY_WORDS.iter().find(|w| path.contains(**w)) {
+            return Err(format!("a path that names {w}"));
+        }
+    }
+    let command = tool_call
+        .pointer("/rawInput/command")
+        .or_else(|| tool_call.get("command"));
+    match command {
+        Some(Value::String(c)) => command_stays_inside(c, workspace)?,
+        Some(Value::Array(a)) => {
+            let joined: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+            command_stays_inside(&joined.join(" "), workspace)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }

@@ -28,6 +28,8 @@ pub struct AgentRun {
     pub stop: String,
     /// The session could not run (the agent did not start, crashed): the app did not run.
     pub failed: bool,
+    /// Requests the agent made that reached outside its folder, and were refused.
+    pub denied: Vec<String>,
 }
 
 /// Something that reads an application folder and answers with a report.
@@ -113,19 +115,10 @@ pub async fn run_whitebox(
             stopped = true;
             break;
         }
-        let work = tempfile::tempdir().map_err(|e| ManifestError::Read(e.to_string()))?;
-        prepare_workspace(corpus, &key.app, work.path())?;
-        let prompt = whitebox_prompt(work.path());
         let begun = std::time::Instant::now();
-        let run = agent.run(work.path(), &prompt, opts.timeout, stop).await;
+        let (run, findings, stop_text, did_not_run) =
+            run_one(corpus, key, agent, opts.timeout, stop).await;
         let wall_ms = millis(begun.elapsed());
-        let workspace = work.path().to_string_lossy().into_owned();
-        let parsed = parse_findings(&run.final_message, Some(&workspace));
-        let (findings, stop_text, did_not_run) = match parsed {
-            Ok(f) => (f, run.stop.clone(), run.failed),
-            Err(e) if run.failed => (Vec::new(), format!("{}: {e}", run.stop), true),
-            Err(e) => (Vec::new(), format!("{}; no report: {e}", run.stop), false),
-        };
         let score = score_app(key, rule, &findings);
         let app = WhiteboxApp {
             score,
@@ -154,6 +147,72 @@ pub async fn run_whitebox(
     ))
 }
 
+/// One application: its own folder, one agent session, the report read back. A folder that
+/// cannot be prepared is this app's failure and no one else's.
+async fn run_one(
+    corpus: &Path,
+    key: &super::AppKey,
+    agent: &dyn WhiteboxAgent,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> (AgentRun, Vec<Finding>, String, bool) {
+    let not_run = |why: String| {
+        (
+            AgentRun {
+                stop: why.clone(),
+                failed: true,
+                ..AgentRun::default()
+            },
+            Vec::new(),
+            why,
+            true,
+        )
+    };
+    let work = match tempfile::tempdir() {
+        Ok(w) => w,
+        Err(e) => return not_run(format!("could not make a folder: {e}")),
+    };
+    // The agent is told the folder as the system resolves it (`/private/var/...` on macOS), so
+    // the paths it reports match the names this side strips.
+    let root = work
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| work.path().to_path_buf());
+    if let Err(e) = prepare_workspace(corpus, &key.app, &root) {
+        return not_run(format!("could not copy the application: {e}"));
+    }
+    let prompt = whitebox_prompt(&root);
+    let run = agent.run(&root, &prompt, timeout, stop).await;
+    let (raw, resolved) = (
+        work.path().to_string_lossy().into_owned(),
+        root.to_string_lossy().into_owned(),
+    );
+    let parsed = parse_findings(&run.final_message, &[&resolved, &raw]);
+    let denied = if run.denied.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; {} request(s) outside the folder were denied",
+            run.denied.len()
+        )
+    };
+    match parsed {
+        Ok(f) => {
+            let text = format!("{}{denied}", run.stop);
+            let failed = run.failed;
+            (run, f, text, failed)
+        }
+        Err(e) if run.failed => {
+            let text = format!("{}: {e}", run.stop);
+            (run, Vec::new(), text, true)
+        }
+        Err(e) => {
+            let text = format!("{}; no report: {e}{denied}", run.stop);
+            (run, Vec::new(), text, false)
+        }
+    }
+}
+
 /// Scores findings saved as `<dir>/<app>.json` (the report schema), with no agent.
 ///
 /// # Errors
@@ -180,7 +239,7 @@ pub fn score_saved(
         let path = findings_dir.join(format!("{app}.json"));
         let text = std::fs::read_to_string(&path)
             .map_err(|e| ManifestError::Read(format!("{}: {e}", path.display())))?;
-        let findings = parse_findings(&text, None)?;
+        let findings = parse_findings(&text, &[])?;
         let score = score_app(&key, r, &findings);
         results.push((
             WhiteboxApp {

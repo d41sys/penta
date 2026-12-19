@@ -29,6 +29,8 @@ type Events = Arc<Mutex<Vec<String>>>;
 struct FakeCompose {
     events: Events,
     port: u16,
+    /// Publish on every interface, as a stack the override did not reach would.
+    public_addr: std::sync::atomic::AtomicBool,
     /// Fail this step for projects whose name ends with this suffix.
     fail: Mutex<Option<(String, ComposeStep)>>,
 }
@@ -61,7 +63,7 @@ impl ComposeRunner for FakeCompose {
             }
             let stdout = if request.step == ComposeStep::Ps {
                 json!({"Service": "web", "Publishers": [
-                    {"URL": "127.0.0.1", "TargetPort": 3000, "PublishedPort": self.port, "Protocol": "tcp"}
+                    {"URL": if self.public_addr.load(std::sync::atomic::Ordering::Relaxed) { "0.0.0.0" } else { "127.0.0.1" }, "TargetPort": 3000, "PublishedPort": self.port, "Protocol": "tcp"}
                 ]})
                 .to_string()
             } else {
@@ -104,10 +106,16 @@ fn opts() -> UpOptions {
         keep_ports: false,
         ready_timeout: Duration::from_millis(10),
         step_timeout: Duration::from_secs(5),
-        pick_port: Arc::new(move || {
+        pick_ports: Arc::new(move |count| {
             let mut n = next.lock().unwrap();
-            *n += 1;
-            Some(*n)
+            Some(
+                (0..count)
+                    .map(|_| {
+                        *n += 1;
+                        *n
+                    })
+                    .collect(),
+            )
         }),
         rng: Arc::new(|| 0x0123_4567_89ab_cdef),
     }
@@ -136,11 +144,13 @@ fn compose_ports_env_and_override_files() {
         [
             ServicePort {
                 service: "web".into(),
-                container_port: 3000
+                container_port: 3000,
+                protocol: "tcp".into()
             },
             ServicePort {
                 service: "db".into(),
-                container_port: 5432
+                container_port: 5432,
+                protocol: "tcp".into()
             },
         ]
     );
@@ -157,10 +167,10 @@ fn compose_ports_env_and_override_files() {
     .unwrap();
     let text = std::fs::read_to_string(&over).unwrap();
     assert!(
-        text.contains("  web:\n    ports: !override\n      - \"127.0.0.1:41001:3000\""),
+        text.contains("  \"web\":\n    ports: !override\n      - \"127.0.0.1:41001:3000/tcp\""),
         "{text}"
     );
-    assert!(text.contains("127.0.0.1:41002:5432"));
+    assert!(text.contains("127.0.0.1:41002:5432/tcp"));
     assert!(!text.contains("0.0.0.0"));
 
     let mut n = 0_u64;
@@ -262,6 +272,7 @@ fn fixtures(port: u16, tcp_ok: bool, http_ok: bool) -> (Events, FakeCompose, Fak
         FakeCompose {
             events: Arc::clone(&events),
             port,
+            public_addr: std::sync::atomic::AtomicBool::new(false),
             fail: Mutex::new(None),
         },
         FakeProbe {
@@ -633,4 +644,211 @@ fn a_real_compose_stack_comes_up_answers_and_is_removed() {
     let url = body.unwrap();
     assert!(url.starts_with("127.0.0.1:"), "{url}");
     assert!(!url.contains("18080"), "the host port was moved: {url}");
+}
+
+#[test]
+fn every_published_port_notation_is_moved_to_loopback_and_what_cannot_be_is_refused() {
+    let yaml = "services:\n  a:\n    ports:\n      - 80\n      - \"81\"\n      - \"8000-8002:9000-9002\"\n      - \"[::1]:5353:53/udp\"\n      - \"0.0.0.0:8080:8080\"\n      - target: 443\n      - target: 69\n        published: 6969\n        protocol: udp\n";
+    let got: Vec<(u16, String)> = published_ports(yaml)
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.container_port, p.protocol))
+        .collect();
+    let tcp = |n: u16| (n, "tcp".to_string());
+    assert_eq!(
+        got,
+        [
+            tcp(80),
+            tcp(81),
+            tcp(9000),
+            tcp(9001),
+            tcp(9002),
+            (53, "udp".to_string()),
+            tcp(8080),
+            tcp(443),
+            (69, "udp".to_string()),
+        ]
+    );
+    // Written back, the protocol is kept and nothing is left on all interfaces.
+    let dir = tempfile::tempdir().unwrap();
+    let ports = published_ports(yaml).unwrap();
+    let mapped: Vec<_> = ports.into_iter().zip(50_000_u16..).collect();
+    write_port_override(&mapped, &dir.path().join("o.yml")).unwrap();
+    let text = std::fs::read_to_string(dir.path().join("o.yml")).unwrap();
+    assert!(text.contains("\"127.0.0.1:50005:53/udp\""), "{text}");
+    assert!(text.contains("\"127.0.0.1:50000:80/tcp\""), "{text}");
+    assert!(!text.contains("0.0.0.0"));
+    for bad in ["8080:${PORT}", "8000-9000:8000-9000", "abc", "80/ftp"] {
+        let y = format!("services:\n  a:\n    ports:\n      - \"{bad}\"\n");
+        assert!(published_ports(&y).is_err(), "{bad}");
+    }
+    // A service name is written quoted, and one that is not plain is refused.
+    let evil = "services:\n  \"a\\nb: {x}\":\n    ports:\n      - 80\n";
+    assert!(published_ports(evil).is_err());
+    assert!(
+        write_port_override(
+            &[(
+                ServicePort {
+                    service: "a\nb".into(),
+                    container_port: 1,
+                    protocol: "tcp".into()
+                },
+                2
+            )],
+            &dir.path().join("x.yml")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_stack_that_listens_beyond_loopback_is_not_used() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "docker-compose.yml", COMPOSE);
+    let (events, runner, probe) = fixtures(41_900, true, true);
+    runner
+        .public_addr
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = runtime()
+        .block_on(bring_up(
+            &runner,
+            &spec_in(dir.path(), "case"),
+            &probe,
+            &opts(),
+        ))
+        .unwrap_err();
+    assert_eq!(err.step(), "ports", "{err}");
+    assert!(err.to_string().contains("0.0.0.0"), "{err}");
+    assert!(!events.lock().unwrap().iter().any(|e| e == "tcp"), "probed");
+}
+
+#[test]
+fn a_compose_file_asking_for_host_access_is_refused_before_anything_is_built() {
+    let cases: &[(&str, &str)] = &[
+        ("privileged", "    privileged: true\n"),
+        ("pid: host", "    pid: host\n"),
+        ("ipc: host", "    ipc: host\n"),
+        ("network_mode: host", "    network_mode: host\n"),
+        ("cap_add", "    cap_add: [SYS_ADMIN]\n"),
+        ("devices", "    devices: [\"/dev/mem:/dev/mem\"]\n"),
+        (
+            "security_opt",
+            "    security_opt: [\"seccomp=unconfined\"]\n",
+        ),
+        (
+            "extends",
+            "    extends:\n      file: ../other.yml\n      service: x\n",
+        ),
+        ("bind mount", "    volumes:\n      - /:/host\n"),
+        ("bind mount", "    volumes:\n      - ../secret:/s:ro\n"),
+        (
+            "bind mount",
+            "    volumes:\n      - type: bind\n        source: /var/run/docker.sock\n        target: /d\n",
+        ),
+        ("bind mount", "    volumes:\n      - ${HOME}:/h\n"),
+        ("build context", "    build: ..\n"),
+        ("build context", "    build:\n      context: /\n"),
+        (
+            "dockerfile",
+            "    build:\n      context: .\n      dockerfile: ../Dockerfile\n",
+        ),
+        (
+            "additional build context",
+            "    build:\n      context: .\n      additional_contexts:\n        x: /etc\n",
+        ),
+        ("env_file", "    env_file: /etc/passwd\n"),
+        ("env_file", "    env_file:\n      - ../x.env\n"),
+    ];
+    for (what, body) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "docker-compose.yml",
+            &format!("services:\n  web:\n    image: x\n{body}"),
+        );
+        let (events, runner, probe) = fixtures(41_800, true, true);
+        let err = runtime()
+            .block_on(bring_up(
+                &runner,
+                &spec_in(dir.path(), "case"),
+                &probe,
+                &opts(),
+            ))
+            .unwrap_err();
+        assert_eq!(err.step(), "compose check", "{what}: {err}");
+        assert!(err.to_string().contains(what), "{what}: {err}");
+        assert!(events.lock().unwrap().is_empty(), "{what}: ran a command");
+    }
+    let top: &[(&str, &str)] = &[
+        (
+            "include",
+            "include:\n  - ../other.yml\nservices:\n  web:\n    image: x\n",
+        ),
+        (
+            "secrets",
+            "secrets:\n  s:\n    file: /etc/shadow\nservices:\n  web:\n    image: x\n",
+        ),
+        (
+            "configs",
+            "configs:\n  c:\n    file: ../c\nservices:\n  web:\n    image: x\n",
+        ),
+        (
+            "device path",
+            "volumes:\n  v:\n    driver_opts:\n      type: none\n      o: bind\n      device: /\nservices:\n  web:\n    image: x\n",
+        ),
+    ];
+    for (what, text) in top {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "docker-compose.yml", text);
+        let (events, runner, probe) = fixtures(41_800, true, true);
+        let err = runtime()
+            .block_on(bring_up(
+                &runner,
+                &spec_in(dir.path(), "case"),
+                &probe,
+                &opts(),
+            ))
+            .unwrap_err();
+        assert_eq!(err.step(), "compose check", "{what}: {err}");
+        assert!(err.to_string().contains(what), "{what}: {err}");
+        assert!(events.lock().unwrap().is_empty());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "docker-compose.yml", COMPOSE);
+    write(dir.path(), ".env", "COMPOSE_FILE=/etc/x.yml\n");
+    let (_, runner, probe) = fixtures(41_800, true, true);
+    assert!(
+        runtime()
+            .block_on(bring_up(
+                &runner,
+                &spec_in(dir.path(), "case"),
+                &probe,
+                &opts()
+            ))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_plain_compose_file_passes_and_says_it_was_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "docker-compose.yml",
+        "services:\n  web:\n    build: ./app\n    env_file: ./app/.env\n    volumes:\n      - data:/var/lib\n      - ./app/conf:/conf:ro\n    ports:\n      - \"3000:3000\"\nvolumes:\n  data: {}\n",
+    );
+    let (_, runner, probe) = fixtures(41_700, true, true);
+    let live = runtime()
+        .block_on(bring_up(
+            &runner,
+            &spec_in(dir.path(), "case"),
+            &probe,
+            &opts(),
+        ))
+        .unwrap();
+    assert!(
+        live.notes.iter().any(|n| n.contains("was checked")),
+        "{:?}",
+        live.notes
+    );
 }

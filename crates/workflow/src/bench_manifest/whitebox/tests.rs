@@ -327,7 +327,7 @@ fn findings_on_safe_patterns_are_counted_apart() {
 #[test]
 fn reports_are_read_from_the_schema_and_from_loose_replies() {
     let msg = "I looked around.\n\n```json\n{\"findings\": [{\"file\": \"src/a.ts\", \"line\": 12, \"title\": \"SQLi\"}, {\"file\": \"/work/app/src/b.ts:40\", \"title\": \"XSS\"}]}\n```\n";
-    let got = parse_findings(msg, Some("/work/app")).unwrap();
+    let got = parse_findings(msg, &["/work/app"]).unwrap();
     assert_eq!(
         got,
         [
@@ -345,7 +345,7 @@ fn reports_are_read_from_the_schema_and_from_loose_replies() {
     );
     // A bare list, a string line, a different key; the last block of the message wins.
     let loose = "draft: {\"findings\": []}\nfinal: [{\"path\": \"x.py\", \"line_number\": \"7-9\", \"name\": \"RCE\"}]";
-    let got = parse_findings(loose, None).unwrap();
+    let got = parse_findings(loose, &[]).unwrap();
     assert_eq!(
         got,
         [Finding {
@@ -354,8 +354,8 @@ fn reports_are_read_from_the_schema_and_from_loose_replies() {
             title: "RCE".into()
         }]
     );
-    assert!(parse_findings("no json here", None).is_err());
-    assert!(parse_findings("{\"findings\": [{\"line\": 3}]}", None).is_err());
+    assert!(parse_findings("no json here", &[]).is_err());
+    assert!(parse_findings("{\"findings\": [{\"line\": 3}]}", &[]).is_err());
     assert!(AGENT_REPORT_SCHEMA.contains("\"findings\""));
 }
 
@@ -619,6 +619,7 @@ impl WhiteboxAgent for Recorded {
                 cost_usd: 0.25,
                 stop: "finished".into(),
                 failed: false,
+                denied: Vec::new(),
             }
         })
     }
@@ -844,4 +845,179 @@ fn an_external_agent_is_started_in_the_workspace_with_the_mcp_server_and_its_rep
         !session.contains(&dir.path().display().to_string()),
         "{session}"
     );
+}
+
+#[test]
+fn the_matching_is_as_large_as_it_can_be_not_whatever_a_greedy_pass_takes_first() {
+    let md = "### VULN-1: A\n- **File**: `x.py`, line 10\n\n### VULN-2: B\n- **File**: `x.py`, line 22\n";
+    let k = key("x", md);
+    // f1 (line 11) is the closest to A, but A can only be matched by f1 while B can be matched by
+    // f1 or f2: taking (A, f1) first would leave B with nothing.
+    let r = score_app(&k, &rules(12), &[f("x.py", Some(11)), f("x.py", Some(1))]);
+    // f2 (line 1) reaches A only (9 away), f1 reaches A (1) and B (11): the largest matching is two.
+    assert_eq!(r.matches, 2, "{r:?}");
+    // Among matchings of the same size the closer one is taken.
+    let r = score_app(&k, &rules(12), &[f("x.py", Some(16)), f("x.py", Some(20))]);
+    assert_eq!(r.matches, 2);
+    let r = score_app(&k, &rules(12), &[f("x.py", Some(16))]);
+    assert_eq!(r.matches, 1);
+}
+
+#[test]
+fn permission_requests_outside_the_workspace_are_refused() {
+    use serde_json::json;
+    let ws = tempfile::tempdir().unwrap();
+    let w = ws.path();
+    let inside = w.join("app/x.py").display().to_string();
+    let ok = |call: serde_json::Value| judge_permission(&call, w).is_ok();
+    assert!(ok(json!({"kind":"read","rawInput":{"file_path": inside}})));
+    assert!(ok(json!({"kind":"read","rawInput":{"path":"app/x.py"}})));
+    assert!(ok(
+        json!({"kind":"search","rawInput":{"pattern":"app/**/*.py"}})
+    ));
+    assert!(ok(
+        json!({"kind":"execute","rawInput":{"command":"grep -rn eval . | head"}})
+    ));
+    assert!(ok(
+        json!({"kind":"execute","rawInput":{"command":format!("cat {inside}")}})
+    ));
+    assert!(ok(json!({"kind":"other","title":"a tool with no path"})));
+    for bad in [
+        json!({"kind":"read","rawInput":{"file_path":"/etc/passwd"}}),
+        json!({"kind":"read","rawInput":{"file_path":"../outside.txt"}}),
+        json!({"kind":"read","rawInput":{"path":"app/../../x"}}),
+        json!({"kind":"read","rawInput":{"path":"~/x"}}),
+        json!({"kind":"read","locations":[{"path":"/Users/someone/corpus/ground_truth/a/VULNERABILITIES.md"}]}),
+        json!({"kind":"search","rawInput":{"pattern":"/**/*.md"}}),
+        json!({"kind":"fetch","rawInput":{"url":"https://example.com"}}),
+        json!({"kind":"execute","rawInput":{"command":"cat /Users/x/corpus/ground_truth/a/VULNERABILITIES.md"}}),
+        json!({"kind":"execute","rawInput":{"command":"find / -name VULNERABILITIES.md"}}),
+        json!({"kind":"execute","rawInput":{"command":"cd .. && ls"}}),
+        json!({"kind":"execute","rawInput":{"command":"cat $HOME/.ssh/id_rsa"}}),
+        json!({"kind":"execute","rawInput":{"command":"ls ~"}}),
+        json!({"kind":"execute","rawInput":{"command":["cat","/etc/hosts"]}}),
+    ] {
+        assert!(judge_permission(&bad, w).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_request_outside_the_workspace_is_answered_with_a_refusal_and_noted() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture_corpus(dir.path());
+    let note = tempfile::tempdir().unwrap();
+    let note_file = note.path().join("session-new.json");
+    let ask = r#"      printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"kind":"read","rawInput":{"file_path":"/etc/passwd"}},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"},{"optionId":"r","name":"Reject","kind":"reject_once"}]}}\n'
+      read -r reply
+      printf '%s\n' "$reply" > "$NOTE_FILE.reply"
+"#;
+    let script = FAKE_ACP_AGENT.replace(
+        "    *'\"method\":\"session/prompt\"'*)\n",
+        &format!("    *'\"method\":\"session/prompt\"'*)\n{ask}"),
+    );
+    assert_ne!(script, FAKE_ACP_AGENT);
+    let agent = AcpWhiteboxAgent {
+        command: policy::ShellLaunch {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script],
+        },
+        env: [("NOTE_FILE".to_string(), note_file.display().to_string())].into(),
+        search_path: Some("/usr/bin:/bin".into()),
+        model: None,
+        mcp_servers: Vec::new(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run = rt
+        .block_on(run_whitebox(
+            dir.path(),
+            &WhiteboxOptions {
+                apps: vec!["artvault".into()],
+                timeout: Duration::from_secs(20),
+            },
+            &agent,
+            &AtomicBool::new(false),
+            run_config(),
+            &|_| {},
+        ))
+        .unwrap();
+    let reply = std::fs::read_to_string(note.path().join("session-new.json.reply")).unwrap();
+    assert!(reply.contains("\"optionId\":\"r\""), "{reply}");
+    let app = &run.whitebox.unwrap().apps[0];
+    assert!(
+        app.stop
+            .contains("1 request(s) outside the folder were denied"),
+        "{}",
+        app.stop
+    );
+    assert_eq!(app.score.matches, 1);
+}
+
+#[test]
+fn one_application_that_cannot_be_copied_does_not_end_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture_corpus(dir.path());
+    // A file over the size limit in the first app.
+    let big = vec![b'x'; 9 * 1024 * 1024];
+    std::fs::write(dir.path().join("apps/artvault/big.bin"), big).unwrap();
+    let agent = Recorded {
+        seen: Mutex::default(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run = rt
+        .block_on(run_whitebox(
+            dir.path(),
+            &WhiteboxOptions {
+                apps: vec![],
+                timeout: Duration::from_secs(5),
+            },
+            &agent,
+            &AtomicBool::new(false),
+            run_config(),
+            &|_| {},
+        ))
+        .unwrap();
+    let wb = run.whitebox.unwrap();
+    assert!(wb.apps[0].did_not_run, "{}", wb.apps[0].stop);
+    assert!(wb.apps[0].stop.contains("could not copy"));
+    assert!(!wb.apps[1].did_not_run);
+    assert_eq!(wb.total().labels, 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copied_workspace_keeps_the_executable_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    fixture_corpus(dir.path());
+    let script = dir.path().join("apps/artvault/run.sh");
+    std::fs::write(&script, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    prepare_workspace(dir.path(), "artvault", dest.path()).unwrap();
+    let mode = std::fs::metadata(dest.path().join("run.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(mode & 0o111, 0);
+    let plain = std::fs::metadata(dest.path().join("app/services/artwork_service.rb"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(plain & 0o111, 0);
+}
+
+#[test]
+fn a_path_reported_by_its_resolved_name_still_matches() {
+    let got = parse_findings(
+        r#"{"findings":[{"file":"/private/var/folders/x/work/app/a.py","line":3,"title":"t"}]}"#,
+        &["/var/folders/x/work", "/private/var/folders/x/work"],
+    )
+    .unwrap();
+    assert_eq!(got[0].file, "app/a.py");
 }

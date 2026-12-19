@@ -30,7 +30,7 @@ fn first_u32(v: &Value) -> Option<u32> {
     }
 }
 
-fn finding_of(v: &Value, workspace: Option<&str>) -> Option<Finding> {
+fn finding_of(v: &Value, workspace: &[&str]) -> Option<Finding> {
     let obj = v.as_object()?;
     let text = |keys: &[&str]| {
         keys.iter()
@@ -52,10 +52,11 @@ fn finding_of(v: &Value, workspace: Option<&str>) -> Option<Finding> {
         _ => (file, None),
     };
     let mut file = normalise_path(file);
-    if let Some(root) = workspace {
+    for root in workspace {
         let root = normalise_path(root);
         if let Some(rest) = file.strip_prefix(&format!("{root}/")) {
             file = rest.to_string();
+            break;
         }
     }
     Some(Finding {
@@ -65,7 +66,7 @@ fn finding_of(v: &Value, workspace: Option<&str>) -> Option<Finding> {
     })
 }
 
-fn findings_of(v: &Value, workspace: Option<&str>) -> Option<Vec<Finding>> {
+fn findings_of(v: &Value, workspace: &[&str]) -> Option<Vec<Finding>> {
     let list = match v {
         Value::Array(a) => a,
         Value::Object(o) => ["findings", "vulnerabilities", "results"]
@@ -88,14 +89,12 @@ fn findings_of(v: &Value, workspace: Option<&str>) -> Option<Vec<Finding>> {
 /// holds other JSON (a bare list, a `vulnerabilities` key, a path written `file:line`) is read
 /// too. When several blocks parse, the last one wins: it is the closing report.
 ///
-/// `workspace` is the folder the agent worked in; a path under it is made relative.
+/// `workspace` lists the names of the folder the agent worked in (as created, and as the system
+/// resolves it); a path under any of them is made relative.
 ///
 /// # Errors
 /// No block of the message holds a list of findings.
-pub fn parse_findings(
-    report: &str,
-    workspace: Option<&str>,
-) -> Result<Vec<Finding>, ManifestError> {
+pub fn parse_findings(report: &str, workspace: &[&str]) -> Result<Vec<Finding>, ManifestError> {
     if report.len() > MAX_REPORT_BYTES {
         return Err(ManifestError::TooLarge {
             actual: report.len(),

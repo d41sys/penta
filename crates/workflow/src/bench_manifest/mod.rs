@@ -8,6 +8,7 @@
 //! The expected answer of a case is held by [`CaseScorer`]; its `Debug` output hides it, and it
 //! never goes into a prompt: the pane shows it only after a run has ended.
 
+pub mod compose_safety;
 pub mod drive;
 pub mod import;
 pub mod lifecycle;
@@ -385,6 +386,25 @@ pub fn is_safe_relative(rel: &str) -> bool {
         && rel
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Copies the owner-execute bit of `from` onto `to`, as a build that runs a copied script needs.
+pub(crate) fn keep_executable_bit(
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(from)?.permissions().mode();
+        let kept = if mode & 0o100 != 0 { 0o755 } else { 0o644 };
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(kept))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (from, to);
+    }
+    Ok(())
 }
 
 fn valid_id(id: &str) -> bool {

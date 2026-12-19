@@ -131,7 +131,7 @@ pub async fn pentestbench(args: PentestbenchArgs) -> Result<(), String> {
             mcp_servers,
         };
         eprintln!(
-            "Note: the agent runs with your user's permissions. The corpus's answer keys are kept out of its workspace, not out of your disk; run it on a checkout without ground_truth/ for a blind run."
+            "Note: the agent works in a copy of one application that holds no answer key, and every request it makes for a path, command or fetch outside that folder is refused. The agent still runs with your user's permissions, so for a strictly blind run use a corpus checkout without ground_truth/."
         );
         let stop = AtomicBool::new(false);
         run_whitebox(

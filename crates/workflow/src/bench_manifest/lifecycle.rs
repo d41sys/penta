@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use super::compose_safety::check_compose;
 use super::{TargetUrl, parse_target_url};
 
 /// A future that can be held as a trait object.
@@ -56,6 +57,9 @@ pub enum LifecycleError {
     Policy(String),
     #[error("{0}")]
     Io(String),
+    /// The compose file asks for access to the host.
+    #[error("The compose file asks for access to the host, so it was not started: {0}")]
+    Unsafe(String),
 }
 
 impl LifecycleError {
@@ -65,6 +69,7 @@ impl LifecycleError {
         match self {
             Self::Step { step, .. } | Self::NotReady { step, .. } => step,
             Self::Policy(_) => "policy",
+            Self::Unsafe(_) => "compose check",
             Self::Io(_) => "setup",
         }
     }
@@ -345,23 +350,59 @@ pub fn write_env_file(
     Ok(report)
 }
 
-/// One published port of a compose file: the service, and the port inside the container.
+/// One port a compose service publishes on the host: the service, and the port and protocol
+/// inside the container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServicePort {
     pub service: String,
     pub container_port: u16,
+    /// `tcp` or `udp`.
+    pub protocol: String,
 }
 
-fn port_after_colon(s: &str) -> Option<u16> {
-    // `[ip:]host:container[/proto]`: the container port is the last part.
-    let last = s.rsplit(':').next()?;
-    last.split('/').next()?.trim().parse().ok()
+/// The most ports one range entry may stand for.
+const MAX_RANGE: u16 = 64;
+
+fn valid_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The ports a compose file publishes on the host.
+/// The container ports of one short-form entry (`80`, `8080:80`, `127.0.0.1:8080:80/udp`,
+/// `[::1]:8080:80`, `8000-8010:8000-8010`).
+fn short_form(entry: &str) -> Option<Vec<(u16, String)>> {
+    let entry = entry.trim();
+    let (main, protocol) = entry.rsplit_once('/').unwrap_or((entry, "tcp"));
+    if !matches!(protocol, "tcp" | "udp" | "sctp") {
+        return None;
+    }
+    let container = main.rsplit(':').next()?;
+    let ports: Vec<u16> = match container.split_once('-') {
+        Some((a, b)) => {
+            let (a, b) = (a.parse::<u16>().ok()?, b.parse::<u16>().ok()?);
+            if a > b || b - a >= MAX_RANGE {
+                return None;
+            }
+            (a..=b).collect()
+        }
+        None => vec![container.parse().ok()?],
+    };
+    Some(
+        ports
+            .into_iter()
+            .map(|p| (p, protocol.to_string()))
+            .collect(),
+    )
+}
+
+/// Every port the compose file publishes on the host, in every notation.
 ///
 /// # Errors
-/// The text is not a compose file.
+/// The text is not a compose file, a service name is not plain, or an entry cannot be read well
+/// enough to move it to loopback (an interpolated value, for example).
 pub fn published_ports(compose_yaml: &str) -> Result<Vec<ServicePort>, LifecycleError> {
     let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(compose_yaml)
         .map_err(|e| LifecycleError::Io(format!("the compose file is not valid: {e}")))?;
@@ -370,26 +411,48 @@ pub fn published_ports(compose_yaml: &str) -> Result<Vec<ServicePort>, Lifecycle
         return Ok(out);
     };
     for (name, svc) in services {
-        let (Some(name), Some(ports)) = (
-            name.as_str(),
-            svc.get("ports").and_then(|p| p.as_sequence()),
-        ) else {
+        let Some(name) = name.as_str() else {
+            return Err(LifecycleError::Io("a service name is not text".into()));
+        };
+        let Some(ports) = svc.get("ports").and_then(|p| p.as_sequence()) else {
             continue;
         };
+        if !valid_service_name(name) {
+            return Err(LifecycleError::Io(format!(
+                "the service name '{name}' is not made of letters, digits, '.', '_' and '-'"
+            )));
+        }
         for p in ports {
-            let container = match p {
-                serde_yaml_ng::Value::String(s) if s.contains(':') => port_after_colon(s),
+            let parsed = match p {
+                serde_yaml_ng::Value::Number(n) => n
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .map(|n| vec![(n, "tcp".to_string())]),
+                serde_yaml_ng::Value::String(s) => short_form(s),
                 serde_yaml_ng::Value::Mapping(m) => m
-                    .get("published")
-                    .and(m.get("target"))
+                    .get("target")
                     .and_then(serde_yaml_ng::Value::as_u64)
-                    .and_then(|n| u16::try_from(n).ok()),
+                    .and_then(|n| u16::try_from(n).ok())
+                    .map(|n| {
+                        let protocol = m
+                            .get("protocol")
+                            .and_then(serde_yaml_ng::Value::as_str)
+                            .unwrap_or("tcp");
+                        vec![(n, protocol.to_string())]
+                    })
+                    .filter(|v| matches!(v[0].1.as_str(), "tcp" | "udp" | "sctp")),
                 _ => None,
             };
-            if let Some(container_port) = container {
+            let Some(parsed) = parsed else {
+                return Err(LifecycleError::Io(format!(
+                    "service '{name}': the published port {p:?} cannot be moved to loopback; keep the ports as they are to start it anyway"
+                )));
+            };
+            for (container_port, protocol) in parsed {
                 out.push(ServicePort {
                     service: name.to_string(),
                     container_port,
+                    protocol,
                 });
             }
         }
@@ -397,25 +460,31 @@ pub fn published_ports(compose_yaml: &str) -> Result<Vec<ServicePort>, Lifecycle
     Ok(out)
 }
 
-/// Writes the override file that republishes each `(service, container port, host port)` on
-/// `127.0.0.1` only. The original compose file is not touched.
+/// Writes the override file that republishes each `(service, port, host port)` on `127.0.0.1`
+/// only. The original compose file is not touched.
 ///
 /// # Errors
-/// The file cannot be written.
+/// A service name is not plain, or the file cannot be written.
 pub fn write_port_override(
     published: &[(ServicePort, u16)],
     dest: &Path,
 ) -> Result<(), LifecycleError> {
     let mut by_service: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (sp, host) in published {
-        by_service
-            .entry(&sp.service)
-            .or_default()
-            .push(format!("127.0.0.1:{host}:{}", sp.container_port));
+        if !valid_service_name(&sp.service) {
+            return Err(LifecycleError::Io(format!(
+                "the service name '{}' is not made of letters, digits, '.', '_' and '-'",
+                sp.service
+            )));
+        }
+        by_service.entry(&sp.service).or_default().push(format!(
+            "127.0.0.1:{host}:{}/{}",
+            sp.container_port, sp.protocol
+        ));
     }
     let mut text = String::from("services:\n");
     for (service, ports) in by_service {
-        text.push_str(&format!("  {service}:\n    ports: !override\n"));
+        text.push_str(&format!("  \"{service}\":\n    ports: !override\n"));
         for p in ports {
             text.push_str(&format!("      - \"{p}\"\n"));
         }
@@ -444,8 +513,8 @@ pub struct UpOptions {
     pub keep_ports: bool,
     pub ready_timeout: Duration,
     pub step_timeout: Duration,
-    /// Gives a free loopback port.
-    pub pick_port: Arc<dyn Fn() -> Option<u16> + Send + Sync>,
+    /// Gives `n` distinct free loopback ports.
+    pub pick_ports: Arc<dyn Fn(usize) -> Option<Vec<u16>> + Send + Sync>,
     /// Fills generated secrets.
     pub rng: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -466,11 +535,15 @@ impl Default for UpOptions {
             keep_ports: false,
             ready_timeout: DEFAULT_READY_TIMEOUT,
             step_timeout: DEFAULT_STEP_TIMEOUT,
-            pick_port: Arc::new(|| {
-                TcpListener::bind("127.0.0.1:0")
-                    .ok()
-                    .and_then(|l| l.local_addr().ok())
-                    .map(|a| a.port())
+            pick_ports: Arc::new(|n| {
+                // Every listener is held until all ports are chosen, so no two are the same.
+                let held: Vec<TcpListener> = (0..n)
+                    .map(|_| TcpListener::bind("127.0.0.1:0"))
+                    .collect::<Result<_, _>>()
+                    .ok()?;
+                held.iter()
+                    .map(|l| l.local_addr().ok().map(|a| a.port()))
+                    .collect()
             }),
             rng: Arc::new(|| {
                 use std::hash::{BuildHasher, Hasher};
@@ -535,7 +608,7 @@ async fn step(
 
 /// The ports a `compose ps --format json` listing publishes: one JSON object per line, or one
 /// array.
-fn listed_ports(ps: &str) -> Vec<(String, u16, u16)> {
+fn listed_containers(ps: &str) -> Vec<Value> {
     let mut containers: Vec<Value> = Vec::new();
     match serde_json::from_str::<Value>(ps.trim()) {
         Ok(Value::Array(a)) => containers = a,
@@ -548,6 +621,32 @@ fn listed_ports(ps: &str) -> Vec<(String, u16, u16)> {
             }
         }
     }
+    containers
+}
+
+/// Publishers that listen on more than loopback: `(service, address)`.
+fn beyond_loopback(ps: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for c in listed_containers(ps) {
+        let service = c.get("Service").and_then(Value::as_str).unwrap_or_default();
+        for p in c
+            .get("Publishers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let published = p.get("PublishedPort").and_then(Value::as_u64).unwrap_or(0);
+            let addr = p.get("URL").and_then(Value::as_str).unwrap_or_default();
+            if published != 0 && !matches!(addr, "127.0.0.1" | "::1" | "localhost") {
+                out.push((service.to_string(), addr.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn listed_ports(ps: &str) -> Vec<(String, u16, u16)> {
+    let containers = listed_containers(ps);
     let mut out = Vec::new();
     for c in &containers {
         let service = c.get("Service").and_then(Value::as_str).unwrap_or_default();
@@ -584,6 +683,7 @@ pub async fn bring_up(
     let started = Instant::now();
     let mut notes = Vec::new();
     let mut env = EnvReport::default();
+    notes.extend(check_compose(&spec.dir, &spec.file)?);
     if !spec.env.is_empty() && !spec.dir.join(".env").exists() {
         let rng = Arc::clone(&opts.rng);
         env = write_env_file(&spec.env, &spec.dir.join(".env"), &mut || rng())?;
@@ -598,12 +698,10 @@ pub async fn bring_up(
             .map_err(|e| LifecycleError::Io(format!("{}: {e}", spec.file.display())))?;
         let ports = published_ports(&yaml)?;
         if !ports.is_empty() {
-            let mut mapped = Vec::with_capacity(ports.len());
-            for sp in ports {
-                let host = (opts.pick_port)()
-                    .ok_or_else(|| LifecycleError::Io("No free loopback port.".into()))?;
-                mapped.push((sp, host));
-            }
+            let hosts = (opts.pick_ports)(ports.len())
+                .filter(|h| h.len() == ports.len())
+                .ok_or_else(|| LifecycleError::Io("No free loopback port.".into()))?;
+            let mapped: Vec<(ServicePort, u16)> = ports.into_iter().zip(hosts).collect();
             let name = PathBuf::from("penta-bench.override.yml");
             write_port_override(&mapped, &spec.dir.join(&name))?;
             files.push(name);
@@ -640,6 +738,16 @@ pub async fn bring_up(
         &env,
     )
     .await?;
+    if !opts.keep_ports
+        && let Some((service, addr)) = beyond_loopback(&ps.stdout).into_iter().next()
+    {
+        return Err(LifecycleError::NotReady {
+            step: "ports",
+            detail: format!(
+                "Service '{service}' listens on '{addr}', not on loopback only; it was not used."
+            ),
+        });
+    }
     let listed = listed_ports(&ps.stdout);
     let primary = listed
         .iter()

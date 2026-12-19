@@ -260,6 +260,8 @@ pub fn prepare_workspace(corpus: &Path, app: &str, dest: &Path) -> Result<usize,
             std::fs::create_dir_all(parent).map_err(|e| ManifestError::Read(e.to_string()))?;
         }
         std::fs::write(&to, bytes).map_err(|e| ManifestError::Read(e.to_string()))?;
+        crate::bench_manifest::keep_executable_bit(&src.join(rel), &to)
+            .map_err(|e| ManifestError::Read(e.to_string()))?;
     }
     Ok(files.len())
 }

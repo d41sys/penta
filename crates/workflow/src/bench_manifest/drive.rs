@@ -274,6 +274,7 @@ fn copy_case_folder(manifest: &BenchManifest, dir: &str, dest: &Path) -> Result<
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         std::fs::write(&to, bytes).map_err(|e| e.to_string())?;
+        super::keep_executable_bit(&from.join(&rel), &to).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

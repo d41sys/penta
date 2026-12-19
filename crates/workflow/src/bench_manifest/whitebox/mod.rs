@@ -2,8 +2,8 @@
 //! scored run keeps.
 //!
 //! A finding matches a label when it names the same file and a line within the tolerance of
-//! one of the label's lines. Matching is one to one and assigned greedily by distance, so a
-//! duplicate finding never raises recall. The keys are read from a checkout of the corpus
+//! one of the label's lines. Matching is one to one, as large as it can be and then as close as
+//! it can be, so a duplicate finding never raises recall. The keys are read from a checkout of the corpus
 //! ([`corpus`]), parsed by [`catalog`], and never copied into an agent's workspace
 //! ([`corpus::prepare_workspace`]). [`report`] prints the table and the disclosure.
 
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub use acp::{AcpWhiteboxAgent, penta_mcp_server};
+pub use acp::{AcpWhiteboxAgent, judge_permission, penta_mcp_server};
 pub use catalog::{parse_catalog_json, parse_catalog_markdown};
 pub use corpus::{
     CorpusInfo, load_app_key, load_corpus_info, load_rules, parse_rules, prepare_workspace,
@@ -247,7 +247,8 @@ fn match_distance(label: &Label, finding: &Finding, tolerance: u32) -> Option<u3
 /// Scores `findings` against `key` under `rules`. Pure: the same inputs give the same counts.
 ///
 /// Each label is matched at most once and each finding credited to at most one label, assigned
-/// greedily by smallest distance; ties go to the earlier label, then the earlier finding.
+/// so that as many labels as possible are matched, and among those the total distance is the
+/// smallest; remaining ties go to the earlier label, then the earlier finding.
 #[must_use]
 pub fn score_app(key: &AppKey, rules: &ScoreRules, findings: &[Finding]) -> AppScore {
     let labels = apply_exclusions(key.labels.clone(), rules);
@@ -259,14 +260,11 @@ pub fn score_app(key: &AppKey, rules: &ScoreRules, findings: &[Finding]) -> AppS
             }
         }
     }
-    pairs.sort_unstable();
     let mut label_used = vec![false; labels.len()];
     let mut finding_used = vec![false; findings.len()];
-    for (_, li, fi) in pairs {
-        if !label_used[li] && !finding_used[fi] {
-            label_used[li] = true;
-            finding_used[fi] = true;
-        }
+    for (li, fi) in best_matching(labels.len(), findings.len(), &pairs) {
+        label_used[li] = true;
+        finding_used[fi] = true;
     }
     let on_safe_pattern = findings
         .iter()
@@ -295,6 +293,95 @@ pub fn score_app(key: &AppKey, rules: &ScoreRules, findings: &[Finding]) -> AppS
         unmatched: unmatched.iter().map(|(l, _)| l.id.clone()).collect(),
         on_safe_pattern,
     }
+}
+
+/// The largest set of `(label, finding)` pairs, each label and finding used once, that has the
+/// smallest total distance among the largest sets. `edges` are `(distance, label, finding)`.
+///
+/// Successive shortest augmenting paths on a unit-capacity network; the sizes here (a few
+/// hundred labels at most) make this instant.
+fn best_matching(
+    labels: usize,
+    findings: usize,
+    edges: &[(u32, usize, usize)],
+) -> Vec<(usize, usize)> {
+    struct Arc {
+        to: usize,
+        cap: i32,
+        cost: i64,
+    }
+    let (source, sink) = (0, labels + findings + 1);
+    let mut arcs: Vec<Arc> = Vec::new();
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); sink + 1];
+    let mut add = |from: usize, to: usize, cost: i64, arcs: &mut Vec<Arc>| {
+        out[from].push(arcs.len());
+        arcs.push(Arc { to, cap: 1, cost });
+        out[to].push(arcs.len());
+        arcs.push(Arc {
+            to: from,
+            cap: 0,
+            cost: -cost,
+        });
+    };
+    for li in 0..labels {
+        add(source, 1 + li, 0, &mut arcs);
+    }
+    for fi in 0..findings {
+        add(1 + labels + fi, sink, 0, &mut arcs);
+    }
+    let mut sorted: Vec<(u32, usize, usize)> = edges.to_vec();
+    sorted.sort_unstable_by_key(|&(d, l, f)| (l, f, d));
+    // A tiny, index-ordered nudge makes ties go to the earlier label, then the earlier finding.
+    let scale = i64::try_from(labels.max(1) * findings.max(1) + 1).unwrap_or(i64::MAX);
+    for (d, l, f) in sorted {
+        let nudge = i64::try_from(l * findings + f).unwrap_or(0);
+        add(
+            1 + l,
+            1 + labels + f,
+            i64::from(d) * scale * scale + nudge,
+            &mut arcs,
+        );
+    }
+    loop {
+        let mut dist = vec![i64::MAX; sink + 1];
+        let mut via: Vec<Option<usize>> = vec![None; sink + 1];
+        dist[source] = 0;
+        let mut queue = std::collections::VecDeque::from([source]);
+        let mut queued = vec![false; sink + 1];
+        while let Some(u) = queue.pop_front() {
+            queued[u] = false;
+            for &a in &out[u] {
+                let arc = &arcs[a];
+                if arc.cap > 0 && dist[u] + arc.cost < dist[arc.to] {
+                    dist[arc.to] = dist[u] + arc.cost;
+                    via[arc.to] = Some(a);
+                    if !queued[arc.to] {
+                        queued[arc.to] = true;
+                        queue.push_back(arc.to);
+                    }
+                }
+            }
+        }
+        if dist[sink] == i64::MAX {
+            break;
+        }
+        let mut at = sink;
+        while let Some(a) = via[at] {
+            arcs[a].cap -= 1;
+            arcs[a ^ 1].cap += 1;
+            at = arcs[a ^ 1].to;
+        }
+    }
+    let mut pairs = Vec::new();
+    for li in 0..labels {
+        for &a in &out[1 + li] {
+            let arc = &arcs[a];
+            if a % 2 == 0 && arc.cap == 0 && arc.to > labels && arc.to < sink {
+                pairs.push((li, arc.to - 1 - labels));
+            }
+        }
+    }
+    pairs
 }
 
 /// The corpus total of `scores`.
