@@ -2687,7 +2687,7 @@ async fn execute_agent_tool(
     approved: bool,
     side: &mut ToolSideChannel,
 ) -> (String, Option<FindingRecord>) {
-    let work = execute_agent_tool_in_scope(call, run_nonce, pacer, ctx, options, store_fault);
+    let work = execute_agent_tool_in_scope(call, run_nonce, pacer, ctx, options, approved, side);
     match &options.egress {
         Some(egress) => egress.for_call(&call.id).scope(work).await,
         None => work.await,
@@ -2700,7 +2700,8 @@ async fn execute_agent_tool_in_scope(
     pacer: &EgressPacer,
     ctx: &AutonomousContext<'_>,
     options: &AutonomousRunOptions,
-    store_fault: &mut Option<String>,
+    approved: bool,
+    side: &mut ToolSideChannel,
 ) -> (String, Option<FindingRecord>) {
     let remote_mcp = options.remote_mcp.as_deref();
     let repo_root = options.repo_root.as_deref();

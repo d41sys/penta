@@ -24,9 +24,7 @@ use weft::kit::Tone;
 use super::backend::provider_error_words;
 use super::chats::{ChatRow, ChatView, TaskRegistry};
 use super::limits::RunLimits;
-use super::model::{
-    AgentEntry, ApprovalMode, Backend, ChatId, FinishReason, Setup, ToolStatus, tool_target,
-};
+use super::model::{AgentEntry, Backend, ChatId, FinishReason, Setup, ToolStatus, tool_target};
 use super::settings::{self, LlmKind};
 use super::{acp, chat, composer, list, mentor, meter, side};
 use crate::App;
@@ -1061,7 +1059,11 @@ fn record_event(
             rule,
             excerpt,
         } => task.note_taint(&scoped(&call_id), rule.as_str(), &excerpt),
-        AgentRunEvent::Compacted(_) => {}
+        // Parked calls exist only in jobs run by the daemon.
+        AgentRunEvent::Compacted(_)
+        | AgentRunEvent::ToolDeferred { .. }
+        | AgentRunEvent::ApprovalResolved { .. }
+        | AgentRunEvent::WaitingApproval { .. } => {}
         AgentRunEvent::Notice { message } => task.push(AgentEntry::Assistant {
             at_ms: now_ms(),
             text: message,

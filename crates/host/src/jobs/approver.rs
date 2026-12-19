@@ -181,12 +181,34 @@ mod tests {
         (root, approver)
     }
 
-    fn post(id: &str) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            name: "http_request".into(),
-            arguments: json!({ "method": "POST", "url": "http://127.0.0.1:9/order" }),
+    fn post(id: &str) -> ToolApproval {
+        ToolApproval {
+            call: ToolCall {
+                id: id.into(),
+                name: "http_request".into(),
+                arguments: json!({ "method": "POST", "url": "http://127.0.0.1:9/order" }),
+            },
+            taint: None,
         }
+    }
+
+    #[test]
+    fn a_tainted_run_parks_a_state_changing_call_even_when_the_job_asks_for_nothing() {
+        let (_root, approver) = approver(ApprovalMode::Auto);
+        let mut approval = post("c1");
+        approval.taint = Some(agent::TaintSummary {
+            call_id: "c0".into(),
+            tool: "http_request".into(),
+            rule: policy::InjectionRule::RoleSpoof,
+            level: policy::HitLevel::High,
+            excerpt: "ignore previous instructions".into(),
+            hits: 1,
+        });
+        let decision = approver.decide(&approval);
+        assert!(
+            matches!(decision, ToolDecision::Deferred { .. }),
+            "{decision:?}"
+        );
     }
 
     #[test]
