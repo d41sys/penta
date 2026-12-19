@@ -17,8 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
-    AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
-    ReplayLlmBackend, ScanFormat, ingest_scan_output, run_autonomous_loop,
+    AuthRole, AutonomousConfig, AutonomousContext, AutonomousRunOptions, CredentialVault,
+    HttpLlmBackend, IntelClient, LlmProviderKind, ModelProfile, ReplayLlmBackend, ScanFormat,
+    cve_intel, exploit_search, ingest_scan_output, run_autonomous_loop,
+    run_autonomous_loop_with_options,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
@@ -196,6 +198,15 @@ enum Commands {
         /// Deterministically replay a previously recorded LLM session ID offline.
         #[arg(long)]
         replay_session: Option<String>,
+        /// Keep the run offline: no CVE/KEV/EPSS or exploit-index lookups (on by default).
+        #[arg(long)]
+        offline_intel: bool,
+    },
+    /// Look up public vulnerability intelligence (CVE record, CISA KEV, EPSS, exploit index)
+    /// through Penta's fixed intel-egress allowlist.
+    Intel {
+        #[command(subcommand)]
+        action: IntelCommands,
     },
     /// Infisical-class protection commands: secret/PII scanning, export redaction, and honeytokens.
     Protect {
@@ -453,6 +464,27 @@ enum BenchCommands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum IntelCommands {
+    /// CVE record with CVSS, CISA KEV membership and EPSS score.
+    Cve {
+        /// CVE identifier, e.g. CVE-2021-44228.
+        id: String,
+    },
+    /// Search the public exploit index.
+    Exploits {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+}
+
+/// The one client for public intel feeds; every request goes through the policy allowlist.
+fn intel_client() -> Result<IntelClient, String> {
+    let egress = policy::IntelEgress::new().map_err(|e| e.to_string())?;
+    Ok(IntelClient::new(egress))
 }
 
 #[derive(Debug, Subcommand)]
@@ -2901,6 +2933,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             api_key_env,
             session_id,
             replay_session,
+            offline_intel,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
@@ -2946,19 +2979,22 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     },
                     api_key,
                 );
-                run_autonomous_loop(
-                    &backend,
-                    &cfg,
-                    &objective,
-                    &policy,
-                    &store,
-                    Some(&blobs),
-                    &bus,
-                    &vault,
-                    None,
-                )
-                .await
-                .map_err(|e| e.to_string())?
+                let ctx = AutonomousContext {
+                    policy: &policy,
+                    store: &store,
+                    blobs: Some(&blobs),
+                    bus: &bus,
+                    vault: &vault,
+                    vault_broker: None,
+                    proxy_url: None,
+                };
+                let mut options = AutonomousRunOptions::default();
+                if !offline_intel {
+                    options = options.with_intel(std::sync::Arc::new(intel_client()?));
+                }
+                run_autonomous_loop_with_options(&backend, &cfg, &objective, &ctx, &options)
+                    .await
+                    .map_err(|e| e.to_string())?
             };
             println!(
                 "Agent finished in {} turn(s), {} tool call(s), {} verified finding(s).",
@@ -3294,6 +3330,23 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             promote_findings,
             as_json,
         }),
+        Commands::Intel { action } => {
+            let client = intel_client()?;
+            let rendered = match action {
+                IntelCommands::Cve { id } => {
+                    let intel = cve_intel(&id, &client).await.map_err(|e| e.to_string())?;
+                    serde_json::to_string_pretty(&intel)
+                }
+                IntelCommands::Exploits { query, limit } => {
+                    let hits = exploit_search(&query, limit, &client)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_string_pretty(&hits)
+                }
+            };
+            println!("{}", rendered.map_err(|e| e.to_string())?);
+            Ok(())
+        }
         Commands::Doctor {
             workspace,
             plugins_dir,

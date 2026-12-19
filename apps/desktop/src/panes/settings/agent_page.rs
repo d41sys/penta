@@ -713,6 +713,32 @@ fn breakers_section(app: &App, cx: &Cx) -> Row<App> {
     )
 }
 
+fn intel_section(cx: &Cx, view: &AgentSettingsView) -> Row<App> {
+    Row::inline(
+        cx,
+        "settings-row-agent-intel",
+        "Online intel lookups",
+        "Lets agent runs look up CVE records, CISA KEV, EPSS and the public exploit index. Only four fixed public hosts are contacted; turn off to keep runs fully offline.",
+        ui::switch("settings-agent-intel", "Online intel lookups")
+            .on(!view.settings.offline_intel)
+            .on_change(|app: &mut App, _, on| {
+                let Some(mut settings) = app
+                    .scope
+                    .agent_page
+                    .view
+                    .as_ref()
+                    .map(|v| v.settings.clone())
+                else {
+                    return;
+                };
+                settings.offline_intel = !on;
+                persist_agent_settings(app, settings, BTreeMap::new(), "Intel lookups updated");
+            })
+            .build(cx),
+    )
+    .also("cve kev epss exploit offline air gap network")
+}
+
 fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -955,6 +981,7 @@ pub(super) fn model_rows(app: &App, cx: &Cx) -> Vec<Row<App>> {
     };
     let mut rows = providers_section(app, cx, view);
     rows.push(breakers_section(app, cx));
+    rows.push(intel_section(cx, view));
     rows.extend(acp_section(app, cx, view));
     rows
 }
