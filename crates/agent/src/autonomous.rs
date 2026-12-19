@@ -687,12 +687,12 @@ const MAX_SELECTED_SKILL_BYTES: usize = 16 * 1024;
 const GOAL_NUDGE: &str = "Keep working toward the goal. Call `finish_goal` with status \"achieved\" once it is done, or \"impossible\" with the reason if it cannot be done.";
 
 /// Built-in tools that only read the workspace; every other tool (including remote MCP tools)
-/// can send traffic to the target.
+/// can send traffic to the target. `exploit_search` is not here: its query leaves for a public
+/// host, so "ask before touching the target" mode asks first.
 const WORKSPACE_ONLY_TOOLS: &[&str] = &[
     "search_traffic",
     "list_assets",
     "knowledge_lookup",
-    "exploit_search",
     "upsert_hypothesis",
     "record_coverage",
     FINISH_GOAL_TOOL,
@@ -3848,6 +3848,12 @@ mod tests {
     use super::*;
     use domain::{AssetKind, AssetNode};
     use lab::start_practice_lab;
+
+    #[test]
+    fn exploit_search_needs_approval_but_knowledge_lookup_does_not() {
+        assert!(tool_reaches_target("exploit_search"));
+        assert!(!tool_reaches_target("knowledge_lookup"));
+    }
 
     #[test]
     fn compact_history_preserves_tool_adjacency_and_avoids_consecutive_users() {

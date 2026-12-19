@@ -363,12 +363,20 @@ impl Transport for EgressTransport {
             let mut next = url.to_string();
             for _ in 0..=MAX_INTEL_REDIRECTS {
                 let req = self.egress.admit(&next).await?;
-                let client = reqwest::Client::builder()
-                    .no_proxy()
+                let builder = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .timeout(req.timeout)
-                    .user_agent("penta-intel/1")
-                    .resolve_to_addrs(req.feed.host, &req.addrs)
+                    .user_agent("penta-intel/1");
+                let builder = match &req.proxy {
+                    Some(proxy) => builder.proxy(
+                        reqwest::Proxy::all(proxy)
+                            .map_err(|e| IntelError::Transport(e.to_string()))?,
+                    ),
+                    None => builder
+                        .no_proxy()
+                        .resolve_to_addrs(req.feed.host, &req.addrs),
+                };
+                let client = builder
                     .build()
                     .map_err(|e| IntelError::Transport(e.to_string()))?;
                 let mut builder = client.get(req.url.clone());
@@ -562,6 +570,16 @@ pub async fn cve_intel(id: &str, client: &IntelClient) -> Result<CveIntel, Intel
 
 /// Search the public exploit index. `query` is sent as-is, so it must never be built from
 /// target-derived secrets; it is bounded and stripped of control characters.
+/// Longest run of base64/hex characters a product or bug name needs. Anything longer could
+/// carry encoded workspace data to a public host.
+const MAX_PLAIN_RUN: usize = 24;
+
+fn has_encoded_blob(query: &str) -> bool {
+    query
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '/'))
+        .any(|run| run.len() >= MAX_PLAIN_RUN)
+}
+
 pub async fn exploit_search(
     query: &str,
     limit: usize,
@@ -574,8 +592,18 @@ pub async fn exploit_search(
     if query.chars().count() > MAX_EXPLOIT_QUERY_CHARS {
         return Err(IntelError::InvalidQuery("longer than 100 characters"));
     }
-    if query.chars().any(char::is_control) {
-        return Err(IntelError::InvalidQuery("contains control characters"));
+    if !query
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || " ._:/+-".contains(c))
+    {
+        return Err(IntelError::InvalidQuery(
+            "only letters, digits, space and . _ : / + - are allowed",
+        ));
+    }
+    if has_encoded_blob(query) {
+        return Err(IntelError::InvalidQuery(
+            "contains a long encoded-looking token",
+        ));
     }
     let limit = limit.clamp(1, MAX_EXPLOIT_HITS);
     let mut url = url::Url::parse(EXPLOIT_URL).map_err(|e| IntelError::Transport(e.to_string()))?;
@@ -787,10 +815,32 @@ mod tests {
         assert_eq!(hits[0].url, "https://www.exploit-db.com/exploits/50590");
         assert_eq!(hits[0].kind, "remote");
         assert_eq!(hits[0].published.as_deref(), Some("2021-12-14"));
+        // Short dotted/hyphenated names and version strings pass.
+        for ok in [
+            "Apache Log4j 2.14.1",
+            "wp-file_manager 6.0",
+            "cve-2021-44228",
+        ] {
+            assert!(exploit_search(ok, 5, &c).await.is_ok(), "{ok}");
+        }
         let all = exploit_search("log4j", 20, &c).await?;
         assert_eq!(all.len(), 2);
         assert!(all[1].title.contains("'Log4Shell'"), "entities are decoded");
-        for bad in ["", "a", &"x".repeat(101), "bad\nquery"] {
+        let blob = "aGVsbG8gd29ybGQgc2VjcmV0IHRva2Vu";
+        let hex = "9f86d081884c7d659a2feaa0c55ad015";
+        for bad in [
+            "",
+            "a",
+            &"x".repeat(101),
+            "bad\nquery",
+            "log4j;drop",
+            "a=b",
+            "name\u{e9}",
+            blob,
+            hex,
+            &format!("log4j {blob}"),
+            &format!("log4j/{hex}"),
+        ] {
             assert!(matches!(
                 exploit_search(bad, 5, &c).await,
                 Err(IntelError::InvalidQuery(_))

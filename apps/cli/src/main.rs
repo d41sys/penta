@@ -201,10 +201,16 @@ enum Commands {
         /// Keep the run offline: no CVE/KEV/EPSS or exploit-index lookups (on by default).
         #[arg(long)]
         offline_intel: bool,
+        /// Send intel lookups through this proxy (http, https, socks5 or socks5h URL with port).
+        #[arg(long)]
+        intel_proxy: Option<String>,
     },
     /// Look up public vulnerability intelligence (CVE record, CISA KEV, EPSS, exploit index)
     /// through Penta's fixed intel-egress allowlist.
     Intel {
+        /// Send lookups through this proxy (http, https, socks5 or socks5h URL with port).
+        #[arg(long, global = true)]
+        proxy: Option<String>,
         #[command(subcommand)]
         action: IntelCommands,
     },
@@ -482,8 +488,13 @@ enum IntelCommands {
 }
 
 /// The one client for public intel feeds; every request goes through the policy allowlist.
-fn intel_client() -> Result<IntelClient, String> {
-    let egress = policy::IntelEgress::new().map_err(|e| e.to_string())?;
+fn intel_client(proxy: Option<&str>) -> Result<IntelClient, String> {
+    let mut egress = policy::IntelEgress::new().map_err(|e| e.to_string())?;
+    if let Some(proxy) = proxy {
+        egress = egress
+            .with_upstream_proxy(proxy)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(IntelClient::new(egress))
 }
 
@@ -2934,6 +2945,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             session_id,
             replay_session,
             offline_intel,
+            intel_proxy,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
@@ -2990,7 +3002,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 };
                 let mut options = AutonomousRunOptions::default();
                 if !offline_intel {
-                    options = options.with_intel(std::sync::Arc::new(intel_client()?));
+                    options = options
+                        .with_intel(std::sync::Arc::new(intel_client(intel_proxy.as_deref())?));
                 }
                 run_autonomous_loop_with_options(&backend, &cfg, &objective, &ctx, &options)
                     .await
@@ -3330,8 +3343,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             promote_findings,
             as_json,
         }),
-        Commands::Intel { action } => {
-            let client = intel_client()?;
+        Commands::Intel { proxy, action } => {
+            let client = intel_client(proxy.as_deref())?;
             let rendered = match action {
                 IntelCommands::Cve { id } => {
                     let intel = cve_intel(&id, &client).await.map_err(|e| e.to_string())?;

@@ -230,7 +230,11 @@ pub(crate) struct Built {
 
 /// Build the index files and manifest from parsed feeds. `retrieved` maps a set to the date its
 /// feed was downloaded.
-pub(crate) fn build(parsed: Parsed, retrieved: &dyn Fn(&str) -> String) -> Result<Built, String> {
+pub(crate) fn build(
+    parsed: Parsed,
+    retrieved: &dyn Fn(&str) -> String,
+    feeds_sha256: &BTreeMap<String, String>,
+) -> Result<Built, String> {
     let records = link(parsed.records);
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for r in &records {
@@ -265,7 +269,7 @@ pub(crate) fn build(parsed: Parsed, retrieved: &dyn Fn(&str) -> String) -> Resul
         .collect();
     Ok(Built {
         files,
-        manifest: json!({ "schema": 1, "sets": entries }),
+        manifest: json!({ "schema": 1, "feeds_sha256": feeds_sha256, "sets": entries }),
     })
 }
 
@@ -332,13 +336,17 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let parsed = Parsed::from_feeds(&feeds)?;
     let now = today()?;
     // `--check` keeps the committed retrieval dates so that only data changes show as a diff.
-    let built = build(parsed, &|set| {
-        if opts.check {
-            committed_date(set).unwrap_or_else(|| now.clone())
-        } else {
-            now.clone()
-        }
-    })?;
+    let built = build(
+        parsed,
+        &|set| {
+            if opts.check {
+                committed_date(set).unwrap_or_else(|| now.clone())
+            } else {
+                now.clone()
+            }
+        },
+        &feeds.digests(),
+    )?;
     let manifest_bytes = manifest_bytes(&built.manifest)?;
 
     if opts.check {
@@ -352,6 +360,15 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             }
         }
         let on_disk = std::fs::read(&manifest_path).unwrap_or_default();
+        let drifted = drifted_feeds(committed.as_ref(), &built.manifest);
+        if !drifted.is_empty() {
+            return Err(format!(
+                "the cache in {} is not the data the committed index was built from \
+                 (changed or new feeds: {}); delete it and run `cargo xtask kb-gen` to refresh",
+                opts.cache.display(),
+                drifted.join(", ")
+            ));
+        }
         if on_disk != manifest_bytes {
             stale.push("MANIFEST.json".to_string());
         }
@@ -374,6 +391,18 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     std::fs::write(&manifest_path, manifest_bytes).map_err(|e| e.to_string())?;
     println!("kb-gen: wrote {}", data_dir.display());
     Ok(())
+}
+
+/// Feed names whose recorded SHA-256 differs between the committed and the rebuilt manifest.
+fn drifted_feeds(committed: Option<&Value>, rebuilt: &Value) -> Vec<String> {
+    let old = committed.and_then(|c| c.get("feeds_sha256")?.as_object());
+    let Some(new) = rebuilt.get("feeds_sha256").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    new.iter()
+        .filter(|(name, digest)| old.and_then(|o| o.get(*name)) != Some(*digest))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 fn manifest_bytes(manifest: &Value) -> Result<Vec<u8>, String> {

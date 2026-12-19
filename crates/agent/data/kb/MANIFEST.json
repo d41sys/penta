@@ -1,4 +1,21 @@
 {
+  "feeds_sha256": {
+    "atlas.yaml": "e35c866d6a8758643a81c0bb78b83516d96d60eb4f0a7044379ea9e4d500d3ce",
+    "attack-enterprise-20.1.json": "539a843a7b53ed9749740b2123dddae3726b1a4831841c32aca740b011b910b5",
+    "attack-ics-20.1.json": "3f6448369f9135ade84ff6437479441530d0b262f910dca991879a7146b524ff",
+    "attack-mobile-20.1.json": "632e2ec40848394f9873a7a3485fc32f92b861a4e7271f7e88e0cb02f11bb6af",
+    "capec-1000.csv.zip": "90cd6d16bf51e705715b0a27f6dd4fe840ca36e08012331f9e770111cfe1a2ae",
+    "capec-head.xml": "0c8a8a9f618d563144a4f3633ddb479a33f8cd5209079051992fb00cd6ce57ec",
+    "cwe-1000.csv.zip": "db5b68aec2cb8a574a417c3a4240b2e608432a2229e764c25c103cf8cc760c03",
+    "cwe-version.json": "9ebb586e77d91da28d4b86e4c4f15e854d9373545ca35212b5d9e788a0e80b0d",
+    "d3fend-full-mappings.csv": "c65f3213381b52cbb5a521193230672dc525ebe2dea1868ca87f541dc680f090",
+    "d3fend.json": "e1546d432c6aa64d45b62dd9e9484b0774ae84de7ff3605ff9dd4e20278957bf",
+    "git/api_top10": "c697e4d031b7a4966863a4923f46d9c666c4b449",
+    "git/asvs": "5cf9b032440be53ce345ab3c130fda46ba1ce7a2",
+    "git/llm_top10": "015452af4fff135ed4d6f07f6f3de8cfcb46c38f",
+    "git/mastg": "990472dbcffe126f5556045d60270c4ffdfdde72",
+    "git/wstg": "dd33419e10edb22b78d89325a6c2aad9f184e3a2"
+  },
   "schema": 1,
   "sets": [
     {

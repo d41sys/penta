@@ -718,7 +718,7 @@ fn intel_section(cx: &Cx, view: &AgentSettingsView) -> Row<App> {
         cx,
         "settings-row-agent-intel",
         "Online intel lookups",
-        "Lets agent runs look up CVE records, CISA KEV, EPSS and the public exploit index. Only four fixed public hosts are contacted; turn off to keep runs fully offline.",
+        "Lets agent runs look up CVE records, CISA KEV, EPSS and the public exploit index. Only four fixed public hosts are contacted, directly and never through the recording proxy. While upstream proxy rules are saved, lookups stay off, as sends do. Turn off to keep runs fully offline.",
         ui::switch("settings-agent-intel", "Online intel lookups")
             .on(!view.settings.offline_intel)
             .on_change(|app: &mut App, _, on| {

@@ -358,10 +358,15 @@ fn load_secrets_in(dir: &Path) -> Result<Secrets, String> {
     Ok(read_json(&dir.join(SECRETS_FILE))?.unwrap_or_default())
 }
 
-/// The client for public vulnerability feeds, or `None` when the user turned online intel off.
-/// Unreadable settings fail closed to no intel; the run itself reports unreadable settings.
+/// The client for public vulnerability feeds, or `None` when the user turned online intel off
+/// or saved upstream routing is set. This host cannot apply that routing, and a direct dial
+/// would go around it, so intel stays off just as sends do (`unapplied_routing`). Unreadable
+/// settings also fail closed; the run itself reports unreadable settings.
 pub(crate) fn intel_client(host: &Host) -> Option<std::sync::Arc<agent::IntelClient>> {
     if load_settings(host).ok()?.offline_intel {
+        return None;
+    }
+    if !crate::host::unapplied_routing(&host.store).ok()?.is_empty() {
         return None;
     }
     let egress = policy::IntelEgress::new().ok()?;

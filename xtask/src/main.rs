@@ -171,7 +171,11 @@ fn main() -> ExitCode {
         "kb-gen" => kb::run(&env::args().skip(2).collect::<Vec<_>>()),
         _ => {
             println!(
-                "Usage: cargo xtask <layers|check|kb-gen [--check] [--offline] [--cache DIR]>"
+                "Usage: cargo xtask <layers|check|kb-gen [--check] [--offline] [--cache DIR]>\n\
+                 kb-gen downloads the upstream feeds into the cache (default target/kb-cache) and \
+                 rebuilds crates/agent/data/kb. The manifest records each feed's SHA-256; --check \
+                 rebuilds from the cache and fails when the index or those digests differ, so a \
+                 cache that is not the committed data is reported. Delete the cache to refetch."
             );
             Ok(())
         }

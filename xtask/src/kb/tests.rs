@@ -227,12 +227,12 @@ fn building_twice_is_byte_identical_and_splits_licensed_data() -> TestResult {
     let a = {
         let mut p = sets(parsed_fixture()?);
         p.records.append(&mut owasp_records.clone());
-        build(p, &|_| "2026-12-19".to_string())?
+        build(p, &|_| "2026-12-19".to_string(), &BTreeMap::new())?
     };
     let b = {
         let mut p = sets(parsed_fixture()?);
         p.records.append(&mut owasp_records);
-        build(p, &|_| "2026-12-19".to_string())?
+        build(p, &|_| "2026-12-19".to_string(), &BTreeMap::new())?
     };
     assert_eq!(a.files, b.files);
     assert_eq!(a.manifest, b.manifest);
@@ -291,4 +291,17 @@ fn owasp_pages_yield_ids_titles_and_summaries() -> TestResult {
     )?;
     assert_eq!(asvs[0].id, "V1.1.1");
     Ok(())
+}
+
+#[test]
+fn a_cache_that_hashes_differently_from_the_manifest_is_reported() {
+    let committed = json!({"feeds_sha256": {"a.csv": "11", "b.json": "22"}});
+    let same = json!({"feeds_sha256": {"a.csv": "11", "b.json": "22"}});
+    let changed = json!({"feeds_sha256": {"a.csv": "11", "b.json": "99", "c.xml": "33"}});
+    assert!(drifted_feeds(Some(&committed), &same).is_empty());
+    assert_eq!(
+        drifted_feeds(Some(&committed), &changed),
+        ["b.json", "c.xml"]
+    );
+    assert_eq!(drifted_feeds(None, &same), ["a.csv", "b.json"]);
 }

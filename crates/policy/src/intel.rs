@@ -14,6 +14,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::dns_pin::{DnsPinError, PinnedResolver};
+use crate::identity::validate_upstream_proxy_url;
 use crate::pace::{EgressPacer, PaceConfig, PacerError};
 use crate::scope::{ActionRisk, ScopePolicy};
 
@@ -75,14 +76,20 @@ pub enum IntelEgressError {
     Dns(#[from] DnsPinError),
     #[error("intel egress paced out: {0}")]
     Paced(#[from] PacerError),
+    #[error("intel egress upstream proxy rejected: {0}")]
+    InvalidProxy(String),
 }
 
-/// An admitted request: the checked URL plus the addresses it must be dialled on.
+/// An admitted request: the checked URL plus how to dial it: the pinned addresses, or the
+/// upstream proxy that dials for us.
 #[derive(Debug, Clone)]
 pub struct IntelRequest {
     pub url: Url,
     pub feed: IntelFeed,
+    /// Pinned public addresses for a direct dial; empty when `proxy` is set.
     pub addrs: Vec<SocketAddr>,
+    /// The operator's upstream proxy, when intel traffic must leave through it.
+    pub proxy: Option<String>,
     pub timeout: Duration,
 }
 
@@ -92,6 +99,7 @@ pub struct IntelEgress {
     resolver: PinnedResolver,
     pacer: EgressPacer,
     dial_policy: ScopePolicy,
+    upstream_proxy: Option<String>,
 }
 
 impl IntelEgress {
@@ -107,7 +115,18 @@ impl IntelEgress {
             resolver: PinnedResolver::from_system()?,
             pacer,
             dial_policy: ScopePolicy::new(hosts, Vec::new(), false),
+            upstream_proxy: None,
         })
+    }
+
+    /// Send intel traffic through the operator's upstream proxy instead of dialling directly.
+    /// The allowlist, https-only rule, pacing and size caps still apply on our side; the proxy
+    /// resolves and dials the host, so the local DNS pin is not used on this path (TLS to the
+    /// feed stays end to end through a CONNECT tunnel).
+    pub fn with_upstream_proxy(mut self, raw: &str) -> Result<Self, IntelEgressError> {
+        validate_upstream_proxy_url(raw).map_err(IntelEgressError::InvalidProxy)?;
+        self.upstream_proxy = Some(raw.trim().to_string());
+        Ok(self)
     }
 
     /// Check `raw` against the allowlist without touching the network.
@@ -155,6 +174,15 @@ impl IntelEgress {
     pub async fn admit(&self, raw: &str) -> Result<IntelRequest, IntelEgressError> {
         let (url, feed) = Self::authorize(raw)?;
         self.pacer.acquire_checked(feed.host).await?;
+        if let Some(proxy) = &self.upstream_proxy {
+            return Ok(IntelRequest {
+                url,
+                feed,
+                addrs: Vec::new(),
+                proxy: Some(proxy.clone()),
+                timeout: INTEL_TIMEOUT,
+            });
+        }
         let addrs = self
             .resolver
             .resolve_and_pin(&self.dial_policy, feed.host, 443, ActionRisk::Passive)
@@ -163,6 +191,7 @@ impl IntelEgress {
             url,
             feed,
             addrs,
+            proxy: None,
             timeout: INTEL_TIMEOUT,
         })
     }
@@ -233,6 +262,35 @@ mod tests {
         assert!(IntelEgress::redirect_target(&from, "https://evil.example/data/v1/epss").is_err());
         assert!(IntelEgress::redirect_target(&from, "http://api.first.org/data/v1/epss").is_err());
         assert!(IntelEgress::redirect_target(&from, "/internal/admin").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_configured_upstream_proxy_carries_admitted_requests_only() -> TestResult {
+        let egress = IntelEgress::new()?.with_upstream_proxy("socks5h://127.0.0.1:9050")?;
+        let req = egress
+            .admit("https://api.first.org/data/v1/epss?cve=CVE-2021-44228")
+            .await?;
+        assert_eq!(req.proxy.as_deref(), Some("socks5h://127.0.0.1:9050"));
+        assert!(req.addrs.is_empty());
+        assert!(
+            egress
+                .admit("https://evil.example/data/v1/epss")
+                .await
+                .is_err()
+        );
+        assert!(
+            egress
+                .admit("http://api.first.org/data/v1/epss")
+                .await
+                .is_err()
+        );
+        for bad in ["", "ftp://p:21", "http://proxy", "http://p:80/path"] {
+            assert!(
+                IntelEgress::new()?.with_upstream_proxy(bad).is_err(),
+                "{bad}"
+            );
+        }
         Ok(())
     }
 
