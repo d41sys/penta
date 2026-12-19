@@ -236,7 +236,10 @@ pub(super) fn record_url(record: &TrafficRecord) -> String {
     format!("{scheme}://{}{}", record.host, record.path)
 }
 
-/// The request a History item holds, bodies decoded to text.
+/// Largest request body unpacked from a stored History item.
+const MAX_REPLAY_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// The request a History item holds.
 pub(super) fn request_of_traffic(cx: &ToolCx<'_>, id: i64) -> Result<ReplayRequest, ToolError> {
     let record = cx
         .store
@@ -245,22 +248,34 @@ pub(super) fn request_of_traffic(cx: &ToolCx<'_>, id: i64) -> Result<ReplayReque
         .ok_or_else(|| invalid(format!("no History item with id {id}")))?;
     let mut headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
     let raw = match (&record.request_blob_hash, cx.blobs) {
-        (Some(hash), Some(blobs)) => blobs.get(hash).map_err(failed)?,
-        _ => Vec::new(),
+        (Some(hash), Some(blobs)) => blobs.get(hash).map_err(|e| {
+            failed(format!(
+                "the body of History item {id} is missing from the blob store: {e}"
+            ))
+        })?,
+        (Some(_), None) => {
+            return Err(failed(format!(
+                "History item {id} has a stored body but this workspace has no blob store to read it from"
+            )));
+        }
+        (None, _) => Vec::new(),
     };
-    let body = proxy::encoding::decode_body_for_text(
+    // The body is sent as stored, bytes and all: a compressed one is unpacked (and its
+    // `content-encoding` dropped) only when that works, and a binary body is never turned
+    // into text.
+    let body = match proxy::encoding::decode_http_body(
         headers.get_joined("content-encoding").as_deref(),
         &raw,
-    )
-    .into_bytes();
+        MAX_REPLAY_BODY_BYTES,
+    ) {
+        Ok(decoded) => {
+            headers.remove("content-encoding");
+            decoded.bytes
+        }
+        Err(_) => raw,
+    };
     // The engines frame the request themselves.
-    for framing in [
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "content-encoding",
-    ] {
+    for framing in ["host", "content-length", "transfer-encoding", "connection"] {
         headers.remove(framing);
     }
     Ok(ReplayRequest {

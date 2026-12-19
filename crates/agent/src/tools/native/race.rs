@@ -63,7 +63,16 @@ impl NativeEngine for RaceBurst {
             if let Ok(parsed) = url::Url::parse(&request.url)
                 && let Some(host) = parsed.host_str()
             {
-                cx.pacer.acquire(host).await;
+                // The burst sends `concurrency` requests, so it takes that many tokens.
+                for _ in 0..concurrency {
+                    if cx.is_cancelled() {
+                        return Err(ToolError::Failed("cancelled before the burst".into()));
+                    }
+                    cx.pacer
+                        .acquire_checked(host)
+                        .await
+                        .map_err(|e| ToolError::Failed(e.to_string()))?;
+                }
             }
             let report =
                 run_race_burst(&request, concurrency, cx.policy, cx.store, cx.blobs, cx.bus)

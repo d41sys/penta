@@ -22,6 +22,14 @@ const HITS_LISTED: usize = 20;
 
 pub(super) struct BrowserXssCheck;
 
+/// The browser's proxy flags: everything, loopback targets included, goes through the proxy.
+fn browser_flags(proxy_url: &str) -> Vec<String> {
+    vec![
+        format!("--proxy-server={proxy_url}"),
+        "--proxy-bypass-list=<-loopback>".to_string(),
+    ]
+}
+
 impl NativeEngine for BrowserXssCheck {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
@@ -65,6 +73,12 @@ impl NativeEngine for BrowserXssCheck {
             for seed in &seeds {
                 require_in_scope(cx, seed, ActionRisk::Active)?;
             }
+            let proxy = cx.proxy_url.ok_or_else(|| {
+                ToolError::Failed(
+                    "the Penta proxy is not running; the browser check sends all its traffic through it so every request is recorded and scope-checked, so start the proxy first"
+                        .into(),
+                )
+            })?;
             let executable = find_chromium().ok_or_else(|| {
                 ToolError::Failed(
                     "no Chrome, Chromium, Edge or Brave browser is installed on this machine"
@@ -83,9 +97,10 @@ impl NativeEngine for BrowserXssCheck {
                 .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
             let profile = base.join(format!("browser-xss-profile-{}", now_ms()));
             let _ = std::fs::remove_dir_all(&profile);
-            let browser = Browser::launch(&executable, &profile, &[])
+            let browser = Browser::launch(&executable, &profile, &browser_flags(proxy))
                 .await
-                .map_err(failed)?;
+                .map_err(failed)?
+                .via_penta_proxy();
             let control = proxy::AttackControl::default();
             let mut errors = Vec::new();
             let result = with_cancel(
@@ -135,5 +150,17 @@ impl NativeEngine for BrowserXssCheck {
             }
             Ok(ToolOutput::text(clip(text)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_request_including_loopback_goes_through_the_proxy() {
+        let flags = browser_flags("http://127.0.0.1:8080");
+        assert!(flags.contains(&"--proxy-server=http://127.0.0.1:8080".to_string()));
+        assert!(flags.contains(&"--proxy-bypass-list=<-loopback>".to_string()));
     }
 }

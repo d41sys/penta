@@ -81,8 +81,8 @@ pub use runner::{
 pub use toolreg::{
     CompositeHost, JobEgress, JobRoute, MAX_TOOL_NAME_LEN, TargetKind, TargetParam, ToolCx,
     ToolDescriptor, ToolEffect, ToolError, ToolFuture, ToolHost, ToolOrigin, ToolOutput,
-    ToolRegError, action_effect_class, action_schema, argument_lines, plugin_tool_descriptors,
-    preflight, tool_name,
+    ToolRegError, action_effect_class, action_schema, argument_lines, plugin_text,
+    plugin_tool_descriptors, preflight, rule_subject, tool_name,
 };
 
 #[cfg(test)]

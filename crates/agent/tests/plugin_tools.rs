@@ -203,3 +203,271 @@ async fn a_plugin_tool_runs_under_the_scope_and_ingests_its_output() -> TestResu
     std::fs::remove_dir_all(&ws)?;
     Ok(())
 }
+
+const SLOW: &str = r#"
+apiVersion: penta/v1
+id: slow
+name: Slow tool
+version: 1.0.0
+summary: A long-running fake tool used by the tests.
+license: MIT
+risk: passive
+guide: GUIDE.md
+runtime:
+  tier: 3
+  network: none
+  filesystem: workspace_ro
+  host:
+    command: ["{{plugin_dir}}/slow-tool"]
+actions:
+  - name: watch
+    description: Watch a host.
+    risk: passive
+    long_running: true
+    args_template: ["--target", "{{target}}"]
+    params:
+      target: { type: host, required: true, scope_checked: true }
+"#;
+
+#[cfg(unix)]
+fn install_slow(ws: &Path) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = ws.join("plugins/slow");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("plugin.yaml"), SLOW)?;
+    std::fs::write(dir.join("GUIDE.md"), "# Slow\nTests only.\n")?;
+    let script = "#!/bin/sh\necho $$ > pids\nexec sleep 60\n";
+    let path = dir.join("slow-tool");
+    std::fs::write(&path, script)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+struct Env {
+    store: domain::WorkspaceStore,
+    pacer: EgressPacer,
+    effects: EffectRules,
+    policy: ScopePolicy,
+    ws: PathBuf,
+}
+
+impl Env {
+    fn new(ws: &Path) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            store: domain::WorkspaceStore::open_in_memory()?,
+            pacer: EgressPacer::from_profile(NoiseProfile::Balanced),
+            effects: EffectRules::default(),
+            policy: ScopePolicy::new(vec!["app.test".to_string()], Vec::new(), false),
+            ws: ws.to_path_buf(),
+        })
+    }
+
+    fn cx(&self) -> ToolCx<'_> {
+        ToolCx {
+            policy: &self.policy,
+            store: &self.store,
+            blobs: None,
+            bus: None,
+            pacer: &self.pacer,
+            workspace: Some(&self.ws),
+            repo_root: None,
+            proxy_url: None,
+            effects: &self.effects,
+            approved: true,
+            cancel: None,
+            job_egress: None,
+        }
+    }
+}
+
+fn job_id_of(text: &str) -> Result<String, Box<dyn Error>> {
+    text.split_whitespace()
+        .find(|w| w.starts_with("job-"))
+        .map(str::to_string)
+        .ok_or_else(|| format!("no job id in {text}").into())
+}
+
+async fn status_until_finished(
+    host: &PluginTools,
+    env: &Env,
+    id: &str,
+) -> Result<plugins::ToolOutput, Box<dyn Error>> {
+    for _ in 0..100 {
+        let out = host
+            .call("plugin_job_status", &json!({ "job_id": id }), &env.cx())
+            .await?;
+        if out.text.contains("finished") {
+            return Ok(out);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err("the job never finished".into())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn jobs_have_random_ids_a_concurrency_cap_and_can_be_cancelled() -> TestResult {
+    let ws = temp_workspace("jobs")?;
+    install_slow(&ws)?;
+    let host = PluginTools::load(&ws)?;
+    let env = Env::new(&ws)?;
+    let mut ids = Vec::new();
+    for _ in 0..agent::tools::MAX_RUNNING_JOBS {
+        let out = host
+            .call("slow__watch", &json!({ "target": "app.test" }), &env.cx())
+            .await?;
+        ids.push(job_id_of(&out.text)?);
+    }
+    let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len());
+    for id in &ids {
+        let hex = id.strip_prefix("job-").ok_or("prefix")?;
+        assert!(
+            hex.len() >= 16 && hex.chars().all(|c| c.is_ascii_hexdigit()),
+            "{id}"
+        );
+    }
+    let over = host
+        .call("slow__watch", &json!({ "target": "app.test" }), &env.cx())
+        .await;
+    assert!(
+        matches!(&over, Err(ToolError::Failed(m)) if m.contains("limit")),
+        "{over:?}"
+    );
+
+    // Cancel one: it ends, and its slot is free again.
+    let cancelled = host
+        .call("plugin_job_cancel", &json!({ "job_id": ids[0] }), &env.cx())
+        .await?;
+    assert!(
+        cancelled.text.contains("cancel requested"),
+        "{}",
+        cancelled.text
+    );
+    status_until_finished(&host, &env, &ids[0]).await?;
+    let again = host
+        .call("slow__watch", &json!({ "target": "app.test" }), &env.cx())
+        .await?;
+    ids.push(job_id_of(&again.text)?);
+
+    // An unknown id is refused.
+    let unknown = host
+        .call(
+            "plugin_job_status",
+            &json!({ "job_id": "job-0000000000000000" }),
+            &env.cx(),
+        )
+        .await;
+    assert!(matches!(unknown, Err(ToolError::InvalidArguments(_))));
+    drop(host);
+    std::fs::remove_dir_all(&ws)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_finished_job_is_forgotten_after_its_ttl() -> TestResult {
+    let ws = temp_workspace("ttl")?;
+    install_slow(&ws)?;
+    let host = PluginTools::load(&ws)?.with_finished_ttl(std::time::Duration::from_millis(300));
+    let env = Env::new(&ws)?;
+    let out = host
+        .call("slow__watch", &json!({ "target": "app.test" }), &env.cx())
+        .await?;
+    let id = job_id_of(&out.text)?;
+    host.call("plugin_job_cancel", &json!({ "job_id": id }), &env.cx())
+        .await?;
+    status_until_finished(&host, &env, &id).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let gone = host
+        .call("plugin_job_status", &json!({ "job_id": id }), &env.cx())
+        .await;
+    assert!(
+        matches!(gone, Err(ToolError::InvalidArguments(_))),
+        "{gone:?}"
+    );
+    std::fs::remove_dir_all(&ws)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ending_the_session_stops_its_running_jobs() -> TestResult {
+    let ws = temp_workspace("drop")?;
+    install_slow(&ws)?;
+    let env = Env::new(&ws)?;
+    let host = PluginTools::load(&ws)?;
+    let started = host
+        .call("slow__watch", &json!({ "target": "app.test" }), &env.cx())
+        .await?;
+    let id = job_id_of(&started.text)?;
+    // The job writes its pid in its run folder, wherever under the workspace that is.
+    fn find_pids(dir: &Path) -> Option<String> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find_pids(&path) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|n| n == "pids") {
+                return std::fs::read_to_string(path).ok();
+            }
+        }
+        None
+    }
+    let mut pid = None;
+    for _ in 0..50 {
+        if let Some(text) = find_pids(&ws)
+            && let Some(p) = text
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse::<u32>().ok())
+        {
+            pid = Some(p);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let Some(pid) = pid else {
+        let status = host
+            .call("plugin_job_status", &json!({ "job_id": id }), &env.cx())
+            .await?;
+        return Err(format!("the job never started: {}", status.text).into());
+    };
+    let alive = |pid: u32| {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    assert!(alive(pid));
+    drop(host);
+    let mut stopped = false;
+    for _ in 0..50 {
+        if !alive(pid) {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(stopped, "the job outlived its session");
+    std::fs::remove_dir_all(&ws)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_plugin_list_follows_installs_and_removals() -> TestResult {
+    let ws = temp_workspace("refresh")?;
+    let host = PluginTools::load(&ws)?;
+    let names = |host: &PluginTools| -> Vec<String> {
+        host.descriptors().into_iter().map(|d| d.name).collect()
+    };
+    assert!(!names(&host).contains(&"fake__scan".to_string()));
+    install_fake(&ws)?;
+    assert!(names(&host).contains(&"fake__scan".to_string()));
+    std::fs::remove_dir_all(ws.join("plugins/fake"))?;
+    assert!(!names(&host).contains(&"fake__scan".to_string()));
+    std::fs::remove_dir_all(&ws)?;
+    Ok(())
+}

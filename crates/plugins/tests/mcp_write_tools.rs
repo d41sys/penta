@@ -115,6 +115,7 @@ impl Harness {
             docker: None,
             tools: None,
             allow_active: false,
+            pacer: policy::EgressPacer::from_profile(policy::NoiseProfile::Balanced),
         })
     }
 
@@ -1048,8 +1049,10 @@ async fn each_followed_redirect_hop_is_checked_and_audited() -> TestResult {
 
 /// Two registry tools: one passive that touches nothing, one active that reaches a URL. It
 /// counts the calls that got past the server's authorize step.
+#[derive(Default)]
 struct StubTools {
     ran: AtomicUsize,
+    pacers: std::sync::Mutex<Vec<usize>>,
 }
 
 impl plugins::ToolHost for StubTools {
@@ -1092,10 +1095,13 @@ impl plugins::ToolHost for StubTools {
         &'a self,
         name: &'a str,
         _args: &'a Value,
-        _cx: &'a plugins::ToolCx<'a>,
+        cx: &'a plugins::ToolCx<'a>,
     ) -> plugins::ToolFuture<'a> {
         Box::pin(async move {
             self.ran.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut seen) = self.pacers.lock() {
+                seen.push(std::ptr::from_ref(cx.pacer) as usize);
+            }
             Ok(plugins::ToolOutput::text(format!("ran {name}")))
         })
     }
@@ -1115,9 +1121,7 @@ fn listed(resp: &Value) -> Vec<String> {
 #[tokio::test]
 async fn registry_tools_are_passive_only_until_active_is_allowed() -> TestResult {
     let h = Harness::new("registry")?;
-    let host = StubTools {
-        ran: AtomicUsize::new(0),
-    };
+    let host = StubTools::default();
     let mut ctx = h.ctx(lab_scope(), None)?;
     ctx.tools = Some(&host);
 
@@ -1155,9 +1159,7 @@ async fn registry_tools_are_passive_only_until_active_is_allowed() -> TestResult
 #[tokio::test]
 async fn an_active_registry_tool_needs_scope_an_engagement_and_an_approval_rule() -> TestResult {
     let h = Harness::new("registry-gate")?;
-    let host = StubTools {
-        ran: AtomicUsize::new(0),
-    };
+    let host = StubTools::default();
     let mut ctx = h.ctx(lab_scope(), None)?;
     ctx.tools = Some(&host);
     ctx.allow_active = true;
@@ -1194,5 +1196,53 @@ async fn an_active_registry_tool_needs_scope_an_engagement_and_an_approval_rule(
     .await;
     assert!(err && reason(&out).contains("engagement"), "{out}");
     assert_eq!(host.ran.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_deny_rule_refuses_every_registry_call_even_a_read_only_one_with_an_allow_rule_beside_it()
+-> TestResult {
+    let h = Harness::new("registry-deny")?;
+    let host = StubTools::default();
+    let mut ctx = h.ctx(lab_scope(), None)?;
+    ctx.tools = Some(&host);
+    ctx.allow_active = true;
+    h.rule("probe_passive", "allow")?;
+    h.rule("probe_passive", "deny")?;
+    let (err, out) = call(&ctx, "probe_passive", json!({})).await;
+    assert!(err && reason(&out).contains("refused"), "{out}");
+    assert_eq!(host.ran.load(Ordering::SeqCst), 0);
+
+    // The rule matches a target value that sits past the audit row's 300-character cut.
+    h.rule("deep-marker", "deny")?;
+    h.rule("probe_active", "allow")?;
+    let url = format!("http://127.0.0.1:9/{}/deep-marker", "p".repeat(600));
+    let (err, out) = call(&ctx, "probe_active", json!({ "url": url })).await;
+    assert!(err && reason(&out).contains("refused"), "{out}");
+    assert_eq!(host.ran.load(Ordering::SeqCst), 0);
+    let audited = h.store.list_approval_history(10)?;
+    assert!(
+        audited
+            .iter()
+            .all(|row| row.action_summary.chars().count() <= 400),
+        "the audit row must be cut"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_call_of_one_server_shares_its_pacer() -> TestResult {
+    let h = Harness::new("registry-pacer")?;
+    let host = StubTools::default();
+    let mut ctx = h.ctx(lab_scope(), None)?;
+    ctx.tools = Some(&host);
+    for _ in 0..2 {
+        let (err, out) = call(&ctx, "probe_passive", json!({})).await;
+        assert!(!err, "{out}");
+    }
+    let seen = host.pacers.lock().map_err(|e| e.to_string())?.clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(seen[0], std::ptr::from_ref(&ctx.pacer) as usize);
     Ok(())
 }

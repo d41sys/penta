@@ -4109,6 +4109,13 @@ async fn serve_mcp_stdio(
         docker: None,
         tools: Some(&tools),
         allow_active,
+        pacer: policy::EgressPacer::from_profile(policy::NoiseProfile::from_str_lossy(
+            &store
+                .get_kv("noise_profile")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "balanced".to_string()),
+        )),
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -4518,6 +4525,7 @@ mod tests {
             docker: None,
             tools: None,
             allow_active: false,
+            pacer: policy::EgressPacer::from_profile(policy::NoiseProfile::Balanced),
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)
             .await

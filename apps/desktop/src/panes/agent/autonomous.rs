@@ -493,6 +493,12 @@ impl RunPlan {
             })
             .collect();
         docs.extend(self.extra_docs.iter().cloned());
+        let engagement = crate::host::workspace_engagement(&host.workspace_dir);
+        let source_folder = engagement
+            .as_deref()
+            .filter(|e| e.source_repos().next().is_some())
+            .map(|_| host.folder.clone())
+            .filter(|folder| folder.is_dir());
         AutonomousRunOptions {
             history: self.history.clone(),
             workspace_dir: Some(host.workspace_dir.clone()),
@@ -501,7 +507,10 @@ impl RunPlan {
             goal: self.goal.clone().filter(|_| self.setup.mode.acts()),
             context_documents: docs,
             mode: self.setup.mode.run_mode(),
-            engagement: crate::host::workspace_engagement(&host.workspace_dir),
+            engagement,
+            // `code_review` and `secret_scan` read the workspace folder when the engagement
+            // covers a source repository (`repo:owner/name`).
+            repo_root: source_folder,
             // Two plugin actions that end in one tool name leave the plugin tools out of the
             // run; the native engines stay.
             tools: Some(Arc::new(
@@ -993,6 +1002,12 @@ async fn run_autonomous_task(req: RunRequest) {
                         excerpt,
                     } => task.note_taint(&call_id, rule.as_str(), &excerpt),
                     AgentRunEvent::Compacted(_) => {}
+                    AgentRunEvent::Notice { message } => {
+                        task.push(AgentEntry::Assistant {
+                            at_ms: now_ms(),
+                            text: message,
+                        });
+                    }
                 }
             }
             notify_ui(&event_ui, chat_id, Refresh::Chat);

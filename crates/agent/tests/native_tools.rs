@@ -66,6 +66,10 @@ impl Fixture {
     }
 }
 
+fn target_scope() -> ScopePolicy {
+    ScopePolicy::new(vec!["127.0.0.1".to_string()], Vec::new(), true)
+}
+
 fn lab_scope() -> ScopePolicy {
     ScopePolicy::new(Vec::new(), Vec::new(), true)
 }
@@ -107,9 +111,18 @@ async fn oast_callback_is_caught_and_polled() -> TestResult {
     );
 
     let other = host
-        .call("oast_poll", &json!({ "token": "zzzz-not-a-token" }), &cx)
+        .call("oast_poll", &json!({ "token": "a".repeat(20) }), &cx)
         .await?;
     assert_eq!(serde_json::from_str::<Value>(&other.text)?["hit_count"], 0);
+
+    // A short token would match other callbacks' paths; only a minted shape is polled.
+    for bad in ["a", "cb", "Z".repeat(20).as_str(), &"a".repeat(21)] {
+        let refused = host.call("oast_poll", &json!({ "token": bad }), &cx).await;
+        assert!(
+            matches!(refused, Err(ToolError::InvalidArguments(_))),
+            "{bad}: {refused:?}"
+        );
+    }
 
     // Dropping the host stops the catcher.
     drop(host);
@@ -220,5 +233,194 @@ async fn secret_scan_masks_what_it_finds() -> TestResult {
         .await?;
     assert!(out.text.contains("1 hit"), "{}", out.text);
     assert!(!out.text.contains(&key), "the raw secret was returned");
+    Ok(())
+}
+
+#[tokio::test]
+async fn oast_poll_matches_the_token_exactly_not_as_a_substring() -> TestResult {
+    let fx = Fixture::new()?;
+    let policy = lab_scope();
+    let cx = fx.cx(&policy, false);
+    let host = NativeTools::new();
+    let mine = "a1b2c3d4e5f6g7h8i9j0";
+    let other = "zzzzzzzzzzzzzzzzzzzz";
+    for (token, path) in [
+        (other, format!("/cb/{other}?next={mine}")),
+        (mine, format!("/cb/{mine}")),
+    ] {
+        fx.store.record_oast_callback(&domain::OastCallbackRecord {
+            id: 0,
+            token: token.to_string(),
+            label: String::new(),
+            method: "GET".into(),
+            path,
+            headers_json: "{}".into(),
+            body_preview: String::new(),
+            remote_addr: "127.0.0.1:1".into(),
+            timestamp_ms: 1,
+        })?;
+    }
+    let polled = host
+        .call("oast_poll", &json!({ "token": mine }), &cx)
+        .await?;
+    let hits: Value = serde_json::from_str(&polled.text)?;
+    assert_eq!(hits["hit_count"], 1, "{hits}");
+    assert_eq!(hits["hits"][0]["path"], format!("/cb/{mine}"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn browser_check_needs_the_proxy_and_never_starts_a_browser_without_it() -> TestResult {
+    let fx = Fixture::new()?;
+    let policy = target_scope();
+    let cx = fx.cx(&policy, true);
+    let outcome = NativeTools::new()
+        .call(
+            "browser_xss_check",
+            &json!({ "urls": ["http://127.0.0.1:9/"] }),
+            &cx,
+        )
+        .await;
+    match outcome {
+        Err(ToolError::Failed(m)) => assert!(m.contains("proxy"), "{m}"),
+        other => return Err(format!("expected a proxy refusal, got {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_race_burst_takes_one_pacer_token_per_request() -> TestResult {
+    let mut fx = Fixture::new()?;
+    // Two requests of burst, ten per second after: six requests cannot finish before ~0.4 s.
+    fx.pacer = EgressPacer::new(policy::PaceConfig {
+        requests_per_second: 10.0,
+        burst: 2.0,
+    });
+    let policy = target_scope();
+    let cx = fx.cx(&policy, true);
+    let (port, hits) = counting_target().await?;
+    let started = std::time::Instant::now();
+    NativeTools::new()
+        .call(
+            "race_burst",
+            &json!({ "url": format!("http://127.0.0.1:{port}/"), "concurrency": 6 }),
+            &cx,
+        )
+        .await?;
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 6);
+    Ok(())
+}
+
+/// A target that keeps the bytes of the first request it reads.
+async fn capturing_target()
+-> Result<(u16, Arc<std::sync::Mutex<Vec<u8>>>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0_u8; 8192];
+            let mut got = Vec::new();
+            while let Ok(n) = stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(4).any(|w| w == b"\r\n\r\n") && got.ends_with(&[0x80, 0xFE]) {
+                    break;
+                }
+            }
+            if let Ok(mut s) = sink.lock()
+                && s.is_empty()
+            {
+                *s = got;
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+    Ok((port, captured))
+}
+
+fn history_item(
+    fx: &Fixture,
+    blobs: &domain::BlobStore,
+    port: u16,
+    body_hash: Option<String>,
+) -> Result<i64, Box<dyn std::error::Error>> {
+    let _ = blobs;
+    Ok(fx.store.record_traffic(&domain::TrafficRecord {
+        id: 0,
+        timestamp_ms: 1,
+        method: "POST".into(),
+        host: format!("127.0.0.1:{port}"),
+        path: "/upload".into(),
+        status_code: 200,
+        request_blob_hash: body_hash,
+        response_blob_hash: None,
+        request_headers_json: "[[\"content-type\",\"application/octet-stream\"]]".into(),
+        response_headers_json: "[]".into(),
+        scheme: domain::TrafficScheme::Http,
+        tool: domain::TrafficTool::Proxy,
+        http_version: "HTTP/1.1".into(),
+        state: domain::TrafficState::default(),
+        state_reason: String::new(),
+    })?)
+}
+
+#[tokio::test]
+async fn a_replayed_binary_body_keeps_its_bytes_and_a_missing_blob_is_reported() -> TestResult {
+    let fx = Fixture::new()?;
+    let dir = std::env::temp_dir().join(format!("penta-replay-{}", std::process::id()));
+    let blobs = domain::BlobStore::open(dir.join("blobs"))?;
+    let policy = target_scope();
+    let (port, captured) = capturing_target().await?;
+    let body: Vec<u8> = vec![0xFF, 0x00, 0x01, 0xC3, 0x28, 0x80, 0xFE];
+    let hash = {
+        let pin = domain::blobs::pin();
+        blobs.put(&body, &pin)?
+    };
+    let id = history_item(&fx, &blobs, port, Some(hash))?;
+    let mut cx = fx.cx(&policy, true);
+    cx.blobs = Some(&blobs);
+    NativeTools::new()
+        .call(
+            "race_burst",
+            &json!({ "traffic_id": id, "concurrency": 2 }),
+            &cx,
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let seen = captured.lock().map_err(|e| e.to_string())?.clone();
+    assert!(
+        seen.windows(body.len()).any(|w| w == body.as_slice()),
+        "the binary body did not arrive intact: {seen:?}"
+    );
+
+    // A body whose blob is gone, or a workspace with no blob store, is an error, not an empty body.
+    let gone = history_item(&fx, &blobs, port, Some("0".repeat(64)))?;
+    let lost = NativeTools::new()
+        .call("race_burst", &json!({ "traffic_id": gone }), &cx)
+        .await;
+    assert!(
+        matches!(&lost, Err(ToolError::Failed(m)) if m.contains("blob")),
+        "{lost:?}"
+    );
+    cx.blobs = None;
+    let none = NativeTools::new()
+        .call("race_burst", &json!({ "traffic_id": id }), &cx)
+        .await;
+    assert!(
+        matches!(&none, Err(ToolError::Failed(m)) if m.contains("blob")),
+        "{none:?}"
+    );
+    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

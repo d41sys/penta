@@ -24,9 +24,8 @@ use domain::{
 };
 use policy::{
     ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, EffectAction, EffectRules,
-    EgressPacer, Engagement, NoiseProfile, PolicyDecision, ScopePolicy, StreamedOutcome,
-    ToolAction, evaluate_effect, evaluate_tool_call_rules, frame_untrusted_output,
-    generate_run_nonce,
+    EgressPacer, Engagement, PolicyDecision, ScopePolicy, StreamedOutcome, ToolAction,
+    evaluate_effect, evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce,
 };
 use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use proxy::suite::ToolSource;
@@ -41,7 +40,10 @@ use crate::runner::{
     plan_host_action, render_and_gate_action_args, resolve_plugin_env, run_host_plan,
     run_tier2_job,
 };
-use crate::toolreg::{ToolCx, ToolDescriptor, ToolHost, ToolOutput, argument_lines, preflight};
+use crate::toolreg::{
+    ToolCx, ToolDescriptor, ToolError, ToolHost, ToolOutput, argument_lines, preflight,
+    rule_subject,
+};
 
 /// A boxed future of one tool call; `Err` is a refusal or failure the caller can read.
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>>;
@@ -126,6 +128,9 @@ pub struct McpWriteContext<'a> {
     /// Offer the tools that reach a target or write to the workspace. Without it only the
     /// passive tools that touch neither are listed and callable.
     pub allow_active: bool,
+    /// The one pacer every call of this server shares, so the per-host budget holds across
+    /// calls. Built from the workspace's noise profile.
+    pub pacer: EgressPacer,
 }
 
 impl std::fmt::Debug for McpWriteContext<'_> {
@@ -375,10 +380,7 @@ fn exposed_registry_tools(ctx: &McpWriteContext<'_>) -> Vec<ToolDescriptor> {
         .descriptors()
         .into_iter()
         .filter(|d| {
-            ctx.allow_active
-                || (d.effect.risk == ActionRisk::Passive
-                    && !d.effect.reaches_target
-                    && !d.effect.writes_workspace)
+            ctx.allow_active || (d.effect.risk == ActionRisk::Passive && d.effect.reads_only())
         })
         .filter(|d| !WRITE_TOOLS.iter().any(|w| w.name == d.name))
         .collect();
@@ -386,10 +388,11 @@ fn exposed_registry_tools(ctx: &McpWriteContext<'_>) -> Vec<ToolDescriptor> {
     tools
 }
 
-/// The authorize step of a registry tool. A tool that only reads runs after the scope check;
-/// any other needs an engagement in force, passes its effect class through the engagement's
-/// rules, and needs a stored approval rule when the rules ask (no operator is attached).
-/// Returns the scope the call runs under and whether an approval rule allowed it.
+/// The authorize step of a registry tool. Stored approval rules are read first and a Deny
+/// rule refuses the call whatever else would allow it. A tool that only reads then runs; any
+/// other needs an engagement in force, passes its effect class through the engagement's rules,
+/// and needs an Allow rule when those ask (no operator is attached). Returns the scope the call
+/// runs under and whether a rule approved it.
 fn authorize_registry(
     ctx: &McpWriteContext<'_>,
     descriptor: &ToolDescriptor,
@@ -398,14 +401,39 @@ fn authorize_registry(
     let name = &descriptor.name;
     let policy =
         (ctx.scope)().map_err(|e| format!("{name}: scope policy unavailable ({e}); refused"))?;
+    let rules = load_rules(ctx.store)?;
+    // Rules match the whole subject; only the audit row cuts it.
+    let subject = rule_subject(descriptor, args);
+    let rule = evaluate_tool_call_rules(name, &subject, &rules);
+    let audit = |decision: &str| -> Result<(), String> {
+        let cut: String = subject.chars().take(AUDIT_SUMMARY_CHARS).collect();
+        ctx.store
+            .record_approval(
+                now_ms(),
+                &scrub_sensitive_text(&format!("mcp {cut}")),
+                risk_label(descriptor.effect.risk),
+                decision,
+                AUDIT_ACTOR,
+            )
+            .map(|_| ())
+            .map_err(|e| format!("{name}: audit trail write failed ({e}); refused"))
+    };
+    if let Some(m) = rule
+        .as_ref()
+        .filter(|m| m.action == ApprovalRuleAction::Deny)
+    {
+        audit("deny")?;
+        return Err(format!("refused: {}", m.reason));
+    }
     let refusal = preflight(descriptor, args, &policy, false).err();
+    if let Some(ToolError::PolicyDenied(reason)) = &refusal {
+        if !descriptor.effect.reads_only() {
+            audit("deny")?;
+        }
+        return Err(format!("refused: {reason}"));
+    }
     if descriptor.effect.reads_only() {
-        return match refusal {
-            Some(crate::toolreg::ToolError::PolicyDenied(reason)) => {
-                Err(format!("refused: {reason}"))
-            }
-            _ => Ok((policy, false)),
-        };
+        return Ok((policy, false));
     }
     let engagement = (ctx.engagement)()
         .map_err(|e| format!("the engagement record could not be read ({e}); refused"))?
@@ -423,56 +451,27 @@ fn authorize_registry(
         &engagement.rules.effects,
         &policy,
     );
-    let mut ask = effect.action == EffectAction::Ask;
+    if effect.action == EffectAction::Block {
+        audit("deny")?;
+        return Err(format!("refused: {}", effect.reason));
+    }
     let mut reason = effect.reason.clone();
-    let mut decision = "allow";
-    match (&refusal, effect.action) {
-        (Some(crate::toolreg::ToolError::PolicyDenied(why)), _) => {
-            decision = "deny";
-            reason.clone_from(why);
-        }
-        (_, EffectAction::Block) => decision = "deny",
-        (Some(crate::toolreg::ToolError::ApprovalRequired(why)), _) => {
-            ask = true;
-            reason.clone_from(why);
-        }
-        _ => {}
+    let mut ask = effect.action == EffectAction::Ask;
+    if let Some(ToolError::ApprovalRequired(why)) = &refusal {
+        ask = true;
+        reason.clone_from(why);
     }
-    let subject: String = format!("{name} {}", lines.join(" "))
-        .chars()
-        .take(AUDIT_SUMMARY_CHARS)
-        .collect();
-    let mut approved = false;
-    if decision == "allow" && ask {
-        let rules = load_rules(ctx.store)?;
-        match evaluate_tool_call_rules(name, &subject, &rules) {
-            Some(m) if m.action == ApprovalRuleAction::Allow => approved = true,
-            Some(m) if m.action == ApprovalRuleAction::Deny => {
-                decision = "deny";
-                reason = m.reason;
-            }
-            _ => {
-                decision = "ask";
-                reason = format!(
-                    "{reason}; no approval rule allows it and no operator is attached to this server"
-                );
-            }
-        }
+    let allowed = rule
+        .as_ref()
+        .is_some_and(|m| m.action == ApprovalRuleAction::Allow);
+    if ask && !allowed {
+        audit("ask")?;
+        return Err(format!(
+            "refused: {reason}; no approval rule allows it and no operator is attached to this server"
+        ));
     }
-    ctx.store
-        .record_approval(
-            now_ms(),
-            &scrub_sensitive_text(&format!("mcp {subject}")),
-            risk_label(descriptor.effect.risk),
-            decision,
-            AUDIT_ACTOR,
-        )
-        .map_err(|e| format!("{name}: audit trail write failed ({e}); refused"))?;
-    if decision == "allow" {
-        Ok((policy, approved))
-    } else {
-        Err(format!("refused: {reason}"))
-    }
+    audit("allow")?;
+    Ok((policy, ask && allowed))
 }
 
 /// Run a registry tool the server exposes. `None` when it is unknown or not exposed, so the
@@ -485,13 +484,12 @@ async fn call_registry_tool(ctx: &McpWriteContext<'_>, name: &str, args: &Value)
     let result = async {
         let (policy, approved) = authorize_registry(ctx, &descriptor, args)?;
         let effects = engagement_effects(ctx);
-        let pacer = EgressPacer::from_profile(NoiseProfile::Balanced);
         let tool_cx = ToolCx {
             policy: &policy,
             store: ctx.store,
             blobs: ctx.blobs,
             bus: None,
-            pacer: &pacer,
+            pacer: &ctx.pacer,
             workspace: Some(&ctx.workspace),
             repo_root: ctx.repo.as_ref().map(ConfinedRepo::root_path),
             proxy_url: ctx.proxy_url.as_deref(),

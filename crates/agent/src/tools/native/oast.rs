@@ -8,7 +8,7 @@ use domain::EventBus;
 use plugins::{ToolCx, ToolDescriptor, ToolEffect, ToolFuture, ToolOrigin, ToolOutput};
 use policy::{ActionRisk, EffectClass};
 use proxy::oast::{
-    RunningOastCatcher, attribute_oast_callback, generate_oast_identifier, start_oast_catcher,
+    OAST_IDENTIFIER_LEN, RunningOastCatcher, generate_oast_identifier, start_oast_catcher,
 };
 use serde_json::{Value, json};
 
@@ -114,19 +114,24 @@ impl NativeEngine for PollHits {
     fn run<'a>(&'a self, args: &'a Value, cx: &'a ToolCx<'a>) -> ToolFuture<'a> {
         Box::pin(async move {
             let token = str_arg(args, "token")?.to_string();
-            if token.len() > 128 {
-                return Err(invalid("'token' is too long"));
+            // Only a token this tool minted can be polled: a short or odd one would match
+            // other callbacks.
+            if token.len() != OAST_IDENTIFIER_LEN
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                return Err(invalid(format!(
+                    "'token' must be the {OAST_IDENTIFIER_LEN} lower-case letters and digits oast_create_payload returned"
+                )));
             }
             let wait = Duration::from_secs(int_arg(args, "wait_secs", 0, 0, 30)? as u64);
             let started = std::time::Instant::now();
             loop {
-                let hits: Vec<_> = cx
+                let hits = cx
                     .store
-                    .list_oast_callbacks(500)
-                    .map_err(failed)?
-                    .into_iter()
-                    .filter(|c| attribute_oast_callback(c, [token.as_str()]).is_some())
-                    .collect();
+                    .list_oast_callbacks_for_token(&token, 500)
+                    .map_err(failed)?;
                 if !hits.is_empty() || started.elapsed() >= wait || cx.is_cancelled() {
                     let listed: Vec<Value> = hits
                         .iter()

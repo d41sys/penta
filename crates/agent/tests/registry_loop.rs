@@ -118,7 +118,25 @@ async fn run(
     events: &Arc<Mutex<Vec<AgentRunEvent>>>,
     tools: Arc<dyn ToolHost>,
 ) -> TestResult {
-    let policy = ScopePolicy::new(vec![], vec![], true);
+    run_with(
+        mode,
+        backend,
+        events,
+        tools,
+        ScopePolicy::new(vec![], vec![], true),
+        |o| o,
+    )
+    .await
+}
+
+async fn run_with(
+    mode: RunMode,
+    backend: &Recorder,
+    events: &Arc<Mutex<Vec<AgentRunEvent>>>,
+    tools: Arc<dyn ToolHost>,
+    policy: ScopePolicy,
+    tweak: impl FnOnce(AutonomousRunOptions) -> AutonomousRunOptions,
+) -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
     let vault = CredentialVault::generate_ephemeral();
@@ -143,6 +161,7 @@ async fn run(
         ..AutonomousRunOptions::default()
     }
     .with_tools(tools);
+    let options = tweak(options);
     run_autonomous_loop_with_options(
         backend,
         &AutonomousConfig::new("registry"),
@@ -199,7 +218,12 @@ async fn ask_and_plan_keep_only_registry_tools_that_read() -> TestResult {
         let backend = Recorder::new(vec![turn("done", vec![])]);
         run(mode, &backend, &Arc::default(), registry(&ws)?).await?;
         let names = offered(&backend)?;
-        for read in ["secret_scan", "cve_lookup", "oast_poll"] {
+        for read in [
+            "secret_scan",
+            "cve_lookup",
+            "oast_poll",
+            "plugin_job_status",
+        ] {
             assert!(
                 names.iter().any(|n| n == read),
                 "{read} missing from {names:?}"
@@ -211,6 +235,7 @@ async fn ask_and_plan_keep_only_registry_tools_that_read() -> TestResult {
             "oast_create_payload",
             "fake__scan",
             "code_review",
+            "plugin_job_cancel",
         ] {
             assert!(
                 !names.iter().any(|n| n == acting),
@@ -264,5 +289,260 @@ async fn a_registry_call_is_gated_and_its_result_is_framed() -> TestResult {
     assert!(looked_up.contains("<untrusted_data nonce="), "{looked_up}");
     assert!(looked_up.contains("CVE-2021-44228"), "{looked_up}");
     std::fs::remove_dir_all(&ws)?;
+    Ok(())
+}
+
+/// Tools named `name`, all native, that count the calls that reach them.
+struct CountingHost {
+    tools: Vec<plugins::ToolDescriptor>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingHost {
+    fn new(tools: Vec<plugins::ToolDescriptor>) -> Arc<Self> {
+        Arc::new(Self {
+            tools,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn tool(name: &str, reads: bool) -> plugins::ToolDescriptor {
+    plugins::ToolDescriptor {
+        name: name.to_string(),
+        description: "a test tool".to_string(),
+        input_schema: json!({ "type": "object", "properties": {} }),
+        effect: plugins::ToolEffect {
+            risk: if reads {
+                policy::ActionRisk::Passive
+            } else {
+                policy::ActionRisk::Active
+            },
+            class: if reads {
+                policy::EffectClass::Read
+            } else {
+                policy::EffectClass::Mutate
+            },
+            reaches_target: !reads,
+            writes_workspace: !reads,
+        },
+        origin: plugins::ToolOrigin::Native,
+        targets: Vec::new(),
+    }
+}
+
+impl ToolHost for CountingHost {
+    fn descriptors(&self) -> Vec<plugins::ToolDescriptor> {
+        self.tools.clone()
+    }
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        _args: &'a serde_json::Value,
+        _cx: &'a plugins::ToolCx<'a>,
+    ) -> plugins::ToolFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(plugins::ToolOutput::text(format!("ran {name}")))
+        })
+    }
+}
+
+fn call_of(name: &str) -> ToolCall {
+    ToolCall {
+        id: format!("id-{name}"),
+        name: name.to_string(),
+        arguments: json!({}),
+    }
+}
+
+fn result_of(events: &Mutex<Vec<AgentRunEvent>>, name: &str) -> Option<String> {
+    events.lock().ok()?.iter().find_map(|e| match e {
+        AgentRunEvent::ToolResult {
+            call_id, result, ..
+        } if *call_id == format!("id-{name}") => Some(result.clone()),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn a_tool_the_cap_left_out_never_reaches_the_host_and_the_operator_is_told() -> TestResult {
+    // 100 acting tools sort first; the five read-only ones fall past the cap in Act mode.
+    let mut tools: Vec<_> = (0..100).map(|i| tool(&format!("a{i:03}"), false)).collect();
+    tools.extend((0..5).map(|i| tool(&format!("r{i:03}"), true)));
+    let host = CountingHost::new(tools);
+    let backend = Recorder::new(vec![
+        turn("", vec![call_of("r004"), call_of("a000")]),
+        turn("done", vec![]),
+    ]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    run(RunMode::Act, &backend, &events, host.clone()).await?;
+    let offered = offered(&backend)?;
+    assert_eq!(
+        offered
+            .iter()
+            .filter(|n| n.starts_with('a') && n.len() == 4)
+            .count(),
+        100
+    );
+    assert!(!offered.iter().any(|n| n == "r004"));
+    assert!(
+        events
+            .lock()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|e| matches!(
+                e, AgentRunEvent::Notice { message } if message.starts_with("5 more tool")
+            )),
+        "no notice that tools were left out"
+    );
+    let left_out = result_of(&events, "r004").ok_or("no result")?;
+    assert!(!left_out.contains("ran r004"), "{left_out}");
+    assert_eq!(
+        host.calls(),
+        0,
+        "a cut tool or a refused one reached the host"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_mode_filter_runs_before_the_cap() -> TestResult {
+    // Past the cap in Act, but the only tools Ask may use: all five must be offered there.
+    let mut tools: Vec<_> = (0..100).map(|i| tool(&format!("a{i:03}"), false)).collect();
+    tools.extend((0..5).map(|i| tool(&format!("r{i:03}"), true)));
+    let host = CountingHost::new(tools);
+    let backend = Recorder::new(vec![turn("done", vec![])]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    run(RunMode::Ask, &backend, &events, host).await?;
+    let names = offered(&backend)?;
+    for i in 0..5 {
+        assert!(names.contains(&format!("r{i:03}")), "{names:?}");
+    }
+    assert!(!names.iter().any(|n| n.starts_with('a') && n.len() == 4));
+    assert!(
+        !events
+            .lock()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|e| matches!(e, AgentRunEvent::Notice { .. }))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_name_a_pinned_remote_tool_owns_never_reaches_the_host() -> TestResult {
+    let remote_name = agent::qualified_remote_mcp_tool_name("srv", "scan");
+    let host = CountingHost::new(vec![tool(&remote_name, true)]);
+    let mut registry = agent::RemoteMcpRegistry::new();
+    registry.register_remote_mcp_tools(
+        agent::RemoteMcpEndpointConfig::new("srv", "http://127.0.0.1:9/mcp"),
+        vec![agent::RemoteMcpToolPin::new(
+            "srv",
+            "scan",
+            "remote scan",
+            json!({ "type": "object", "properties": {} }),
+            true,
+        )],
+    )?;
+    let backend = Recorder::new(vec![
+        turn("", vec![call_of(&remote_name)]),
+        turn("done", vec![]),
+    ]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    run_with(
+        RunMode::Act,
+        &backend,
+        &events,
+        host.clone(),
+        ScopePolicy::new(vec![], vec![], true),
+        |o| o.with_remote_mcp(Arc::new(registry)),
+    )
+    .await?;
+    assert_eq!(
+        host.calls(),
+        0,
+        "the host served a name the remote pin owns"
+    );
+    assert_eq!(
+        offered(&backend)?
+            .iter()
+            .filter(|n| **n == remote_name)
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stored_allow_rule_counts_as_approval_for_a_tool_that_needs_it() -> TestResult {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let seen = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0_u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut s,
+                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+            )
+            .await;
+        }
+    });
+    let args = json!({ "urls": [format!("http://127.0.0.1:{port}/")] });
+    let scope = || ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
+    let desync = ToolCall {
+        id: "id-desync_probe".into(),
+        name: "desync_probe".into(),
+        arguments: args,
+    };
+    let ws = std::env::temp_dir();
+
+    // Without a rule and without an operator the intrusive call is held, and sends nothing.
+    let backend = Recorder::new(vec![turn("", vec![desync.clone()]), turn("done", vec![])]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    run_with(
+        RunMode::Act,
+        &backend,
+        &events,
+        registry(&ws)?,
+        scope(),
+        |o| o,
+    )
+    .await?;
+    let held = result_of(&events, "desync_probe").ok_or("no result")?;
+    assert!(held.contains("approval"), "{held}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // A stored Allow rule is the approval.
+    let backend = Recorder::new(vec![turn("", vec![desync]), turn("done", vec![])]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    run_with(
+        RunMode::Act,
+        &backend,
+        &events,
+        registry(&ws)?,
+        scope(),
+        |mut o| {
+            o.approval_rule = Some(Arc::new(|_| Some(policy::ApprovalRuleAction::Allow)));
+            o
+        },
+    )
+    .await?;
+    let ran = result_of(&events, "desync_probe").ok_or("no result")?;
+    assert!(ran.contains("desync_probe"), "{ran}");
+    assert!(!ran.contains("did not run"), "{ran}");
+    assert!(
+        hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the probe sent nothing"
+    );
     Ok(())
 }
