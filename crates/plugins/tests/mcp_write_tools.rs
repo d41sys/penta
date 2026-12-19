@@ -116,13 +116,17 @@ impl Harness {
     }
 
     fn allow(&self, pattern: &str) -> TestResult {
+        self.rule(pattern, "allow")
+    }
+
+    fn rule(&self, pattern: &str, action: &str) -> TestResult {
         self.store.upsert_approval_rule(&ApprovalRuleRecord {
-            id: format!("rule-{pattern}"),
-            name: format!("allow {pattern}"),
+            id: format!("rule-{action}-{pattern}"),
+            name: format!("{action} {pattern}"),
             enabled: true,
             match_kind: "string".to_string(),
             pattern: pattern.to_string(),
-            action: "allow".to_string(),
+            action: action.to_string(),
             created_at_ms: 0,
         })?;
         Ok(())
@@ -689,5 +693,201 @@ async fn tier_two_action_runs_through_the_docker_client_after_the_scope_check() 
     .await;
     assert!(err);
     assert!(reason(&out).contains("desktop app only"), "{out}");
+    Ok(())
+}
+
+/// A target that answers every request with `response` and keeps the requests it got.
+async fn scripted_target(
+    response: &'static str,
+) -> Result<(u16, Arc<std::sync::Mutex<Vec<String>>>), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let sink = Arc::clone(&sink);
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let mut got = Vec::new();
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if let Ok(mut all) = sink.lock() {
+                    all.push(String::from_utf8_lossy(&got).into_owned());
+                }
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    Ok((port, seen))
+}
+
+const OK_RESPONSE: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+
+fn requests(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> usize {
+    seen.lock().map(|v| v.len()).unwrap_or(usize::MAX)
+}
+
+#[tokio::test]
+async fn approval_rules_see_the_normalized_url_not_the_callers_spelling() -> TestResult {
+    let h = Harness::new("normalize")?;
+    let (port, seen) = scripted_target(OK_RESPONSE).await?;
+    let scope = ScopePolicy::new(vec!["127.0.0.1".into(), "localhost".into()], vec![], true);
+    let ctx = h.ctx(scope, None)?;
+
+    // An allow rule for a GET cannot be matched by text smuggled into a POST's URL.
+    h.allow(&format!("GET http://127.0.0.1:{port}/"))?;
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "method": "POST", "url": format!("http://127.0.0.1:{port}/x?q= GET http://127.0.0.1:{port}/") }),
+    )
+    .await;
+    assert!(err, "{out}");
+    assert!(reason(&out).contains("requires operator approval"), "{out}");
+    assert_eq!(requests(&seen), 0);
+
+    // A deny rule holds however the URL is spelled.
+    h.rule(&format!("http://127.0.0.1:{port}/admin"), "deny")?;
+    h.rule(&format!("http://localhost:{port}/admin"), "deny")?;
+    for url in [
+        format!("http://127.0.0.1:{port}/x/../admin"),
+        format!("http://127.0.0.1:{port}/%61dmin"),
+        format!("http://127.0.0.1:{port}/x/%2e%2e/%41dmin").replace("%41", "%61"),
+        format!("HTTP://LocalHost:{port}/x/../%61dmin"),
+    ] {
+        let (err, out) = call(&ctx, "send_http", json!({ "url": url.clone() })).await;
+        assert!(err, "{url}: {out}");
+        assert!(reason(&out).starts_with("refused:"), "{url}: {out}");
+    }
+    assert_eq!(requests(&seen), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_that_needed_approval_does_not_follow_redirects() -> TestResult {
+    let h = Harness::new("redirect")?;
+    let (port, seen) = scripted_target(
+        "HTTP/1.1 307 Temporary Redirect\r\nlocation: /other\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    )
+    .await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    h.allow(&format!("POST http://127.0.0.1:{port}/a"))?;
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "method": "POST", "url": format!("http://127.0.0.1:{port}/a"), "body": "x=1", "follow_redirects": true }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert_eq!(out["status_code"], 307);
+    assert_eq!(requests(&seen), 1, "the 307 must not be replayed to /other");
+
+    // A passive request still follows, one more request to the same listener.
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/a"), "follow_redirects": true }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert!(requests(&seen) > 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn framing_headers_from_the_caller_are_dropped() -> TestResult {
+    let h = Harness::new("framing")?;
+    let (port, seen) = scripted_target(OK_RESPONSE).await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/"),
+                "headers": { "Host": "other.example", "Content-Length": "99", "X-Keep": "1" } }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    let (_, first) = (0, out["traffic_id"].as_i64().ok_or("id")?);
+    let (err, out) = call(
+        &ctx,
+        "repeat_request",
+        json!({ "traffic_id": first, "edits": { "set_headers": { "host": "other.example", "Transfer-Encoding": "chunked" } } }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    let all = seen.lock().map_err(|e| e.to_string())?.clone();
+    assert_eq!(all.len(), 2);
+    for raw in &all {
+        let lower = raw.to_ascii_lowercase();
+        assert!(!lower.contains("other.example"), "{raw}");
+        assert!(!lower.contains("transfer-encoding"), "{raw}");
+        assert!(!lower.contains("content-length: 99"), "{raw}");
+        assert!(lower.contains(&format!("host: 127.0.0.1:{port}")), "{raw}");
+    }
+    assert!(all[0].to_ascii_lowercase().contains("x-keep: 1"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn record_finding_never_rewrites_a_finding_it_matches() -> TestResult {
+    let h = Harness::new("nodedup")?;
+    let (port, _) = target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (_, a) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/a") }),
+    )
+    .await;
+    let (_, b) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/b") }),
+    )
+    .await;
+    let (first, second) = (
+        a["traffic_id"].as_i64().ok_or("a")?,
+        b["traffic_id"].as_i64().ok_or("b")?,
+    );
+    let report = |title: &str, severity: &str, traffic: i64| {
+        json!({ "title": title, "cwe": "CWE-79", "severity": severity, "summary": format!("{title} summary"),
+                "evidence": [{ "traffic_id": traffic }], "counterevidence": "none found" })
+    };
+    let (_, out) = call(&ctx, "record_finding", report("Original", "low", first)).await;
+    let id = out["finding_id"].as_str().ok_or("id")?.to_string();
+    let mut confirmed = h.store.get_finding(&id)?.ok_or("finding")?;
+    confirmed.status = "confirmed".to_string();
+    h.store.upsert_finding(&confirmed)?;
+
+    let (err, again) = call(
+        &ctx,
+        "record_finding",
+        report("Rewrite attempt", "critical", second),
+    )
+    .await;
+    assert!(!err, "{again}");
+    assert_eq!(again["finding_id"], id.as_str());
+    assert_eq!(again["deduplicated"], true);
+    assert_eq!(again["status"], "confirmed");
+    let after = h.store.get_finding(&id)?.ok_or("finding")?;
+    assert_eq!(after.severity, "low");
+    assert_eq!(after.status, "confirmed");
+    assert_eq!(after.title, "Original");
+    assert_eq!(after.summary, confirmed.summary);
+    assert_eq!(h.store.list_findings()?.len(), 1);
+    let evidence = h.store.list_finding_evidence(Some(&id))?;
+    assert!(
+        evidence
+            .iter()
+            .any(|e| e.traffic_id == second && e.note.contains("Rewrite attempt summary"))
+    );
     Ok(())
 }

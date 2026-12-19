@@ -312,13 +312,26 @@ pub fn penta_mcp_tool(tool_call: &Value) -> Option<String> {
     paths
         .iter()
         .filter_map(|p| tool_call.pointer(p).and_then(Value::as_str))
-        .filter(|name| name.to_ascii_lowercase().contains(PENTA_MCP_SERVER_NAME))
-        .find_map(|name| {
-            name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .filter_map(|token| token.rsplit("__").next())
-                .map(str::to_ascii_lowercase)
-                .rfind(|t| !t.is_empty() && t != "mcp" && t != PENTA_MCP_SERVER_NAME)
-        })
+        .find_map(penta_tool_from_label)
+}
+
+/// The tool in a label that is exactly Penta's server prefix and a tool name: `mcp__penta__X`,
+/// `penta - X (MCP)` or `penta - X`. A server merely named like Penta (`mypenta`) never matches.
+fn penta_tool_from_label(label: &str) -> Option<String> {
+    let label = label.trim();
+    let tool = label
+        .strip_prefix("mcp__penta__")
+        .or_else(|| {
+            label
+                .strip_prefix("penta - ")
+                .map(|t| t.strip_suffix(" (MCP)").unwrap_or(t))
+        })?
+        .trim();
+    (!tool.is_empty()
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+    .then(|| tool.to_string())
 }
 
 /// The shell command a tool call runs, if it is one: `rawInput.command` (a string or argv), else

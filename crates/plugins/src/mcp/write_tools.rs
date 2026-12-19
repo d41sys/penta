@@ -20,7 +20,7 @@ use base64::Engine as _;
 use domain::code_review::MAX_REPO_LIST_FILES;
 use domain::{
     BlobStore, ConfinedRepo, FindingEvidenceRecord, FindingRecord, HeaderList, TrafficRecord,
-    TrafficScheme, WorkspaceStore, validate_confined_relative_path,
+    TrafficScheme, WorkspaceStore, compute_finding_fingerprint, validate_confined_relative_path,
 };
 use policy::{
     ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, PolicyDecision, ScopePolicy,
@@ -162,8 +162,8 @@ static WRITE_TOOLS: &[WriteTool] = &[
         name: "send_http",
         description: "Send one HTTP request to an in-scope target and record it in History. \
                       Methods other than GET, HEAD and OPTIONS need an approval rule; a refused \
-                      call returns the reason. Redirects are not followed unless asked, and only \
-                      while they stay in scope.",
+                      call returns the reason. Redirects are not followed unless asked; only GET, HEAD and OPTIONS \
+                      follow them, and only while they stay in scope.",
         schema: send_http_schema,
         mutating: true,
         needs_verifier: false,
@@ -496,7 +496,52 @@ fn headers_arg(args: &Value, key: &str) -> Result<Vec<(String, String)>, String>
             }
             Ok((k.clone(), value.to_string()))
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .map(|all| {
+            all.into_iter()
+                .filter(|(name, _)| !is_framing_header(name))
+                .collect()
+        })
+}
+
+/// Headers the replay engine computes itself. A caller cannot set them: a changed `Host` would
+/// reach another virtual host behind an in-scope address.
+fn is_framing_header(name: &str) -> bool {
+    ["host", "content-length", "transfer-encoding", "connection"]
+        .iter()
+        .any(|framing| name.eq_ignore_ascii_case(framing))
+}
+
+/// The URL as scope and approval rules both see it: parsed, with the host lower-cased, dot
+/// segments resolved, default port dropped and percent-escapes of unreserved characters
+/// decoded. The request is sent to this form too, so what was checked is what goes out.
+fn canonical_url(raw: &str) -> Result<String, String> {
+    let mut parsed = url::Url::parse(raw.trim())
+        .map_err(|e| format!("'{}' is not a valid URL: {e}", raw.trim()))?;
+    let path = parsed.path().as_bytes();
+    let mut decoded = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < path.len() {
+        let unreserved =
+            |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if path[i] == b'%'
+            && let Some(hex) = path.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(&String::from_utf8_lossy(hex), 16)
+        {
+            if unreserved(byte) {
+                decoded.push(char::from(byte));
+            } else {
+                decoded.push('%');
+                decoded.push_str(&String::from_utf8_lossy(hex).to_ascii_uppercase());
+            }
+            i += 3;
+        } else {
+            decoded.push(char::from(path[i]));
+            i += 1;
+        }
+    }
+    parsed.set_path(&decoded);
+    Ok(parsed.to_string())
 }
 
 fn method_arg(args: &Value) -> Result<String, String> {
@@ -568,7 +613,7 @@ fn send_http_schema() -> Value {
 fn parse_send_http(args: &Value) -> Result<ReplayRequest, String> {
     Ok(ReplayRequest {
         method: method_arg(args)?,
-        url: str_arg(args, "url")?.trim().to_string(),
+        url: canonical_url(str_arg(args, "url")?)?,
         headers: headers_arg(args, "headers")?.into_iter().collect(),
         body: body_arg(args)?,
     })
@@ -606,6 +651,9 @@ async fn send_recorded(
     req: &ReplayRequest,
     follow: bool,
 ) -> Result<(ReplayResponse, Vec<i64>), String> {
+    // Only a passive request follows redirects. A 307 or 308 resends the method and body to a
+    // URL nobody authorized, so a request that needed approval stops at its 3xx.
+    let follow = follow && ActionRisk::from_http_method(&req.method) == ActionRisk::Passive;
     let options = ReplayOptions {
         blobs: ctx.blobs,
         actor_label: AUDIT_ACTOR,
@@ -770,8 +818,7 @@ fn build_repeat(
         Some(Value::Null) | None => record.method.to_ascii_uppercase(),
         Some(_) => method_arg(edits)?,
     };
-    let url =
-        opt_str_arg(edits, "url")?.map_or_else(|| record_url(&record), |u| u.trim().to_string());
+    let url = canonical_url(opt_str_arg(edits, "url")?.unwrap_or(&record_url(&record)))?;
     Ok((
         ReplayRequest {
             method,
@@ -1367,10 +1414,22 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
         poc_script: None,
         created_at_ms: now_ms(),
     };
-    let (finding_id, deduplicated) = ctx
+    // A finding this report matches is never rewritten, whatever its status: the caller's text
+    // and severity must not replace a triaged or verified finding's. The new evidence is
+    // attached to it instead.
+    let asset_key = record.asset_id.clone().unwrap_or_default();
+    let fingerprint = compute_finding_fingerprint(&record.vuln_class, &asset_key, &asset_key);
+    let existing = ctx
         .store
-        .upsert_finding_dedup(&record)
+        .find_finding_by_fingerprint(&fingerprint)
         .map_err(|e| e.to_string())?;
+    let (finding_id, deduplicated) = match existing {
+        Some(id) => (id, true),
+        None => ctx
+            .store
+            .upsert_finding_dedup(&record)
+            .map_err(|e| e.to_string())?,
+    };
     let bound: Vec<i64> = ctx
         .store
         .list_finding_evidence(Some(&finding_id))
@@ -1385,7 +1444,10 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                 finding_id: finding_id.clone(),
                 traffic_id: *traffic_id,
                 poe_level: "claimed".to_string(),
-                note: scrub_sensitive_text(&format!("counterevidence: {counter}")),
+                note: scrub_sensitive_text(&format!(
+                    "reported by an agent: {} | counterevidence: {counter}",
+                    truncate_chars(summary, 400)
+                )),
                 created_at_ms: now_ms(),
             })
             .map_err(|e| e.to_string())?;
@@ -1437,7 +1499,7 @@ fn parse_poc(args: &Value) -> Result<PocRequest, String> {
     Ok(PocRequest {
         finding_id: str_arg(args, "finding_id")?.to_string(),
         method: method_arg(args)?,
-        url: str_arg(args, "url")?.trim().to_string(),
+        url: canonical_url(str_arg(args, "url")?)?,
         headers: headers_arg(args, "headers")?,
         body: opt_str_arg(args, "body")?.map(str::to_string),
         expected_status: expected,
