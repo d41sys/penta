@@ -238,7 +238,8 @@ pub(super) async fn run_action(
     );
     let dirs = RunDirs::prepare(&env.workspace, manifest, &run_name).map_err(runner_error)?;
     let secrets = BTreeMap::new();
-    let plugin_env = resolve_plugin_env(manifest, &secrets).map_err(runner_error)?;
+    let plugin_env =
+        resolve_plugin_env(manifest, action, values, &secrets).map_err(runner_error)?;
     let limits = RunLimits {
         timeout_secs,
         max_output_bytes: MAX_OUTPUT_BYTES,
@@ -373,6 +374,7 @@ pub(super) async fn run_action(
                 max_output_bytes: limits.max_output_bytes,
                 env_allowlist: allowlist,
                 egress: route.as_ref().and_then(|r| r.confinement.clone()),
+                local_ports: Vec::new(),
             };
             let program = exe.display().to_string();
             let outcome = run_sandboxed_command_streaming(&program, &args, &profile, quiet, cancel)

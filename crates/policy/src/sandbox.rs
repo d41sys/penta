@@ -174,6 +174,11 @@ pub struct SandboxProfile {
     /// [`EgressConfinement`].
     #[serde(default)]
     pub egress: Option<EgressConfinement>,
+    /// With `proxy_only`, loopback ports besides the proxy's the process may bind and connect
+    /// to (a tool that runs its own local server). Seatbelt names them in its rules; on Linux
+    /// the empty network namespace already has a private loopback.
+    #[serde(default)]
+    pub local_ports: Vec<u16>,
 }
 
 /// What a proxy-only process needs beyond the profile: whose traffic it is, and on Linux the
@@ -264,6 +269,7 @@ impl SandboxProfile {
             deny_read: Vec::new(),
             allow_read: Vec::new(),
             egress: None,
+            local_ports: Vec::new(),
         }
     }
 
@@ -430,14 +436,22 @@ pub fn render_macos_seatbelt_profile_with_home(
 pub fn render_macos_seatbelt_proxy_only_profile(
     working_dir: &Path,
     proxy_port: Option<u16>,
+    local_ports: &[u16],
     home_dir: Option<&Path>,
 ) -> String {
-    let net_rule = match proxy_port {
+    let mut net_rule = match proxy_port {
         Some(port) => {
             format!("(deny network*)\n(allow network-outbound (remote ip \"localhost:{port}\"))\n")
         }
         None => "(deny network*)\n".to_string(),
     };
+    for port in local_ports {
+        net_rule.push_str(&format!(
+            "(allow network-bind (local ip \"localhost:{port}\"))\n\
+             (allow network-inbound (local ip \"localhost:{port}\"))\n\
+             (allow network-outbound (remote ip \"localhost:{port}\"))\n"
+        ));
+    }
     seatbelt_profile(working_dir, &net_rule, home_dir)
 }
 
@@ -1420,6 +1434,7 @@ fn build_sandboxed_command(
                 render_macos_seatbelt_proxy_only_profile(
                     &canonical_wd,
                     profile.proxy_url.as_deref().and_then(loopback_proxy_port),
+                    &profile.local_ports,
                     home.as_deref(),
                 )
             } else {
@@ -1675,6 +1690,7 @@ mod tests {
                 deny_read: Vec::new(),
                 allow_read: Vec::new(),
                 egress: None,
+                local_ports: Vec::new(),
             }
         }
 
@@ -2476,11 +2492,21 @@ mod tests {
             assert_eq!(loopback_proxy_port("http://localhost:8788/"), Some(8788));
             assert_eq!(loopback_proxy_port("http://10.0.0.1:8788"), None);
             assert_eq!(loopback_proxy_port("http://127.0.0.1"), None);
-            let sb = render_macos_seatbelt_proxy_only_profile(Path::new("/w"), Some(8788), None);
+            let sb =
+                render_macos_seatbelt_proxy_only_profile(Path::new("/w"), Some(8788), &[], None);
             assert!(sb.contains("(allow network-outbound (remote ip \"localhost:8788\"))"));
             assert!(!sb.contains("(allow network-outbound)\n"));
-            let none = render_macos_seatbelt_proxy_only_profile(Path::new("/w"), None, None);
+            let none = render_macos_seatbelt_proxy_only_profile(Path::new("/w"), None, &[], None);
             assert!(!none.contains("allow network"));
+            let local = render_macos_seatbelt_proxy_only_profile(
+                Path::new("/w"),
+                Some(8788),
+                &[8000],
+                None,
+            );
+            assert!(local.contains("(allow network-bind (local ip \"localhost:8000\"))"));
+            assert!(local.contains("(allow network-outbound (remote ip \"localhost:8000\"))"));
+            assert!(!local.contains("localhost:*"));
         }
 
         /// Live on macOS: under Seatbelt with `proxy_only`, the proxy port is reachable and
@@ -2519,6 +2545,62 @@ mod tests {
             }
             assert_eq!(codes[0], 0, "the proxy port must be reachable");
             assert_ne!(codes[1], 0, "another port must be blocked");
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        }
+
+        /// Live on macOS: a declared local port can be bound and reached under proxy-only
+        /// Seatbelt, while an undeclared loopback port stays blocked.
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn seatbelt_proxy_only_allows_a_declared_local_server_port()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if detect_sandbox_backend(true) != SandboxBackend::MacOsSeatbelt {
+                return Ok(());
+            }
+            let proxy = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let blocked = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let free = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+                l.local_addr()?.port()
+            };
+            let dir = temp_dir("local-port")?;
+            let mut prof = profile(&dir, 30, 4096);
+            prof.use_os_sandbox = true;
+            prof.allow_network = true;
+            prof.proxy_only = true;
+            prof.proxy_url = Some(format!("http://127.0.0.1:{}", proxy.local_addr()?.port()));
+            prof.local_ports = vec![free];
+            let script = format!(
+                "python3 -c \"import socket; s=socket.socket(); s.bind(('127.0.0.1',{free})); s.listen(1); socket.create_connection(('127.0.0.1',{free}),3); print('local-ok')\""
+            );
+            let (lines, cb) = sink();
+            let (_tx, rx) = watch::channel(false);
+            let out =
+                run_sandboxed_command_streaming("/bin/sh", &sh(&script), &prof, cb, rx).await?;
+            assert!(
+                matches!(out, StreamedOutcome::Exited(ref o) if o.exit_code == 0),
+                "{out:?}"
+            );
+            assert!(
+                lines
+                    .lock()
+                    .map(|l| l.iter().any(|(_, x)| x.contains("local-ok")))
+                    .unwrap_or(false)
+            );
+            let (_, cb) = sink();
+            let (_tx, rx) = watch::channel(false);
+            let args = vec![
+                "-z".to_string(),
+                "-w".to_string(),
+                "3".to_string(),
+                "127.0.0.1".to_string(),
+                blocked.local_addr()?.port().to_string(),
+            ];
+            match run_sandboxed_command_streaming("/usr/bin/nc", &args, &prof, cb, rx).await? {
+                StreamedOutcome::Exited(o) => assert_ne!(o.exit_code, 0),
+                StreamedOutcome::Cancelled { .. } => panic!("cancelled"),
+            }
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
         }

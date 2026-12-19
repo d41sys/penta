@@ -79,7 +79,7 @@ PULLABLE_IMAGE_PREFIXES = (
     "ghcr.io/foundry-rs/",
     "ghcr.io/kyverno/",
     "ghcr.io/promptfoo/",
-    "mcr.microsoft.com/playwright",
+    "mcr.microsoft.com/playwright@",  # the repository itself, not a namespace
 )
 UNPULLABLE_IMAGE_PREFIXES = ("ghcr.io/penta-plugins/",)
 

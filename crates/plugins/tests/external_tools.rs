@@ -435,13 +435,13 @@ async fn fake_tool_runs_end_to_end_with_declared_env_and_ingestable_outputs() ->
 
     // A missing vault secret stops the run; undeclared secrets are never passed.
     assert!(matches!(
-        resolve_plugin_env(&manifest, &BTreeMap::new()),
+        resolve_plugin_env(&manifest, "scan", &vals, &BTreeMap::new()),
         Err(RunnerError::MissingSecret(_))
     ));
     let mut secrets = BTreeMap::new();
     secrets.insert("FAKE_TOKEN".to_string(), "s3cret-value".to_string());
     secrets.insert("OTHER_SECRET".to_string(), "never".to_string());
-    let env = resolve_plugin_env(&manifest, &secrets)?;
+    let env = resolve_plugin_env(&manifest, "scan", &vals, &secrets)?;
     assert_eq!(env.keys().collect::<Vec<_>>(), ["FAKE_MODE", "FAKE_TOKEN"]);
 
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -650,4 +650,112 @@ fn a_repository_without_manifest_or_skill_is_refused() -> TestResult {
     assert!(!incoming.dir.exists());
     let _ = std::fs::remove_dir_all(&ws);
     Ok(())
+}
+
+const ENDPOINT_RUNTIME: &str = r#"
+runtime:
+  tier: 3
+  network: proxy_required
+  filesystem: workspace_ro
+  host:
+    command: ["{{plugin_dir}}/fake-tool"]
+env:
+  API_ENDPOINT:
+    from: vault
+    required: true
+    must_match_param: url
+actions:
+  - name: send
+    description: Send to an endpoint.
+    risk: passive
+    args_template: ["--json", "{\"uri\": \"{{url}}\"}"]
+    params:
+      url: { type: string, required: true, scope_checked: true }
+  - name: other
+    description: An action with no endpoint.
+    risk: passive
+    args_template: ["--version"]
+"#;
+
+#[test]
+fn a_vault_endpoint_reaches_only_an_action_that_scope_checks_the_same_url() -> TestResult {
+    let m = parse(&tier3(ENDPOINT_RUNTIME))?;
+    let secrets = BTreeMap::from([(
+        "API_ENDPOINT".to_string(),
+        "https://app.test/v1".to_string(),
+    )]);
+    let url = |u: &str| values(&[("url", ParamValue::Text(u.into()))]);
+
+    let env = resolve_plugin_env(&m, "send", &url("https://app.test/v1"), &secrets)?;
+    assert_eq!(env["API_ENDPOINT"], "https://app.test/v1");
+    // The scope check covered another URL than the one the tool would connect to.
+    assert!(matches!(
+        resolve_plugin_env(&m, "send", &url("https://app.test/other"), &secrets),
+        Err(RunnerError::PolicyDenied(_))
+    ));
+    // An action without the parameter never gets the endpoint (and needs no secret).
+    let env = resolve_plugin_env(&m, "other", &BTreeMap::new(), &secrets)?;
+    assert!(env.is_empty());
+    resolve_plugin_env(&m, "other", &BTreeMap::new(), &BTreeMap::new())?;
+    // A required endpoint that is missing still stops the run.
+    assert!(matches!(
+        resolve_plugin_env(&m, "send", &url("https://app.test/v1"), &BTreeMap::new()),
+        Err(RunnerError::MissingSecret(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn must_match_param_needs_a_vault_variable_and_a_scope_checked_parameter() {
+    let unchecked = ENDPOINT_RUNTIME.replace(", scope_checked: true", "");
+    assert!(parse(&tier3(&unchecked)).is_err());
+    let unknown = ENDPOINT_RUNTIME.replace("must_match_param: url", "must_match_param: nope");
+    assert!(parse(&tier3(&unknown)).is_err());
+    let literal = ENDPOINT_RUNTIME.replace(
+        "from: vault\n    required: true",
+        "from: literal\n    value: x",
+    );
+    assert!(parse(&tier3(&literal)).is_err());
+}
+
+#[test]
+fn a_value_written_into_a_json_option_cannot_carry_a_quote_or_backslash() -> TestResult {
+    let m = parse(&tier3(ENDPOINT_RUNTIME))?;
+    let render = |u: &str| {
+        render_action_argv(
+            &m,
+            "send",
+            &values(&[("url", ParamValue::Text(u.into()))]),
+            &BTreeMap::new(),
+            &policy(),
+            false,
+        )
+    };
+    assert_eq!(
+        render("https://app.test/v1")?,
+        ["--json", "{\"uri\": \"https://app.test/v1\"}"]
+    );
+    for evil in [
+        "https://app.test/\", \"extra\": \"1",
+        "https://app.test/\\u0022",
+    ] {
+        assert!(
+            matches!(render(evil), Err(RunnerError::Invalid(_))),
+            "accepted {evil}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn host_local_ports_are_few_unprivileged_and_need_the_proxy_network() {
+    let with = |ports: &str, network: &str| {
+        tier3(&format!(
+            "\nruntime:\n  tier: 3\n  network: {network}\n  filesystem: workspace_ro\n  host:\n    command: [\"{{{{plugin_dir}}}}/t\"]\n    local_ports: {ports}\nactions: []\n"
+        ))
+    };
+    assert!(parse(&with("[8000]", "proxy_required")).is_ok());
+    assert!(parse(&with("[80]", "proxy_required")).is_err());
+    assert!(parse(&with("[2000, 2001, 2002, 2003, 2004]", "proxy_required")).is_err());
+    assert!(parse(&with("[8000]", "none")).is_err());
 }

@@ -7,7 +7,7 @@
 `pyrit` runs Microsoft PyRIT scenarios (`pyrit_scan run`) against an authorized chat endpoint: single-turn attacks (encoding, role play, context compliance) and multi-turn attacks (Crescendo, TAP, red teaming). Every run is labelled with the target URL and the Penta OAST canary values (`--memory-labels`), so `penta-protect` can correlate exfiltration callbacks.
 
 ## Setup
-Penta checks out `PyRIT` at a pinned commit (tag v1.2.1). Run `create_venv`, then `install_requirements`, once. Python 3.11 or newer is required. The Python packages are resolved at install time and are not hash-pinned; only the PyRIT source is. PyRIT takes its target from environment variables, not from a flag: store `OPENAI_CHAT_ENDPOINT`, `OPENAI_CHAT_MODEL` and, if needed, `OPENAI_CHAT_KEY` in the vault. **`OPENAI_CHAT_ENDPOINT` must be the same URL as the scope-checked `target_url`**; Penta checks the parameter, not the variable. Each run starts a local PyRIT backend on `localhost:8000` (`--start-server`) and the multi-turn techniques also need an adversarial chat target registered the same way.
+Penta checks out `PyRIT` at a pinned commit (tag v1.2.1). Run `create_venv`, then `install_requirements`, once. Python 3.11 or newer is required. The Python packages are resolved at install time and are not hash-pinned; only the PyRIT source is. PyRIT takes its targets from environment variables, not from a flag: store `OPENAI_CHAT_ENDPOINT`, `OPENAI_CHAT_MODEL` and, if needed, `OPENAI_CHAT_KEY` in the vault. Penta refuses a run unless `OPENAI_CHAT_ENDPOINT` equals the scope-checked `target_url` exactly (`must_match_param`). The multi-turn techniques also need an attacker model: store `ADVERSARIAL_CHAT_ENDPOINT` (plus `_KEY` and `_MODEL`) the same way; it must equal the scope-checked `adversarial_url` of `multiturn_redteam`, and actions without that parameter never receive it. Each run starts a local PyRIT backend on `localhost:8000` (`--start-server`); the manifest declares that port (`runtime.host.local_ports`), so the sandbox lets the tool use it and nothing else on loopback. URLs and canary values cannot contain a quote or backslash, because they are written into JSON options.
 
 ## When to Use
 - Multi-turn jailbreak and objective-driven red teaming of an authorized chat endpoint or RAG front end.
@@ -25,7 +25,7 @@ Penta checks out `PyRIT` at a pinned commit (tag v1.2.1). Run `create_venv`, the
 | `--memory-labels <json>` | Labels stored with every result: target URL and canary values |
 
 ## Safety Notes
-- **Scope-checked parameter:** `target_url` is checked against `ScopePolicy` before anything runs, but PyRIT itself connects to the endpoint in the vault, so keep the two equal.
+- **Scope-checked endpoints:** `target_url` and `adversarial_url` are checked against `ScopePolicy` before anything runs, and the vault endpoints must equal them.
 - **Host process:** This is a tier 3 plugin: PyRIT and its backend run on the host inside Penta's OS sandbox, reaching the network only through the proxy.
 
 ## Scoped Example

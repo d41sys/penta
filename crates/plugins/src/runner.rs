@@ -626,8 +626,15 @@ fn render_action_args(
             continue;
         }
         let mut dropped = false;
+        // A JSON option (`'{"uri": "{{url}}"}'`) takes its values as string contents: a quote
+        // or backslash would end the string and let a value add keys of its own.
+        let json_template = tpl.starts_with('{') && !tpl.starts_with("{{");
+        let mut breaks_json = None;
         let arg = render_template_single_pass(tpl, |key| {
             if let Some(Normalized::Scalar(v)) = normalized.get(key) {
+                if json_template && v.contains(['"', '\\']) {
+                    breaks_json = Some(key.to_string());
+                }
                 return Some(v.clone());
             }
             if let Some(spec) = action.params.get(key) {
@@ -643,6 +650,11 @@ fn render_action_args(
             TemplateRenderError::UnresolvedPlaceholder(k) => RunnerError::MissingParam(k),
             other => RunnerError::Invalid(other.to_string()),
         })?;
+        if let Some(key) = breaks_json {
+            return Err(RunnerError::Invalid(format!(
+                "parameter '{key}' cannot contain a quote or backslash: it is written into a JSON option"
+            )));
+        }
         if !dropped {
             rendered.push(arg);
         }
@@ -1458,6 +1470,9 @@ pub struct HostPlan {
     /// ([`sandbox_read_rules`]).
     pub read_denied: Vec<PathBuf>,
     pub read_allowed: Vec<PathBuf>,
+    /// Loopback ports the process may bind and connect to besides the proxy (the manifest's
+    /// `runtime.host.local_ports`).
+    pub local_ports: Vec<u16>,
 }
 
 /// What an OS-sandboxed tool may not read besides the credential stores: `~/.penta` (Penta's
@@ -1676,6 +1691,12 @@ fn finish_host_plan(
         program_target: None,
         read_denied: Vec::new(),
         read_allowed: Vec::new(),
+        local_ports: manifest
+            .runtime
+            .host
+            .as_ref()
+            .map(|h| h.local_ports.clone())
+            .unwrap_or_default(),
     })
 }
 
@@ -1742,10 +1763,31 @@ pub fn check_proxy_enforceable(
 /// secret it does not declare is never passed; a required one that is missing stops the run.
 pub fn resolve_plugin_env(
     manifest: &PluginManifest,
+    action_name: &str,
+    values: &BTreeMap<String, ParamValue>,
     secrets: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, RunnerError> {
+    let action = manifest.actions.iter().find(|a| a.name == action_name);
     let mut env = BTreeMap::new();
     for (name, var) in &manifest.env {
+        // A variable that names an endpoint is only handed to an action that scope-checks
+        // that endpoint, and only when both say the same.
+        if let Some(param) = &var.must_match_param {
+            if !action.is_some_and(|a| a.params.contains_key(param)) {
+                continue;
+            }
+            let wanted = match values.get(param) {
+                Some(ParamValue::Text(t)) => Some(t.as_str()),
+                Some(ParamValue::List(items)) => items.first().map(String::as_str),
+                _ => None,
+            };
+            let have = secrets.get(name).map(String::as_str);
+            if have.is_some() && have != wanted {
+                return Err(RunnerError::PolicyDenied(format!(
+                    "{name} must equal the scope-checked parameter '{param}' of this run"
+                )));
+            }
+        }
         let value = match var.from {
             crate::manifest::EnvSource::Literal => var.value.clone(),
             crate::manifest::EnvSource::Vault => {
@@ -1827,6 +1869,7 @@ pub async fn run_host_plan(
         deny_read: plan.read_denied.clone(),
         allow_read: plan.read_allowed.clone(),
         egress,
+        local_ports: plan.local_ports.clone(),
     };
     if profile.proxy_only {
         let report = verify_confinement(&profile).await.map_err(|e| {
@@ -1926,6 +1969,7 @@ impl DockerClient {
             deny_read: Vec::new(),
             allow_read: Vec::new(),
             egress: None,
+            local_ports: Vec::new(),
         }
     }
 }
@@ -1997,6 +2041,7 @@ async fn user_docker_host(program: &str, client_dir: &Path) -> Option<String> {
         deny_read: Vec::new(),
         allow_read: Vec::new(),
         egress: None,
+        local_ports: Vec::new(),
     };
     let args = [
         "context".to_string(),
@@ -2168,6 +2213,7 @@ pub async fn probe_requirements(reqs: &[Requirement], cwd: &Path) -> Vec<Require
             deny_read: Vec::new(),
             allow_read: Vec::new(),
             egress: None,
+            local_ports: Vec::new(),
         };
         let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
         let check = match run_sandboxed_command(program, &args, &profile).await {

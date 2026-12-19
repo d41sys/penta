@@ -257,8 +257,8 @@
       "capabilities": ["llm-redteam", "multiturn-adversarial", "oast-canary"],
       "suggest_tech": ["openai", "azure-openai", "anthropic", "langchain", "rag"],
       "manifest_path": "examples/plugins/pyrit/plugin.yaml",
-      "manifest_sha256": "e9fd4b7d39c1f2b2a94211960930cb21f7cf2b9897d379177a50337ec64aae08",
-      "bundle_sha256": "dba4150ce12c3ac13c8787636b3411d4e6da504292ff7c5ad1ea786779c8f1fc",
+      "manifest_sha256": "b0d6f28a76041ff7e5c10f12bbc888b253dbe97b79371db4b57d5a05ed0d1c30",
+      "bundle_sha256": "b7bb1d4463769f8b8f2c9c9eb54e66fef05eb0a133ce19ee6e8d88eb87bb3431",
       "ephemeral_supported": false
     },
     {
@@ -347,8 +347,8 @@
       "capabilities": ["browser-intercept", "spa-crawl", "mobile-emulation"],
       "suggest_tech": ["react", "nextjs", "vue", "angular", "spa"],
       "manifest_path": "examples/plugins/playwright/plugin.yaml",
-      "manifest_sha256": "36202fe2309b23b3747ebfe48e98ff46e4f868663a6ac041a2dd9787f17eda09",
-      "bundle_sha256": "71878843e3413671bdcb4a3906e8577c1f39137f117b578737cc5f316290960b",
+      "manifest_sha256": "ddab9b24268acdb717b60ca04afaafe461b96622fa7d61886fbf4b7b9d0f38da",
+      "bundle_sha256": "ee3956e81732adbdb63a2e292c5ff4c20ee1d366624964f73e6780420dbeb27e",
       "ephemeral_supported": true
     },
     {

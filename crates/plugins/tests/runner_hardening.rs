@@ -347,6 +347,22 @@ fn tier2_container_runs_the_manifest_entrypoint_user_and_workdir_before_the_imag
 }
 
 #[test]
+fn tier2_container_rejects_empty_and_control_character_entrypoint_tokens()
+-> Result<(), Box<dyn std::error::Error>> {
+    for extra in [
+        "    entrypoint: [\"\"]",
+        "    entrypoint: [\"tool\", \"\"]",
+        "    entrypoint: [\"to\\0ol\"]",
+        "    entrypoint: [\"tool\", \"a\\nb\"]",
+        "    entrypoint: [\"/opt/../bin/tool\"]",
+    ] {
+        let manifest = container_manifest(extra)?;
+        assert!(manifest.validate().is_err(), "accepted: {extra}");
+    }
+    Ok(())
+}
+
+#[test]
 fn tier2_container_rejects_a_non_numeric_user_and_a_relative_or_escaping_workdir()
 -> Result<(), Box<dyn std::error::Error>> {
     for extra in [

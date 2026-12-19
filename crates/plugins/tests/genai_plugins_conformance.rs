@@ -106,6 +106,7 @@ fn sample_action_params(
         }
         "pyrit" => {
             params.insert("scenario".to_string(), "airt.rapid_response".to_string());
+            params.insert("adversarial_url".to_string(), target_url.to_string());
             params.insert("max_concurrency".to_string(), "2".to_string());
             ("multiturn_redteam", params)
         }

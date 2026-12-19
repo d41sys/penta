@@ -1323,7 +1323,8 @@ async fn run_plugin_action(
                 false,
             )
             .map_err(refuse)?;
-            let env = resolve_plugin_env(&manifest, &BTreeMap::new()).map_err(refuse)?;
+            let env =
+                resolve_plugin_env(&manifest, action, &values, &BTreeMap::new()).map_err(refuse)?;
             let proxy = (plan.network == "proxy_required")
                 .then(|| ctx.proxy_url.clone())
                 .flatten();

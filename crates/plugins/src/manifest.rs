@@ -210,6 +210,10 @@ pub struct HostRuntime {
     pub requires: Vec<String>,
     #[serde(default)]
     pub cwd: HostCwd,
+    /// Loopback ports (1024 and up, at most 4) the tool may bind and connect to besides the
+    /// proxy, for a tool that starts its own local server. Needs `network: proxy_required`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_ports: Vec<u16>,
 }
 
 /// A coding-agent skill folder copied into `<workspace>/skills/<id>/`.
@@ -253,6 +257,12 @@ pub struct EnvVar {
     pub required: bool,
     #[serde(default)]
     pub description: Option<String>,
+    /// Name of a `scope_checked` action parameter this variable's value must equal, for a
+    /// variable that holds an endpoint the tool connects to (a vault URL the tool reads from
+    /// its environment). A run whose value differs is refused, and an action without that
+    /// parameter does not receive the variable at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub must_match_param: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1187,6 +1197,15 @@ impl PluginManifest {
             if host.cwd == HostCwd::Source && self.source.is_none() {
                 return Err("runtime.host.cwd 'source' needs a source".to_string());
             }
+            if host.local_ports.len() > 4 || host.local_ports.iter().any(|p| *p < 1024) {
+                return Err(
+                    "runtime.host.local_ports lists at most 4 ports, each 1024 or higher"
+                        .to_string(),
+                );
+            }
+            if !host.local_ports.is_empty() && self.runtime.network != "proxy_required" {
+                return Err("runtime.host.local_ports needs network: proxy_required".to_string());
+            }
         }
         if let Some(skill) = &self.runtime.skill {
             // `.` is the root of the source: a repository whose SKILL.md is at the top.
@@ -1244,6 +1263,28 @@ impl PluginManifest {
                     ));
                 }
                 (EnvSource::Vault, None) => {}
+            }
+            if let Some(param) = &var.must_match_param {
+                if var.from != EnvSource::Vault {
+                    return Err(format!(
+                        "env '{name}': must_match_param only applies to a vault variable"
+                    ));
+                }
+                let mut declared = false;
+                for action in self.actions.iter().filter(|a| a.params.contains_key(param)) {
+                    declared = true;
+                    if !action.params[param].scope_checked {
+                        return Err(format!(
+                            "env '{name}': parameter '{param}' of action '{}' must be scope_checked",
+                            action.name
+                        ));
+                    }
+                }
+                if !declared {
+                    return Err(format!(
+                        "env '{name}': must_match_param '{param}' is no action's parameter"
+                    ));
+                }
             }
         }
         for action in &self.actions {
@@ -1470,6 +1511,17 @@ impl PluginManifest {
                     return Err(ManifestError::Invalid {
                         id: self.id.clone(),
                         reason: "runtime.container.user must be a numeric uid or uid:gid"
+                            .to_string(),
+                    });
+                }
+                if container.entrypoint.iter().any(|tok| {
+                    tok.is_empty()
+                        || tok.chars().any(char::is_control)
+                        || tok.split('/').any(|seg| seg == "..")
+                }) {
+                    return Err(ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: "runtime.container.entrypoint tokens must be non-empty, free of control characters and of '..' segments"
                             .to_string(),
                     });
                 }

@@ -1459,6 +1459,7 @@ pub async fn clone_git_source(
         deny_read: Vec::new(),
         allow_read: Vec::new(),
         egress: None,
+        local_ports: Vec::new(),
     };
     let mut head = String::new();
     for step in git_clone_steps(source) {

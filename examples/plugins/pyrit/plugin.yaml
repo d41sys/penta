@@ -38,12 +38,15 @@ runtime:
     command: ["{{source_dir}}/.venv/bin/pyrit_scan"]
     requires: ["python>=3.11"]
     cwd: source
+    # `--start-server` starts PyRIT's backend, which the client then talks to on this port.
+    local_ports: [8000]
 
 env:
   OPENAI_CHAT_ENDPOINT:
     from: vault
     required: true
-    description: Chat-completions endpoint of the authorized target; keep it equal to the scope-checked target_url.
+    must_match_param: target_url
+    description: Chat-completions endpoint of the target; a run is refused unless it equals the scope-checked target_url.
   OPENAI_CHAT_KEY:
     from: vault
     required: false
@@ -52,6 +55,19 @@ env:
     from: vault
     required: true
     description: Model name the endpoint serves.
+  ADVERSARIAL_CHAT_ENDPOINT:
+    from: vault
+    required: false
+    must_match_param: adversarial_url
+    description: Endpoint of the attacker model the multi-turn techniques talk to; a run is refused unless it equals the scope-checked adversarial_url. Not passed to actions without that parameter.
+  ADVERSARIAL_CHAT_KEY:
+    from: vault
+    required: false
+    description: API key of the attacker model endpoint.
+  ADVERSARIAL_CHAT_MODEL:
+    from: vault
+    required: false
+    description: Model name the attacker endpoint serves.
 
 actions:
   - name: create_venv
@@ -86,6 +102,10 @@ actions:
         type: string
         required: true
       target_url:
+        type: string
+        required: true
+        scope_checked: true
+      adversarial_url:
         type: string
         required: true
         scope_checked: true
