@@ -395,15 +395,34 @@ pub(crate) async fn replay_once(
     match policy.evaluate_url(wire_url, risk) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            policy::note_refused_for_current_job(
+                &policy::EgressTarget {
+                    method: &working_method,
+                    host: &host,
+                    port,
+                    path: Some(&stored_path_and_query),
+                },
+                &reason,
+            );
             return Err(ReplayError::PolicyDenied(reason));
         }
     }
 
     let resolver = PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
-    let pinned = resolver
-        .resolve_and_pin(policy, &host, port, risk)
-        .await
-        .map_err(|e| ReplayError::Dns(e.to_string()))?;
+    // A call of a background job is held to the job's DNS pins and logged in its egress log.
+    let pinned = policy::resolve_for_current_job(
+        &resolver,
+        policy,
+        &policy::EgressTarget {
+            method: &working_method,
+            host: &host,
+            port,
+            path: Some(&stored_path_and_query),
+        },
+        risk,
+    )
+    .await
+    .map_err(|e| ReplayError::Dns(e.to_string()))?;
     let target_addr = *pinned
         .first()
         .ok_or_else(|| ReplayError::Dns("no pinned IP address".to_string()))?;

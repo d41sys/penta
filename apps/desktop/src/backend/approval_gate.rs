@@ -6,8 +6,7 @@ use agent::redact_acp_payload;
 use domain::{ApprovalRuleRecord, CommandAuditRecord, WorkspaceStore};
 use policy::{
     ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, ApprovalRuleMatch, PolicyDecision,
-    evaluate_approval_rules, evaluate_shell_command, evaluate_tool_call_rules, parse_approval_rule,
-    score_command_risk,
+    evaluate_approval_rules, evaluate_shell_command, parse_approval_rule, score_command_risk,
 };
 use serde_json::Value;
 
@@ -141,17 +140,7 @@ pub fn tool_call_subject(tool_name: &str, input: &str) -> String {
     format!("{tool_name} {input}")
 }
 
-/// Decide a tool call by the saved rules; `None` when no rule matched.
-pub fn decide_tool_call(
-    store: &WorkspaceStore,
-    tool_name: &str,
-    input: &str,
-) -> Option<PolicyDecision> {
-    match load_rules(store) {
-        Ok(rules) => evaluate_tool_call_rules(tool_name, input, &rules).map(rule_decision),
-        Err(e) => Some(rules_unreadable(&e)),
-    }
-}
+pub use agent::decide_tool_call;
 
 /// [`decide_tool_call`], recorded in the command audit with credential fields redacted.
 pub fn gate_tool_call(

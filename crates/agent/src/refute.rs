@@ -497,9 +497,12 @@ pub fn refute_finding<'a>(
                     (None, StopReason::Cancelled) => {
                         unsure("The review was cancelled before a verdict.")
                     }
-                    (None, StopReason::BudgetStopped) => {
-                        unsure("The budget ran out before the reviewer gave a verdict.")
-                    }
+                    (
+                        None,
+                        StopReason::BudgetStopped
+                        | StopReason::BudgetPaused(_)
+                        | StopReason::BudgetExhausted(_),
+                    ) => unsure("The budget ran out before the reviewer gave a verdict."),
                     (None, _) => unsure("The reviewer ended without submitting a verdict."),
                 };
                 (
@@ -510,12 +513,6 @@ pub fn refute_finding<'a>(
                     summary.total_prompt_tokens,
                     summary.total_completion_tokens,
                 )
-            }
-            Err(AgentLoopError::TokenBudgetExceeded { used, limit }) => {
-                let (v, r, i) = unsure(format!(
-                    "The reviewer used its token budget ({used} / {limit}) without a verdict."
-                ));
-                (v, r, i, 0, used, 0)
             }
             Err(AgentLoopError::Llm(e)) => {
                 let (v, r, i) = unsure(format!("The reviewer model failed: {e}"));

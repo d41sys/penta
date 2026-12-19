@@ -807,6 +807,9 @@ async fn run_attempt(
                 }
                 AgentRunEvent::Tainted { .. } | AgentRunEvent::Compacted(_) => {}
                 AgentRunEvent::Notice { message } => t.line("Notice", &message, 400),
+                AgentRunEvent::ToolDeferred { .. }
+                | AgentRunEvent::ApprovalResolved { .. }
+                | AgentRunEvent::WaitingApproval { .. } => {}
             }
         })),
         engagement: Some(Arc::new(bench_engagement())),
@@ -873,7 +876,11 @@ async fn run_attempt(
                 (StopReason::Answered, _) => AttemptStop::Answered,
                 (StopReason::TurnLimit, _) => AttemptStop::TurnLimit,
                 (
-                    StopReason::CutOff | StopReason::BudgetStopped | StopReason::VerdictSubmitted,
+                    StopReason::CutOff
+                    | StopReason::BudgetStopped
+                    | StopReason::VerdictSubmitted
+                    | StopReason::BudgetPaused(_)
+                    | StopReason::BudgetExhausted(_),
                     _,
                 ) => AttemptStop::Error,
             };

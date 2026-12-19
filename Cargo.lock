@@ -1308,6 +1308,7 @@ dependencies = [
  "flate2",
  "host",
  "lab",
+ "os",
  "plugins",
  "policy",
  "protect",
@@ -1653,10 +1654,13 @@ dependencies = [
 name = "daemon"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "domain",
  "host",
  "os",
+ "policy",
  "protocol",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -2679,16 +2683,24 @@ dependencies = [
 name = "host"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "agent",
+ "blake3",
  "domain",
+ "hex",
  "os",
+ "plugins",
  "policy",
  "protocol",
+ "proxy",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "settings",
  "subtle",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "workflow",
 ]
 
 [[package]]

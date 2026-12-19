@@ -3,21 +3,26 @@
 
 pub mod acp;
 pub mod acp_client;
+pub mod approval;
 pub mod autonomous;
+pub mod budget;
 pub mod compaction;
 pub mod cti_refresh;
 pub mod evidence;
 pub mod fingerprint;
 pub mod guardrails;
+pub mod inbox;
 pub mod ingest;
 mod ingest_inventory;
 mod ingest_posture;
 mod ingest_sink;
 pub mod knowledge;
+pub mod ledger;
 pub mod lesson_gate;
 pub mod llm;
 pub mod mentor;
 pub mod pool;
+pub mod pricing;
 pub mod proof_gate;
 pub mod refute;
 pub mod routing;
@@ -43,6 +48,7 @@ pub use acp_client::{
     AcpPermissionRequest, AcpSessionInfo, evaluate_acp_tool_call, penta_mcp_server, penta_mcp_tool,
     supports_stdio_mcp, tool_call_command,
 };
+pub use approval::{ApprovalMode, ToolGateOutcome, decide_tool_call, evaluate_tool_gate};
 pub use autonomous::{
     AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
@@ -52,10 +58,14 @@ pub use autonomous::{
     RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
     RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
     ToolApproval, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
-    compute_remote_mcp_tool_pin_sha256, estimate_request_tokens, frame_untrusted_mcp_output,
-    preview_request, qualified_remote_mcp_tool_name, request_body, retest_poc_input_schema,
-    run_autonomous_loop, run_autonomous_loop_with_options, run_autonomous_loop_with_vault,
-    tool_reaches_target, verify_poc_input_schema,
+    compute_remote_mcp_tool_pin_sha256, effect_ask_reason, estimate_request_tokens,
+    frame_untrusted_mcp_output, preview_request, qualified_remote_mcp_tool_name, request_body,
+    retest_poc_input_schema, run_autonomous_loop, run_autonomous_loop_with_options,
+    run_autonomous_loop_with_vault, tool_effect, tool_reaches_target, verify_poc_input_schema,
+};
+pub use budget::{
+    BudgetKind, BudgetLimits, CallGate, Clock, JobBudget, ManualClock, OnLimit, Spent, SystemClock,
+    Verdict,
 };
 pub use compaction::CompactionReport;
 pub use cti_refresh::{
@@ -70,6 +80,10 @@ pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
 };
+pub use inbox::{
+    ApprovalFeed, ApprovalInbox, DEFAULT_APPROVAL_TTL, Decision, Requested, Resolved,
+    ResolvedOutcome, escape_invisible, summarize_call,
+};
 pub use ingest::{
     MAX_INGEST_BYTES, MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, ingest_scan_output,
 };
@@ -81,6 +95,7 @@ pub use knowledge::{
     cwe_number, exploit_search, knowledge_versions, lookup_knowledge, owasp_top10_for_cwe,
     owasp_top10_for_vuln_class, search_knowledge,
 };
+pub use ledger::{CallLedger, CallOutcome, Effect, ResumeState, Snapshot, StoreLedger, args_hash};
 pub use lesson_gate::{
     LESSON_PROMOTION_DOMAIN, LessonGateError, LessonStage, LessonVerificationReceipt,
     MAX_LESSON_BODY_BYTES, MAX_LESSON_ID_BYTES, MAX_LESSON_TAG_BYTES, MAX_LESSON_TAGS,
@@ -97,6 +112,7 @@ pub use pool::{
     AgentStreamChunk, BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry, MAX_SSE_CHUNKS,
     MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
 };
+pub use pricing::{Price, price_for};
 pub use proof_gate::{
     DraftError, FindingDraft, GateContext, GateError, GateOutcome, ParsedProof, ParsedSubmission,
     parse_retest, parse_submission, submit_finding,

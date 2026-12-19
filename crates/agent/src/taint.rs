@@ -5,13 +5,13 @@
 //! through the operator while the run is tainted.
 
 use policy::{ActionRisk, HitLevel, InjectionHit, InjectionRule};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::autonomous::{ToolCall, tool_reaches_target};
 
 /// One scan hit and the call that returned it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaintHit {
     pub call_id: String,
     pub tool: String,
@@ -38,6 +38,12 @@ pub struct TaintState {
 }
 
 impl TaintState {
+    /// A run that resumes keeps the hits it had.
+    #[must_use]
+    pub fn from_hits(hits: Vec<TaintHit>) -> Self {
+        Self { hits }
+    }
+
     pub fn record(&mut self, call: &ToolCall, hits: Vec<InjectionHit>, at_ms: i64) {
         self.hits.extend(hits.into_iter().map(|hit| TaintHit {
             call_id: call.id.clone(),

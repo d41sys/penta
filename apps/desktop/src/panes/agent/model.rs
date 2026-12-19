@@ -109,35 +109,7 @@ impl Effort {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalMode {
-    /// Ask before tools that can send traffic to the target.
-    #[default]
-    AskTargets,
-    AskAll,
-    Auto,
-}
-
-impl ApprovalMode {
-    pub const ALL: [ApprovalMode; 3] = [Self::AskTargets, Self::AskAll, Self::Auto];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AskTargets => "Ask targets",
-            Self::AskAll => "Ask all",
-            Self::Auto => "Auto",
-        }
-    }
-
-    pub const fn hint(self) -> &'static str {
-        match self {
-            Self::AskTargets => "Ask before a tool reaches the target",
-            Self::AskAll => "Ask before every tool",
-            Self::Auto => "Run tools without asking",
-        }
-    }
-}
+pub use agent::ApprovalMode;
 
 /// What a document attached to a chat came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +234,8 @@ pub enum FinishReason {
     CutOff,
     /// The token budget shared by the run's agents ran out.
     BudgetStopped,
+    /// A job limit (money, tokens or time) was reached.
+    BudgetUsed,
     Error,
 }
 
@@ -275,6 +249,7 @@ impl FinishReason {
             Self::Cancelled => "Cancelled",
             Self::CutOff => "Reply cut off at the output limit",
             Self::BudgetStopped => "Token budget used up",
+            Self::BudgetUsed => "Run limit reached",
             Self::Error => "Error",
         }
     }
@@ -291,6 +266,7 @@ impl From<StopReason> for FinishReason {
             StopReason::CutOff => Self::CutOff,
             StopReason::BudgetStopped => Self::BudgetStopped,
             StopReason::VerdictSubmitted => Self::Answered,
+            StopReason::BudgetPaused(_) | StopReason::BudgetExhausted(_) => Self::BudgetUsed,
         }
     }
 }

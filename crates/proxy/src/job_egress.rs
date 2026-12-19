@@ -89,7 +89,7 @@ impl ProxyState {
 
 /// Persists every decision to the workspace store and announces the blocked ones.
 #[derive(Debug)]
-pub(crate) struct StoreSink {
+pub struct StoreSink {
     pub store: WorkspaceStore,
     pub bus: EventBus,
 }

@@ -457,6 +457,15 @@ pub async fn send_limited(
     match policy.evaluate_url(&req.url, risk) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            policy::note_refused_for_current_job(
+                &policy::EgressTarget {
+                    method: &method_str,
+                    host,
+                    port,
+                    path: Some(parsed.path()),
+                },
+                &reason,
+            );
             return Err(VerifyError::PolicyDenied(reason));
         }
     }
@@ -471,10 +480,19 @@ pub async fn send_limited(
     } else {
         let resolver =
             PinnedResolver::from_system().map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
-        let pinned = resolver
-            .resolve_and_pin(policy, host, port, risk)
-            .await
-            .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+        let pinned = policy::resolve_for_current_job(
+            &resolver,
+            policy,
+            &policy::EgressTarget {
+                method: &method_str,
+                host,
+                port,
+                path: Some(parsed.path()),
+            },
+            risk,
+        )
+        .await
+        .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
         if pinned.is_empty() {
             return Err(VerifyError::PolicyDenied(
                 "DNS pinning returned no allowed addresses".to_string(),
