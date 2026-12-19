@@ -483,6 +483,7 @@ impl PocVerifier for StubVerifier {
         Box::pin(async move {
             Ok(json!({
                 "attack_url": submission.arguments["attack"]["url"],
+                "control_url": submission.arguments["control"]["url"],
                 "has_source": submission.repo_root.is_some(),
                 "has_blobs": submission.blobs.is_some(),
             }))
@@ -523,7 +524,7 @@ async fn verify_poc_exists_only_with_a_verifier_and_stays_in_scope() -> TestResu
         entry["inputSchema"]["title"], "stub proof gate input",
         "tools/list shows the verifier's schema"
     );
-    let submission = |url: String| json!({ "attack": { "method": "GET", "url": url } });
+    let submission = |url: String| json!({ "attack": { "method": "GET", "url": url.clone() }, "control": { "url": url } });
     let (err, out) = call(
         &with,
         "verify_poc",
@@ -545,6 +546,93 @@ async fn verify_poc_exists_only_with_a_verifier_and_stays_in_scope() -> TestResu
     );
     let (err, _) = call(&with, "verify_poc", json!({})).await;
     assert!(err, "a call without an attack request is refused");
+    Ok(())
+}
+
+fn poc_call(attack: (&str, String), control: (&str, String)) -> Value {
+    json!({
+        "attack": { "method": attack.0, "url": attack.1 },
+        "control": { "method": control.0, "url": control.1 },
+    })
+}
+
+#[tokio::test]
+async fn verify_poc_authorizes_and_audits_the_control_and_the_replay_on_their_own() -> TestResult {
+    let h = Harness::new("poc-control")?;
+    let (port, _) = target().await?;
+    let verifier = StubVerifier;
+    let ctx = h.ctx(lab_scope(), Some(&verifier))?;
+    let base = format!("http://127.0.0.1:{port}");
+
+    // A control the deny rule covers refuses the call, however it is spelled, and nothing runs.
+    h.rule(&format!("{base}/admin"), "deny")?;
+    let (err, out) = call(
+        &ctx,
+        "verify_poc",
+        poc_call(
+            ("GET", format!("{base}/ok")),
+            ("GET", format!("{base}/%61dmin")),
+        ),
+    )
+    .await;
+    assert!(err && reason(&out).contains("refused:"), "{out}");
+    let audit = h.store.list_approval_history(50)?;
+    assert!(
+        audit.iter().any(|a| a.decision == "deny"
+            && a.action_summary.contains("verify_poc [control]")
+            && a.action_summary.contains("/admin")),
+        "{audit:?}"
+    );
+
+    // A mutating control raises the risk of the whole call: approval is needed for the attack
+    // too, and without a rule the call is refused before anything is sent.
+    let (err, out) = call(
+        &ctx,
+        "verify_poc",
+        poc_call(("GET", format!("{base}/ok")), ("POST", format!("{base}/c"))),
+    )
+    .await;
+    assert!(
+        err && reason(&out).contains("requires operator approval"),
+        "{out}"
+    );
+
+    // With a rule that allows them, the gate gets canonical URLs and every request leaves a row.
+    h.allow(&format!("127.0.0.1:{port}/"))?;
+    let before = h.store.list_approval_history(200)?.len();
+    let (err, out) = call(
+        &ctx,
+        "verify_poc",
+        poc_call(
+            ("GET", format!("{base}/%61")),
+            ("POST", format!("HTTP://127.0.0.1:{port}/%62")),
+        ),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert_eq!(out["attack_url"], format!("{base}/a"));
+    assert_eq!(out["control_url"], format!("{base}/b"));
+    let rows: Vec<_> = h
+        .store
+        .list_approval_history(200)?
+        .into_iter()
+        .take(h.store.list_approval_history(200)?.len() - before)
+        .collect();
+    let summaries: Vec<&str> = rows.iter().map(|a| a.action_summary.as_str()).collect();
+    assert_eq!(rows.len(), 3, "{summaries:?}");
+    assert!(rows.iter().all(|a| a.decision == "allow"), "{summaries:?}");
+    for needle in ["[control]", "[replay]"] {
+        assert!(
+            summaries.iter().any(|s| s.contains(needle)),
+            "{summaries:?}"
+        );
+    }
+    assert!(
+        summaries
+            .iter()
+            .any(|s| s.contains("POST") && s.contains("/b")),
+        "the control keeps its own subject: {summaries:?}"
+    );
     Ok(())
 }
 

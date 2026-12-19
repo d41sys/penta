@@ -396,6 +396,13 @@ pub async fn send_once(
     send_limited(policy, req, proxy_url, MAX_POC_RESPONSE_BYTES).await
 }
 
+/// Headers the HTTP client computes itself.
+fn is_framing_header(name: &str) -> bool {
+    ["host", "content-length", "transfer-encoding", "connection"]
+        .iter()
+        .any(|framing| name.trim().eq_ignore_ascii_case(framing))
+}
+
 /// [`send_once`] with a different response size limit, for feeds larger than a PoC response.
 pub async fn send_limited(
     policy: &ScopePolicy,
@@ -430,6 +437,11 @@ pub async fn send_limited(
 
     let mut validated_headers = Vec::with_capacity(req.headers.len());
     for (k, v) in &req.headers {
+        // The client computes these; a caller-set `Host` would reach another virtual host
+        // behind an in-scope address.
+        if is_framing_header(k) {
+            continue;
+        }
         let name = HeaderName::from_bytes(k.as_bytes())
             .map_err(|e| VerifyError::InvalidSpec(format!("invalid header name '{k}': {e}")))?;
         let value = HeaderValue::from_str(v).map_err(|e| {
@@ -1392,6 +1404,39 @@ mod tests {
                 "the fix control must answer 2xx"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn caller_set_framing_headers_are_not_sent() -> TestResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = vec![0_u8; 8192];
+            let n = sock.read(&mut buf).await?;
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await?;
+            Ok::<_, std::io::Error>(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase())
+        });
+        let mut req = get(format!("http://{addr}/"));
+        for (k, v) in [
+            ("Host", "evil.example"),
+            ("content-length", "999"),
+            ("Transfer-Encoding", "chunked"),
+            ("Connection", "upgrade"),
+            ("X-Keep", "yes"),
+        ] {
+            req.headers.insert(k.to_string(), v.to_string());
+        }
+        send_limited(&local_policy(addr), &req, None, 1024).await?;
+        let seen = server.await??;
+        assert!(!seen.contains("evil.example"), "{seen}");
+        assert!(!seen.contains("content-length: 999"), "{seen}");
+        assert!(!seen.contains("transfer-encoding"), "{seen}");
+        assert!(!seen.contains("upgrade"), "{seen}");
+        assert!(seen.contains("x-keep: yes"), "{seen}");
         Ok(())
     }
 }

@@ -376,6 +376,17 @@ fn authorize(
     tool: &WriteTool,
     intent: &Intent,
 ) -> Result<ScopePolicy, String> {
+    authorize_phase(ctx, tool, intent, "")
+}
+
+/// [`authorize`] for one of several requests of a call; `phase` ("control", "replay") shows in
+/// the audit row, while scope and approval rules see the request's own subject.
+fn authorize_phase(
+    ctx: &McpWriteContext<'_>,
+    tool: &WriteTool,
+    intent: &Intent,
+    phase: &str,
+) -> Result<ScopePolicy, String> {
     let policy = (ctx.scope)()
         .map_err(|e| format!("{}: scope policy unavailable ({e}); refused", tool.name))?;
     let scope = match &intent.url {
@@ -429,10 +440,16 @@ fn authorize(
         Ok(()) => "allow",
         Err((label, _)) => label,
     };
-    let summary: String = scrub_sensitive_text(&format!("mcp {}: {}", tool.name, intent.subject))
-        .chars()
-        .take(AUDIT_SUMMARY_CHARS)
-        .collect();
+    let phase = if phase.is_empty() {
+        String::new()
+    } else {
+        format!(" [{phase}]")
+    };
+    let summary: String =
+        scrub_sensitive_text(&format!("mcp {}{phase}: {}", tool.name, intent.subject))
+            .chars()
+            .take(AUDIT_SUMMARY_CHARS)
+            .collect();
     ctx.store
         .record_approval(
             now_ms(),
@@ -1499,27 +1516,50 @@ fn verify_poc_schema() -> Value {
     json!({ "type": "object" })
 }
 
-fn verify_poc_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
-    let attack = args
-        .get("attack")
+/// One request of a `verify_poc` call as the rules see it.
+struct PocStep {
+    method: String,
+    url: String,
+}
+
+fn poc_step(args: &Value, key: &str) -> Result<PocStep, String> {
+    let req = args
+        .get(key)
         .and_then(Value::as_object)
-        .ok_or("missing 'attack' request object")?;
+        .ok_or_else(|| format!("missing '{key}' request object"))?;
     let url = canonical_url(
-        attack
-            .get("url")
+        req.get("url")
             .and_then(Value::as_str)
-            .ok_or("missing 'attack.url'")?,
+            .ok_or_else(|| format!("missing '{key}.url'"))?,
     )?;
-    let method = attack
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("GET")
-        .to_ascii_uppercase();
-    Ok(Intent {
-        risk: ActionRisk::from_http_method(&method),
-        subject: http_subject(&method, &url),
-        url: Some(url),
-    })
+    let method = match req.get("method") {
+        None | Some(Value::Null) => "GET".to_string(),
+        Some(Value::String(m)) if !m.trim().is_empty() => m.trim().to_ascii_uppercase(),
+        Some(_) => return Err(format!("'{key}.method' must be a non-empty string")),
+    };
+    Ok(PocStep { method, url })
+}
+
+fn poc_risk(attack: &PocStep, control: &PocStep) -> ActionRisk {
+    [&attack.method, &control.method]
+        .into_iter()
+        .map(|m| ActionRisk::from_http_method(m))
+        .max()
+        .unwrap_or(ActionRisk::Passive)
+}
+
+fn poc_intent(step: &PocStep, risk: ActionRisk) -> Intent {
+    Intent {
+        risk,
+        subject: http_subject(&step.method, &step.url),
+        url: Some(step.url.clone()),
+    }
+}
+
+fn verify_poc_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
+    let attack = poc_step(args, "attack")?;
+    let control = poc_step(args, "control")?;
+    Ok(poc_intent(&attack, poc_risk(&attack, &control)))
 }
 
 async fn verify_poc(
@@ -1530,9 +1570,25 @@ async fn verify_poc(
     let verifier = ctx
         .verifier
         .ok_or("no proof gate is attached to this server")?;
+    let attack = poc_step(args, "attack")?;
+    let control = poc_step(args, "control")?;
+    let risk = poc_risk(&attack, &control);
+    // The attack was authorized before this handler. The gate also sends the control and a
+    // replay of the attack, so each gets its own decision and audit row before anything is sent.
+    let tool = WRITE_TOOLS
+        .iter()
+        .find(|t| t.name == "verify_poc")
+        .ok_or("verify_poc is not in the tool table")?;
+    authorize_phase(ctx, tool, &poc_intent(&control, risk), "control")?;
+    authorize_phase(ctx, tool, &poc_intent(&attack, risk), "replay")?;
+    // The gate sends the URLs the rules just checked, not the caller's spelling of them.
+    let mut canonical = args.clone();
+    for (key, step) in [("attack", &attack), ("control", &control)] {
+        canonical[key]["url"] = Value::String(step.url.clone());
+    }
     verifier
         .verify(PocSubmission {
-            arguments: args,
+            arguments: &canonical,
             policy,
             store: ctx.store,
             blobs: ctx.blobs,
