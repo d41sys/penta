@@ -88,7 +88,7 @@ pub(crate) fn ingest_host_list(
         let mut relation = String::new();
         let parts: Vec<&str> = line.split(" --> ").collect();
         if parts.len() == 3 {
-            relation = parts[1].trim().to_string();
+            relation = sanitize_untrusted_text(parts[1]);
             for part in [parts[0], parts[2]] {
                 let Some((name, kind)) = amass_node(part) else {
                     continue;
@@ -170,7 +170,7 @@ pub(crate) fn backport_patched(ecosystem: &str, installed: &str, fixed: &str) ->
 /// `pkg:npm/lodash@4.17.15?source=PUBLIC_REGISTRY` -> `pkg:npm/lodash@4.17.15`.
 fn package_id(pkg: &Value, name: &str, version: &str, ecosystem: &str) -> String {
     match text(pkg, "purl") {
-        Some(purl) => purl.split('?').next().unwrap_or(purl).to_string(),
+        Some(purl) => sanitize_untrusted_text(purl.split('?').next().unwrap_or(purl)),
         None => format!("pkg:{}/{name}@{version}", ecosystem.to_ascii_lowercase()),
     }
 }
@@ -240,10 +240,15 @@ pub(crate) fn ingest_osv_json(
     };
     let mut tally = Tally::new(store, ts, ScanFormat::OsvJson.as_str());
     'results: for result in results {
-        let source = result
-            .get("source")
-            .and_then(|s| text(s, "path"))
-            .unwrap_or("unknown-source");
+        if !tally.take_record() {
+            break;
+        }
+        let source = sanitize_untrusted_text(
+            result
+                .get("source")
+                .and_then(|s| text(s, "path"))
+                .unwrap_or("unknown-source"),
+        );
         let source_id = format!("osv-source:{source}");
         tally.asset(&AssetNode {
             id: source_id.clone(),
@@ -261,10 +266,17 @@ pub(crate) fn ingest_osv_json(
             let Some(pkg) = package.get("package") else {
                 continue;
             };
-            let name = text(pkg, "name").unwrap_or("unknown-package");
-            let version = text(pkg, "version").unwrap_or("unknown");
-            let ecosystem = text(pkg, "ecosystem").unwrap_or("unknown");
-            let pkg_id = package_id(pkg, name, version, ecosystem);
+            if !tally.take_record() {
+                break 'results;
+            }
+            // The tool's own spelling decides version comparisons; stored text is bounded.
+            let raw_name = text(pkg, "name").unwrap_or("unknown-package");
+            let raw_version = text(pkg, "version").unwrap_or("unknown");
+            let raw_ecosystem = text(pkg, "ecosystem").unwrap_or("unknown");
+            let name = sanitize_untrusted_text(raw_name);
+            let version = sanitize_untrusted_text(raw_version);
+            let ecosystem = sanitize_untrusted_text(raw_ecosystem);
+            let pkg_id = package_id(pkg, &name, &version, &ecosystem);
             tally.asset(&AssetNode {
                 id: pkg_id.clone(),
                 kind: AssetKind::PackageDependency,
@@ -286,12 +298,14 @@ pub(crate) fn ingest_osv_json(
                 clean += 1;
             }
             for vuln in vulns {
-                let Some(id) = text(vuln, "id") else {
+                let Some(raw_id) = text(vuln, "id") else {
                     continue;
                 };
                 if !tally.take_record() {
                     break 'results;
                 }
+                let id = sanitize_untrusted_text(raw_id);
+                let id = id.as_str();
                 failed += 1;
                 let group_score = package
                     .get("groups")
@@ -301,23 +315,30 @@ pub(crate) fn ingest_osv_json(
                     .find(|g| {
                         g.get("ids")
                             .and_then(Value::as_array)
-                            .is_some_and(|ids| ids.iter().any(|i| i.as_str() == Some(id)))
+                            .is_some_and(|ids| ids.iter().any(|i| i.as_str() == Some(raw_id)))
                     })
                     .and_then(|g| text(g, "max_severity"))
                     .and_then(|s| s.parse::<f64>().ok());
                 let mut severity = osv_severity(vuln, group_score);
-                let fixed = osv_fixed_version(vuln, name, ecosystem);
-                let patched = fixed
+                let raw_fixed = osv_fixed_version(vuln, raw_name, raw_ecosystem);
+                let patched = raw_fixed
                     .as_deref()
-                    .and_then(|f| backport_patched(ecosystem, version, f))
+                    .and_then(|f| backport_patched(raw_ecosystem, raw_version, f))
                     .unwrap_or(false);
+                let fixed = raw_fixed.as_deref().map(sanitize_untrusted_text);
                 if patched {
                     severity = "info";
                 }
-                let aliases: Vec<&str> = vuln
+                let aliases: Vec<String> = vuln
                     .get("aliases")
                     .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).take(12).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .take(12)
+                            .map(sanitize_untrusted_text)
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let summary_text = text(vuln, "summary")
                     .map(sanitize_untrusted_text)
@@ -346,7 +367,7 @@ pub(crate) fn ingest_osv_json(
                 })?;
             }
         }
-        tally.coverage("osv", source, "Dependency Scanning", failed, clean)?;
+        tally.coverage("osv", &source, "Dependency Scanning", failed, clean)?;
     }
     tally.finish("osv")
 }
@@ -375,23 +396,23 @@ pub(crate) fn ingest_cyclonedx_json(
         .map_or(&[][..], Vec::as_slice);
     let mut count = 0usize;
     for component in root.into_iter().chain(components.iter()) {
-        let Some(name) = text(component, "name") else {
+        let Some(name) = text(component, "name").map(sanitize_untrusted_text) else {
             continue;
         };
         if !tally.take_record() {
             break;
         }
-        let version = text(component, "version").unwrap_or("");
+        let version = sanitize_untrusted_text(text(component, "version").unwrap_or(""));
         let purl = text(component, "purl");
         let id = purl.map_or_else(
             || format!("pkg:sbom/{name}@{version}"),
-            |p| p.split('?').next().unwrap_or(p).to_string(),
+            |p| sanitize_untrusted_text(p.split('?').next().unwrap_or(p)),
         );
         if let Some(bom_ref) = text(component, "bom-ref") {
             by_ref.insert(bom_ref.to_string(), id.clone());
         }
         let label = if version.is_empty() {
-            name.to_string()
+            name.clone()
         } else {
             format!("{name}@{version}")
         };
@@ -402,14 +423,14 @@ pub(crate) fn ingest_cyclonedx_json(
             metadata: json!({
                 "name": name,
                 "version": version,
-                "component_type": text(component, "type").unwrap_or("library"),
-                "sbom_spec_version": spec_version,
+                "component_type": sanitize_untrusted_text(text(component, "type").unwrap_or("library")),
+                "sbom_spec_version": sanitize_untrusted_text(spec_version),
                 "source": "cyclonedx",
             }),
         })?;
         count += 1;
     }
-    for dep in val
+    'deps: for dep in val
         .get("dependencies")
         .and_then(Value::as_array)
         .into_iter()
@@ -426,12 +447,16 @@ pub(crate) fn ingest_cyclonedx_json(
             .filter_map(Value::as_str)
             .filter_map(|r| by_ref.get(r))
         {
+            if !tally.take_record() {
+                break 'deps;
+            }
             tally.edge(from, target, "depends_on")?;
         }
     }
-    let surface = root
-        .and_then(|c| text(c, "name"))
-        .map_or_else(|| "sbom".to_string(), |n| format!("sbom:{n}"));
+    let surface = root.and_then(|c| text(c, "name")).map_or_else(
+        || "sbom".to_string(),
+        |n| format!("sbom:{}", sanitize_untrusted_text(n)),
+    );
     tally.coverage("cyclonedx", &surface, "Software Inventory", 0, count)?;
     tally.finish("cyclonedx")
 }
@@ -476,6 +501,7 @@ pub(crate) fn ingest_js_bundle(
         if !tally.take_record() {
             break;
         }
+        let url = sanitize_untrusted_text(url);
         let endpoint_id = format!("endpoint:js:{url}");
         tally.asset(&AssetNode {
             id: endpoint_id.clone(),

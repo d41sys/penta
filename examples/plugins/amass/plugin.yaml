@@ -45,6 +45,7 @@ actions:
       - "-timeout"
       - "{{minutes}}"
       - "-nocolor"
+      - "-passive"
       - "-dir"
       - "amass-db"
       - "-o"

@@ -5,13 +5,18 @@
 //! checks are not findings; they are counted in the coverage ledger so a run shows what was
 //! checked.
 
+use std::collections::BTreeMap;
+
 use domain::{
     AssetKind, AssetNode, IdentityAttackEdge, WorkspaceStore, parse_aws_iam_policy_json,
     parse_bloodhound_edges_json, parse_k8s_rbac_yaml,
 };
 use serde_json::{Value, json};
 
-use crate::ingest::{ScanFormat, ScanIngestionReport, normalize_severity, sanitize_untrusted_text};
+use crate::ingest::{
+    MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, normalize_severity,
+    sanitize_untrusted_text,
+};
 use crate::ingest_sink::{NewFinding, Tally};
 
 const MAX_COMPLIANCE_FRAMEWORKS: usize = 12;
@@ -82,58 +87,66 @@ pub(crate) fn ingest_prowler_ocsf(
         return Err("Invalid Prowler OCSF JSON: expected an array of findings".to_string());
     }
     let mut tally = Tally::new(store, ts, ScanFormat::ProwlerOcsf.as_str());
-    // (surface, failed, passed) per cloud account.
-    let mut surfaces: Vec<(String, usize, usize)> = Vec::new();
+    // surface -> (failed, passed) per cloud account; at most one coverage row per account and
+    // never more accounts than the record cap.
+    let mut surfaces: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for rec in objects(&val) {
         let status = text(rec, "status_code").unwrap_or("");
         let Some(check_id) = rec
             .get("metadata")
             .and_then(|m| text(m, "event_code"))
-            .map(str::to_string)
+            .map(sanitize_untrusted_text)
         else {
             continue;
         };
         let cloud = rec.get("cloud");
-        let provider = cloud
-            .and_then(|c| text(c, "provider"))
-            .unwrap_or("cloud")
-            .to_ascii_lowercase();
-        let account = cloud
-            .and_then(|c| c.get("account"))
-            .and_then(|a| text(a, "uid"))
-            .unwrap_or("unknown-account");
+        let provider = sanitize_untrusted_text(
+            &cloud
+                .and_then(|c| text(c, "provider"))
+                .unwrap_or("cloud")
+                .to_ascii_lowercase(),
+        );
+        let account = sanitize_untrusted_text(
+            cloud
+                .and_then(|c| c.get("account"))
+                .and_then(|a| text(a, "uid"))
+                .unwrap_or("unknown-account"),
+        );
         let surface = format!("prowler:{provider}:{account}");
-        let slot = match surfaces.iter().position(|(s, ..)| *s == surface) {
-            Some(i) => i,
-            None => {
-                surfaces.push((surface.clone(), 0, 0));
-                surfaces.len() - 1
-            }
-        };
-        if status.eq_ignore_ascii_case("PASS") {
-            surfaces[slot].2 += 1;
+        let counted = status.eq_ignore_ascii_case("PASS");
+        if !counted && !status.eq_ignore_ascii_case("FAIL") {
             continue;
         }
-        if !status.eq_ignore_ascii_case("FAIL") {
+        if !surfaces.contains_key(&surface) && surfaces.len() >= MAX_INGEST_RECORDS {
+            continue;
+        }
+        let slot = surfaces.entry(surface.clone()).or_default();
+        if counted {
+            slot.1 += 1;
             continue;
         }
         if !tally.take_record() {
             break;
         }
-        surfaces[slot].1 += 1;
+        slot.0 += 1;
 
         let resource = rec
             .get("resources")
             .and_then(Value::as_array)
             .and_then(|a| a.first());
-        let resource_uid = resource
-            .and_then(|r| text(r, "uid").or_else(|| text(r, "name")))
-            .unwrap_or("unknown-resource");
-        let region = resource
-            .and_then(|r| text(r, "region"))
-            .or_else(|| cloud.and_then(|c| text(c, "region")))
-            .unwrap_or("");
-        let resource_type = resource.and_then(|r| text(r, "type")).unwrap_or("");
+        let resource_uid = sanitize_untrusted_text(
+            resource
+                .and_then(|r| text(r, "uid").or_else(|| text(r, "name")))
+                .unwrap_or("unknown-resource"),
+        );
+        let region = sanitize_untrusted_text(
+            resource
+                .and_then(|r| text(r, "region"))
+                .or_else(|| cloud.and_then(|c| text(c, "region")))
+                .unwrap_or(""),
+        );
+        let resource_type =
+            sanitize_untrusted_text(resource.and_then(|r| text(r, "type")).unwrap_or(""));
         let asset_id = format!("cloud:{provider}:{account}:{resource_uid}");
         tally.asset(&AssetNode {
             id: asset_id.clone(),
@@ -152,6 +165,7 @@ pub(crate) fn ingest_prowler_ocsf(
             .get("finding_info")
             .and_then(|f| text(f, "title"))
             .unwrap_or(check_id.as_str());
+        let title = sanitize_untrusted_text(title);
         let severity = normalize_severity(text(rec, "severity").unwrap_or("info"));
         let remediation = rec
             .get("remediation")
@@ -161,14 +175,14 @@ pub(crate) fn ingest_prowler_ocsf(
         tally.finding(&NewFinding {
             tool: "prowler",
             rule_id: check_id.clone(),
-            title: format!("{check_id}: {}", sanitize_untrusted_text(title)),
+            title: format!("{check_id}: {title}"),
             severity,
             asset_id: Some(asset_id),
             location: vec![
                 provider.clone(),
-                account.to_string(),
-                region.to_string(),
-                resource_uid.to_string(),
+                account.clone(),
+                region.clone(),
+                resource_uid.clone(),
             ],
             summary: format!(
                 "Prowler check `{check_id}` failed for `{resource_uid}` ({provider} account {account}{}).{}{remediation}",
@@ -181,7 +195,7 @@ pub(crate) fn ingest_prowler_ocsf(
             ),
         })?;
     }
-    for (surface, failed, passed) in &surfaces {
+    for (surface, (failed, passed)) in &surfaces {
         tally.coverage("prowler", surface, "Cloud Posture", *failed, *passed)?;
     }
     tally.finish("prowler")
@@ -210,8 +224,9 @@ pub(crate) fn ingest_kube_bench_json(
     }
     let mut tally = Tally::new(store, ts, ScanFormat::KubeBenchJson.as_str());
     'controls: for control in controls {
-        let node_type = text(control, "node_type").unwrap_or("node");
-        let benchmark = text(control, "version").unwrap_or("unknown-benchmark");
+        let node_type = sanitize_untrusted_text(text(control, "node_type").unwrap_or("node"));
+        let benchmark =
+            sanitize_untrusted_text(text(control, "version").unwrap_or("unknown-benchmark"));
         let asset_id = format!("kube-bench:{node_type}:{benchmark}");
         tally.asset(&AssetNode {
             id: asset_id.clone(),
@@ -220,7 +235,7 @@ pub(crate) fn ingest_kube_bench_json(
             metadata: json!({
                 "node_type": node_type,
                 "benchmark": benchmark,
-                "section": text(control, "text").unwrap_or(""),
+                "section": sanitize_untrusted_text(text(control, "text").unwrap_or("")),
                 "source": "kube-bench",
             }),
         })?;
@@ -257,7 +272,9 @@ pub(crate) fn ingest_kube_bench_json(
                     break 'controls;
                 }
                 failed += 1;
-                let number = text(result, "test_number").unwrap_or("unnumbered");
+                let number =
+                    sanitize_untrusted_text(text(result, "test_number").unwrap_or("unnumbered"));
+                let number = number.as_str();
                 let desc = text(result, "test_desc").unwrap_or(number);
                 let remediation = text(result, "remediation")
                     .map(|r| format!(" Remediation: {}", sanitize_untrusted_text(r)))
@@ -272,7 +289,7 @@ pub(crate) fn ingest_kube_bench_json(
                     ),
                     severity,
                     asset_id: Some(asset_id.clone()),
-                    location: vec![node_type.to_string(), benchmark.to_string()],
+                    location: vec![node_type.clone(), benchmark.clone()],
                     summary: format!(
                         "kube-bench {} control `{number}` of `{benchmark}` on a {node_type} node {}.{remediation}",
                         if manual { "manual" } else { "automated" },
@@ -313,7 +330,7 @@ pub(crate) fn ingest_checkov_json(
     }
     let mut tally = Tally::new(store, ts, ScanFormat::CheckovJson.as_str());
     'reports: for report in reports {
-        let check_type = text(report, "check_type").unwrap_or("iac");
+        let check_type = sanitize_untrusted_text(text(report, "check_type").unwrap_or("iac"));
         let results = &report["results"];
         let failed_checks = results
             .get("failed_checks")
@@ -337,12 +354,13 @@ pub(crate) fn ingest_checkov_json(
             if !tally.take_record() {
                 break 'reports;
             }
-            let Some(check_id) = text(check, "check_id") else {
+            let Some(check_id) = text(check, "check_id").map(sanitize_untrusted_text) else {
                 continue;
             };
+            let check_id = check_id.as_str();
             failed += 1;
-            let file = text(check, "file_path").unwrap_or("unknown-file");
-            let resource = text(check, "resource").unwrap_or("");
+            let file = sanitize_untrusted_text(text(check, "file_path").unwrap_or("unknown-file"));
+            let resource = sanitize_untrusted_text(text(check, "resource").unwrap_or(""));
             let range = check
                 .get("file_line_range")
                 .and_then(Value::as_array)
@@ -353,7 +371,7 @@ pub(crate) fn ingest_checkov_json(
             tally.asset(&AssetNode {
                 id: asset_id.clone(),
                 kind: AssetKind::Repository,
-                label: file.to_string(),
+                label: file.clone(),
                 metadata: json!({ "check_type": check_type, "source": "checkov" }),
             })?;
             // Unlicensed runs leave severity null; a failed check is at least a medium.
@@ -378,7 +396,7 @@ pub(crate) fn ingest_checkov_json(
                 title: format!("{check_id}: {}", sanitize_untrusted_text(name)),
                 severity,
                 asset_id: Some(asset_id),
-                location: vec![file.to_string(), resource.to_string(), line],
+                location: vec![file.clone(), resource.clone(), line],
                 summary: format!(
                     "Checkov {check_type} check `{check_id}` failed for `{resource}` in `{file}` ({lines}).{benchmarks}{guideline}"
                 ),
@@ -416,13 +434,17 @@ fn store_identity_edges(
             (&edge.target_id, edge.target_kind, &edge.target_label),
         ] {
             tally.asset(&AssetNode {
-                id: id.clone(),
+                id: sanitize_untrusted_text(id),
                 kind,
-                label: label.clone(),
+                label: sanitize_untrusted_text(label),
                 metadata: json!({ "plane": "cross_plane_identity", "source": tool }),
             })?;
         }
-        tally.edge(&edge.source_id, &edge.target_id, &edge.relation)?;
+        tally.edge(
+            &sanitize_untrusted_text(&edge.source_id),
+            &sanitize_untrusted_text(&edge.target_id),
+            &sanitize_untrusted_text(&edge.relation),
+        )?;
     }
     tally.finish(tool)
 }

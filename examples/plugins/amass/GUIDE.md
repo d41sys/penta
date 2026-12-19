@@ -1,7 +1,7 @@
 # Plugin Guide: `amass`
 
 **Tier:** 1 (single Go binary, no Docker needed · App & Web Suite)
-**Risk:** Passive (passive sources only; nothing is sent to the target's own hosts)
+**Risk:** Passive (public data sources plus DNS lookups; no brute forcing and no traffic to the target's services)
 
 ## What It Does
 `amass enum` collects names and DNS records for a domain from public sources. Penta ingests the output as **unreviewed host and address assets** with their relations (`a_record`, `ns_record`, `cname_record` and so on) as graph edges. Netblocks, ASNs and organisations are not turned into hosts. Nothing it finds is added to scope.
@@ -27,4 +27,4 @@ enumerate domain=example.com minutes=2
 ```
 
 ## Notes
-Release 4.2.0 is pinned because later major releases changed the command line. Passive mode is the default in this release; the deprecated `-passive` flag is not used. Output beyond 2,000 records is cut and marked with a coverage entry.
+Release 4.2.0 is pinned because later major releases changed the command line. Run live against `example.com` (without `-passive`), `enum -dir <dir> -nocolor` wrote `amass.txt` and its database inside the given folder and left the home directory untouched. The plugin adds `-passive`, so names come from public data sources over HTTPS, which the policy proxy carries. Name resolution uses UDP DNS, which a proxy cannot carry: under proxy-only networking expect names without address records. This proxy-only run was not exercised live. Output beyond 2,000 records is cut and marked with a coverage entry.

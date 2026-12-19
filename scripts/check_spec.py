@@ -30,6 +30,7 @@ ORPHAN_ENTRY_POINTS = {
     "compare_ecosystem_versions": "crates/domain/src/cve_patch_check.rs",
     "evaluate_cve_patch_status": "crates/domain/src/cve_patch_check.rs",
     "diff_binary_reports": "crates/domain/src/binary_diff.rs",
+    "CorpusPivotIndex": "crates/domain/src/binary_diff.rs",
 }
 
 errors = []
@@ -87,6 +88,31 @@ for plugin_dir in plugin_dirs:
     if plugin_dir.name not in {e["id"] for e in entries}:
         errors.append(f"{plugin_dir} is not listed in registry/registry.json")
 
+def strip_rust_noise(text):
+    """Drop comments, string-free `#[cfg(test)]` items and blank doc text before matching."""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    # `#[cfg(test)]` followed by an item with a braced body: remove through the matching brace.
+    out, i = [], 0
+    marker = "#[cfg(test)]"
+    while True:
+        j = text.find(marker, i)
+        if j < 0:
+            out.append(text[i:])
+            break
+        out.append(text[i:j])
+        k = text.find("{", j)
+        if k < 0:
+            break
+        depth, m = 0, k
+        while m < len(text):
+            depth += (text[m] == "{") - (text[m] == "}")
+            m += 1
+            if depth == 0:
+                break
+        i = m
+    return "".join(out)
+
 def is_product_source(path):
     parts = path.parts
     return (
@@ -101,7 +127,7 @@ product_sources = [
     for p in pathlib.Path(root).rglob("*.rs")
     if is_product_source(p)
 ]
-source_text = {p: p.read_text(encoding="utf-8") for p in product_sources}
+source_text = {p: strip_rust_noise(p.read_text(encoding="utf-8")) for p in product_sources}
 for name, defined_in in ORPHAN_ENTRY_POINTS.items():
     callers = [
         p

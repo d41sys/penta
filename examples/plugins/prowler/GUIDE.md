@@ -14,12 +14,12 @@
 `pip install prowler` (Python 3.9 or newer). Penta runs the `prowler` found on the search path.
 
 ## Credentials
-Store them in the vault under the names the manifest lists (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, or the `AZURE_*` set). Use a read-only audit identity. Nothing else from your environment reaches the tool. For GCP prowler uses its own default credentials.
+Store them in the vault under the names the manifest lists (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, or the `AZURE_*` set). Use a read-only audit identity. Nothing else from your environment reaches the tool.
 
 ## Common Flags
 | Parameter | Meaning |
 |---|---|
-| `provider` | `aws`, `azure` or `gcp`. |
+| `provider` | `aws` or `azure`. |
 | `sp_env_auth` | Azure: sign in with the service principal variables. |
 
 ## Output

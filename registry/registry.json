@@ -132,14 +132,14 @@
       "version": "2.3.0",
       "summary": "Inspect, decode, and audit JSON Web Tokens for alg=none and weak signing keys.",
       "suite": "app-web",
-      "tier": 1,
+      "tier": 3,
       "risk": "active",
       "capabilities": ["jwt-audit", "auth-test"],
       "suggest_tech": ["jwt"],
       "manifest_path": "examples/plugins/jwt-tool/plugin.yaml",
-      "manifest_sha256": "5f731021bbffd3d3b162d85297a7b1115aeabb24f4cf2501ae1c2db1b65dba69",
-      "bundle_sha256": "919d389514c30f4057fb8246023f9005d719de7ecfa73004abb397f77d0077b0",
-      "ephemeral_supported": true
+      "manifest_sha256": "269e681e00d4fdba75948235eb5220f0acc06ece01de821a0e079cb4e020e97f",
+      "bundle_sha256": "37ac05d1c79bcc23b125a6ff8c61a8b410f284428df1f7d956464349d3397fee",
+      "ephemeral_supported": false
     },
     {
       "id": "opengrep",
@@ -182,8 +182,8 @@
       "capabilities": ["port-scan", "service-fingerprint"],
       "suggest_tech": ["ssh", "smb", "ldap", "postgres"],
       "manifest_path": "examples/plugins/nmap/plugin.yaml",
-      "manifest_sha256": "da6106058e3379464d1c3b12e046b958db24c96bccbc2af578f8a963d6085988",
-      "bundle_sha256": "2bb46977ca1c035d3c151779915bb126b07f74e504b5a54049d298eaaf2e76f9",
+      "manifest_sha256": "e4b074e3bf1dbefc5b5250c66dae6623c60df7ca7a1925664164d0b480049ab0",
+      "bundle_sha256": "c11f07c01059175d55753385c71ec32d29c2cafb679aba15bc7dc2a3879d75c7",
       "ephemeral_supported": true
     },
     {
@@ -647,23 +647,23 @@
       "capabilities": ["subdomain-discovery", "dns-mapping", "passive-recon"],
       "suggest_tech": [],
       "manifest_path": "examples/plugins/amass/plugin.yaml",
-      "manifest_sha256": "66e226090d80830697bff3ca1e870c29dd6a2dffb883f66ad13e8db748125d40",
-      "bundle_sha256": "6944390f306011a4a350e5f3e8fee74e6308592b24276e4654dafc72c8605b4b",
+      "manifest_sha256": "6c8d139ed36945cbc92ddd5b5960b21ed2ff864bce56d0f30e881c2120cebdfc",
+      "bundle_sha256": "1d79e6c96d5a68b6f5f518432c21e27bb4c22ca92e300afe0ac9f50610782fca",
       "ephemeral_supported": true
     },
     {
       "id": "prowler",
       "name": "prowler",
       "version": "5.55.0",
-      "summary": "Cloud security posture checks for AWS, Azure and GCP with compliance mappings; failed checks become findings.",
+      "summary": "Cloud security posture checks for AWS and Azure with compliance mappings; failed checks become findings.",
       "suite": "infra-ad-cloud",
       "tier": 3,
       "risk": "passive",
       "capabilities": ["cloud-posture", "compliance-audit"],
-      "suggest_tech": ["aws", "azure", "gcp"],
+      "suggest_tech": ["aws", "azure"],
       "manifest_path": "examples/plugins/prowler/plugin.yaml",
-      "manifest_sha256": "90e33cc4ca8af05fc72f16d72454c2839193a87ab7c3035ec76e02cf8c394a3d",
-      "bundle_sha256": "c3f5486eaa2ce0f9d3677e64418fa5231dba32b21abd0c5450dbbe0cf9cb4399",
+      "manifest_sha256": "c0b464d36203da3bb61ceea1ccb282a8b03b1a48b840563782fe1b5d6cf6cf78",
+      "bundle_sha256": "133809dda8594a1bac29c3b1fe7c28a5d3f913a11427e2267120b9949bdd0436",
       "ephemeral_supported": false
     },
     {

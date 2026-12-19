@@ -6,6 +6,9 @@
 ## What It Does
 `nmap` discovers open TCP ports and fingerprints running service banners across authorized hosts, exporting XML (`-oX -`) directly into Penta's `AssetGraph` and Coverage Ledger. Aligned with **PTES Phase 2**, **NIST SP 800-115 Discovery**, and **NIST SP 800-82 Rev. 3**.
 
+## Image Provenance
+The container image is third-party, not published by the Nmap project: `instrumentisto/nmap` 7.95, pinned by the digest of the 7.95 multi-arch index. Review the pin before bumping it.
+
 ## When to Use
 - During internal infrastructure, Active Directory, or cloud perimeter assessments after confirming host/CIDR allowlists.
 - Never run against OT/ICS environments—Penta automatically blocks active scans whenever `passive_only_lock` is enabled.

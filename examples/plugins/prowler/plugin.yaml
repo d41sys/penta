@@ -2,7 +2,7 @@ apiVersion: penta/v1
 id: prowler
 name: prowler
 version: 5.55.0
-summary: Cloud security posture checks for AWS, Azure and GCP with compliance mappings; failed checks become findings.
+summary: Cloud security posture checks for AWS and Azure with compliance mappings; failed checks become findings.
 suite: infra-ad-cloud
 license: Apache-2.0
 
@@ -14,7 +14,6 @@ suggest_when:
   tech:
     - aws
     - azure
-    - gcp
   asset_types:
     - cloud_resource
 
@@ -69,7 +68,7 @@ actions:
     params:
       provider:
         type: enum
-        values: [aws, azure, gcp]
+        values: [aws, azure]
         required: true
         description: Cloud provider to audit.
       sp_env_auth:

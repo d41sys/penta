@@ -267,6 +267,14 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Index related binaries and print a YARA-X rule from the rare strings, imports and sections they all share.
+    ReFamily {
+        /// A sample of the family; give at least two.
+        #[arg(long = "sample", required = true, num_args = 1..)]
+        samples: Vec<PathBuf>,
+        #[arg(long, default_value = "family")]
+        rule_name: String,
+    },
     /// Decide whether a CVE is patched: installed version against the advisory's fixed version, and optionally lifted code or strings against its guard and vulnerable patterns.
     PatchCheck {
         /// JSON advisory: `cve_id`, `package`, `ecosystem`, `fixed_version`, `required_guard_patterns`, `vulnerable_patterns`.
@@ -2393,6 +2401,27 @@ fn execute_re_diff_cmd(left: &Path, right: &Path, as_json: bool) -> Result<(), S
     Ok(())
 }
 
+fn execute_re_family_cmd(samples: &[PathBuf], rule_name: &str) -> Result<(), String> {
+    if samples.len() < 2 {
+        return Err("a family needs at least two --sample files".to_string());
+    }
+    let mut index = domain::CorpusPivotIndex::new();
+    let mut hashes = Vec::new();
+    for path in samples {
+        let bytes = read_bounded_bytes_no_symlink(path, MAX_INGEST_FILE_BYTES)?;
+        let report = domain::static_re::triage_binary(&bytes)
+            .map_err(|e| format!("cannot triage '{}': {e}", path.display()))?;
+        index.insert_report(&report)?;
+        hashes.push(report.sha256);
+    }
+    let refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
+    let rule = index
+        .generate_family_yara_x_rule(rule_name, &refs)
+        .map_err(|e| format!("no family rule: {e}"))?;
+    println!("{rule}");
+    Ok(())
+}
+
 fn execute_patch_check_cmd(
     advisory: &Path,
     installed: Option<&str>,
@@ -3420,6 +3449,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             json: as_json,
         } => execute_ingest_cmd(&workspace, &format, &input, principal.as_deref(), as_json),
         Commands::ReDiff { left, right, json } => execute_re_diff_cmd(&left, &right, json),
+        Commands::ReFamily { samples, rule_name } => execute_re_family_cmd(&samples, &rule_name),
         Commands::PatchCheck {
             advisory,
             installed,
