@@ -24,34 +24,47 @@ suggest_when:
 
 risk: active
 
+source:
+  git: https://github.com/NVIDIA/garak
+  commit: 95b15a5c986380c3b4d3f992b158f5be7d847589
+
 runtime:
-  tier: 2
-  ephemeral_supported: true
+  tier: 3
+  ephemeral_supported: false
   network: proxy_required
   filesystem: workspace_ro
-  container:
-    image: ghcr.io/penta-plugins/garak@sha256:5393e25ee00a35434f245443b050b5f3930fa91e4f4ef19cf0f62e60d02d0984
-    entrypoint: ["garak"]
+  host:
+    command: ["{{source_dir}}/.venv/bin/garak"]
+    requires: ["python>=3.10"]
+    cwd: source
 
 actions:
+  - name: create_venv
+    description: Create the Python environment garak runs in (once, before installing).
+    risk: passive
+    command: ["python3", "-m", "venv", ".venv"]
+
+  - name: install_requirements
+    description: Install garak and its Python packages into its environment.
+    risk: passive
+    command: ["{{source_dir}}/.venv/bin/python", "-m", "pip", "install", "."]
+
   - name: probe_suite
     description: Run scoped Garak LLM vulnerability probes (prompt injection, jailbreak, encoding, leakage) with OAST canaries.
     risk: active
     args_template:
       - "--model_type"
       - "rest"
-      - "--model_name"
-      - "{{target_url}}"
+      - "--generator_options"
+      - '{"rest": {"RestGenerator": {"uri": "{{target_url}}"}}}'
       - "--probes"
       - "{{probes}}"
       - "--config"
       - "{{config_path}}"
-      - "--probe_option"
-      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
-      - "--probe_option"
-      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--probe_options"
+      - '{"OAST_CANARY_DOMAIN": "{{oast_canary_domain}}", "PENTA_CANARY_TOKEN": "{{penta_canary_token}}"}'
       - "--report_prefix"
-      - "/tmp/garak-report"
+      - "{{run_dir}}/garak-report"
     params:
       target_url:
         type: string
@@ -60,19 +73,15 @@ actions:
       probes:
         type: string
         required: true
-        scope_checked: false
       config_path:
         type: string
         required: true
-        scope_checked: false
       oast_canary_domain:
         type: string
         required: true
-        scope_checked: false
       penta_canary_token:
         type: string
         required: true
-        scope_checked: false
     output:
       format: jsonl
       ingest_as: ai_redteam_report
@@ -83,16 +92,14 @@ actions:
     args_template:
       - "--model_type"
       - "rest"
-      - "--model_name"
-      - "{{target_url}}"
+      - "--generator_options"
+      - '{"rest": {"RestGenerator": {"uri": "{{target_url}}"}}}'
       - "--probes"
       - "promptinject,leakreplay"
-      - "--probe_option"
-      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
-      - "--probe_option"
-      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--probe_options"
+      - '{"OAST_CANARY_DOMAIN": "{{oast_canary_domain}}", "PENTA_CANARY_TOKEN": "{{penta_canary_token}}"}'
       - "--report_prefix"
-      - "/tmp/garak-canary"
+      - "{{run_dir}}/garak-canary"
     params:
       target_url:
         type: string
@@ -101,11 +108,9 @@ actions:
       oast_canary_domain:
         type: string
         required: true
-        scope_checked: false
       penta_canary_token:
         type: string
         required: true
-        scope_checked: false
     output:
       format: jsonl
       ingest_as: ai_canary_probe

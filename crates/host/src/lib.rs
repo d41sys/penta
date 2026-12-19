@@ -1,12 +1,15 @@
 //! Shared Layer-3 workbench host controller, dynamic [`BlockRegistry`], and authenticated
 //! daemon IPC protocol used across `apps/desktop`, `apps/cli`, and `apps/daemon`.
 
+pub mod client;
 pub mod ipc;
+pub mod jobs;
 pub mod registry;
+pub mod runtime;
 
 pub use ipc::{
     DaemonRequest, DaemonResponse, IpcError, MAX_IPC_FRAME_BYTES, decode_request, encode_response,
-    verify_token,
+    encode_stream_frame, verify_token,
 };
 pub use registry::{BlockInstance, BlockInstanceId, BlockRegistry, RegistryError};
 
@@ -34,62 +37,42 @@ impl HostController {
     /// Handle a single [`HostCommand`] and return a structured [`DaemonResponse`].
     pub fn handle_command(&mut self, id: u64, cmd: HostCommand) -> DaemonResponse {
         match cmd {
-            HostCommand::Ping => DaemonResponse {
-                api_version: PROTOCOL_API_VERSION,
+            HostCommand::Ping => DaemonResponse::ok(
                 id,
-                ok: true,
-                event: Some(HostEvent::Pong {
+                HostEvent::Pong {
                     api_version: PROTOCOL_API_VERSION,
-                }),
-                error: None,
-            },
-            HostCommand::ListBlocks => DaemonResponse {
-                api_version: PROTOCOL_API_VERSION,
+                },
+            ),
+            HostCommand::ListBlocks => DaemonResponse::ok(
                 id,
-                ok: true,
-                event: Some(HostEvent::BlocksChanged {
+                HostEvent::BlocksChanged {
                     count: self.blocks.list().len(),
-                }),
-                error: None,
-            },
+                },
+            ),
             HostCommand::OpenBlock { block_id } => match self.blocks.open_instance(&block_id, None)
             {
-                Ok(inst) => DaemonResponse {
-                    api_version: PROTOCOL_API_VERSION,
+                Ok(inst) => DaemonResponse::ok(
                     id,
-                    ok: true,
-                    event: Some(HostEvent::Notice {
+                    HostEvent::Notice {
                         message: format!("opened {} (#{})", inst.block_id, inst.instance_id.0),
-                    }),
-                    error: None,
-                },
-                Err(err) => DaemonResponse {
-                    api_version: PROTOCOL_API_VERSION,
-                    id,
-                    ok: false,
-                    event: None,
-                    error: Some(err.to_string()),
-                },
+                    },
+                ),
+                Err(err) => DaemonResponse::err(id, err.to_string()),
             },
-            HostCommand::ReloadPlugins => DaemonResponse {
-                api_version: PROTOCOL_API_VERSION,
+            HostCommand::ReloadPlugins => DaemonResponse::ok(
                 id,
-                ok: true,
-                event: Some(HostEvent::PluginsReloaded {
+                HostEvent::PluginsReloaded {
                     loaded: 0,
                     failed: 0,
-                }),
-                error: None,
-            },
-            HostCommand::SendToRepeater { exchange_id } => DaemonResponse {
-                api_version: PROTOCOL_API_VERSION,
+                },
+            ),
+            HostCommand::SendToRepeater { exchange_id } => DaemonResponse::ok(
                 id,
-                ok: true,
-                event: Some(HostEvent::Notice {
+                HostEvent::Notice {
                     message: format!("queued exchange {exchange_id} for Repeater"),
-                }),
-                error: None,
-            },
+                },
+            ),
+            _ => DaemonResponse::err(id, "this command is served by the job manager"),
         }
     }
 }

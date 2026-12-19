@@ -3,8 +3,11 @@
 pub mod bench_cmd;
 pub mod describe_cmd;
 pub mod doctor;
+pub mod jobs_cmd;
 pub mod openapi_cmd;
+pub mod poc_cmd;
 pub mod proof_verifier;
+pub mod review_cmd;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -17,8 +20,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
-    AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
-    ReplayLlmBackend, ScanFormat, ingest_scan_output, run_autonomous_loop,
+    AutonomousConfig, AutonomousContext, AutonomousRunOptions, CredentialVault, IntelClient,
+    ReplayLlmBackend, ScanFormat, cve_intel, exploit_search, ingest_apk_manifest,
+    ingest_aws_iam_policy, ingest_scan_output, run_autonomous_loop,
+    run_autonomous_loop_with_options,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
@@ -30,17 +35,19 @@ use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
 use domain::{
     AssetGraph, BlobStore, ConfinedRepo, EventBus, ExportRedactionGate, ExportRedactor,
     FindingRecord, FindingRetestInput, HeaderList, WorkspaceLayout, WorkspaceManifest,
-    WorkspaceStore, enrich_findings_with_retests, export_executive_report_html,
-    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_traffic_har, export_traffic_har_redacted, export_workspace_archive, import_traffic_har,
-    load_manifest, redact_enriched_findings, restore_workspace_archive, sha256_hex,
+    WorkspaceStore, embed_engagement_csv, embed_engagement_html, embed_engagement_json,
+    embed_engagement_sarif, engagement_markdown_section, enrich_findings_with_retests,
+    export_executive_report_html, export_findings_csv, export_findings_json,
+    export_findings_markdown, export_findings_sarif, export_traffic_har,
+    export_traffic_har_redacted, export_workspace_archive, import_traffic_har, load_manifest,
+    redact_enriched_findings, restore_workspace_archive, save_manifest, sha256_hex,
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
     JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginRegistry, ReSession,
     handle_mcp_server_request_with_ctx,
 };
-use policy::ScopePolicy;
+use policy::{Authorizer, Engagement, ScopePolicy, Target};
 use protect::keychain::EncryptedFileKeySealer;
 use protect::{
     AccessBundle, CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa,
@@ -139,9 +146,23 @@ enum Commands {
         status_code: Option<u16>,
         #[arg(long)]
         notes: Option<String>,
+        /// Re-run this stored PoC against a lab target and record the result instead of a hand-written verdict.
+        #[arg(long)]
+        replay: Option<String>,
+        /// The lab target (started with `poc up`) that `--replay` runs against.
+        #[arg(long)]
+        target: Option<String>,
+        /// Run `--replay` against the built-in practice lab.
+        #[arg(long, default_value_t = false)]
+        lab: bool,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Proofs of concept: import, reproduce in a lab, explain, verify a fix, write detections.
+    Poc {
+        #[command(subcommand)]
+        action: poc_cmd::PocCommands,
     },
     /// Full-text search (SQLite FTS5) over captured workspace HTTP traffic.
     Search {
@@ -193,9 +214,66 @@ enum Commands {
         api_key_env: Option<String>,
         #[arg(long)]
         session_id: Option<String>,
+        #[command(flatten)]
+        reviewer: review_cmd::ReviewerOptions,
+        /// Run a coordinator that delegates to web, API/auth, code, binary, cloud and AI
+        /// specialists, all under one engagement and one budget.
+        #[arg(long)]
+        swarm: bool,
+        /// Model for the coordinator and the code, binary and AI specialists (swarm only).
+        #[arg(long)]
+        reasoning_model: Option<String>,
+        /// Tokens the whole agent tree may spend (swarm only).
+        #[arg(long, default_value_t = 1_000_000)]
+        budget_tokens: u64,
+        /// A repository checkout the agent may read (needed for the code specialist).
+        #[arg(long)]
+        repo: Option<PathBuf>,
         /// Deterministically replay a previously recorded LLM session ID offline.
         #[arg(long)]
         replay_session: Option<String>,
+        /// Keep the run offline: no CVE/KEV/EPSS or exploit-index lookups (on by default).
+        #[arg(long)]
+        offline_intel: bool,
+        /// Send intel lookups through this proxy (http, https, socks5 or socks5h URL with port).
+        #[arg(long)]
+        intel_proxy: Option<String>,
+    },
+    /// Have an independent reviewer, with a fresh context, try to refute a stored finding and
+    /// record its verdict (confirm, refute or unsure).
+    Review {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Finding id.
+        #[arg(long)]
+        finding: String,
+        #[command(flatten)]
+        model: review_cmd::ModelOptions,
+        #[command(flatten)]
+        reviewer: review_cmd::ReviewerOptions,
+    },
+    /// List the agent trees recorded in a workspace (coordinator and specialists).
+    Agents {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Only this run.
+        #[arg(long)]
+        root: Option<String>,
+    },
+    /// Look up public vulnerability intelligence (CVE record, CISA KEV, EPSS, exploit index)
+    /// through Penta's fixed intel-egress allowlist.
+    Intel {
+        /// Send lookups through this proxy (http, https, socks5 or socks5h URL with port).
+        #[arg(long, global = true)]
+        proxy: Option<String>,
+        #[command(subcommand)]
+        action: IntelCommands,
+    },
+    /// The engagement record that authorizes agent work: who authorized it, what it covers and
+    /// until when. Agent runs refuse to start without an active one.
+    Engagement {
+        #[command(subcommand)]
+        action: EngagementCommands,
     },
     /// Infisical-class protection commands: secret/PII scanning, export redaction, and honeytokens.
     Protect {
@@ -222,17 +300,52 @@ enum Commands {
         #[command(subcommand)]
         action: ArchiveCommands,
     },
-    /// Deterministically ingest external scanner output (`nmap`, `nuclei`, `httpx`, `ffuf`) into the workspace ledger.
+    /// Deterministically ingest external tool output into the workspace ledger. `--format` is a
+    /// scan format (`nmap`, `nuclei`, `httpx`, `ffuf`, `trivy`, `capa`, `floss`, `sarif`,
+    /// `host_list`, `prowler`, `kube_bench`, `checkov`, `osv`, `cyclonedx`, `js`, `k8s_rbac`,
+    /// `bloodhound`), `apk` (an Android package) or `aws-iam` (a policy document, needs `--principal`).
     Ingest {
         #[arg(long)]
         workspace: PathBuf,
-        #[arg(long, value_enum)]
-        format: IngestFormat,
+        #[arg(long)]
+        format: String,
         #[arg(long)]
         input: PathBuf,
+        /// Asset id of the identity an `aws-iam` policy belongs to, for example `aws:iam:<role-arn>`.
+        #[arg(long)]
+        principal: Option<String>,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Compare two binaries (ELF, Mach-O or PE): sections, strings, imports and mitigations that changed.
+    ReDiff {
+        #[arg(long)]
+        left: PathBuf,
+        #[arg(long)]
+        right: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Index related binaries and print a YARA-X rule from the rare strings, imports and sections they all share.
+    ReFamily {
+        /// A sample of the family; give at least two.
+        #[arg(long = "sample", required = true, num_args = 1..)]
+        samples: Vec<PathBuf>,
+        #[arg(long, default_value = "family")]
+        rule_name: String,
+    },
+    /// Decide whether a CVE is patched: installed version against the advisory's fixed version, and optionally lifted code or strings against its guard and vulnerable patterns.
+    PatchCheck {
+        /// JSON advisory: `cve_id`, `package`, `ecosystem`, `fixed_version`, `required_guard_patterns`, `vulnerable_patterns`.
+        #[arg(long)]
+        advisory: PathBuf,
+        #[arg(long)]
+        installed: Option<String>,
+        /// Text file of lifted code or strings from the installed build.
+        #[arg(long)]
+        code: Option<PathBuf>,
     },
     /// Dissect a protocol capture (`pcap`, `ble`, `can`, `modbus`) or triage a crash trace (`crash`), optionally promoting findings to the workspace ledger.
     IngestCapture {
@@ -393,6 +506,21 @@ enum Commands {
         #[command(subcommand)]
         action: CtlCommands,
     },
+    /// Agent jobs that run in the daemon: queue them, follow them, resume them.
+    Jobs {
+        #[command(subcommand)]
+        action: jobs_cmd::JobsCommands,
+    },
+    /// Jobs on a schedule that report what changed since the last run.
+    Watch {
+        #[command(subcommand)]
+        action: jobs_cmd::WatchCommands,
+    },
+    /// Tool calls a background job is waiting to be allowed to make.
+    Approvals {
+        #[command(subcommand)]
+        action: jobs_cmd::ApprovalsCommands,
+    },
     /// Search Penta's built-in manual and architecture reference.
     Docs {
         /// Optional search term filtering built-in topics.
@@ -456,6 +584,32 @@ enum BenchCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum IntelCommands {
+    /// CVE record with CVSS, CISA KEV membership and EPSS score.
+    Cve {
+        /// CVE identifier, e.g. CVE-2021-44228.
+        id: String,
+    },
+    /// Search the public exploit index.
+    Exploits {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+}
+
+/// The one client for public intel feeds; every request goes through the policy allowlist.
+fn intel_client(proxy: Option<&str>) -> Result<IntelClient, String> {
+    let mut egress = policy::IntelEgress::new().map_err(|e| e.to_string())?;
+    if let Some(proxy) = proxy {
+        egress = egress
+            .with_upstream_proxy(proxy)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(IntelClient::new(egress))
+}
+
+#[derive(Debug, Subcommand)]
 enum LabCommands {
     /// List bundled loopback-only practice labs.
     List,
@@ -506,6 +660,45 @@ enum McpCommands {
         /// Source folder served by `source_list`, `source_read` and `source_grep`.
         #[arg(long)]
         source: Option<PathBuf>,
+        /// Also offer the tools that send traffic to a target or write to the workspace (active
+        /// scan, Intruder, race, desync, TLS grade, OAST, browser check, plugin actions). Each
+        /// call still needs an engagement in force and obeys the scope and approval rules.
+        #[arg(long)]
+        allow_active: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EngagementCommands {
+    /// Write the workspace's engagement record (replaces an existing one).
+    Set {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Who authorized the testing.
+        #[arg(long)]
+        authorizer: String,
+        #[arg(long, default_value = "")]
+        organization: String,
+        #[arg(long, default_value = "")]
+        contact: String,
+        /// Contract, ticket or authorization letter reference.
+        #[arg(long)]
+        reference: Option<String>,
+        /// A host, wildcard host (`*.example.com`), CIDR range or repository (repeatable). A
+        /// bare `*` is refused.
+        #[arg(long = "target", required = true)]
+        targets: Vec<String>,
+        /// The engagement ends this many days from now.
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+        /// Allow reads only.
+        #[arg(long = "passive-only", default_value_t = false)]
+        passive_only: bool,
+    },
+    /// Print the engagement record and whether it is active now.
+    Show {
+        #[arg(long)]
+        workspace: PathBuf,
     },
 }
 
@@ -787,21 +980,21 @@ enum ArchiveCommands {
     },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum IngestFormat {
-    Nmap,
-    Nuclei,
-    Httpx,
-    Ffuf,
+/// What `penta ingest --format` names.
+enum IngestKind {
+    Scan(ScanFormat),
+    Apk,
+    AwsIam,
 }
 
-impl From<IngestFormat> for ScanFormat {
-    fn from(value: IngestFormat) -> Self {
-        match value {
-            IngestFormat::Nmap => Self::NmapXml,
-            IngestFormat::Nuclei => Self::NucleiJsonl,
-            IngestFormat::Httpx => Self::HttpxJson,
-            IngestFormat::Ffuf => Self::FfufJson,
+impl IngestKind {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "apk" => Ok(Self::Apk),
+            "aws-iam" | "aws_iam" => Ok(Self::AwsIam),
+            other => ScanFormat::parse(other)
+                .map(Self::Scan)
+                .ok_or_else(|| format!("unknown ingest format '{raw}'")),
         }
     }
 }
@@ -1603,12 +1796,77 @@ fn execute_bench_compare_cmd(opts: &BenchCompareOptions<'_>) -> Result<ExitCode,
 }
 
 fn scope_policy_from_manifest(manifest: &WorkspaceManifest) -> ScopePolicy {
-    ScopePolicy::new(
-        manifest.scope.allow.clone(),
-        manifest.scope.deny.clone(),
-        manifest.scope.allow_loopback_lab,
-    )
-    .with_passive_only_lock(manifest.scope.passive_only_lock)
+    manifest.scope_policy()
+}
+
+fn unix_ms_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn run_engagement_command(action: EngagementCommands) -> Result<(), String> {
+    match action {
+        EngagementCommands::Set {
+            workspace,
+            authorizer,
+            organization,
+            contact,
+            reference,
+            targets,
+            days,
+            passive_only,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let mut manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+            let targets = targets
+                .iter()
+                .map(|t| Target::parse(t))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            let now = unix_ms_now();
+            let mut record = Engagement::new(
+                format!("ENG-{now}"),
+                Authorizer {
+                    name: authorizer,
+                    organization,
+                    contact,
+                    reference,
+                },
+                targets,
+                now,
+                now.saturating_add(i64::from(days) * 86_400_000),
+            );
+            record.rules.passive_only = passive_only;
+            record.check_active(now).map_err(|e| e.to_string())?;
+            manifest.engagement = Some(record);
+            save_manifest(&layout, &manifest).map_err(|e| e.to_string())?;
+            println!("Engagement recorded in {}.", layout.config_file.display());
+            Ok(())
+        }
+        EngagementCommands::Show { workspace } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+            match &manifest.engagement {
+                None => println!("No engagement record: agent runs are refused."),
+                Some(record) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &record.report_summary(&policy::engagement::trusted_engagement_keys())
+                        )
+                        .map_err(|e| e.to_string())?
+                    );
+                    match record.check_active(unix_ms_now()) {
+                        Ok(()) => println!("Active now."),
+                        Err(err) => println!("Not active: {err}"),
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn canonical_vault_key(env: &str, folder: &str, name: &str) -> String {
@@ -2297,16 +2555,100 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
     }
 }
 
+fn execute_re_diff_cmd(left: &Path, right: &Path, as_json: bool) -> Result<(), String> {
+    let triage = |path: &Path| {
+        let bytes = read_bounded_bytes_no_symlink(path, MAX_INGEST_FILE_BYTES)?;
+        domain::static_re::triage_binary(&bytes)
+            .map_err(|e| format!("cannot triage '{}': {e}", path.display()))
+    };
+    let report = domain::diff_binary_reports(&triage(left)?, &triage(right)?);
+    if as_json {
+        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        println!(
+            "similarity {:.3}, size delta {} bytes, {} section change(s), +{}/-{} imports, +{}/-{} strings, {} mitigation change(s)",
+            report.jaccard_similarity,
+            report.size_delta,
+            report.section_diffs.len(),
+            report.added_imports.len(),
+            report.removed_imports.len(),
+            report.added_strings.len(),
+            report.removed_strings.len(),
+            report.mitigation_deltas.len(),
+        );
+    }
+    Ok(())
+}
+
+fn execute_re_family_cmd(samples: &[PathBuf], rule_name: &str) -> Result<(), String> {
+    if samples.len() < 2 {
+        return Err("a family needs at least two --sample files".to_string());
+    }
+    let mut index = domain::CorpusPivotIndex::new();
+    let mut hashes = Vec::new();
+    for path in samples {
+        let bytes = read_bounded_bytes_no_symlink(path, MAX_INGEST_FILE_BYTES)?;
+        let report = domain::static_re::triage_binary(&bytes)
+            .map_err(|e| format!("cannot triage '{}': {e}", path.display()))?;
+        index.insert_report(&report)?;
+        hashes.push(report.sha256);
+    }
+    let refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
+    let rule = index
+        .generate_family_yara_x_rule(rule_name, &refs)
+        .map_err(|e| format!("no family rule: {e}"))?;
+    println!("{rule}");
+    Ok(())
+}
+
+fn execute_patch_check_cmd(
+    advisory: &Path,
+    installed: Option<&str>,
+    code: Option<&Path>,
+) -> Result<(), String> {
+    let advisory: domain::CvePatchAdvisory =
+        serde_json::from_str(&read_bounded_utf8_file(advisory, MAX_INGEST_FILE_BYTES)?)
+            .map_err(|e| format!("invalid advisory JSON: {e}"))?;
+    let code = code
+        .map(|p| read_bounded_utf8_file(p, MAX_INGEST_FILE_BYTES))
+        .transpose()?;
+    let assessment = domain::evaluate_cve_patch_status(&advisory, installed, code.as_deref());
+    let text = serde_json::to_string_pretty(&assessment).map_err(|e| e.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
 fn execute_ingest_cmd(
     workspace: &Path,
-    format: IngestFormat,
+    format: &str,
     input: &Path,
+    principal: Option<&str>,
     as_json: bool,
 ) -> Result<(), String> {
-    let raw = read_bounded_utf8_file(input, MAX_INGEST_FILE_BYTES)?;
+    let kind = IngestKind::parse(format)?;
     let layout = WorkspaceLayout::from_root(workspace);
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-    let report = ingest_scan_output(format.into(), &raw, &store)?;
+    let report = match kind {
+        IngestKind::Scan(scan) => {
+            let raw = read_bounded_utf8_file(input, MAX_INGEST_FILE_BYTES)?;
+            ingest_scan_output(scan, &raw, &store)?
+        }
+        IngestKind::Apk => {
+            let bytes = read_bounded_bytes_no_symlink(input, MAX_INGEST_FILE_BYTES)?;
+            let name = input
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("app.apk");
+            ingest_apk_manifest(&bytes, name, &store)?
+        }
+        IngestKind::AwsIam => {
+            let principal = principal
+                .ok_or_else(|| "--format aws-iam needs --principal <asset id>".to_string())?;
+            let raw = read_bounded_utf8_file(input, MAX_INGEST_FILE_BYTES)?;
+            ingest_aws_iam_policy(principal, &raw, &store)?
+        }
+    };
     if as_json {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         println!("{text}");
@@ -2531,8 +2873,13 @@ fn render_workspace_export(
             let cvss4 = store
                 .list_finding_cvss4_vectors()
                 .map_err(|e| e.to_string())?;
-            let enriched =
+            let mut enriched =
                 enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4);
+            if agent::RefutePolicy::load(store).map_err(|e| e.to_string())?
+                == agent::RefutePolicy::Gate
+            {
+                enriched = domain::withhold_unreviewed(enriched);
+            }
 
             let (items, pre_count) = if no_redact {
                 (enriched, 0)
@@ -2540,16 +2887,45 @@ fn render_workspace_export(
                 redact_enriched_findings(&enriched, &redactor)
             };
 
+            let engagement = load_manifest(layout)
+                .ok()
+                .and_then(|m| m.engagement)
+                .map(|e| e.report_summary(&policy::engagement::trusted_engagement_keys()));
             let raw_rendered = match format {
-                ExportFormat::Md => export_findings_markdown(&items),
-                ExportFormat::Sarif => export_findings_sarif(&items),
+                ExportFormat::Md => {
+                    let body = export_findings_markdown(&items);
+                    engagement.as_ref().map_or_else(
+                        || body.clone(),
+                        |e| format!("{}{body}", engagement_markdown_section(e)),
+                    )
+                }
+                ExportFormat::Sarif => {
+                    let body = export_findings_sarif(&items);
+                    engagement
+                        .as_ref()
+                        .map_or_else(|| body.clone(), |e| embed_engagement_sarif(&body, e))
+                }
                 ExportFormat::Html => {
                     let coverage = store.list_coverage_entries().map_err(|e| e.to_string())?;
                     let passive = store.list_passive_alerts(1000).map_err(|e| e.to_string())?;
-                    export_executive_report_html(manifest_name, &items, &coverage, &passive)
+                    let html =
+                        export_executive_report_html(manifest_name, &items, &coverage, &passive);
+                    engagement
+                        .as_ref()
+                        .map_or_else(|| html.clone(), |e| embed_engagement_html(&html, e))
                 }
-                ExportFormat::Json => export_findings_json(&items),
-                ExportFormat::Csv => export_findings_csv(&items),
+                ExportFormat::Json => {
+                    let body = export_findings_json(&items);
+                    engagement
+                        .as_ref()
+                        .map_or_else(|| body.clone(), |e| embed_engagement_json(&body, e))
+                }
+                ExportFormat::Csv => {
+                    let body = export_findings_csv(&items);
+                    engagement
+                        .as_ref()
+                        .map_or_else(|| body.clone(), |e| embed_engagement_csv(&body, e))
+                }
                 ExportFormat::Har => String::new(),
             };
 
@@ -2723,7 +3099,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 workspace,
                 proxy_url,
                 source,
-            } => serve_mcp_stdio(&workspace, proxy_url, source.as_deref()).await,
+                allow_active,
+            } => serve_mcp_stdio(&workspace, proxy_url, source.as_deref(), allow_active).await,
         },
         Commands::Export {
             workspace,
@@ -2772,8 +3149,16 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             verdict,
             status_code,
             notes,
+            replay,
+            target,
+            lab,
             json: as_json,
         } => {
+            if let Some(poc_id) = replay {
+                return poc_cmd::retest_replay(&workspace, &poc_id, &finding, target, lab)
+                    .await
+                    .map(|()| ExitCode::SUCCESS);
+            }
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
@@ -2786,6 +3171,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         status_code,
                         summary: notes.as_deref().unwrap_or(""),
                         evidence_blob_hash: None,
+                        poe_level: None,
                     },
                     Some(&bus),
                 )
@@ -2900,7 +3286,14 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             model,
             api_key_env,
             session_id,
+            reviewer,
+            swarm,
+            reasoning_model,
+            budget_tokens,
+            repo,
             replay_session,
+            offline_intel,
+            intel_proxy,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
@@ -2926,39 +3319,73 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     &bus,
                     &vault,
                     None,
+                    manifest.engagement.as_ref(),
                 )
                 .await
                 .map_err(|e| e.to_string())?
             } else {
-                let kind = match provider.to_ascii_lowercase().as_str() {
-                    "anthropic" => LlmProviderKind::Anthropic,
-                    "ollama" => LlmProviderKind::Ollama,
-                    _ => LlmProviderKind::OpenAiCompatible,
+                let model_opts = review_cmd::ModelOptions {
+                    provider,
+                    base_url,
+                    model,
+                    api_key_env,
                 };
-                let api_key = api_key_env.and_then(|env_name| std::env::var(env_name).ok());
-                let backend = HttpLlmBackend::new(
-                    ModelProfile {
-                        id: "cli".to_string(),
-                        provider: kind,
-                        base_url,
-                        model,
-                        limits_override: None,
-                    },
-                    api_key,
+                let refute = reviewer.refute(&model_opts, &store, unix_ms_now())?;
+                if swarm {
+                    let engagement = manifest.engagement.clone().ok_or_else(|| {
+                        "agent runs need an active engagement; create one with `engagement create`"
+                            .to_string()
+                    })?;
+                    let (answer, nodes) = review_cmd::run_swarm(review_cmd::SwarmRun {
+                        root_id: cfg.session_id.clone(),
+                        objective: &objective,
+                        model: &model_opts,
+                        reasoning_model,
+                        budget_tokens,
+                        repo,
+                        refute,
+                        engagement,
+                        policy,
+                        store,
+                        blobs,
+                    })
+                    .await?;
+                    review_cmd::print_agent_tree(&nodes);
+                    println!("{answer}");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                let backend = review_cmd::http_backend(
+                    &model_opts.provider,
+                    &model_opts.base_url,
+                    &model_opts.model,
+                    model_opts.api_key_env.as_deref(),
                 );
-                run_autonomous_loop(
-                    &backend,
-                    &cfg,
-                    &objective,
-                    &policy,
-                    &store,
-                    Some(&blobs),
-                    &bus,
-                    &vault,
-                    None,
-                )
-                .await
-                .map_err(|e| e.to_string())?
+                let ctx = AutonomousContext {
+                    policy: &policy,
+                    store: &store,
+                    blobs: Some(&blobs),
+                    bus: &bus,
+                    vault: &vault,
+                    vault_broker: None,
+                    proxy_url: None,
+                };
+                let tools =
+                    workflow::tools::workspace_tools(&layout.root).map_err(|e| e.to_string())?;
+                let mut options = AutonomousRunOptions {
+                    engagement: manifest.engagement.clone().map(std::sync::Arc::new),
+                    workspace_dir: Some(layout.root.clone()),
+                    refute,
+                    repo_root: repo,
+                    ..AutonomousRunOptions::default()
+                }
+                .with_tools(std::sync::Arc::new(tools));
+                if !offline_intel {
+                    options = options
+                        .with_intel(std::sync::Arc::new(intel_client(intel_proxy.as_deref())?));
+                }
+                run_autonomous_loop_with_options(&backend, &cfg, &objective, &ctx, &options)
+                    .await
+                    .map_err(|e| e.to_string())?
             };
             println!(
                 "Agent finished in {} turn(s), {} tool call(s), {} verified finding(s).",
@@ -2969,6 +3396,31 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             println!("{}", summary.final_answer);
             Ok(())
         }
+        Commands::Review {
+            workspace,
+            finding,
+            model,
+            reviewer,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+            let policy = scope_policy_from_manifest(&manifest);
+            review_cmd::run_review(
+                &workspace,
+                &finding,
+                &model,
+                &reviewer,
+                manifest.engagement.clone(),
+                &policy,
+                unix_ms_now(),
+            )
+            .await
+        }
+        Commands::Agents { workspace, root } => {
+            review_cmd::list_agents(&workspace, root.as_deref())
+        }
+        Commands::Engagement { action } => run_engagement_command(action),
+        Commands::Poc { action } => poc_cmd::run(action).await,
         Commands::Protect { action } => match action {
             ProtectCommands::Scan {
                 path,
@@ -3153,6 +3605,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     baseline_snapshot: None,
                     current_snapshot: None,
                     approved_nodes: approved_nodes.into_iter().collect(),
+                    engagement: manifest.engagement.clone(),
                 };
                 let state = run_workflow(
                     &spec,
@@ -3277,8 +3730,16 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             workspace,
             format,
             input,
+            principal,
             json: as_json,
-        } => execute_ingest_cmd(&workspace, format, &input, as_json),
+        } => execute_ingest_cmd(&workspace, &format, &input, principal.as_deref(), as_json),
+        Commands::ReDiff { left, right, json } => execute_re_diff_cmd(&left, &right, json),
+        Commands::ReFamily { samples, rule_name } => execute_re_family_cmd(&samples, &rule_name),
+        Commands::PatchCheck {
+            advisory,
+            installed,
+            code,
+        } => execute_patch_check_cmd(&advisory, installed.as_deref(), code.as_deref()),
         Commands::IngestCapture {
             workspace,
             format,
@@ -3294,6 +3755,23 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             promote_findings,
             as_json,
         }),
+        Commands::Intel { proxy, action } => {
+            let client = intel_client(proxy.as_deref())?;
+            let rendered = match action {
+                IntelCommands::Cve { id } => {
+                    let intel = cve_intel(&id, &client).await.map_err(|e| e.to_string())?;
+                    serde_json::to_string_pretty(&intel)
+                }
+                IntelCommands::Exploits { query, limit } => {
+                    let hits = exploit_search(&query, limit, &client)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_string_pretty(&hits)
+                }
+            };
+            println!("{}", rendered.map_err(|e| e.to_string())?);
+            Ok(())
+        }
         Commands::Doctor {
             workspace,
             plugins_dir,
@@ -3529,6 +4007,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
         },
+        Commands::Jobs { action } => jobs_cmd::jobs(action).await,
+        Commands::Watch { action } => jobs_cmd::watch(action).await,
+        Commands::Approvals { action } => jobs_cmd::approvals(action).await,
         Commands::Docs { query } => {
             let topics: &[(&str, &str)] = &[
                 (
@@ -3554,6 +4035,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 (
                     "daemon",
                     "Run `daemon <workspace>` with `PENTA_DAEMON_TOKEN` to host persistent `host` sessions across window restarts.",
+                ),
+                (
+                    "jobs",
+                    "Run `penta jobs submit --workspace <dir> \"<objective>\" --budget-usd 5` to queue an agent job in the daemon; it keeps running with the desktop closed and pauses at its limits. Follow it with `penta jobs attach <id>`; a call that needs your approval waits in `penta approvals list` while the job goes on.",
                 ),
                 (
                     "search-files",
@@ -3712,6 +4197,7 @@ async fn serve_mcp_stdio(
     workspace: &Path,
     proxy_url: Option<String>,
     source: Option<&Path>,
+    allow_active: bool,
 ) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
@@ -3739,8 +4225,10 @@ async fn serve_mcp_stdio(
         .transpose()
         .map_err(|e| format!("cannot open source folder: {e}"))?;
     let verifier = proof_verifier::ProofGateVerifier;
+    let tools = workflow::tools::workspace_tools(&layout.root).map_err(|e| e.to_string())?;
     // The scope is read again on every call, so a change made in the desktop app applies at once.
     let scope_layout = layout.clone();
+    let engagement_layout = layout.clone();
     let ctx = McpWriteContext {
         scope: Box::new(move || {
             load_manifest(&scope_layout)
@@ -3752,8 +4240,23 @@ async fn serve_mcp_stdio(
         repo,
         workspace: layout.root.clone(),
         proxy_url: proxy_url.or_else(|| std::env::var("PENTA_PROXY_URL").ok()),
+        proxy_ca_spki: std::env::var("PENTA_PROXY_CA_SPKI").ok(),
         verifier: Some(&verifier),
+        engagement: Box::new(move || {
+            load_manifest(&engagement_layout)
+                .map(|m| m.engagement)
+                .map_err(|e| e.to_string())
+        }),
         docker: None,
+        tools: Some(&tools),
+        allow_active,
+        pacer: policy::EgressPacer::from_profile(policy::NoiseProfile::from_str_lossy(
+            &store
+                .get_kv("noise_profile")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "balanced".to_string()),
+        )),
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -3762,6 +4265,11 @@ async fn serve_mcp_stdio(
 }
 
 fn main() -> ExitCode {
+    // A sandboxed tool's route to the proxy: relay a loopback port to the job's socket, then run
+    // the tool. Nothing else runs in this mode.
+    if let Some(code) = policy::egress_relay::run_helper_if_invoked() {
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     // Windows defaults the main thread to a 1 MiB stack, which overflows in debug builds
     // when parsing the full CLI tree and polling the top-level async dispatch future.
     const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -4153,8 +4661,13 @@ mod tests {
             repo: None,
             workspace: PathBuf::new(),
             proxy_url: None,
+            proxy_ca_spki: None,
             verifier: None,
+            engagement: Box::new(|| Ok(None)),
             docker: None,
+            tools: None,
+            allow_active: false,
+            pacer: policy::EgressPacer::from_profile(policy::NoiseProfile::Balanced),
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)
             .await

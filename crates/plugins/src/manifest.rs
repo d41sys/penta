@@ -153,8 +153,34 @@ pub struct McpRuntime {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContainerRuntime {
     pub image: String,
+    /// Program and fixed leading arguments, run instead of the image's own entrypoint.
     #[serde(default)]
     pub entrypoint: Vec<String>,
+    /// Numeric `uid[:gid]` the container runs as. For an image whose files only one non-root
+    /// user can read: `--cap-drop=ALL` takes root's override away, so root cannot read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Absolute directory the container starts in (`--workdir`). For a tool that writes into
+    /// its working directory while the root filesystem is read-only: point it at `/tmp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+}
+
+fn is_valid_container_workdir(dir: &str) -> bool {
+    dir.starts_with('/')
+        && dir.len() <= 128
+        && dir
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+        && !dir.split('/').any(|seg| seg == "..")
+}
+
+fn is_valid_container_user(user: &str) -> bool {
+    let numeric = |s: &str| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit());
+    match user.split_once(':') {
+        Some((uid, gid)) => numeric(uid) && numeric(gid),
+        None => numeric(user),
+    }
 }
 
 /// Where a host process starts. Every choice is a directory inside the workspace, and the
@@ -184,6 +210,16 @@ pub struct HostRuntime {
     pub requires: Vec<String>,
     #[serde(default)]
     pub cwd: HostCwd,
+    /// Loopback ports (1024 and up, at most 4) the tool may bind and connect to besides the
+    /// proxy, for a tool that starts its own local server. Needs `network: proxy_required`.
+    ///
+    /// Residual exposure on macOS: Seatbelt allows the port, not its owner. While the run lasts,
+    /// other local processes can connect to the tool's listener, and the tool can connect to
+    /// whatever else holds the port. The runner refuses to start when something already
+    /// listens on a declared port; a service that starts later is not covered. Linux gives the
+    /// run a private loopback and has no such exposure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_ports: Vec<u16>,
 }
 
 /// A coding-agent skill folder copied into `<workspace>/skills/<id>/`.
@@ -227,6 +263,12 @@ pub struct EnvVar {
     pub required: bool,
     #[serde(default)]
     pub description: Option<String>,
+    /// Name of a `scope_checked` action parameter this variable's value must equal, for a
+    /// variable that holds an endpoint the tool connects to (a vault URL the tool reads from
+    /// its environment). A run whose value differs is refused, and an action without that
+    /// parameter does not receive the variable at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub must_match_param: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +280,8 @@ pub enum OutputFormat {
     Md,
     Pdf,
     Csv,
+    /// Plain text, one record per line.
+    Txt,
 }
 
 impl OutputFormat {
@@ -250,6 +294,7 @@ impl OutputFormat {
             Self::Md => "md",
             Self::Pdf => "pdf",
             Self::Csv => "csv",
+            Self::Txt => "txt",
         }
     }
 }
@@ -260,7 +305,8 @@ pub struct ActionOutputFile {
     /// Relative glob: `*` and `?` inside one path segment, no `**`.
     pub path_glob: String,
     pub format: OutputFormat,
-    /// `finding_candidate` (Findings), `asset_<kind>` (asset graph) or `artifact` (kept with the run).
+    /// `finding_candidate` (Findings), `asset_<kind>` (asset graph), `scan:<format>` (a native
+    /// scanner parser) or `artifact` (kept with the run).
     pub ingest_as: String,
 }
 
@@ -269,6 +315,9 @@ pub struct ActionOutputFile {
 pub enum IngestTarget {
     Findings,
     Assets(String),
+    /// The named native scanner parser (`ingest_as: scan:<format>`); the name is checked when
+    /// the run ends, against the formats the agent crate parses.
+    Scan(String),
     Artifact,
 }
 
@@ -280,17 +329,31 @@ impl ActionOutputFile {
     }
 }
 
-/// The sink an `ingest_as` value names (`finding_candidate`, `sarif`, `asset_<kind>` or anything
-/// else, which is kept with the run).
+/// The sink an `ingest_as` value names (`finding_candidate`, `sarif`, `asset_<kind>`,
+/// `scan:<format>` or anything else, which is kept with the run).
 #[must_use]
 pub fn ingest_target(ingest_as: &str) -> IngestTarget {
     match ingest_as {
         "finding_candidate" | "sarif" => IngestTarget::Findings,
-        other => match other.strip_prefix("asset_") {
-            Some(kind) => IngestTarget::Assets(kind.to_string()),
-            None => IngestTarget::Artifact,
-        },
+        other => {
+            if let Some(format) = other.strip_prefix("scan:") {
+                IngestTarget::Scan(format.to_string())
+            } else if let Some(kind) = other.strip_prefix("asset_") {
+                IngestTarget::Assets(kind.to_string())
+            } else {
+                IngestTarget::Artifact
+            }
+        }
     }
+}
+
+/// A scanner format name is lowercase ASCII letters, digits and underscores.
+fn is_scan_format_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// The asset kind an `asset_<kind>` output lands as: a snake_case `AssetKind` name, or one of
@@ -607,6 +670,11 @@ pub struct PluginAction {
     /// Tier 3 only: replaces `runtime.host.command` for this action (a setup step, say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
+    /// What the action can do to the target: `read`, `mutate`, `noisy` (a scanner sending many
+    /// probes), `destructive` or `irreversible`. Left out, a passive action counts as `read` and
+    /// any other as `mutate`. Reads run, the rest ask, destructive ones are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<policy::EffectClass>,
 }
 
 /// Full declarative plugin manifest (`plugin.yaml`).
@@ -1135,6 +1203,15 @@ impl PluginManifest {
             if host.cwd == HostCwd::Source && self.source.is_none() {
                 return Err("runtime.host.cwd 'source' needs a source".to_string());
             }
+            if host.local_ports.len() > 4 || host.local_ports.iter().any(|p| *p < 1024) {
+                return Err(
+                    "runtime.host.local_ports lists at most 4 ports, each 1024 or higher"
+                        .to_string(),
+                );
+            }
+            if !host.local_ports.is_empty() && self.runtime.network != "proxy_required" {
+                return Err("runtime.host.local_ports needs network: proxy_required".to_string());
+            }
         }
         if let Some(skill) = &self.runtime.skill {
             // `.` is the root of the source: a repository whose SKILL.md is at the top.
@@ -1167,7 +1244,10 @@ impl PluginManifest {
                     "env name '{name}' must be 1..=64 of A-Z, 0-9 and '_', not starting with a digit"
                 ));
             }
-            if RESERVED_ENV_NAMES.contains(&name.as_str())
+            // A container's read-only root filesystem leaves a tool with no writable home:
+            // tier 2 may point `HOME` at its tmpfs. A host process keeps the real one.
+            let container_home = name == "HOME" && self.runtime.tier == 2;
+            if (RESERVED_ENV_NAMES.contains(&name.as_str()) && !container_home)
                 || policy::sandbox::is_forbidden_env_key(name)
                 || RESERVED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
             {
@@ -1189,6 +1269,28 @@ impl PluginManifest {
                     ));
                 }
                 (EnvSource::Vault, None) => {}
+            }
+            if let Some(param) = &var.must_match_param {
+                if var.from != EnvSource::Vault {
+                    return Err(format!(
+                        "env '{name}': must_match_param only applies to a vault variable"
+                    ));
+                }
+                let mut declared = false;
+                for action in self.actions.iter().filter(|a| a.params.contains_key(param)) {
+                    declared = true;
+                    if !action.params[param].scope_checked {
+                        return Err(format!(
+                            "env '{name}': parameter '{param}' of action '{}' must be scope_checked",
+                            action.name
+                        ));
+                    }
+                }
+                if !declared {
+                    return Err(format!(
+                        "env '{name}': must_match_param '{param}' is no action's parameter"
+                    ));
+                }
             }
         }
         for action in &self.actions {
@@ -1212,10 +1314,13 @@ impl PluginManifest {
                 let known = matches!(ingest, "finding_candidate" | "sarif" | "artifact")
                     || ingest
                         .strip_prefix("asset_")
-                        .is_some_and(|k| asset_kind_for(k).is_some());
+                        .is_some_and(|k| asset_kind_for(k).is_some())
+                    || ingest
+                        .strip_prefix("scan:")
+                        .is_some_and(is_scan_format_name);
                 if !known {
                     return Err(ctx(format!(
-                        "unsupported ingest_as '{ingest}' (expected finding_candidate, asset_<kind> or artifact)"
+                        "unsupported ingest_as '{ingest}' (expected finding_candidate, asset_<kind>, scan:<format> or artifact)"
                     )));
                 }
                 let fits = match out.target() {
@@ -1226,6 +1331,13 @@ impl PluginManifest {
                     IngestTarget::Assets(_) => {
                         matches!(out.format, OutputFormat::Json | OutputFormat::Jsonl)
                     }
+                    IngestTarget::Scan(_) => matches!(
+                        out.format,
+                        OutputFormat::Json
+                            | OutputFormat::Jsonl
+                            | OutputFormat::Sarif
+                            | OutputFormat::Txt
+                    ),
                     IngestTarget::Artifact => true,
                 };
                 if !fits {
@@ -1395,6 +1507,39 @@ impl PluginManifest {
                         reason:
                             "tier 2 container image must be pinned with @sha256:<64-lowercase-hex>"
                                 .to_string(),
+                    });
+                }
+                if container
+                    .user
+                    .as_deref()
+                    .is_some_and(|u| !is_valid_container_user(u))
+                {
+                    return Err(ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: "runtime.container.user must be a numeric uid or uid:gid"
+                            .to_string(),
+                    });
+                }
+                if container.entrypoint.iter().any(|tok| {
+                    tok.is_empty()
+                        || tok.chars().any(char::is_control)
+                        || tok.split('/').any(|seg| seg == "..")
+                }) {
+                    return Err(ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: "runtime.container.entrypoint tokens must be non-empty, free of control characters and of '..' segments"
+                            .to_string(),
+                    });
+                }
+                if container
+                    .workdir
+                    .as_deref()
+                    .is_some_and(|d| !is_valid_container_workdir(d))
+                {
+                    return Err(ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: "runtime.container.workdir must be an absolute path of letters, digits, '/', '.', '_' and '-'"
+                            .to_string(),
                     });
                 }
             }

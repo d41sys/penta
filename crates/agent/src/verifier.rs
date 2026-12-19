@@ -80,11 +80,11 @@ impl ProofLevel {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::L1Claim => "L1",
-            Self::L2Evidence => "L2",
-            Self::L3Replayed => "L3",
-            Self::L4FixVerified => "L4",
-            Self::L5Formal => "L5",
+            Self::L1Claim => domain::PoeLevel::L1.as_str(),
+            Self::L2Evidence => domain::PoeLevel::L2.as_str(),
+            Self::L3Replayed => domain::PoeLevel::L3.as_str(),
+            Self::L4FixVerified => domain::PoeLevel::L4.as_str(),
+            Self::L5Formal => domain::PoeLevel::L5.as_str(),
         }
     }
 }
@@ -224,6 +224,11 @@ impl Oracle {
                     .map(CompiledOracle::All)
             }
         }
+    }
+
+    /// Whether the oracle holds on `obs`.
+    pub fn evaluate(&self, obs: &Observation) -> Result<bool, VerifyError> {
+        Ok(self.compile(0)?.holds(obs))
     }
 
     /// Reject an oracle that cannot be evaluated, without sending anything.
@@ -457,6 +462,15 @@ pub async fn send_limited(
     match policy.evaluate_url(&req.url, risk) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            policy::note_refused_for_current_job(
+                &policy::EgressTarget {
+                    method: &method_str,
+                    host,
+                    port,
+                    path: Some(parsed.path()),
+                },
+                &reason,
+            );
             return Err(VerifyError::PolicyDenied(reason));
         }
     }
@@ -471,10 +485,19 @@ pub async fn send_limited(
     } else {
         let resolver =
             PinnedResolver::from_system().map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
-        let pinned = resolver
-            .resolve_and_pin(policy, host, port, risk)
-            .await
-            .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+        let pinned = policy::resolve_for_current_job(
+            &resolver,
+            policy,
+            &policy::EgressTarget {
+                method: &method_str,
+                host,
+                port,
+                path: Some(parsed.path()),
+            },
+            risk,
+        )
+        .await
+        .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
         if pinned.is_empty() {
             return Err(VerifyError::PolicyDenied(
                 "DNS pinning returned no allowed addresses".to_string(),
@@ -807,7 +830,7 @@ fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-fn is_sensitive_header(name: &str) -> bool {
+pub(crate) fn is_sensitive_header(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),

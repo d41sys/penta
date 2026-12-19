@@ -622,7 +622,8 @@ fn detect_artifact_format(source_name: &str) -> ArtifactFormat {
         .split_once('?')
         .map_or(without_fragment, |(before, _)| before);
     let lower = path_only.to_ascii_lowercase();
-    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+    // `.gzip` is the name some releases give a gzip-compressed tar archive.
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".gzip") {
         ArtifactFormat::TarGz
     } else if lower.ends_with(".zip") {
         ArtifactFormat::Zip
@@ -1457,6 +1458,8 @@ pub async fn clone_git_source(
         proxy_only: false,
         deny_read: Vec::new(),
         allow_read: Vec::new(),
+        egress: None,
+        local_ports: Vec::new(),
     };
     let mut head = String::new();
     for step in git_clone_steps(source) {

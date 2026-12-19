@@ -11,6 +11,7 @@ pub mod dashboard;
 pub mod decoder;
 pub mod dynamic_re;
 pub mod editor;
+pub mod engagement;
 pub mod extensions;
 pub mod files;
 mod filter_form;

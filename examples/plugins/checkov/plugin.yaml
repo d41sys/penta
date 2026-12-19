@@ -1,0 +1,58 @@
+apiVersion: penta/v1
+id: checkov
+name: checkov
+version: 3.4.15
+summary: Static analysis of Terraform, Kubernetes and Docker files; failed checks become findings with check ids.
+suite: infra-ad-cloud
+license: Apache-2.0
+
+capabilities:
+  - iac-scan
+  - policy-as-code
+
+suggest_when:
+  tech:
+    - terraform
+    - cloudformation
+    - kubernetes
+    - docker
+  asset_types:
+    - repository
+
+risk: passive
+
+runtime:
+  tier: 3
+  ephemeral_supported: false
+  network: proxy_required
+  filesystem: workspace_ro
+  host:
+    command: ["checkov"]
+    requires: ["python>=3.9"]
+    cwd: run
+
+actions:
+  - name: scan_dir
+    description: Scan a directory of infrastructure-as-code. Install the tool first with `pip install checkov`.
+    risk: passive
+    args_template:
+      - "-d"
+      - "{{path}}"
+      - "-o"
+      - "json"
+      - "--quiet"
+      - "--soft-fail"
+      - "--output-file-path"
+      - "checkov-out"
+    params:
+      path:
+        type: path
+        required: true
+        scope_checked: false
+        description: Absolute path of the directory to scan.
+    outputs:
+      - path_glob: checkov-out/results_json.json
+        format: json
+        ingest_as: "scan:checkov_json"
+
+guide: GUIDE.md

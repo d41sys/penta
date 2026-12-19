@@ -12,7 +12,8 @@ use super::model::{
     SEVERITIES, extract_request_from_poc, owasp_class_of, severity_bucket, triage_label,
 };
 use super::{
-    IssueRow, edit, lane_label, lane_tone, now_ms, outcome_label, retest_selected, verdict_tone,
+    IssueRow, challenge_selected, edit, lane_label, lane_tone, now_ms, outcome_label,
+    retest_selected, verdict_tone,
 };
 use crate::App;
 use ui::{self, FadeScroll, Kind, Tokens, space, text as role};
@@ -94,13 +95,27 @@ pub(super) fn part(app: &App, cx: &Cx, _width: f32) -> El<App> {
     .disabled(!can_retest(issue) || f.retest_busy)
     .on_press(|app: &mut App, _| retest_selected(app))
     .build(cx);
+    let challenge_btn = ui::button(
+        cx,
+        "findings-challenge-btn",
+        if f.challenge_busy {
+            "Reviewing…"
+        } else {
+            "Challenge"
+        },
+        Kind::Quiet,
+    )
+    .icon(Builtin::Search)
+    .disabled(f.challenge_busy)
+    .on_press(|app: &mut App, _| challenge_selected(app))
+    .build(cx);
     let strip = ui::part::title_strip(
         t,
         "findings-detail-strip",
         Some(&finding.title),
         None,
         None,
-        [edit_btn, retest_btn],
+        [edit_btn, retest_btn, challenge_btn],
     );
 
     let description = section(
@@ -122,6 +137,7 @@ pub(super) fn part(app: &App, cx: &Cx, _width: f32) -> El<App> {
         .child(meta(cx, issue, &f.sla))
         .child(description)
         .child(reproduction(cx, issue))
+        .child(review_section(cx, issue))
         .child(remediation(cx, issue))
         .child(notes(cx, issue, &f.sla));
     ui::part("findings-detail")
@@ -181,6 +197,54 @@ pub(super) fn owasp_words(issue: &IssueRow) -> String {
     owasp_class_of(&issue.finding.vuln_class).map_or_else(
         || "Not in the OWASP Top 10 (no mapped CWE)".to_string(),
         |c: OwaspTop10| c.to_string(),
+    )
+}
+
+/// What the independent reviewer concluded, newest first, with its reason.
+fn review_section(cx: &Cx, issue: &IssueRow) -> El<App> {
+    let t = cx.theme();
+    let body = if issue.reviews.is_empty() {
+        vec![
+            role::body(
+                t,
+                "Not reviewed. Challenge has a second model with a fresh context try to refute the finding from its recorded evidence.",
+            )
+            .color(t.colors.text_muted),
+        ]
+    } else {
+        issue
+            .reviews
+            .iter()
+            .rev()
+            .map(|r| {
+                let tone = match r.verdict {
+                    domain::RefuteVerdict::Confirm => Tone::Success,
+                    domain::RefuteVerdict::Refute => Tone::Danger,
+                    domain::RefuteVerdict::Unsure => Tone::Warning,
+                };
+                row()
+                    .key(format!("findings-review-{}", r.id))
+                    .w_full()
+                    .gap(space::SM)
+                    .align(Align::Start)
+                    .child(role::data_muted(t, ui::utc_stamp(r.ts_ms)).shrink(0.0))
+                    .child(ui::tag(cx, r.verdict.as_str(), tone))
+                    .child(
+                        role::label(t, r.reason.clone())
+                            .color(t.colors.text_body)
+                            .min_w(0.0)
+                            .grow(1.0),
+                    )
+                    .child(role::data_muted(t, r.reviewer_model.clone()).shrink(0.0))
+            })
+            .collect()
+    };
+    section(
+        cx,
+        "findings-sec-review",
+        "Independent review",
+        Vec::new(),
+        body,
     )
 }
 

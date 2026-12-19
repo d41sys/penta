@@ -161,20 +161,19 @@ fn request_part(
     }
 }
 
-/// Parse the arguments of a `verify_poc` call: `finding_id`, `title`, `cwe`, `cvss_metrics`,
-/// `summary`, `counterevidence`, `attack`, `control`, `oracle` and `evidence`. Every problem is
-/// reported at once.
-pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
-    let mut problems = Vec::new();
-    let draft = match FindingDraft::try_from(args) {
-        Ok(d) => Some(d),
-        Err(e) => {
-            problems.extend(e.problems);
-            None
-        }
-    };
-    let attack = request_part(args, "attack", &mut problems);
-    let control = request_part(args, "control", &mut problems);
+/// The attack, control and oracle of a call, parsed, with the roles that name credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedProof {
+    pub proof: PocProof,
+    pub attack_role: Option<String>,
+    pub control_role: Option<String>,
+}
+
+/// Parse `attack`, `control`, `oracle` and `expected_control_status`, adding every problem to
+/// `problems`.
+fn proof_parts(args: &Value, problems: &mut Vec<String>) -> Option<ParsedProof> {
+    let attack = request_part(args, "attack", problems);
+    let control = request_part(args, "control", problems);
     let oracle = match args.get("oracle") {
         None => {
             problems.push("missing 'oracle'".to_string());
@@ -198,6 +197,43 @@ pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
             }
         },
     };
+    match (attack, control, oracle) {
+        (Some((attack, attack_role)), Some((control, control_role)), Some(oracle)) => {
+            Some(ParsedProof {
+                proof: PocProof {
+                    expected_control_status,
+                    attack,
+                    control,
+                    oracle,
+                },
+                attack_role,
+                control_role,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Parse the arguments of a `retest_poc` call: `attack`, `control`, `oracle` and
+/// `expected_control_status`. Every problem is reported at once.
+pub fn parse_retest(args: &Value) -> Result<ParsedProof, DraftError> {
+    let mut problems = Vec::new();
+    proof_parts(args, &mut problems).ok_or(DraftError { problems })
+}
+
+/// Parse the arguments of a `verify_poc` call: `finding_id`, `title`, `cwe`, `cvss_metrics`,
+/// `summary`, `counterevidence`, `attack`, `control`, `oracle` and `evidence`. Every problem is
+/// reported at once.
+pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
+    let mut problems = Vec::new();
+    let draft = match FindingDraft::try_from(args) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            problems.extend(e.problems);
+            None
+        }
+    };
+    let parsed = proof_parts(args, &mut problems);
     let evidence = match args.get("evidence") {
         None => {
             problems.push("missing 'evidence'".to_string());
@@ -211,25 +247,16 @@ pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
             }
         },
     };
-    match (draft, attack, control, oracle, evidence) {
-        (
-            Some(draft),
-            Some((attack, attack_role)),
-            Some((control, control_role)),
-            Some(oracle),
-            Some(evidence),
-        ) if problems.is_empty() => Ok(ParsedSubmission {
-            draft,
-            proof: PocProof {
-                expected_control_status,
-                attack,
-                control,
-                oracle,
-            },
-            evidence,
-            attack_role,
-            control_role,
-        }),
+    match (draft, parsed, evidence) {
+        (Some(draft), Some(parsed), Some(evidence)) if problems.is_empty() => {
+            Ok(ParsedSubmission {
+                draft,
+                proof: parsed.proof,
+                evidence,
+                attack_role: parsed.attack_role,
+                control_role: parsed.control_role,
+            })
+        }
         _ => Err(DraftError { problems }),
     }
 }

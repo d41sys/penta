@@ -22,7 +22,7 @@
 
 ## Scoped Example
 ```bash
-playwright-chromium \
+/ms-playwright/chromium-1155/chrome-linux/chrome --no-sandbox \
   --proxy-server=http://127.0.0.1:8788 \
   --ignore-certificate-errors-spki-list=<workspace-ca-spki-sha256-base64> \
   --user-data-dir=/tmp/penta-pw-profile \

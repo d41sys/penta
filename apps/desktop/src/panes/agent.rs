@@ -18,6 +18,7 @@ mod live;
 mod mentor;
 mod meter;
 mod model;
+pub(crate) mod review;
 pub(crate) mod settings;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -40,6 +41,8 @@ pub struct State {
     /// The linked providers and ACP agents the model picker lists.
     pub(crate) linked: backend::Linked,
     pub autonomous: autonomous::AutonomousState,
+    /// Tool calls the daemon's background jobs wait to be allowed to make.
+    pub inbox: crate::backend::job_inbox::Inbox,
     pub acp: acp::AcpState,
     pub mentor: mentor::MentorState,
     pub side: side::SideState,

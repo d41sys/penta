@@ -20,6 +20,52 @@ pub enum HarError {
     Store(#[from] StoreError),
 }
 
+/// The request of one HAR entry, as a proof of concept needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarEntryRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+/// The request of entry `index` of a HAR archive. Unlike [`import_traffic_har`] it takes one
+/// entry and stores nothing.
+pub fn har_entry_request(har_json: &str, index: usize) -> Result<HarEntryRequest, HarError> {
+    let root: Value = serde_json::from_str(har_json)?;
+    let entries = root
+        .get("log")
+        .and_then(|l| l.get("entries"))
+        .and_then(Value::as_array)
+        .ok_or(HarError::MissingField("log.entries"))?;
+    let req = entries
+        .get(index)
+        .and_then(|e| e.get("request"))
+        .ok_or(HarError::MissingField("log.entries[index].request"))?;
+    let url = req
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or(HarError::MissingField("request.url"))?
+        .to_string();
+    Ok(HarEntryRequest {
+        method: req
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET")
+            .to_string(),
+        url,
+        headers: har_header_list(req.get("headers"))
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+        body: req
+            .get("postData")
+            .and_then(|p| p.get("text"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
 /// Export recorded traffic exchanges (and optional BLAKE3 request/response bodies) into HAR 1.2 JSON.
 #[must_use]
 pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) -> Value {

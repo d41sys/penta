@@ -1,0 +1,59 @@
+apiVersion: penta/v1
+id: syft
+name: syft
+version: 1.58.0
+summary: Generates a CycloneDX 1.6 software bill of materials for a directory; packages land in the asset graph.
+suite: appsec-supply-chain
+license: Apache-2.0
+
+capabilities:
+  - sbom-generate
+  - supply-chain
+
+suggest_when:
+  tech: []
+  asset_types:
+    - repository
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  binary:
+    entrypoint: syft
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_darwin_arm64.tar.gz
+        sha256: "24818be31c9473ad791e80802412e0942da8a2747facb53432b0c3053a699053"
+      linux-amd64:
+        url: https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz
+        sha256: "8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8"
+
+actions:
+  - name: sbom_dir
+    description: Catalogue the packages under a directory and write CycloneDX 1.6 and SPDX JSON documents.
+    risk: passive
+    args_template:
+      - "{{source}}"
+      - "-o"
+      - "cyclonedx-json@1.6=sbom.cdx.json"
+      - "-o"
+      - "spdx-json=sbom.spdx.json"
+    params:
+      source:
+        type: string
+        required: true
+        scope_checked: false
+        description: "A source such as dir:/absolute/path."
+    outputs:
+      - path_glob: sbom.cdx.json
+        format: json
+        ingest_as: "scan:cyclonedx_json"
+      - path_glob: sbom.spdx.json
+        format: json
+        ingest_as: artifact
+
+guide: GUIDE.md

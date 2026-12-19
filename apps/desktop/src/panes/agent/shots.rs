@@ -179,6 +179,90 @@ fn the_chat_folds_tool_calls_waits_for_approval_streams_and_retries_failures() {
     assert!(rt.rect_of("agent-send").is_none());
     pictures(&mut rt, "streaming");
 
+    // A run with specialists: the tree shows each agent, only a running one has a note field
+    // and Stop, and a tool call opens its request in the manual tools.
+    rt.update(|app, _| {
+        let node = |id: u32, parent: Option<u32>, specialist: &str, status: agent::AgentStatus| {
+            agent::AgentNode {
+                id: agent::AgentId(id),
+                parent: parent.map(agent::AgentId),
+                specialist: specialist.into(),
+                task: agent::TaskSpec {
+                    objective: format!("Look at the {specialist} surface"),
+                    ..agent::TaskSpec::default()
+                },
+                status,
+                model: "m".into(),
+                tokens: 1200,
+                started_ms: 1,
+            }
+        };
+        let mut entries = conversation();
+        entries.truncate(1);
+        entries.push(AgentEntry::Tool {
+            at_ms: 3,
+            call_id: "a1:h1".into(),
+            name: "http_request".into(),
+            target: "a1 web · GET shop.lab".into(),
+            arguments: json!({"url": "https://shop.lab/api/invoices/101", "method": "GET"}),
+            status: ToolStatus::Done,
+            result: Some("HTTP 200".into()),
+        });
+        entries.push(AgentEntry::Agents {
+            at_ms: 7,
+            nodes: vec![
+                node(0, None, "coordinator", agent::AgentStatus::Waiting),
+                node(1, Some(0), "web", agent::AgentStatus::Running),
+                node(2, Some(0), "code", agent::AgentStatus::Done),
+            ],
+        });
+        seed_chat(app, "Agents", entries, true, "");
+    });
+    step(&mut rt, &shots, "tick 300\nsettle\n");
+    assert!(
+        rt.rect_of("agent-tree-2-a1").is_some(),
+        "the web agent has a row"
+    );
+    assert!(
+        rt.rect_of("agent-stop-2-a1").is_some(),
+        "a running agent can be stopped"
+    );
+    assert!(rt.rect_of("agent-steer-2-a1").is_some(), "and given a note");
+    assert!(
+        rt.rect_of("agent-stop-2-a2").is_none(),
+        "a finished agent has no controls"
+    );
+    // With no run behind the tree (it is seeded), a note is refused and kept for another try.
+    let chat = rt.state().agent.autonomous.selected_id.unwrap();
+    rt.update(|app, _| {
+        app.agent
+            .autonomous
+            .steer_inputs
+            .insert((chat, agent::AgentId(1)), "Skip the login page".into());
+    });
+    step(
+        &mut rt,
+        &shots,
+        "press agent-steer-send-2-a1\ntick 100\nsettle\n",
+    );
+    assert_eq!(
+        rt.state()
+            .agent
+            .autonomous
+            .steer_inputs
+            .get(&(chat, agent::AgentId(1)))
+            .map(String::as_str),
+        Some("Skip the login page")
+    );
+    let tool = rt.rect_of("agent-tool-1-3-row").unwrap();
+    rt.press_at(tool.x + tool.w / 2.0, tool.y + tool.h / 2.0);
+    step(&mut rt, &shots, "tick 300\nsettle\n");
+    assert!(
+        rt.rect_of("agent-tool-1-3-open-Request-Repeater").is_some(),
+        "an open request call offers the manual tools"
+    );
+    pictures(&mut rt, "agents");
+
     // A failed turn: the error and Retry.
     rt.update(|app, _| {
         let mut entries = conversation();

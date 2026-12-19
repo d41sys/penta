@@ -14,6 +14,7 @@ pub mod mcp_http;
 pub mod mobile_wizard;
 pub mod registry;
 pub mod runner;
+pub mod toolreg;
 
 pub use conformance::{
     CollectionConformanceReport, ConformanceIssue, ConformanceSeverity, MAX_BUNDLE_DEPTH,
@@ -75,7 +76,13 @@ pub use runner::{
     finding_candidates_to_sarif, parse_asset_records, plan_host_action, probe_requirements,
     quote_command, read_output_file, remove_leftover_containers, render_action_argv,
     render_and_gate_action_args, resolve_plugin_env, run_host_plan, run_tier0_http_probe,
-    run_tier2_job, sandbox_read_rules, workspace_readable,
+    run_tier2_job, sandbox_read_rules, validate_oci_image_ref, workspace_readable,
+};
+pub use toolreg::{
+    CompositeHost, JobEgress, JobRoute, MAX_TOOL_NAME_LEN, TargetKind, TargetParam, ToolCx,
+    ToolDescriptor, ToolEffect, ToolError, ToolFuture, ToolHost, ToolOrigin, ToolOutput,
+    ToolRegError, action_effect_class, action_schema, argument_lines, plugin_text,
+    plugin_tool_descriptors, preflight, rule_subject, tool_name,
 };
 
 #[cfg(test)]
@@ -158,7 +165,7 @@ mod tests {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let examples_dir = repo_root.join("examples/plugins");
         let reg = PluginRegistry::load(repo_root.join("registry/registry.json"))?;
-        assert_eq!(reg.plugins.len(), 36);
+        assert_eq!(reg.plugins.len(), 43);
         assert_eq!(reg.suites.len(), 6);
         let valid_suites: std::collections::BTreeSet<&str> =
             reg.suites.iter().map(|s| s.id.as_str()).collect();
@@ -185,7 +192,7 @@ mod tests {
                 loaded_manifests.insert(manifest.id.clone(), (manifest, guide));
             }
         }
-        assert_eq!(loaded_manifests.len(), 36);
+        assert_eq!(loaded_manifests.len(), 43);
 
         // Cross-validate every registry entry against its example manifest and GUIDE.md
         for reg_entry in &reg.plugins {
@@ -242,7 +249,7 @@ mod tests {
         assert_eq!(reg.suggest_by_capability("sqli-test").len(), 1);
         assert_eq!(reg.suggest_by_tech("jwt").len(), 1);
         assert_eq!(reg.suggest_by_tech("android").len(), 1);
-        assert_eq!(reg.suggest_by_tech("kubernetes").len(), 1);
+        assert_eq!(reg.suggest_by_tech("kubernetes").len(), 3);
         assert_eq!(reg.suggest_by_tech("mcp").len(), 1);
         assert_eq!(reg.suggest_by_tech("firmware").len(), 1);
 
@@ -388,7 +395,7 @@ guide: GUIDE.md
         let sig = kp.sign_hex(&raw_reg);
 
         let verified = verify_and_load_signed_registry(&raw_reg, &kp.public_key_hex(), &sig)?;
-        assert_eq!(verified.plugins.len(), 36);
+        assert_eq!(verified.plugins.len(), 43);
         assert!(matches!(
             verify_and_load_signed_registry(b"{}", &kp.public_key_hex(), &sig),
             Err(InstallError::Signature(_))

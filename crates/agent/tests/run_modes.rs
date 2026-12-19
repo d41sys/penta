@@ -2,6 +2,8 @@
 //! model makes anyway, Ask and Plan offer only the tools that read the workspace, and the
 //! request a run sends is the one `preview_request` counted.
 
+mod common;
+
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -95,6 +97,7 @@ async fn run(
                 all.push(e);
             }
         })),
+        engagement: Some(common::active_engagement()),
         ..AutonomousRunOptions::default()
     };
     run_autonomous_loop_with_options(
@@ -166,6 +169,7 @@ async fn the_request_a_run_sends_is_the_one_the_preview_counted() -> TestResult 
     for mode in [RunMode::Act, RunMode::Mentor] {
         let options = AutonomousRunOptions {
             mode,
+            engagement: Some(common::active_engagement()),
             ..AutonomousRunOptions::default()
         };
         let preview = preview_request(&config, "Why does IDOR matter?", &store, &options);

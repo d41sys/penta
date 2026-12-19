@@ -485,6 +485,52 @@ struct Cx<'a> {
     idx: LineIndex<'a>,
     imports: HashMap<String, String>,
     out: Vec<ReviewFinding>,
+    /// Calls followed into same-file functions: how deep, and the state of the walk.
+    calls: Calls<'a>,
+}
+
+/// State of call-through: functions are entered only when a tainted argument is passed.
+struct Calls<'a> {
+    max_depth: usize,
+    depth: usize,
+    /// Functions defined once in the file, by name; `None` when the name is defined twice.
+    defs: HashMap<String, Option<Node<'a>>>,
+    /// Functions being walked now, so recursion stops.
+    active: Vec<String>,
+    notes: Vec<CallNote>,
+}
+
+/// Why a call that was given request data was not followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallNoteKind {
+    /// No single definition in this file: imported, a method on something else, or defined twice.
+    Unresolved,
+    /// The call is deeper than the depth limit.
+    DepthLimit,
+}
+
+/// A call that received tainted data and was not analysed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallNote {
+    pub line: u32,
+    pub callee: String,
+    pub kind: CallNoteKind,
+}
+
+/// The extent of one function in a file, 1-based inclusive lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnSpan {
+    pub name: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+/// What [`analyze_calls`] found.
+#[derive(Debug, Clone, Default)]
+pub struct CallAnalysis {
+    pub findings: Vec<ReviewFinding>,
+    pub notes: Vec<CallNote>,
+    pub functions: Vec<FnSpan>,
 }
 
 #[derive(Clone, Default)]
@@ -497,17 +543,38 @@ pub(super) fn analyze(
     text: &str,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Vec<ReviewFinding> {
+    run(file, text, cancel, 0).findings
+}
+
+/// The taint analysis with calls followed into functions of the same file, up to
+/// `max_call_depth` calls deep, so request data handed from a handler through helpers to a sink
+/// is traced across them. Calls that could not be followed are listed in `notes`.
+pub fn analyze_calls(
+    file: &str,
+    text: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    max_call_depth: usize,
+) -> CallAnalysis {
+    run(file, text, cancel, max_call_depth)
+}
+
+fn run(
+    file: &str,
+    text: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    max_call_depth: usize,
+) -> CallAnalysis {
     let Some(lang) = Lang::of(file) else {
-        return Vec::new();
+        return CallAnalysis::default();
     };
     let mut parser = Parser::new();
     if parser.set_language(&lang.grammar()).is_err() {
-        return Vec::new();
+        return CallAnalysis::default();
     }
     #[allow(deprecated)]
     parser.set_timeout_micros(PARSE_TIMEOUT_MICROS);
     let Some(tree) = parser.parse(text, None) else {
-        return Vec::new();
+        return CallAnalysis::default();
     };
     let mut cx = Cx {
         steps: std::cell::Cell::new(0),
@@ -520,10 +587,44 @@ pub(super) fn analyze(
         idx: LineIndex::new(text),
         imports: HashMap::new(),
         out: Vec::new(),
+        calls: Calls {
+            max_depth: max_call_depth,
+            depth: 0,
+            defs: HashMap::new(),
+            active: Vec::new(),
+            notes: Vec::new(),
+        },
     };
     cx.collect_imports(tree.root_node(), 0);
+    let mut functions = Vec::new();
+    if max_call_depth > 0 {
+        cx.collect_defs(tree.root_node(), 0, &mut functions);
+    }
     cx.walk(tree.root_node(), &mut Scope::default(), 0);
-    cx.out
+    CallAnalysis {
+        findings: dedup_findings(cx.out),
+        notes: cx.calls.notes,
+        functions,
+    }
+}
+
+/// One finding per (rule, position); of duplicates found by walking a function both on its own
+/// and as a callee, the one with the longer trace.
+fn dedup_findings(found: Vec<ReviewFinding>) -> Vec<ReviewFinding> {
+    let mut best: Vec<ReviewFinding> = Vec::with_capacity(found.len());
+    let mut at: HashMap<(String, u32, u32), usize> = HashMap::new();
+    for f in found {
+        let key = (f.rule_id.clone(), f.line, f.col);
+        match at.get(&key) {
+            Some(&i) if best[i].trace.len() >= f.trace.len() => {}
+            Some(&i) => best[i] = f,
+            None => {
+                at.insert(key, best.len());
+                best.push(f);
+            }
+        }
+    }
+    best
 }
 
 fn is_function(kind: &str) -> bool {
@@ -1045,7 +1146,7 @@ impl<'a> Cx<'a> {
         true
     }
 
-    fn walk(&mut self, n: Node, scope: &mut Scope, depth: usize) {
+    fn walk(&mut self, n: Node<'a>, scope: &mut Scope, depth: usize) {
         if depth > MAX_DEPTH || !self.spend(1) {
             return;
         }
@@ -1082,6 +1183,9 @@ impl<'a> Cx<'a> {
                     self.walk(k, scope, depth + 1);
                 }
                 self.check_sink(n, scope, depth);
+                if self.calls.max_depth > 0 && matches!(kind, "call_expression" | "call") {
+                    self.follow_call(n, scope);
+                }
                 return;
             }
             "for_statement" if self.lang.py() => {
@@ -1119,6 +1223,175 @@ impl<'a> Cx<'a> {
         }
     }
 
+    // ----- calls --------------------------------------------------------------------------
+
+    fn collect_defs(&mut self, n: Node<'a>, depth: usize, spans: &mut Vec<FnSpan>) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let named = match n.kind() {
+            "function_declaration"
+            | "function_definition"
+            | "method_definition"
+            | "generator_function_declaration" => n
+                .child_by_field_name("name")
+                .map(|x| (self.text(x).to_string(), n)),
+            "variable_declarator" => n
+                .child_by_field_name("value")
+                .filter(|v| is_function(v.kind()))
+                .and_then(|v| {
+                    let name = n.child_by_field_name("name")?;
+                    (name.kind() == "identifier").then(|| (self.text(name).to_string(), v))
+                }),
+            _ => None,
+        };
+        if let Some((name, f)) = named {
+            let (start, _) = self.idx.pos(n.start_byte());
+            let (end, _) = self.idx.pos(n.end_byte());
+            spans.push(FnSpan {
+                name: name.clone(),
+                start_line: start,
+                end_line: end,
+            });
+            self.calls
+                .defs
+                .entry(name)
+                .and_modify(|d| *d = None)
+                .or_insert(Some(f));
+        }
+        for k in Self::named_children(n) {
+            self.collect_defs(k, depth + 1, spans);
+        }
+    }
+
+    /// Parameter names in order; an unnamed (destructured) parameter keeps its place as `""`.
+    fn param_names(&self, f: Node) -> Vec<String> {
+        let Some(params) = f
+            .child_by_field_name("parameters")
+            .or_else(|| f.child_by_field_name("parameter"))
+        else {
+            return Vec::new();
+        };
+        if params.kind() == "identifier" {
+            return vec![self.text(params).to_string()];
+        }
+        Self::named_children(params)
+            .into_iter()
+            .map(|p| {
+                let id = if p.kind() == "identifier" {
+                    Some(p)
+                } else {
+                    p.child_by_field_name("name")
+                        .or_else(|| p.child_by_field_name("left"))
+                        .or_else(|| {
+                            Self::named_children(p)
+                                .into_iter()
+                                .find(|k| k.kind() == "identifier")
+                        })
+                };
+                id.filter(|i| i.kind() == "identifier")
+                    .map_or_else(String::new, |i| self.text(i).to_string())
+            })
+            .collect()
+    }
+
+    /// A call that passes request data to a function of this file: walk that function with the
+    /// parameters holding the data.
+    fn follow_call(&mut self, n: Node<'a>, scope: &Scope) {
+        let Some(callee) = n.child_by_field_name("function") else {
+            return;
+        };
+        let (name, method) = match callee.kind() {
+            "identifier" => (self.text(callee).to_string(), false),
+            "member_expression" | "attribute" => {
+                let obj = callee.child_by_field_name("object");
+                let prop = callee
+                    .child_by_field_name("property")
+                    .or_else(|| callee.child_by_field_name("attribute"));
+                match (obj, prop) {
+                    (Some(o), Some(p)) if matches!(self.text(o), "this" | "self") => {
+                        (self.text(p).to_string(), true)
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        let args = n
+            .child_by_field_name("arguments")
+            .map(Self::named_children)
+            .unwrap_or_default();
+        let seeds: Vec<(usize, Origin)> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.kind() != "keyword_argument")
+            .filter_map(|(i, a)| self.taint_of(*a, scope, 1).map(|o| (i, o)))
+            .collect();
+        if seeds.is_empty() {
+            return;
+        }
+        let (line, _) = self.idx.pos(n.start_byte());
+        let note = |cx: &mut Self, kind| {
+            cx.calls.notes.push(CallNote {
+                line,
+                callee: name.clone(),
+                kind,
+            });
+        };
+        let Some(Some(def)) = self.calls.defs.get(&name).copied() else {
+            if !self.is_known_call(&name) {
+                note(self, CallNoteKind::Unresolved);
+            }
+            return;
+        };
+        if self.calls.active.contains(&name) {
+            return;
+        }
+        if self.calls.depth >= self.calls.max_depth {
+            note(self, CallNoteKind::DepthLimit);
+            return;
+        }
+        let names = self.param_names(def);
+        let skip = usize::from(
+            method && self.lang.py() && names.first().is_some_and(|p| p == "self" || p == "cls"),
+        );
+        let mut inner = Scope::default();
+        let params_node = def
+            .child_by_field_name("parameters")
+            .or_else(|| def.child_by_field_name("parameter"))
+            .unwrap_or(def);
+        for (i, origin) in seeds {
+            let Some(pname) = names.get(i + skip).filter(|p| !p.is_empty()) else {
+                continue;
+            };
+            let o = self.extend(
+                &origin,
+                params_node,
+                format!("passed to `{pname}` of `{name}()`"),
+            );
+            inner.tainted.insert(pname.clone(), o);
+        }
+        if inner.tainted.is_empty() {
+            return;
+        }
+        let Some(body) = def.child_by_field_name("body") else {
+            return;
+        };
+        self.calls.depth += 1;
+        self.calls.active.push(name.clone());
+        self.walk(body, &mut inner, 1);
+        self.calls.active.pop();
+        self.calls.depth -= 1;
+    }
+
+    /// Names a tainted argument is routinely handed to without a definition in the file.
+    fn is_known_call(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "String" | "Number" | "parseInt" | "parseFloat" | "require" | "str" | "int" | "len"
+        )
+    }
+
     /// Parameters hide an outer variable of the same name.
     fn shadow(&self, params: Node, scope: &mut Scope, depth: usize) {
         if depth > 8 {
@@ -1133,7 +1406,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn assignment(&mut self, n: Node, scope: &mut Scope, depth: usize) {
+    fn assignment(&mut self, n: Node<'a>, scope: &mut Scope, depth: usize) {
         let left = n
             .child_by_field_name("left")
             .or_else(|| n.child_by_field_name("name"));

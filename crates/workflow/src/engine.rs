@@ -108,6 +108,9 @@ pub struct WorkflowRunContext {
     pub current_snapshot: Option<ReconSnapshot>,
     /// Node IDs explicitly approved by the operator to cross `ApprovalGate` or intrusive boundaries.
     pub approved_nodes: BTreeSet<String>,
+    /// The authorization an AI intent node works under; without an active one such a node
+    /// fails before the model is called.
+    pub engagement: Option<policy::Engagement>,
 }
 
 /// Typed cleanup callback invoked by the engine's mandatory `cleanup_hook` on every
@@ -696,6 +699,7 @@ pub async fn run_workflow_with_hooks(
                             runtime.vault,
                             runtime.vault_broker,
                             ctx.proxy_url.as_deref(),
+                            ctx.engagement.as_ref(),
                         ),
                     )
                     .await

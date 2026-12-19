@@ -18,22 +18,31 @@ suggest_when:
 
 risk: active
 
+source:
+  git: https://github.com/ticarpi/jwt_tool
+  commit: 3bc7407cf2222d6a821dcc19c776e5a1b1cb9a9b
+
 runtime:
-  tier: 1
-  ephemeral_supported: true
+  tier: 3
+  ephemeral_supported: false
   network: proxy_required
   filesystem: workspace_ro
-  binary:
-    entrypoint: jwt_tool
-    artifacts:
-      darwin-arm64:
-        url: https://github.com/ticarpi/jwt_tool/archive/refs/tags/v2.3.0.tar.gz
-        sha256: "3333333333333333333333333333333333333333333333333333333333333333"
-      linux-amd64:
-        url: https://github.com/ticarpi/jwt_tool/archive/refs/tags/v2.3.0.tar.gz
-        sha256: "3333333333333333333333333333333333333333333333333333333333333333"
+  host:
+    command: ["{{source_dir}}/.venv/bin/python", "jwt_tool.py"]
+    requires: ["python>=3.9"]
+    cwd: source
 
 actions:
+  - name: create_venv
+    description: Create the Python environment jwt_tool runs in (once, before installing).
+    risk: passive
+    command: ["python3", "-m", "venv", ".venv"]
+
+  - name: install_requirements
+    description: Install jwt_tool's Python packages into its environment.
+    risk: passive
+    command: ["{{source_dir}}/.venv/bin/python", "-m", "pip", "install", "-r", "requirements.txt"]
+
   - name: inspect_jwt
     description: Decode JWT header/claims and check for alg=none and weak configuration risks.
     risk: passive

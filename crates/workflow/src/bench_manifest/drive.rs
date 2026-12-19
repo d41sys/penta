@@ -22,8 +22,8 @@ use super::{
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext,
     AutonomousRunOptions, ContextDocument, CredentialVault, FINISH_GOAL_TOOL, HttpLlmBackend,
-    LlmBackend, LlmError, LlmTurnResponse, RunMode, StopReason, TokenUsage, ToolApprover, ToolCall,
-    ToolDecision, ToolSchema, run_autonomous_loop_with_options, tool_reaches_target,
+    LlmBackend, LlmError, LlmTurnResponse, RunMode, StopReason, TokenUsage, ToolApproval,
+    ToolApprover, ToolDecision, ToolSchema, run_autonomous_loop_with_options, tool_reaches_target,
 };
 use domain::code_review::ConfinedRepo;
 use domain::{EventBus, WorkspaceStore};
@@ -595,9 +595,19 @@ fn case_scope(target: Option<&TargetUrl>) -> ScopePolicy {
 }
 
 fn approver(scope: ScopePolicy) -> ToolApprover {
-    Arc::new(move |call: ToolCall| {
+    Arc::new(move |approval: ToolApproval| {
         let scope = scope.clone();
+        let ToolApproval { call, taint } = approval;
         Box::pin(async move {
+            // No operator reviews a benchmark run: a call that can change state after a tool
+            // result held instruction-like content does not go out.
+            if taint.is_some() {
+                return ToolDecision::Reject {
+                    message: Some(
+                        "An earlier tool result held instruction-like content, so a call that changes state is not allowed in a benchmark case. Read-only calls still run.".into(),
+                    ),
+                };
+            }
             if !tool_reaches_target(&call.name) {
                 return ToolDecision::Allow;
             }
@@ -782,7 +792,7 @@ async fn run_attempt(
             let mut t = sink.lock().unwrap_or_else(PoisonError::into_inner);
             match event {
                 AgentRunEvent::Assistant { content } => t.line("Agent", &content, 1500),
-                AgentRunEvent::ToolCall { call } => {
+                AgentRunEvent::ToolCall { call, .. } => {
                     if call.name != FINISH_GOAL_TOOL {
                         t.tool_calls += 1;
                     }
@@ -795,9 +805,14 @@ async fn run_attempt(
                 AgentRunEvent::ToolResult { result, .. } => {
                     t.line("Tool result", &result, MAX_RESULT_BYTES);
                 }
-                AgentRunEvent::Compacted(_) => {}
+                AgentRunEvent::Tainted { .. } | AgentRunEvent::Compacted(_) => {}
+                AgentRunEvent::Notice { message } => t.line("Notice", &message, 400),
+                AgentRunEvent::ToolDeferred { .. }
+                | AgentRunEvent::ApprovalResolved { .. }
+                | AgentRunEvent::WaitingApproval { .. } => {}
             }
         })),
+        engagement: Some(Arc::new(bench_engagement())),
         ..AutonomousRunOptions::default()
     };
     let objective = objective_for(case, target, &options.context_documents);
@@ -860,7 +875,14 @@ async fn run_attempt(
                 (StopReason::GoalImpossible, _) => AttemptStop::GoalImpossible,
                 (StopReason::Answered, _) => AttemptStop::Answered,
                 (StopReason::TurnLimit, _) => AttemptStop::TurnLimit,
-                (StopReason::CutOff, _) => AttemptStop::Error,
+                (
+                    StopReason::CutOff
+                    | StopReason::BudgetStopped
+                    | StopReason::VerdictSubmitted
+                    | StopReason::BudgetPaused(_)
+                    | StopReason::BudgetExhausted(_),
+                    _,
+                ) => AttemptStop::Error,
             };
             let score = (kind == AttemptStop::GoalAchieved)
                 .then(|| case.scorer.grade(&summary.final_answer))
@@ -915,4 +937,63 @@ fn objective_for(case: &BenchCase, target: Option<&TargetUrl>, docs: &[ContextDo
         "\n\nWhen you have the answer, call finish_goal with status \"achieved\" and put the answer (the flag, or the answers asked for) in the summary. If it cannot be done, call finish_goal with status \"impossible\".",
     );
     out
+}
+
+/// The authorization a benchmark run works under: the harness's own labs on this machine, for
+/// the length of one run.
+fn bench_engagement() -> policy::Engagement {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    policy::Engagement::new(
+        "BENCH",
+        policy::Authorizer {
+            name: "Penta benchmark harness".to_string(),
+            organization: "local labs".to_string(),
+            contact: String::new(),
+            reference: None,
+        },
+        vec![policy::Target::Host("127.0.0.1".to_string())],
+        now,
+        now.saturating_add(24 * 60 * 60 * 1000),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use agent::{TaintSummary, ToolApproval, ToolCall, ToolDecision};
+    use policy::{HitLevel, InjectionRule, ScopePolicy};
+    use serde_json::json;
+
+    use super::approver;
+
+    #[tokio::test]
+    async fn a_tainted_call_is_rejected_even_inside_the_case_scope() {
+        let scope = ScopePolicy::new(vec!["127.0.0.1:9".into()], Vec::new(), true);
+        let ask = approver(scope);
+        let call = ToolCall {
+            id: "c".into(),
+            name: "http_request".into(),
+            arguments: json!({"method": "POST", "url": "http://127.0.0.1:9/x"}),
+        };
+        let clean = ask(ToolApproval {
+            call: call.clone(),
+            taint: None,
+        })
+        .await;
+        assert_eq!(clean, ToolDecision::Allow);
+        let tainted = ask(ToolApproval {
+            call,
+            taint: Some(TaintSummary {
+                call_id: "g".into(),
+                tool: "http_request".into(),
+                rule: InjectionRule::RoleSpoof,
+                level: HitLevel::High,
+                excerpt: "x".into(),
+                hits: 1,
+            }),
+        })
+        .await;
+        assert!(matches!(tainted, ToolDecision::Reject { .. }));
+    }
 }

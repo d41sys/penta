@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use agent::BreakerStatus;
+use agent::{BreakerStatus, RefutePolicy};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, col, el, row};
 
@@ -30,6 +30,11 @@ pub(super) struct AgentPageState {
     pub default_provider_open: bool,
     pub default_acp_open: bool,
     pub provider_kind_open: bool,
+    pub reviewer_open: bool,
+    pub reasoning_open: bool,
+    pub review_policy_open: bool,
+    /// What a reviewer's verdict does; saved in the workspace.
+    pub review_policy: RefutePolicy,
 
     // Provider editor (inline)
     pub editing_provider: bool,
@@ -127,17 +132,19 @@ pub(super) fn load_agent_page(app: &mut App) {
                     .collect();
                 let breakers = host.llm_breakers.snapshot(&ids, now_ms());
                 let limits = RunLimits::load(&host.store).unwrap_or_default();
-                Ok::<_, String>((view, breakers, limits))
+                let policy = RefutePolicy::load(&host.store).unwrap_or_default();
+                Ok::<_, String>((view, breakers, limits, policy))
             })
             .await
             .map_err(|e| e.to_string())?
         },
         |app, _, res| match res {
-            Ok((view, breakers, limits)) => {
+            Ok((view, breakers, limits, policy)) => {
                 let s = &mut app.scope.agent_page;
                 s.view = Some(view);
                 s.breakers = breakers;
                 s.limits = Some(limits);
+                s.review_policy = policy;
             }
             Err(e) => app.toast(Tone::Danger, format!("Agent settings: {e}")),
         },
@@ -326,6 +333,7 @@ fn add_acp_agent(app: &mut App, id_hint: String, name: String, command: String, 
         command: command.trim().to_string(),
         env_names: Vec::new(),
         model: model.trim().to_string(),
+        sandbox: true,
     });
     if settings.default_acp_agent.is_empty() {
         settings.default_acp_agent = id;
@@ -356,6 +364,27 @@ fn delete_acp_agent(app: &mut App, id: String) {
             .unwrap_or_default();
     }
     persist_agent_settings(app, settings, BTreeMap::new(), "ACP agent removed.");
+}
+
+fn set_acp_sandbox(app: &mut App, id: String, on: bool) {
+    let Some(mut settings) = app
+        .scope
+        .agent_page
+        .view
+        .as_ref()
+        .map(|v| v.settings.clone())
+    else {
+        return;
+    };
+    if let Some(agent) = settings.acp_agents.iter_mut().find(|a| a.id == id) {
+        agent.sandbox = on;
+    }
+    let words = if on {
+        "ACP agent will run in the sandbox."
+    } else {
+        "ACP agent will run without the sandbox."
+    };
+    persist_agent_settings(app, settings, BTreeMap::new(), words);
 }
 
 // ---- View ---------------------------------------------------------------------------------
@@ -713,6 +742,196 @@ fn breakers_section(app: &App, cx: &Cx) -> Row<App> {
     )
 }
 
+fn intel_section(cx: &Cx, view: &AgentSettingsView) -> Row<App> {
+    Row::inline(
+        cx,
+        "settings-row-agent-intel",
+        "Online intel lookups",
+        "Lets agent runs look up CVE records, CISA KEV, EPSS and the public exploit index. Only four fixed public hosts are contacted, directly and never through the recording proxy. While upstream proxy rules are saved, lookups stay off, as sends do. Turn off to keep runs fully offline.",
+        ui::switch("settings-agent-intel", "Online intel lookups")
+            .on(!view.settings.offline_intel)
+            .on_change(|app: &mut App, _, on| {
+                let Some(mut settings) = app
+                    .scope
+                    .agent_page
+                    .view
+                    .as_ref()
+                    .map(|v| v.settings.clone())
+                else {
+                    return;
+                };
+                settings.offline_intel = !on;
+                persist_agent_settings(app, settings, BTreeMap::new(), "Intel lookups updated");
+            })
+            .build(cx),
+    )
+    .also("cve kev epss exploit offline air gap network")
+}
+
+/// Save what a verdict does and show it.
+fn set_review_policy(app: &mut App, policy: RefutePolicy) {
+    let Some(host) = app.host.clone() else { return };
+    app.scope.agent_page.review_policy = policy;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                policy
+                    .save(&host.store, now_ms())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res: Result<(), String>| match res {
+            Ok(()) => app.toast(Tone::Success, "Review policy updated."),
+            Err(e) => app.toast(Tone::Danger, format!("Review policy not saved: {e}")),
+        },
+    );
+}
+
+/// The reviewer's model and what its verdict does, and whether runs use specialists.
+fn review_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
+    let s = &app.scope.agent_page;
+    let providers = &view.settings.providers;
+    // Entry 0 is "the model that found it"; the rest are the linked providers.
+    let ids: Vec<String> = providers.iter().map(|p| p.id.clone()).collect();
+    let selected = if view.settings.reviewer_provider.is_empty() {
+        Some(0)
+    } else {
+        ids.iter()
+            .position(|id| *id == view.settings.reviewer_provider)
+            .map(|i| i + 1)
+    };
+    let reasoning_ids = ids.clone();
+    let reasoning_selected = if view.settings.reasoning_provider.is_empty() {
+        Some(0)
+    } else {
+        ids.iter()
+            .position(|id| *id == view.settings.reasoning_provider)
+            .map(|i| i + 1)
+    };
+    let reasoning = ui::select("settings-agent-reasoning", "Reasoning model")
+        .max_w(260.0)
+        .options(
+            std::iter::once("Same as the agent".to_string()).chain(
+                providers
+                    .iter()
+                    .map(|p| format!("{} ({})", p.name, p.model)),
+            ),
+        )
+        .selected(reasoning_selected)
+        .open(s.reasoning_open)
+        .on_open(|app: &mut App, open| app.scope.agent_page.reasoning_open = open)
+        .on_choose(move |app: &mut App, i| {
+            let Some(mut next) = app
+                .scope
+                .agent_page
+                .view
+                .as_ref()
+                .map(|v| v.settings.clone())
+            else {
+                return;
+            };
+            next.reasoning_provider = i
+                .checked_sub(1)
+                .and_then(|j| reasoning_ids.get(j).cloned())
+                .unwrap_or_default();
+            persist_agent_settings(app, next, BTreeMap::new(), "Reasoning model updated.");
+        })
+        .build(cx);
+    let reviewer = ui::select("settings-agent-reviewer", "Reviewer model")
+        .max_w(260.0)
+        .options(
+            std::iter::once("Same as the agent".to_string()).chain(
+                providers
+                    .iter()
+                    .map(|p| format!("{} ({})", p.name, p.model)),
+            ),
+        )
+        .selected(selected)
+        .open(s.reviewer_open)
+        .on_open(|app: &mut App, open| app.scope.agent_page.reviewer_open = open)
+        .on_choose(move |app: &mut App, i| {
+            let Some(mut next) = app
+                .scope
+                .agent_page
+                .view
+                .as_ref()
+                .map(|v| v.settings.clone())
+            else {
+                return;
+            };
+            next.reviewer_provider = i
+                .checked_sub(1)
+                .and_then(|j| ids.get(j).cloned())
+                .unwrap_or_default();
+            persist_agent_settings(app, next, BTreeMap::new(), "Reviewer model updated.");
+        })
+        .build(cx);
+    let policy = ui::select("settings-agent-review-policy", "Review policy")
+        .max_w(260.0)
+        .options(RefutePolicy::ALL.iter().map(|p| p.label().to_string()))
+        .selected(RefutePolicy::ALL.iter().position(|p| *p == s.review_policy))
+        .open(s.review_policy_open)
+        .on_open(|app: &mut App, open| app.scope.agent_page.review_policy_open = open)
+        .on_choose(|app: &mut App, i| {
+            if let Some(policy) = RefutePolicy::ALL.get(i) {
+                set_review_policy(app, *policy);
+            }
+        })
+        .build(cx);
+    let specialists = ui::switch("settings-agent-specialists", "Specialist agents")
+        .on(view.settings.use_specialists)
+        .on_change(|app: &mut App, _, on| {
+            let Some(mut settings) = app
+                .scope
+                .agent_page
+                .view
+                .as_ref()
+                .map(|v| v.settings.clone())
+            else {
+                return;
+            };
+            settings.use_specialists = on;
+            persist_agent_settings(app, settings, BTreeMap::new(), "Specialist agents updated.");
+        })
+        .build(cx);
+    vec![
+        Row::inline(
+            cx,
+            "settings-row-agent-reviewer",
+            "Reviewer model",
+            "After an agent proves a finding, a second model with a fresh context tries to refute it from the recorded evidence alone. Pick a different model to avoid the finder agreeing with itself.",
+            reviewer,
+        )
+        .also("review refute challenge second opinion verifier"),
+        Row::inline(
+            cx,
+            "settings-row-agent-review-policy",
+            "Review policy",
+            "Off skips the review. Advisory shows each verdict on the finding. Gate exports also holds back findings the reviewer disputed or could not decide, until you triage them.",
+            policy,
+        )
+        .also("review gate export dispute"),
+        Row::inline(
+            cx,
+            "settings-row-agent-specialists",
+            "Specialist agents",
+            "An agent run starts a coordinator that delegates to web, API and auth, code, binary, cloud and AI specialists. Each has its own tools and context; all share the engagement, the findings and one token budget.",
+            specialists,
+        )
+        .also("swarm coordinator specialist delegate subagent"),
+        Row::inline(
+            cx,
+            "settings-row-agent-reasoning",
+            "Reasoning model",
+            "The model the coordinator and the code, binary and AI specialists use. The web, API and cloud specialists use the run's own model.",
+            reasoning,
+        )
+        .also("reasoning model specialist coordinator"),
+    ]
+}
+
 fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -758,6 +977,7 @@ fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
     } else {
         for (i, ag) in agents.iter().enumerate() {
             let del_id = ag.id.clone();
+            let sandbox_id = ag.id.clone();
             let detail = if ag.model.is_empty() {
                 ag.command.clone()
             } else {
@@ -776,6 +996,14 @@ fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
                             .gap(space::XXS)
                             .child(text::body_strong(t, &ag.name).tooltip(&ag.name))
                             .child(text::data_muted(t, detail.clone()).tooltip(detail)),
+                    )
+                    .child(
+                        ui::switch(format!("settings-acp-sandbox-{i}"), "Sandbox")
+                            .on(ag.sandbox)
+                            .on_change(move |app: &mut App, _, on| {
+                                set_acp_sandbox(app, sandbox_id.clone(), on);
+                            })
+                            .build(cx),
                     )
                     .child(
                         ui::icon_button(
@@ -955,6 +1183,8 @@ pub(super) fn model_rows(app: &App, cx: &Cx) -> Vec<Row<App>> {
     };
     let mut rows = providers_section(app, cx, view);
     rows.push(breakers_section(app, cx));
+    rows.push(intel_section(cx, view));
+    rows.extend(review_section(app, cx, view));
     rows.extend(acp_section(app, cx, view));
     rows
 }

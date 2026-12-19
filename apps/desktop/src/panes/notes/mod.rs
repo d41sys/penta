@@ -10,11 +10,12 @@
 use std::path::{Path, PathBuf};
 
 use agent::{
-    KnowledgeEntry, PlaybookSkill, list_playbook_skills, save_playbook_skill, search_knowledge,
+    KbSet, KnowledgeEntry, PlaybookSkill, list_playbook_skills, save_playbook_skill,
+    search_knowledge,
 };
 use weft::kit::{Mdx, Tone};
 use weft::md::{CodeHeader, Markdown, MdStyle, Quote, TableRules};
-use weft::{Act, Align, Builtin, Cx, El, Role, col, row, wrap_row};
+use weft::{Act, Align, Builtin, Cx, El, Role, col, row};
 
 use crate::App;
 use crate::panes::Pane;
@@ -27,16 +28,20 @@ const TAB_LABELS: [&str; 2] = ["Knowledge base", "Playbook skills"];
 
 const EDITOR_MODE_LABELS: [&str; 3] = ["Edit", "Split", "Preview"];
 
-const KB_FRAMEWORKS: [(&str, &str); 8] = [
-    ("all", "All"),
-    ("OWASP ASVS", "OWASP ASVS"),
-    ("OWASP Top 10", "OWASP Top 10"),
-    ("OWASP API", "OWASP API"),
-    ("OWASP LLM", "OWASP LLM"),
-    ("CWE", "CWE"),
-    ("WSTG", "WSTG"),
-    ("ATT&CK", "ATT&CK"),
-];
+/// Entries of the knowledge base filter: "All", then one per dataset.
+const KB_FILTERS: usize = KbSet::ALL.len() + 1;
+
+fn kb_filter_labels() -> [&'static str; KB_FILTERS] {
+    std::array::from_fn(|i| match i.checked_sub(1) {
+        None => "All",
+        Some(at) => KbSet::ALL[at].label(),
+    })
+}
+
+/// Stable key of an entry; ids repeat across datasets (an ATT&CK technique is in Enterprise and Cloud).
+fn kb_key(e: &KnowledgeEntry) -> String {
+    format!("{}:{}", e.set.as_str(), e.id)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NotesTab {
@@ -189,7 +194,7 @@ pub struct State {
     splits: ui::Splits,
     // Knowledge Base
     kb_query: String,
-    kb_framework: String,
+    kb_set: Option<KbSet>,
     kb_entries: Vec<KnowledgeEntry>,
     selected_kb_id: Option<String>,
     // Playbook Skills
@@ -205,8 +210,8 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        let kb_entries = query_knowledge_base("", "all");
-        let selected_kb_id = kb_entries.first().map(|e| e.id.clone());
+        let kb_entries = query_knowledge_base("", None);
+        let selected_kb_id = kb_entries.first().map(kb_key);
         let skills = list_playbook_skills(None);
         let selected_skill_id = skills.first().map(|s| s.id.clone());
         let skill_draft = skills
@@ -220,7 +225,7 @@ impl Default for State {
             open: None,
             splits: ui::Splits::default(),
             kb_query: String::new(),
-            kb_framework: "all".to_string(),
+            kb_set: None,
             kb_entries,
             selected_kb_id,
             skills,
@@ -594,15 +599,21 @@ mod tests {
     #[test]
     fn knowledge_base_search_and_playbook_skills_work_end_to_end()
     -> Result<(), Box<dyn std::error::Error>> {
-        let all = query_knowledge_base("", "all");
+        let all = query_knowledge_base("", None);
         assert!(all.len() >= 12);
 
-        let idor = query_knowledge_base("CWE-639", "all");
+        let idor = query_knowledge_base("CWE-639", None);
         assert_eq!(idor.first().map(|e| e.id.as_str()), Some("CWE-639"));
+        assert!(!idor[0].version.is_empty() && !idor[0].source.is_empty());
 
-        for (fw, _) in KB_FRAMEWORKS {
-            let hits = query_knowledge_base("", fw);
-            assert!(!hits.is_empty(), "expected non-empty KB hits for '{fw}'");
+        for set in KbSet::ALL {
+            let hits = query_knowledge_base("", Some(set));
+            assert!(
+                !hits.is_empty(),
+                "expected non-empty KB hits for '{}'",
+                set.label()
+            );
+            assert!(hits.iter().all(|e| e.set == set));
         }
 
         let dir = tempfile::tempdir()?;

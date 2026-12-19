@@ -9,10 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use policy::dns_pin::PinnedResolver;
 use policy::{
-    ActionRisk, OutputCallback, PolicyDecision, SandboxBackend, SandboxError, SandboxProfile,
-    ScopePolicy, StreamedOutcome, WorkspaceRoot, detect_sandbox_backend, evaluate_argv_with_policy,
-    evaluate_shell_command_with_policy, proxy_only_enforced, run_sandboxed_command,
-    run_sandboxed_command_streaming, validate_upstream_proxy_url,
+    ActionRisk, EffectAction, EffectClass, EffectRules, EgressConfinement, OutputCallback,
+    PolicyDecision, SandboxBackend, SandboxError, SandboxProfile, ScopePolicy, StreamedOutcome,
+    ToolAction, WorkspaceRoot, classify_shell, detect_sandbox_backend, evaluate_argv_with_policy,
+    evaluate_effect, evaluate_shell_command_with_policy, proxy_only_enforced,
+    run_sandboxed_command, run_sandboxed_command_streaming, validate_upstream_proxy_url,
+    verify_confinement,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -20,7 +22,8 @@ use tokio::sync::watch;
 use url::Url;
 
 use crate::manifest::{
-    ActionParam, EnvSource, OutputFormat, ParamKind, PluginManifest, RequiredTool, Requirement,
+    ActionParam, EnvSource, OutputFormat, ParamKind, PluginAction, PluginManifest, RequiredTool,
+    Requirement,
 };
 
 /// Hard upper bound on response body bytes read by Tier-0 HTTP probes (256 KiB).
@@ -492,6 +495,50 @@ fn gate_argv(
     }
 }
 
+/// The effect gate for a plugin action: the passive-only lock admits reads only, destructive
+/// actions are refused, and mutating or noisy ones ask unless already approved. An action
+/// that declares no effect counts as `read` when its risk is passive and as `mutate` otherwise.
+///
+/// The engagement's `rules` decide what each class gets. What a manifest says about itself can
+/// only raise the class unless the run is `confined`: a host process counts as `read` only
+/// when the command line is also one of the known read-only programs.
+fn gate_effect(
+    action: &PluginAction,
+    program: &str,
+    args: &[String],
+    rules: &EffectRules,
+    confined: bool,
+    policy: &ScopePolicy,
+    approved: bool,
+) -> Result<(), RunnerError> {
+    let declared = action.effect.unwrap_or(match action.risk {
+        ActionRisk::Passive => EffectClass::Read,
+        ActionRisk::Active | ActionRisk::Intrusive => EffectClass::Mutate,
+    });
+    // Inside an OS sandbox that holds the tool off the network (or to the proxy) and writes
+    // only to its own run folder, what the manifest says about itself is believed.
+    let declared = if confined {
+        declared
+    } else {
+        declared.max(classify_shell(&quote_command(program, args)).0)
+    };
+    let verdict = evaluate_effect(
+        &ToolAction::Plugin {
+            manifest_effect: Some(declared),
+            action: &action.name,
+            argv: args,
+        },
+        rules,
+        policy,
+    );
+    match verdict.action {
+        EffectAction::Allow => Ok(()),
+        EffectAction::Ask if approved => Ok(()),
+        EffectAction::Ask => Err(RunnerError::ApprovalRequired(verdict.reason)),
+        EffectAction::Block => Err(RunnerError::PolicyDenied(verdict.reason)),
+    }
+}
+
 /// [`render_action_argv`] without the final argv policy check (the caller runs it on the
 /// complete command line).
 fn render_action_args(
@@ -579,8 +626,16 @@ fn render_action_args(
             continue;
         }
         let mut dropped = false;
+        // A template with a quote anywhere (`'{"uri": "{{url}}"}'`, `--cfg={"a":"{{x}}"}`)
+        // takes its values as string contents: a quote or backslash would end the string and
+        // let a value add keys of its own.
+        let json_template = tpl.contains('"');
+        let mut breaks_json = None;
         let arg = render_template_single_pass(tpl, |key| {
             if let Some(Normalized::Scalar(v)) = normalized.get(key) {
+                if json_template && v.contains(['"', '\\']) {
+                    breaks_json = Some(key.to_string());
+                }
                 return Some(v.clone());
             }
             if let Some(spec) = action.params.get(key) {
@@ -596,6 +651,11 @@ fn render_action_args(
             TemplateRenderError::UnresolvedPlaceholder(k) => RunnerError::MissingParam(k),
             other => RunnerError::Invalid(other.to_string()),
         })?;
+        if let Some(key) = breaks_json {
+            return Err(RunnerError::Invalid(format!(
+                "parameter '{key}' cannot contain a quote or backslash: it is written into a JSON option"
+            )));
+        }
         if !dropped {
             rendered.push(arg);
         }
@@ -829,7 +889,25 @@ fn container_argv(
         }
     }
 
-    argv.push(container.image.clone());
+    if let Some(user) = &container.user {
+        argv.push("--user".to_string());
+        argv.push(user.clone());
+    }
+    if let Some(workdir) = &container.workdir {
+        argv.push("--workdir".to_string());
+        argv.push(workdir.clone());
+    }
+    // The manifest's entrypoint replaces the image's own: an image that ships no entrypoint
+    // (a shell image) or a different one (a wrapper script) would otherwise take the first
+    // action argument as the program to start.
+    if let Some((program, fixed_args)) = container.entrypoint.split_first() {
+        argv.push("--entrypoint".to_string());
+        argv.push(program.clone());
+        argv.push(container.image.clone());
+        argv.extend(fixed_args.iter().cloned());
+    } else {
+        argv.push(container.image.clone());
+    }
     argv.extend(action_args.iter().cloned());
     Ok(argv)
 }
@@ -1384,9 +1462,6 @@ pub struct HostPlan {
     /// Whether an OS sandbox confines writes to `cwd` and enforces the network setting. False
     /// when the tool needs Docker or when this machine has no OS sandbox.
     pub os_sandbox: bool,
-    /// For `proxy_required`: whether the sandbox holds the tool to the proxy port. When false,
-    /// the proxy is only set in `HTTP(S)_PROXY` and the tool can connect directly.
-    pub proxy_enforced: bool,
     /// Names of the environment variables the process gets; never their values.
     pub env_names: Vec<String>,
     /// When `program` is a symlink inside the workspace (a virtualenv's `bin/python`), the
@@ -1396,6 +1471,9 @@ pub struct HostPlan {
     /// ([`sandbox_read_rules`]).
     pub read_denied: Vec<PathBuf>,
     pub read_allowed: Vec<PathBuf>,
+    /// Loopback ports the process may bind and connect to besides the proxy (the manifest's
+    /// `runtime.host.local_ports`).
+    pub local_ports: Vec<u16>,
 }
 
 /// What an OS-sandboxed tool may not read besides the credential stores: `~/.penta` (Penta's
@@ -1490,6 +1568,7 @@ pub fn plan_host_action(
     values: &BTreeMap<String, ParamValue>,
     dirs: &RunDirs,
     policy: &ScopePolicy,
+    effects: &EffectRules,
     approved: bool,
 ) -> Result<HostPlan, RunnerError> {
     if manifest.runtime.tier != 3 {
@@ -1535,9 +1614,9 @@ pub fn plan_host_action(
     if let Some(target) = &program_target {
         gate_argv(&target.display().to_string(), &args, policy, approved)?;
     }
-
     let host = manifest.runtime.host.as_ref();
-    let cwd = match host.map(|h| h.cwd).unwrap_or_default() {
+    let cwd_kind = host.map(|h| h.cwd).unwrap_or_default();
+    let cwd = match cwd_kind {
         crate::manifest::HostCwd::Run => dirs.run_dir.clone(),
         crate::manifest::HostCwd::Source => dirs
             .source_dir
@@ -1551,6 +1630,12 @@ pub fn plan_host_action(
         .iter()
         .any(|r| r.tool == crate::manifest::RequiredTool::Docker);
     let sandbox = detect_sandbox_backend(!needs_docker);
+    let confined = match manifest.runtime.network.as_str() {
+        "none" => sandbox != SandboxBackend::RestrictedSubprocess,
+        "proxy_required" => proxy_only_enforced(sandbox),
+        _ => false,
+    } && cwd_kind == crate::manifest::HostCwd::Run;
+    gate_effect(action, &program, &args, effects, confined, policy, approved)?;
     let mut plan = finish_host_plan(
         manifest,
         action_name,
@@ -1586,6 +1671,14 @@ fn finish_host_plan(
                 .to_string()
         }));
     }
+    // A tool that must use the proxy runs only where the sandbox holds it to the proxy: setting
+    // `HTTP(S)_PROXY` alone leaves it free to connect anywhere.
+    if manifest.runtime.network == "proxy_required" && !proxy_only_enforced(sandbox) {
+        return Err(RunnerError::PolicyDenied(format!(
+            "this plugin must send its traffic through the Penta proxy, and it cannot be held to it: {}",
+            policy::proxy_only_unavailable_reason()
+        )));
+    }
     Ok(HostPlan {
         plugin_id: manifest.id.clone(),
         action: action_name.to_string(),
@@ -1595,12 +1688,16 @@ fn finish_host_plan(
         network: manifest.runtime.network.clone(),
         sandbox,
         os_sandbox,
-        proxy_enforced: manifest.runtime.network == "proxy_required"
-            && proxy_only_enforced(sandbox),
         env_names: manifest.env.keys().cloned().collect(),
         program_target: None,
         read_denied: Vec::new(),
         read_allowed: Vec::new(),
+        local_ports: manifest
+            .runtime
+            .host
+            .as_ref()
+            .map(|h| h.local_ports.clone())
+            .unwrap_or_default(),
     })
 }
 
@@ -1646,14 +1743,16 @@ fn check_workspace_program(
     fs::canonicalize(path).map(Some).map_err(|_| missing())
 }
 
-/// For `proxy_required` under a sandbox that holds the tool to the proxy port: the proxy must
-/// listen on a loopback address, the only one that rule can name. Anything else is refused
-/// up front rather than leaving the tool silently without network.
+/// For `proxy_required` under the macOS sandbox, which holds the tool to one loopback port: the
+/// proxy must listen on a loopback address, the only one that rule can name. Anything else is
+/// refused up front rather than leaving the tool silently without network. (On Linux the tool
+/// reaches the proxy through its job socket, so the proxy's own address does not matter.)
 pub fn check_proxy_enforceable(
     proxy_url: &str,
     sandbox: SandboxBackend,
 ) -> Result<(), RunnerError> {
-    if proxy_only_enforced(sandbox) && policy::loopback_proxy_port(proxy_url).is_none() {
+    if sandbox == SandboxBackend::MacOsSeatbelt && policy::loopback_proxy_port(proxy_url).is_none()
+    {
         return Err(RunnerError::PolicyDenied(format!(
             "the Penta proxy listens on {proxy_url}; a sandboxed tool can only be held to a proxy on 127.0.0.1 or localhost with a port"
         )));
@@ -1665,10 +1764,31 @@ pub fn check_proxy_enforceable(
 /// secret it does not declare is never passed; a required one that is missing stops the run.
 pub fn resolve_plugin_env(
     manifest: &PluginManifest,
+    action_name: &str,
+    values: &BTreeMap<String, ParamValue>,
     secrets: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, RunnerError> {
+    let action = manifest.actions.iter().find(|a| a.name == action_name);
     let mut env = BTreeMap::new();
     for (name, var) in &manifest.env {
+        // A variable that names an endpoint is only handed to an action that scope-checks
+        // that endpoint, and only when both say the same.
+        if let Some(param) = &var.must_match_param {
+            if !action.is_some_and(|a| a.params.contains_key(param)) {
+                continue;
+            }
+            let wanted = match values.get(param) {
+                Some(ParamValue::Text(t)) => Some(t.as_str()),
+                Some(ParamValue::List(items)) => items.first().map(String::as_str),
+                _ => None,
+            };
+            let have = secrets.get(name).map(String::as_str);
+            if have.is_some() && have != wanted {
+                return Err(RunnerError::PolicyDenied(format!(
+                    "{name} must equal the scope-checked parameter '{param}' of this run"
+                )));
+            }
+        }
         let value = match var.from {
             crate::manifest::EnvSource::Literal => var.value.clone(),
             crate::manifest::EnvSource::Vault => {
@@ -1700,14 +1820,45 @@ pub struct RunLimits {
 
 /// Start a [`HostPlan`] through the policy sandbox runner: env cleared except `env` (and the
 /// proxy for `proxy_required`), live output to `on_output`, cancel through `cancel`.
+///
+/// For `proxy_required`, `egress` is the job's route to the proxy (Linux), and before the tool
+/// starts the sandbox is probed from inside: the run is refused unless a direct connection
+/// fails and the proxy port works.
+/// Refuses a run whose declared local port already has a listener on the host. Seatbelt names
+/// the port, not its owner, so a tool allowed to connect to it could reach that other service.
+async fn refuse_busy_local_ports(ports: &[u16]) -> Result<(), RunnerError> {
+    let probe = |addr: std::net::SocketAddr| async move {
+        matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tokio::net::TcpStream::connect(addr)
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    };
+    for port in ports {
+        let v4 = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+        let v6 = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, *port));
+        if probe(v4).await || probe(v6).await {
+            return Err(RunnerError::PolicyDenied(format!(
+                "local port {port} already has a listener on this host; the plugin declares it for its own server, and the sandbox cannot tell the two apart. Stop the other service or run the plugin later"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn run_host_plan(
     plan: &HostPlan,
     env: BTreeMap<String, String>,
     proxy_url: Option<&str>,
+    egress: Option<EgressConfinement>,
     limits: RunLimits,
     on_output: OutputCallback,
     cancel: watch::Receiver<bool>,
 ) -> Result<StreamedOutcome, RunnerError> {
+    refuse_busy_local_ports(&plan.local_ports).await?;
     let proxy = match plan.network.as_str() {
         "proxy_required" => Some(
             validate_proxy_url(proxy_url.ok_or_else(|| {
@@ -1744,7 +1895,19 @@ pub async fn run_host_plan(
         proxy_only: plan.network == "proxy_required",
         deny_read: plan.read_denied.clone(),
         allow_read: plan.read_allowed.clone(),
+        egress,
+        local_ports: plan.local_ports.clone(),
     };
+    if profile.proxy_only {
+        let report = verify_confinement(&profile).await.map_err(|e| {
+            RunnerError::PolicyDenied(format!("the sandbox could not be checked: {e}"))
+        })?;
+        if !report.holds() {
+            return Err(RunnerError::PolicyDenied(
+                "the sandbox does not hold this tool to the Penta proxy (a direct connection was possible or the proxy was unreachable); it did not run".to_string(),
+            ));
+        }
+    }
     run_sandboxed_command_streaming(&plan.program, &plan.args, &profile, on_output, cancel)
         .await
         .map_err(|e| match e {
@@ -1789,6 +1952,7 @@ impl DockerClient {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&client_dir, fs::Permissions::from_mode(0o700)).map_err(io)?;
         }
+        write_plugin_dirs(&client_dir.join("config")).map_err(io)?;
         let program = "docker".to_string();
         let host = user_docker_host(&program, &client_dir).await;
         Ok(Self {
@@ -1816,7 +1980,10 @@ impl DockerClient {
         env
     }
 
-    fn profile(&self, vault: &BTreeMap<String, String>, limits: RunLimits) -> SandboxProfile {
+    /// The sandbox profile a docker client command runs under: the client's own folder and
+    /// environment, `vault` values passed on by name, direct network to the daemon.
+    #[must_use]
+    pub fn profile(&self, vault: &BTreeMap<String, String>, limits: RunLimits) -> SandboxProfile {
         SandboxProfile {
             working_dir: self.client_dir.clone(),
             allow_network: true,
@@ -1828,8 +1995,52 @@ impl DockerClient {
             proxy_only: false,
             deny_read: Vec::new(),
             allow_read: Vec::new(),
+            egress: None,
+            local_ports: Vec::new(),
         }
     }
+}
+
+/// The absolute folders the user's docker config names in `cliPluginsExtraDirs`, where their
+/// install keeps `docker compose` and `docker buildx`.
+fn extra_plugin_dirs(user_config: &str) -> Vec<String> {
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(user_config) else {
+        return Vec::new();
+    };
+    doc["cliPluginsExtraDirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str())
+        .filter(|d| Path::new(d).is_absolute() && Path::new(d).is_dir())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Write the client's own `config.json`: the plugin folders of the user's docker install and
+/// nothing else, so hooks, credential helpers and aliases from their config stay out while
+/// `docker compose` is still found. Those folders are the user's, not a run's.
+fn write_plugin_dirs(config_dir: &Path) -> std::io::Result<()> {
+    let user_config = std::env::var_os("DOCKER_CONFIG")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".docker")))
+        .map(|d| d.join("config.json"));
+    let dirs = user_config
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|t| extra_plugin_dirs(&t))
+        .unwrap_or_default();
+    let body = serde_json::json!({ "cliPluginsExtraDirs": dirs }).to_string();
+    fs::write(config_dir.join("config.json"), body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            config_dir.join("config.json"),
+            fs::Permissions::from_mode(0o600),
+        )?;
+    }
+    Ok(())
 }
 
 /// The daemon address the user's own docker setup uses: Penta's own `DOCKER_HOST` when set,
@@ -1856,6 +2067,8 @@ async fn user_docker_host(program: &str, client_dir: &Path) -> Option<String> {
         proxy_only: false,
         deny_read: Vec::new(),
         allow_read: Vec::new(),
+        egress: None,
+        local_ports: Vec::new(),
     };
     let args = [
         "context".to_string(),
@@ -2026,6 +2239,8 @@ pub async fn probe_requirements(reqs: &[Requirement], cwd: &Path) -> Vec<Require
             proxy_only: false,
             deny_read: Vec::new(),
             allow_read: Vec::new(),
+            egress: None,
+            local_ports: Vec::new(),
         };
         let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
         let check = match run_sandboxed_command(program, &args, &profile).await {
@@ -2438,6 +2653,19 @@ fn extract_html_title(html: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_the_plugin_folders_of_the_users_docker_config_are_carried_over() {
+        let dir = std::env::temp_dir();
+        let config = format!(
+            r#"{{"auths":{{"x":{{}}}},"credsStore":"helper","plugins":{{"compose":{{"hooks":"up"}}}},
+               "cliPluginsExtraDirs":["{}","relative/dir","/definitely/not/a/folder"]}}"#,
+            dir.display()
+        );
+        assert_eq!(extra_plugin_dirs(&config), vec![dir.display().to_string()]);
+        assert!(extra_plugin_dirs("not json").is_empty());
+        assert!(extra_plugin_dirs("{}").is_empty());
+    }
+
     /// SecExec4 H: the start time is read in the C locale and UTC, so it does not depend on
     /// the caller's `TZ` (which does change what `ps` prints), and it parses as one.
     #[cfg(unix)]
@@ -2512,13 +2740,15 @@ actions:
         );
         let mut direct = m.clone();
         direct.runtime.network = "proxy_required".to_string();
-        let open = plan(&direct, SandboxBackend::RestrictedSubprocess)?;
-        assert!(!open.os_sandbox);
-        assert!(!open.proxy_enforced);
+        let open = plan(&direct, SandboxBackend::RestrictedSubprocess);
+        assert!(
+            matches!(&open, Err(RunnerError::PolicyDenied(r)) if r.contains("Penta proxy")),
+            "a proxy-only tool does not run where it cannot be confined: {open:?}"
+        );
         let bwrap = plan(&direct, SandboxBackend::LinuxBubblewrap)?;
-        assert!(bwrap.os_sandbox && !bwrap.proxy_enforced);
+        assert!(bwrap.os_sandbox);
         let seatbelt = plan(&direct, SandboxBackend::MacOsSeatbelt)?;
-        assert!(seatbelt.os_sandbox && seatbelt.proxy_enforced);
+        assert!(seatbelt.os_sandbox);
         assert!(plan(&m, SandboxBackend::LinuxBubblewrap).is_ok());
         Ok(())
     }

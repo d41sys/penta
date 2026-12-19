@@ -1,6 +1,6 @@
 //! Prompt-injection-safe deterministic scanner output ingestion (`nmap -oX`, `nuclei -jsonl`,
 //! `httpx -json`, `ffuf -of json`, Mandiant `capa -j`, Mandiant `floss --json`, `trivy -f json`,
-//! and `SARIF 2.1.0`) inspired by ARTEX (`agent/scan_ingest.go`).
+//! `SARIF 2.1.0`, and the recon, posture and SBOM reports listed in [`ScanFormat`]) inspired by ARTEX (`agent/scan_ingest.go`).
 //!
 //! Converts raw external scanner files directly into Asset Graph nodes, deduplicated Findings
 //! (using `compute_finding_fingerprint`), and canonical 5-state Coverage Ledger entries without
@@ -20,6 +20,13 @@ use url::Url;
 
 use crate::autonomous::CoverageOutcome;
 use crate::fingerprint::compute_finding_fingerprint;
+use crate::ingest_inventory::{
+    backport_patched, ingest_cyclonedx_json, ingest_host_list, ingest_js_bundle, ingest_osv_json,
+};
+use crate::ingest_posture::{
+    ingest_bloodhound_json, ingest_checkov_json, ingest_k8s_rbac_yaml, ingest_kube_bench_json,
+    ingest_prowler_ocsf,
+};
 
 /// Hard upper bound on raw scanner payload size accepted for deterministic ingestion (32 MiB).
 pub const MAX_INGEST_BYTES: usize = 32 * 1024 * 1024;
@@ -96,6 +103,26 @@ pub enum ScanFormat {
     TrivyJson,
     #[serde(alias = "sarif_json")]
     Sarif,
+    /// `amass enum` text output or one host name per line.
+    #[serde(alias = "amass", alias = "amass_text")]
+    HostList,
+    #[serde(alias = "prowler")]
+    ProwlerOcsf,
+    #[serde(alias = "kube_bench")]
+    KubeBenchJson,
+    #[serde(alias = "checkov")]
+    CheckovJson,
+    #[serde(alias = "osv", alias = "osv_scanner")]
+    OsvJson,
+    #[serde(alias = "cyclonedx", alias = "sbom")]
+    CycloneDxJson,
+    /// A JavaScript file or an HTML page with inline scripts.
+    #[serde(alias = "js")]
+    JsBundle,
+    #[serde(alias = "k8s_rbac")]
+    K8sRbacYaml,
+    #[serde(alias = "bloodhound")]
+    BloodhoundJson,
 }
 
 impl ScanFormat {
@@ -111,6 +138,19 @@ impl ScanFormat {
             "floss" | "floss_json" | "floss-json" => Some(Self::FlossJson),
             "trivy" | "trivy_json" | "trivy-json" => Some(Self::TrivyJson),
             "sarif" | "sarif_json" | "sarif-json" | "sarif_2_1_0" => Some(Self::Sarif),
+            "host_list" | "host-list" | "amass" | "amass_text" | "amass-text" => {
+                Some(Self::HostList)
+            }
+            "prowler" | "prowler_ocsf" | "prowler-ocsf" => Some(Self::ProwlerOcsf),
+            "kube_bench" | "kube-bench" | "kube_bench_json" | "kube-bench-json" => {
+                Some(Self::KubeBenchJson)
+            }
+            "checkov" | "checkov_json" | "checkov-json" => Some(Self::CheckovJson),
+            "osv" | "osv_json" | "osv-json" | "osv-scanner" | "osv_scanner" => Some(Self::OsvJson),
+            "cyclonedx" | "cyclonedx_json" | "cyclonedx-json" | "sbom" => Some(Self::CycloneDxJson),
+            "js" | "js_bundle" | "js-bundle" => Some(Self::JsBundle),
+            "k8s_rbac" | "k8s-rbac" | "k8s_rbac_yaml" | "k8s-rbac-yaml" => Some(Self::K8sRbacYaml),
+            "bloodhound" | "bloodhound_json" | "bloodhound-json" => Some(Self::BloodhoundJson),
             _ => None,
         }
     }
@@ -127,6 +167,15 @@ impl ScanFormat {
             Self::FlossJson => "floss_json",
             Self::TrivyJson => "trivy_json",
             Self::Sarif => "sarif",
+            Self::HostList => "host_list",
+            Self::ProwlerOcsf => "prowler_ocsf",
+            Self::KubeBenchJson => "kube_bench_json",
+            Self::CheckovJson => "checkov_json",
+            Self::OsvJson => "osv_json",
+            Self::CycloneDxJson => "cyclonedx_json",
+            Self::JsBundle => "js_bundle",
+            Self::K8sRbacYaml => "k8s_rbac_yaml",
+            Self::BloodhoundJson => "bloodhound_json",
         }
     }
 }
@@ -154,10 +203,7 @@ pub fn ingest_scan_output(
         ));
     }
 
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-        .unwrap_or(0);
+    let ts = now_ms();
 
     match format {
         ScanFormat::NmapXml => ingest_nmap_xml(raw_content, store, ts),
@@ -168,7 +214,24 @@ pub fn ingest_scan_output(
         ScanFormat::FlossJson => ingest_floss_json(raw_content, store, ts),
         ScanFormat::TrivyJson => ingest_trivy_json(raw_content, store, ts),
         ScanFormat::Sarif => ingest_sarif_json(raw_content, store, ts),
+        ScanFormat::HostList => ingest_host_list(raw_content, store, ts),
+        ScanFormat::ProwlerOcsf => ingest_prowler_ocsf(raw_content, store, ts),
+        ScanFormat::KubeBenchJson => ingest_kube_bench_json(raw_content, store, ts),
+        ScanFormat::CheckovJson => ingest_checkov_json(raw_content, store, ts),
+        ScanFormat::OsvJson => ingest_osv_json(raw_content, store, ts),
+        ScanFormat::CycloneDxJson => ingest_cyclonedx_json(raw_content, store, ts),
+        ScanFormat::JsBundle => ingest_js_bundle(raw_content, store, ts),
+        ScanFormat::K8sRbacYaml => ingest_k8s_rbac_yaml(raw_content, store, ts),
+        ScanFormat::BloodhoundJson => ingest_bloodhound_json(raw_content, store, ts),
     }
+}
+
+/// Milliseconds since the Unix epoch, `0` before it.
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
 }
 
 fn ingest_nmap_xml(
@@ -510,7 +573,7 @@ fn ingest_nuclei_jsonl(
             let _ = store.upsert_finding_triage(&FindingTriageRecord {
                 finding_id: fid,
                 fingerprint: fp,
-                poe_level: "L1".to_string(),
+                poe_level: domain::PoeLevel::L1.as_str().to_string(),
                 triage_status: "pending".to_string(),
                 verification_note: "Ingested from nuclei JSONL; awaiting PoC replay verification."
                     .to_string(),
@@ -842,7 +905,7 @@ fn ingest_capa_json(
                 let _ = store.upsert_finding_triage(&FindingTriageRecord {
                     finding_id: fid,
                     fingerprint: fp,
-                    poe_level: "L1".to_string(),
+                    poe_level: domain::PoeLevel::L1.as_str().to_string(),
                     triage_status: "pending".to_string(),
                     verification_note: "Ingested deterministically from Mandiant Capa JSON report."
                         .to_string(),
@@ -996,7 +1059,7 @@ fn ingest_floss_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note:
                                 "Flagged deterministically as untrusted prompt-injection payload in binary string."
@@ -1071,7 +1134,7 @@ fn ingest_floss_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note: "Extracted deterministically from FLOSS JSON."
                                 .to_string(),
@@ -1140,7 +1203,7 @@ fn ingest_floss_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note: "Extracted deterministically from FLOSS JSON."
                                 .to_string(),
@@ -1186,7 +1249,7 @@ fn ingest_floss_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note: "Extracted deterministically from FLOSS JSON."
                                 .to_string(),
@@ -1314,7 +1377,16 @@ fn ingest_trivy_json(
                         .as_str()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("none");
-                    let severity = normalize_severity(vuln["Severity"].as_str().unwrap_or("info"));
+                    let mut severity =
+                        normalize_severity(vuln["Severity"].as_str().unwrap_or("info"));
+                    // A distro that backported the fix reports the package as vulnerable
+                    // under its upstream version; keep the row, at info, with the reason.
+                    let patched = result_class == "os-pkgs"
+                        && fixed != "none"
+                        && backport_patched(result_type, installed, fixed) == Some(true);
+                    if patched {
+                        severity = "info";
+                    }
 
                     let pkg_asset_id = format!("pkg:{target}:{pkg_name}@{installed}");
                     if store
@@ -1328,6 +1400,7 @@ fn ingest_trivy_json(
                                     "package": pkg_name,
                                     "installed_version": installed,
                                     "fixed_version": fixed,
+                                    "patched_by_backport": patched,
                                     "source": "trivy"
                                 }),
                             },
@@ -1374,7 +1447,12 @@ fn ingest_trivy_json(
                         asset_id: Some(pkg_asset_id),
                         traffic_id: None,
                         summary: format!(
-                            "Trivy vulnerability `{vuln_id}` in `{pkg_name}` (installed={installed}, fixed={fixed}) on target `{target}`."
+                            "Trivy vulnerability `{vuln_id}` in `{pkg_name}` (installed={installed}, fixed={fixed}) on target `{target}`.{}",
+                            if patched {
+                                " The installed version is at or beyond the distro fix: patched-by-backport."
+                            } else {
+                                ""
+                            }
                         ),
                         poc_script: None,
                         created_at_ms: ts,
@@ -1383,7 +1461,7 @@ fn ingest_trivy_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note: "Ingested deterministically from Trivy JSON."
                                 .to_string(),
@@ -1461,7 +1539,7 @@ fn ingest_trivy_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note: "Ingested deterministically from Trivy JSON."
                                 .to_string(),
@@ -1689,7 +1767,7 @@ fn ingest_sarif_json(
                     let _ = store.upsert_finding_triage(&FindingTriageRecord {
                         finding_id: fid,
                         fingerprint: fp,
-                        poe_level: "L1".to_string(),
+                        poe_level: domain::PoeLevel::L1.as_str().to_string(),
                         triage_status: "pending".to_string(),
                         verification_note: format!(
                             "Ingested deterministically from SARIF 2.1.0 ({tool_name})."
@@ -1727,7 +1805,7 @@ fn ingest_sarif_json(
     })
 }
 
-fn normalize_severity(raw: &str) -> &'static str {
+pub(crate) fn normalize_severity(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "critical" | "crit" => "critical",
         "high" | "error" => "high",
@@ -1988,7 +2066,7 @@ fn is_ioc_path(tok: &str) -> bool {
     UNIX_IOC_PATH_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
-fn sanitize_untrusted_text(raw: &str) -> String {
+pub(crate) fn sanitize_untrusted_text(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.chars().take(MAX_SNIPPET_CHARS) {
         match ch {

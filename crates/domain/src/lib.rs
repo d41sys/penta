@@ -21,9 +21,12 @@ pub mod grc;
 pub mod har;
 pub mod headers;
 pub mod hosts;
+pub mod http_pcap;
+pub mod identity_graph;
 pub mod js_deobf;
 pub mod monitor;
 pub mod notify;
+pub mod poe;
 pub mod privacy_export;
 pub mod project_search;
 pub mod protocols;
@@ -97,15 +100,17 @@ pub use dsl::{
 };
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
 pub use export::{
-    AttestationInput, PdfBlock, export_attestation_markdown, export_findings_pdf, render_pdf,
+    AttestationInput, PdfBlock, embed_engagement_csv, embed_engagement_html, embed_engagement_json,
+    embed_engagement_sarif, engagement_markdown_section, engagement_plain_text,
+    export_attestation_markdown, export_findings_pdf, render_pdf,
 };
 pub use export::{
     CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,
     LivingRemediation, deduplicate_enriched_findings, enrich_findings,
     enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
     export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_findings_sarif_value, lookup_living_remediation, parse_and_score_cvss4,
-    redact_enriched_findings, redact_export_text,
+    export_findings_sarif_value, is_under_review, lookup_living_remediation, parse_and_score_cvss4,
+    redact_enriched_findings, redact_export_text, withhold_unreviewed,
 };
 pub use fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
 pub use forensics::{
@@ -132,13 +137,17 @@ pub use grc::{
     render_retest_attestation_markdown,
 };
 pub use har::{
-    HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
+    HarEntryRequest, HarError, export_traffic_har, export_traffic_har_redacted, har_entry_request,
+    import_traffic_har, redact_har_value,
 };
 pub use headers::HeaderList;
 pub use hosts::{
     DiscoveredSshHost, HOST_ROUTING_PREFS_KV, HostConnectionState, HostError, HostKeyVerification,
     HostRegistry, HostRoutingPrefs, HostSource, LocalhostRouting, MAX_REMOTE_HOSTS,
     PINNED_HOST_KEYS_KV, PinnedHostKey, REMOTE_HOSTS_KV, RemoteHostProfile, parse_ssh_config,
+};
+pub use identity_graph::{
+    IdentityAttackEdge, parse_aws_iam_policy_json, parse_bloodhound_edges_json, parse_k8s_rbac_yaml,
 };
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
@@ -154,6 +163,7 @@ pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
     severity_rank, should_dispatch_alert,
 };
+pub use poe::{PoeLevel, PoeLevelParseError};
 pub use privacy_export::{
     DpiaRiskItem, DsarSummary, LinddunCategory, MAX_AI_GOVERNANCE_NOTES, MAX_FIELD_LEN,
     MAX_LIST_ITEMS_PER_FIELD, MAX_PRIVACY_ACTIVITIES, MAX_PRIVACY_RISKS,
@@ -194,22 +204,28 @@ pub use static_re::{
     triage_binary, triage_binary_with_corpus, verify_byte_ground_proof,
 };
 pub use store::{
-    AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord,
-    AuditTemplateRecord, AuthMacroRecord, CatalogStatus, CommandAuditRecord, CoverageEntryRecord,
-    CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord, FindingLane,
-    FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord,
+    AgentNodeRecord, AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord,
+    AssetInterceptRuleRecord, AuditTemplateRecord, AuthMacroRecord, CatalogStatus,
+    CommandAuditRecord, CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG, EgressLogRow,
+    FindingCvss4Record, FindingEvidenceRecord, FindingLane, FindingLifecycle, FindingRecord,
+    FindingRefutationRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord,
     HoneytokenRow, HypothesisRecord, IntegrityReport, KEV_CATALOG, KmsKeyRow, LlmTelemetryRecord,
     LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
     MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
     OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
     PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord,
     ProtectionAuditRow, ProvenFinding, ProviderTelemetrySummary, ProxyPoolRecord,
-    RESOLVED_FINDING_STATUSES, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord,
-    SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord,
-    TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme, TrafficSearchHit,
-    TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow,
-    WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
+    RESOLVED_FINDING_STATUSES, RefuteVerdict, RetestTransitionOutcome, RetestVerdict,
+    RsiLessonRecord, SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord,
+    TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme,
+    TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord,
+    WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
 };
+pub use store::{
+    ApprovalError, ApprovalRefusal, ApprovalRow, ApprovalState, CallEffect, CallStatus, JobCallRow,
+    JobCheckpoint, JobEventRow, JobRow, JobState, WatchRow, retry_backoff_ms,
+};
+pub use store::{PocArtifactRow, PocReportRow, RootCauseRow};
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
     MAX_CWE_IDS_PER_ITEM, MAX_FIELD_CHARS, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES,
@@ -234,7 +250,7 @@ pub use wasm_re::{
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
-    export_finding_markdown_redacted, init_workspace, load_manifest,
+    export_finding_markdown_redacted, init_workspace, load_manifest, save_manifest,
 };
 
 #[cfg(test)]
@@ -319,6 +335,12 @@ mod tests {
                 "0026_blob_removal_queue",
                 "0027_review_findings",
                 "0029_finding_priority",
+                "0030_egress_log",
+                "0031_agent_jobs",
+                "0032_agent_approvals",
+                "0033_finding_review_and_agent_tree",
+                "0034_job_taint",
+                "0035_poc",
             ]
         );
 

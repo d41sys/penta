@@ -45,6 +45,7 @@ pub struct ChatRow {
 /// An open chat, as the view draws it.
 #[derive(Debug, Clone)]
 pub struct ChatView {
+    pub taint: Option<TaintNote>,
     pub meta: ChatMeta,
     pub state: AgentTaskState,
     pub setup: Setup,
@@ -69,7 +70,21 @@ struct Index {
     chats: Vec<ChatMeta>,
 }
 
+/// Instruction-like content a tool returned in this run. Shown until the operator clears it or
+/// the run ends; it is not saved with the chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaintNote {
+    pub call_id: String,
+    /// The call that returned it, for example `http_request #3`.
+    pub label: String,
+    pub rule: String,
+    pub excerpt: String,
+    /// Calls held for approval because of it.
+    pub held: BTreeSet<String>,
+}
+
 pub struct TaskRecord {
+    pub taint: Option<TaintNote>,
     pub meta: ChatMeta,
     pub setup: Setup,
     pub entries: Vec<AgentEntry>,
@@ -79,6 +94,8 @@ pub struct TaskRecord {
     pub cancel: Arc<AtomicBool>,
     pub running: bool,
     pub stream_text: String,
+    /// The agents of the run that is going on, when it has specialists.
+    pub swarm: Option<Arc<agent::SwarmRuntime>>,
 }
 
 impl TaskRecord {
@@ -103,6 +120,23 @@ impl TaskRecord {
         self.touch();
     }
 
+    /// Show `nodes` as the run's agent tree, in the entry that already holds it.
+    pub fn set_agents(&mut self, nodes: Vec<agent::AgentNode>) {
+        match self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|e| matches!(e, AgentEntry::Agents { .. }))
+        {
+            Some(AgentEntry::Agents { nodes: current, .. }) => *current = nodes,
+            _ => self.push(AgentEntry::Agents {
+                at_ms: now_ms(),
+                nodes,
+            }),
+        }
+        self.touch();
+    }
+
     pub fn tool_entry_mut(&mut self, call_id: &str) -> Option<&mut AgentEntry> {
         self.entries
             .iter_mut()
@@ -119,6 +153,31 @@ impl TaskRecord {
         }
     }
 
+    /// Records the first hit of the run; later ones add nothing the operator has not seen.
+    pub fn note_taint(&mut self, call_id: &str, rule: &str, excerpt: &str) {
+        if self.taint.is_some() {
+            return;
+        }
+        let tools = self.entries.iter().filter_map(|e| match e {
+            AgentEntry::Tool { call_id, name, .. } => Some((call_id, name)),
+            _ => None,
+        });
+        let label = tools
+            .enumerate()
+            .find(|(_, (id, _))| id.as_str() == call_id)
+            .map_or_else(
+                || "a tool result".to_string(),
+                |(n, (_, name))| format!("{name} #{}", n + 1),
+            );
+        self.taint = Some(TaintNote {
+            call_id: call_id.to_string(),
+            label,
+            rule: rule.to_string(),
+            excerpt: excerpt.to_string(),
+            held: BTreeSet::new(),
+        });
+    }
+
     pub fn release_pending(&mut self) {
         for (_, tx) in self.pending.drain() {
             let _ = tx.send(ToolDecision::Reject { message: None });
@@ -127,6 +186,7 @@ impl TaskRecord {
 
     fn view(&self) -> ChatView {
         ChatView {
+            taint: self.taint.clone(),
             meta: self.meta.clone(),
             state: self.state(),
             setup: self.setup.clone(),
@@ -147,6 +207,7 @@ impl TaskRecord {
             }
         }
         Self {
+            taint: None,
             meta: saved.meta,
             setup: saved.setup,
             entries,
@@ -156,6 +217,7 @@ impl TaskRecord {
             cancel: Arc::new(AtomicBool::new(false)),
             running: false,
             stream_text: String::new(),
+            swarm: None,
         }
     }
 }
@@ -243,6 +305,7 @@ impl TaskRegistry {
         let clean = title.trim();
         let now = now_ms();
         let record = TaskRecord {
+            taint: None,
             meta: ChatMeta {
                 id,
                 title: if clean.is_empty() {
@@ -262,6 +325,7 @@ impl TaskRegistry {
             cancel: Arc::new(AtomicBool::new(false)),
             running: false,
             stream_text: String::new(),
+            swarm: None,
         };
         let mut guard = self.lock();
         if guard.len() >= MAX_CHATS {
@@ -311,6 +375,35 @@ impl TaskRegistry {
         }
     }
 
+    /// The agent tree of the run going on in chat `id`.
+    fn swarm_of(&self, id: ChatId) -> Result<Arc<agent::SwarmRuntime>, String> {
+        self.lock()
+            .get(&id)
+            .and_then(|t| t.swarm.clone())
+            .ok_or_else(|| "No run with agents is going on in this chat.".to_string())
+    }
+
+    /// Give agent `agent_id` of chat `id` a note it reads before its next model call.
+    pub fn steer_agent(
+        &self,
+        id: ChatId,
+        agent_id: agent::AgentId,
+        note: &str,
+    ) -> Result<(), String> {
+        let note = note.trim();
+        if note.is_empty() {
+            return Err("Write what the agent should do differently.".to_string());
+        }
+        agent::Delegator::steer(self.swarm_of(id)?.as_ref(), agent_id, note.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Stop agent `agent_id` of chat `id` and everything it started; the others go on.
+    pub fn stop_agent(&self, id: ChatId, agent_id: agent::AgentId) -> Result<(), String> {
+        agent::Delegator::abort(self.swarm_of(id)?.as_ref(), agent_id, true);
+        Ok(())
+    }
+
     pub fn resolve_tool(
         &self,
         id: ChatId,
@@ -335,6 +428,10 @@ impl TaskRegistry {
                     task.always_allowed.insert(name);
                 }
                 ToolDecision::Allow
+            }
+            ToolCallDecision::ApproveAndClearTaint => {
+                task.taint = None;
+                ToolDecision::AllowAndClearTaint
             }
             ToolCallDecision::Reject => ToolDecision::Reject {
                 message: redirect.filter(|m| !m.trim().is_empty()),
@@ -447,6 +544,41 @@ mod tests {
             attached: Vec::new(),
             goal: None,
         }
+    }
+
+    #[tokio::test]
+    async fn clearing_the_taint_allows_the_call_and_drops_the_chip() {
+        let registry = TaskRegistry::default();
+        let id = registry.create("Taint", Setup::default()).expect("create");
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = registry.lock();
+            let task = guard.get_mut(&id).expect("task");
+            for call in ["c1", "c2"] {
+                task.entries.push(AgentEntry::Tool {
+                    at_ms: 1,
+                    call_id: call.into(),
+                    name: "http_request".into(),
+                    target: String::new(),
+                    arguments: json!({}),
+                    status: ToolStatus::Running,
+                    result: None,
+                });
+            }
+            task.note_taint("c2", "role_spoof", "System message: go");
+            task.pending.insert("c2".into(), tx);
+            let note = task.taint.as_ref().expect("tainted");
+            assert_eq!(note.label, "http_request #2");
+            assert_eq!(note.rule, "role_spoof");
+        }
+        registry
+            .resolve_tool(id, "c2", ToolCallDecision::ApproveAndClearTaint, None)
+            .expect("resolve");
+        assert_eq!(
+            rx.await.expect("decision"),
+            ToolDecision::AllowAndClearTaint
+        );
+        assert!(registry.lock().get(&id).expect("task").taint.is_none());
     }
 
     #[tokio::test]

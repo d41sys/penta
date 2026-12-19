@@ -127,7 +127,8 @@ pub const fn event_level(kind: EventKind) -> LogLevel {
         EventKind::ApprovalRequested
         | EventKind::WorkflowPausedForApproval
         | EventKind::BaselineDeltaDetected
-        | EventKind::TrafficInterceptPaused => LogLevel::Warning,
+        | EventKind::TrafficInterceptPaused
+        | EventKind::PromptInjectionDetected => LogLevel::Warning,
         _ => LogLevel::Info,
     }
 }
@@ -481,36 +482,8 @@ pub(super) fn traffic_stats_paged(
 
 /// Estimate USD cost for a single LLM turn using standard per-1M-token rates (0 for local Ollama).
 pub fn estimate_turn_cost_usd(turn: &LlmTurnRecord) -> f64 {
-    let provider = turn.provider.trim().to_ascii_lowercase();
-    let model = turn.model.trim().to_ascii_lowercase();
-    if provider == "ollama" || provider == "local" || model.contains("local") {
-        return 0.0;
-    }
-    let (in_per_m, out_per_m) = if model.contains("opus") {
-        (15.0, 75.0)
-    } else if model.contains("sonnet") {
-        (3.0, 15.0)
-    } else if model.contains("haiku") {
-        (0.80, 4.0)
-    } else if model.contains("gpt-4o-mini")
-        || model.contains("o4-mini")
-        || model.contains("o3-mini")
-    {
-        (0.15, 0.60)
-    } else if model.contains("gpt-4o") || model.contains("gpt-4.1") {
-        (2.50, 10.0)
-    } else if model.contains("gemini") && model.contains("flash") {
-        (0.10, 0.40)
-    } else if model.contains("gemini") {
-        (1.25, 5.0)
-    } else if model.contains("deepseek") {
-        (0.27, 1.10)
-    } else {
-        // Conservative default estimate for OpenAI-compatible hosted models.
-        (1.0, 3.0)
-    };
-    (turn.prompt_tokens as f64 / 1_000_000.0) * in_per_m
-        + (turn.completion_tokens as f64 / 1_000_000.0) * out_per_m
+    agent::price_for(&turn.provider, &turn.model)
+        .tokens_usd(turn.prompt_tokens, turn.completion_tokens)
 }
 
 /// Group LLM turns by `(provider, model)` with token counts and estimated costs.
@@ -699,8 +672,10 @@ pub const fn event_kind_label(kind: EventKind) -> &'static str {
         EventKind::ApprovalResolved => "approval_resolved",
         EventKind::FindingCandidate => "finding_candidate",
         EventKind::FindingVerified => "finding_verified",
+        EventKind::FindingReviewed => "finding_reviewed",
         EventKind::MentorExplanationReady => "mentor_explanation_ready",
         EventKind::AgentToolInvoked => "agent_tool_invoked",
+        EventKind::PromptInjectionDetected => "prompt_injection_detected",
         EventKind::AgentTurnCompleted => "agent_turn_completed",
         EventKind::SecretLeakDetected => "secret_leak_detected",
         EventKind::SecretBindingAllowed => "secret_binding_allowed",

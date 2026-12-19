@@ -1,6 +1,8 @@
 //! Operator control over an agent run: per-call approval with redirects, goal mode, conversation
 //! history, and cancellation.
 
+mod common;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -166,9 +168,9 @@ async fn approved_calls_run_rejections_redirect_and_goal_mode_runs_to_finish() -
     let sink = Arc::clone(&events);
     let options = AutonomousRunOptions {
         goal: Some("Map the endpoints".into()),
-        approver: Some(Arc::new(|call: ToolCall| {
+        approver: Some(Arc::new(|approval: agent::ToolApproval| {
             Box::pin(async move {
-                if call.arguments["url"]
+                if approval.call.arguments["url"]
                     .as_str()
                     .is_some_and(|u| u.ends_with("/b"))
                 {
@@ -185,6 +187,7 @@ async fn approved_calls_run_rejections_redirect_and_goal_mode_runs_to_finish() -
                 e.push(event);
             }
         })),
+        engagement: Some(common::active_engagement()),
         ..AutonomousRunOptions::default()
     };
     let config = AutonomousConfig::new("goal-run");
@@ -230,6 +233,7 @@ async fn approved_calls_run_rejections_redirect_and_goal_mode_runs_to_finish() -
         &ctx,
         &AutonomousRunOptions {
             history: summary.messages.clone(),
+            engagement: Some(common::active_engagement()),
             ..AutonomousRunOptions::default()
         },
     )
@@ -284,6 +288,7 @@ async fn cancel_stops_a_run_waiting_for_approval() -> TestResult {
     let options = AutonomousRunOptions {
         cancel: Some(cancel),
         approver: Some(Arc::new(|_| Box::pin(std::future::pending()))),
+        engagement: Some(common::active_engagement()),
         ..AutonomousRunOptions::default()
     };
     let started = Instant::now();
@@ -370,6 +375,7 @@ async fn long_history_is_trimmed_without_losing_the_current_prompt() -> TestResu
         &ctx,
         &AutonomousRunOptions {
             history,
+            engagement: Some(common::active_engagement()),
             ..AutonomousRunOptions::default()
         },
     )

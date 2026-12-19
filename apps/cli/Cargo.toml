@@ -16,6 +16,7 @@ agent = { path = "../../crates/agent" }
 domain = { path = "../../crates/domain" }
 host = { path = "../../crates/host" }
 lab = { path = "../../crates/lab" }
+os = { path = "../../crates/os" }
 plugins = { path = "../../crates/plugins" }
 policy = { path = "../../crates/policy" }
 protect = { path = "../../crates/protect" }

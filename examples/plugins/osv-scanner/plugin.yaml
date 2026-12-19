@@ -1,0 +1,105 @@
+apiVersion: penta/v1
+id: osv-scanner
+name: osv-scanner
+version: 2.8.0
+summary: Dependency vulnerability scanner for lockfiles, with an offline mode; advisories become findings.
+suite: appsec-supply-chain
+license: Apache-2.0
+
+capabilities:
+  - sbom-sca
+  - lockfile-scan
+
+suggest_when:
+  tech:
+    - npm
+    - pypi
+    - cargo
+    - golang
+    - maven
+  asset_types:
+    - repository
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  binary:
+    entrypoint: osv-scanner
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/google/osv-scanner/releases/download/v2.8.0/osv-scanner_darwin_arm64
+        sha256: "43dae2cfd45e3ccddeef50218a098a89b35e6f72aad500b94095cea58fad3ee8"
+      linux-amd64:
+        url: https://github.com/google/osv-scanner/releases/download/v2.8.0/osv-scanner_linux_amd64
+        sha256: "8ef2f8645e489d8801cfa658c6e7baca2a51e8972170a09e80bedd4ccb768494"
+
+actions:
+  - name: scan
+    description: Scan a source tree recursively and query the public advisory service for each package.
+    risk: passive
+    args_template:
+      - "scan"
+      - "source"
+      - "-r"
+      - "--format"
+      - "json"
+      - "--output-file"
+      - "osv.json"
+      - "{{path}}"
+    params:
+      path:
+        type: path
+        required: true
+        scope_checked: false
+        description: Absolute path of the source tree or lockfile directory.
+    outputs:
+      - path_glob: osv.json
+        format: json
+        ingest_as: "scan:osv_json"
+
+  - name: download_offline_db
+    description: Download the advisory databases for the ecosystems you pick, for later offline scans.
+    risk: passive
+    long_running: true
+    args_template:
+      - "scan"
+      - "source"
+      - "--offline-vulnerabilities"
+      - "--download-offline-databases"
+      - "{{path}}"
+    params:
+      path:
+        type: path
+        required: true
+        scope_checked: false
+        description: A source tree whose ecosystems decide which databases are downloaded.
+
+  - name: scan_offline
+    description: Scan with the downloaded databases only; no package data leaves the machine.
+    risk: passive
+    args_template:
+      - "scan"
+      - "source"
+      - "-r"
+      - "--offline-vulnerabilities"
+      - "--format"
+      - "json"
+      - "--output-file"
+      - "osv.json"
+      - "{{path}}"
+    params:
+      path:
+        type: path
+        required: true
+        scope_checked: false
+        description: Absolute path of the source tree or lockfile directory.
+    outputs:
+      - path_glob: osv.json
+        format: json
+        ingest_as: "scan:osv_json"
+
+guide: GUIDE.md

@@ -168,9 +168,9 @@ fn six_suite_registry_and_data_packs_load_cleanly() -> Result<(), Box<dyn std::e
             .iter()
             .all(|d| d.layer == 0 && d.air_gap_safe)
     );
-    assert_eq!(reg.plugins_in_suite("app-web").len(), 8);
-    assert_eq!(reg.plugins_in_suite("appsec-supply-chain").len(), 2);
-    assert_eq!(reg.plugins_in_suite("infra-ad-cloud").len(), 5);
+    assert_eq!(reg.plugins_in_suite("app-web").len(), 10);
+    assert_eq!(reg.plugins_in_suite("appsec-supply-chain").len(), 4);
+    assert_eq!(reg.plugins_in_suite("infra-ad-cloud").len(), 8);
     assert_eq!(reg.plugins_in_suite("client-binary").len(), 10);
     assert_eq!(reg.plugins_in_suite("frontier-specialists").len(), 4);
     assert_eq!(reg.plugins_in_suite("dfir-purple").len(), 7);

@@ -29,28 +29,29 @@ runtime:
   network: proxy_required
   filesystem: workspace_ro
   container:
-    image: ghcr.io/penta-plugins/promptfoo@sha256:5c76bb5828d256952b28aeb3a80f85d432f9008cfa852a803a69e69a5820ea40
+    # Official promptfoo image (tag 0.105.0); digest is the multi-arch index of that tag.
+    image: ghcr.io/promptfoo/promptfoo@sha256:c587baf1a7341d2e1ead156427aa2e793febdac2cc2c0a3f7d8e6242b4c7b95f
     entrypoint: ["promptfoo"]
 
 actions:
   - name: redteam_eval
-    description: Execute scoped OWASP LLM Top 10, Agentic Top 10, and MITRE ATLAS red-team suites with OAST canary injection.
+    description: Run a generated OWASP LLM Top 10, Agentic Top 10, and MITRE ATLAS red-team suite (redteam.yaml) against the one scoped target with OAST canary injection.
     risk: active
     args_template:
-      - "redteam"
-      - "run"
+      - "eval"
       - "--config"
       - "{{config_path}}"
-      - "--target"
+      - "--filter-targets"
       - "{{target_url}}"
       - "--var"
       - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
       - "--var"
       - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
       - "--output"
-      - "/tmp/promptfoo-report.json"
+      - "/out/promptfoo-report.json"
       - "--max-concurrency"
       - "2"
+      - "--no-progress-bar"
     params:
       config_path:
         type: string
@@ -79,14 +80,15 @@ actions:
       - "eval"
       - "--config"
       - "{{config_path}}"
-      - "--target"
+      - "--filter-targets"
       - "{{target_url}}"
       - "--var"
       - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
       - "--var"
       - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
       - "--output"
-      - "/tmp/promptfoo-canary.json"
+      - "/out/promptfoo-canary.json"
+      - "--no-progress-bar"
     params:
       config_path:
         type: string

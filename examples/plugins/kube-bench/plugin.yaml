@@ -1,0 +1,65 @@
+apiVersion: penta/v1
+id: kube-bench
+name: kube-bench
+version: 0.17.0
+summary: Checks a Kubernetes node against the CIS benchmark; failed and manual checks become findings with control ids.
+suite: infra-ad-cloud
+license: Apache-2.0
+
+capabilities:
+  - cis-benchmark
+  - kubernetes-audit
+
+suggest_when:
+  tech:
+    - kubernetes
+  asset_types:
+    - cluster_workload
+
+risk: passive
+
+runtime:
+  tier: 3
+  ephemeral_supported: false
+  network: none
+  filesystem: workspace_ro
+  host:
+    command: ["kube-bench"]
+    requires: []
+    cwd: run
+
+actions:
+  - name: run_benchmark
+    description: Run the CIS checks that apply to this node. It reads Kubernetes configuration files and process lists on this machine.
+    risk: passive
+    args_template:
+      - "run"
+      - "{{targets}}"
+      - "{{benchmark}}"
+      - "{{config_dir}}"
+      - "--json"
+      - "--outputfile"
+      - "kube-bench.json"
+    params:
+      targets:
+        type: string
+        required: true
+        flag: "--targets"
+        description: Comma-separated node roles to check, for example master,node.
+      benchmark:
+        type: string
+        required: true
+        flag: "--benchmark"
+        description: Benchmark and version, for example cis-1.9.
+      config_dir:
+        type: path
+        required: false
+        scope_checked: false
+        flag: "--config-dir"
+        description: Folder holding the benchmark definitions (its cfg directory).
+    outputs:
+      - path_glob: kube-bench.json
+        format: json
+        ingest_as: "scan:kube_bench_json"
+
+guide: GUIDE.md

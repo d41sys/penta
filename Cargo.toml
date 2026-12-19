@@ -50,6 +50,7 @@ cap-std = "3"
 cap-primitives = "3"
 rand = "0.9"
 hex = "0.4"
+jsonschema = { version = "0.66", default-features = false }
 sha2 = "0.10"
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 base64 = "0.22"

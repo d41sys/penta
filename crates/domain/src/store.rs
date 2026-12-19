@@ -36,13 +36,20 @@ pub use organizer::{
     NewOrganizerItem, ORGANIZER_DEFAULT_COLLECTION_ID, OrganizerCollection, OrganizerFilter,
     OrganizerItem, OrganizerStatus,
 };
+mod approvals;
 mod code_review;
+mod egress;
 mod finding_priority;
 mod issues;
+mod jobs;
+mod poc;
+mod refutation;
 mod review;
+pub use approvals::{ApprovalError, ApprovalRefusal, ApprovalRow, ApprovalState};
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
 };
+pub use egress::EgressLogRow;
 pub use finding_priority::{
     CatalogStatus, EPSS_CATALOG, FindingCvss4Record, KEV_CATALOG, ProvenFinding,
 };
@@ -50,6 +57,12 @@ pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
     finding_is_open, finding_is_resolved,
 };
+pub use jobs::{
+    CallEffect, CallStatus, JobCallRow, JobCheckpoint, JobEventRow, JobRow, JobState, WatchRow,
+    retry_backoff_ms,
+};
+pub use poc::{PocArtifactRow, PocReportRow, RootCauseRow};
+pub use refutation::{AgentNodeRecord, FindingRefutationRecord, RefuteVerdict};
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
@@ -702,6 +715,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
         finding_priority::MIGRATION_0029_NAME,
         finding_priority::MIGRATION_0029_SQL,
     ),
+    (egress::MIGRATION_0030_NAME, egress::MIGRATION_0030_SQL),
+    (jobs::MIGRATION_0031_NAME, jobs::MIGRATION_0031_SQL),
+    (
+        approvals::MIGRATION_0032_NAME,
+        approvals::MIGRATION_0032_SQL,
+    ),
+    (
+        refutation::MIGRATION_0033_NAME,
+        refutation::MIGRATION_0033_SQL,
+    ),
+    (jobs::MIGRATION_0034_NAME, jobs::MIGRATION_0034_SQL),
+    (poc::MIGRATION_0035_NAME, poc::MIGRATION_0035_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -811,6 +836,8 @@ pub enum TrafficTool {
     Import,
     Agent,
     Authz,
+    /// A proof of concept replayed against a lab target.
+    Poc,
     #[default]
     Unknown,
 }
@@ -828,6 +855,7 @@ impl TrafficTool {
             Self::Import => "import",
             Self::Agent => "agent",
             Self::Authz => "authz",
+            Self::Poc => "poc",
             Self::Unknown => "",
         }
     }
@@ -846,6 +874,7 @@ impl rusqlite::types::FromSql for TrafficTool {
             "import" => Self::Import,
             "agent" => Self::Agent,
             "authz" => Self::Authz,
+            "poc" => Self::Poc,
             _ => Self::Unknown,
         })
     }
@@ -1056,6 +1085,9 @@ pub struct FindingRetestInput<'a> {
     pub status_code: Option<u16>,
     pub summary: &'a str,
     pub evidence_blob_hash: Option<&'a str>,
+    /// The proof level the retest itself established (a lab-verified fix is L4, a replayed PoC
+    /// L3). The stored level only rises; `None` leaves it as it is.
+    pub poe_level: Option<crate::PoeLevel>,
 }
 
 /// Deterministic outcome of recording a finding retest and updating finding lifecycle status.
@@ -2361,6 +2393,7 @@ impl WorkspaceStore {
                 status_code,
                 summary,
                 evidence_blob_hash,
+                poe_level: None,
             },
             None,
         )?;
@@ -2404,6 +2437,7 @@ impl WorkspaceStore {
                 ],
             )?;
             let retest_id = tx.last_insert_rowid();
+            let established = input.poe_level.map(crate::PoeLevel::as_str);
 
             // A fixed replay closes the finding at the retest's time (triage follows); a
             // reproduced one proves it (lane exploited) and reopens a resolved triage state.
@@ -2418,11 +2452,13 @@ impl WorkspaceStore {
                     tx.execute(
                         "INSERT INTO finding_triage
                             (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
-                         VALUES (?1, '', 'L1', 'fixed', '', ?2)
+                         VALUES (?1, '', COALESCE(?3, 'L1'), 'fixed', '', ?2)
                          ON CONFLICT(finding_id) DO UPDATE SET
                             triage_status = 'fixed',
+                            poe_level = CASE WHEN ?3 > finding_triage.poe_level
+                                THEN ?3 ELSE finding_triage.poe_level END,
                             updated_at_ms = excluded.updated_at_ms",
-                        params![input.finding_id, input.timestamp_ms],
+                        params![input.finding_id, input.timestamp_ms, established],
                     )?;
                     "fixed".to_string()
                 }
@@ -2437,6 +2473,17 @@ impl WorkspaceStore {
                         "UPDATE findings SET status = 'verified', lane = 'exploited' WHERE id = ?1",
                         params![input.finding_id],
                     )?;
+                    if let Some(level) = established {
+                        tx.execute(
+                            "INSERT INTO finding_triage
+                                (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+                             VALUES (?1, '', ?3, 'confirmed', '', ?2)
+                             ON CONFLICT(finding_id) DO UPDATE SET
+                                poe_level = CASE WHEN ?3 > finding_triage.poe_level
+                                    THEN ?3 ELSE finding_triage.poe_level END",
+                            params![input.finding_id, input.timestamp_ms, level],
+                        )?;
+                    }
                     "verified".to_string()
                 }
                 RetestVerdict::Inconclusive => previous_status.clone(),
@@ -3538,6 +3585,37 @@ impl WorkspaceStore {
             ],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// The newest callbacks whose token is exactly `token` (ASCII case aside).
+    pub fn list_oast_callbacks_for_token(
+        &self,
+        token: &str,
+        limit: usize,
+    ) -> Result<Vec<OastCallbackRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = clamp_query_limit(limit);
+        let mut stmt = conn.prepare(
+            "SELECT id, token, label, method, path, headers_json, body_preview, remote_addr, timestamp_ms
+             FROM oast_callbacks WHERE lower(token) = lower(?1) ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![token, lim], |row| {
+            Ok(OastCallbackRecord {
+                id: row.get(0)?,
+                token: row.get(1)?,
+                label: row.get(2)?,
+                method: row.get(3)?,
+                path: row.get(4)?,
+                headers_json: row.get(5)?,
+                body_preview: row.get(6)?,
+                remote_addr: row.get(7)?,
+                timestamp_ms: row.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn list_oast_callbacks(&self, limit: usize) -> Result<Vec<OastCallbackRecord>, StoreError> {
@@ -5913,6 +5991,45 @@ mod retest_tests {
     }
 
     #[test]
+    fn a_reproduced_retest_records_the_proof_level_it_established() -> Result<(), StoreError> {
+        let store = WorkspaceStore::open_in_memory()?;
+        seed_finding(&store, "F-200", "verified")?;
+        let retest = |at: i64, level: Option<crate::PoeLevel>| {
+            store.record_finding_retest_with_events(
+                &FindingRetestInput {
+                    finding_id: "F-200",
+                    timestamp_ms: at,
+                    verdict: "reproduced",
+                    status_code: Some(200),
+                    summary: "the replay still works",
+                    evidence_blob_hash: None,
+                    poe_level: level,
+                },
+                None,
+            )
+        };
+        let triage = || -> Result<Option<FindingTriageRecord>, StoreError> {
+            Ok(store
+                .list_finding_triages()?
+                .into_iter()
+                .find(|t| t.finding_id == "F-200"))
+        };
+        retest(1, None)?;
+        assert!(triage()?.is_none(), "no level was established");
+        retest(2, Some(crate::PoeLevel::L3))?;
+        let t = triage()?.ok_or(StoreError::FindingNotFound("F-200".into()))?;
+        assert_eq!(
+            (t.poe_level.as_str(), t.triage_status.as_str()),
+            ("L3", "confirmed")
+        );
+        // A weaker replay never lowers it.
+        retest(3, Some(crate::PoeLevel::L2))?;
+        let t = triage()?.ok_or(StoreError::FindingNotFound("F-200".into()))?;
+        assert_eq!(t.poe_level, "L3");
+        Ok(())
+    }
+
+    #[test]
     fn retest_state_machine_enforces_bidirectional_transitions_and_emits_audit_events()
     -> Result<(), StoreError> {
         let store = WorkspaceStore::open_in_memory()?;
@@ -5942,6 +6059,7 @@ mod retest_tests {
                 status_code: Some(403),
                 summary: "Server now returns 403 Forbidden",
                 evidence_blob_hash: None,
+                poe_level: None,
             },
             Some(&bus),
         )?;
@@ -5962,6 +6080,7 @@ mod retest_tests {
                 status_code: Some(503),
                 summary: "Staging backend unavailable",
                 evidence_blob_hash: None,
+                poe_level: None,
             },
             Some(&bus),
         )?;
@@ -5981,6 +6100,7 @@ mod retest_tests {
                 status_code: Some(200),
                 summary: "Regression after deploy; invoice 102 readable again",
                 evidence_blob_hash: None,
+                poe_level: None,
             },
             Some(&bus),
         )?;

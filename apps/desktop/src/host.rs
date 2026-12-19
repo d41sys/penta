@@ -21,7 +21,7 @@ use domain::{
     WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
 };
 use lab::RunningLab;
-use policy::{EgressPacer, ScopePolicy, ScopeRule};
+use policy::{EgressPacer, ScopePolicy};
 use proxy::oast_dns::RunningDnsCatcher;
 use proxy::oast_smtp::RunningSmtpCatcher;
 use proxy::replay::{
@@ -38,9 +38,7 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
-const DESKTOP_SCOPE_KV: &str = "desktop_scope";
 const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
-const LISTENER_KV: &str = "proxy_listener_json";
 const INTERCEPT_RULES_FILE: &str = "intercept-rules.json";
 const CA_NAME: &str = "penta-desktop";
 const MAX_REDIRECT_HOPS: usize = 10;
@@ -164,7 +162,7 @@ impl Host {
             .thread_name("penta-weft")
             .build()
             .map_err(|e| format!("Cannot start the async runtime: {e}"))?;
-        let scope = load_desktop_scope(&data_dir, &store);
+        let scope = load_workspace_scope(&data_dir, &store);
         let session_jar =
             SessionJarStore::with_cookies(store.list_session_cookies().unwrap_or_default());
         if let Ok(listener) = load_listener(&store) {
@@ -237,7 +235,11 @@ impl Host {
                 ));
             }
             let listen_addr = load_listener(&store)?.listen_addr()?;
-            let policy = proxy_scope(&store, &*scope.lock().await);
+            // The scope lock comes before the proxy lock, as everywhere a scope change is pushed
+            // to the proxy; held to the end so a change made meanwhile is not lost.
+            let scope_guard = scope.lock().await;
+            let policy = proxy_scope(&store, &scope_guard);
+            let store_for_scope = store.clone();
             let cfg = ProxyConfig {
                 listen_addr: listen_addr.to_string(),
                 ..ProxyConfig::default()
@@ -262,6 +264,7 @@ impl Host {
             )
             .await
             .map_err(|e| e.to_string())?;
+            push_scope(&running, &store_for_scope, &scope_guard);
             restore_intercept_rules(&workspace_dir, &running.intercept);
             let addr = running.addr.to_string();
             *guard = Some(running);
@@ -386,7 +389,7 @@ impl Host {
                 let mut guard = scope.lock().await;
                 *guard = rebuild_scope_preserving_safety(&guard, allow, deny, allow_loopback_lab);
                 if let Some(running) = proxy.lock().await.as_ref() {
-                    running.update_scope(proxy_scope(&store, &guard));
+                    push_scope(running, &store, &guard);
                 }
                 save_desktop_scope(&store, &guard)?;
             }
@@ -494,7 +497,7 @@ impl Host {
                 .map_err(|e| e.to_string())?;
             let scope = scope.lock().await;
             if let Some(running) = proxy.lock().await.as_ref() {
-                running.update_scope(proxy_scope(&store, &scope));
+                push_scope(running, &store, &scope);
             }
             Ok(())
         }
@@ -651,64 +654,75 @@ fn workspace_name(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn yaml_requests_passive_only_lock(raw_yaml: &str) -> bool {
-    raw_yaml.lines().any(|line| {
-        let no_comment = line.split('#').next().unwrap_or("");
-        let Some((key, val)) = no_comment.split_once(':') else {
-            return false;
-        };
-        key.trim() == "passive_only_lock" && val.trim().eq_ignore_ascii_case("true")
-    })
-}
-
-fn load_startup_scope_policy(workspace_dir: &Path) -> ScopePolicy {
-    let layout = WorkspaceLayout::from_root(workspace_dir);
-    if !layout.config_file.is_file() {
-        return ScopePolicy::default();
+impl Host {
+    /// A loopback port of the running proxy that belongs to one job: what connects through it
+    /// is logged with `job_id`. `None` while the proxy is not running. Keep the socket alive for
+    /// the life of the job.
+    pub(crate) async fn job_port(
+        &self,
+        job_id: &str,
+        system_hosts: &[String],
+    ) -> Option<proxy::JobSocket> {
+        let guard = self.proxy.lock().await;
+        let running = guard.as_ref()?;
+        running
+            .bind_job_port(
+                policy::EgressTag {
+                    job_id: job_id.to_string(),
+                    tool_call_id: None,
+                },
+                system_hosts,
+            )
+            .await
+            .ok()
     }
-    let Ok(manifest) = load_manifest(&layout) else {
-        return ScopePolicy::default();
-    };
-    let passive_lock = std::fs::read_to_string(&layout.config_file)
-        .map(|raw| yaml_requests_passive_only_lock(&raw))
-        .unwrap_or(false);
-    ScopePolicy::new(
-        manifest.scope.allow,
-        manifest.scope.deny,
-        manifest.scope.allow_loopback_lab,
-    )
-    .with_passive_only_lock(passive_lock)
-}
 
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredScope {
-    allow: Vec<String>,
-    deny: Vec<String>,
-    allow_loopback_lab: bool,
-    #[serde(default)]
-    rules: Vec<ScopeRule>,
-}
-
-/// Scope saved from Settings wins over `penta.yaml`; the yaml's passive-only lock is kept.
-fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePolicy {
-    let base = load_startup_scope_policy(workspace_dir);
-    match store
-        .get_kv(DESKTOP_SCOPE_KV)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<StoredScope>(&raw).ok())
-    {
-        Some(saved) => rebuild_scope_preserving_safety(
-            &base.with_rules(saved.rules),
-            saved.allow,
-            saved.deny,
-            saved.allow_loopback_lab,
-        ),
-        None => base,
+    /// The route a sandboxed tool job takes to the proxy: a socket and relay on Linux, a
+    /// loopback port of its own elsewhere. `None` while the proxy is not running or the route
+    /// cannot be made.
+    pub(crate) async fn job_egress(
+        &self,
+        job_id: &str,
+        system_hosts: &[String],
+    ) -> Option<proxy::JobEgress> {
+        let guard = self.proxy.lock().await;
+        let running = guard.as_ref()?;
+        let helper = std::env::current_exe().ok()?;
+        running
+            .confine_job(
+                policy::EgressTag {
+                    job_id: job_id.to_string(),
+                    tool_call_id: None,
+                },
+                system_hosts,
+                &job_socket_dir(),
+                &helper,
+            )
+            .await
+            .ok()
     }
 }
 
-fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(), String> {
+/// Where per-job proxy sockets live: short, owner-only, and away from the workspace so the
+/// path stays under the platform's socket path limit.
+fn job_socket_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".penta")
+        .join("run")
+}
+
+use host::runtime::{
+    LISTENER_KV, SCOPE_KV, StoredScope, load_workspace_scope, rebuild_scope_preserving_safety,
+};
+pub(crate) use host::runtime::{unapplied_routing, workspace_engagement};
+
+pub(crate) fn save_desktop_scope(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+) -> Result<(), String> {
     let saved = StoredScope {
         allow: scope.allow_hosts().to_vec(),
         deny: scope.deny_hosts().to_vec(),
@@ -717,27 +731,8 @@ fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(),
     };
     let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
     store
-        .set_kv(DESKTOP_SCOPE_KV, &raw, now_ms())
+        .set_kv(SCOPE_KV, &raw, now_ms())
         .map_err(|e| e.to_string())
-}
-
-/// Replace the host lists; the passive-only lock and rules of `current` are kept.
-fn rebuild_scope_preserving_safety(
-    current: &ScopePolicy,
-    allow: Vec<String>,
-    deny: Vec<String>,
-    allow_loopback_lab: bool,
-) -> ScopePolicy {
-    let clean = |hosts: Vec<String>| -> Vec<String> {
-        hosts
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    };
-    ScopePolicy::new(clean(allow), clean(deny), allow_loopback_lab)
-        .with_passive_only_lock(current.passive_only_lock())
-        .with_rules(current.rules().to_vec())
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -758,18 +753,29 @@ fn records_out_of_scope(store: &WorkspaceStore) -> bool {
 
 /// Scope handed to the proxy: out-of-scope traffic passes through unrecorded, unless the
 /// operator chose to record it, which opens the scope (denylist and passive lock still hold).
-fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
+pub(crate) fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
     if records_out_of_scope(store) {
-        ScopePolicy::new(
+        let open = ScopePolicy::new(
             Vec::new(),
             scope.deny_hosts().to_vec(),
             scope.allow_loopback_lab(),
         )
-        .with_passive_only_lock(scope.passive_only_lock())
+        .with_passive_only_lock(scope.passive_only_lock());
+        match scope.expires_at_ms() {
+            Some(end) => open.with_expiry(end),
+            None => open,
+        }
         .for_operator()
     } else {
         scope.for_operator()
     }
+}
+
+/// Hand a changed scope to the running proxy: the operator's browsing port gets the operator
+/// view of it, and every job socket gets the scope itself (fail closed, with its expiry).
+pub(crate) fn push_scope(running: &RunningProxy, store: &WorkspaceStore, scope: &ScopePolicy) {
+    running.update_scope(proxy_scope(store, scope));
+    running.update_job_scope(scope.clone());
 }
 
 /// The listener fields of the saved `proxy_listener_json` this front end applies.
@@ -1117,31 +1123,6 @@ pub(crate) fn apply_request_luau_hooks(
     Ok(())
 }
 
-/// Saved upstream routing, which the Tauri host applies to the proxy and to Repeater sends and
-/// this host does not. Going ahead without it would dial the target directly, so a non-empty
-/// answer refuses the proxy start and the send.
-pub(crate) fn unapplied_routing(store: &WorkspaceStore) -> Result<Vec<&'static str>, String> {
-    let mut found = Vec::new();
-    match saved_listener(store)? {
-        Some(saved) => {
-            let enabled =
-                |v: &serde_json::Value| v.get("enabled").and_then(|e| e.as_bool()) == Some(true);
-            let rules = saved.get("upstream_rules").and_then(|v| v.as_array());
-            if rules.is_some_and(|rules| rules.iter().any(enabled)) {
-                found.push("upstream proxy rules");
-            }
-        }
-        // Before the first save the Tauri host routes through the legacy pool's enabled entries.
-        None => {
-            let pool = store.list_proxy_pool().map_err(|e| e.to_string())?;
-            if pool.iter().any(|entry| entry.enabled) {
-                found.push("upstream proxy pool");
-            }
-        }
-    }
-    Ok(found)
-}
-
 /// Everything saved that the Tauri host applies to the proxy and [`Host::start_proxy`] does not
 /// (a passthrough host would be decrypted, a hook skipped); a non-empty answer refuses the start.
 fn unapplied_settings(store: &WorkspaceStore) -> Result<Vec<&'static str>, String> {
@@ -1238,6 +1219,58 @@ mod unapplied_tests {
             .await
             .unwrap_err();
         assert!(refused.contains("upstream proxy rules"), "{refused}");
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Starting the proxy and saving the scope at the same moment must not deadlock: both take
+    /// the scope lock and the proxy lock, in the same order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn starting_the_proxy_while_the_scope_is_saved_does_not_deadlock() {
+        let dir = std::env::temp_dir().join(format!("penta-weft-lockorder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = tokio::task::spawn_blocking({
+            let dir = dir.clone();
+            move || Host::open(&dir)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        host.store
+            .set_kv(
+                LISTENER_KV,
+                &format!(r#"{{"bind_address":"127.0.0.1","port":{port}}}"#),
+                1,
+            )
+            .unwrap();
+        let both = async {
+            for round in 0..10 {
+                let (started, saved) = tokio::join!(
+                    host.start_proxy(),
+                    host.update_scope(vec![format!("lab{round}.example")], vec![], false)
+                );
+                started.unwrap();
+                saved.unwrap();
+                // The next round starts a proxy on a free port again.
+                host.stop_proxy().await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), both)
+                .await
+                .is_ok(),
+            "start_proxy and update_scope deadlocked"
+        );
+        host.stop_proxy().await;
         tokio::task::spawn_blocking(move || drop(host))
             .await
             .unwrap();

@@ -186,8 +186,8 @@ fn build_offline_fallback(
         answer.push_str("\n### Matching Reference Guidance\n");
         for hit in taxonomy_hits {
             answer.push_str(&format!(
-                "- **{} ({})**: {} — *Remediation:* {}\n",
-                hit.id, hit.title, hit.summary, hit.remediation
+                "- **{} ({})**: {} — *Source:* {} {}\n",
+                hit.id, hit.title, hit.summary, hit.source, hit.version
             ));
         }
     } else {

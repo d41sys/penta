@@ -46,11 +46,29 @@ pub(crate) struct ExchangeStart<'a> {
     pub http_version: &'static str,
 }
 
-/// Holds the pending row of the exchange being forwarded, if it is recorded.
+/// Holds the pending row of the exchange being forwarded, if it is recorded, and what the egress
+/// log needs to know about the exchange once it is over.
 #[derive(Default)]
-pub(crate) struct InFlightSlot(Option<InFlight>);
+pub(crate) struct InFlightSlot {
+    row: Option<InFlight>,
+    /// The History row this exchange got, kept after the row is finished.
+    traffic_id: Option<i64>,
+    pinned: Vec<std::net::IpAddr>,
+}
 
 impl InFlightSlot {
+    pub(crate) fn traffic_id(&self) -> Option<i64> {
+        self.traffic_id
+    }
+
+    pub(crate) fn pinned(&self) -> Vec<std::net::IpAddr> {
+        self.pinned.clone()
+    }
+
+    pub(crate) fn note_pinned(&mut self, addrs: Vec<std::net::IpAddr>) {
+        self.pinned = addrs;
+    }
+
     /// Write the pending row and announce it. A store failure leaves the exchange unrecorded,
     /// as a failed insert after the response did before.
     pub(crate) fn begin(&mut self, state: &Arc<ProxyState>, start: &ExchangeStart<'_>) {
@@ -104,7 +122,8 @@ impl InFlightSlot {
                 "state": TrafficState::Pending,
             }),
         );
-        self.0 = Some(InFlight {
+        self.traffic_id = Some(traffic_id);
+        self.row = Some(InFlight {
             state: Arc::clone(state),
             traffic_id,
             started: Instant::now(),
@@ -114,7 +133,7 @@ impl InFlightSlot {
 
     /// The pending row, for the code path that finishes it.
     pub(crate) fn take(&mut self) -> Option<InFlight> {
-        self.0.take()
+        self.row.take()
     }
 
     /// The exchange ended with `resp` while its row was still pending: the proxy answered on
@@ -123,7 +142,7 @@ impl InFlightSlot {
         &mut self,
         resp: Response<Full<Bytes>>,
     ) -> Response<Full<Bytes>> {
-        let Some(pending) = self.0.take() else {
+        let Some(pending) = self.row.take() else {
             return resp;
         };
         let (parts, body) = resp.into_parts();

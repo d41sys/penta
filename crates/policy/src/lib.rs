@@ -2,11 +2,19 @@
 
 pub mod approval_rules;
 pub mod dns_pin;
+pub mod effect;
+pub mod egress_log;
+#[cfg(unix)]
+pub mod egress_relay;
+pub mod engagement;
 pub mod fs_root;
 pub mod host_policy;
 pub mod identity;
+pub mod injection;
+pub mod intel;
 pub mod nonce;
 pub mod pace;
+pub mod public_suffix;
 pub mod risk;
 pub mod sandbox;
 pub mod scope;
@@ -19,7 +27,19 @@ pub use approval_rules::{
     ApprovalRuleError, ApprovalRuleMatch, evaluate_approval_rules, evaluate_tool_call_rules,
     is_always_allow_denylisted, parse_approval_rule, validate_always_allow_prefix,
 };
-pub use dns_pin::{DnsPinError, PinnedResolver};
+pub use dns_pin::{DnsPinError, JobPins, PinnedResolver};
+pub use effect::{
+    ActionPreview, EffectAction, EffectClass, EffectRules, EffectVerdict, ToolAction, classify,
+    evaluate_effect,
+};
+pub use egress_log::{
+    EgressDecision, EgressRecord, EgressSink, EgressTag, EgressTarget, JobEgress, MemoryEgressSink,
+    current_job_egress, note_refused_for_current_job, resolve_for_current_job,
+};
+pub use engagement::{
+    Authorizer, Engagement, EngagementError, HoursWindow, Rules, Target, TimeWindow,
+    require_active_engagement,
+};
 pub use fs_root::{
     DirEntry, EntryKind, FsConfinementError, PickedFileError, WorkspaceLock, WorkspaceRoot,
     read_picked_file,
@@ -30,6 +50,11 @@ pub use host_policy::{
     validate_username,
 };
 pub use identity::{AssessmentIdentity, validate_upstream_proxy_url};
+pub use injection::{HitLevel, InjectionHit, InjectionRule, scan_untrusted};
+pub use intel::{
+    INTEL_FEEDS, INTEL_TIMEOUT, IntelEgress, IntelEgressError, IntelFeed, IntelFeedKind,
+    IntelRequest, MAX_INTEL_REDIRECTS,
+};
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
 pub use pace::{
     CircuitState, EgressPacer, GovernorConfig, HostHealthSnapshot, HostPaceStats, MAX_BACKOFF_MS,
@@ -40,10 +65,12 @@ pub use risk::{
     StatefulLeaseRegistry, evaluate_asset_intercept_rules, score_command_risk,
 };
 pub use sandbox::{
+    ConfinementReport, EGRESS_RELAY_PORT, EGRESS_SOCKET_IN_SANDBOX, EgressConfinement,
     OutputCallback, OutputStream, SandboxBackend, SandboxError, SandboxOutcome, SandboxProfile,
     StreamedOutcome, clean_stream_line, detect_sandbox_backend, is_invisible_format_char,
-    loopback_proxy_port, proxy_only_enforced, render_macos_seatbelt_profile, run_sandboxed_command,
-    run_sandboxed_command_streaming,
+    loopback_proxy_port, proxy_only_enforced, proxy_only_unavailable_reason,
+    render_macos_seatbelt_profile, run_sandboxed_command, run_sandboxed_command_streaming,
+    sandbox_proxy_url, verify_confinement, wrap_command,
 };
 pub use scope::{
     ActionRisk, CanonicalPath, MAX_SCOPE_PATH_BYTES, PathNormalizationError, PolicyDecision,
@@ -51,7 +78,7 @@ pub use scope::{
     normalize_url_path,
 };
 pub use shell_ast::{
-    ExtractedCommand, evaluate_argv_with_policy, evaluate_shell_command,
+    ExtractedCommand, classify_shell, evaluate_argv_with_policy, evaluate_shell_command,
     evaluate_shell_command_with_policy, parse_shell_commands,
 };
 pub use shell_launch::{ShellLaunch, ShellLaunchError, resolve_shell_launch, resolve_start_folder};
@@ -88,6 +115,24 @@ mod tests {
             policy.evaluate_host("api.lab.local", ActionRisk::Intrusive),
             PolicyDecision::RequireApproval { .. }
         ));
+    }
+
+    #[test]
+    fn a_forbidden_address_holds_against_a_name_that_resolves_to_it() {
+        let forbidden = vec!["93.184.216.34".to_string(), "198.51.100.0/24".to_string()];
+        for policy in [
+            ScopePolicy::new(vec!["*.example.com".to_string()], forbidden.clone(), false),
+            ScopePolicy::new(vec![], forbidden.clone(), false).for_operator(),
+        ] {
+            assert!(!policy.is_dial_ip_allowed(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+            assert!(
+                !policy.is_dial_ip_allowed(IpAddr::V6(
+                    Ipv4Addr::new(93, 184, 216, 34).to_ipv6_mapped()
+                ))
+            );
+            assert!(!policy.is_dial_ip_allowed(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))));
+            assert!(policy.is_dial_ip_allowed(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35))));
+        }
     }
 
     #[test]

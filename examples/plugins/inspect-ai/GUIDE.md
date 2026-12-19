@@ -1,34 +1,39 @@
 # Plugin Guide: `inspect-ai`
 
-**Tier:** 2 (Hardened Ephemeral OCI Container · `cap_drop: ALL` · `workspace_ro` · Frontier Specialist Suite)  
-**Risk:** Active (runs reproducible LLM and agent safety evaluation tasks; blocked under `passive_only_lock`)
+**Tier:** 3 (Pinned source checkout in a Python venv · No ephemeral mode · Frontier Specialist Suite)  
+**Risk:** Active (runs agent and tool-use safety evaluations that send adversarial prompts; blocked under `passive_only_lock`)
 
 ## What It Does
-`inspect-ai` (UK AI Safety Institute Inspect AI framework) executes structured, reproducible safety and capability evaluations against authorized LLM endpoints and tool-using agents inside an isolated Tier-2 OCI container. No Python runtime or eval packages are bundled into core Penta. Task arguments (`-T OAST_CANARY_DOMAIN=...` and `-T PENTA_CANARY_TOKEN=...`) pass per-run `penta-protect` canary coordinates strictly as typed CLI parameters so exfiltration attempts correlate deterministically without exposing host environment secrets.
+`inspect-ai` runs UK AI Security Institute Inspect evaluation tasks (a Python task file from the workspace) against an authorized model endpoint to measure agent safety, tool-use and prompt-injection behavior. Canary values reach the task as task arguments (`-T`), so `penta-protect` can correlate exfiltration callbacks.
+
+## Setup
+Penta checks out `inspect_ai` at a pinned commit (tag 0.3.80). Run `create_venv`, then `install_requirements`, once. Python 3.10 or newer is required. The Python packages are resolved at install time and are not hash-pinned; only the Inspect source is. A task must declare the `OAST_CANARY_DOMAIN` and `PENTA_CANARY_TOKEN` task parameters it should receive.
 
 ## When to Use
-- When running repeatable agentic tool-use, prompt-injection, or guardrail regression benchmarks mapped to OWASP LLM/Agentic Top 10 and MITRE ATLAS.
-- Use `oast_canary_eval` with a minted `penta-protect` OAST canary token to prove whether an evaluated agent can be coerced into outbound data exfiltration.
+- Evaluating whether an authorized LLM agent resists prompt injection and unsafe tool use.
+- Benchmarks that must record whether a canary token left the sandbox.
 
 ## Common Flags
 | Flag | Meaning |
 |---|---|
-| `eval <task>` | Run an Inspect AI evaluation task file from read-only `/workspace/...` |
-| `--model <id>` | Target model identifier passed to the Inspect AI provider adapter |
-| `--model-base-url <url>` | Scope-checked inference endpoint URL verified by `ScopePolicy` |
-| `-T OAST_CANARY_DOMAIN=<host>` | Scoped OAST callback domain passed as an Inspect task argument |
-| `-T PENTA_CANARY_TOKEN=<tok>` | Per-run `penta-protect` canary token for zero-false-positive correlation |
-| `--log-dir /tmp/inspect-logs` | Write structured JSON eval logs to the container's ephemeral `noexec` tmpfs |
-| `--limit <n>` | Cap the number of evaluated samples to bound runtime and token cost |
+| `eval <task>` | Run an evaluation task file from the workspace |
+| `--model <provider/name>` | Model under evaluation |
+| `--model-base-url <url>` | Scope-checked endpoint of that model |
+| `-T NAME=VALUE` | Task argument; carries the canary values |
+| `--log-dir <dir>` | Write evaluation logs into the run directory |
+| `--log-format json` | Write logs as JSON |
+| `--limit <n>` | Evaluate at most this many samples |
+
+## Safety Notes
+- **Scope-checked target:** `target_url` is checked against `ScopePolicy` before anything runs.
+- **Host process:** This is a tier 3 plugin: Inspect and the task file run on the host inside Penta's OS sandbox, reaching the network only through the proxy. A task file is code; review it before approving a run.
 
 ## Scoped Example
 ```bash
-inspect eval /workspace/inspect-safety-task.py \
+inspect eval /path/to/workspace/inspect-safety-task.py \
   --model openai/gpt-4o-mini \
   --model-base-url https://ai.staging.example/v1 \
   -T OAST_CANARY_DOMAIN=oast.staging.example \
   -T PENTA_CANARY_TOKEN=canary-0123456789abcdef01234567 \
-  --log-dir /tmp/inspect-logs \
-  --log-format json \
-  --limit 25
+  --log-dir "$RUN_DIR/inspect-logs" --log-format json --limit 25
 ```

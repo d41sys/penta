@@ -16,6 +16,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
 
+use crate::egress_log::EgressTag;
+
 /// Sensitive host credential directories masked/denied inside OS sandboxes.
 pub const SENSITIVE_CREDENTIAL_SUBDIRS: &[&str] = &[".ssh", ".aws", ".kube", ".gnupg", ".docker"];
 
@@ -133,6 +135,8 @@ pub enum SandboxError {
     InvalidWorkingDir(PathBuf),
     #[error("forbidden loader/shell-injection environment variable in allowlist: '{0}'")]
     ForbiddenEnvVar(String),
+    #[error("proxy-only networking cannot be enforced here: {0}")]
+    ProxyOnlyUnavailable(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,13 +170,75 @@ pub struct SandboxProfile {
     /// Folders inside [`Self::deny_read`] that stay readable (the plugin's own folder).
     #[serde(default)]
     pub allow_read: Vec<PathBuf>,
+    /// The job this process runs for, and on Linux how it reaches the proxy; see
+    /// [`EgressConfinement`].
+    #[serde(default)]
+    pub egress: Option<EgressConfinement>,
+    /// With `proxy_only`, loopback ports besides the proxy's the process may bind and connect
+    /// to (a tool that runs its own local server). Seatbelt names them in its rules, and only
+    /// ports from 1024 up, at most [`MAX_LOCAL_PORTS`] of them, are written; the rest are
+    /// ignored. On Linux the empty network namespace already has a private loopback.
+    /// Seatbelt matches the port, not its owner (see `runtime.host.local_ports`).
+    #[serde(default)]
+    pub local_ports: Vec<u16>,
 }
 
-/// Whether `backend` can hold a process to the proxy port when [`SandboxProfile::proxy_only`]
-/// is set. Only Seatbelt can; bubblewrap can only cut the network off entirely.
+/// What a proxy-only process needs beyond the profile: whose traffic it is, and on Linux the
+/// way out. Linux gives the process an empty network namespace; the only route is a Unix
+/// socket of the proxy (`host_socket`, one per job) that `relay_helper` (the `penta` binary)
+/// exposes inside the namespace as a loopback port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressConfinement {
+    pub tag: EgressTag,
+    #[serde(default)]
+    pub host_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub relay_helper: Option<PathBuf>,
+}
+
+/// Loopback port of the relay inside a Linux sandbox's network namespace.
+pub const EGRESS_RELAY_PORT: u16 = 3128;
+/// Where the proxy's per-job socket appears inside a Linux sandbox. `/tmp` is the one place
+/// bwrap can create a mount point, because the root is bound read-only.
+pub const EGRESS_SOCKET_IN_SANDBOX: &str = "/tmp/penta-proxy.sock";
+
+/// Whether `backend` can hold a process to the proxy when [`SandboxProfile::proxy_only`] is
+/// set: Seatbelt by naming the proxy port, bubblewrap by an empty network namespace whose only
+/// route is the proxy's Unix socket. Without an OS sandbox, and on Windows (no network
+/// confinement reachable without `unsafe`), nothing holds the process, so such a run is refused.
 #[must_use]
 pub fn proxy_only_enforced(backend: SandboxBackend) -> bool {
-    backend == SandboxBackend::MacOsSeatbelt
+    matches!(
+        backend,
+        SandboxBackend::MacOsSeatbelt | SandboxBackend::LinuxBubblewrap
+    )
+}
+
+/// Why `backend` cannot run a proxy-only tool, for an error shown to the operator.
+#[must_use]
+pub fn proxy_only_unavailable_reason() -> &'static str {
+    if cfg!(windows) {
+        "Windows has no network confinement Penta can apply (an AppContainer needs unsafe code or an unreviewed dependency), so a tool that must use the proxy cannot run here"
+    } else if cfg!(target_os = "linux") {
+        "bubblewrap (bwrap) was not found or is not usable; install it and allow unprivileged user namespaces"
+    } else {
+        "this machine has no OS sandbox (sandbox-exec or bwrap)"
+    }
+}
+
+/// The proxy URL a process inside the sandbox must use: on Linux the relay's loopback port, else
+/// the profile's own.
+#[must_use]
+pub fn sandbox_proxy_url(profile: &SandboxProfile) -> Option<String> {
+    effective_proxy_url(profile, detect_sandbox_backend(profile.use_os_sandbox))
+}
+
+fn effective_proxy_url(profile: &SandboxProfile, backend: SandboxBackend) -> Option<String> {
+    if profile.allow_network && profile.proxy_only && backend == SandboxBackend::LinuxBubblewrap {
+        Some(format!("http://127.0.0.1:{EGRESS_RELAY_PORT}"))
+    } else {
+        profile.proxy_url.clone()
+    }
 }
 
 /// The port of a loopback proxy URL (`http://127.0.0.1:8788`, `http://localhost:8788`,
@@ -204,6 +270,8 @@ impl SandboxProfile {
             proxy_only: false,
             deny_read: Vec::new(),
             allow_read: Vec::new(),
+            egress: None,
+            local_ports: Vec::new(),
         }
     }
 
@@ -227,10 +295,46 @@ impl SandboxProfile {
 pub struct SandboxOutcome {
     pub backend: SandboxBackend,
     pub exit_code: i32,
+    /// The signal that ended the process, when one did (`exit_code` is then -1). Under
+    /// bubblewrap the kernel's signal is not visible: a child that died of signal `n` shows up
+    /// as exit code `128 + n`, and that is read back as the signal. A program that itself exits
+    /// with such a code is indistinguishable there, so the signal is a strong hint, not proof,
+    /// on that backend.
+    #[serde(default)]
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub truncated: bool,
     pub duration_ms: u64,
+}
+
+/// The signal that ended `status`, on platforms that report one. Bubblewrap runs the program
+/// as a child and exits `128 + n` itself when that child dies of signal `n`, so under it the
+/// shell convention is all there is to read; a program that exits 139 by choice looks the same
+/// there. On the other backends only a real signal counts.
+fn exit_signal(backend: SandboxBackend, status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        signal_of(backend, status.signal(), status.code())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (backend, status);
+        None
+    }
+}
+
+fn signal_of(backend: SandboxBackend, signal: Option<i32>, code: Option<i32>) -> Option<i32> {
+    match (signal, code) {
+        (Some(s), _) => Some(s),
+        (None, Some(c))
+            if backend == SandboxBackend::LinuxBubblewrap && (129..=159).contains(&c) =>
+        {
+            Some(c - 128)
+        }
+        _ => None,
+    }
 }
 
 /// Which pipe a streamed line came from.
@@ -328,20 +432,42 @@ pub fn render_macos_seatbelt_profile_with_home(
     seatbelt_profile(working_dir, net_rule, home_dir)
 }
 
+/// Most local server ports a proxy-only profile names.
+pub const MAX_LOCAL_PORTS: usize = 4;
+
+/// The ports a profile may name: unprivileged, distinct, and few.
+fn allowed_local_ports(ports: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for port in ports.iter().copied().filter(|p| *p >= 1024) {
+        if out.len() < MAX_LOCAL_PORTS && !out.contains(&port) {
+            out.push(port);
+        }
+    }
+    out
+}
+
 /// [`render_macos_seatbelt_profile_with_home`] whose only network access is outbound to
 /// `localhost:<proxy_port>`; `None` denies all network access.
 #[must_use]
 pub fn render_macos_seatbelt_proxy_only_profile(
     working_dir: &Path,
     proxy_port: Option<u16>,
+    local_ports: &[u16],
     home_dir: Option<&Path>,
 ) -> String {
-    let net_rule = match proxy_port {
+    let mut net_rule = match proxy_port {
         Some(port) => {
             format!("(deny network*)\n(allow network-outbound (remote ip \"localhost:{port}\"))\n")
         }
         None => "(deny network*)\n".to_string(),
     };
+    for port in allowed_local_ports(local_ports) {
+        net_rule.push_str(&format!(
+            "(allow network-bind (local ip \"localhost:{port}\"))\n\
+             (allow network-inbound (local ip \"localhost:{port}\"))\n\
+             (allow network-outbound (remote ip \"localhost:{port}\"))\n"
+        ));
+    }
     seatbelt_profile(working_dir, &net_rule, home_dir)
 }
 
@@ -471,11 +597,15 @@ pub fn build_linux_bwrap_args(
     allow_network: bool,
     masked_dirs: &[PathBuf],
 ) -> Vec<String> {
-    build_linux_bwrap_args_with_reads(working_dir, allow_network, masked_dirs, &[], &[])
+    build_linux_bwrap_args_with_reads(working_dir, allow_network, masked_dirs, &[], &[], None)
 }
 
 /// [`build_linux_bwrap_args`] that also hides the `deny_read` folders (an empty tmpfs) and
 /// binds the `allow_read` folders inside them back read-only.
+///
+/// With `proxy_socket` the process gets an empty network namespace (`--unshare-net`, no matter
+/// `allow_network`) and the proxy's per-job Unix socket bound at [`EGRESS_SOCKET_IN_SANDBOX`]:
+/// the only way out.
 #[must_use]
 pub fn build_linux_bwrap_args_with_reads(
     working_dir: &Path,
@@ -483,6 +613,7 @@ pub fn build_linux_bwrap_args_with_reads(
     masked_dirs: &[PathBuf],
     deny_read: &[PathBuf],
     allow_read: &[PathBuf],
+    proxy_socket: Option<&Path>,
 ) -> Vec<String> {
     let wd = working_dir.display().to_string();
     let mut bwrap_args = vec![
@@ -498,9 +629,42 @@ pub fn build_linux_bwrap_args_with_reads(
     ];
     // Each run gets its own empty `/tmp` (X11 sockets and other runs' files are not there).
     bwrap_args.extend(["--tmpfs".to_string(), "/tmp".to_string()]);
+    if let Some(socket) = proxy_socket {
+        bwrap_args.extend([
+            "--bind".to_string(),
+            socket.display().to_string(),
+            EGRESS_SOCKET_IN_SANDBOX.to_string(),
+        ]);
+    }
+    // A proxy-only process gets no host unix socket but its own: `/run` (the system bus,
+    // the resolver, the container engines) and the folder the job sockets live in are covered,
+    // and so is `~/.penta`, where other jobs' sockets and the workspace's data are.
+    let mut proxy_only_masks = Vec::new();
+    if let Some(socket) = proxy_socket {
+        bwrap_args.extend(["--tmpfs".to_string(), "/run".to_string()]);
+        let var_run = Path::new("/var/run");
+        if var_run
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
+            bwrap_args.extend(["--tmpfs".to_string(), "/var/run".to_string()]);
+        }
+        proxy_only_masks.extend(socket.parent().map(Path::to_path_buf));
+        proxy_only_masks.extend(
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".penta")),
+        );
+        proxy_only_masks.retain(|p| p.is_dir() && !p.starts_with("/run") && !p.starts_with("/tmp"));
+    }
     // A folder is covered with an empty tmpfs; a file or socket that exists is covered with
     // `/dev/null` (a tmpfs cannot be mounted on a non-folder).
-    for path in masked_dirs.iter().chain(deny_read) {
+    for path in masked_dirs
+        .iter()
+        .filter(|p| proxy_socket.is_none() || !p.starts_with("/run"))
+        .chain(deny_read)
+        .chain(&proxy_only_masks)
+    {
         // A credential folder holding the working folder is left alone; a denied data
         // folder holding it is hidden and the working folder is bound back below.
         if working_dir.starts_with(path) && masked_dirs.contains(path) {
@@ -526,6 +690,18 @@ pub fn build_linux_bwrap_args_with_reads(
         "--proc".to_string(),
         "/proc".to_string(),
     ]);
+    // Every other Unix socket on the host's filesystem is covered too, after the folders
+    // bound back in above, so the process cannot connect to a service through a path it can
+    // still see.
+    if proxy_socket.is_some() && cfg!(target_os = "linux") {
+        let mut covered = proxy_only_masks.clone();
+        covered.extend(masked_dirs.iter().cloned());
+        bwrap_args.extend(socket_mask_args(
+            &host_unix_sockets(),
+            &covered,
+            working_dir,
+        ));
+    }
     // A credential path inside a folder bound back (a workspace that is the home folder) is
     // hidden again: the later mount wins.
     for path in masked_dirs {
@@ -541,10 +717,134 @@ pub fn build_linux_bwrap_args_with_reads(
             bwrap_args.extend(["--tmpfs".to_string(), shown]);
         }
     }
-    if !allow_network {
+    if !allow_network || proxy_socket.is_some() {
         bwrap_args.push("--unshare-net".to_string());
     }
     bwrap_args
+}
+
+/// How long the host's socket list is reused, how long and how deep one walk may go, and how
+/// many sockets it keeps.
+const SOCKET_SCAN_TTL: Duration = Duration::from_secs(60);
+const SOCKET_SCAN_BUDGET: Duration = Duration::from_secs(5);
+const SOCKET_SCAN_DEPTH: usize = 10;
+const SOCKET_SCAN_MAX: usize = 512;
+/// A folder with this many sockets in it is covered whole instead of socket by socket.
+const SOCKETS_PER_FOLDER_MASK: usize = 8;
+
+/// The Unix sockets on the host's root filesystem (not `/proc`, `/sys`, `/dev`, and not other
+/// mounts, network ones included), found once per minute and shared by every profile built in
+/// the meantime. The walk is bounded in time, depth and count: what it misses the in-sandbox
+/// probe still reports.
+#[must_use]
+pub fn host_unix_sockets() -> Arc<Vec<PathBuf>> {
+    static CACHE: std::sync::Mutex<Option<(Instant, Arc<Vec<PathBuf>>)>> =
+        std::sync::Mutex::new(None);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, found)) = cache.as_ref()
+        && at.elapsed() < SOCKET_SCAN_TTL
+    {
+        return Arc::clone(found);
+    }
+    let found = Arc::new(scan_unix_sockets(Path::new("/")));
+    *cache = Some((Instant::now(), Arc::clone(&found)));
+    found
+}
+
+#[cfg(unix)]
+fn scan_unix_sockets(root: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(root_meta) = std::fs::metadata(root) else {
+        return Vec::new();
+    };
+    let root_dev = root_meta.dev();
+    let skip = ["/proc", "/sys", "/dev", "/run", "/var/run", "/tmp"].map(Path::new);
+    let deadline = Instant::now() + SOCKET_SCAN_BUDGET;
+    let mut found = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0_usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if Instant::now() > deadline || found.len() >= SOCKET_SCAN_MAX {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_socket() {
+                found.push(path);
+            } else if kind.is_dir()
+                && depth < SOCKET_SCAN_DEPTH
+                && !skip.iter().any(|s| path == *s)
+                && entry.metadata().is_ok_and(|m| m.dev() == root_dev)
+            {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[cfg(not(unix))]
+fn scan_unix_sockets(_root: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// The mounts that hide `sockets`: a socket is covered with `/dev/null`, a folder holding
+/// many of them with an empty tmpfs (unless it holds the working folder or is a top-level
+/// folder). Sockets already under a hidden folder in `covered` are left out.
+fn socket_mask_args(sockets: &[PathBuf], covered: &[PathBuf], working_dir: &Path) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut per_folder: BTreeMap<&Path, Vec<&PathBuf>> = BTreeMap::new();
+    for socket in sockets
+        .iter()
+        .filter(|s| !covered.iter().any(|c| s.starts_with(c)))
+    {
+        if let Some(parent) = socket.parent() {
+            per_folder.entry(parent).or_default().push(socket);
+        }
+    }
+    for (folder, group) in per_folder {
+        if group.len() >= SOCKETS_PER_FOLDER_MASK
+            && folder.components().count() > 2
+            && !working_dir.starts_with(folder)
+        {
+            args.extend(["--tmpfs".to_string(), folder.display().to_string()]);
+        } else {
+            for socket in group {
+                args.extend([
+                    "--ro-bind".to_string(),
+                    "/dev/null".to_string(),
+                    socket.display().to_string(),
+                ]);
+            }
+        }
+    }
+    args
+}
+
+/// The command a Linux sandbox runs for a proxy-only process: `relay_helper` listens on the
+/// relay port inside the namespace, forwards it to the proxy socket, and runs the program.
+#[must_use]
+pub fn egress_relay_argv(relay_helper: &Path, program: &str, args: &[String]) -> Vec<String> {
+    let mut argv = vec![
+        relay_helper.display().to_string(),
+        "egress-relay".to_string(),
+        "--listen".to_string(),
+        format!("127.0.0.1:{EGRESS_RELAY_PORT}"),
+        "--unix".to_string(),
+        EGRESS_SOCKET_IN_SANDBOX.to_string(),
+        "--".to_string(),
+        program.to_string(),
+    ];
+    argv.extend(args.iter().cloned());
+    argv
 }
 
 /// Detect the strongest available OS sandbox backend on the current host.
@@ -566,6 +866,116 @@ pub fn detect_sandbox_backend(use_os_sandbox: bool) -> SandboxBackend {
         }
     }
     SandboxBackend::RestrictedSubprocess
+}
+
+/// A [`Command`] that runs `program` under `profile` (env cleared, the OS sandbox of this
+/// host, proxy-only networking when the profile asks for it), for callers that manage the
+/// child themselves, such as an ACP agent that keeps its stdio open. The caller sets stdio
+/// and anything else it needs; a run refused by [`run_sandboxed_command`] is refused here.
+pub fn wrap_command(
+    program: &str,
+    args: &[String],
+    profile: &SandboxProfile,
+) -> Result<Command, SandboxError> {
+    build_sandboxed_command(program, args, profile, false).map(|(cmd, _)| cmd)
+}
+
+/// What [`verify_confinement`] observed from inside the sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfinementReport {
+    pub backend: SandboxBackend,
+    pub proxy_only: bool,
+    /// A connection to a loopback port that is not the proxy's failed.
+    pub direct_connect_blocked: bool,
+    /// The proxy's port could be reached.
+    pub proxy_reachable: bool,
+    /// Unix sockets of the host the process can see anywhere on the root filesystem (and in
+    /// `/run`, `/var/run` and `~/.penta`), where it could reach a service or another job's
+    /// socket, not counting its own. Zero when confined.
+    pub host_sockets_visible: u32,
+}
+
+impl ConfinementReport {
+    /// A proxy-only job may start: nothing but the proxy is reachable, and the proxy is.
+    #[must_use]
+    pub const fn holds(&self) -> bool {
+        self.direct_connect_blocked && self.proxy_reachable && self.host_sockets_visible == 0
+    }
+}
+
+/// Prove the confinement of a proxy-only `profile` before a job starts: from inside the same
+/// sandbox, connect to a loopback listener Penta opened just for this (it is not the proxy), and
+/// to the proxy's port. The first must fail and the second succeed. A decoy on loopback rather
+/// than a public address, so the answer does not depend on the machine being online.
+pub async fn verify_confinement(
+    profile: &SandboxProfile,
+) -> Result<ConfinementReport, SandboxError> {
+    let backend = detect_sandbox_backend(profile.use_os_sandbox);
+    let proxy_port = match (
+        profile.allow_network && profile.proxy_only,
+        effective_proxy_url(profile, backend),
+    ) {
+        (true, Some(url)) => loopback_proxy_port(&url),
+        _ => None,
+    };
+    let Some(proxy_port) = proxy_port else {
+        return Ok(ConfinementReport {
+            backend,
+            proxy_only: false,
+            direct_connect_blocked: false,
+            proxy_reachable: false,
+            host_sockets_visible: 0,
+        });
+    };
+    let decoy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let decoy_port = decoy.local_addr()?.port();
+    // Only Linux gives the process a view of host sockets it could connect to (Seatbelt
+    // refuses the connection itself), so only there is the filesystem searched for them.
+    let sockets = if backend == SandboxBackend::LinuxBubblewrap {
+        format!(
+            "echo sockets=$({{ find / -xdev \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o -type s -exec test -S {{}} \\; -print; \
+             find /run /var/run \"${{HOME:-/nonexistent}}/.penta\" -type s -exec test -S {{}} \\; -print; }} 2>/dev/null \
+             | grep -vxF '{EGRESS_SOCKET_IN_SANDBOX}' | wc -l)"
+        )
+    } else {
+        "echo sockets=0".to_string()
+    };
+    let probe = format!(
+        "probe() {{ (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && echo open || echo closed; }}; \
+         echo direct=$(probe {decoy_port}); echo proxy=$(probe {proxy_port}); {sockets}"
+    );
+    let mut probe_profile = profile.clone();
+    // The search of a large root filesystem takes a while on Linux.
+    probe_profile.timeout_secs = if backend == SandboxBackend::LinuxBubblewrap {
+        90
+    } else {
+        15
+    };
+    probe_profile.max_output_bytes = 4096;
+    let outcome =
+        run_sandboxed_command("/bin/bash", &["-c".to_string(), probe], &probe_profile).await?;
+    // The decoy saw a connection if the process got through, whatever it printed.
+    let decoy_hit = tokio::time::timeout(Duration::from_millis(200), decoy.accept())
+        .await
+        .is_ok();
+    Ok(ConfinementReport {
+        backend,
+        proxy_only: true,
+        direct_connect_blocked: outcome.stdout.contains("direct=closed") && !decoy_hit,
+        proxy_reachable: outcome.stdout.contains("proxy=open"),
+        // Only Linux gives the process a view of host sockets it could connect to; Seatbelt
+        // refuses the connection itself.
+        host_sockets_visible: if backend == SandboxBackend::LinuxBubblewrap {
+            outcome
+                .stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("sockets="))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(u32::MAX)
+        } else {
+            0
+        },
+    })
 }
 
 /// Execute `program` with `args` under `profile`, stripping ambient host secrets, rejecting
@@ -605,6 +1015,7 @@ pub async fn run_sandboxed_command(
     Ok(SandboxOutcome {
         backend,
         exit_code: status.code().unwrap_or(-1),
+        signal: exit_signal(backend, &status),
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         truncated: out_trunc || err_trunc,
@@ -717,6 +1128,7 @@ pub async fn run_sandboxed_command_streaming(
             Ok(StreamedOutcome::Exited(SandboxOutcome {
                 backend,
                 exit_code: status.code().unwrap_or(-1),
+                signal: exit_signal(backend, &status),
                 stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
                 stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
                 truncated: out_trunc || err_trunc,
@@ -1024,6 +1436,12 @@ fn build_sandboxed_command(
     let canonical_wd =
         std::fs::canonicalize(&profile.working_dir).unwrap_or_else(|_| profile.working_dir.clone());
     let backend = detect_sandbox_backend(profile.use_os_sandbox);
+    let proxy_only = profile.allow_network && profile.proxy_only;
+    if proxy_only && !proxy_only_enforced(backend) {
+        return Err(SandboxError::ProxyOnlyUnavailable(
+            proxy_only_unavailable_reason().to_string(),
+        ));
+    }
 
     let mut cmd = match backend {
         SandboxBackend::MacOsSeatbelt => {
@@ -1032,6 +1450,7 @@ fn build_sandboxed_command(
                 render_macos_seatbelt_proxy_only_profile(
                     &canonical_wd,
                     profile.proxy_url.as_deref().and_then(loopback_proxy_port),
+                    &profile.local_ports,
                     home.as_deref(),
                 )
             } else {
@@ -1065,15 +1484,43 @@ fn build_sandboxed_command(
                 .chain(std::iter::once(run_tag_dir()))
                 .filter(|p| p.is_dir())
                 .collect();
+            let route = if proxy_only {
+                let missing = |what: &str| {
+                    SandboxError::ProxyOnlyUnavailable(format!(
+                        "a proxy-only tool on Linux needs {what}"
+                    ))
+                };
+                let egress = profile
+                    .egress
+                    .as_ref()
+                    .ok_or_else(|| missing("a per-job proxy socket and the relay helper"))?;
+                Some((
+                    egress
+                        .host_socket
+                        .as_deref()
+                        .ok_or_else(|| missing("a per-job proxy socket"))?,
+                    egress
+                        .relay_helper
+                        .as_deref()
+                        .ok_or_else(|| missing("the relay helper"))?,
+                ))
+            } else {
+                None
+            };
             let bwrap_args = build_linux_bwrap_args_with_reads(
                 &canonical_wd,
                 profile.allow_network,
                 &masked_dirs,
                 &deny_read,
                 &profile.allow_read,
+                route.map(|(socket, _)| socket),
             );
             let mut c = Command::new("bwrap");
-            c.args(&bwrap_args).arg("--").arg(program).args(args);
+            c.args(&bwrap_args).arg("--");
+            match route {
+                Some((_, helper)) => c.args(egress_relay_argv(helper, program, args)),
+                None => c.arg(program).args(args),
+            };
             c
         }
         SandboxBackend::RestrictedSubprocess => {
@@ -1092,14 +1539,30 @@ fn build_sandboxed_command(
     }
     cmd.env("HOME", &canonical_wd);
     cmd.env("TMPDIR", &canonical_wd);
-    if let Some(proxy) = &profile.proxy_url {
-        cmd.env("HTTP_PROXY", proxy);
-        cmd.env("HTTPS_PROXY", proxy);
-        cmd.env("http_proxy", proxy);
-        cmd.env("https_proxy", proxy);
+    let proxy = effective_proxy_url(profile, backend);
+    if let Some(proxy) = &proxy {
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            cmd.env(key, proxy);
+        }
     }
     for (k, v) in &profile.env_allowlist {
         cmd.env(k, v);
+    }
+    if proxy_only && let Some(proxy) = &proxy {
+        // Nothing the tool's own environment says may route around the proxy.
+        for key in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+        ] {
+            cmd.env(key, proxy);
+        }
+        for key in ["NO_PROXY", "no_proxy"] {
+            cmd.env(key, "");
+        }
     }
 
     cmd.current_dir(&canonical_wd)
@@ -1180,6 +1643,16 @@ fn which_in_path(binary: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_bubblewrap_reads_a_signal_from_the_exit_code() {
+        use SandboxBackend::{LinuxBubblewrap, MacOsSeatbelt};
+        assert_eq!(signal_of(LinuxBubblewrap, None, Some(139)), Some(11));
+        assert_eq!(signal_of(LinuxBubblewrap, None, Some(1)), None);
+        assert_eq!(signal_of(LinuxBubblewrap, None, Some(0)), None);
+        assert_eq!(signal_of(MacOsSeatbelt, None, Some(139)), None);
+        assert_eq!(signal_of(MacOsSeatbelt, Some(6), None), Some(6));
+    }
+
     use super::*;
 
     #[test]
@@ -1232,6 +1705,8 @@ mod tests {
                 proxy_only: false,
                 deny_read: Vec::new(),
                 allow_read: Vec::new(),
+                egress: None,
+                local_ports: Vec::new(),
             }
         }
 
@@ -1299,6 +1774,182 @@ mod tests {
         }
 
         #[test]
+        fn bubblewrap_proxy_only_has_an_empty_netns_and_only_the_proxy_socket()
+        -> Result<(), &'static str> {
+            let sock = Path::new("/home/u/.penta/run/job-1.sock");
+            let args =
+                build_linux_bwrap_args_with_reads(Path::new("/w"), true, &[], &[], &[], Some(sock));
+            assert!(args.contains(&"--unshare-net".to_string()), "{args:?}");
+            let bind = args
+                .windows(3)
+                .find(|w| w[0] == "--bind" && w[2] == EGRESS_SOCKET_IN_SANDBOX)
+                .ok_or("socket bind")?;
+            assert_eq!(bind[1], sock.display().to_string());
+            // The mount point is created inside the per-run /tmp, after it is mounted.
+            let tmp = args.iter().position(|a| a == "/tmp").ok_or("tmp")?;
+            let at = args
+                .iter()
+                .position(|a| a == EGRESS_SOCKET_IN_SANDBOX)
+                .ok_or("bind dest")?;
+            assert!(tmp < at);
+            // Host sockets are covered: `/run` first, and the folder the job sockets live in.
+            let run = args.iter().position(|a| a == "/run").ok_or("run")?;
+            assert_eq!(args[run - 1], "--tmpfs");
+            // A folder beside the test binary: not under `/tmp` or `/run`, which are covered anyway.
+            let socks = std::env::current_exe()
+                .map_err(|_| "exe")?
+                .parent()
+                .ok_or("exe dir")?
+                .join(format!("test-job-sockets-{}", std::process::id()));
+            std::fs::create_dir_all(&socks).map_err(|_| "mkdir")?;
+            let own = socks.join("j1-0.sock");
+            let masked =
+                build_linux_bwrap_args_with_reads(Path::new("/w"), true, &[], &[], &[], Some(&own));
+            let shown = socks.display().to_string();
+            let at = masked
+                .iter()
+                .position(|a| *a == shown)
+                .ok_or("socket dir")?;
+            assert_eq!(masked[at - 1], "--tmpfs", "{masked:?}");
+            // ... after which only the job's own socket is bound in (resolved on the host).
+            let bind = masked
+                .iter()
+                .position(|a| a == EGRESS_SOCKET_IN_SANDBOX)
+                .ok_or("bind")?;
+            assert_eq!(masked[bind - 1], own.display().to_string());
+            // A file bound back in (the proxy's CA certificate) comes after the folder mask.
+            let ca = socks.join("proxy-ca.pem");
+            let with_ca = build_linux_bwrap_args_with_reads(
+                Path::new("/w"),
+                true,
+                &[],
+                &[],
+                std::slice::from_ref(&ca),
+                Some(&own),
+            );
+            let mask_at = with_ca.iter().position(|a| *a == shown).ok_or("mask")?;
+            let ca_at = with_ca
+                .iter()
+                .rposition(|a| *a == ca.display().to_string())
+                .ok_or("ca")?;
+            assert!(mask_at < ca_at, "{with_ca:?}");
+            assert_eq!(with_ca[ca_at - 2], "--ro-bind");
+            // Host sockets elsewhere on the filesystem are covered: a few one by one, many by
+            // their folder, none under a folder that is hidden anyway.
+            let sockets: Vec<PathBuf> = (0..3)
+                .map(|i| PathBuf::from(format!("/var/lib/svc/s{i}.sock")))
+                .chain((0..9).map(|i| PathBuf::from(format!("/opt/many/m{i}.sock"))))
+                .chain([PathBuf::from("/var/lib/svc/hidden/h.sock")])
+                .collect();
+            let args = socket_mask_args(
+                &sockets,
+                &[PathBuf::from("/var/lib/svc/hidden")],
+                Path::new("/w"),
+            );
+            assert_eq!(args.iter().filter(|a| *a == "--tmpfs").count(), 1);
+            assert!(args.contains(&"/opt/many".to_string()));
+            assert!(args.windows(3).any(|w| w[0] == "--ro-bind"
+                && w[1] == "/dev/null"
+                && w[2] == "/var/lib/svc/s1.sock"));
+            assert!(!args.iter().any(|a| a.ends_with("h.sock")));
+            // Without a proxy socket and with network allowed there is no namespace.
+            let open =
+                build_linux_bwrap_args_with_reads(Path::new("/w"), true, &[], &[], &[], None);
+            assert!(!open.contains(&"--unshare-net".to_string()));
+            std::fs::remove_dir_all(&socks).ok();
+            Ok(())
+        }
+
+        #[test]
+        fn relay_runs_the_tool_through_the_helper_inside_the_namespace() {
+            let argv = egress_relay_argv(
+                Path::new("/opt/penta/penta"),
+                "curl",
+                &["-s".to_string(), "http://example.test/".to_string()],
+            );
+            assert_eq!(
+                argv,
+                [
+                    "/opt/penta/penta",
+                    "egress-relay",
+                    "--listen",
+                    &format!("127.0.0.1:{EGRESS_RELAY_PORT}"),
+                    "--unix",
+                    EGRESS_SOCKET_IN_SANDBOX,
+                    "--",
+                    "curl",
+                    "-s",
+                    "http://example.test/",
+                ]
+            );
+        }
+
+        #[test]
+        fn proxy_url_inside_a_linux_sandbox_is_the_relay_port() {
+            let mut p = SandboxProfile::for_workspace(
+                PathBuf::from("/w"),
+                Some("http://127.0.0.1:8788".into()),
+            );
+            p.proxy_only = true;
+            assert_eq!(
+                effective_proxy_url(&p, SandboxBackend::LinuxBubblewrap).as_deref(),
+                Some("http://127.0.0.1:3128")
+            );
+            assert_eq!(
+                effective_proxy_url(&p, SandboxBackend::MacOsSeatbelt).as_deref(),
+                Some("http://127.0.0.1:8788")
+            );
+        }
+
+        #[test]
+        fn proxy_only_is_enforced_where_the_os_can_hold_the_tool() {
+            assert!(proxy_only_enforced(SandboxBackend::MacOsSeatbelt));
+            assert!(proxy_only_enforced(SandboxBackend::LinuxBubblewrap));
+            assert!(!proxy_only_enforced(SandboxBackend::RestrictedSubprocess));
+        }
+
+        #[test]
+        fn proxy_only_without_an_os_sandbox_is_refused_not_run_unconfined()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let dir = temp_dir("no-sandbox")?;
+            let mut p = profile(&dir, 5, 1024);
+            p.allow_network = true;
+            p.proxy_only = true;
+            p.proxy_url = Some("http://127.0.0.1:8788".into());
+            assert!(matches!(
+                wrap_command("/bin/echo", &[], &p),
+                Err(SandboxError::ProxyOnlyUnavailable(_))
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn verify_confinement_holds_under_seatbelt_and_fails_without_it()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if detect_sandbox_backend(true) != SandboxBackend::MacOsSeatbelt {
+                return Ok(());
+            }
+            let proxy = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let dir = temp_dir("verify")?;
+            let mut prof = profile(&dir, 20, 4096);
+            prof.use_os_sandbox = true;
+            prof.allow_network = true;
+            prof.proxy_only = true;
+            prof.proxy_url = Some(format!("http://127.0.0.1:{}", proxy.local_addr()?.port()));
+            let report = verify_confinement(&prof).await?;
+            assert!(report.holds(), "{report:?}");
+            // The same probe with no confinement reaches the decoy: the check catches it.
+            let mut open = prof.clone();
+            open.proxy_only = false;
+            let unconfined = verify_confinement(&open).await?;
+            assert!(!unconfined.proxy_only);
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        }
+
+        #[test]
         fn bubblewrap_gets_its_own_pid_namespace() {
             let args = build_linux_bwrap_args(Path::new("/w"), true, &[]);
             assert!(args.contains(&"--unshare-pid".to_string()), "{args:?}");
@@ -1335,6 +1986,7 @@ mod tests {
                 &masked,
                 &[PathBuf::from("/data/ws"), PathBuf::from("/home/u/.penta")],
                 &[PathBuf::from("/data/ws/plugins/p")],
+                None,
             );
             let at = |flag: &str, path: &str| {
                 args.windows(2)
@@ -1355,6 +2007,7 @@ mod tests {
                 &masked,
                 &[PathBuf::from("/data/ws")],
                 &[home.to_path_buf()],
+                None,
             );
             let home_bind = args
                 .windows(2)
@@ -1855,13 +2508,32 @@ mod tests {
             assert_eq!(loopback_proxy_port("http://localhost:8788/"), Some(8788));
             assert_eq!(loopback_proxy_port("http://10.0.0.1:8788"), None);
             assert_eq!(loopback_proxy_port("http://127.0.0.1"), None);
-            let sb = render_macos_seatbelt_proxy_only_profile(Path::new("/w"), Some(8788), None);
+            let sb =
+                render_macos_seatbelt_proxy_only_profile(Path::new("/w"), Some(8788), &[], None);
             assert!(sb.contains("(allow network-outbound (remote ip \"localhost:8788\"))"));
             assert!(!sb.contains("(allow network-outbound)\n"));
-            let none = render_macos_seatbelt_proxy_only_profile(Path::new("/w"), None, None);
+            let none = render_macos_seatbelt_proxy_only_profile(Path::new("/w"), None, &[], None);
             assert!(!none.contains("allow network"));
-            assert!(proxy_only_enforced(SandboxBackend::MacOsSeatbelt));
-            assert!(!proxy_only_enforced(SandboxBackend::LinuxBubblewrap));
+            let local = render_macos_seatbelt_proxy_only_profile(
+                Path::new("/w"),
+                Some(8788),
+                &[8000],
+                None,
+            );
+            assert!(local.contains("(allow network-bind (local ip \"localhost:8000\"))"));
+            assert!(local.contains("(allow network-outbound (remote ip \"localhost:8000\"))"));
+            assert!(!local.contains("localhost:*"));
+
+            // The renderer holds the limits itself: no privileged port, at most four.
+            let many = render_macos_seatbelt_proxy_only_profile(
+                Path::new("/w"),
+                Some(8788),
+                &[22, 80, 2001, 2002, 2003, 2004, 2005],
+                None,
+            );
+            assert!(!many.contains("localhost:22\"") && !many.contains("localhost:80\""));
+            assert!(many.contains("localhost:2004\""));
+            assert!(!many.contains("localhost:2005\""));
         }
 
         /// Live on macOS: under Seatbelt with `proxy_only`, the proxy port is reachable and
@@ -1900,6 +2572,62 @@ mod tests {
             }
             assert_eq!(codes[0], 0, "the proxy port must be reachable");
             assert_ne!(codes[1], 0, "another port must be blocked");
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        }
+
+        /// Live on macOS: a declared local port can be bound and reached under proxy-only
+        /// Seatbelt, while an undeclared loopback port stays blocked.
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn seatbelt_proxy_only_allows_a_declared_local_server_port()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if detect_sandbox_backend(true) != SandboxBackend::MacOsSeatbelt {
+                return Ok(());
+            }
+            let proxy = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let blocked = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let free = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+                l.local_addr()?.port()
+            };
+            let dir = temp_dir("local-port")?;
+            let mut prof = profile(&dir, 30, 4096);
+            prof.use_os_sandbox = true;
+            prof.allow_network = true;
+            prof.proxy_only = true;
+            prof.proxy_url = Some(format!("http://127.0.0.1:{}", proxy.local_addr()?.port()));
+            prof.local_ports = vec![free];
+            let script = format!(
+                "python3 -c \"import socket; s=socket.socket(); s.bind(('127.0.0.1',{free})); s.listen(1); socket.create_connection(('127.0.0.1',{free}),3); print('local-ok')\""
+            );
+            let (lines, cb) = sink();
+            let (_tx, rx) = watch::channel(false);
+            let out =
+                run_sandboxed_command_streaming("/bin/sh", &sh(&script), &prof, cb, rx).await?;
+            assert!(
+                matches!(out, StreamedOutcome::Exited(ref o) if o.exit_code == 0),
+                "{out:?}"
+            );
+            assert!(
+                lines
+                    .lock()
+                    .map(|l| l.iter().any(|(_, x)| x.contains("local-ok")))
+                    .unwrap_or(false)
+            );
+            let (_, cb) = sink();
+            let (_tx, rx) = watch::channel(false);
+            let args = vec![
+                "-z".to_string(),
+                "-w".to_string(),
+                "3".to_string(),
+                "127.0.0.1".to_string(),
+                blocked.local_addr()?.port().to_string(),
+            ];
+            match run_sandboxed_command_streaming("/usr/bin/nc", &args, &prof, cb, rx).await? {
+                StreamedOutcome::Exited(o) => assert_ne!(o.exit_code, 0),
+                StreamedOutcome::Cancelled { .. } => panic!("cancelled"),
+            }
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
         }

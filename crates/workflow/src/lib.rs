@@ -10,12 +10,17 @@ pub mod diff;
 pub mod distiller;
 pub mod engine;
 pub mod eval_inspect;
+pub mod nuclei_gen;
+pub mod poc_detection;
 pub mod policy_sspm;
+pub mod rootcause;
 pub mod spec;
 pub mod stats;
 pub mod stride;
+pub mod tools;
 pub mod traffic_detection;
 pub mod variant;
+pub mod variant_validate;
 
 pub use bench::{
     BenchmarkBudget, BenchmarkCheckResult, BenchmarkReport, EVAL_RECEIPT_SCHEMA_VERSION,
@@ -46,11 +51,10 @@ pub use bench_manifest::{
 };
 pub use catalog::{builtin_workflows, find_builtin_workflow};
 pub use cross_plane::{
-    CbomReadinessReport, CrossPlanePathReport, CryptoAssetFinding, DetectionOutcome,
-    IdentityAttackEdge, PurpleCoverageReport, PurpleTechniqueEntry, QuantumPosture,
-    TlsCertificateSummary, TlsEndpointInspection, TlsProbeError, analyze_assume_breach_path,
-    analyze_cbom_path, analyze_cbom_text, evaluate_purple_coverage, parse_aws_iam_policy_json,
-    parse_bloodhound_edges_json, parse_k8s_rbac_yaml, probe_tls_endpoint_cbom,
+    CbomReadinessReport, CryptoAssetFinding, DetectionOutcome, PurpleCoverageReport,
+    PurpleTechniqueEntry, QuantumPosture, TlsCertificateSummary, TlsEndpointInspection,
+    TlsProbeError, analyze_cbom_path, analyze_cbom_text, evaluate_purple_coverage,
+    probe_tls_endpoint_cbom,
 };
 pub use detection_runner::{
     DetectionCaseResult, DetectionError, DetectionRuleInput, DetectionRuleKind, DetectionRulePack,
@@ -60,7 +64,7 @@ pub use detection_runner::{
 };
 pub use diff::{
     HostObservation, JsBundleChange, ReconDeltaReport, ReconSnapshot, StatusFlip, TechChange,
-    compute_recon_delta, hash_js_bundle,
+    compute_recon_delta, hash_js_bundle, snapshot_from_store,
 };
 pub use distiller::{
     DEFAULT_MAX_EXCERPT_CHARS, DEFAULT_MAX_HIGHLIGHTS, DistilledToolDelta, distill_tool_output,
@@ -83,9 +87,9 @@ pub use policy_sspm::{
     MAX_POLICY_ARTIFACTS, MAX_POLICY_BYTES, MAX_POLICY_FINDINGS, MAX_SSPM_SNAPSHOTS,
     POLICY_SSPM_REPORT_SCHEMA_VERSION, PolicyArtifact, PolicyArtifactKind, PolicySeverity,
     PolicySspmError, PolicySspmFinding, PolicySspmReport, SspmBaselinePolicy, SspmProvider,
-    SspmSnapshot, audit_policy_and_sspm, audit_policy_and_sspm_with_policy, audit_policy_as_code,
-    audit_sspm_posture, audit_sspm_posture_with_policy,
+    SspmSnapshot, audit_policy_and_sspm, audit_policy_and_sspm_with_policy,
 };
+pub use rootcause::{MAX_CALL_DEPTH, TraceError, exchange_text, save_root_cause, trace_web};
 pub use spec::{
     SuiteId, WorkflowMode, WorkflowNodeKind, WorkflowNodeSpec, WorkflowSafety, WorkflowSpec,
     WorkflowSpecError,

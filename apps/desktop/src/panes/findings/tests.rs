@@ -72,6 +72,7 @@ pub(super) fn issue(id: &str, title: &str, severity: &str, state: &str) -> Issue
         path: None,
         evidence: Vec::new(),
         retests: Vec::new(),
+        reviews: Vec::new(),
         cvss_score: None,
         cvss_vector: None,
         updated_ms: 1,
@@ -506,7 +507,7 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
 
     for fmt in ExportFormat::ALL {
         let scope = ["api.example.test".to_string()];
-        let exported = render_redacted_export(&store, "demo-ws", &scope, fmt).unwrap();
+        let exported = render_redacted_export(&store, "demo-ws", &scope, None, fmt).unwrap();
         assert_eq!(exported.findings_count, 1);
         assert!(
             !exported.content.contains(&leaked_token),
@@ -520,7 +521,7 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
         );
     }
 
-    let pdf = render_redacted_export(&store, "demo-ws", &[], ExportFormat::Pdf).unwrap();
+    let pdf = render_redacted_export(&store, "demo-ws", &[], None, ExportFormat::Pdf).unwrap();
     assert!(pdf.content.starts_with("%PDF-1.4") && pdf.content.contains("Exposed GitHub Token"));
     // The redacted PDF passes the save gate; the same layout with the secret is refused.
     let pdf_path = Path::new("/tmp/ws/reports/r.pdf");
@@ -530,7 +531,7 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
         .replacen("Exposed GitHub Token", &leaked_token, 1);
     assert!(host::report_content_to_write(pdf_path, &leaked_pdf).is_err());
     let attestation =
-        render_redacted_export(&store, "demo-ws", &[], ExportFormat::Attestation).unwrap();
+        render_redacted_export(&store, "demo-ws", &[], None, ExportFormat::Attestation).unwrap();
     assert!(attestation.content.contains("Exposed GitHub Token"));
 
     // Report path traversal guard
@@ -577,7 +578,7 @@ fn a_clean_pdf_report_is_saved_unchanged_by_the_secret_gate() {
             )
             .unwrap();
     }
-    let pdf = render_redacted_export(&store, "shop", &[], ExportFormat::Pdf).unwrap();
+    let pdf = render_redacted_export(&store, "shop", &[], None, ExportFormat::Pdf).unwrap();
     assert_eq!(pdf.secrets_redacted, 0);
     let saved = host::report_content_to_write(Path::new("/tmp/ws/reports/r.pdf"), &pdf.content)
         .expect("a clean PDF is not refused");
@@ -988,4 +989,28 @@ fn the_queue_lists_one_class_and_names_each() {
     assert_eq!(class_choices().len(), OTHER_CLASS + 2);
     assert_eq!(class_cell("CWE-79"), "A03 Injection");
     assert_eq!(class_cell("no-such-class"), "Other");
+}
+
+#[test]
+fn every_report_format_carries_the_engagement_record() {
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    let record = serde_json::json!({
+        "id": "ENG-9",
+        "authorizer": {"name": "Ada", "organization": "Acme", "contact": "a@acme.example"},
+        "targets": ["app.acme.example"],
+        "window": {"not_before_ms": 1, "not_after_ms": 2},
+        "signed": false,
+    });
+    for fmt in ExportFormat::ALL {
+        let out = render_redacted_export(&store, "ws", &[], Some(&record), fmt).unwrap();
+        let marker = if fmt == ExportFormat::Csv {
+            "engagement_id"
+        } else {
+            "ENG-9"
+        };
+        // The PDF is compressed text objects; its layout test below checks the page itself.
+        if fmt != ExportFormat::Pdf {
+            assert!(out.content.contains(marker), "{fmt:?} lacks the record");
+        }
+    }
 }

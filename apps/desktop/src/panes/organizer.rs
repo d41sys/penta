@@ -87,6 +87,7 @@ fn tool_db_str(tool: TrafficTool) -> &'static str {
         TrafficTool::Import => "import",
         TrafficTool::Agent => "agent",
         TrafficTool::Authz => "authz",
+        TrafficTool::Poc => "poc",
         TrafficTool::Unknown => "unknown",
     }
 }

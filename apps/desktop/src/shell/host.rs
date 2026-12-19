@@ -1,6 +1,7 @@
 //! The host calls the shell and Settings make beside the shared ones in `crate::host`: the
 //! saved appearance, the testing browser, and the CA and listener details of Settings › Proxy.
 
+use host::runtime::LISTENER_KV;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +15,6 @@ use crate::shell::browser::{self, BrowserPrefs, BrowserView, ProfileMode};
 
 pub(crate) const TABS_KV: &str = "weft_tabs";
 const FILES_PANEL_KV: &str = "weft_files_panel";
-const LISTENER_KV: &str = "proxy_listener_json";
 const CA_NAME: &str = "penta-desktop";
 /// A browser that is already running takes a launch over and the new process exits at once.
 const HANDOFF_WINDOW: Duration = Duration::from_secs(3);

@@ -6,15 +6,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use plugins::{
-    DynamicReError, EphemeralPluginDir, HardeningCategory, MAX_SYMBOL_IDENTIFIER_LEN,
+    DynamicReError, EphemeralPluginDir, HardeningCategory, MAX_SYMBOL_IDENTIFIER_LEN, ParamValue,
     PluginManifest, PluginRegistry, RunnerError, TelemetryObserverTemplate, build_tier2_run_argv,
-    container_name_for, default_firmware_hardening_checklist, render_and_gate_action_args,
-    render_telemetry_observer, sha256_hex, validate_oci_image_digest, validate_symbol_identifier,
-    verify_plugin_bundle, verify_plugin_collection,
+    container_name_for, default_firmware_hardening_checklist, render_action_argv,
+    render_and_gate_action_args, render_telemetry_observer, sha256_hex, validate_oci_image_digest,
+    validate_symbol_identifier, verify_plugin_bundle, verify_plugin_collection,
 };
 use policy::{ActionRisk, ScopePolicy};
 
-const TRACK3_PLUGINS: [&str; 6] = ["frida", "ghidra", "aflpp", "foundry", "binwalk", "qemu"];
+/// The container plugins; `frida` ships as a pinned-source tier 3 plugin.
+const TRACK3_PLUGINS: [&str; 5] = ["ghidra", "aflpp", "foundry", "binwalk", "qemu"];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -67,6 +68,7 @@ fn sample_track3_action_params(plugin_id: &str) -> (&'static str, BTreeMap<Strin
                 "InvariantVaultTest".to_string(),
             );
             params.insert("fuzz_runs".to_string(), "1000".to_string());
+            params.insert("solc_path".to_string(), "/workspace/solc".to_string());
             ("run_invariant_suite", params)
         }
         "binwalk" => {
@@ -99,7 +101,7 @@ fn track3_plugins_pass_conformance_digests_sandbox_and_passive_lock()
     let registry_path = root.join("registry/registry.json");
 
     let registry = PluginRegistry::load(&registry_path)?;
-    assert_eq!(registry.plugins.len(), 36);
+    assert_eq!(registry.plugins.len(), 43);
     assert_eq!(registry.plugins_in_suite("client-binary").len(), 10);
     assert_eq!(registry.suggest_by_tech("mcp").len(), 1);
     assert_eq!(registry.suggest_by_tech("android").len(), 1);
@@ -144,10 +146,8 @@ fn track3_plugins_pass_conformance_digests_sandbox_and_passive_lock()
             .as_ref()
             .ok_or_else(|| format!("plugin '{plugin_id}' missing runtime.container"))?;
         assert!(
-            container
-                .image
-                .starts_with(&format!("ghcr.io/penta-plugins/{plugin_id}@sha256:")),
-            "unexpected OCI image prefix for '{plugin_id}': {}",
+            !container.image.starts_with("ghcr.io/penta-plugins/"),
+            "'{plugin_id}' pins an image nobody can pull: {}",
             container.image
         );
         validate_oci_image_digest(&container.image)?;
@@ -227,10 +227,67 @@ fn track3_plugins_pass_conformance_digests_sandbox_and_passive_lock()
         "plugin collection conformance failed: registry_issues={:?}",
         collection.registry_issues
     );
-    assert_eq!(collection.plugin_reports.len(), 36);
+    assert_eq!(collection.plugin_reports.len(), 43);
     assert!(collection.duplicate_ids.is_empty());
     assert!(collection.registry_issues.is_empty());
 
+    Ok(())
+}
+
+#[test]
+fn frida_is_a_source_pinned_tier3_plugin_with_hash_locked_requirements()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = repo_root();
+    let bundle_dir = root.join("examples/plugins/frida");
+    let report = verify_plugin_bundle(&bundle_dir);
+    assert!(
+        report.passed && report.issues.is_empty(),
+        "frida conformance: {:?}",
+        report.issues
+    );
+
+    let (manifest, guide) = PluginManifest::load_from_dir(&bundle_dir)?;
+    manifest.validate()?;
+    assert_eq!(manifest.runtime.tier, 3);
+    assert_eq!(manifest.risk, ActionRisk::Active);
+    assert!(guide.contains("**Tier:** 3"));
+    let source = manifest
+        .source
+        .as_ref()
+        .ok_or("frida must pin a git source")?;
+    assert_eq!(source.commit.len(), 40);
+
+    // Every pinned wheel carries its SHA-256; an unhashed line would install unchecked code.
+    let requirements = fs::read_to_string(bundle_dir.join("requirements.txt"))?;
+    let pins = requirements
+        .lines()
+        .filter(|l| !l.starts_with(' ') && l.contains("=="))
+        .count();
+    let hashes = requirements.matches("--hash=sha256:").count();
+    assert!(pins >= 2 && hashes >= pins, "{pins} pins, {hashes} hashes");
+
+    let registry = PluginRegistry::load(root.join("registry/registry.json"))?;
+    let reg_entry = registry
+        .plugins
+        .iter()
+        .find(|p| p.id == "frida")
+        .ok_or("registry missing frida")?;
+    assert_eq!(reg_entry.tier, 3);
+
+    let (action_name, params) = sample_track3_action_params("frida");
+    let values = params
+        .into_iter()
+        .map(|(k, v)| (k, ParamValue::Text(v)))
+        .collect();
+    let builtins = BTreeMap::from([
+        ("run_dir", "/tmp/run".to_string()),
+        ("plugin_dir", "/tmp/plugin".to_string()),
+        ("source_dir", "/tmp/source".to_string()),
+    ]);
+    let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+    let argv = render_action_argv(&manifest, action_name, &values, &builtins, &policy, false)?;
+    assert!(argv.contains(&"SSL_CTX_set_verify".to_string()));
+    assert!(argv.contains(&"/tmp/run/frida-trace.log".to_string()));
     Ok(())
 }
 

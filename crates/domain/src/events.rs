@@ -56,8 +56,12 @@ pub enum EventKind {
     ApprovalResolved,
     FindingCandidate,
     FindingVerified,
+    /// An independent reviewer gave a verdict on a candidate finding.
+    FindingReviewed,
     MentorExplanationReady,
     AgentToolInvoked,
+    /// A tool result held instruction-like content; the run is tainted.
+    PromptInjectionDetected,
     AgentTurnCompleted,
     SecretLeakDetected,
     SecretBindingAllowed,

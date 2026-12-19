@@ -3,29 +3,48 @@
 
 pub mod acp;
 pub mod acp_client;
-pub mod attack_chain;
+pub mod approval;
 pub mod autonomous;
+pub mod budget;
 pub mod compaction;
 pub mod cti_refresh;
+pub mod cve_advisory;
 pub mod evidence;
 pub mod fingerprint;
+pub mod fixcheck;
 pub mod guardrails;
+pub mod inbox;
 pub mod ingest;
+mod ingest_inventory;
+mod ingest_posture;
+mod ingest_sink;
 pub mod knowledge;
+pub mod lab_catalog;
+pub mod ledger;
 pub mod lesson_gate;
 pub mod llm;
 pub mod mentor;
+pub mod minimize;
+pub mod poc_intake;
 pub mod pool;
+pub mod pricing;
 pub mod proof_gate;
+pub mod refute;
+pub mod repro;
 pub mod routing;
 pub mod self_debug;
 pub mod side_question;
 pub mod skill_packages;
 pub mod skills;
+pub mod specialists;
+pub mod swarm;
 pub mod tabletop;
+pub mod taint;
+pub mod taxonomy;
 #[cfg(test)]
 mod test_support;
 mod tool_args;
+pub mod tools;
 pub mod vault;
 pub mod verifier;
 pub mod workbench_settings;
@@ -36,11 +55,7 @@ pub use acp_client::{
     AcpPermissionRequest, AcpSessionInfo, evaluate_acp_tool_call, penta_mcp_server, penta_mcp_tool,
     supports_stdio_mcp, tool_call_command,
 };
-pub use attack_chain::{
-    AttackChainConfig, AttackChainReport, AttackPathChain, AttackPathStep, MAX_CHAIN_DEPTH,
-    MAX_CHAIN_RESULTS, MAX_CHAIN_SIGNALS, MAX_PIVOTS_PER_SIGNAL, PlaneSignal, SignalPlane,
-    SignalSeverity, build_attack_path_chains, sanitize_evidence_text,
-};
+pub use approval::{ApprovalMode, ToolGateOutcome, decide_tool_call, evaluate_tool_gate};
 pub use autonomous::{
     AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
@@ -49,11 +64,15 @@ pub use autonomous::{
     MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
     RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
     RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
-    ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
-    compute_remote_mcp_tool_pin_sha256, estimate_request_tokens, frame_untrusted_mcp_output,
-    preview_request, qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
-    run_autonomous_loop_with_options, run_autonomous_loop_with_vault, tool_reaches_target,
-    verify_poc_input_schema,
+    ToolApproval, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
+    compute_remote_mcp_tool_pin_sha256, effect_ask_reason, estimate_request_tokens,
+    frame_untrusted_mcp_output, preview_request, qualified_remote_mcp_tool_name, request_body,
+    retest_poc_input_schema, run_autonomous_loop, run_autonomous_loop_with_options,
+    run_autonomous_loop_with_vault, tool_effect, tool_reaches_target, verify_poc_input_schema,
+};
+pub use budget::{
+    BudgetKind, BudgetLimits, CallGate, Clock, JobBudget, ManualClock, OnLimit, Spent, SystemClock,
+    Verdict,
 };
 pub use compaction::CompactionReport;
 pub use cti_refresh::{
@@ -68,13 +87,22 @@ pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
 };
+pub use inbox::{
+    ApprovalFeed, ApprovalInbox, DEFAULT_APPROVAL_TTL, Decision, Requested, Resolved,
+    ResolvedOutcome, escape_invisible, summarize_call,
+};
 pub use ingest::{
     MAX_INGEST_BYTES, MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, ingest_scan_output,
 };
+pub use ingest_inventory::ingest_apk_manifest;
+pub use ingest_posture::ingest_aws_iam_policy;
 pub use knowledge::{
-    KnowledgeEntry, OWASP_TOP10_UNMAPPED_CWES, OwaspTop10, cwe_number, owasp_top10_for_cwe,
+    CveIntel, Epss, ExploitHit, IntelClient, IntelError, KbSet, KevEntry, KnowledgeEntry,
+    OWASP_TOP10_UNMAPPED_CWES, OwaspTop10, Relation, RelationKind, SetVersion, cve_intel,
+    cwe_number, exploit_search, knowledge_versions, lookup_knowledge, owasp_top10_for_cwe,
     owasp_top10_for_vuln_class, search_knowledge,
 };
+pub use ledger::{CallLedger, CallOutcome, Effect, ResumeState, Snapshot, StoreLedger, args_hash};
 pub use lesson_gate::{
     LESSON_PROMOTION_DOMAIN, LessonGateError, LessonStage, LessonVerificationReceipt,
     MAX_LESSON_BODY_BYTES, MAX_LESSON_ID_BYTES, MAX_LESSON_TAG_BYTES, MAX_LESSON_TAGS,
@@ -91,9 +119,15 @@ pub use pool::{
     AgentStreamChunk, BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry, MAX_SSE_CHUNKS,
     MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
 };
+pub use pricing::{Price, price_for};
 pub use proof_gate::{
-    DraftError, FindingDraft, GateContext, GateError, GateOutcome, ParsedSubmission,
-    parse_submission, submit_finding,
+    DraftError, FindingDraft, GateContext, GateError, GateOutcome, ParsedProof, ParsedSubmission,
+    parse_retest, parse_submission, submit_finding,
+};
+pub use refute::{
+    EvidenceItem, PocSpec, REFUTE_POLICY_KV, RefutationPacket, RefuteError, RefuteOptions,
+    RefutePolicy, RefuterConfig, ReviewError, SUBMIT_VERDICT_TOOL, SubmittedVerdict, build_packet,
+    record_failed_review, refute_finding, review_stored_finding,
 };
 pub use routing::{
     BranchError, BranchTurn, ModelRole, ModelRoleRouting, PlaybookRefinementProposal,
@@ -119,12 +153,19 @@ pub use skills::{
     list_playbook_skills, list_skill_files, read_skill_companion, remove_skill_folder,
     save_playbook_skill,
 };
+pub use specialists::{builtin_profiles, delegable};
+pub use swarm::{
+    AgentId, AgentNode, AgentReport, AgentStatus, BackendFactory, Delegator, Inbox, RootStart,
+    SharedBudget, SpecialistProfile, SwarmConfig, SwarmEnv, SwarmError, SwarmRuntime, TaskSpec,
+    route_backends,
+};
 pub use tabletop::{
     IrPhase, MAX_TABLETOP_RATIONALE_BYTES, PhaseScoreSummary, RubricCriterion,
     TabletopAfterActionReport, TabletopChoice, TabletopDifficulty, TabletopError, TabletopGrade,
     TabletopInject, TabletopInjectEvaluation, TabletopScenario, TabletopSession,
     builtin_tabletop_scenarios,
 };
+pub use taint::{TaintHit, TaintState, TaintSummary, tool_risk};
 pub use vault::{AuthRole, CredentialVault, SealedCredential, VaultError};
 pub use verifier::{
     DismissalReason, FindingStage, Observation, Oracle, PocProof, PocRequest, ProofLevel,
@@ -373,6 +414,18 @@ mod tests {
         let blobs = domain::blobs::BlobStore::open(blob_dir.join("live"))?;
         let replay_blobs = domain::blobs::BlobStore::open(blob_dir.join("replay"))?;
         let cfg = AutonomousConfig::new("sess-idor-live");
+        let engagement = policy::Engagement::new(
+            "ENG-TEST",
+            policy::Authorizer {
+                name: "Test Authorizer".to_string(),
+                organization: String::new(),
+                contact: String::new(),
+                reference: None,
+            },
+            vec![policy::Target::Host("127.0.0.1".to_string())],
+            0,
+            i64::MAX / 2,
+        );
         let summary = run_autonomous_loop(
             &backend,
             &cfg,
@@ -383,6 +436,7 @@ mod tests {
             &bus,
             &vault,
             None,
+            Some(&engagement),
         )
         .await?;
 
@@ -419,6 +473,7 @@ mod tests {
             &bus,
             &vault,
             None,
+            Some(&engagement),
         )
         .await?;
         std::fs::remove_dir_all(&blob_dir)?;

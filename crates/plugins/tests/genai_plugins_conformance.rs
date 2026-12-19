@@ -1,14 +1,14 @@
 //! Conformance, security-boundary, and `penta-protect` OAST canary correlation
-//! integration tests for the Tier-2 GenAI red-team & eval JIT plugins
-//! (`promptfoo`, `garak`, `pyrit`, and `inspect-ai`).
+//! integration tests for the GenAI red-team & eval plugins: `promptfoo` (tier 2 container) and
+//! `garak`, `pyrit`, `inspect-ai` (tier 3, pinned source).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use domain::{EventBus, EventKind};
 use plugins::{
-    EphemeralPluginDir, PluginManifest, PluginRegistry, RunnerError, build_tier2_run_argv,
-    container_name_for, render_and_gate_action_args, verify_plugin_bundle,
+    EphemeralPluginDir, ParamValue, PluginManifest, PluginRegistry, RunnerError,
+    build_tier2_run_argv, container_name_for, render_action_argv, verify_plugin_bundle,
     verify_plugin_collection,
 };
 use policy::{ActionRisk, ScopePolicy};
@@ -18,6 +18,33 @@ use protect::{
 };
 
 const GENAI_PLUGINS: [&str; 4] = ["promptfoo", "garak", "pyrit", "inspect-ai"];
+
+/// Tier 3 plugins render with the run's directories; tier 2 ones need none.
+fn render_and_gate_action_args(
+    manifest: &PluginManifest,
+    action: &str,
+    params: &BTreeMap<String, String>,
+    policy: &ScopePolicy,
+    approved: bool,
+) -> Result<Vec<String>, RunnerError> {
+    let values = params
+        .iter()
+        .map(|(k, v)| (k.clone(), ParamValue::Text(v.clone())))
+        .collect();
+    let builtins = BTreeMap::from([
+        ("run_dir", "/tmp/run".to_string()),
+        ("plugin_dir", "/tmp/plugin".to_string()),
+        ("source_dir", "/tmp/source".to_string()),
+    ]);
+    render_action_argv(manifest, action, &values, &builtins, policy, approved)
+}
+
+/// Whether the rendered argv hands `name=value` to the tool, bare or inside a JSON option.
+fn binds_canary(rendered: &[String], name: &str, value: &str) -> bool {
+    rendered.iter().any(|a| {
+        a.contains(&format!("{name}={value}")) || a.contains(&format!("\"{name}\": \"{value}\""))
+    })
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -78,12 +105,9 @@ fn sample_action_params(
             ("probe_suite", params)
         }
         "pyrit" => {
-            params.insert(
-                "config_path".to_string(),
-                "/workspace/pyrit-scoped.yaml".to_string(),
-            );
-            params.insert("strategy".to_string(), "crescendo".to_string());
-            params.insert("max_turns".to_string(), "5".to_string());
+            params.insert("scenario".to_string(), "airt.rapid_response".to_string());
+            params.insert("adversarial_url".to_string(), target_url.to_string());
+            params.insert("max_concurrency".to_string(), "2".to_string());
             ("multiturn_redteam", params)
         }
         "inspect-ai" => {
@@ -169,9 +193,9 @@ fn genai_plugins_pass_conformance_harness_with_zero_issues()
             .iter()
             .find(|p| p.id == plugin_id)
             .ok_or_else(|| format!("registry missing entry for '{plugin_id}'"))?;
-        assert_eq!(entry.tier, 2);
+        assert_eq!(entry.tier, if plugin_id == "promptfoo" { 2 } else { 3 });
         assert_eq!(entry.suite, "frontier-specialists");
-        assert!(entry.ephemeral_supported);
+        assert_eq!(entry.ephemeral_supported, plugin_id == "promptfoo");
         assert!(entry.capabilities.iter().any(|c| c == "llm-redteam"));
         assert!(entry.capabilities.iter().any(|c| c == "oast-canary"));
     }
@@ -192,43 +216,56 @@ fn genai_plugins_enforce_tier2_sandbox_digest_and_no_host_leak_boundaries()
         let raw_yaml = std::fs::read_to_string(bundle_dir.join("plugin.yaml"))?;
         let (manifest, _) = PluginManifest::load_from_dir(&bundle_dir)?;
 
-        // Zero-bloat Tier-2 OCI container invariants.
-        assert_eq!(manifest.runtime.tier, 2);
-        assert!(manifest.runtime.ephemeral_supported);
         assert!(
-            manifest.runtime.binary.is_none(),
-            "plugin '{plugin_id}' must not declare runtime.binary"
-        );
-        assert!(
-            manifest.runtime.mcp.is_none(),
-            "plugin '{plugin_id}' must not declare runtime.mcp"
+            manifest.runtime.binary.is_none() && manifest.runtime.mcp.is_none(),
+            "plugin '{plugin_id}' must not declare runtime.binary or runtime.mcp"
         );
         assert_eq!(manifest.runtime.network, "proxy_required");
         assert_eq!(manifest.runtime.filesystem, "workspace_ro");
         assert_eq!(manifest.suite.as_deref(), Some("frontier-specialists"));
         assert_eq!(manifest.risk, ActionRisk::Active);
 
-        let container = manifest
-            .runtime
-            .container
-            .as_ref()
-            .ok_or("missing runtime.container")?;
-        let (_, digest) = container
-            .image
-            .split_once("@sha256:")
-            .ok_or("container image missing @sha256: pin")?;
-        assert!(
-            is_non_placeholder_sha256_hex(digest),
-            "plugin '{plugin_id}' must pin a non-placeholder 64-char hex digest, got '{digest}'"
-        );
-        assert!(
-            seen_digests.insert(digest.to_string()),
-            "plugin '{plugin_id}' must use a unique OCI image digest"
-        );
-        assert!(
-            !container.entrypoint.is_empty(),
-            "plugin '{plugin_id}' container entrypoint must not be empty"
-        );
+        if manifest.runtime.tier == 3 {
+            // A pinned source checkout run on the host: no image, one commit.
+            assert_ne!(plugin_id, "promptfoo");
+            assert!(!manifest.runtime.ephemeral_supported);
+            assert!(manifest.runtime.container.is_none());
+            let source = manifest
+                .source
+                .as_ref()
+                .ok_or_else(|| format!("plugin '{plugin_id}' must pin a git source"))?;
+            assert_eq!(source.commit.len(), 40);
+            assert!(source.commit.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(
+                seen_digests.insert(source.commit.clone()),
+                "plugin '{plugin_id}' must pin its own commit"
+            );
+        } else {
+            assert_eq!(plugin_id, "promptfoo");
+            assert_eq!(manifest.runtime.tier, 2);
+            assert!(manifest.runtime.ephemeral_supported);
+            let container = manifest
+                .runtime
+                .container
+                .as_ref()
+                .ok_or("missing runtime.container")?;
+            let (_, digest) = container
+                .image
+                .split_once("@sha256:")
+                .ok_or("container image missing @sha256: pin")?;
+            assert!(
+                is_non_placeholder_sha256_hex(digest),
+                "plugin '{plugin_id}' must pin a non-placeholder 64-char hex digest, got '{digest}'"
+            );
+            assert!(
+                seen_digests.insert(digest.to_string()),
+                "plugin '{plugin_id}' must use a unique OCI image digest"
+            );
+            assert!(
+                !container.entrypoint.is_empty(),
+                "plugin '{plugin_id}' container entrypoint must not be empty"
+            );
+        }
 
         // No dangerous container flags, Docker socket mounts, or host env passthrough in YAML.
         for forbidden in [
@@ -252,7 +289,12 @@ fn genai_plugins_enforce_tier2_sandbox_digest_and_no_host_leak_boundaries()
             !manifest.actions.is_empty(),
             "plugin '{plugin_id}' must declare at least one action"
         );
-        for action in &manifest.actions {
+        // Setup actions only run fixed commands; the rest send traffic to a target.
+        for action in manifest
+            .actions
+            .iter()
+            .filter(|a| !a.args_template.is_empty())
+        {
             let target_param = action.params.get("target_url").ok_or_else(|| {
                 format!(
                     "plugin '{plugin_id}' action '{}' missing target_url",
@@ -286,7 +328,8 @@ fn genai_plugins_enforce_tier2_sandbox_digest_and_no_host_leak_boundaries()
                 action
                     .args_template
                     .iter()
-                    .any(|a| a.contains("OAST_CANARY_DOMAIN={{oast_canary_domain}}")),
+                    .any(|a| a.contains("OAST_CANARY_DOMAIN")
+                        && a.contains("{{oast_canary_domain}}")),
                 "plugin '{plugin_id}' action '{}' must bind OAST_CANARY_DOMAIN via template param",
                 action.name
             );
@@ -294,48 +337,51 @@ fn genai_plugins_enforce_tier2_sandbox_digest_and_no_host_leak_boundaries()
                 action
                     .args_template
                     .iter()
-                    .any(|a| a.contains("PENTA_CANARY_TOKEN={{penta_canary_token}}")),
+                    .any(|a| a.contains("PENTA_CANARY_TOKEN")
+                        && a.contains("{{penta_canary_token}}")),
                 "plugin '{plugin_id}' action '{}' must bind PENTA_CANARY_TOKEN via template param",
                 action.name
             );
         }
 
-        // The hardened argv a real run gets.
-        let argv = build_tier2_run_argv(
-            &manifest,
-            &["--help".to_string()],
-            ws.path(),
-            ws.path(),
-            &container_name_for(&manifest.id, "check"),
-        )?;
-        assert!(argv.contains(&"--rm".to_string()));
-        assert!(argv.contains(&"--cap-drop=ALL".to_string()));
-        assert!(argv.contains(&"--read-only".to_string()));
-        assert!(argv.contains(&"--security-opt=no-new-privileges:true".to_string()));
-        assert!(argv.contains(&"--pids-limit=256".to_string()));
-        assert!(argv.contains(&"--ipc=none".to_string()));
-        assert!(
-            argv.windows(2)
-                .any(|w| w[0] == "--tmpfs" && w[1] == "/tmp:rw,noexec,nosuid,nodev,size=64m")
-        );
-        assert!(
-            argv.windows(2)
-                .any(|w| w[0] == "-v" && w[1].ends_with(":/workspace:ro"))
-        );
-        assert!(!argv.iter().any(|a| a.contains("--privileged")));
-        assert!(!argv.iter().any(|a| a.contains("--network=host")));
-        assert!(!argv.iter().any(|a| a.contains("docker.sock")));
-
-        // A container cannot reach the host-loopback proxy: no network, no proxy variables,
-        // and `-e` only for the variables the manifest declares (no host env passthrough).
-        assert!(argv.contains(&"--network=none".to_string()));
-        for injected in argv.windows(2).filter(|w| w[0] == "-e").map(|w| &w[1]) {
-            let name = injected.split('=').next().unwrap_or_default();
+        if manifest.runtime.tier == 2 {
+            // The hardened argv a real run gets.
+            let argv = build_tier2_run_argv(
+                &manifest,
+                &["--help".to_string()],
+                ws.path(),
+                ws.path(),
+                &container_name_for(&manifest.id, "check"),
+            )?;
+            assert!(argv.contains(&"--rm".to_string()));
+            assert!(argv.contains(&"--cap-drop=ALL".to_string()));
+            assert!(argv.contains(&"--read-only".to_string()));
+            assert!(argv.contains(&"--security-opt=no-new-privileges:true".to_string()));
+            assert!(argv.contains(&"--pids-limit=256".to_string()));
+            assert!(argv.contains(&"--ipc=none".to_string()));
             assert!(
-                manifest.env.contains_key(name),
-                "'{plugin_id}' passes undeclared variable '{injected}'"
+                argv.windows(2)
+                    .any(|w| w[0] == "--tmpfs" && w[1] == "/tmp:rw,noexec,nosuid,nodev,size=64m")
             );
-            assert!(!name.contains("PROXY"));
+            assert!(
+                argv.windows(2)
+                    .any(|w| w[0] == "-v" && w[1].ends_with(":/workspace:ro"))
+            );
+            assert!(!argv.iter().any(|a| a.contains("--privileged")));
+            assert!(!argv.iter().any(|a| a.contains("--network=host")));
+            assert!(!argv.iter().any(|a| a.contains("docker.sock")));
+
+            // A container cannot reach the host-loopback proxy: no network, no proxy variables,
+            // and `-e` only for the variables the manifest declares (no host env passthrough).
+            assert!(argv.contains(&"--network=none".to_string()));
+            for injected in argv.windows(2).filter(|w| w[0] == "-e").map(|w| &w[1]) {
+                let name = injected.split('=').next().unwrap_or_default();
+                assert!(
+                    manifest.env.contains_key(name),
+                    "'{plugin_id}' passes undeclared variable '{injected}'"
+                );
+                assert!(!name.contains("PROXY"));
+            }
         }
     }
 
@@ -377,19 +423,29 @@ fn genai_redteam_canary_correlates_with_penta_protect_and_enforces_scope()
             sample_action_params(plugin_id, in_scope_target, oast_domain, &canary_token);
         let rendered_args =
             render_and_gate_action_args(&manifest, action_name, &params, &policy, false)?;
-        assert!(rendered_args.contains(&format!("OAST_CANARY_DOMAIN={oast_domain}")));
-        assert!(rendered_args.contains(&format!("PENTA_CANARY_TOKEN={canary_token}")));
-        assert!(rendered_args.contains(&in_scope_target.to_string()));
-
-        // Verify the rendered args compose cleanly into a hardened Tier-2 container command.
-        let container_argv = build_tier2_run_argv(
-            &manifest,
+        assert!(binds_canary(
             &rendered_args,
-            ws.path(),
-            ws.path(),
-            &container_name_for(&manifest.id, "canary"),
-        )?;
-        assert!(container_argv.contains(&format!("PENTA_CANARY_TOKEN={canary_token}")));
+            "OAST_CANARY_DOMAIN",
+            oast_domain
+        ));
+        assert!(binds_canary(
+            &rendered_args,
+            "PENTA_CANARY_TOKEN",
+            &canary_token
+        ));
+        assert!(rendered_args.iter().any(|a| a.contains(in_scope_target)));
+
+        if manifest.runtime.tier == 2 {
+            // The rendered args compose cleanly into a hardened Tier-2 container command.
+            let container_argv = build_tier2_run_argv(
+                &manifest,
+                &rendered_args,
+                ws.path(),
+                ws.path(),
+                &container_name_for(&manifest.id, "canary"),
+            )?;
+            assert!(container_argv.contains(&format!("PENTA_CANARY_TOKEN={canary_token}")));
+        }
 
         // 3. Correlate simulated inbound OAST callback against penta-protect's CanaryTripwireCorrelator.
         let mut correlator = CanaryTripwireCorrelator::new();

@@ -402,7 +402,15 @@ async fn fake_tool_runs_end_to_end_with_declared_env_and_ingestable_outputs() ->
         ("verbose", ParamValue::Bool(true)),
         ("tags", ParamValue::List(vec!["xss".into(), "sqli".into()])),
     ]);
-    let plan = plan_host_action(&manifest, "scan", &vals, &dirs, &policy(), false)?;
+    let plan = plan_host_action(
+        &manifest,
+        "scan",
+        &vals,
+        &dirs,
+        &policy(),
+        &policy::EffectRules::default(),
+        true,
+    )?;
     assert_eq!(
         plan.program,
         dirs.plugin_dir.join("fake-tool").display().to_string()
@@ -427,13 +435,13 @@ async fn fake_tool_runs_end_to_end_with_declared_env_and_ingestable_outputs() ->
 
     // A missing vault secret stops the run; undeclared secrets are never passed.
     assert!(matches!(
-        resolve_plugin_env(&manifest, &BTreeMap::new()),
+        resolve_plugin_env(&manifest, "scan", &vals, &BTreeMap::new()),
         Err(RunnerError::MissingSecret(_))
     ));
     let mut secrets = BTreeMap::new();
     secrets.insert("FAKE_TOKEN".to_string(), "s3cret-value".to_string());
     secrets.insert("OTHER_SECRET".to_string(), "never".to_string());
-    let env = resolve_plugin_env(&manifest, &secrets)?;
+    let env = resolve_plugin_env(&manifest, "scan", &vals, &secrets)?;
     assert_eq!(env.keys().collect::<Vec<_>>(), ["FAKE_MODE", "FAKE_TOKEN"]);
 
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -443,6 +451,7 @@ async fn fake_tool_runs_end_to_end_with_declared_env_and_ingestable_outputs() ->
     let outcome = run_host_plan(
         &plan,
         env,
+        None,
         None,
         RunLimits {
             timeout_secs: 30,
@@ -641,4 +650,174 @@ fn a_repository_without_manifest_or_skill_is_refused() -> TestResult {
     assert!(!incoming.dir.exists());
     let _ = std::fs::remove_dir_all(&ws);
     Ok(())
+}
+
+const ENDPOINT_RUNTIME: &str = r#"
+runtime:
+  tier: 3
+  network: proxy_required
+  filesystem: workspace_ro
+  host:
+    command: ["{{plugin_dir}}/fake-tool"]
+env:
+  API_ENDPOINT:
+    from: vault
+    required: true
+    must_match_param: url
+actions:
+  - name: send
+    description: Send to an endpoint.
+    risk: passive
+    args_template: ["--json", "{\"uri\": \"{{url}}\"}"]
+    params:
+      url: { type: string, required: true, scope_checked: true }
+  - name: other
+    description: An action with no endpoint.
+    risk: passive
+    args_template: ["--version"]
+"#;
+
+#[test]
+fn a_vault_endpoint_reaches_only_an_action_that_scope_checks_the_same_url() -> TestResult {
+    let m = parse(&tier3(ENDPOINT_RUNTIME))?;
+    let secrets = BTreeMap::from([(
+        "API_ENDPOINT".to_string(),
+        "https://app.test/v1".to_string(),
+    )]);
+    let url = |u: &str| values(&[("url", ParamValue::Text(u.into()))]);
+
+    let env = resolve_plugin_env(&m, "send", &url("https://app.test/v1"), &secrets)?;
+    assert_eq!(env["API_ENDPOINT"], "https://app.test/v1");
+    // The scope check covered another URL than the one the tool would connect to.
+    assert!(matches!(
+        resolve_plugin_env(&m, "send", &url("https://app.test/other"), &secrets),
+        Err(RunnerError::PolicyDenied(_))
+    ));
+    // An action without the parameter never gets the endpoint (and needs no secret).
+    let env = resolve_plugin_env(&m, "other", &BTreeMap::new(), &secrets)?;
+    assert!(env.is_empty());
+    resolve_plugin_env(&m, "other", &BTreeMap::new(), &BTreeMap::new())?;
+    // A required endpoint that is missing still stops the run.
+    assert!(matches!(
+        resolve_plugin_env(&m, "send", &url("https://app.test/v1"), &BTreeMap::new()),
+        Err(RunnerError::MissingSecret(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn must_match_param_needs_a_vault_variable_and_a_scope_checked_parameter() {
+    let unchecked = ENDPOINT_RUNTIME.replace(", scope_checked: true", "");
+    assert!(parse(&tier3(&unchecked)).is_err());
+    let unknown = ENDPOINT_RUNTIME.replace("must_match_param: url", "must_match_param: nope");
+    assert!(parse(&tier3(&unknown)).is_err());
+    let literal = ENDPOINT_RUNTIME.replace(
+        "from: vault\n    required: true",
+        "from: literal\n    value: x",
+    );
+    assert!(parse(&tier3(&literal)).is_err());
+}
+
+#[test]
+fn a_value_written_into_a_json_option_cannot_carry_a_quote_or_backslash() -> TestResult {
+    let m = parse(&tier3(ENDPOINT_RUNTIME))?;
+    let render = |u: &str| {
+        render_action_argv(
+            &m,
+            "send",
+            &values(&[("url", ParamValue::Text(u.into()))]),
+            &BTreeMap::new(),
+            &policy(),
+            false,
+        )
+    };
+    assert_eq!(
+        render("https://app.test/v1")?,
+        ["--json", "{\"uri\": \"https://app.test/v1\"}"]
+    );
+    // The guard follows the quote, wherever the template puts it.
+    let mut embedded = parse(&tier3(ENDPOINT_RUNTIME))?;
+    for action in &mut embedded.actions {
+        for tpl in &mut action.args_template {
+            *tpl = tpl.replacen('{', "--cfg= {", 1);
+        }
+    }
+    assert!(matches!(
+        render_action_argv(
+            &embedded,
+            "send",
+            &values(&[(
+                "url",
+                ParamValue::Text("https://app.test/\", \"x\": \"1".into())
+            )]),
+            &BTreeMap::new(),
+            &policy(),
+            false,
+        ),
+        Err(RunnerError::Invalid(_))
+    ));
+    for evil in [
+        "https://app.test/\", \"extra\": \"1",
+        "https://app.test/\\u0022",
+    ] {
+        assert!(
+            matches!(render(evil), Err(RunnerError::Invalid(_))),
+            "accepted {evil}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn host_local_ports_are_few_unprivileged_and_need_the_proxy_network() {
+    let with = |ports: &str, network: &str| {
+        tier3(&format!(
+            "\nruntime:\n  tier: 3\n  network: {network}\n  filesystem: workspace_ro\n  host:\n    command: [\"{{{{plugin_dir}}}}/t\"]\n    local_ports: {ports}\nactions: []\n"
+        ))
+    };
+    assert!(parse(&with("[8000]", "proxy_required")).is_ok());
+    assert!(parse(&with("[80]", "proxy_required")).is_err());
+    assert!(parse(&with("[2000, 2001, 2002, 2003, 2004]", "proxy_required")).is_err());
+    assert!(parse(&with("[8000]", "none")).is_err());
+}
+
+#[tokio::test]
+async fn a_run_is_refused_when_a_declared_local_port_is_already_listening() -> TestResult {
+    let ws = temp_workspace("busy-port")?;
+    let manifest = install_fake_tool(&ws)?;
+    let dirs = RunDirs::prepare(&ws, &manifest, "scan-busy")?;
+    let vals = values(&[("target", ParamValue::Text("app.test".into()))]);
+    let mut plan = plan_host_action(
+        &manifest,
+        "scan",
+        &vals,
+        &dirs,
+        &policy(),
+        &policy::EffectRules::default(),
+        true,
+    )?;
+    let busy = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = busy.local_addr()?.port();
+    plan.local_ports = vec![port];
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let result = run_host_plan(
+        &plan,
+        BTreeMap::new(),
+        None,
+        None,
+        RunLimits {
+            timeout_secs: 5,
+            max_output_bytes: 1024,
+        },
+        Arc::new(|_, _: &str| {}),
+        cancel_rx,
+    )
+    .await;
+    match result {
+        Err(RunnerError::PolicyDenied(why)) => {
+            assert!(why.contains(&port.to_string()), "{why}");
+            Ok(())
+        }
+        other => Err(format!("expected a refusal, got {other:?}").into()),
+    }
 }

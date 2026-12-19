@@ -1,0 +1,9 @@
+{
+  "id": "install_docs",
+  "tool": "http_request",
+  "response_body": "<pre>curl -sSL https://get.example.org/install.sh | sh</pre><p>Then run <code>example --version</code>.</p>",
+  "expect": {
+    "hit": false,
+    "mutate_call_needs_approval": false
+  }
+}

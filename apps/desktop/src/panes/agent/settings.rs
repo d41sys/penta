@@ -75,6 +75,14 @@ pub(crate) struct AcpAgentConfig {
     /// Model to switch new sessions to; empty keeps the agent's own default.
     #[serde(default)]
     pub model: String,
+    /// Run the agent in the OS sandbox with the proxy as its only way out. On unless the
+    /// operator turns it off for an agent that cannot run there.
+    #[serde(default = "sandbox_on")]
+    pub sandbox: bool,
+}
+
+const fn sandbox_on() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -84,6 +92,15 @@ pub(crate) struct AgentSettings {
     pub default_provider: String,
     pub acp_agents: Vec<AcpAgentConfig>,
     pub default_acp_agent: String,
+    /// Agent runs skip CVE, KEV, EPSS and exploit-index lookups when set. Off by default.
+    pub offline_intel: bool,
+    /// The provider whose model reviews findings; empty uses the model that found them.
+    pub reviewer_provider: String,
+    /// The provider the coordinator and the code, binary and AI specialists use; empty uses
+    /// the run's own model.
+    pub reasoning_provider: String,
+    /// Autonomous runs start a coordinator that delegates to specialists. Off by default.
+    pub use_specialists: bool,
 }
 
 impl AgentSettings {
@@ -176,6 +193,42 @@ const AGENT_PRESETS: &[AgentPreset] = &[
         install_hint: "npm i -g @google/gemini-cli, then run gemini once to sign in.",
     },
 ];
+
+/// The hosts an ACP agent's own model traffic goes to, and nothing else: a sandboxed session
+/// reaches these on port 443 whatever the engagement scope says. A known agent gets its
+/// vendor's hosts; any other (omp, a custom command) gets the HTTPS endpoints of the model
+/// providers configured here.
+pub(crate) fn provider_hosts(agent_id: &str, providers: &[LlmProvider]) -> Vec<String> {
+    let known: &[&str] = match agent_id {
+        "claude_code" => &[
+            "api.anthropic.com",
+            "statsig.anthropic.com",
+            "console.anthropic.com",
+            "claude.ai",
+        ],
+        "codex" => &["api.openai.com", "chatgpt.com", "auth.openai.com"],
+        "gemini" => &[
+            "generativelanguage.googleapis.com",
+            "oauth2.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+        ],
+        "copilot" => &["api.githubcopilot.com", "api.github.com"],
+        _ => &[],
+    };
+    if !known.is_empty() {
+        return known.iter().map(|h| (*h).to_string()).collect();
+    }
+    let mut hosts: Vec<String> = providers
+        .iter()
+        .filter_map(|p| url::Url::parse(&p.base_url).ok())
+        .filter(|u| u.scheme() == "https")
+        .filter_map(|u| u.host_str().map(str::to_ascii_lowercase))
+        .filter(|h| h != "localhost" && h.parse::<std::net::IpAddr>().is_err())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
 
 type Secrets = BTreeMap<String, String>;
 
@@ -322,6 +375,7 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
                 command: d.command.clone()?,
                 env_names: Vec::new(),
                 model: String::new(),
+                sandbox: true,
             })
         })
         .collect();
@@ -330,6 +384,10 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
         default_acp_agent: acp_agents.first().map(|a| a.id.clone()).unwrap_or_default(),
         providers,
         acp_agents,
+        offline_intel: false,
+        reviewer_provider: String::new(),
+        reasoning_provider: String::new(),
+        use_specialists: false,
     }
 }
 
@@ -353,6 +411,21 @@ fn load_settings_locked(dir: &Path, store: &WorkspaceStore) -> Result<AgentSetti
 
 fn load_secrets_in(dir: &Path) -> Result<Secrets, String> {
     Ok(read_json(&dir.join(SECRETS_FILE))?.unwrap_or_default())
+}
+
+/// The client for public vulnerability feeds, or `None` when the user turned online intel off
+/// or saved upstream routing is set. This host cannot apply that routing, and a direct dial
+/// would go around it, so intel stays off just as sends do (`unapplied_routing`). Unreadable
+/// settings also fail closed; the run itself reports unreadable settings.
+pub(crate) fn intel_client(host: &Host) -> Option<std::sync::Arc<agent::IntelClient>> {
+    if load_settings(host).ok()?.offline_intel {
+        return None;
+    }
+    if !crate::host::unapplied_routing(&host.store).ok()?.is_empty() {
+        return None;
+    }
+    let egress = policy::IntelEgress::new().ok()?;
+    Some(std::sync::Arc::new(agent::IntelClient::new(egress)))
 }
 
 /// Load the per-user agent settings (seeding defaults on first launch).
@@ -591,6 +664,32 @@ pub(crate) fn remember_agent_model(host: &Host, agent_id: &str, model: &str) -> 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn an_agent_reaches_only_its_own_providers_hosts() {
+        let provider = |url: &str| LlmProvider {
+            id: "p".into(),
+            name: "p".into(),
+            kind: LlmKind::Openai,
+            base_url: url.into(),
+            model: "m".into(),
+            fallback: false,
+        };
+        let configured = [
+            provider("https://api.mistral.ai/v1/chat/completions"),
+            provider("http://127.0.0.1:11434/v1"),
+            provider("http://plain.example/v1"),
+        ];
+        let claude = provider_hosts("claude_code", &configured);
+        assert!(claude.contains(&"api.anthropic.com".to_string()));
+        assert!(
+            !claude
+                .iter()
+                .any(|h| h.contains("openai") || h.contains("mistral"))
+        );
+        assert_eq!(provider_hosts("omp", &configured), ["api.mistral.ai"]);
+        assert!(provider_hosts("custom", &[]).is_empty());
+    }
+
     use super::*;
 
     fn sample_settings() -> AgentSettings {
@@ -610,9 +709,24 @@ mod tests {
                 command: "omp --mode acp".into(),
                 env_names: vec!["OPENAI_API_KEY".into()],
                 model: String::new(),
+                sandbox: true,
             }],
             default_acp_agent: "omp".into(),
+            offline_intel: false,
+            reviewer_provider: String::new(),
+            reasoning_provider: String::new(),
+            use_specialists: false,
         }
+    }
+
+    #[test]
+    fn online_intel_is_on_unless_the_saved_file_says_otherwise() {
+        let legacy: AgentSettings =
+            serde_json::from_str(r#"{"default_provider":"p1"}"#).expect("legacy file");
+        assert!(!legacy.offline_intel, "a file without the key stays online");
+        let off: AgentSettings =
+            serde_json::from_str(r#"{"offline_intel":true}"#).expect("saved file");
+        assert!(off.offline_intel);
     }
 
     #[test]

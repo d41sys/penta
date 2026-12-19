@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+use agent::tools::{IngestCounts, ingest_outputs};
 use domain::WorkspaceStore;
 use plugins::installer::{self, IncomingInstall};
 use plugins::{
-    CollectedOutput, DockerClient, HostPlan, IngestTarget, LicenseClass, OutputFormat, ParamKind,
-    ParamValue, PluginManifest, RequirementCheck, RunDirs, RunLimits, RunnerError, asset_kind_for,
-    build_tier2_run_argv, check_proxy_enforceable, collect_outputs, container_mounts_workspace,
-    container_name_for, finding_candidates_to_sarif, parse_asset_records, plan_host_action,
-    probe_requirements, quote_command, read_output_file, render_and_gate_action_args,
+    CollectedOutput, DockerClient, HostPlan, LicenseClass, OutputFormat, ParamKind, ParamValue,
+    PluginManifest, RequirementCheck, RunDirs, RunLimits, RunnerError, build_tier2_run_argv,
+    check_proxy_enforceable, collect_outputs, container_mounts_workspace, container_name_for,
+    plan_host_action, probe_requirements, quote_command, render_and_gate_action_args,
     resolve_plugin_env, run_host_plan, run_tier2_job, sandbox_read_rules, workspace_readable,
 };
 use policy::{
@@ -100,7 +100,7 @@ impl std::fmt::Debug for Secrets {
 /// How an approved action starts.
 enum Start {
     Host {
-        plan: HostPlan,
+        plan: Box<HostPlan>,
         proxy: Option<String>,
     },
     Container {
@@ -118,6 +118,8 @@ enum Start {
 struct Pending {
     manifest: PluginManifest,
     action: String,
+    /// The parameters the operator filled in; an endpoint variable must match one of them.
+    values: BTreeMap<String, ParamValue>,
     dirs: RunDirs,
     command: String,
     sandbox: String,
@@ -202,16 +204,6 @@ pub(super) enum JobStatus {
     TimedOut,
     Cancelled,
     Failed(String),
-}
-
-/// What a finished run's outputs added.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct IngestCounts {
-    pub findings: usize,
-    pub deduplicated: usize,
-    pub assets: usize,
-    pub artifacts: usize,
-    pub errors: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1215,10 +1207,15 @@ async fn plan_in(
     } else {
         None
     };
+    // What the engagement says about each kind of action applies to plugins as it does to the agent.
+    let effects = crate::host::workspace_engagement(ws)
+        .map(|e| e.rules.effects.clone())
+        .unwrap_or_default();
     let gated = |approved: bool| -> Result<(Start, String, String), RunnerError> {
         match manifest.runtime.tier {
             3 => {
-                let plan = plan_host_action(manifest, action, values, dirs, scope, approved)?;
+                let plan =
+                    plan_host_action(manifest, action, values, dirs, scope, &effects, approved)?;
                 let command = plan.command_line();
                 let sandbox = if plan.os_sandbox {
                     sandbox_words(plan.sandbox, "its working folder", manifest)
@@ -1236,7 +1233,14 @@ async fn plan_in(
                 let proxy = (plan.network == "proxy_required")
                     .then(|| proxy.clone())
                     .flatten();
-                Ok((Start::Host { plan, proxy }, command, sandbox))
+                Ok((
+                    Start::Host {
+                        plan: Box::new(plan),
+                        proxy,
+                    },
+                    command,
+                    sandbox,
+                ))
             }
             2 => {
                 let params = text_values(values);
@@ -1290,7 +1294,8 @@ async fn plan_in(
     };
     if manifest.runtime.network == "proxy_required" {
         let enforced = match &start {
-            Start::Host { plan, .. } => Some(plan.proxy_enforced),
+            // A plan exists only where the sandbox holds the tool to the proxy.
+            Start::Host { .. } => Some(true),
             Start::Binary { .. } => Some(proxy_only_enforced(detect_sandbox_backend(true))),
             Start::Container { .. } => None,
         };
@@ -1338,6 +1343,7 @@ async fn plan_in(
     Ok(Pending {
         manifest: manifest.clone(),
         action: action.to_string(),
+        values: values.clone(),
         dirs: dirs.clone(),
         command,
         sandbox,
@@ -1385,7 +1391,7 @@ fn start_job(app: &mut App, p: Pending) {
         return;
     };
     let secrets = app.extensions.plugins.secrets.for_plugin(&p.manifest.id);
-    let env = match resolve_plugin_env(&p.manifest, &secrets) {
+    let env = match resolve_plugin_env(&p.manifest, &p.action, &p.values, &secrets) {
         Ok(env) => env,
         Err(e) => {
             app.toast(Tone::Warning, e.to_string());
@@ -1462,6 +1468,7 @@ fn start_job(app: &mut App, p: Pending) {
         max_output_bytes: JOB_OUTPUT_CAP,
     };
     let store = host.store.clone();
+    let job_host = Arc::clone(&host);
     let started = std::time::SystemTime::now();
     let Pending {
         manifest,
@@ -1475,9 +1482,24 @@ fn start_job(app: &mut App, p: Pending) {
             let (outcome, search_dir) = match start {
                 Start::Host { plan, proxy } => {
                     let cwd = plan.cwd.clone();
-                    let out =
-                        run_host_plan(&plan, env, proxy.as_deref(), limits, on_output, cancel_rx)
-                            .await;
+                    // A tool that must use the proxy gets its own route to it, so what it sends
+                    // is logged with the job (and, on Linux, it has no other way out).
+                    let route = match proxy {
+                        Some(_) => job_host.job_egress(&format!("plugin-job-{id}"), &[]).await,
+                        None => None,
+                    };
+                    let proxy = route.as_ref().map(|r| r.proxy_url.clone()).or(proxy);
+                    let confinement = route.as_ref().and_then(|r| r.confinement.clone());
+                    let out = run_host_plan(
+                        &plan,
+                        env,
+                        proxy.as_deref(),
+                        confinement,
+                        limits,
+                        on_output,
+                        cancel_rx,
+                    )
+                    .await;
                     (out, cwd)
                 }
                 Start::Container { argv, name } => {
@@ -1517,7 +1539,13 @@ fn start_job(app: &mut App, p: Pending) {
                     (out, dirs.run_dir.clone())
                 }
                 Start::Binary { exe, args, proxy } => {
-                    let profile = tier1_profile(&manifest, &dirs, proxy, env, limits);
+                    let route = match proxy {
+                        Some(_) => job_host.job_egress(&format!("plugin-job-{id}"), &[]).await,
+                        None => None,
+                    };
+                    let proxy = route.as_ref().map(|r| r.proxy_url.clone()).or(proxy);
+                    let mut profile = tier1_profile(&manifest, &dirs, proxy, env, limits);
+                    profile.egress = route.as_ref().and_then(|r| r.confinement.clone());
                     let out = run_sandboxed_command_streaming(
                         &exe.display().to_string(),
                         &args,
@@ -1638,6 +1666,8 @@ fn tier1_profile(
         timeout_secs: limits.timeout_secs,
         max_output_bytes: limits.max_output_bytes,
         env_allowlist: env,
+        egress: None,
+        local_ports: Vec::new(),
     }
 }
 
@@ -1748,71 +1778,6 @@ fn cancel_job(app: &mut App, id: u64) {
     {
         let _ = tx.send(true);
     }
-}
-
-/// Route a finished run's output files: SARIF and `finding_candidate` records to Findings
-/// (through the SARIF ingest, so they are deduplicated and cleaned like any scanner's),
-/// `asset_<kind>` records to the asset graph, and everything else stays a run artifact.
-pub(crate) fn ingest_outputs(
-    store: &WorkspaceStore,
-    plugin_id: &str,
-    run_dir: &Path,
-    files: &[CollectedOutput],
-) -> IngestCounts {
-    let mut counts = IngestCounts::default();
-    for file in files {
-        let target = plugins::ActionOutputFile {
-            path_glob: file.rel_path.clone(),
-            format: file.format,
-            ingest_as: file.ingest_as.clone(),
-        }
-        .target();
-        if target == IngestTarget::Artifact {
-            counts.artifacts += 1;
-            continue;
-        }
-        // One no-follow, regular-file-only, size-capped read: a process still alive cannot
-        // swap the file for a symlink to a host file or make it grow without bound.
-        let text = match read_output_file(run_dir, &file.rel_path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(e) => {
-                counts.errors.push(format!("{}: {e}", file.rel_path));
-                continue;
-            }
-        };
-        let jsonl = file.format == OutputFormat::Jsonl;
-        let res = match target {
-            IngestTarget::Findings => {
-                let sarif = if file.format == OutputFormat::Sarif {
-                    Ok(text)
-                } else {
-                    finding_candidates_to_sarif(&text, jsonl, plugin_id)
-                };
-                sarif
-                    .and_then(|s| agent::ingest_scan_output(agent::ScanFormat::Sarif, &s, store))
-                    .map(|r| {
-                        counts.findings += r.findings_added;
-                        counts.deduplicated += r.findings_deduplicated;
-                    })
-            }
-            IngestTarget::Assets(kind) => asset_kind_for(&kind)
-                .ok_or_else(|| format!("unknown asset kind {kind}"))
-                .and_then(|k| parse_asset_records(&text, jsonl, k, plugin_id))
-                .and_then(|nodes| {
-                    let ts = now_ms();
-                    for node in &nodes {
-                        store.upsert_asset(node, ts).map_err(|e| e.to_string())?;
-                    }
-                    counts.assets += nodes.len();
-                    Ok(())
-                }),
-            IngestTarget::Artifact => Ok(()),
-        };
-        if let Err(e) = res {
-            counts.errors.push(format!("{}: {e}", file.rel_path));
-        }
-    }
-    counts
 }
 
 // ---- Views --------------------------------------------------------------------------------
@@ -2889,6 +2854,7 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
         let routed = match out.ingest_as.as_str() {
             "sarif" | "finding_candidate" => "Findings",
             a if a.starts_with("asset_") => "Asset graph",
+            a if a.starts_with("scan:") => "Findings and assets",
             _ => "Artifact",
         };
         let open = ui::button(
@@ -2903,6 +2869,7 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
                 | OutputFormat::Json
                 | OutputFormat::Jsonl
                 | OutputFormat::Csv
+                | OutputFormat::Txt
                 | OutputFormat::Sarif
         ))
         .on_press(move |app: &mut App, act| crate::panes::files::open_file(app, act, &rel))
@@ -3041,10 +3008,19 @@ printf '# Report\n' > out/report.md
             ParamValue::Text("app.test".to_string()),
         );
         values.insert("verbose".to_string(), ParamValue::Bool(true));
-        let plan = plan_host_action(&manifest, "scan", &values, &dirs, &scope, false).unwrap();
+        let plan = plan_host_action(
+            &manifest,
+            "scan",
+            &values,
+            &dirs,
+            &scope,
+            &policy::EffectRules::default(),
+            true,
+        )
+        .unwrap();
         let mut secrets = BTreeMap::new();
         secrets.insert("FAKE_TOKEN".to_string(), "abc".to_string());
-        let env = resolve_plugin_env(&manifest, &secrets).unwrap();
+        let env = resolve_plugin_env(&manifest, "scan", &values, &secrets).unwrap();
 
         let log = Arc::new(StdMutex::new(JobLog::default()));
         let sink = Arc::clone(&log);
@@ -3058,6 +3034,7 @@ printf '# Report\n' > out/report.md
             .block_on(run_host_plan(
                 &plan,
                 env,
+                None,
                 None,
                 RunLimits {
                     timeout_secs: 30,
