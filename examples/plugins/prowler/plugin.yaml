@@ -1,7 +1,7 @@
 apiVersion: penta/v1
 id: prowler
 name: prowler
-version: 5.0.0
+version: 5.55.0
 summary: Cloud security posture checks for AWS, Azure and GCP with compliance mappings; failed checks become findings.
 suite: infra-ad-cloud
 license: Apache-2.0
@@ -59,6 +59,7 @@ actions:
       - "{{provider}}"
       - "{{sp_env_auth}}"
       - "--no-banner"
+      - "--ignore-exit-code-3"
       - "--output-formats"
       - "json-ocsf"
       - "--output-directory"

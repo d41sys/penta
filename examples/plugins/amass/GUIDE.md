@@ -10,7 +10,7 @@
 - To map how a domain's names point at addresses and name servers.
 - Together with `subfinder`: names from both land on the same graph.
 
-## Parameters
+## Common Flags
 | Parameter | Meaning |
 |---|---|
 | `domain` | The domain to enumerate. It must already be in scope. |
@@ -21,6 +21,10 @@
 
 ## Scoped Example
 Run `enumerate` with `domain=example.com`, `minutes=2`.
+
+```text
+enumerate domain=example.com minutes=2
+```
 
 ## Notes
 Release 4.2.0 is pinned because later major releases changed the command line. Passive mode is the default in this release; the deprecated `-passive` flag is not used. Output beyond 2,000 records is cut and marked with a coverage entry.

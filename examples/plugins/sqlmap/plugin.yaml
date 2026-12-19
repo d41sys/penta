@@ -20,14 +20,19 @@ suggest_when:
 
 risk: intrusive
 
+source:
+  git: https://github.com/sqlmapproject/sqlmap
+  commit: 7584a6742223f13706255be9fa74ec717ab2e24d
+
 runtime:
-  tier: 2
-  ephemeral_supported: true
+  tier: 3
+  ephemeral_supported: false
   network: proxy_required
   filesystem: workspace_ro
-  container:
-    image: ghcr.io/penta-plugins/sqlmap@sha256:0000000000000000000000000000000000000000000000000000000000000000
-    entrypoint: ["sqlmap"]
+  host:
+    command: ["python3", "sqlmap.py"]
+    requires: ["python>=3.9"]
+    cwd: source
 
 actions:
   - name: detect_sqli

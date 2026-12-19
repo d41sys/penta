@@ -28,8 +28,7 @@ runtime:
   network: proxy_required
   filesystem: workspace_ro
   container:
-    # Pin verified OCI image digest before enabling remote pull
-    image: ghcr.io/penta-plugins/nmap@sha256:0000000000000000000000000000000000000000000000000000000000000005
+    image: docker.io/instrumentisto/nmap@sha256:3cca6ece8de5a571c956022ec6c2cf343da8c4416fa36e1891e8c33623cfc845
     entrypoint: ["nmap"]
 
 actions:

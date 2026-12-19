@@ -28,10 +28,10 @@ runtime:
     artifacts:
       darwin-arm64:
         url: https://github.com/ticarpi/jwt_tool/archive/refs/tags/v2.3.0.tar.gz
-        sha256: "3333333333333333333333333333333333333333333333333333333333333333"
+        sha256: "0f8c32aa9f67cea4312e5df81d48f72dc5daf57f3cc0ce09d67db78e23fbe451"
       linux-amd64:
         url: https://github.com/ticarpi/jwt_tool/archive/refs/tags/v2.3.0.tar.gz
-        sha256: "3333333333333333333333333333333333333333333333333333333333333333"
+        sha256: "0f8c32aa9f67cea4312e5df81d48f72dc5daf57f3cc0ce09d67db78e23fbe451"
 
 actions:
   - name: inspect_jwt

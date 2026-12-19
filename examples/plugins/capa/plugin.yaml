@@ -32,12 +32,10 @@ runtime:
     artifacts:
       darwin-arm64:
         url: https://github.com/mandiant/capa/releases/download/v9.1.0/capa-v9.1.0-macos.zip
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "0000000000000000000000000000000000000000000000000000000000000010"
+        sha256: "e8c7eb050b20218d1df3d1aed5ff4286cf62740d1e25d5040be7a14ab3ac4943"
       linux-amd64:
         url: https://github.com/mandiant/capa/releases/download/v9.1.0/capa-v9.1.0-linux.zip
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "0000000000000000000000000000000000000000000000000000000000000011"
+        sha256: "c71630f727cbfa9a7e788a7ab8649cc937a9d628ec6c5977f37167ff29c60a97"
 
 actions:
   - name: detect_capabilities

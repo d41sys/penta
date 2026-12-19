@@ -6,6 +6,10 @@
 ## What It Does
 `kube-bench` tests a Kubernetes node against the CIS benchmark. Penta ingests each **FAIL** as a finding (high) and each **WARN**, a check that needs a manual review, as a low finding marked "[manual check]". The rule is the control id (`1.1.1`); the remediation text is in the summary. PASS results are counted in a coverage entry.
 
+## When to Use
+- To check a node you are authorized to audit against the CIS Kubernetes benchmark.
+- Before active cluster testing, to know which hardening controls already fail.
+
 ## Install
 Download the release for your platform from the project's releases page and check the digest before use. For v0.17.0:
 
@@ -16,7 +20,7 @@ Download the release for your platform from the project's releases page and chec
 
 Put the `kube-bench` binary on the search path. Keep the `cfg` folder of the archive and pass its parent as `config_dir`.
 
-## Parameters
+## Common Flags
 | Parameter | Meaning |
 |---|---|
 | `targets` | Node roles to check, for example `master,node`. |
@@ -28,3 +32,8 @@ Put the `kube-bench` binary on the search path. Keep the `cfg` folder of the arc
 
 ## Scoped Example
 Run `run_benchmark` with `targets=master,node` and `benchmark=cis-1.9`.
+
+
+```text
+run_benchmark targets=master,node benchmark=cis-1.9
+```

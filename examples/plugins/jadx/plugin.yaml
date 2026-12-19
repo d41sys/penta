@@ -29,12 +29,10 @@ runtime:
     artifacts:
       darwin-arm64:
         url: https://github.com/skylot/jadx/releases/download/v1.5.1/jadx-1.5.1.zip
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "0000000000000000000000000000000000000000000000000000000000000003"
+        sha256: "12fd966431903b8e15c36e5007f19343475be7d8f2a55f082e7a929eeabc937e"
       linux-amd64:
         url: https://github.com/skylot/jadx/releases/download/v1.5.1/jadx-1.5.1.zip
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "0000000000000000000000000000000000000000000000000000000000000004"
+        sha256: "12fd966431903b8e15c36e5007f19343475be7d8f2a55f082e7a929eeabc937e"
 
 actions:
   - name: decompile_apk

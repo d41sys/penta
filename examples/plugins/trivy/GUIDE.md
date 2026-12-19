@@ -8,6 +8,10 @@
 
 It does not produce SBOMs here: use `syft` for a CycloneDX document and `osv-scanner` for a second advisory source.
 
+## When to Use
+- To scan a repository or a saved image for vulnerable packages, misconfigurations and secrets.
+- Before active cluster testing, to see which workloads run outdated base images.
+
 ## Actions
 | Action | Meaning |
 |---|---|
@@ -15,7 +19,7 @@ It does not produce SBOMs here: use `syft` for a CycloneDX document and `osv-sca
 | `scan_iac_fs` | Scan `repo_path` with `cache_dir` as the database folder. |
 | `scan_image` | Scan an image archive `image_tar` made with `docker save`. |
 
-## Parameters
+## Common Flags
 | Parameter | Meaning |
 |---|---|
 | `repo_path` | Directory to scan. |
@@ -24,6 +28,11 @@ It does not produce SBOMs here: use `syft` for a CycloneDX document and `osv-sca
 
 ## Scoped Example
 Run `update_db` once. Then run `scan_iac_fs` with `repo_path=/work/infra` and `cache_dir=/work/trivy-cache`.
+
+```text
+update_db
+scan_iac_fs repo_path=/work/infra cache_dir=/work/trivy-cache
+```
 
 ## Notes
 Release 0.77.0 is pinned because older release files are no longer served upstream. Scans pass `--offline-scan` and skip database, Java database and check-bundle updates, so a scan makes no network calls.

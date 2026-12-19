@@ -33,13 +33,11 @@ runtime:
     entrypoint: kraftwerk-server
     artifacts:
       darwin-arm64:
-        url: https://github.com/pgarba/kraftwerk/releases/download/v0.1.0/kraftwerk-v0.1.0-darwin-arm64.tar.gz
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "000000000000000000000000000000000000000000000000000000000000000c"
+        url: https://github.com/pgarba/kraftwerk/releases/download/v0.1.0/kraftwerk-0.1.0-macos-arm64.tar.gz
+        sha256: "abccbb539646fd59068ea36235083b4f994ee2adc6a1e5b2b14d40e2cf661851"
       linux-amd64:
-        url: https://github.com/pgarba/kraftwerk/releases/download/v0.1.0/kraftwerk-v0.1.0-linux-amd64.tar.gz
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "000000000000000000000000000000000000000000000000000000000000000d"
+        url: https://github.com/pgarba/kraftwerk/releases/download/v0.1.0/kraftwerk-0.1.0-linux-x64.tar.gz
+        sha256: "e9175ae31888d3fb0230c47f3e8f76375d209802e554f30dcc8fd80b505a3e36"
 
 actions:
   - name: lift_function

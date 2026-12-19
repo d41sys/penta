@@ -2500,25 +2500,32 @@ fn extract_dom_sinks(src: &str) -> Vec<JsSinkHit> {
     let mut seen: BTreeSet<(JsSinkKind, usize)> = BTreeSet::new();
     let mut line = 1usize;
     let mut i = 0usize;
+    // The quote that opened the string the scan is inside; a line break ends it.
+    let mut quote: Option<u8> = None;
 
     while i < bytes.len() && hits.len() < MAX_EXTRACTED_ITEMS {
         if bytes[i] == b'\n' {
             line += 1;
+            quote = None;
             i += 1;
             continue;
         }
 
-        // A quoted string is data: its `//` (as in a URL) starts no comment and a sink name
-        // inside it is no sink.
-        if matches!(bytes[i], b'"' | b'\'')
-            && let Some((_, _, after)) = scan_js_string_literal(bytes, i)
-        {
-            line += count_newlines(bytes, i, after);
-            i = after;
+        // Inside a quoted string a `//` (as in a URL) starts no comment. Sink names inside
+        // the string still count: a decoded payload is passed to `eval` as a string.
+        if matches!(bytes[i], b'"' | b'\'') && (i == 0 || bytes[i - 1] != b'\\') {
+            match quote {
+                None => quote = Some(bytes[i]),
+                Some(q) if q == bytes[i] => quote = None,
+                Some(_) => {}
+            }
+            i += 1;
             continue;
         }
 
-        if let Some(comment_end) = scan_js_comment(bytes, i) {
+        if quote.is_none()
+            && let Some(comment_end) = scan_js_comment(bytes, i)
+        {
             line += count_newlines(bytes, i, comment_end);
             i = comment_end;
             continue;

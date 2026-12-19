@@ -10,7 +10,7 @@
 - At the start of an engagement to see what hangs off a domain you are authorized to test.
 - Before choosing which hosts to add to scope.
 
-## Parameters
+## Common Flags
 | Parameter | Meaning |
 |---|---|
 | `domain` | The domain to enumerate. It must already be in scope. |
@@ -20,6 +20,10 @@
 
 ## Scoped Example
 Run `enumerate` with `domain=example.com`. Open Assets afterwards and review the new hosts.
+
+```text
+enumerate domain=example.com
+```
 
 ## Notes
 Some sources need API keys in subfinder's own provider config; without keys it uses the free sources only.

@@ -20,8 +20,15 @@
 ## Output
 `osv.json` in the run folder, the tool's JSON report. Findings deduplicate across runs by package, version and advisory.
 
+## Common Flags
+The run form lists each parameter of the action with its type.
+
 ## Scoped Example
 Run `scan` with `path=/work/app`.
+
+```text
+scan path=/work/app
+```
 
 ## Notes
 The online scan needs the network egress the plugin declares (`proxy_required`), so the workspace proxy must allow the advisory service.

@@ -175,7 +175,7 @@ fn track4_and_track5_plugins_pass_conformance_digests_sandbox_and_passive_lock()
 
     // Preserve single-match tech suggestions across existing suites.
     assert_eq!(registry.suggest_by_tech("mcp").len(), 1);
-    assert_eq!(registry.suggest_by_tech("kubernetes").len(), 1);
+    assert_eq!(registry.suggest_by_tech("kubernetes").len(), 3);
     assert_eq!(registry.suggest_by_tech("android").len(), 1);
     assert_eq!(registry.suggest_by_tech("firmware").len(), 1);
     assert_eq!(registry.suggest_by_tech("jwt").len(), 1);

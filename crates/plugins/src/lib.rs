@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(reg.suggest_by_capability("sqli-test").len(), 1);
         assert_eq!(reg.suggest_by_tech("jwt").len(), 1);
         assert_eq!(reg.suggest_by_tech("android").len(), 1);
-        assert_eq!(reg.suggest_by_tech("kubernetes").len(), 1);
+        assert_eq!(reg.suggest_by_tech("kubernetes").len(), 3);
         assert_eq!(reg.suggest_by_tech("mcp").len(), 1);
         assert_eq!(reg.suggest_by_tech("firmware").len(), 1);
 

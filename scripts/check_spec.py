@@ -18,13 +18,6 @@ UI_CARGOS = (
     pathlib.Path("crates/settings_ui/Cargo.toml"),
 )
 
-# Plugins whose pinned download digests are still placeholders. A plugin may leave this list
-# (never join it): replace each placeholder with the digest of the real release asset.
-PLACEHOLDER_PIN_DEBT = {
-    "capa", "floss", "httpx", "jadx", "jwt-tool", "kraftwerk", "nmap", "nuclei", "opengrep",
-    "playwright", "sqlmap", "yara-x",
-}
-
 # Parsers and sinks that must be reachable from product code, not only from tests: name -> the
 # file that defines it. A reference counts when it sits outside tests, `lib.rs` re-exports and
 # the defining file.
@@ -76,12 +69,11 @@ for plugin_dir in plugin_dirs:
     manifest = plugin_dir / "plugin.yaml"
     if not manifest.is_file():
         continue
-    pins = re.findall(r'sha256:\s*"?([0-9a-fA-F]{64})"?', manifest.read_text(encoding="utf-8"))
+    # Download pins (`sha256: "<hex>"`) and image pins (`image: name@sha256:<hex>`).
+    pins = re.findall(r'sha256[:@]\s*"?([0-9a-fA-F]{64})', manifest.read_text(encoding="utf-8"))
     placeholders = [d for d in pins if is_digest_placeholder(d)]
-    if placeholders and plugin_dir.name not in PLACEHOLDER_PIN_DEBT:
+    if placeholders:
         errors.append(f"{manifest} pins a placeholder sha256 ({placeholders[0]}); pin the real release digest")
-    if not placeholders and plugin_dir.name in PLACEHOLDER_PIN_DEBT:
-        errors.append(f"{plugin_dir.name} no longer has placeholder pins; remove it from PLACEHOLDER_PIN_DEBT")
 
 for entry in entries:
     plugin_dir = PLUGINS / entry["id"]

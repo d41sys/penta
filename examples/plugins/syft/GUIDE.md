@@ -10,7 +10,7 @@
 - To inventory what a repository ships before matching it against advisories (`osv-scanner`, `trivy`).
 - To keep an SBOM as an evidence artifact.
 
-## Parameters
+## Common Flags
 | Parameter | Meaning |
 |---|---|
 | `source` | What to catalogue, written the way syft reads it, for example `dir:/work/app`. |
@@ -20,6 +20,10 @@
 
 ## Scoped Example
 Run `sbom_dir` with `source=dir:/work/app`.
+
+```text
+sbom_dir source=dir:/work/app
+```
 
 ## Notes
 Only `dir:` and file sources are meant here; scan a container image with `trivy`.
