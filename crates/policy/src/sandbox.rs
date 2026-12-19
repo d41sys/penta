@@ -570,9 +570,35 @@ pub fn build_linux_bwrap_args_with_reads(
             EGRESS_SOCKET_IN_SANDBOX.to_string(),
         ]);
     }
+    // A proxy-only process gets no host unix socket but its own: `/run` (the system bus,
+    // the resolver, the container engines) and the folder the job sockets live in are covered,
+    // and so is `~/.penta`, where other jobs' sockets and the workspace's data are.
+    let mut proxy_only_masks = Vec::new();
+    if let Some(socket) = proxy_socket {
+        bwrap_args.extend(["--tmpfs".to_string(), "/run".to_string()]);
+        let var_run = Path::new("/var/run");
+        if var_run
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
+            bwrap_args.extend(["--tmpfs".to_string(), "/var/run".to_string()]);
+        }
+        proxy_only_masks.extend(socket.parent().map(Path::to_path_buf));
+        proxy_only_masks.extend(
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".penta")),
+        );
+        proxy_only_masks.retain(|p| p.is_dir() && !p.starts_with("/run") && !p.starts_with("/tmp"));
+    }
     // A folder is covered with an empty tmpfs; a file or socket that exists is covered with
     // `/dev/null` (a tmpfs cannot be mounted on a non-folder).
-    for path in masked_dirs.iter().chain(deny_read) {
+    for path in masked_dirs
+        .iter()
+        .filter(|p| proxy_socket.is_none() || !p.starts_with("/run"))
+        .chain(deny_read)
+        .chain(&proxy_only_masks)
+    {
         // A credential folder holding the working folder is left alone; a denied data
         // folder holding it is hidden and the working folder is bound back below.
         if working_dir.starts_with(path) && masked_dirs.contains(path) {
@@ -679,13 +705,16 @@ pub struct ConfinementReport {
     pub direct_connect_blocked: bool,
     /// The proxy's port could be reached.
     pub proxy_reachable: bool,
+    /// Unix sockets of the host the process can see in `/run`, `/var/run` and `~/.penta`
+    /// (where it could connect to a service or another job's socket). Zero when confined.
+    pub host_sockets_visible: u32,
 }
 
 impl ConfinementReport {
     /// A proxy-only job may start: nothing but the proxy is reachable, and the proxy is.
     #[must_use]
     pub const fn holds(&self) -> bool {
-        self.direct_connect_blocked && self.proxy_reachable
+        self.direct_connect_blocked && self.proxy_reachable && self.host_sockets_visible == 0
     }
 }
 
@@ -710,13 +739,15 @@ pub async fn verify_confinement(
             proxy_only: false,
             direct_connect_blocked: false,
             proxy_reachable: false,
+            host_sockets_visible: 0,
         });
     };
     let decoy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let decoy_port = decoy.local_addr()?.port();
     let probe = format!(
         "probe() {{ (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && echo open || echo closed; }}; \
-         echo direct=$(probe {decoy_port}); echo proxy=$(probe {proxy_port})"
+         echo direct=$(probe {decoy_port}); echo proxy=$(probe {proxy_port}); \
+         echo sockets=$(find /run /var/run \"${{HOME:-/nonexistent}}/.penta\" -type s 2>/dev/null | wc -l)"
     );
     let mut probe_profile = profile.clone();
     probe_profile.timeout_secs = 15;
@@ -732,6 +763,18 @@ pub async fn verify_confinement(
         proxy_only: true,
         direct_connect_blocked: outcome.stdout.contains("direct=closed") && !decoy_hit,
         proxy_reachable: outcome.stdout.contains("proxy=open"),
+        // Only Linux gives the process a view of host sockets it could connect to; Seatbelt
+        // refuses the connection itself.
+        host_sockets_visible: if backend == SandboxBackend::LinuxBubblewrap {
+            outcome
+                .stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("sockets="))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(u32::MAX)
+        } else {
+            0
+        },
     })
 }
 
@@ -1535,6 +1578,32 @@ mod tests {
                 .position(|a| a == EGRESS_SOCKET_IN_SANDBOX)
                 .ok_or("bind dest")?;
             assert!(tmp < at);
+            // Host sockets are covered: `/run` first, and the folder the job sockets live in.
+            let run = args.iter().position(|a| a == "/run").ok_or("run")?;
+            assert_eq!(args[run - 1], "--tmpfs");
+            // A folder beside the test binary: not under `/tmp` or `/run`, which are covered anyway.
+            let socks = std::env::current_exe()
+                .map_err(|_| "exe")?
+                .parent()
+                .ok_or("exe dir")?
+                .join(format!("test-job-sockets-{}", std::process::id()));
+            std::fs::create_dir_all(&socks).map_err(|_| "mkdir")?;
+            let own = socks.join("j1-0.sock");
+            let masked =
+                build_linux_bwrap_args_with_reads(Path::new("/w"), true, &[], &[], &[], Some(&own));
+            std::fs::remove_dir_all(&socks).ok();
+            let shown = socks.display().to_string();
+            let at = masked
+                .iter()
+                .position(|a| *a == shown)
+                .ok_or("socket dir")?;
+            assert_eq!(masked[at - 1], "--tmpfs", "{masked:?}");
+            // ... after which only the job's own socket is bound in (resolved on the host).
+            let bind = masked
+                .iter()
+                .position(|a| a == EGRESS_SOCKET_IN_SANDBOX)
+                .ok_or("bind")?;
+            assert_eq!(masked[bind - 1], own.display().to_string());
             // Without a proxy socket and with network allowed there is no namespace.
             let open =
                 build_linux_bwrap_args_with_reads(Path::new("/w"), true, &[], &[], &[], None);

@@ -1780,8 +1780,10 @@ fn run_engagement_command(action: EngagementCommands) -> Result<(), String> {
                 Some(record) => {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&record.report_summary())
-                            .map_err(|e| e.to_string())?
+                        serde_json::to_string_pretty(
+                            &record.report_summary(&policy::engagement::trusted_engagement_keys())
+                        )
+                        .map_err(|e| e.to_string())?
                     );
                     match record.check_active(unix_ms_now()) {
                         Ok(()) => println!("Active now."),
@@ -2810,7 +2812,7 @@ fn render_workspace_export(
             let engagement = load_manifest(layout)
                 .ok()
                 .and_then(|m| m.engagement)
-                .map(|e| e.report_summary());
+                .map(|e| e.report_summary(&policy::engagement::trusted_engagement_keys()));
             let raw_rendered = match format {
                 ExportFormat::Md => {
                     let body = export_findings_markdown(&items);

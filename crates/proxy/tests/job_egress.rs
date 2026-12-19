@@ -20,6 +20,14 @@ struct Harness {
 }
 
 async fn harness(label: &str, policy: ScopePolicy) -> Result<Harness, Box<dyn std::error::Error>> {
+    harness_with(label, policy, ProxyStartOptions::default()).await
+}
+
+async fn harness_with(
+    label: &str,
+    policy: ScopePolicy,
+    options: ProxyStartOptions,
+) -> Result<Harness, Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("penta-job-egress-{label}-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let store = WorkspaceStore::open_in_memory()?;
@@ -35,7 +43,7 @@ async fn harness(label: &str, policy: ScopePolicy) -> Result<Harness, Box<dyn st
         BlobStore::open(dir.join("blobs"))?,
         EventBus::new(),
         "job-egress",
-        ProxyStartOptions::default().with_egress_sink(sink.clone()),
+        options.with_egress_sink(sink.clone()),
     )
     .await?;
     Ok(Harness {
@@ -371,6 +379,106 @@ if (exec 4<>/dev/tcp/127.0.0.1/{decoy_port}) 2>/dev/null; then echo DIRECT=open;
             .all(|r| r.tool_call_id.as_deref() == Some("call-7"))
     );
     assert!(rows[0].traffic_id.is_some());
+    h.proxy.shutdown();
+    std::fs::remove_dir_all(&h.dir).ok();
+    Ok(())
+}
+
+/// The operator's browsing proxy passes out-of-scope traffic through; a job's socket never
+/// does. A job is held to the scope given for jobs, not the operator's.
+#[tokio::test]
+async fn a_job_is_never_passed_through_out_of_scope() -> Result<(), Box<dyn std::error::Error>> {
+    let lab = lab_server().await?;
+    let other = lab_server().await?;
+    let operator = ScopePolicy::new(vec![], vec![], true).for_operator();
+    let h = harness_with(
+        "passthrough",
+        operator,
+        ProxyStartOptions::default().with_passthrough_out_of_scope(true),
+    )
+    .await?;
+    h.proxy
+        .update_job_scope(ScopePolicy::new(vec![lab.to_string()], vec![], true));
+    let job = h
+        .proxy
+        .bind_job_socket(tag("job-pt", "c1"), false, &h.dir)?;
+    let path = job.path().ok_or("unix binding")?;
+
+    let ok = send_over_socket(path, &get(&format!("http://{lab}/a"), &lab.to_string())).await?;
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    let refused =
+        send_over_socket(path, &get(&format!("http://{other}/b"), &other.to_string())).await?;
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    let mut tunnel = UnixStream::connect(path).await?;
+    tunnel
+        .write_all(format!("CONNECT {other} HTTP/1.1\r\nHost: {other}\r\n\r\n").as_bytes())
+        .await?;
+    let mut first = [0_u8; 64];
+    let n =
+        tokio::time::timeout(std::time::Duration::from_secs(5), tunnel.read(&mut first)).await??;
+    let connect = String::from_utf8_lossy(&first[..n]).into_owned();
+    assert!(!connect.starts_with("HTTP/1.1 200"), "{connect}");
+
+    // The operator's own port still passes the same request through.
+    let mut client = TcpStream::connect(h.proxy.addr).await?;
+    client
+        .write_all(get(&format!("http://{other}/b"), &other.to_string()).as_bytes())
+        .await?;
+    let mut out = Vec::new();
+    client.read_to_end(&mut out).await?;
+    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"));
+
+    let rows = h.store.egress_for_job("job-pt")?;
+    let decisions: Vec<&str> = rows.iter().map(|r| r.decision.as_str()).collect();
+    assert_eq!(decisions[0], "allowed", "{rows:?}");
+    assert!(
+        decisions[1..].iter().all(|d| *d == "blocked_scope"),
+        "{rows:?}"
+    );
+    h.proxy.shutdown();
+    std::fs::remove_dir_all(&h.dir).ok();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_the_client_abandons_still_gets_an_egress_row()
+-> Result<(), Box<dyn std::error::Error>> {
+    // An upstream that accepts and never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = silent.local_addr()?;
+    let _hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+    let h = harness(
+        "abandon",
+        ScopePolicy::new(vec![addr.to_string()], vec![], true),
+    )
+    .await?;
+    let job = h
+        .proxy
+        .bind_job_socket(tag("job-gone", "c1"), false, &h.dir)?;
+    let path = job.path().ok_or("unix binding")?;
+    let mut client = UnixStream::connect(path).await?;
+    client
+        .write_all(get(&format!("http://{addr}/slow"), &addr.to_string()).as_bytes())
+        .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(client);
+
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        rows = h.store.egress_for_job("job-gone")?;
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].path.as_deref(), Some("/slow"));
+    assert_ne!(rows[0].decision, "allowed");
     h.proxy.shutdown();
     std::fs::remove_dir_all(&h.dir).ok();
     Ok(())

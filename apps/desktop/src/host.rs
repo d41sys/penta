@@ -238,6 +238,7 @@ impl Host {
             }
             let listen_addr = load_listener(&store)?.listen_addr()?;
             let policy = proxy_scope(&store, &*scope.lock().await);
+            let store_for_scope = store.clone();
             let cfg = ProxyConfig {
                 listen_addr: listen_addr.to_string(),
                 ..ProxyConfig::default()
@@ -258,10 +259,14 @@ impl Host {
                     .with_ca_dir(proxy_ca_dir(&workspace_dir))
                     .with_passthrough_out_of_scope(true)
                     .with_routing(ListenerRouting::default())
-                    .with_pipeline(pipeline),
+                    .with_pipeline(pipeline)
+                    .with_system_allow_hosts(
+                        MODEL_API_HOSTS.iter().map(|h| (*h).to_string()).collect(),
+                    ),
             )
             .await
             .map_err(|e| e.to_string())?;
+            push_scope(&running, &store_for_scope, &*scope.lock().await);
             restore_intercept_rules(&workspace_dir, &running.intercept);
             let addr = running.addr.to_string();
             *guard = Some(running);
@@ -386,7 +391,7 @@ impl Host {
                 let mut guard = scope.lock().await;
                 *guard = rebuild_scope_preserving_safety(&guard, allow, deny, allow_loopback_lab);
                 if let Some(running) = proxy.lock().await.as_ref() {
-                    running.update_scope(proxy_scope(&store, &guard));
+                    push_scope(running, &store, &guard);
                 }
                 save_desktop_scope(&store, &guard)?;
             }
@@ -494,7 +499,7 @@ impl Host {
                 .map_err(|e| e.to_string())?;
             let scope = scope.lock().await;
             if let Some(running) = proxy.lock().await.as_ref() {
-                running.update_scope(proxy_scope(&store, &scope));
+                push_scope(running, &store, &scope);
             }
             Ok(())
         }
@@ -683,7 +688,11 @@ impl Host {
     /// The route a sandboxed tool job takes to the proxy: a socket and relay on Linux, a
     /// loopback port of its own elsewhere. `None` while the proxy is not running or the route
     /// cannot be made.
-    pub(crate) async fn job_egress(&self, job_id: &str) -> Option<proxy::JobEgress> {
+    pub(crate) async fn job_egress(
+        &self,
+        job_id: &str,
+        allow_system: bool,
+    ) -> Option<proxy::JobEgress> {
         let guard = self.proxy.lock().await;
         let running = guard.as_ref()?;
         let helper = std::env::current_exe().ok()?;
@@ -693,7 +702,7 @@ impl Host {
                     job_id: job_id.to_string(),
                     tool_call_id: None,
                 },
-                false,
+                allow_system,
                 &job_socket_dir(),
                 &helper,
             )
@@ -803,9 +812,13 @@ fn rebuild_scope_preserving_safety(
             .filter(|s| !s.is_empty())
             .collect()
     };
-    ScopePolicy::new(clean(allow), clean(deny), allow_loopback_lab)
+    let rebuilt = ScopePolicy::new(clean(allow), clean(deny), allow_loopback_lab)
         .with_passive_only_lock(current.passive_only_lock())
-        .with_rules(current.rules().to_vec())
+        .with_rules(current.rules().to_vec());
+    match current.expires_at_ms() {
+        Some(end) => rebuilt.with_expiry(end),
+        None => rebuilt,
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -828,17 +841,46 @@ fn records_out_of_scope(store: &WorkspaceStore) -> bool {
 /// operator chose to record it, which opens the scope (denylist and passive lock still hold).
 pub(crate) fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
     if records_out_of_scope(store) {
-        ScopePolicy::new(
+        let open = ScopePolicy::new(
             Vec::new(),
             scope.deny_hosts().to_vec(),
             scope.allow_loopback_lab(),
         )
-        .with_passive_only_lock(scope.passive_only_lock())
+        .with_passive_only_lock(scope.passive_only_lock());
+        match scope.expires_at_ms() {
+            Some(end) => open.with_expiry(end),
+            None => open,
+        }
         .for_operator()
     } else {
         scope.for_operator()
     }
 }
+
+/// Hand a changed scope to the running proxy: the operator's browsing port gets the operator
+/// view of it, and every job socket gets the scope itself (fail closed, with its expiry).
+pub(crate) fn push_scope(running: &RunningProxy, store: &WorkspaceStore, scope: &ScopePolicy) {
+    running.update_scope(proxy_scope(store, scope));
+    running.update_job_scope(scope.clone());
+}
+
+/// The model API hosts a job that is allowed system hosts may reach. Everything else a job
+/// sends goes through the engagement's scope.
+const MODEL_API_HOSTS: &[&str] = &[
+    "api.anthropic.com",
+    "api.openai.com",
+    "chatgpt.com",
+    "auth.openai.com",
+    "generativelanguage.googleapis.com",
+    "openrouter.ai",
+    "api.mistral.ai",
+    "api.x.ai",
+    "api.deepseek.com",
+    "api.githubcopilot.com",
+    "statsig.anthropic.com",
+    "console.anthropic.com",
+    "claude.ai",
+];
 
 /// The listener fields of the saved `proxy_listener_json` this front end applies.
 #[derive(Deserialize)]

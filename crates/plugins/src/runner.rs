@@ -11,9 +11,10 @@ use policy::dns_pin::PinnedResolver;
 use policy::{
     ActionRisk, EffectAction, EffectClass, EffectRules, EgressConfinement, OutputCallback,
     PolicyDecision, SandboxBackend, SandboxError, SandboxProfile, ScopePolicy, StreamedOutcome,
-    ToolAction, WorkspaceRoot, detect_sandbox_backend, evaluate_argv_with_policy, evaluate_effect,
-    evaluate_shell_command_with_policy, proxy_only_enforced, run_sandboxed_command,
-    run_sandboxed_command_streaming, validate_upstream_proxy_url, verify_confinement,
+    ToolAction, WorkspaceRoot, classify_shell, detect_sandbox_backend, evaluate_argv_with_policy,
+    evaluate_effect, evaluate_shell_command_with_policy, proxy_only_enforced,
+    run_sandboxed_command, run_sandboxed_command_streaming, validate_upstream_proxy_url,
+    verify_confinement,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -497,9 +498,15 @@ fn gate_argv(
 /// The effect gate for a plugin action: the passive-only lock admits reads only, destructive
 /// actions are refused, and mutating or noisy ones ask unless already approved. An action
 /// that declares no effect counts as `read` when its risk is passive and as `mutate` otherwise.
+///
+/// The engagement's `rules` decide what each class gets. What a manifest says about itself can
+/// only raise the class: a host process counts as `read` only when the command line is also one
+/// of the known read-only programs, whatever its manifest declares.
 fn gate_effect(
     action: &PluginAction,
+    program: &str,
     args: &[String],
+    rules: &EffectRules,
     policy: &ScopePolicy,
     approved: bool,
 ) -> Result<(), RunnerError> {
@@ -507,13 +514,15 @@ fn gate_effect(
         ActionRisk::Passive => EffectClass::Read,
         ActionRisk::Active | ActionRisk::Intrusive => EffectClass::Mutate,
     });
+    let observed = classify_shell(&quote_command(program, args)).0;
+    let declared = declared.max(observed);
     let verdict = evaluate_effect(
         &ToolAction::Plugin {
             manifest_effect: Some(declared),
             action: &action.name,
             argv: args,
         },
-        &EffectRules::default(),
+        rules,
         policy,
     );
     match verdict.action {
@@ -1519,6 +1528,7 @@ pub fn plan_host_action(
     values: &BTreeMap<String, ParamValue>,
     dirs: &RunDirs,
     policy: &ScopePolicy,
+    effects: &EffectRules,
     approved: bool,
 ) -> Result<HostPlan, RunnerError> {
     if manifest.runtime.tier != 3 {
@@ -1564,7 +1574,7 @@ pub fn plan_host_action(
     if let Some(target) = &program_target {
         gate_argv(&target.display().to_string(), &args, policy, approved)?;
     }
-    gate_effect(action, &args, policy, approved)?;
+    gate_effect(action, &program, &args, effects, policy, approved)?;
 
     let host = manifest.runtime.host.as_ref();
     let cwd = match host.map(|h| h.cwd).unwrap_or_default() {

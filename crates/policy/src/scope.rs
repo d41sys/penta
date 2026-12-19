@@ -1005,6 +1005,20 @@ impl ScopePolicy {
     /// Validate a dial-time resolved IP address against SSRF/metadata/private ranges.
     #[must_use]
     pub fn is_dial_ip_allowed(&self, ip: IpAddr) -> bool {
+        // A denylist entry that is an address or a range holds against whatever name resolved
+        // to it, for the operator's policy too.
+        let plain = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            v4 @ IpAddr::V4(_) => v4,
+        };
+        if self.deny_hosts.iter().any(|entry| {
+            let entry = normalize_host_rule(entry);
+            entry.parse::<IpAddr>().is_ok_and(|d| d == plain || d == ip)
+                || parse_cidr(&entry)
+                    .is_some_and(|c| cidr_contains(c, plain) || cidr_contains(c, ip))
+        }) {
+            return false;
+        }
         if self.operator {
             return !ip.is_unspecified();
         }
@@ -1149,7 +1163,7 @@ pub(crate) fn parse_cidr(raw: &str) -> Option<(IpAddr, u8)> {
     (prefix <= max).then_some((addr, prefix))
 }
 
-fn cidr_contains((net, prefix): (IpAddr, u8), ip: IpAddr) -> bool {
+pub(crate) fn cidr_contains((net, prefix): (IpAddr, u8), ip: IpAddr) -> bool {
     fn masked(bits: u128, width: u32, prefix: u8) -> u128 {
         match u32::from(prefix) {
             0 => 0,

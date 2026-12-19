@@ -337,14 +337,15 @@ pub fn evaluate_argv_with_policy(
     evaluate_parsed(&ast, policy.passive_only_lock())
 }
 
-/// Programs that only read: they change nothing on the host or the target.
+/// Programs that only read: they change nothing on the host or the target. A program with a
+/// flag that writes a file (`sort -o`, `base64 -o`), takes an output operand (`uniq IN OUT`) or
+/// runs a command (`rg --pre`) is not on the list.
 const READ_ONLY_PROGRAMS: &[&str] = &[
     "ls",
     "cat",
     "head",
     "tail",
     "grep",
-    "rg",
     "egrep",
     "fgrep",
     "echo",
@@ -354,8 +355,6 @@ const READ_ONLY_PROGRAMS: &[&str] = &[
     "id",
     "date",
     "wc",
-    "sort",
-    "uniq",
     "cut",
     "tr",
     "jq",
@@ -375,7 +374,6 @@ const READ_ONLY_PROGRAMS: &[&str] = &[
     "diff",
     "sha256sum",
     "md5sum",
-    "base64",
     "uname",
     "hostname",
 ];
@@ -3725,5 +3723,21 @@ mod tests {
             evaluate_shell_command_with_policy(r#"python3 -c "print(1+1)""#, &locked),
             PolicyDecision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn programs_with_a_writing_flag_or_operand_are_not_read_only() {
+        for cmd in [
+            "sort -o out.txt in.txt",
+            "sort in.txt",
+            "uniq in.txt out.txt",
+            "rg --pre ./run.sh x",
+            "rg x",
+            "base64 -o out.b64 in",
+            "base64 in",
+        ] {
+            assert_ne!(classify_shell(cmd).0, EffectClass::Read, "{cmd}");
+        }
+        assert_eq!(classify_shell("grep -r x . | wc -l").0, EffectClass::Read);
     }
 }

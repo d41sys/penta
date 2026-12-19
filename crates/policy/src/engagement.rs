@@ -5,7 +5,7 @@
 //! not-yet-active or expired record means no agent job starts.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,8 @@ use thiserror::Error;
 
 use crate::effect::EffectRules;
 use crate::pace::PaceConfig;
-use crate::scope::{ScopePolicy, parse_cidr};
+use crate::public_suffix::is_public_suffix;
+use crate::scope::{ScopePolicy, cidr_contains, parse_cidr};
 use crate::signing::{
     EngagementScopeSpec, SignatureError, SignedEngagementScope, sign_engagement_scope,
     verify_engagement_scope_strict,
@@ -121,7 +122,8 @@ fn valid_host_labels(host: &str) -> bool {
 
 impl Target {
     /// The one constructor. `*.example.com` (at least two labels after the `*.`) is the only
-    /// wildcard form; `*`, `*.*`, `*x` and `*.com` are refused.
+    /// wildcard form; `*`, `*.*`, `*x`, `*.com` and a wildcard under any public suffix
+    /// (`*.co.uk`, `*.github.io`) are refused.
     pub fn parse(raw: &str) -> Result<Self, EngagementError> {
         let t = raw.trim().to_ascii_lowercase();
         if t.is_empty() {
@@ -151,10 +153,12 @@ impl Target {
                 .ok_or_else(|| EngagementError::InvalidTarget(raw.to_string()));
         }
         if t.contains('*') {
-            let ok = t
-                .strip_prefix("*.")
-                .is_some_and(|rest| !rest.contains('*') && rest.contains('.'))
-                && Self::host_ok(&t[2..]);
+            let ok = t.strip_prefix("*.").is_some_and(|rest| {
+                !rest.contains('*')
+                    && rest.contains('.')
+                    && !rest.contains(':')
+                    && !is_public_suffix(rest)
+            }) && Self::host_ok(&t[2..]);
             return if ok {
                 Ok(Self::Host(t))
             } else {
@@ -206,6 +210,15 @@ impl<'de> Deserialize<'de> for Target {
     }
 }
 
+/// Whether `range` (IPv6) overlaps `::ffff:0:0/96`, the IPv4-mapped block.
+fn overlaps_ipv4_mapped(range: (IpAddr, u8)) -> bool {
+    let mapped = (
+        IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0)),
+        96_u8,
+    );
+    cidr_contains(range, mapped.0) || cidr_contains(mapped, range.0)
+}
+
 /// A weekly window in UTC: the listed weekdays (0 = Monday) from `start_minute` up to, not
 /// including, `end_minute`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,12 +235,17 @@ pub struct TimeWindow {
     pub to_ms: i64,
 }
 
+/// The widest ranges any engagement may name: a `/16` of IPv4 and a `/48` of IPv6. A record's
+/// own floor can only raise these, never lower them.
+pub const MIN_CIDR_PREFIX_V4: u8 = 16;
+pub const MIN_CIDR_PREFIX_V6: u8 = 48;
+
 const fn default_min_prefix_v4() -> u8 {
-    16
+    MIN_CIDR_PREFIX_V4
 }
 
 const fn default_min_prefix_v6() -> u8 {
-    48
+    MIN_CIDR_PREFIX_V6
 }
 
 fn default_forbidden() -> Vec<String> {
@@ -362,12 +380,18 @@ impl Engagement {
                 let (addr, prefix) =
                     parse_cidr(cidr).ok_or_else(|| EngagementError::InvalidTarget(cidr.clone()))?;
                 let min = if addr.is_ipv4() {
-                    self.rules.min_cidr_prefix_v4
+                    self.rules.min_cidr_prefix_v4.max(MIN_CIDR_PREFIX_V4)
                 } else {
-                    self.rules.min_cidr_prefix_v6
+                    self.rules.min_cidr_prefix_v6.max(MIN_CIDR_PREFIX_V6)
                 };
                 if prefix < min {
                     return Err(EngagementError::TooBroadCidr(cidr.clone()));
+                }
+                // An IPv4 range written as IPv6 would slip past the IPv4 floor.
+                if let IpAddr::V6(_) = addr
+                    && overlaps_ipv4_mapped((addr, prefix))
+                {
+                    return Err(EngagementError::InvalidTarget(cidr.clone()));
                 }
             }
         }
@@ -485,6 +509,8 @@ impl Engagement {
             deny_hosts: self.rules.forbidden.clone(),
             allow_loopback_lab: self.rules.allow_loopback_lab,
             passive_only_lock: self.rules.passive_only,
+            // Every rule is covered, so editing one breaks the signature.
+            rules: serde_json::to_string(&self.rules).unwrap_or_default(),
         }
     }
 
@@ -508,9 +534,21 @@ impl Engagement {
         Ok(())
     }
 
-    /// The record without secrets, for exported reports.
+    /// Whether the record carries a signature that one of `trusted` verifies and that covers
+    /// the record as it is now. The window is not held against it: a report of a finished
+    /// engagement still shows that its scope was signed.
     #[must_use]
-    pub fn report_summary(&self) -> Value {
+    pub fn signature_verified(&self, trusted: &[VerifyingKey]) -> bool {
+        let at = self.not_before_ms;
+        trusted
+            .iter()
+            .any(|key| self.verify_signature(key, at).is_ok())
+    }
+
+    /// The record without secrets, for exported reports. `signed` is true only when the
+    /// signature verifies against a key in `trusted` and covers the record as it is now.
+    #[must_use]
+    pub fn report_summary(&self, trusted: &[VerifyingKey]) -> Value {
         json!({
             "id": self.id,
             "authorizer": {
@@ -529,10 +567,40 @@ impl Engagement {
                 "passive_only": self.rules.passive_only,
                 "forbidden": self.rules.forbidden,
             },
-            "signed": self.signature.is_some(),
+            "signed": self.signature_verified(trusted),
+            "signature_present": self.signature.is_some(),
             "signature_key_id": self.signature.as_ref().map(|s| s.key_id.clone()),
         })
     }
+}
+
+/// The signing keys this machine trusts for engagement records: one Ed25519 public key in hex
+/// per line of `~/.penta/trusted-engagement-keys` (`#` starts a comment). Missing or unreadable
+/// means no key is trusted, so nothing reports as signed.
+#[must_use]
+pub fn trusted_engagement_keys() -> Vec<VerifyingKey> {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return Vec::new();
+    };
+    let path = std::path::Path::new(&home)
+        .join(".penta")
+        .join("trusted-engagement-keys");
+    std::fs::read_to_string(path)
+        .map(|raw| parse_trusted_keys(&raw))
+        .unwrap_or_default()
+}
+
+/// The keys in `raw`, one hex public key per line; lines that are not keys are skipped.
+#[must_use]
+pub fn parse_trusted_keys(raw: &str) -> Vec<VerifyingKey> {
+    raw.lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| {
+            let bytes: [u8; 32] = hex::decode(l).ok()?.try_into().ok()?;
+            VerifyingKey::from_bytes(&bytes).ok()
+        })
+        .collect()
 }
 
 /// The gate every agent job passes at start (and per tool call): the record exists, names an
@@ -639,8 +707,12 @@ mod tests {
             e.validate(),
             Err(EngagementError::TooBroadCidr(_))
         ));
+        // A record cannot lower the floor.
         e.rules.min_cidr_prefix_v4 = 8;
-        assert!(e.validate().is_ok());
+        assert!(matches!(
+            e.validate(),
+            Err(EngagementError::TooBroadCidr(_))
+        ));
 
         let mut e = record();
         e.targets = vec![Target::Host("*".into())];
@@ -757,7 +829,19 @@ mod tests {
         let mut e = record();
         e.sign("key-1", kp.signing_key()).expect("sign");
         assert!(e.verify_signature(&kp.verifying_key(), T0 + 1).is_ok());
-        assert!(e.report_summary()["signed"].as_bool().unwrap_or(false));
+        // Signed on the report only for a trusted key; a stranger's key or none says unsigned.
+        assert!(
+            e.report_summary(&[kp.verifying_key()])["signed"]
+                .as_bool()
+                .unwrap_or(false)
+        );
+        let stranger = SigningKeyPair::generate();
+        assert_eq!(
+            e.report_summary(&[stranger.verifying_key()])["signed"],
+            false
+        );
+        assert_eq!(e.report_summary(&[])["signed"], false);
+        assert_eq!(e.report_summary(&[])["signature_present"], true);
 
         let mut tampered = e.clone();
         tampered
@@ -771,16 +855,92 @@ mod tests {
         let mut moved = e.clone();
         moved.rules.passive_only = true;
         assert!(moved.verify_signature(&kp.verifying_key(), T0 + 1).is_err());
+        // Every rule is covered, not only the scope-shaped ones.
+        for edit in [
+            |e: &mut Engagement| e.rules.max_rps = Some(1000),
+            |e: &mut Engagement| {
+                e.rules.effects = e.rules.effects.clone().with(
+                    crate::effect::EffectClass::Destructive,
+                    crate::effect::EffectAction::Allow,
+                );
+            },
+            |e: &mut Engagement| e.rules.min_cidr_prefix_v4 = 0,
+            |e: &mut Engagement| e.rules.blackout.clear(),
+        ] {
+            let mut edited = e.clone();
+            edit(&mut edited);
+            if edited == e {
+                continue;
+            }
+            assert!(!edited.signature_verified(&[kp.verifying_key()]));
+        }
         assert!(record().verify_signature(&kp.verifying_key(), T0).is_err());
     }
 
     #[test]
     fn report_summary_lists_authorizer_targets_and_window() {
-        let s = record().report_summary();
+        let s = record().report_summary(&[]);
         assert_eq!(s["authorizer"]["name"], "Ada Lovelace");
         assert_eq!(s["targets"][0], "app.acme.example");
         assert_eq!(s["window"]["not_after_ms"], T0 + MS_PER_DAY);
         assert_eq!(s["signed"], false);
+    }
+
+    #[test]
+    fn the_address_floor_is_a_constant_a_record_can_only_raise() {
+        let mut e = record();
+        e.targets = vec![Target::Cidr("0.0.0.0/0".into())];
+        e.rules.min_cidr_prefix_v4 = 0;
+        assert!(matches!(
+            e.validate(),
+            Err(EngagementError::TooBroadCidr(_))
+        ));
+        e.targets = vec![Target::Cidr("10.0.0.0/20".into())];
+        e.rules.min_cidr_prefix_v4 = 24;
+        assert!(matches!(
+            e.validate(),
+            Err(EngagementError::TooBroadCidr(_))
+        ));
+        e.rules.min_cidr_prefix_v4 = 16;
+        assert!(e.validate().is_ok());
+    }
+
+    #[test]
+    fn ipv4_ranges_written_as_ipv6_are_refused() {
+        for cidr in ["::ffff:0:0/96", "::ffff:10.0.0.0/104", "::/48"] {
+            let mut e = record();
+            e.targets = vec![Target::Cidr(cidr.into())];
+            e.rules.min_cidr_prefix_v6 = 0;
+            assert!(e.validate().is_err(), "{cidr}");
+        }
+        let mut ok = record();
+        ok.targets = vec![Target::Cidr("2001:db8:1::/48".into())];
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn wildcards_under_a_public_suffix_are_refused() {
+        for t in [
+            "*.co.uk",
+            "*.com.au",
+            "*.github.io",
+            "*.amazonaws.com",
+            "*.cloudfront.net",
+        ] {
+            assert!(
+                matches!(Target::parse(t), Err(EngagementError::WildcardTarget(_))),
+                "{t}"
+            );
+        }
+        assert!(Target::parse("*.acme.co.uk").is_ok());
+        assert!(Target::parse("*.acme.com").is_ok());
+    }
+
+    #[test]
+    fn trusted_keys_file_lines_that_are_not_keys_are_skipped() {
+        let kp = SigningKeyPair::generate();
+        let raw = format!("# keys\n\n{}  # ours\nnot-hex\n", kp.public_key_hex());
+        assert_eq!(parse_trusted_keys(&raw), vec![kp.verifying_key()]);
     }
 
     #[test]

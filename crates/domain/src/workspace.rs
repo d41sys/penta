@@ -188,7 +188,20 @@ pub fn load_manifest(layout: &WorkspaceLayout) -> io::Result<WorkspaceManifest> 
     }
     let raw =
         String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    serde_yaml_ng::from_str(&raw).map_err(io::Error::other)
+    let manifest: WorkspaceManifest = serde_yaml_ng::from_str(&raw).map_err(io::Error::other)?;
+    // A hand-edited record is held to the same rules as a saved one.
+    if let Some(record) = &manifest.engagement {
+        record.validate().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the engagement record in '{}' is invalid: {e}",
+                    layout.config_file.display()
+                ),
+            )
+        })?;
+    }
+    Ok(manifest)
 }
 
 pub fn export_finding_markdown(
@@ -466,6 +479,34 @@ plugins: []
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hand_edited_engagement_that_breaks_the_rules_does_not_load()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("penta-ws-badeng-{}", std::process::id()));
+        let layout = init_workspace(&dir, "bad-engagement", &["lab.example".to_string()])?;
+        let mut manifest = load_manifest(&layout)?;
+        let mut record = policy::engagement::Engagement::new(
+            "ENG-1",
+            policy::engagement::Authorizer {
+                name: "Ada".into(),
+                organization: String::new(),
+                contact: String::new(),
+                reference: None,
+            },
+            vec![policy::engagement::Target::Cidr("10.0.0.0/8".into())],
+            0,
+            1_000,
+        );
+        record.rules.min_cidr_prefix_v4 = 0;
+        manifest.engagement = Some(record);
+        // `save_manifest` refuses it, so write the YAML the way a text editor would.
+        fs::write(&layout.config_file, serde_yaml_ng::to_string(&manifest)?)?;
+        let err = load_manifest(&layout).err().ok_or("loaded")?;
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

@@ -402,7 +402,15 @@ async fn fake_tool_runs_end_to_end_with_declared_env_and_ingestable_outputs() ->
         ("verbose", ParamValue::Bool(true)),
         ("tags", ParamValue::List(vec!["xss".into(), "sqli".into()])),
     ]);
-    let plan = plan_host_action(&manifest, "scan", &vals, &dirs, &policy(), false)?;
+    let plan = plan_host_action(
+        &manifest,
+        "scan",
+        &vals,
+        &dirs,
+        &policy(),
+        &policy::EffectRules::default(),
+        true,
+    )?;
     assert_eq!(
         plan.program,
         dirs.plugin_dir.join("fake-tool").display().to_string()

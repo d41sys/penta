@@ -369,8 +369,8 @@ impl Host {
         let store = self.store.clone();
         let workspace_name = self.name.clone();
         let scope = Arc::clone(&self.scope);
-        let engagement =
-            crate::host::workspace_engagement(&self.workspace_dir).map(|e| e.report_summary());
+        let engagement = crate::host::workspace_engagement(&self.workspace_dir)
+            .map(|e| e.report_summary(&policy::engagement::trusted_engagement_keys()));
         async move {
             let hosts = scope.lock().await.allow_hosts().to_vec();
             tokio::task::spawn_blocking(move || {

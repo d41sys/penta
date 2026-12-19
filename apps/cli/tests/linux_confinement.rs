@@ -80,6 +80,17 @@ async fn sandboxed_tool_reaches_only_its_job_socket_through_the_relay()
         )
         .await?;
 
+    // Another job's socket sits in the same folder; the tool must not see it.
+    let other = running.bind_job_socket(
+        EgressTag {
+            job_id: "job-other".to_string(),
+            tool_call_id: None,
+        },
+        false,
+        &dir,
+    )?;
+    let other_path = other.path().ok_or("unix binding")?.display().to_string();
+
     let work = dir.join("work");
     std::fs::create_dir_all(&work)?;
     let mut profile = SandboxProfile::for_workspace(work, Some(route.proxy_url.clone()));
@@ -92,6 +103,8 @@ req() {{ exec 3<>/dev/tcp/127.0.0.1/{relay} || return 1; printf 'GET %s HTTP/1.1
 req http://{lab_addr}/a {lab_addr}
 req http://evil.example/b evil.example
 if (exec 4<>/dev/tcp/127.0.0.1/{decoy_port}) 2>/dev/null; then echo DIRECT=open; else echo DIRECT=blocked; fi
+if [ -e '{other_path}' ]; then echo OTHER=visible; else echo OTHER=hidden; fi
+echo HOSTSOCKETS=$(find /run /var/run -type s 2>/dev/null | wc -l)
 "#
     );
     let mut cmd = wrap_command("/bin/bash", &["-c".to_string(), script], &profile)?;
@@ -101,6 +114,8 @@ if (exec 4<>/dev/tcp/127.0.0.1/{decoy_port}) 2>/dev/null; then echo DIRECT=open;
     assert!(text.contains("HTTP/1.1 200"), "{text} / {err}");
     assert!(text.contains("HTTP/1.1 403"), "{text} / {err}");
     assert!(text.contains("DIRECT=blocked"), "{text} / {err}");
+    assert!(text.contains("OTHER=hidden"), "{text} / {err}");
+    assert!(text.contains("HOSTSOCKETS=0"), "{text} / {err}");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
     let rows = store.egress_for_job("job-linux")?;

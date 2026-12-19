@@ -412,6 +412,9 @@ impl ProxyStartOptions {
 struct ProxyState {
     config: ProxyConfig,
     policy: Arc<RwLock<Arc<ScopePolicy>>>,
+    /// What connections through a job socket are held to: the engagement's scope, not the
+    /// operator's browsing scope.
+    job_policy: Arc<RwLock<Arc<ScopePolicy>>>,
     resolver: PinnedResolver,
     store: WorkspaceStore,
     blobs: BlobStore,
@@ -441,6 +444,26 @@ impl ProxyState {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// The scope a connection is judged by: a job's own, or the operator's for the proxy port.
+    fn scope_for(&self, conn: &job_egress::Conn) -> Arc<ScopePolicy> {
+        if conn.is_some() {
+            Arc::clone(
+                &self
+                    .job_policy
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        } else {
+            self.scope_snapshot()
+        }
+    }
+
+    /// Out-of-scope traffic passes through only for the operator's own browsing; a job's
+    /// out-of-scope request is refused.
+    fn passthrough_for(&self, conn: &job_egress::Conn) -> bool {
+        self.passthrough_out_of_scope && conn.is_none()
     }
 
     fn routing_snapshot(&self) -> Arc<ListenerRouting> {
@@ -475,6 +498,7 @@ pub struct RunningProxy {
     pub ws: WsInterceptController,
     pipeline: Arc<RwLock<Arc<ProxyPipelineControls>>>,
     policy: Arc<RwLock<Arc<ScopePolicy>>>,
+    job_policy: Arc<RwLock<Arc<ScopePolicy>>>,
     routing: Arc<RwLock<Arc<ListenerRouting>>>,
     state: Arc<ProxyState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -489,6 +513,16 @@ impl RunningProxy {
             .policy
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Replace the scope that connections through job sockets are held to. It should be a
+    /// fail-closed (non-operator) policy built from the engagement; it keeps the engagement's
+    /// expiry. Until this is called jobs use the scope the proxy started with.
+    pub fn update_job_scope(&self, policy: ScopePolicy) {
+        *self
+            .job_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(policy);
     }
 
     /// Replace TLS pass-through hosts and upstream rules for new connections.
@@ -625,6 +659,12 @@ pub async fn start_proxy_with_options(
     let _ = ws.set_rules(load_ws_rewrite_rules(&store));
     let pipeline = Arc::new(RwLock::new(Arc::new(options.pipeline)));
     let policy = Arc::new(RwLock::new(Arc::new(policy)));
+    let job_policy = Arc::new(RwLock::new(
+        policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    ));
     let routing = Arc::new(RwLock::new(Arc::new(options.routing)));
 
     let store_for_log = store.clone();
@@ -632,6 +672,7 @@ pub async fn start_proxy_with_options(
     let state = Arc::new(ProxyState {
         config,
         policy: Arc::clone(&policy),
+        job_policy: Arc::clone(&job_policy),
         resolver,
         store,
         blobs,
@@ -677,6 +718,7 @@ pub async fn start_proxy_with_options(
         ws,
         pipeline,
         policy,
+        job_policy,
         routing,
         state: running_state,
         shutdown_tx: Some(shutdown_tx),
@@ -961,24 +1003,36 @@ async fn forward_http_request(
     conn: job_egress::Conn,
 ) -> Response<Full<Bytes>> {
     let method = req.method().as_str().to_string();
-    let target = extract_target(req.uri(), req.headers(), mitm_host.as_ref()).ok();
-    let mut in_flight = InFlightSlot::default();
+    let target = extract_target(req.uri(), req.headers(), mitm_host.as_ref())
+        .ok()
+        .filter(|(host, ..)| {
+            !host.eq_ignore_ascii_case(ca::CA_DOWNLOAD_HOST)
+                && !host.eq_ignore_ascii_case(show::SHOW_HOST)
+        });
+    // If the client goes away mid-exchange this future is dropped; the guard still writes the
+    // record, so a connection that reached upstream is never missing from the egress log.
+    let mut guard = EgressGuard {
+        state: Arc::clone(&state),
+        conn: conn.clone(),
+        method: method.clone(),
+        target: target.clone(),
+        in_flight: InFlightSlot::default(),
+        done: false,
+    };
     let resp = forward_http_exchange(
         req,
         Arc::clone(&state),
         mitm_host,
         upstream_tls,
-        &mut in_flight,
+        &mut guard.in_flight,
         &conn,
     )
     .await;
-    let traffic_id = in_flight.traffic_id();
-    let addrs = in_flight.pinned();
-    let resp = in_flight.fail_with_response(resp).await;
-    if let Some((host, port, path)) = target
-        && !host.eq_ignore_ascii_case(ca::CA_DOWNLOAD_HOST)
-        && !host.eq_ignore_ascii_case(show::SHOW_HOST)
-    {
+    guard.done = true;
+    let traffic_id = guard.in_flight.traffic_id();
+    let addrs = guard.in_flight.pinned();
+    let resp = guard.in_flight.fail_with_response(resp).await;
+    if let Some((host, port, path)) = target {
         let outcome = resp.extensions().get::<job_egress::Outcome>().cloned();
         let (decision, reason) = match outcome {
             Some(job_egress::Outcome::NoConnection) => return resp,
@@ -1006,6 +1060,43 @@ async fn forward_http_request(
     resp
 }
 
+/// Writes the egress record of an exchange that was abandoned before it finished.
+struct EgressGuard {
+    state: Arc<ProxyState>,
+    conn: job_egress::Conn,
+    method: String,
+    target: Option<(String, u16, String)>,
+    in_flight: InFlightSlot,
+    done: bool,
+}
+
+impl Drop for EgressGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let Some((host, port, path)) = &self.target else {
+            return;
+        };
+        self.state.record_egress(
+            &self.conn,
+            job_egress::Seen {
+                method: Some(&self.method),
+                host,
+                port: *port,
+                path: Some(path.split(['?', '#']).next().unwrap_or(path)),
+                decision: EgressDecision::UpstreamError,
+                reason: Some(
+                    "the client closed the connection before the exchange finished".to_string(),
+                ),
+                addrs: self.in_flight.pinned(),
+                system: false,
+                traffic_id: self.in_flight.traffic_id(),
+            },
+        );
+    }
+}
+
 async fn forward_http_exchange(
     mut req: Request<Incoming>,
     state: Arc<ProxyState>,
@@ -1030,14 +1121,13 @@ async fn forward_http_exchange(
     }
 
     let host_port = format!("{host}:{port}");
-    let initial_policy = state.scope_snapshot();
+    let initial_policy = state.scope_for(conn);
     if let Some(reason) = engagement_over(&initial_policy) {
         return denied_response_as(EgressDecision::BlockedEngagement, &reason);
     }
     let pipeline = state.pipeline_snapshot();
     // A CONNECT already chose MITM for this host; only plain HTTP is routed here.
-    if state.passthrough_out_of_scope && mitm_host.is_none() && !initial_policy.in_scope(&host_port)
-    {
+    if state.passthrough_for(conn) && mitm_host.is_none() && !initial_policy.in_scope(&host_port) {
         let upstream =
             match connect_passthrough(&state, &initial_policy, &host, port, &host_port).await {
                 Ok(stream) => stream,
@@ -1187,7 +1277,7 @@ async fn forward_http_exchange(
     // The exchange is in History from here on: pending while held at Intercept and in flight.
     // Host-level scope already let this request through; path/protocol rules decide whether
     // it is recorded when out-of-scope traffic is passed through unrecorded.
-    let record_this = !state.passthrough_out_of_scope
+    let record_this = !state.passthrough_for(conn)
         || initial_policy.url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"));
     let traffic_tool = if from_crawler {
         TrafficTool::Crawler
@@ -1291,7 +1381,7 @@ async fn forward_http_exchange(
     let full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
 
     // Interception may outlast a scope change, and rewrite/hooks/intercept can change method or path.
-    let policy = state.scope_snapshot();
+    let policy = state.scope_for(conn);
     match policy.evaluate_http_request(&host_port, &path_and_query, &method_str) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
@@ -2221,17 +2311,20 @@ async fn plan_tls_target(
             .await
             .map(TlsPlan::SystemTunnel);
     }
-    let policy = state.scope_snapshot();
+    let policy = state.scope_for(conn);
     if let Some(reason) = engagement_over(&policy) {
         return Err(Refusal::Engagement(reason));
     }
-    let tls_passthrough = state.routing_snapshot().is_tls_passthrough(host, port)
-        && (state.passthrough_out_of_scope
+    // A job's connection is never tunneled unpinned: it is decrypted like any in-scope one, so
+    // its address is pinned and checked.
+    let tls_passthrough = conn.is_none()
+        && state.routing_snapshot().is_tls_passthrough(host, port)
+        && (state.passthrough_for(conn)
             || matches!(
                 policy.evaluate_host(&host_port, ActionRisk::Active),
                 PolicyDecision::Allow
             ));
-    if tls_passthrough || (state.passthrough_out_of_scope && !policy.in_scope(&host_port)) {
+    if tls_passthrough || (state.passthrough_for(conn) && !policy.in_scope(&host_port)) {
         return connect_passthrough(state, &policy, host, port, &host_port)
             .await
             .map(TlsPlan::Tunnel);

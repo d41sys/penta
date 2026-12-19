@@ -809,7 +809,9 @@ async fn run_autonomous_task(req: RunRequest) {
         persist_now(&host, &registry, chat_id).await;
         return;
     }
-    let policy = host.scope.lock().await.for_operator();
+    // The agent is held to the fail-closed policy: an empty allowlist reaches nothing, and what
+    // a name resolves to is checked against private ranges and the engagement's forbidden list.
+    let policy = host.scope.lock().await.clone();
     let vault = host.vault.lock().await.clone();
     let pacer = Arc::new(host.pacer.lock().await.clone());
     // The run's own port on the proxy: what the agent sends is logged with the run.

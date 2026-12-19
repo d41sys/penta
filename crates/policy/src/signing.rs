@@ -155,6 +155,10 @@ pub struct EngagementScopeSpec {
     pub deny_hosts: Vec<String>,
     pub allow_loopback_lab: bool,
     pub passive_only_lock: bool,
+    /// The record's other rules (effects, hours, blackout, rate, address floors) as canonical
+    /// JSON, so they are signed with the scope.
+    #[serde(default)]
+    pub rules: String,
 }
 
 /// Cryptographically signed time-windowed engagement scope envelope.
@@ -283,6 +287,7 @@ fn canonical_engagement_scope_bytes(spec: &EngagementScopeSpec, key_id: &str) ->
     push_len_prefixed_str_list(&mut out, &spec.deny_hosts);
     out.push(u8::from(spec.allow_loopback_lab));
     out.push(u8::from(spec.passive_only_lock));
+    push_len_prefixed_bytes(&mut out, spec.rules.as_bytes());
     out
 }
 
@@ -476,6 +481,7 @@ mod tests {
             deny_hosts: vec!["prod-db.target.example".to_string()],
             allow_loopback_lab: true,
             passive_only_lock: true,
+            rules: String::new(),
         };
 
         let signed = sign_engagement_scope(spec.clone(), "auth-key-2026-q4", kp.signing_key())?;

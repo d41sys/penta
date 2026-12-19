@@ -62,6 +62,26 @@ fn open_policy() -> ScopePolicy {
     ScopePolicy::new(vec!["app.test".to_string()], vec![], true)
 }
 
+fn plan_with(
+    ws: &std::path::Path,
+    yaml: &str,
+    policy: &ScopePolicy,
+    rules: &policy::EffectRules,
+    approved: bool,
+) -> Result<Result<plugins::HostPlan, RunnerError>, Box<dyn std::error::Error>> {
+    let m = install(ws, yaml)?;
+    let dirs = RunDirs::prepare(ws, &m, "effect-1")?;
+    Ok(plan_host_action(
+        &m,
+        "poke",
+        &BTreeMap::new(),
+        &dirs,
+        policy,
+        rules,
+        approved,
+    ))
+}
+
 const HOST_SH: &str = r#"
 runtime:
   tier: 3
@@ -123,7 +143,15 @@ async fn a_run_cannot_rewrite_its_own_manifest() -> TestResult {
     let m = install(&ws, HOST_SH)?;
     let before = std::fs::read(ws.join("plugins/fake/plugin.yaml"))?;
     let dirs = RunDirs::prepare(&ws, &m, "poke-1")?;
-    let plan = plan_host_action(&m, "poke", &BTreeMap::new(), &dirs, &open_policy(), false)?;
+    let plan = plan_host_action(
+        &m,
+        "poke",
+        &BTreeMap::new(),
+        &dirs,
+        &open_policy(),
+        &policy::EffectRules::default(),
+        true,
+    )?;
     assert!(plan.os_sandbox);
     assert_eq!(plan.cwd, dirs.run_dir);
     let (_tx, rx) = tokio::sync::watch::channel(false);
@@ -157,7 +185,15 @@ fn the_plan_reports_the_real_sandbox_and_proxy_enforcement() -> TestResult {
     )?;
     let dirs = RunDirs::prepare(&ws, &m, "poke-2")?;
     let real = detect_sandbox_backend(true);
-    let plan = plan_host_action(&m, "poke", &BTreeMap::new(), &dirs, &open_policy(), false);
+    let plan = plan_host_action(
+        &m,
+        "poke",
+        &BTreeMap::new(),
+        &dirs,
+        &open_policy(),
+        &policy::EffectRules::default(),
+        true,
+    );
     if real == SandboxBackend::RestrictedSubprocess {
         // A tool that must use the proxy does not run where nothing holds it to the proxy.
         assert!(
@@ -192,7 +228,15 @@ actions:
 "#;
     let m = install(&ws, metadata)?;
     let dirs = RunDirs::prepare(&ws, &m, "get-1")?;
-    let res = plan_host_action(&m, "get", &BTreeMap::new(), &dirs, &open_policy(), true);
+    let res = plan_host_action(
+        &m,
+        "get",
+        &BTreeMap::new(),
+        &dirs,
+        &open_policy(),
+        &policy::EffectRules::default(),
+        true,
+    );
     assert!(matches!(res, Err(RunnerError::PolicyDenied(_))), "{res:?}");
 
     let sqlmap = metadata
@@ -214,9 +258,25 @@ actions:
         ParamValue::Text("http://app.test/".to_string()),
     );
     let locked = open_policy().with_passive_only_lock(true);
-    let res = plan_host_action(&m, "get", &vals, &dirs, &locked, true);
+    let res = plan_host_action(
+        &m,
+        "get",
+        &vals,
+        &dirs,
+        &locked,
+        &policy::EffectRules::default(),
+        true,
+    );
     assert!(matches!(res, Err(RunnerError::PolicyDenied(_))), "{res:?}");
-    let res = plan_host_action(&m, "get", &vals, &dirs, &open_policy(), false);
+    let res = plan_host_action(
+        &m,
+        "get",
+        &vals,
+        &dirs,
+        &open_policy(),
+        &policy::EffectRules::default(),
+        false,
+    );
     assert!(
         matches!(res, Err(RunnerError::ApprovalRequired(_))),
         "{res:?}"
@@ -344,7 +404,8 @@ actions:
         &BTreeMap::new(),
         &dirs,
         &open_policy(),
-        false,
+        &policy::EffectRules::default(),
+        true,
     )?;
     assert!(plan.program.ends_with(".venv/bin/python"));
 
@@ -360,7 +421,8 @@ actions:
         &BTreeMap::new(),
         &dirs,
         &open_policy(),
-        false,
+        &policy::EffectRules::default(),
+        true,
     );
     assert!(matches!(res, Err(RunnerError::PolicyDenied(_))), "{res:?}");
     let _ = std::fs::remove_dir_all(&ws);
@@ -689,7 +751,15 @@ fn a_host_tool_reads_the_workspace_only_when_the_manifest_asks() -> TestResult {
     let ws = temp_workspace("read-model")?;
     let m = install(&ws, HOST_SH)?;
     let dirs = RunDirs::prepare(&ws, &m, "poke-1")?;
-    let plan = plan_host_action(&m, "poke", &BTreeMap::new(), &dirs, &open_policy(), false)?;
+    let plan = plan_host_action(
+        &m,
+        "poke",
+        &BTreeMap::new(),
+        &dirs,
+        &open_policy(),
+        &policy::EffectRules::default(),
+        true,
+    )?;
     assert!(plan.read_denied.contains(&ws), "{:?}", plan.read_denied);
     assert!(plan.read_allowed.contains(&dirs.plugin_dir));
     if let Some(home) = std::env::var_os("HOME") {
@@ -806,9 +876,25 @@ actions:
     std::os::unix::fs::symlink(elsewhere.join("nmap"), src.join("tool"))?;
     let dirs = RunDirs::prepare(&ws, &m, "version-1")?;
     let locked = open_policy().with_passive_only_lock(true);
-    let res = plan_host_action(&m, "version", &BTreeMap::new(), &dirs, &locked, false);
+    let res = plan_host_action(
+        &m,
+        "version",
+        &BTreeMap::new(),
+        &dirs,
+        &locked,
+        &policy::EffectRules::default(),
+        false,
+    );
     assert!(matches!(res, Err(RunnerError::PolicyDenied(_))), "{res:?}");
-    let plan = plan_host_action(&m, "version", &BTreeMap::new(), &dirs, &open_policy(), true)?;
+    let plan = plan_host_action(
+        &m,
+        "version",
+        &BTreeMap::new(),
+        &dirs,
+        &open_policy(),
+        &policy::EffectRules::default(),
+        true,
+    )?;
     assert_eq!(
         plan.program_target,
         Some(std::fs::canonicalize(elsewhere.join("nmap"))?)
@@ -904,30 +990,41 @@ fn the_fingerprint_covers_the_skill_folder_and_files_behind_outside_links() -> T
     Ok(())
 }
 
-/// The effect gate for a plugin action: undeclared passive actions read, a declared `noisy`
-/// scanner asks, a declared `destructive` one is refused, and the passive-only lock admits
-/// reads only.
+/// The effect gate for a plugin action: a manifest's own claim of `read` counts only for a
+/// known read-only program, a declared `noisy` scanner asks, a declared `destructive` one is
+/// refused, the passive-only lock admits reads only, and the engagement's rules decide what
+/// each class gets.
 #[cfg(unix)]
 #[test]
 fn plugin_actions_are_gated_by_their_effect_class() -> TestResult {
     let ws = temp_workspace("effect")?;
+    let rules = policy::EffectRules::default();
     let plan = |yaml: &str,
                 policy: &ScopePolicy,
                 approved: bool|
      -> Result<_, Box<dyn std::error::Error>> {
-        let m = install(&ws, yaml)?;
-        let dirs = RunDirs::prepare(&ws, &m, "effect-1")?;
-        Ok(plan_host_action(
-            &m,
-            "poke",
-            &BTreeMap::new(),
-            &dirs,
-            policy,
-            approved,
-        ))
+        plan_with(&ws, yaml, policy, &rules, approved)
     };
     let open = open_policy();
-    assert!(plan(HOST_SH, &open, false)?.is_ok(), "passive actions read");
+    // The manifest says passive, but nothing says the program only reads.
+    assert!(matches!(
+        plan(HOST_SH, &open, false)?,
+        Err(RunnerError::ApprovalRequired(_))
+    ));
+    assert!(plan(HOST_SH, &open, true)?.is_ok());
+    let cat = HOST_SH.replace("[\"{{plugin_dir}}/poke\"]", "[\"cat\"]");
+    assert!(
+        plan(&cat, &open, false)?.is_ok(),
+        "a known read-only program reads"
+    );
+    // The engagement's own rules apply to plugins.
+    let block_mutate = policy::EffectRules::default()
+        .with(policy::EffectClass::Mutate, policy::EffectAction::Block);
+    assert!(matches!(
+        plan_with(&ws, HOST_SH, &open, &block_mutate, true)?,
+        Err(RunnerError::PolicyDenied(_))
+    ));
+    assert!(plan_with(&ws, &cat, &open, &block_mutate, false)?.is_ok());
 
     let noisy = HOST_SH.replace("risk: passive", "risk: passive\n    effect: noisy");
     assert!(matches!(
@@ -949,10 +1046,7 @@ fn plugin_actions_are_gated_by_their_effect_class() -> TestResult {
     );
 
     let locked = open_policy().with_passive_only_lock(true);
-    assert!(
-        plan(HOST_SH, &locked, false)?.is_ok(),
-        "reads pass the lock"
-    );
+    assert!(plan(&cat, &locked, false)?.is_ok(), "reads pass the lock");
     assert!(matches!(
         plan(&noisy, &locked, true)?,
         Err(RunnerError::PolicyDenied(_))

@@ -205,27 +205,139 @@ const SECRET_HEADER_WORDS: &[&str] = &[
     "credential",
 ];
 
-fn classify_http(method: &str, url: &str) -> (EffectClass, String) {
-    let method = method.trim().to_ascii_uppercase();
-    let base = match method.as_str() {
+/// Header names that make a server treat the request as another method.
+const METHOD_OVERRIDE_HEADERS: &[&str] = &[
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+];
+
+fn method_class(method: &str) -> EffectClass {
+    match method.trim().to_ascii_uppercase().as_str() {
         "GET" | "HEAD" | "OPTIONS" => EffectClass::Read,
         "DELETE" => EffectClass::Destructive,
         _ => EffectClass::Mutate,
-    };
-    let path = url::Url::parse(url).map_or_else(
-        |_| url.split(['?', '#']).next().unwrap_or(url).to_string(),
+    }
+}
+
+/// `%`-decoded twice, so a double-encoded `%2564elete` is read as `delete`.
+fn percent_decoded(text: &str) -> String {
+    fn once(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = |b: u8| char::from(b).to_digit(16);
+            if bytes[i] == b'%'
+                && let (Some(&h), Some(&l)) = (bytes.get(i + 1), bytes.get(i + 2))
+                && let (Some(h), Some(l)) = (hex(h), hex(l))
+                && let Ok(byte) = u8::try_from(h * 16 + l)
+            {
+                out.push(byte);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    once(&once(text))
+}
+
+/// The risky word `path` names: a short word (`pay`, `drop`) as a whole word, a longer one
+/// anywhere (`deleteUser`, `account_delete`, `removeall`). Words split at punctuation and at
+/// camel-case humps.
+fn risky_word(path: &str) -> Option<&'static str> {
+    let decoded = percent_decoded(path);
+    let mut spaced = String::with_capacity(decoded.len() + 8);
+    let mut prev_lower = false;
+    for c in decoded.chars() {
+        if c.is_ascii_uppercase() && prev_lower {
+            spaced.push(' ');
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        spaced.push(c.to_ascii_lowercase());
+    }
+    let squashed: String = spaced.chars().filter(char::is_ascii_alphanumeric).collect();
+    RISKY_PATH_WORDS.iter().copied().find(|word| {
+        if word.len() >= 6 {
+            squashed.contains(word)
+        } else {
+            spaced
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == *word)
+        }
+    })
+}
+
+/// The method a request asks for through a header, the `_method` query parameter or a form or
+/// JSON body field, when it names one.
+fn overridden_methods(
+    parsed: Option<&url::Url>,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, value) in headers {
+        if METHOD_OVERRIDE_HEADERS.contains(&name.trim().to_ascii_lowercase().as_str()) {
+            out.push(value.clone());
+        }
+    }
+    if let Some(u) = parsed {
+        out.extend(
+            u.query_pairs()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("_method"))
+                .map(|(_, v)| v.into_owned()),
+        );
+    }
+    if let Some(bytes) = body {
+        out.extend(
+            url::form_urlencoded::parse(bytes)
+                .filter(|(k, _)| k.eq_ignore_ascii_case("_method"))
+                .map(|(_, v)| v.into_owned()),
+        );
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(bytes) {
+            out.extend(
+                map.iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("_method"))
+                    .filter_map(|(_, v)| v.as_str().map(str::to_string)),
+            );
+        }
+    }
+    out
+}
+
+fn classify_http(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> (EffectClass, String) {
+    let method = method.trim().to_ascii_uppercase();
+    let parsed = url::Url::parse(url).ok();
+    let mut base = method_class(&method);
+    let mut label = format!("{method} request");
+    for over in overridden_methods(parsed.as_ref(), headers, body) {
+        let class = method_class(&over);
+        if class > base {
+            base = class;
+            label = format!(
+                "{method} request that asks to be handled as {}",
+                over.trim().to_ascii_uppercase()
+            );
+        }
+    }
+    let path = parsed.as_ref().map_or_else(
+        || url.split(['?', '#']).next().unwrap_or(url).to_string(),
         |u| u.path().to_string(),
     );
-    let lower = path.to_ascii_lowercase();
-    let risky = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .find(|word| RISKY_PATH_WORDS.contains(word));
-    match risky {
+    match risky_word(&path) {
         Some(word) => (
             base.raised(),
             format!("{method} on an endpoint that names '{word}'"),
         ),
-        None => (base, format!("{method} request")),
+        None => (base, label),
     }
 }
 
@@ -233,7 +345,12 @@ fn classify_http(method: &str, url: &str) -> (EffectClass, String) {
 #[must_use]
 pub fn classify(action: &ToolAction<'_>) -> (EffectClass, String) {
     match action {
-        ToolAction::Http { method, url, .. } => classify_http(method, url),
+        ToolAction::Http {
+            method,
+            url,
+            headers,
+            body,
+        } => classify_http(method, url, headers, *body),
         ToolAction::Plugin {
             manifest_effect,
             action,
@@ -416,6 +533,53 @@ mod tests {
             headers: &[],
             body,
         }
+    }
+
+    #[test]
+    fn a_method_override_or_an_obfuscated_path_raises_the_class() {
+        let class = |method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>| {
+            classify(&ToolAction::Http {
+                method,
+                url,
+                headers,
+                body,
+            })
+            .0
+        };
+        let over = [("X-HTTP-Method-Override".to_string(), "DELETE".to_string())];
+        assert_eq!(
+            class("GET", "https://a.example/x", &[], None),
+            EffectClass::Read
+        );
+        assert_eq!(
+            class("GET", "https://a.example/x", &over, None),
+            EffectClass::Destructive
+        );
+        assert_eq!(
+            class("GET", "https://a.example/x?_method=DELETE", &[], None),
+            EffectClass::Destructive
+        );
+        assert_eq!(
+            class(
+                "POST",
+                "https://a.example/x",
+                &[],
+                Some(b"_method=DELETE&a=1")
+            ),
+            EffectClass::Destructive
+        );
+        assert!(class("GET", "https://a.example/%64elete/1", &[], None) > EffectClass::Read);
+        assert!(class("GET", "https://a.example/%2564elete/1", &[], None) > EffectClass::Read);
+        assert!(class("GET", "https://a.example/api/deleteUser", &[], None) > EffectClass::Read);
+        assert!(class("GET", "https://a.example/account_delete", &[], None) > EffectClass::Read);
+        assert_eq!(
+            class("GET", "https://a.example/payload", &[], None),
+            EffectClass::Read
+        );
+        assert_eq!(
+            class("GET", "https://a.example/dropdown", &[], None),
+            EffectClass::Read
+        );
     }
 
     #[test]

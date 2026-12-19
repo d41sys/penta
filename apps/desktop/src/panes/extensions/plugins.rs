@@ -1215,10 +1215,15 @@ async fn plan_in(
     } else {
         None
     };
+    // What the engagement says about each kind of action applies to plugins as it does to the agent.
+    let effects = crate::host::workspace_engagement(ws)
+        .map(|e| e.rules.effects.clone())
+        .unwrap_or_default();
     let gated = |approved: bool| -> Result<(Start, String, String), RunnerError> {
         match manifest.runtime.tier {
             3 => {
-                let plan = plan_host_action(manifest, action, values, dirs, scope, approved)?;
+                let plan =
+                    plan_host_action(manifest, action, values, dirs, scope, &effects, approved)?;
                 let command = plan.command_line();
                 let sandbox = if plan.os_sandbox {
                     sandbox_words(plan.sandbox, "its working folder", manifest)
@@ -1480,7 +1485,11 @@ fn start_job(app: &mut App, p: Pending) {
                     // A tool that must use the proxy gets its own route to it, so what it sends
                     // is logged with the job (and, on Linux, it has no other way out).
                     let route = match proxy {
-                        Some(_) => job_host.job_egress(&format!("plugin-job-{id}")).await,
+                        Some(_) => {
+                            job_host
+                                .job_egress(&format!("plugin-job-{id}"), false)
+                                .await
+                        }
                         None => None,
                     };
                     let proxy = route.as_ref().map(|r| r.proxy_url.clone()).or(proxy);
@@ -1535,7 +1544,11 @@ fn start_job(app: &mut App, p: Pending) {
                 }
                 Start::Binary { exe, args, proxy } => {
                     let route = match proxy {
-                        Some(_) => job_host.job_egress(&format!("plugin-job-{id}")).await,
+                        Some(_) => {
+                            job_host
+                                .job_egress(&format!("plugin-job-{id}"), false)
+                                .await
+                        }
                         None => None,
                     };
                     let proxy = route.as_ref().map(|r| r.proxy_url.clone()).or(proxy);
@@ -3076,7 +3089,16 @@ printf '# Report\n' > out/report.md
             ParamValue::Text("app.test".to_string()),
         );
         values.insert("verbose".to_string(), ParamValue::Bool(true));
-        let plan = plan_host_action(&manifest, "scan", &values, &dirs, &scope, false).unwrap();
+        let plan = plan_host_action(
+            &manifest,
+            "scan",
+            &values,
+            &dirs,
+            &scope,
+            &policy::EffectRules::default(),
+            true,
+        )
+        .unwrap();
         let mut secrets = BTreeMap::new();
         secrets.insert("FAKE_TOKEN".to_string(), "abc".to_string());
         let env = resolve_plugin_env(&manifest, &secrets).unwrap();

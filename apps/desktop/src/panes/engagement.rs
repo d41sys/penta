@@ -222,7 +222,7 @@ impl Host {
             let next = record.to_scope_policy().with_rules(guard.rules().to_vec());
             *guard = next;
             if let Some(running) = proxy.lock().await.as_ref() {
-                running.update_scope(crate::host::proxy_scope(&store, &guard));
+                crate::host::push_scope(running, &store, &guard);
             }
             drop(guard);
             bus.publish(

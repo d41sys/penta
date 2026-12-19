@@ -13,6 +13,7 @@ pub mod identity;
 pub mod intel;
 pub mod nonce;
 pub mod pace;
+pub mod public_suffix;
 pub mod risk;
 pub mod sandbox;
 pub mod scope;
@@ -109,6 +110,24 @@ mod tests {
             policy.evaluate_host("api.lab.local", ActionRisk::Intrusive),
             PolicyDecision::RequireApproval { .. }
         ));
+    }
+
+    #[test]
+    fn a_forbidden_address_holds_against_a_name_that_resolves_to_it() {
+        let forbidden = vec!["93.184.216.34".to_string(), "198.51.100.0/24".to_string()];
+        for policy in [
+            ScopePolicy::new(vec!["*.example.com".to_string()], forbidden.clone(), false),
+            ScopePolicy::new(vec![], forbidden.clone(), false).for_operator(),
+        ] {
+            assert!(!policy.is_dial_ip_allowed(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+            assert!(
+                !policy.is_dial_ip_allowed(IpAddr::V6(
+                    Ipv4Addr::new(93, 184, 216, 34).to_ipv6_mapped()
+                ))
+            );
+            assert!(!policy.is_dial_ip_allowed(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))));
+            assert!(policy.is_dial_ip_allowed(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35))));
+        }
     }
 
     #[test]

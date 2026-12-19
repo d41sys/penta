@@ -669,7 +669,15 @@ fn proxy_ca_cert_path(workspace_dir: &Path) -> Option<PathBuf> {
 /// a session id, that the client holds until it is dropped. The agent runs in the OS sandbox
 /// with that route as its only way out, unless the operator turned the sandbox off for it; where
 /// the machine cannot sandbox, the launch is refused with the reason rather than run loose.
-async fn agent_launch(host: &Host, agent: &AcpAgentConfig) -> Result<AcpLaunch, String> {
+async fn agent_launch(
+    host: &Host,
+    agent: &AcpAgentConfig,
+    acting: bool,
+) -> Result<AcpLaunch, String> {
+    // A session that acts on targets needs an engagement in force, as the built-in agent does.
+    if acting && let Some(why) = super::autonomous::engagement_refusal(host) {
+        return Err(why);
+    }
     let session = format!("acp-{}-{}", agent.id, now_ms());
     let sandboxed = agent.sandbox;
     if sandboxed && !policy::proxy_only_enforced(policy::detect_sandbox_backend(true)) {
@@ -680,7 +688,7 @@ async fn agent_launch(host: &Host, agent: &AcpAgentConfig) -> Result<AcpLaunch, 
         ));
     }
     let route = if sandboxed {
-        host.job_egress(&session).await
+        host.job_egress(&session, true).await
     } else {
         host.job_port(&session).await.map(|socket| {
             let proxy_url = socket
@@ -770,7 +778,27 @@ async fn forward_events(
     generation: u64,
 ) {
     let mut next_key = 0_u64;
+    let mut stopped = false;
+    let mut checked = std::time::Instant::now();
     while let Some(event) = events.recv().await {
+        // The engagement may end while the session runs: it is stopped, not left to finish.
+        if !stopped && checked.elapsed() >= std::time::Duration::from_secs(1) {
+            checked = std::time::Instant::now();
+            if let Some(why) = super::autonomous::engagement_refusal(&host) {
+                stopped = true;
+                emit_acp(
+                    &ui,
+                    AcpUiEvent::Closed {
+                        generation,
+                        reason: why,
+                    },
+                );
+                client.shutdown().await;
+            }
+        }
+        if stopped && !matches!(event, AcpEvent::Closed { .. }) {
+            continue;
+        }
         match event {
             AcpEvent::Update { update, .. } => emit_acp(
                 &ui,
@@ -921,7 +949,7 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                 .acp_agent(&agent_id)
                 .cloned()
                 .ok_or_else(|| format!("No ACP agent '{agent_id}' is linked. Add it in Settings > Agents."))?;
-            let launch = agent_launch(&host, &agent).await?;
+            let launch = agent_launch(&host, &agent, true).await?;
             let proxy_url = launch.proxy_url.clone();
 
             let generation = runtime.retire_all().await;
@@ -1085,7 +1113,7 @@ pub fn probe_agent(app: &mut App, agent_id: String) {
                 .cloned()
                 .ok_or_else(|| format!("No ACP agent '{agent_id}' is linked."))?;
             let (tx, _rx) = mpsc::unbounded_channel();
-            let launch = agent_launch(&host, &agent).await?;
+            let launch = agent_launch(&host, &agent, false).await?;
             let launch_proxy = launch.proxy_url.clone();
             let client = AcpClient::spawn(launch, tx).map_err(|e| e.to_string())?;
             let probed = async {
