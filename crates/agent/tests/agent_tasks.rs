@@ -168,9 +168,9 @@ async fn approved_calls_run_rejections_redirect_and_goal_mode_runs_to_finish() -
     let sink = Arc::clone(&events);
     let options = AutonomousRunOptions {
         goal: Some("Map the endpoints".into()),
-        approver: Some(Arc::new(|call: ToolCall| {
+        approver: Some(Arc::new(|approval: agent::ToolApproval| {
             Box::pin(async move {
-                if call.arguments["url"]
+                if approval.call.arguments["url"]
                     .as_str()
                     .is_some_and(|u| u.ends_with("/b"))
                 {

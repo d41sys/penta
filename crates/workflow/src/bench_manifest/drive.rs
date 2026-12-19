@@ -22,8 +22,8 @@ use super::{
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext,
     AutonomousRunOptions, ContextDocument, CredentialVault, FINISH_GOAL_TOOL, HttpLlmBackend,
-    LlmBackend, LlmError, LlmTurnResponse, RunMode, StopReason, TokenUsage, ToolApprover, ToolCall,
-    ToolDecision, ToolSchema, run_autonomous_loop_with_options, tool_reaches_target,
+    LlmBackend, LlmError, LlmTurnResponse, RunMode, StopReason, TokenUsage, ToolApproval,
+    ToolApprover, ToolDecision, ToolSchema, run_autonomous_loop_with_options, tool_reaches_target,
 };
 use domain::code_review::ConfinedRepo;
 use domain::{EventBus, WorkspaceStore};
@@ -595,8 +595,9 @@ fn case_scope(target: Option<&TargetUrl>) -> ScopePolicy {
 }
 
 fn approver(scope: ScopePolicy) -> ToolApprover {
-    Arc::new(move |call: ToolCall| {
+    Arc::new(move |approval: ToolApproval| {
         let scope = scope.clone();
+        let call = approval.call;
         Box::pin(async move {
             if !tool_reaches_target(&call.name) {
                 return ToolDecision::Allow;
@@ -795,7 +796,7 @@ async fn run_attempt(
                 AgentRunEvent::ToolResult { result, .. } => {
                     t.line("Tool result", &result, MAX_RESULT_BYTES);
                 }
-                AgentRunEvent::Compacted(_) => {}
+                AgentRunEvent::Tainted { .. } | AgentRunEvent::Compacted(_) => {}
             }
         })),
         engagement: Some(Arc::new(bench_engagement())),

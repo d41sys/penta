@@ -10,6 +10,7 @@ pub mod engagement;
 pub mod fs_root;
 pub mod host_policy;
 pub mod identity;
+pub mod injection;
 pub mod intel;
 pub mod nonce;
 pub mod pace;
@@ -46,6 +47,7 @@ pub use host_policy::{
     validate_username,
 };
 pub use identity::{AssessmentIdentity, validate_upstream_proxy_url};
+pub use injection::{HitLevel, InjectionHit, InjectionRule, scan_untrusted};
 pub use intel::{
     INTEL_FEEDS, INTEL_TIMEOUT, IntelEgress, IntelEgressError, IntelFeed, IntelFeedKind,
     IntelRequest, MAX_INTEL_REDIRECTS,

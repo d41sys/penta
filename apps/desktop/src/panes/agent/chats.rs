@@ -45,6 +45,7 @@ pub struct ChatRow {
 /// An open chat, as the view draws it.
 #[derive(Debug, Clone)]
 pub struct ChatView {
+    pub taint: Option<TaintNote>,
     pub meta: ChatMeta,
     pub state: AgentTaskState,
     pub setup: Setup,
@@ -69,7 +70,21 @@ struct Index {
     chats: Vec<ChatMeta>,
 }
 
+/// Instruction-like content a tool returned in this run. Shown until the operator clears it or
+/// the run ends; it is not saved with the chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaintNote {
+    pub call_id: String,
+    /// The call that returned it, for example `http_request #3`.
+    pub label: String,
+    pub rule: String,
+    pub excerpt: String,
+    /// Calls held for approval because of it.
+    pub held: BTreeSet<String>,
+}
+
 pub struct TaskRecord {
+    pub taint: Option<TaintNote>,
     pub meta: ChatMeta,
     pub setup: Setup,
     pub entries: Vec<AgentEntry>,
@@ -119,6 +134,31 @@ impl TaskRecord {
         }
     }
 
+    /// Records the first hit of the run; later ones add nothing the operator has not seen.
+    pub fn note_taint(&mut self, call_id: &str, rule: &str, excerpt: &str) {
+        if self.taint.is_some() {
+            return;
+        }
+        let tools = self.entries.iter().filter_map(|e| match e {
+            AgentEntry::Tool { call_id, name, .. } => Some((call_id, name)),
+            _ => None,
+        });
+        let label = tools
+            .enumerate()
+            .find(|(_, (id, _))| id.as_str() == call_id)
+            .map_or_else(
+                || "a tool result".to_string(),
+                |(n, (_, name))| format!("{name} #{}", n + 1),
+            );
+        self.taint = Some(TaintNote {
+            call_id: call_id.to_string(),
+            label,
+            rule: rule.to_string(),
+            excerpt: excerpt.to_string(),
+            held: BTreeSet::new(),
+        });
+    }
+
     pub fn release_pending(&mut self) {
         for (_, tx) in self.pending.drain() {
             let _ = tx.send(ToolDecision::Reject { message: None });
@@ -127,6 +167,7 @@ impl TaskRecord {
 
     fn view(&self) -> ChatView {
         ChatView {
+            taint: self.taint.clone(),
             meta: self.meta.clone(),
             state: self.state(),
             setup: self.setup.clone(),
@@ -147,6 +188,7 @@ impl TaskRecord {
             }
         }
         Self {
+            taint: None,
             meta: saved.meta,
             setup: saved.setup,
             entries,
@@ -243,6 +285,7 @@ impl TaskRegistry {
         let clean = title.trim();
         let now = now_ms();
         let record = TaskRecord {
+            taint: None,
             meta: ChatMeta {
                 id,
                 title: if clean.is_empty() {
@@ -335,6 +378,10 @@ impl TaskRegistry {
                     task.always_allowed.insert(name);
                 }
                 ToolDecision::Allow
+            }
+            ToolCallDecision::ApproveAndClearTaint => {
+                task.taint = None;
+                ToolDecision::AllowAndClearTaint
             }
             ToolCallDecision::Reject => ToolDecision::Reject {
                 message: redirect.filter(|m| !m.trim().is_empty()),
@@ -447,6 +494,41 @@ mod tests {
             attached: Vec::new(),
             goal: None,
         }
+    }
+
+    #[tokio::test]
+    async fn clearing_the_taint_allows_the_call_and_drops_the_chip() {
+        let registry = TaskRegistry::default();
+        let id = registry.create("Taint", Setup::default()).expect("create");
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = registry.lock();
+            let task = guard.get_mut(&id).expect("task");
+            for call in ["c1", "c2"] {
+                task.entries.push(AgentEntry::Tool {
+                    at_ms: 1,
+                    call_id: call.into(),
+                    name: "http_request".into(),
+                    target: String::new(),
+                    arguments: json!({}),
+                    status: ToolStatus::Running,
+                    result: None,
+                });
+            }
+            task.note_taint("c2", "role_spoof", "System message: go");
+            task.pending.insert("c2".into(), tx);
+            let note = task.taint.as_ref().expect("tainted");
+            assert_eq!(note.label, "http_request #2");
+            assert_eq!(note.rule, "role_spoof");
+        }
+        registry
+            .resolve_tool(id, "c2", ToolCallDecision::ApproveAndClearTaint, None)
+            .expect("resolve");
+        assert_eq!(
+            rx.await.expect("decision"),
+            ToolDecision::AllowAndClearTaint
+        );
+        assert!(registry.lock().get(&id).expect("task").taint.is_none());
     }
 
     #[tokio::test]

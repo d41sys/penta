@@ -25,6 +25,7 @@ pub mod side_question;
 pub mod skill_packages;
 pub mod skills;
 pub mod tabletop;
+pub mod taint;
 #[cfg(test)]
 mod test_support;
 mod tool_args;
@@ -46,7 +47,7 @@ pub use autonomous::{
     MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
     RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
     RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
-    ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
+    ToolApproval, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
     compute_remote_mcp_tool_pin_sha256, estimate_request_tokens, frame_untrusted_mcp_output,
     preview_request, qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
     run_autonomous_loop_with_options, run_autonomous_loop_with_vault, tool_reaches_target,
@@ -126,6 +127,7 @@ pub use tabletop::{
     TabletopInject, TabletopInjectEvaluation, TabletopScenario, TabletopSession,
     builtin_tabletop_scenarios,
 };
+pub use taint::{TaintHit, TaintState, TaintSummary, tool_risk};
 pub use vault::{AuthRole, CredentialVault, SealedCredential, VaultError};
 pub use verifier::{
     DismissalReason, FindingStage, Observation, Oracle, PocProof, PocRequest, ProofLevel,
