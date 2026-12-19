@@ -801,11 +801,14 @@ fn an_external_agent_is_started_in_the_workspace_with_the_mcp_server_and_its_rep
     fixture_corpus(dir.path());
     let note = tempfile::tempdir().unwrap();
     let note_file = note.path().join("session-new.json");
-    let mcp = penta_mcp_server(Path::new("/opt/penta/penta"), Path::new("/tmp/ws"));
-    assert_eq!(
-        mcp["args"],
-        serde_json::json!(["mcp", "serve", "--workspace", "/tmp/ws"])
-    );
+    let mcp = agent::AcpMcpServer {
+        name: "penta".into(),
+        command: "/opt/penta/penta".into(),
+        args: ["mcp", "serve", "--workspace", "/tmp/ws"]
+            .map(String::from)
+            .to_vec(),
+        env: Default::default(),
+    };
     let agent = AcpWhiteboxAgent {
         command: policy::ShellLaunch {
             program: "/bin/sh".into(),

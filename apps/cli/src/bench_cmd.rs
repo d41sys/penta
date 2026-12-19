@@ -14,8 +14,8 @@ use policy::{NoiseProfile, ScopePolicy};
 use workflow::{
     AcpWhiteboxAgent, BenchRun, ImportFormat, Job, PolicyComposeRunner, RunBudget, RunConfig,
     TargetLifecycle, WhiteboxApp, WhiteboxOptions, compare_runs, import_benchmark, load_runs,
-    parse_leaderboard, penta_mcp_server, render_table, resolve_targets, run_job, run_whitebox,
-    save_runs, score_saved,
+    parse_leaderboard, render_table, resolve_targets, run_job, run_whitebox, save_runs,
+    score_saved,
 };
 
 fn now_ms() -> i64 {
@@ -119,7 +119,7 @@ pub async fn pentestbench(args: PentestbenchArgs) -> Result<(), String> {
         let mcp_servers = match &args.mcp_workspace {
             Some(ws) => {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                vec![penta_mcp_server(&exe, ws)]
+                vec![agent::penta_mcp_server(&exe, ws, None, None)?]
             }
             None => Vec::new(),
         };
@@ -279,6 +279,7 @@ pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
             provider: kind,
             base_url: args.model_url.clone(),
             model: args.model.clone(),
+            limits_override: None,
         },
         key,
     )

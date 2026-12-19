@@ -33,7 +33,7 @@ pub use bench_manifest::TargetLifecycle;
 pub use bench_manifest::lifecycle::{LoopbackProbe, UpOptions};
 pub use bench_manifest::whitebox::{
     AcpWhiteboxAgent, AgentRun, Leaderboard, WhiteboxAgent, WhiteboxApp, WhiteboxOptions,
-    WhiteboxRun, parse_leaderboard, penta_mcp_server, render_table, run_whitebox, score_saved,
+    WhiteboxRun, parse_leaderboard, render_table, run_whitebox, score_saved,
 };
 pub use bench_manifest::{
     Attempt, AttemptStop, BenchCase, BenchManifest, BenchRun, CaseDelta, CaseLimits, CaseResult,

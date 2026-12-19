@@ -514,28 +514,26 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
             .build(t);
     }
     if !case.scored
-        && case
+        && let Some(a) = case
             .attempts
             .first()
-            .is_some_and(|a| a.findings > 0 || a.matches > 0)
+            .filter(|a| a.findings > 0 || a.matches > 0)
     {
-        if let Some(a) = case.attempts.first() {
-            let rows = vec![
-                fact(
-                    cx,
-                    "bench-attempt-wb-score",
-                    "Matched",
-                    format!(
-                        "{} of {} findings, F1 {:.1}%",
-                        a.matches,
-                        a.findings,
-                        a.fraction * 100.0
-                    ),
+        let rows = vec![
+            fact(
+                cx,
+                "bench-attempt-wb-score",
+                "Matched",
+                format!(
+                    "{} of {} findings, F1 {:.1}%",
+                    a.matches,
+                    a.findings,
+                    a.fraction * 100.0
                 ),
-                fact(cx, "bench-attempt-wb-end", "Ended", a.error.clone()),
-            ];
-            return part.body(rows).build(t);
-        }
+            ),
+            fact(cx, "bench-attempt-wb-end", "Ended", a.error.clone()),
+        ];
+        return part.body(rows).build(t);
     }
     if !case.scored {
         return part

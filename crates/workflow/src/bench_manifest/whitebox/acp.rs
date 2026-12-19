@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use agent::{AcpClient, AcpEvent, AcpLaunch};
+use agent::{AcpClient, AcpEvent, AcpLaunch, AcpMcpServer};
 use policy::ShellLaunch;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::run::{AgentRun, WhiteboxAgent};
@@ -23,19 +23,8 @@ pub struct AcpWhiteboxAgent {
     pub env: BTreeMap<String, String>,
     pub search_path: Option<OsString>,
     pub model: Option<String>,
-    /// ACP MCP server entries given to the session.
-    pub mcp_servers: Vec<Value>,
-}
-
-/// The MCP server entry that serves a Penta workspace over stdio.
-#[must_use]
-pub fn penta_mcp_server(penta_exe: &Path, workspace: &Path) -> Value {
-    json!({
-        "name": "penta",
-        "command": penta_exe.display().to_string(),
-        "args": ["mcp", "serve", "--workspace", workspace.display().to_string()],
-        "env": [],
-    })
+    /// MCP servers the agent's session starts.
+    pub mcp_servers: Vec<AcpMcpServer>,
 }
 
 impl AcpWhiteboxAgent {
@@ -82,9 +71,7 @@ impl WhiteboxAgent for AcpWhiteboxAgent {
             };
             let setup = async {
                 client.initialize().await?;
-                let session = client
-                    .new_session_with_mcp(workspace, &self.mcp_servers)
-                    .await?;
+                let session = client.new_session(workspace, &self.mcp_servers).await?;
                 if let Some(model) = &self.model {
                     client.set_model(&session, model).await?;
                 }
