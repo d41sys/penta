@@ -75,6 +75,14 @@ pub(crate) struct AcpAgentConfig {
     /// Model to switch new sessions to; empty keeps the agent's own default.
     #[serde(default)]
     pub model: String,
+    /// Run the agent in the OS sandbox with the proxy as its only way out. On unless the
+    /// operator turns it off for an agent that cannot run there.
+    #[serde(default = "sandbox_on")]
+    pub sandbox: bool,
+}
+
+const fn sandbox_on() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -324,6 +332,7 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
                 command: d.command.clone()?,
                 env_names: Vec::new(),
                 model: String::new(),
+                sandbox: true,
             })
         })
         .collect();
@@ -628,6 +637,7 @@ mod tests {
                 command: "omp --mode acp".into(),
                 env_names: vec!["OPENAI_API_KEY".into()],
                 model: String::new(),
+                sandbox: true,
             }],
             default_acp_agent: "omp".into(),
             offline_intel: false,

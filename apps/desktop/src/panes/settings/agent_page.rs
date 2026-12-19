@@ -326,6 +326,7 @@ fn add_acp_agent(app: &mut App, id_hint: String, name: String, command: String, 
         command: command.trim().to_string(),
         env_names: Vec::new(),
         model: model.trim().to_string(),
+        sandbox: true,
     });
     if settings.default_acp_agent.is_empty() {
         settings.default_acp_agent = id;
@@ -356,6 +357,27 @@ fn delete_acp_agent(app: &mut App, id: String) {
             .unwrap_or_default();
     }
     persist_agent_settings(app, settings, BTreeMap::new(), "ACP agent removed.");
+}
+
+fn set_acp_sandbox(app: &mut App, id: String, on: bool) {
+    let Some(mut settings) = app
+        .scope
+        .agent_page
+        .view
+        .as_ref()
+        .map(|v| v.settings.clone())
+    else {
+        return;
+    };
+    if let Some(agent) = settings.acp_agents.iter_mut().find(|a| a.id == id) {
+        agent.sandbox = on;
+    }
+    let words = if on {
+        "ACP agent will run in the sandbox."
+    } else {
+        "ACP agent will run without the sandbox."
+    };
+    persist_agent_settings(app, settings, BTreeMap::new(), words);
 }
 
 // ---- View ---------------------------------------------------------------------------------
@@ -784,6 +806,7 @@ fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
     } else {
         for (i, ag) in agents.iter().enumerate() {
             let del_id = ag.id.clone();
+            let sandbox_id = ag.id.clone();
             let detail = if ag.model.is_empty() {
                 ag.command.clone()
             } else {
@@ -802,6 +825,14 @@ fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
                             .gap(space::XXS)
                             .child(text::body_strong(t, &ag.name).tooltip(&ag.name))
                             .child(text::data_muted(t, detail.clone()).tooltip(detail)),
+                    )
+                    .child(
+                        ui::switch(format!("settings-acp-sandbox-{i}"), "Sandbox")
+                            .on(ag.sandbox)
+                            .on_change(move |app: &mut App, _, on| {
+                                set_acp_sandbox(app, sandbox_id.clone(), on);
+                            })
+                            .build(cx),
                     )
                     .child(
                         ui::icon_button(

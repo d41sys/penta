@@ -665,24 +665,67 @@ fn proxy_ca_cert_path(workspace_dir: &Path) -> Option<PathBuf> {
         .or_else(|| ws_ca.is_file().then_some(ws_ca))
 }
 
+/// The launch of one ACP session. The session gets a route to the proxy of its own, tagged with
+/// a session id, that the client holds until it is dropped. The agent runs in the OS sandbox
+/// with that route as its only way out, unless the operator turned the sandbox off for it; where
+/// the machine cannot sandbox, the launch is refused with the reason rather than run loose.
 async fn agent_launch(host: &Host, agent: &AcpAgentConfig) -> Result<AcpLaunch, String> {
-    let proxy_url = host
-        .proxy
-        .lock()
-        .await
-        .as_ref()
-        .map(|p| format!("http://{}", client_proxy_addr(p.addr)));
+    let session = format!("acp-{}-{}", agent.id, now_ms());
+    let sandboxed = agent.sandbox;
+    if sandboxed && !policy::proxy_only_enforced(policy::detect_sandbox_backend(true)) {
+        return Err(format!(
+            "{} cannot run in the sandbox: {}. Turn the sandbox off for this agent in Settings > Agents to run it unconfined.",
+            agent.name,
+            policy::proxy_only_unavailable_reason()
+        ));
+    }
+    let route = if sandboxed {
+        host.job_egress(&session).await
+    } else {
+        host.job_port(&session).await.map(|socket| {
+            let proxy_url = socket
+                .addr()
+                .map_or_else(String::new, |a| format!("http://{a}"));
+            proxy::JobEgress {
+                socket,
+                confinement: None,
+                proxy_url,
+            }
+        })
+    };
+    if sandboxed && route.is_none() {
+        return Err(format!(
+            "{} runs in the sandbox, whose only way out is Penta's proxy, and the proxy is not running. Start the proxy, or turn the sandbox off for this agent in Settings > Agents.",
+            agent.name
+        ));
+    }
+    let proxy_url = match &route {
+        Some(r) => Some(r.proxy_url.clone()),
+        None => host
+            .proxy
+            .lock()
+            .await
+            .as_ref()
+            .map(|p| format!("http://{}", client_proxy_addr(p.addr))),
+    };
     let ca_cert_path = proxy_url
         .as_ref()
         .and_then(|_| proxy_ca_cert_path(&host.workspace_dir));
+    let cwd = host.folder.clone();
+    let sandbox = sandboxed.then(|| {
+        let mut profile = policy::SandboxProfile::for_workspace(cwd.clone(), proxy_url.clone());
+        profile.proxy_only = true;
+        profile
+    });
     Ok(AcpLaunch {
         command: resolve_agent_command(&agent.command)?,
         env: agent_env(host, agent)?,
-        cwd: host.folder.clone(),
+        cwd,
         search_path: pty::login_path().map(std::ffi::OsStr::to_os_string),
         proxy_url,
         ca_cert_path,
-        sandbox: None,
+        sandbox,
+        egress: route,
     })
 }
 
@@ -829,6 +872,7 @@ pub fn add_detected_agent(app: &mut App, preset: &'static str) {
                         command,
                         env_names: Vec::new(),
                         model: String::new(),
+                        sandbox: true,
                     });
                 }
                 if current.default_acp_agent.is_empty() {

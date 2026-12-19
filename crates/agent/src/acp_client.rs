@@ -61,7 +61,7 @@ pub enum AcpError {
 }
 
 /// How to start an agent: the policy-resolved program, its extra environment and folder.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AcpLaunch {
     /// Resolved by `policy::resolve_shell_launch`: an existing executable, no shell.
     pub command: ShellLaunch,
@@ -87,6 +87,10 @@ pub struct AcpLaunch {
     /// because an agent that writes outside its folder (a home-folder cache) cannot run in
     /// the sandbox.
     pub sandbox: Option<policy::SandboxProfile>,
+    /// The session's own route to the proxy. The client keeps it for as long as it lives, and
+    /// dropping the client releases it. With a `sandbox`, the route's confinement (the socket
+    /// and relay a Linux sandbox binds in) is added to the profile.
+    pub egress: Option<proxy::JobEgress>,
 }
 
 /// What the agent tells the client while it runs.
@@ -409,6 +413,8 @@ pub struct AcpClient {
     pending: Pending,
     next_id: AtomicU64,
     child: tokio::sync::Mutex<tokio::process::Child>,
+    /// Held so the session's route to the proxy lives and dies with the client.
+    _egress: Option<proxy::JobEgress>,
 }
 
 impl std::fmt::Debug for AcpClient {
@@ -470,6 +476,9 @@ impl AcpClient {
                 profile.working_dir = launch.cwd.clone();
                 profile.proxy_url = launch.proxy_url.clone();
                 profile.env_allowlist = env;
+                if let Some(route) = &launch.egress {
+                    profile.egress = route.confinement.clone();
+                }
                 policy::wrap_command(
                     &launch.command.program.to_string_lossy(),
                     &launch.command.args,
@@ -516,6 +525,7 @@ impl AcpClient {
             pending,
             next_id: AtomicU64::new(1),
             child: tokio::sync::Mutex::new(child),
+            _egress: launch.egress,
         })
     }
 
@@ -903,6 +913,7 @@ done
             proxy_url: None,
             ca_cert_path: None,
             sandbox: None,
+            egress: None,
         }
     }
 

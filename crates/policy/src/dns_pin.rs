@@ -272,6 +272,7 @@ fn parse_http_redirect_url(location_url: &str) -> Result<Url, DnsPinError> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
 

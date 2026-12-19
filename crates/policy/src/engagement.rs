@@ -547,6 +547,7 @@ pub fn require_active_engagement(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::scope::{ActionRisk, PolicyDecision};

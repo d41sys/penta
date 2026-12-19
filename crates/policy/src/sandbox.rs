@@ -1517,7 +1517,8 @@ mod tests {
         }
 
         #[test]
-        fn bubblewrap_proxy_only_has_an_empty_netns_and_only_the_proxy_socket() {
+        fn bubblewrap_proxy_only_has_an_empty_netns_and_only_the_proxy_socket()
+        -> Result<(), &'static str> {
             let sock = Path::new("/home/u/.penta/run/job-1.sock");
             let args =
                 build_linux_bwrap_args_with_reads(Path::new("/w"), true, &[], &[], &[], Some(sock));
@@ -1525,19 +1526,20 @@ mod tests {
             let bind = args
                 .windows(3)
                 .find(|w| w[0] == "--bind" && w[2] == EGRESS_SOCKET_IN_SANDBOX)
-                .expect("socket bind");
+                .ok_or("socket bind")?;
             assert_eq!(bind[1], sock.display().to_string());
             // The mount point is created inside the per-run /tmp, after it is mounted.
-            let tmp = args.iter().position(|a| a == "/tmp").expect("tmp");
+            let tmp = args.iter().position(|a| a == "/tmp").ok_or("tmp")?;
             let at = args
                 .iter()
                 .position(|a| a == EGRESS_SOCKET_IN_SANDBOX)
-                .expect("bind dest");
+                .ok_or("bind dest")?;
             assert!(tmp < at);
             // Without a proxy socket and with network allowed there is no namespace.
             let open =
                 build_linux_bwrap_args_with_reads(Path::new("/w"), true, &[], &[], &[], None);
             assert!(!open.contains(&"--unshare-net".to_string()));
+            Ok(())
         }
 
         #[test]

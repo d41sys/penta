@@ -140,6 +140,7 @@ fn acp_workspace(name: &str, addr: SocketAddr) -> (PathBuf, PathBuf) {
             command: format!("/bin/sh {}", script.display()),
             env_names: Vec::new(),
             model: String::new(),
+            sandbox: false,
         }],
         ..AgentSettings::default()
     };
