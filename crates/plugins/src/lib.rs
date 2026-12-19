@@ -47,9 +47,10 @@ pub use manifest::{
     classify_license, git_host_is_private, is_valid_plugin_id,
 };
 pub use mcp::{
-    JsonRpcRequest, JsonRpcResponse, McpError, McpStdioClient, ReEdit, ReProjectError, ReSession,
-    handle_mcp_server_request, handle_mcp_server_request_with_blobs,
-    handle_mcp_server_request_with_re, load_re_project, save_re_edit,
+    JsonRpcRequest, JsonRpcResponse, McpError, McpStdioClient, McpWriteContext, PocFuture,
+    PocOutcome, PocRequest, PocVerifier, ReEdit, ReProjectError, ReSession,
+    handle_mcp_server_request, handle_mcp_server_request_with_ctx,
+    handle_mcp_server_request_with_re, is_read_tool, is_write_tool, load_re_project, save_re_edit,
 };
 pub use mcp_http::{
     McpHttpError, RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig,

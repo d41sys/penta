@@ -1,0 +1,617 @@
+//! `penta mcp serve` write tools, driven the way an MCP client drives them: JSON-RPC requests
+//! against a scoped workspace with a local listener as the target.
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use domain::{ApprovalRuleRecord, BlobStore, ConfinedRepo, WorkspaceStore};
+use plugins::{
+    JsonRpcRequest, McpWriteContext, PocFuture, PocOutcome, PocRequest, PocVerifier,
+    handle_mcp_server_request_with_ctx, is_write_tool,
+};
+use policy::ScopePolicy;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const WRITE_TOOL_NAMES: [&str; 7] = [
+    "send_http",
+    "repeat_request",
+    "run_plugin_action",
+    "source_list",
+    "source_read",
+    "source_grep",
+    "record_finding",
+];
+
+fn temp_dir(label: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("penta-mcpw-{label}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(std::fs::canonicalize(dir)?)
+}
+
+/// A target that answers every request with `hello` and counts the connections it saw.
+async fn target() -> Result<(u16, Arc<AtomicUsize>), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let mut got = Vec::new();
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello",
+                    )
+                    .await;
+            });
+        }
+    });
+    Ok((port, seen))
+}
+
+struct Harness {
+    store: WorkspaceStore,
+    blobs: BlobStore,
+    workspace: PathBuf,
+    source: PathBuf,
+}
+
+impl Harness {
+    fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+        let workspace = temp_dir(label)?;
+        let source = workspace.join("src-root");
+        std::fs::create_dir_all(source.join("app"))?;
+        std::fs::write(
+            source.join("app/main.rs"),
+            "fn main() {}\nlet x = 1;\nlet y = 2;\n",
+        )?;
+        std::fs::write(source.join("notes.txt"), "TODO: fix login\n")?;
+        std::fs::write(workspace.join("secret.txt"), "outside the repo\n")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(workspace.join("secret.txt"), source.join("link.txt"))?;
+        Ok(Self {
+            store: WorkspaceStore::open_in_memory()?,
+            blobs: BlobStore::open(workspace.join("blobs"))?,
+            workspace,
+            source,
+        })
+    }
+
+    fn ctx<'a>(
+        &'a self,
+        scope: ScopePolicy,
+        verifier: Option<&'a dyn PocVerifier>,
+    ) -> Result<McpWriteContext<'a>, Box<dyn Error>> {
+        Ok(McpWriteContext {
+            scope: Box::new(move || Ok(scope.clone())),
+            store: &self.store,
+            blobs: Some(&self.blobs),
+            repo: Some(ConfinedRepo::open(&self.source)?),
+            workspace: self.workspace.clone(),
+            proxy_url: None,
+            verifier,
+        })
+    }
+
+    fn allow(&self, pattern: &str) -> TestResult {
+        self.store.upsert_approval_rule(&ApprovalRuleRecord {
+            id: format!("rule-{pattern}"),
+            name: format!("allow {pattern}"),
+            enabled: true,
+            match_kind: "string".to_string(),
+            pattern: pattern.to_string(),
+            action: "allow".to_string(),
+            created_at_ms: 0,
+        })?;
+        Ok(())
+    }
+}
+
+fn lab_scope() -> ScopePolicy {
+    ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+}
+
+async fn rpc(ctx: &McpWriteContext<'_>, method: &str, params: Value) -> Value {
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(1),
+        method: method.to_string(),
+        params,
+    };
+    let resp = handle_mcp_server_request_with_ctx(&req, None, ctx).await;
+    serde_json::to_value(resp).unwrap_or(Value::Null)
+}
+
+/// `(is_error, parsed text)` of one `tools/call`.
+async fn call(ctx: &McpWriteContext<'_>, name: &str, args: Value) -> (bool, Value) {
+    let resp = rpc(
+        ctx,
+        "tools/call",
+        json!({ "name": name, "arguments": args }),
+    )
+    .await;
+    let result = &resp["result"];
+    let text = result["content"][0]["text"].as_str().unwrap_or("");
+    let is_error = result["isError"].as_bool().unwrap_or(false);
+    let value = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()));
+    (is_error, value)
+}
+
+fn reason(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn in_scope_request_is_sent_and_recorded_out_of_scope_is_refused() -> TestResult {
+    let h = Harness::new("send")?;
+    let (port, seen) = target().await?;
+    let (other_port, other_seen) = target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "method": "GET", "url": format!("http://127.0.0.1:{port}/hi") }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert_eq!(out["status_code"], 200);
+    assert!(out["body"].as_str().unwrap_or("").contains("hello"));
+    let id = out["traffic_id"].as_i64().ok_or("traffic_id")?;
+    let row = h.store.get_traffic_by_id(id)?.ok_or("row recorded")?;
+    assert_eq!(row.path, "/hi");
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+    // `localhost` reaches the second listener but is not in scope.
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://localhost:{other_port}/") }),
+    )
+    .await;
+    assert!(err);
+    assert!(reason(&out).starts_with("refused:"), "{out}");
+    assert_eq!(other_seen.load(Ordering::SeqCst), 0);
+    assert_eq!(h.store.list_traffic(10)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_get_needs_an_approval_rule_and_the_passive_lock_wins() -> TestResult {
+    let h = Harness::new("approval")?;
+    let (port, seen) = target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let post =
+        json!({ "method": "POST", "url": format!("http://127.0.0.1:{port}/x"), "body": "a=1" });
+
+    let (err, out) = call(&ctx, "send_http", post.clone()).await;
+    assert!(err);
+    assert!(reason(&out).contains("requires operator approval"), "{out}");
+    // The agent cannot approve itself through an argument.
+    let mut sneaky = post.clone();
+    sneaky["approved"] = json!(true);
+    let (err, _) = call(&ctx, "send_http", sneaky).await;
+    assert!(err);
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+
+    h.allow("POST http://127.0.0.1")?;
+    let (err, out) = call(&ctx, "send_http", post.clone()).await;
+    assert!(!err, "{out}");
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+    let locked = h.ctx(lab_scope().with_passive_only_lock(true), None)?;
+    let (err, out) = call(&locked, "send_http", post).await;
+    assert!(err);
+    assert!(reason(&out).contains("passive_only_lock"), "{out}");
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeat_request_checks_the_edited_url_and_leaves_the_original() -> TestResult {
+    let h = Harness::new("repeat")?;
+    let (port, seen) = target().await?;
+    let (other_port, other_seen) = target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (_, first) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/a"), "headers": { "x-one": "1" } }),
+    )
+    .await;
+    let original = first["traffic_id"].as_i64().ok_or("id")?;
+
+    let (err, out) = call(
+        &ctx,
+        "repeat_request",
+        json!({ "traffic_id": original, "edits": { "url": format!("http://localhost:{other_port}/a") } }),
+    )
+    .await;
+    assert!(err);
+    assert!(reason(&out).starts_with("refused:"), "{out}");
+    assert_eq!(other_seen.load(Ordering::SeqCst), 0);
+
+    let (err, out) = call(
+        &ctx,
+        "repeat_request",
+        json!({ "traffic_id": original, "edits": { "set_headers": { "x-two": "2" }, "remove_headers": ["x-one"] } }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    let new_id = out["traffic_id"].as_i64().ok_or("new id")?;
+    assert_ne!(new_id, original);
+    assert_eq!(out["original"]["traffic_id"], original);
+    assert_eq!(out["diff"]["status_changed"], false);
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+    let new_row = h.store.get_traffic_by_id(new_id)?.ok_or("new row")?;
+    assert!(new_row.request_headers_json.contains("x-two"));
+    assert!(!new_row.request_headers_json.contains("x-one"));
+    let old_row = h.store.get_traffic_by_id(original)?.ok_or("old row")?;
+    assert!(old_row.request_headers_json.contains("x-one"));
+    assert!(!old_row.request_headers_json.contains("x-two"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn source_tools_stay_inside_the_repo() -> TestResult {
+    let h = Harness::new("source")?;
+    let ctx = h.ctx(lab_scope(), None)?;
+
+    let (err, out) = call(
+        &ctx,
+        "source_read",
+        json!({ "path": "app/main.rs", "start_line": 2, "end_line": 3 }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert_eq!(out["text"], "let x = 1;\nlet y = 2;");
+
+    let (err, out) = call(&ctx, "source_read", json!({ "path": "../secret.txt" })).await;
+    assert!(err, "{out}");
+    let abs = h.workspace.join("secret.txt");
+    let (err, _) = call(
+        &ctx,
+        "source_read",
+        json!({ "path": abs.display().to_string() }),
+    )
+    .await;
+    assert!(err);
+    #[cfg(unix)]
+    {
+        let (err, out) = call(&ctx, "source_read", json!({ "path": "link.txt" })).await;
+        assert!(err, "a symlink out of the repo must not be read: {out}");
+    }
+    let (err, _) = call(&ctx, "source_list", json!({ "dir": ".." })).await;
+    assert!(err);
+
+    let (err, out) = call(&ctx, "source_list", json!({ "dir": "app" })).await;
+    assert!(!err, "{out}");
+    assert_eq!(out["files"], json!(["app/main.rs"]));
+
+    let (err, out) = call(&ctx, "source_grep", json!({ "pattern": "let [xy]" })).await;
+    assert!(!err, "{out}");
+    assert_eq!(
+        out["hits"],
+        json!(["app/main.rs:2:let x = 1;", "app/main.rs:3:let y = 2;"])
+    );
+    let (_, out) = call(
+        &ctx,
+        "source_grep",
+        json!({ "pattern": "outside the repo" }),
+    )
+    .await;
+    assert_eq!(out["hits"], json!([]));
+    let (_, out) = call(
+        &ctx,
+        "source_grep",
+        json!({ "pattern": "TODO", "path_glob": "app/**" }),
+    )
+    .await;
+    assert_eq!(out["hits"], json!([]));
+    let (_, out) = call(
+        &ctx,
+        "source_grep",
+        json!({ "pattern": "TODO", "path_glob": "*.txt" }),
+    )
+    .await;
+    assert_eq!(out["hits"], json!(["notes.txt:1:TODO: fix login"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn record_finding_lands_as_a_candidate_with_checked_evidence() -> TestResult {
+    let h = Harness::new("finding")?;
+    let (port, _) = target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (_, sent) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/") }),
+    )
+    .await;
+    let traffic_id = sent["traffic_id"].as_i64().ok_or("id")?;
+    let base = json!({
+        "title": "Reflected input",
+        "cwe": "CWE-79",
+        "severity": "medium",
+        "summary": "The q parameter is echoed.",
+        "evidence": [{ "traffic_id": traffic_id }, { "file": "app/main.rs", "line": 2 }],
+        "counterevidence": "none found",
+    });
+
+    let (err, out) = call(&ctx, "record_finding", base.clone()).await;
+    assert!(!err, "{out}");
+    assert_eq!(out["status"], "candidate");
+    let findings = h.store.list_findings()?;
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].status, "candidate");
+    assert!(findings[0].summary.contains("Counterevidence: none found"));
+    assert_eq!(
+        h.store.list_finding_evidence(Some(&findings[0].id))?.len(),
+        1
+    );
+
+    // A retry does not duplicate the finding or its evidence.
+    let (err, again) = call(&ctx, "record_finding", base.clone()).await;
+    assert!(!err);
+    assert_eq!(again["finding_id"], out["finding_id"]);
+    assert_eq!(h.store.list_findings()?.len(), 1);
+    assert_eq!(
+        h.store.list_finding_evidence(Some(&findings[0].id))?.len(),
+        1
+    );
+
+    // The caller cannot choose a status.
+    let mut with_status = base.clone();
+    with_status["status"] = json!("confirmed");
+    let (_, out) = call(&ctx, "record_finding", with_status).await;
+    assert_ne!(out["status"], "confirmed");
+    assert!(
+        h.store
+            .list_findings()?
+            .iter()
+            .all(|f| f.status == "candidate")
+    );
+
+    for (evidence, label) in [
+        (json!([{ "traffic_id": 9999 }]), "missing traffic row"),
+        (
+            json!([{ "file": "app/main.rs", "line": 99 }]),
+            "line past the end",
+        ),
+        (
+            json!([{ "file": "../secret.txt", "line": 1 }]),
+            "path outside the repo",
+        ),
+        (json!([]), "no evidence"),
+    ] {
+        let mut bad = base.clone();
+        bad["title"] = json!(format!("Other {label}"));
+        bad["evidence"] = evidence;
+        let (err, out) = call(&ctx, "record_finding", bad).await;
+        assert!(err, "{label}: {out}");
+    }
+    assert_eq!(h.store.list_findings()?.len(), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_action_with_an_out_of_scope_target_is_refused() -> TestResult {
+    let h = Harness::new("plugin")?;
+    let dir = h.workspace.join("plugins/fake");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("plugin.yaml"),
+        "apiVersion: penta/v1\nid: fake\nname: Fake tool\nversion: 1.0.0\nsummary: A fake tool used by the tests.\nlicense: MIT\nrisk: passive\nguide: GUIDE.md\nruntime:\n  tier: 3\n  network: direct\n  host:\n    command: [\"{{plugin_dir}}/poke\"]\nactions:\n  - name: scan\n    description: Scan a host.\n    risk: passive\n    args_template: [\"{{target}}\"]\n    params:\n      target: { type: host, required: true, scope_checked: true }\n",
+    )?;
+    std::fs::write(
+        dir.join("GUIDE.md"),
+        "# Fake tool\nUsed by the tests only.\n",
+    )?;
+    let poke = dir.join("poke");
+    std::fs::write(&poke, "#!/bin/sh\ntouch \"$PWD/ran\"\n")?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&poke, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let ctx = h.ctx(lab_scope(), None)?;
+    let args = json!({ "plugin": "fake", "action": "scan", "args": { "target": "evil.example" } });
+
+    // Without an allow rule the run needs approval.
+    let (err, out) = call(&ctx, "run_plugin_action", args.clone()).await;
+    assert!(err);
+    assert!(reason(&out).contains("requires operator approval"), "{out}");
+
+    // With one, the plan still checks the target against scope.
+    h.allow("run_plugin_action")?;
+    let (err, out) = call(&ctx, "run_plugin_action", args).await;
+    assert!(err);
+    assert!(
+        reason(&out).contains("policy denied plugin action"),
+        "{out}"
+    );
+    let ran = std::fs::read_dir(h.workspace.join("runs/fake"))?
+        .filter_map(Result::ok)
+        .any(|run| run.path().join("ran").exists());
+    assert!(!ran, "the refused action must not have started");
+
+    let (err, out) = call(
+        &ctx,
+        "run_plugin_action",
+        json!({ "plugin": "../fake", "action": "scan" }),
+    )
+    .await;
+    assert!(err, "{out}");
+    Ok(())
+}
+
+struct StubVerifier;
+
+impl PocVerifier for StubVerifier {
+    fn verify<'a>(&'a self, request: &'a PocRequest) -> PocFuture<'a> {
+        Box::pin(async move {
+            Ok(PocOutcome {
+                passed: request.expected_status == 200,
+                observed_status: 200,
+                evidence_excerpt: "hello".to_string(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn verify_poc_exists_only_with_a_verifier_and_stays_in_scope() -> TestResult {
+    let h = Harness::new("poc")?;
+    let (port, _) = target().await?;
+    let without = h.ctx(lab_scope(), None)?;
+    let listed = rpc(&without, "tools/list", json!({})).await;
+    assert!(!listed.to_string().contains("verify_poc"));
+    let resp = rpc(
+        &without,
+        "tools/call",
+        json!({ "name": "verify_poc", "arguments": {} }),
+    )
+    .await;
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown MCP tool")
+    );
+
+    let verifier = StubVerifier;
+    let with = h.ctx(lab_scope(), Some(&verifier))?;
+    assert!(
+        rpc(&with, "tools/list", json!({}))
+            .await
+            .to_string()
+            .contains("verify_poc")
+    );
+    let (_, rec) = call(
+        &with,
+        "record_finding",
+        json!({
+            "title": "t", "cwe": "CWE-200", "severity": "low", "summary": "s",
+            "evidence": [{ "file": "notes.txt", "line": 1 }], "counterevidence": "none found",
+        }),
+    )
+    .await;
+    let finding_id = rec["finding_id"].as_str().ok_or("finding id")?;
+    let poc = |url: String| {
+        json!({
+            "finding_id": finding_id, "url": url,
+            "expected_status": 200, "expected_body_substring": "hello",
+        })
+    };
+    let (err, out) = call(
+        &with,
+        "verify_poc",
+        poc(format!("http://127.0.0.1:{port}/")),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert_eq!(out["passed"], true);
+    let (err, _) = call(
+        &with,
+        "verify_poc",
+        poc(format!("http://localhost:{port}/")),
+    )
+    .await;
+    assert!(
+        err,
+        "an out-of-scope PoC target must be refused before the verifier runs"
+    );
+    // The stub cannot promote anything: verification never touches the finding's status here.
+    assert_eq!(h.store.list_findings()?[0].status, "candidate");
+    Ok(())
+}
+
+#[tokio::test]
+async fn listed_tools_match_dispatch_and_refusals_are_audited() -> TestResult {
+    let h = Harness::new("table")?;
+    let verifier = StubVerifier;
+    let ctx = h.ctx(lab_scope(), Some(&verifier))?;
+    let listed = rpc(&ctx, "tools/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .ok_or("tools")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in WRITE_TOOL_NAMES
+        .iter()
+        .chain(&["verify_poc", "list_findings"])
+    {
+        assert!(names.contains(expected), "{expected} is not listed");
+    }
+    for name in &names {
+        let resp = rpc(&ctx, "tools/call", json!({ "name": name, "arguments": {} })).await;
+        let msg = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            !msg.contains("unknown MCP tool"),
+            "{name} is listed but not dispatched"
+        );
+    }
+
+    let (port, _) = target().await?;
+    let _ = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://localhost:{port}/") }),
+    )
+    .await;
+    let audit = h.store.list_approval_history(50)?;
+    assert!(
+        audit.iter().any(|a| a.decision == "deny"
+            && a.decided_by == "mcp"
+            && a.action_summary.contains("send_http")),
+        "{audit:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn host_permission_prompt_follows_the_write_table() {
+    for name in [
+        "send_http",
+        "repeat_request",
+        "run_plugin_action",
+        "record_finding",
+        "verify_poc",
+        "mcp__penta__send_http",
+    ] {
+        assert!(is_write_tool(name), "{name}");
+    }
+    for name in [
+        "source_read",
+        "source_list",
+        "source_grep",
+        "list_findings",
+        "query_traffic",
+        "send_http_extra",
+    ] {
+        assert!(!is_write_tool(name), "{name}");
+    }
+}

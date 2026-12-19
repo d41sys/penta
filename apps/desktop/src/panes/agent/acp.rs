@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use agent::acp_client::{
-    AcpClient, AcpEvent, AcpLaunch, AcpModel, AcpPermissionOption, AcpPermissionRequest,
-    AcpSessionInfo, evaluate_acp_tool_call, tool_call_command,
+    AcpClient, AcpEvent, AcpLaunch, AcpMcpServer, AcpModel, AcpPermissionOption,
+    AcpPermissionRequest, AcpSessionInfo, evaluate_acp_tool_call, penta_mcp_server, penta_mcp_tool,
+    supports_stdio_mcp, tool_call_command,
 };
 use agent::redact_acp_payload;
 use domain::WorkspaceStore;
@@ -167,6 +168,8 @@ pub struct AcpSessionView {
     pub models: Vec<AcpModel>,
     pub current_model: Option<String>,
     pub proxy_url: Option<String>,
+    /// Why this session has no Penta tools, when it has none.
+    pub penta_tools_unavailable: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -410,6 +413,14 @@ pub fn gate_permission(
             AcpGate::Allow("allowed by a saved approval rule".to_string())
         }
         Some(PolicyDecision::RequireApproval { reason }) => AcpGate::Ask(reason),
+        // Penta's own read tools change nothing; the server still applies scope to each call.
+        None if scope_decision == PolicyDecision::Allow
+            && penta_mcp_tool(&request.tool_call).is_some_and(|tool| {
+                plugins::is_read_tool(&tool) && !plugins::is_write_tool(&tool)
+            }) =>
+        {
+            AcpGate::Allow("a read tool of Penta's own server".to_string())
+        }
         _ => AcpGate::Ask(match scope_decision {
             PolicyDecision::RequireApproval { reason } => reason,
             _ => "The agent asks before running this tool.".to_string(),
@@ -482,6 +493,46 @@ fn chunk_text(update: &Value) -> &str {
     }
 }
 
+/// What the pane calls a tool: its kind, or for an MCP call (kind `other`) its title, with
+/// Penta's own tools marked so they read apart from another server's.
+fn tool_name(update: &Value) -> String {
+    let kind = str_of(update, "kind");
+    if let Some(tool) = penta_mcp_tool(update) {
+        return format!("penta: {tool}");
+    }
+    match kind {
+        Some("other") => str_of(update, "title").unwrap_or("tool").to_string(),
+        Some(kind) => kind.to_string(),
+        None => "tool".to_string(),
+    }
+}
+
+/// The output of a tool call: `rawOutput` (text, or JSON shown as it is), else the text of its
+/// `content`. The update is already redacted. Bounded like the other transcript text.
+fn tool_result(update: &Value) -> Option<String> {
+    let text = match update.get("rawOutput").filter(|v| !v.is_null()) {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+        None => update
+            .get("content")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(|c| {
+                c.pointer("/content/text")
+                    .or_else(|| c.get("text"))
+                    .and_then(Value::as_str)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    append_bounded_text(&mut out, &text);
+    Some(out)
+}
+
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
@@ -527,11 +578,11 @@ pub fn reduce_acp_update(entries: &mut Vec<AgentEntry>, update: &Value, at_ms: i
             let entry = AgentEntry::Tool {
                 at_ms,
                 call_id: id.clone(),
-                name: str_of(update, "kind").unwrap_or("tool").to_string(),
+                name: tool_name(update),
                 target: str_of(update, "title").unwrap_or("Tool call").to_string(),
-                arguments: Value::Null,
+                arguments: update.get("rawInput").cloned().unwrap_or(Value::Null),
                 status: ToolStatus::from_acp(str_of(update, "status").unwrap_or("in_progress")),
-                result: None,
+                result: tool_result(update),
             };
             let slot = entries
                 .iter_mut()
@@ -545,15 +596,31 @@ pub fn reduce_acp_update(entries: &mut Vec<AgentEntry>, update: &Value, at_ms: i
             let Some(id) = str_of(update, "toolCallId") else {
                 return;
             };
-            if let Some(AgentEntry::Tool { target, status, .. }) = entries
+            if let Some(AgentEntry::Tool {
+                name,
+                target,
+                arguments,
+                status,
+                result,
+                ..
+            }) = entries
                 .iter_mut()
                 .find(|e| matches!(e, AgentEntry::Tool { call_id, .. } if call_id == id))
             {
                 if let Some(title) = str_of(update, "title") {
                     *target = title.to_string();
+                    if update.get("kind").is_none() && penta_mcp_tool(update).is_some() {
+                        *name = tool_name(update);
+                    }
+                }
+                if let Some(input) = update.get("rawInput").filter(|v| !v.is_null()) {
+                    *arguments = input.clone();
                 }
                 if let Some(next) = str_of(update, "status") {
                     *status = ToolStatus::from_acp(next);
+                }
+                if let Some(output) = tool_result(update) {
+                    *result = Some(output);
                 }
             }
         }
@@ -616,6 +683,31 @@ async fn agent_launch(host: &Host, agent: &AcpAgentConfig) -> Result<AcpLaunch, 
         proxy_url,
         ca_cert_path,
     })
+}
+
+/// The MCP servers a new session starts: Penta's own for this workspace. When the agent cannot
+/// take a stdio server or Penta's program is missing, there is none and the second value says why.
+fn session_mcp_servers(
+    host: &Host,
+    initialize: &Value,
+    proxy_url: Option<&str>,
+) -> (Vec<AcpMcpServer>, Option<String>) {
+    if !supports_stdio_mcp(initialize) {
+        return (
+            Vec::new(),
+            Some("this agent does not accept MCP servers over stdio".to_string()),
+        );
+    }
+    let Some(cli) = crate::panes::tools::resolve_penta_cli() else {
+        return (
+            Vec::new(),
+            Some("Penta's command-line program was not found next to the app".to_string()),
+        );
+    };
+    match penta_mcp_server(&cli, &host.workspace_dir, Some(&host.folder), proxy_url) {
+        Ok(server) => (vec![server], None),
+        Err(why) => (Vec::new(), Some(why)),
+    }
 }
 
 fn emit_acp(ui: &Option<Proxy<App>>, event: AcpUiEvent) {
@@ -808,8 +900,10 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
             ));
 
             let opened = async {
-                client.initialize().await?;
-                let mut session = client.new_session(&host.folder).await?;
+                let initialized = client.initialize().await?;
+                let (servers, unavailable) =
+                    session_mcp_servers(&host, &initialized, proxy_url.as_deref());
+                let mut session = client.new_session(&host.folder, &servers).await?;
                 let wanted = agent.model.trim();
                 if !wanted.is_empty()
                     && session.current_model.as_deref() != Some(wanted)
@@ -818,12 +912,12 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                     client.set_model(&session, wanted).await?;
                     session.current_model = Some(wanted.to_string());
                 }
-                Ok::<_, agent::AcpError>(session)
+                Ok::<_, agent::AcpError>((session, unavailable))
             }
             .await;
 
-            let session = match opened {
-                Ok(session) => session,
+            let (session, penta_tools_unavailable) = match opened {
+                Ok(opened) => opened,
                 Err(err) => {
                     runtime.untrack_starting(generation);
                     client.shutdown().await;
@@ -843,6 +937,7 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                 models: session.models.clone(),
                 current_model: session.current_model.clone(),
                 proxy_url,
+                penta_tools_unavailable,
             };
             let installed = runtime
                 .install(ActiveAgent {
@@ -865,6 +960,7 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                 }
                 app.agent.acp.generation = view.generation;
                 let proxy_off = view.proxy_url.is_none();
+                let no_tools = view.penta_tools_unavailable.clone();
                 app.agent.acp.session = Some(view);
                 app.agent.acp.status = BridgeStatus::Ready;
                 if proxy_off {
@@ -872,6 +968,14 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                         app,
                         chat_id,
                         "Penta's proxy is off: this agent's web traffic will not be recorded. Start the proxy, then send again.".to_string(),
+                        false,
+                    );
+                }
+                if let Some(why) = no_tools {
+                    note(
+                        app,
+                        chat_id,
+                        format!("Penta's tools are unavailable in this session: {why}."),
                         false,
                     );
                 }
@@ -937,10 +1041,12 @@ pub fn probe_agent(app: &mut App, agent_id: String) {
                 .ok_or_else(|| format!("No ACP agent '{agent_id}' is linked."))?;
             let (tx, _rx) = mpsc::unbounded_channel();
             let launch = agent_launch(&host, &agent).await?;
+            let launch_proxy = launch.proxy_url.clone();
             let client = AcpClient::spawn(launch, tx).map_err(|e| e.to_string())?;
             let probed = async {
                 let info = client.initialize().await?;
-                let session = client.new_session(&host.folder).await?;
+                let (servers, _) = session_mcp_servers(&host, &info, launch_proxy.as_deref());
+                let session = client.new_session(&host.folder, &servers).await?;
                 let name = info
                     .pointer("/agentInfo/title")
                     .or_else(|| info.pointer("/agentInfo/name"))
@@ -1224,6 +1330,98 @@ mod tests {
     }
 
     #[test]
+    fn a_penta_read_tool_is_allowed_and_a_penta_write_tool_still_asks() {
+        let store = WorkspaceStore::open_in_memory().expect("store");
+        let mcp = |title: &str| AcpPermissionRequest {
+            request_id: json!(1),
+            session_id: "s1".into(),
+            tool_call: json!({ "title": title, "kind": "other", "rawInput": {} }),
+            options: vec![opt("yes", "allow_once")],
+        };
+        for read in ["penta - source_read (MCP)", "mcp__penta__list_findings"] {
+            assert!(
+                matches!(
+                    gate_permission(&store, PolicyDecision::Allow, &mcp(read)),
+                    AcpGate::Allow(_)
+                ),
+                "{read}"
+            );
+        }
+        for write in [
+            "penta - send_http (MCP)",
+            "mcp__penta__record_finding",
+            "other - source_read",
+        ] {
+            assert!(
+                matches!(
+                    gate_permission(&store, PolicyDecision::Allow, &mcp(write)),
+                    AcpGate::Ask(_)
+                ),
+                "{write}"
+            );
+        }
+        save_rule(&store, "deny-send", "string", "send_http", "deny");
+        assert!(matches!(
+            gate_permission(
+                &store,
+                PolicyDecision::Allow,
+                &mcp("penta - send_http (MCP)")
+            ),
+            AcpGate::Reject(_)
+        ));
+    }
+
+    #[test]
+    fn an_mcp_tool_call_shows_its_arguments_and_result_scrubbed() {
+        let mut entries = Vec::new();
+        reduce_acp_update(
+            &mut entries,
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "m1", "kind": "other",
+                    "title": "penta - send_http (MCP)", "status": "in_progress",
+                    "rawInput": {"url": "http://127.0.0.1:8080/", "headers": {"authorization": "<redacted>"}}}),
+            1,
+        );
+        reduce_acp_update(
+            &mut entries,
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "m1", "status": "completed",
+                    "rawOutput": {"status_code": 200, "traffic_id": 7}}),
+            2,
+        );
+        let AgentEntry::Tool {
+            name,
+            arguments,
+            result,
+            status,
+            ..
+        } = &entries[0]
+        else {
+            panic!("a tool entry");
+        };
+        assert_eq!(name, "penta: send_http");
+        assert_eq!(arguments["url"], "http://127.0.0.1:8080/");
+        assert_eq!(arguments["headers"]["authorization"], "<redacted>");
+        assert_eq!(*status, ToolStatus::Done);
+        assert!(
+            result
+                .as_deref()
+                .is_some_and(|r| r.contains("\"traffic_id\": 7"))
+        );
+
+        // Output delivered as content blocks, and a call from another server named by its title.
+        reduce_acp_update(
+            &mut entries,
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "m2", "kind": "other",
+                    "title": "docs - search", "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "3 hits"}}]}),
+            3,
+        );
+        assert!(matches!(
+            &entries[1],
+            AgentEntry::Tool { name, result: Some(r), .. } if name == "docs - search" && r == "3 hits"
+        ));
+    }
+
+    #[test]
     fn auto_allow_never_picks_allow_always_automatically() {
         let only_always = exec_req(
             "git status",
@@ -1295,6 +1493,7 @@ mod tests {
                 models: Vec::new(),
                 current_model: None,
                 proxy_url: None,
+                penta_tools_unavailable: None,
             }),
             ..AcpState::default()
         };

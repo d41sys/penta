@@ -194,12 +194,12 @@ pub use static_re::{
     triage_binary, triage_binary_with_corpus, verify_byte_ground_proof,
 };
 pub use store::{
-    AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, AuditTemplateRecord,
-    AuthMacroRecord, CatalogStatus, CommandAuditRecord, CoverageEntryRecord, CustomToolRecord,
-    EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord, FindingLane, FindingLifecycle,
-    FindingRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord, HoneytokenRow,
-    HypothesisRecord, IntegrityReport, KEV_CATALOG, KmsKeyRow, LlmTelemetryRecord, LlmTurnRecord,
-    LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
+    AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord,
+    AuditTemplateRecord, AuthMacroRecord, CatalogStatus, CommandAuditRecord, CoverageEntryRecord,
+    CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord, FindingLane,
+    FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord,
+    HoneytokenRow, HypothesisRecord, IntegrityReport, KEV_CATALOG, KmsKeyRow, LlmTelemetryRecord,
+    LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
     MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
     OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
     PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord,

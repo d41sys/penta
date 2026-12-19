@@ -1,9 +1,12 @@
 //! Dual-direction MCP (Model Context Protocol) JSON-RPC 2.0 support over `stdio`:
 //! 1. **MCP Client:** wraps external MCP `stdio` servers inside `penta-policy`, tool-pin
 //!    verification (rug-pull protection), secret brokering, bounded RPC framing, and nonce framing.
-//! 2. **MCP Server:** serves Penta's scoped workspace tools (`list_assets`, `query_traffic`,
-//!    `list_findings`, `query_binary_re`, `get_workspace_summary`) for `penta mcp serve`
-//!    with bounded limits, strict hash validation, and credential scrubbing.
+//! 2. **MCP Server:** serves Penta's scoped workspace tools for `penta mcp serve` with bounded
+//!    limits, strict hash validation, and credential scrubbing. Read-only: `list_assets`,
+//!    `query_traffic`, `list_findings`, `query_binary_re`, `get_workspace_summary`, `re_*`.
+//!    Behind `penta-policy` (scope, passive lock, approval rules): `send_http`,
+//!    `repeat_request`, `run_plugin_action`, `source_list`, `source_read`, `source_grep`,
+//!    `record_finding` (candidates only) and `verify_poc` (only with a proof gate attached).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
@@ -24,7 +27,11 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 mod re_tools;
+mod write_tools;
 pub use re_tools::{ReEdit, ReProjectError, ReSession, load_re_project, save_re_edit};
+pub use write_tools::{
+    McpWriteContext, PocFuture, PocOutcome, PocRequest, PocVerifier, is_read_tool, is_write_tool,
+};
 
 /// Hard cap on a single JSON-RPC line read from an MCP subprocess (2 MiB, CWE-770).
 pub const MAX_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
@@ -872,26 +879,16 @@ where
 
 /// Handle one JSON-RPC 2.0 MCP server request for `penta mcp serve`.
 ///
-/// Backward-compatible wrapper delegating to [`handle_mcp_server_request_with_blobs`]
-/// without an attached [`BlobStore`].
+/// Read-only tools only, without a [`BlobStore`] or a reverse-engineering session.
 #[must_use]
 pub fn handle_mcp_server_request(req: &JsonRpcRequest, store: &WorkspaceStore) -> JsonRpcResponse {
-    handle_mcp_server_request_with_blobs(req, store, None)
+    handle_mcp_server_request_with_re(req, store, None, None)
 }
 
-/// Handle one JSON-RPC 2.0 MCP server request for `penta mcp serve` with optional
-/// content-addressed [`BlobStore`] access for read-only binary RE queries.
-#[must_use]
-pub fn handle_mcp_server_request_with_blobs(
-    req: &JsonRpcRequest,
-    store: &WorkspaceStore,
-    blobs: Option<&BlobStore>,
-) -> JsonRpcResponse {
-    handle_mcp_server_request_with_re(req, store, blobs, None)
-}
-
-/// Handle one JSON-RPC 2.0 MCP server request with the static reverse-engineering tools
-/// (`re_*`) enabled when `re` holds a workspace session; `tools/list` shows them only then.
+/// Handle one JSON-RPC 2.0 MCP server request with the read-only workspace tools, optional
+/// content-addressed [`BlobStore`] access for binary RE queries, and the static
+/// reverse-engineering tools (`re_*`) enabled when `re` holds a workspace session; `tools/list`
+/// shows them only then.
 #[must_use]
 pub fn handle_mcp_server_request_with_re(
     req: &JsonRpcRequest,
@@ -1063,6 +1060,46 @@ pub fn handle_mcp_server_request_with_re(
             error: Some(json!({ "code": code, "message": msg })),
         },
     }
+}
+
+/// Handle one JSON-RPC 2.0 MCP server request with the read-only tools of
+/// [`handle_mcp_server_request_with_re`] plus the tools that send requests, read the source
+/// folder or write findings. Those go through the authorize step of [`McpWriteContext`]; a
+/// refused call is a tool result with `isError: true`, not a JSON-RPC error.
+pub async fn handle_mcp_server_request_with_ctx(
+    req: &JsonRpcRequest,
+    re: Option<&mut ReSession>,
+    ctx: &McpWriteContext<'_>,
+) -> JsonRpcResponse {
+    match req.method.as_str() {
+        "tools/call" => {
+            let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
+            if let Some(result) =
+                write_tools::call_write_tool(ctx, name, req.params.get("arguments")).await
+            {
+                return JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: req.id.clone(),
+                    result: Some(result),
+                    error: None,
+                };
+            }
+        }
+        "tools/list" => {
+            let mut resp = handle_mcp_server_request_with_re(req, ctx.store, ctx.blobs, re);
+            if let Some(tools) = resp
+                .result
+                .as_mut()
+                .and_then(|r| r.get_mut("tools"))
+                .and_then(Value::as_array_mut)
+            {
+                tools.extend(write_tools::write_tool_descriptors(ctx));
+            }
+            return resp;
+        }
+        _ => {}
+    }
+    handle_mcp_server_request_with_re(req, ctx.store, ctx.blobs, re)
 }
 
 fn append_re_tools(mut list: Value, with_re: bool) -> Value {
@@ -2176,7 +2213,7 @@ done
 
         let resp_compat = handle_mcp_server_request(&req, &store);
         assert!(resp_compat.error.is_none());
-        let resp_with_blobs = handle_mcp_server_request_with_blobs(&req, &store, None);
+        let resp_with_blobs = handle_mcp_server_request_with_re(&req, &store, None, None);
         assert_eq!(resp_compat.result, resp_with_blobs.result);
 
         let tools = resp_compat
@@ -2251,13 +2288,14 @@ done
         };
 
         // 1. Path traversal in blob_hash must fail closed with -32602.
-        let r_trav = handle_mcp_server_request_with_blobs(
+        let r_trav = handle_mcp_server_request_with_re(
             &make_req(
                 1,
                 json!({ "blob_hash": "../../etc/passwd", "kind": "sections" }),
             ),
             &store,
             Some(&blobs),
+            None,
         );
         assert!(r_trav.result.is_none());
         assert_eq!(
@@ -2266,13 +2304,14 @@ done
         );
 
         // 2. Uppercase 64-hex hash must fail closed with -32602.
-        let r_upper = handle_mcp_server_request_with_blobs(
+        let r_upper = handle_mcp_server_request_with_re(
             &make_req(
                 2,
                 json!({ "blob_hash": valid_hash.to_ascii_uppercase(), "kind": "sections" }),
             ),
             &store,
             Some(&blobs),
+            None,
         );
         assert_eq!(
             r_upper.error.as_ref().and_then(|e| e["code"].as_i64()),
@@ -2280,10 +2319,11 @@ done
         );
 
         // 3. Short hash must fail closed with -32602.
-        let r_short = handle_mcp_server_request_with_blobs(
+        let r_short = handle_mcp_server_request_with_re(
             &make_req(3, json!({ "blob_hash": "deadbeef", "kind": "strings" })),
             &store,
             Some(&blobs),
+            None,
         );
         assert_eq!(
             r_short.error.as_ref().and_then(|e| e["code"].as_i64()),
@@ -2291,13 +2331,14 @@ done
         );
 
         // 4. Unexpected host filesystem path argument must fail closed with -32602.
-        let r_extra = handle_mcp_server_request_with_blobs(
+        let r_extra = handle_mcp_server_request_with_re(
             &make_req(
                 4,
                 json!({ "blob_hash": valid_hash, "kind": "sections", "path": "/etc/passwd" }),
             ),
             &store,
             Some(&blobs),
+            None,
         );
         assert_eq!(
             r_extra.error.as_ref().and_then(|e| e["code"].as_i64()),
@@ -2305,10 +2346,11 @@ done
         );
 
         // 5. Invalid kind must fail closed with -32602.
-        let r_kind = handle_mcp_server_request_with_blobs(
+        let r_kind = handle_mcp_server_request_with_re(
             &make_req(5, json!({ "blob_hash": valid_hash, "kind": "disasm" })),
             &store,
             Some(&blobs),
+            None,
         );
         assert_eq!(
             r_kind.error.as_ref().and_then(|e| e["code"].as_i64()),
@@ -2328,10 +2370,11 @@ done
 
         // 7. Missing blob (valid 64-hex hash not present in BlobStore) -> -32000.
         let absent_hash = "0".repeat(64);
-        let r_missing = handle_mcp_server_request_with_blobs(
+        let r_missing = handle_mcp_server_request_with_re(
             &make_req(7, json!({ "blob_hash": absent_hash, "kind": "sections" })),
             &store,
             Some(&blobs),
+            None,
         );
         assert_eq!(
             r_missing.error.as_ref().and_then(|e| e["code"].as_i64()),
@@ -2371,7 +2414,7 @@ done
                 }
             }),
         };
-        let sec_resp = handle_mcp_server_request_with_blobs(&sec_req, &store, Some(&blobs));
+        let sec_resp = handle_mcp_server_request_with_re(&sec_req, &store, Some(&blobs), None);
         assert!(
             sec_resp.error.is_none(),
             "unexpected error: {:?}",
@@ -2413,7 +2456,7 @@ done
                 }
             }),
         };
-        let str_resp = handle_mcp_server_request_with_blobs(&str_req, &store, Some(&blobs));
+        let str_resp = handle_mcp_server_request_with_re(&str_req, &store, Some(&blobs), None);
         assert!(
             str_resp.error.is_none(),
             "unexpected error: {:?}",
@@ -2462,7 +2505,7 @@ done
                 }
             }),
         };
-        let slice_resp = handle_mcp_server_request_with_blobs(&slice_req, &store, Some(&blobs));
+        let slice_resp = handle_mcp_server_request_with_re(&slice_req, &store, Some(&blobs), None);
         assert!(
             slice_resp.error.is_none(),
             "unexpected error: {:?}",
@@ -2510,7 +2553,7 @@ done
             }),
         };
         let huge_resp =
-            handle_mcp_server_request_with_blobs(&huge_limit_req, &store, Some(&writer_blobs));
+            handle_mcp_server_request_with_re(&huge_limit_req, &store, Some(&writer_blobs), None);
         assert!(huge_resp.error.is_none());
         let huge_text = huge_resp
             .result
@@ -2537,7 +2580,7 @@ done
                 }),
             };
             let resp =
-                handle_mcp_server_request_with_blobs(&bad_slice, &store, Some(&writer_blobs));
+                handle_mcp_server_request_with_re(&bad_slice, &store, Some(&writer_blobs), None);
             assert_eq!(
                 resp.error.as_ref().and_then(|e| e["code"].as_i64()),
                 Some(JSONRPC_INVALID_PARAMS)
@@ -2559,7 +2602,7 @@ done
             }),
         };
         let zero_resp =
-            handle_mcp_server_request_with_blobs(&zero_min_len, &store, Some(&writer_blobs));
+            handle_mcp_server_request_with_re(&zero_min_len, &store, Some(&writer_blobs), None);
         assert_eq!(
             zero_resp.error.as_ref().and_then(|e| e["code"].as_i64()),
             Some(JSONRPC_INVALID_PARAMS)
@@ -2580,7 +2623,7 @@ done
             }),
         };
         let too_large_resp =
-            handle_mcp_server_request_with_blobs(&too_large_req, &store, Some(&tight_blobs));
+            handle_mcp_server_request_with_re(&too_large_req, &store, Some(&tight_blobs), None);
         assert_eq!(
             too_large_resp
                 .error
@@ -2693,7 +2736,7 @@ done
         assert_eq!(obj["blobs_available"], json!(false));
 
         // With blobs attached -> blobs_available: true
-        let resp_with_blobs = handle_mcp_server_request_with_blobs(&req, &store, Some(&blobs));
+        let resp_with_blobs = handle_mcp_server_request_with_re(&req, &store, Some(&blobs), None);
         assert!(resp_with_blobs.error.is_none());
         let text_with_blobs = resp_with_blobs
             .result

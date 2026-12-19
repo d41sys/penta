@@ -32,8 +32,9 @@ pub mod workbench_settings;
 
 pub use acp::{evaluate_acp_permission, redact_acp_payload};
 pub use acp_client::{
-    AcpClient, AcpError, AcpEvent, AcpLaunch, AcpModel, AcpPermissionOption, AcpPermissionRequest,
-    AcpSessionInfo, evaluate_acp_tool_call, tool_call_command,
+    AcpClient, AcpError, AcpEvent, AcpLaunch, AcpMcpServer, AcpModel, AcpPermissionOption,
+    AcpPermissionRequest, AcpSessionInfo, evaluate_acp_tool_call, penta_mcp_server, penta_mcp_tool,
+    supports_stdio_mcp, tool_call_command,
 };
 pub use attack_chain::{
     AttackChainConfig, AttackChainReport, AttackPathChain, AttackPathStep, MAX_CHAIN_DEPTH,
