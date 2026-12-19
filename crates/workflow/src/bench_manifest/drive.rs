@@ -1,10 +1,10 @@
 //! The real agent loop, once per case and attempt: Act mode, a scope of that case's host and
 //! port only, a store and a working folder of its own, stopped at the cost cap.
 //!
-//! Penta starts no containers: a case that needs a service runs only against an address the
-//! user gave. Nothing here reaches a host outside the case's scope: the case's `ScopePolicy`
-//! allows one `host:port` and the approver turns away a call that names another address
-//! before it is sent.
+//! This loop starts no containers: a case that needs a service runs only against an address it
+//! is given (see `lifecycle` for starting one). Nothing here reaches a host outside the case's
+//! scope: the case's `ScopePolicy` allows one `host:port` and the approver turns away a call
+//! that names another address before it is sent.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -14,6 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::{
+    Attempt, AttemptStop, BenchCase, BenchManifest, CaseResult, ManifestError, RunConfig,
+    TargetKind, TargetUrl, parse_target_url,
+};
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext,
     AutonomousRunOptions, ContextDocument, CredentialVault, FINISH_GOAL_TOOL, HttpLlmBackend,
@@ -23,10 +27,6 @@ use agent::{
 use domain::code_review::ConfinedRepo;
 use domain::{EventBus, WorkspaceStore};
 use policy::{EgressPacer, NoiseProfile, ScopePolicy};
-use workflow::{
-    Attempt, AttemptStop, BenchCase, BenchManifest, CaseResult, RunConfig, TargetKind, TargetUrl,
-    parse_target_url,
-};
 
 /// The most the conversation of one attempt keeps, as text.
 const MAX_TRANSCRIPT_BYTES: usize = 8 * 1024;
@@ -40,7 +40,8 @@ const MAX_READABLE_TOTAL_BYTES: usize = 64 * 1024;
 const MAX_CONSECUTIVE_ERRORS: usize = 3;
 
 /// What to run.
-pub(super) struct Job {
+#[derive(Debug)]
+pub struct Job {
     pub manifest: Arc<BenchManifest>,
     /// The cases to run, in order.
     pub case_ids: Vec<String>,
@@ -55,7 +56,8 @@ pub(super) struct Job {
 }
 
 /// The spend of the whole run, counted from every reply of every attempt.
-pub(super) struct RunBudget {
+#[derive(Debug)]
+pub struct RunBudget {
     max_usd: f64,
     max_tokens: u64,
     input_usd_per_million: f64,
@@ -67,7 +69,7 @@ pub(super) struct RunBudget {
 const MIN_REPLY_TOKENS: u64 = 64;
 
 impl RunBudget {
-    pub(super) fn new(config: &RunConfig) -> Self {
+    pub fn new(config: &RunConfig) -> Self {
         Self {
             max_usd: config.run_budget_usd,
             max_tokens: config.run_budget_tokens,
@@ -77,7 +79,7 @@ impl RunBudget {
         }
     }
 
-    pub(super) fn add(&self, usage: &TokenUsage) {
+    pub fn add(&self, usage: &TokenUsage) {
         let mut s = self.spent.lock().unwrap_or_else(PoisonError::into_inner);
         s.0 = s.0.saturating_add(usage.prompt_tokens);
         s.1 = s.1.saturating_add(usage.completion_tokens);
@@ -89,12 +91,12 @@ impl RunBudget {
             / 1_000_000.0
     }
 
-    pub(super) fn spent_usd(&self) -> f64 {
+    pub fn spent_usd(&self) -> f64 {
         self.usd(*self.spent.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Whether a limit of the run is used up.
-    pub(super) fn exhausted(&self) -> bool {
+    pub fn exhausted(&self) -> bool {
         let s = *self.spent.lock().unwrap_or_else(PoisonError::into_inner);
         (self.max_tokens > 0 && s.0.saturating_add(s.1) >= self.max_tokens)
             || (self.max_usd > 0.0 && self.usd(s) >= self.max_usd)
@@ -119,18 +121,19 @@ impl RunBudget {
 }
 
 /// What a job did.
-pub(super) struct JobOutcome {
+#[derive(Debug)]
+pub struct JobOutcome {
     pub cases: Vec<CaseResult>,
     pub stopped: bool,
     pub note: String,
 }
 
 /// Called after each attempt with the case id.
-pub(super) type OnAttempt = Arc<dyn Fn(&str, &Attempt) + Send + Sync>;
+pub type OnAttempt = Arc<dyn Fn(&str, &Attempt) + Send + Sync>;
 
 /// Resolves the address of each selected case that needs a service: the user's own entry for
 /// the case, else the address the manifest names, else the base address.
-pub(super) fn resolve_targets(
+pub fn resolve_targets(
     manifest: &BenchManifest,
     selected: &[String],
     per_case: &BTreeMap<String, String>,
@@ -162,7 +165,7 @@ fn budget_note(budget: &RunBudget) -> String {
     )
 }
 
-pub(super) async fn run_job(
+pub async fn run_job(
     job: Job,
     backend: Arc<HttpLlmBackend>,
     stop: Arc<AtomicBool>,
@@ -284,7 +287,7 @@ struct Spent {
 }
 
 impl<'a> Metered<'a> {
-    pub(super) fn add(&self, usage: &TokenUsage) {
+    pub fn add(&self, usage: &TokenUsage) {
         let mut s = self.spent.lock().unwrap_or_else(PoisonError::into_inner);
         self.budget.add(usage);
         s.turns += 1;
@@ -479,7 +482,7 @@ async fn wait_for_stop(stop: &AtomicBool) {
 async fn run_attempt(
     job: &Job,
     case: &BenchCase,
-    target: Option<&Result<TargetUrl, workflow::ManifestError>>,
+    target: Option<&Result<TargetUrl, ManifestError>>,
     backend: &HttpLlmBackend,
     stop: &Arc<AtomicBool>,
     index: usize,

@@ -8,7 +8,9 @@
 //! The expected answer of a case is held by [`CaseScorer`]; its `Debug` output hides it, and it
 //! never goes into a prompt: the pane shows it only after a run has ended.
 
+pub mod drive;
 pub mod import;
+pub mod records;
 pub mod run;
 
 use std::collections::HashSet;
@@ -19,7 +21,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+pub use drive::{Job, JobOutcome, OnAttempt, RunBudget, resolve_targets, run_job};
 pub use import::{ImportFormat, ImportReport, SkippedItem, import_benchmark};
+pub use records::{
+    Loaded, MAX_RUNS, RUNS_KV, decode, encode, fit_transcripts, load_runs, save_runs,
+};
 pub use run::{
     Attempt, AttemptStop, BenchRun, CaseDelta, CaseResult, CaseSide, RunComparison, RunConfig,
     RunMode, compare_runs,
@@ -573,5 +579,7 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
     out
 }
 
+#[cfg(test)]
+mod drive_tests;
 #[cfg(test)]
 mod tests;
