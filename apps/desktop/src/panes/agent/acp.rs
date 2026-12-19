@@ -1,6 +1,6 @@
 //! ACP as a backend of the chat: one live external agent session (`omp`, Claude Code, Codex,
 //! Copilot, Gemini, or a custom adapter) over stdio JSON-RPC via
-//! `penta_agent::acp_client::AcpClient`. A chat whose backend is an ACP agent is an ordinary
+//! `agent::acp_client::AcpClient`. A chat whose backend is an ACP agent is an ordinary
 //! chat of the registry: the agent's updates become its entries, and what the agent asks to
 //! run is gated by scope and the saved approval rules before the operator is asked, inline in
 //! that chat.
@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use penta_agent::acp_client::{
+use agent::acp_client::{
     AcpClient, AcpEvent, AcpLaunch, AcpModel, AcpPermissionOption, AcpPermissionRequest,
     AcpSessionInfo, evaluate_acp_tool_call, tool_call_command,
 };
-use penta_agent::redact_acp_payload;
-use penta_core::WorkspaceStore;
-use penta_policy::PolicyDecision;
+use agent::redact_acp_payload;
+use domain::WorkspaceStore;
+use policy::PolicyDecision;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use weft::Proxy;
@@ -591,14 +591,8 @@ fn proxy_ca_cert_path(workspace_dir: &Path) -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .map(|h| {
-            h.join(".penta")
-                .join("proxy-ca")
-                .join(penta_proxy::CA_CERT_FILE)
-        });
-    let ws_ca = workspace_dir
-        .join("proxy-ca")
-        .join(penta_proxy::CA_CERT_FILE);
+        .map(|h| h.join(".penta").join("proxy-ca").join(proxy::CA_CERT_FILE));
+    let ws_ca = workspace_dir.join("proxy-ca").join(proxy::CA_CERT_FILE);
     home_ca
         .filter(|p| p.is_file())
         .or_else(|| ws_ca.is_file().then_some(ws_ca))
@@ -618,7 +612,7 @@ async fn agent_launch(host: &Host, agent: &AcpAgentConfig) -> Result<AcpLaunch, 
         command: resolve_agent_command(&agent.command)?,
         env: agent_env(host, agent)?,
         cwd: host.folder.clone(),
-        search_path: penta_pty::login_path().map(std::ffi::OsStr::to_os_string),
+        search_path: pty::login_path().map(std::ffi::OsStr::to_os_string),
         proxy_url,
         ca_cert_path,
     })
@@ -824,7 +818,7 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                     client.set_model(&session, wanted).await?;
                     session.current_model = Some(wanted.to_string());
                 }
-                Ok::<_, penta_agent::AcpError>(session)
+                Ok::<_, agent::AcpError>(session)
             }
             .await;
 
@@ -958,7 +952,7 @@ pub fn probe_agent(app: &mut App, agent_id: String) {
                     .as_deref()
                     .unwrap_or("default")
                     .to_string();
-                Ok::<_, penta_agent::AcpError>(format!(
+                Ok::<_, agent::AcpError>(format!(
                     "{name}: ready ({} model(s), active: {current})",
                     session.models.len()
                 ))
@@ -1156,7 +1150,7 @@ pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>)
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_core::ApprovalRuleRecord;
+    use domain::ApprovalRuleRecord;
     use serde_json::json;
 
     use super::*;

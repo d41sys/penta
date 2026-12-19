@@ -2,7 +2,7 @@
 //! controls), one row of `§marker§` actions, and the raw HTTP template in a part filling the
 //! rest.
 
-use penta_proxy::IntruderMode;
+use proxy::IntruderMode;
 use weft::kit::{CodeEditor, MenuOption, Tone};
 use weft::{Cx, El, col, wrap_row};
 
@@ -11,7 +11,7 @@ use super::{
     plan_summary, recompute_preview, select_w,
 };
 use crate::App;
-use crate::ui::{self, Item, Kind, Size, Tokens, space, text_w};
+use ui::{self, Item, Kind, Size, Tokens, space, text_w};
 
 /// A target field never narrower than this before the toolbar folds the rest.
 const TARGET_MIN_W: f32 = 160.0;

@@ -28,7 +28,7 @@ pub(super) fn extract_and_correlate_routes_action(app: &mut App) {
                         .unwrap_or_default();
                     (graph, traffic)
                 } else {
-                    (penta_core::AssetGraph::default(), Vec::new())
+                    (domain::AssetGraph::default(), Vec::new())
                 };
                 let index = correlate_routes_with_blackbox(&routes, &graph, &traffic);
                 Ok::<_, String>((canonical_root, routes, index))
@@ -298,7 +298,7 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .options(SEVERITY_OPTIONS.map(ui::text::capitalize))
                     .selected(Some(st.variant_severity_idx))
                     .open(st.variant_severity_open)
-                    .on_open(|s, open| s.code_review.variant_severity_open = open)
+                    .on_open(|s: &mut App, open| s.code_review.variant_severity_open = open)
                     .on_choose(|s, idx| s.code_review.variant_severity_idx = idx)
                     .build(cx),
             ),
@@ -312,7 +312,7 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .options(SINK_KIND_OPTIONS)
                     .selected(Some(st.variant_sink_idx))
                     .open(st.variant_sink_open)
-                    .on_open(|s, open| s.code_review.variant_sink_open = open)
+                    .on_open(|s: &mut App, open| s.code_review.variant_sink_open = open)
                     .on_choose(|s, idx| s.code_review.variant_sink_idx = idx)
                     .build(cx),
             ),
@@ -421,7 +421,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         RulesView::Variant => 1,
         RulesView::Routes => 2,
     }))
-    .on_select(|s, _, i| {
+    .on_select(|s: &mut App, _, i| {
         s.code_review.rules_view = match i {
             1 => RulesView::Variant,
             2 => RulesView::Routes,
@@ -486,14 +486,14 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
     let st = &app.code_review;
-    let rows = penta_core::review::RULES
+    let rows = domain::review::RULES
         .iter()
         .enumerate()
         .map(|(i, r)| {
             let kind = match r.kind {
-                penta_core::review::RuleKind::Pattern => "Pattern",
-                penta_core::review::RuleKind::Taint => "Taint",
-                penta_core::review::RuleKind::Diff => "Diff",
+                domain::review::RuleKind::Pattern => "Pattern",
+                domain::review::RuleKind::Taint => "Taint",
+                domain::review::RuleKind::Diff => "Diff",
             };
             grid::Table::new(&ink, &RULE_COLS)
                 .row(
@@ -519,7 +519,7 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
         "Built-in rules",
         vec![ui::text::caption(
             t,
-            ui::count_label(penta_core::review::RULES.len(), "rule", "rules"),
+            ui::count_label(domain::review::RULES.len(), "rule", "rules"),
         )],
         grid::Table::new(&ink, &RULE_COLS).list(
             cx,
@@ -529,7 +529,7 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
             None,
         ),
     );
-    let detail = match penta_core::review::RULES.get(st.selected_rule) {
+    let detail = match domain::review::RULES.get(st.selected_rule) {
         Some(r) => ui::strip(cx, "code-review-rule-detail")
             .child(ui::text::data(t, r.id.to_string()))
             .child(ui::text::label(t, format!("Languages: {}", r.languages)))
@@ -647,7 +647,7 @@ fn opengrep_strip(app: &App, cx: &Cx) -> El<App> {
         .review
         .items
         .iter()
-        .filter(|i| i.f.engine == penta_core::review::Engine::Opengrep && !i.fixed)
+        .filter(|i| i.f.engine == domain::review::Engine::Opengrep && !i.fixed)
         .count();
     let mut strip = ui::strip(cx, "code-review-opengrep").child(ui::text::caption(
         t,

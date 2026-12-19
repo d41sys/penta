@@ -12,7 +12,7 @@ use weft::{
 use super::actions::{self as a, set_filter};
 use super::{Log, Open, Panel, Paused, grid};
 use crate::App;
-use crate::ui::{self, Item, Kind, Tokens};
+use ui::{self, Item, Kind, Tokens};
 
 const HTTPQL_EXAMPLE: &str =
     "method == \"POST\" and status >= 500 and resp.body matches /exception/i";
@@ -154,7 +154,7 @@ fn more_entries(app: &App, log: Log) -> Vec<MenuOption<App>> {
 
 /// The Logger's Live switch: new traffic appears as it is stored, or the table is frozen and
 /// counts what is stored meanwhile.
-fn live_item(app: &App, cx: &Cx, log: Log) -> (Item, f32) {
+fn live_item(app: &App, cx: &Cx, log: Log) -> (Item<App>, f32) {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let paused = log.of(app).paused;

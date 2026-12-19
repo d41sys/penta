@@ -9,7 +9,7 @@ use super::{Mode, Panel, State, writer};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::notes::preview_region;
-use crate::ui::{self, Item, Size, Tokens, form, space};
+use ui::{self, Item, Size, Tokens, form, space};
 
 const MODES: [&str; 2] = ["Formatted", "Source"];
 
@@ -115,14 +115,20 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let source = ui::part("note-source")
         .title("Markdown")
         .well(editor)
-        .build(t);
+        .build(t)
+        .w_full()
+        .grow(1.0)
+        .h(0.0);
     let body = match st.mode {
         Mode::Source => col().w_full().grow(1.0).h(0.0).child(source),
         Mode::Formatted => {
             let preview = ui::part("note-preview")
                 .title("Preview")
                 .body([preview_region(cx, "note-preview-body", &st.md)])
-                .build(t);
+                .build(t)
+                .w_full()
+                .grow(1.0)
+                .h(0.0);
             let span = app.body_span(cx, Pane::Note);
             col().w_full().grow(1.0).h(0.0).child(
                 ui::split("note-split", "Resize", &st.splits.get("note-split"), span)
@@ -148,7 +154,7 @@ fn attach_entry(app: &App) -> MenuOption<App> {
         .shell
         .active_tab()
         .map(|t| t.focus)
-        .filter(|p| *p != Pane::Note);
+        .filter(|p| p.kind != Pane::Note);
     let request = app.history.selected();
     let finding = app.findings.selected_finding().map(str::to_string);
     let mut items = Vec::new();

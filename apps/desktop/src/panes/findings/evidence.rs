@@ -3,7 +3,7 @@
 //! and the dialog that binds one more.
 
 use weft::kit::Tone;
-use weft::{Cx, El};
+use weft::{Cx, El, row};
 
 use super::model::POE_LEVELS;
 use super::{OpenMenu, Panel, pick_evidence, reload};
@@ -11,7 +11,7 @@ use crate::App;
 use crate::panes::editor::pair::{Half, Pair, Which};
 use crate::panes::history::{self};
 use crate::panes::message::{self, MenuKind, Message};
-use crate::ui::{self, form, text as role};
+use ui::{self, form, text as role};
 
 /// One exchange a finding stands on.
 pub(super) struct Exchange {
@@ -116,9 +116,24 @@ fn exchange_label(app: &App, ex: &Exchange) -> String {
     }
 }
 
+/// The evidence part of an issue, by how much room it needs.
+pub(super) enum Evidence {
+    /// The strip over the pair of the chosen exchange: takes a share of the detail's column.
+    Pair(El<App>),
+    /// No exchange is bound: the strip and one line, as tall as they are.
+    Bare(El<App>),
+}
+
 /// The evidence part of `issue`: a strip with the exchange chooser (when it stands on several)
-/// and, in the issue list, Bind; the pair of the chosen exchange under it.
-pub(super) fn part(app: &App, cx: &Cx, width: f32, issue: &super::IssueRow, bind: bool) -> El<App> {
+/// and, in the issue list, Bind; the pair of the chosen exchange under it. With no exchange
+/// bound there is no pair, only the strip and a line saying so.
+pub(super) fn part(
+    app: &App,
+    cx: &Cx,
+    width: f32,
+    issue: &super::IssueRow,
+    bind: bool,
+) -> Evidence {
     let t = cx.theme();
     let f = &app.findings;
     let all = exchanges_of(issue);
@@ -171,15 +186,31 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32, issue: &super::IssueRow, bind
                     .max_lines(2),
             )
         });
-    ui::part("findings-evidence")
-        .bar(strip)
-        .body(note.into_iter().chain([exchange_pair(
-            app,
-            cx,
-            width,
-            "No exchange is bound to this finding yet. Bind one by its History number.",
-        )]))
-        .build(t)
+    if all.is_empty() {
+        let tk = ui::Tokens::of(t);
+        let words = if bind {
+            "Bind one by its History number."
+        } else {
+            "No exchange is bound to this finding."
+        };
+        return Evidence::Bare(
+            ui::part("findings-evidence")
+                .bar(strip)
+                .body([row().w_full().pad_xy(tk.inset, ui::space::SM).child(
+                    role::label(t, words)
+                        .color(t.colors.text_muted)
+                        .key("findings-evidence-none"),
+                )])
+                .build(t)
+                .shrink(0.0),
+        );
+    }
+    Evidence::Pair(
+        ui::part("findings-evidence")
+            .bar(strip)
+            .body(note.into_iter().chain([exchange_pair(app, cx, width, "")]))
+            .build(t),
+    )
 }
 
 /// Bind an exchange to the chosen finding: its History number, the PoE level it proves and a

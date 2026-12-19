@@ -5,14 +5,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use penta_core::{Actor, EventKind};
-use penta_proxy::{CaCertFormat, WorkspaceCa};
+use domain::{Actor, EventKind};
+use proxy::{CaCertFormat, WorkspaceCa};
 use serde::Deserialize;
 
 use crate::host::{Host, ProxySettings};
 use crate::shell::browser::{self, BrowserPrefs, BrowserView, ProfileMode};
 
-const APPEARANCE_KV: &str = "weft_appearance";
 pub(crate) const TABS_KV: &str = "weft_tabs";
 const FILES_PANEL_KV: &str = "weft_files_panel";
 const LISTENER_KV: &str = "proxy_listener_json";
@@ -84,27 +83,6 @@ pub struct ProxyPage {
 }
 
 impl Host {
-    /// The saved Appearance JSON, read once while the window is set up.
-    pub fn saved_appearance(&self) -> Option<String> {
-        self.store.get_kv(APPEARANCE_KV).ok().flatten()
-    }
-
-    pub fn save_appearance(
-        &self,
-        raw: String,
-    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
-        let store = self.store.clone();
-        async move {
-            tokio::task::spawn_blocking(move || {
-                store
-                    .set_kv(APPEARANCE_KV, &raw, now_ms())
-                    .map_err(|e| e.to_string())
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        }
-    }
-
     /// The saved tab strip, read once while the window is set up.
     pub fn saved_tabs(&self) -> Option<String> {
         self.store.get_kv(TABS_KV).ok().flatten()

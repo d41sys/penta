@@ -6,12 +6,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use penta_core::{
+use domain::{
     CoverageEntryRecord, FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestRecord,
     HeaderList, PassiveAlertRecord, SlaPolicy, TrafficRecord, TrafficScheme,
 };
-use penta_protect::SecretScanner;
-use penta_proxy::{ReplayRequest, replay_request};
+use protect::SecretScanner;
+use proxy::{ReplayRequest, replay_request};
 
 use super::model::{
     ExportFormat, IssueRow, RedactedExport, TRIAGE_STATES, bind_evidence_in_store,
@@ -306,7 +306,7 @@ impl Host {
                 summary = format!("{summary} {words}");
             }
             // Pinned from writing the evidence until the retest row names it.
-            let pin = penta_core::blobs::pin();
+            let pin = domain::blobs::pin();
             let evidence_blob_hash = evidence_bytes.and_then(|bytes| blobs.put(&bytes, &pin).ok());
             let recorded = store.record_finding_retest(
                 &finding_id,
@@ -407,7 +407,7 @@ impl Host {
                     .and_then(|n| n.to_str())
                     .ok_or_else(|| "invalid report filename".to_string())?;
                 let safe_content = report_content_to_write(&path, &content)?;
-                let root = penta_policy::WorkspaceRoot::open(&workspace_dir)
+                let root = policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace root: {e}"))?;
                 let rel = std::path::Path::new("reports").join(clean_name);
                 root.write_bytes(&rel, safe_content.as_bytes())
@@ -446,14 +446,12 @@ pub(super) fn report_exists(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "invalid report filename".to_string())?;
-    let root = penta_policy::WorkspaceRoot::open(workspace_dir)
+    let root = policy::WorkspaceRoot::open(workspace_dir)
         .map_err(|e| format!("open workspace root: {e}"))?;
     match root.read_dir(Some(std::path::Path::new("reports")), REPORT_LISTING_CAP) {
         // A volume that ignores case makes `Report.html` the file `report.html`: when in doubt, ask.
         Ok(entries) => Ok(entries.iter().any(|e| e.name.eq_ignore_ascii_case(name))),
-        Err(penta_policy::FsConfinementError::Io(e))
-            if e.kind() == std::io::ErrorKind::NotFound =>
-        {
+        Err(policy::FsConfinementError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             Ok(false)
         }
         Err(e) => Err(format!("list reports: {e}")),

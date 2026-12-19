@@ -300,7 +300,7 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
             SampleInputMode::Hex => 0,
             SampleInputMode::Text => 1,
         }))
-        .on_select(|s, _, idx| {
+        .on_select(|s: &mut App, _, idx| {
             s.protect.re_sample_mode = if idx == 1 {
                 SampleInputMode::Text
             } else {
@@ -543,7 +543,7 @@ pub(super) fn view_static_re_report(
             ReDetailTab::Strings => 2,
             ReDetailTab::Yara => 3,
         }))
-        .on_select(|s, _, idx| {
+        .on_select(|s: &mut App, _, idx| {
             s.protect.re_detail_tab = match idx {
                 1 => ReDetailTab::Sections,
                 2 => ReDetailTab::Strings,

@@ -4,7 +4,7 @@ use super::*;
 use crate::panes::Pane;
 use std::time::{Duration, Instant, SystemTime};
 
-use penta_protect::SecretVault;
+use protect::SecretVault;
 use weft::Runtime;
 
 const VALUE: &str = "sk-live-Zq81-hidden-value-4417";
@@ -571,7 +571,7 @@ fn secrets_with_no_key_the_app_can_open_read_as_unreadable_with_a_way_out() {
             .as_ref()
             .unwrap()
             .store
-            .upsert_vault_secret_row(&penta_core::VaultSecretRow {
+            .upsert_vault_secret_row(&domain::VaultSecretRow {
                 canonical_key: "engagement/api/token".into(),
                 env: "engagement".into(),
                 folder: "api".into(),
@@ -882,7 +882,7 @@ fn a_press_while_a_step_runs_says_so_and_a_check_leaves_the_step_alone() {
 
 #[test]
 fn a_store_failure_is_called_a_store_failure() {
-    let text = io::describe(&penta_protect::ProtectVaultError::Store("disk full".into()));
+    let text = io::describe(&protect::ProtectVaultError::Store("disk full".into()));
     assert!(
         text.contains("workspace store") && text.contains("disk full"),
         "{text}"

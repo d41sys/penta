@@ -6,12 +6,11 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use penta_core::review::{
+use domain::review::{
     DismissReason, Level, ReviewFinding, SkippedFile, StepRole, Triage, TriageState,
 };
 
 use super::syntax::Run;
-use crate::ui;
 
 /// What is reviewed: a folder as it is now, or the files a git range changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -568,7 +567,7 @@ impl Review {
     }
 
     pub(super) fn is_excluded(&self, file: &str) -> bool {
-        self.excluded.contains(file) || penta_core::review::is_sensitive_path(file)
+        self.excluded.contains(file) || domain::review::is_sensitive_path(file)
     }
 
     pub(super) fn reason(&self) -> DismissReason {

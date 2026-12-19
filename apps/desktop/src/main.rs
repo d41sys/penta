@@ -5,15 +5,19 @@ mod backend;
 mod host;
 mod http_text;
 mod panes;
+#[cfg(test)]
+mod perf;
+#[cfg(test)]
+mod popups;
 mod shell;
-mod theme;
-mod ui;
+#[cfg(test)]
+mod testing;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use penta_core::WorkspaceEvent;
+use domain::WorkspaceEvent;
 use tokio::sync::broadcast::error::RecvError;
 use weft::kit::{CommandModel, Tone};
 use weft::{
@@ -21,6 +25,7 @@ use weft::{
     icon, row,
 };
 
+use crate::backend::user_settings::{UserSettings, WatchGuard, settings_path};
 use crate::backend::workspace_catalog::{WorkspaceCatalog, desktop_config_path};
 use crate::host::Host;
 use crate::panes::{
@@ -29,7 +34,6 @@ use crate::panes::{
     match_replace, note, notes, organizer, poc, policy_grc, privacy, protect, repeater, reverse,
     scans, scope, sequencer, sessions, settings, sitemap, terminal, tools, websockets, workflows,
 };
-use crate::shell::appearance::Appearance;
 
 pub struct App {
     /// `None` only when the workspace failed to open (`open_error` says why).
@@ -94,6 +98,10 @@ pub struct App {
     inline: bool,
     /// Incremented on every workspace switch so stale async callbacks from an old host are ignored.
     workspace_epoch: u64,
+    /// The person's settings file.
+    pub settings: UserSettings,
+    /// Keeps the settings file watched while the window is up.
+    settings_watch: Option<WatchGuard>,
 }
 
 impl App {
@@ -104,9 +112,14 @@ impl App {
             Err(e) => (None, Some(e)),
         };
         let mut shell = shell::State::default();
-        if let Some(raw) = host.as_ref().and_then(|h| h.saved_appearance()) {
-            shell.appearance = Appearance::parse(&raw);
-        }
+        let settings = UserSettings::open(
+            settings_path(inline, host.as_deref().map(|h| h.workspace_dir.as_path())),
+            |key| {
+                host.as_ref()
+                    .and_then(|h| h.store.get_kv(key).ok().flatten())
+            },
+            !inline,
+        );
         if !inline && std::env::var_os("PENTA_WEFT_WORKSPACE").is_none() {
             if let Some(cfg_path) = desktop_config_path() {
                 let mut catalog = WorkspaceCatalog::load(&cfg_path);
@@ -120,9 +133,11 @@ impl App {
                 shell.workspace_gate_open = true;
             }
         }
-        App {
+        let mut app = App {
             host,
             open_error,
+            settings,
+            settings_watch: None,
             exited: false,
             ui: None,
             shell,
@@ -172,19 +187,224 @@ impl App {
             policy_grc: policy_grc::State::default(),
             inline,
             workspace_epoch: 0,
+        };
+        for problem in app.read_settings() {
+            app.toast(Tone::Danger, problem);
+        }
+        if app.settings.take_imported() {
+            app.write_settings();
+        }
+        app
+    }
+
+    /// Take every group of the settings file into the running app. Returns why each group that
+    /// does not read keeps its defaults.
+    fn read_settings(&mut self) -> Vec<String> {
+        use ::settings::{editor, keymap, layout, rendering, terminal};
+        fn read<T: serde::de::DeserializeOwned + Default>(
+            settings: &UserSettings,
+            id: &str,
+            problems: &mut Vec<String>,
+        ) -> T {
+            let (value, problem) = settings.group(id);
+            problems.extend(problem);
+            value
+        }
+        let mut problems: Vec<String> = self
+            .settings
+            .broken()
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        let (file, shell, p) = (&self.settings, &mut self.shell, &mut problems);
+        shell.appearance = read(file, ::settings::APPEARANCE, p);
+        shell.rendering_prefs =
+            read::<rendering::RenderingPrefs>(file, rendering::GROUP, p).normalized();
+        shell.layout_prefs = read::<layout::LayoutPrefs>(file, layout::GROUP, p).normalized();
+        shell.layout_runtime.presets = read(file, layout::PRESETS_GROUP, p);
+        shell.keyboard_prefs = read(file, keymap::GROUP, p);
+        shell.terminal_prefs =
+            read::<terminal::TerminalPrefs>(file, terminal::GROUP, p).normalized();
+        shell.terminal_security_prefs =
+            read::<terminal::TerminalSecurityPrefs>(file, terminal::SECURITY_GROUP, p).normalized();
+        shell.editor_prefs = read::<editor::EditorPrefs>(file, editor::GROUP, p).normalized();
+        problems
+    }
+
+    /// Write every group as the app has it now: a file made from an earlier build's settings
+    /// keeps only what differs from the defaults.
+    fn write_settings(&mut self) {
+        use ::settings::{editor, keymap, layout, rendering, terminal};
+        let shell = &self.shell;
+        let file = &mut self.settings;
+        let done = [
+            file.set(::settings::APPEARANCE, &shell.appearance),
+            file.set(rendering::GROUP, &shell.rendering_prefs),
+            file.set(layout::GROUP, &shell.layout_prefs),
+            file.set(layout::PRESETS_GROUP, &shell.layout_runtime.presets),
+            file.set(keymap::GROUP, &shell.keyboard_prefs),
+            file.set(terminal::GROUP, &shell.terminal_prefs),
+            file.set(terminal::SECURITY_GROUP, &shell.terminal_security_prefs),
+            file.set(editor::GROUP, &shell.editor_prefs),
+        ];
+        for problem in done.into_iter().filter_map(Result::err) {
+            self.toast(Tone::Danger, problem);
         }
     }
 
-    /// Show `msg` as a toast and keep it in the notification history.
+    /// Write `value` as group `id` of the settings file. `false`, with a toast saying why,
+    /// when the file cannot take it.
+    pub fn save_setting<T: serde::Serialize + Default>(&mut self, id: &str, value: &T) -> bool {
+        match self.settings.set(id, value) {
+            Ok(()) => true,
+            Err(e) => {
+                self.toast(Tone::Danger, e);
+                false
+            }
+        }
+    }
+
+    /// The settings file changed on disk: read it and apply what it says to the window.
+    pub fn reload_settings(&mut self, act: &mut Act) {
+        match self.settings.reload() {
+            Ok(false) => act.view_unchanged(),
+            Ok(true) => self.take_settings(act, false),
+            Err(e) => self.toast(Tone::Danger, e),
+        }
+    }
+
+    /// Apply what the settings file now says to the window and to the Settings pane's drafts;
+    /// `drop_edits` takes the drafts' unsaved edits too.
+    pub fn take_settings(&mut self, act: &mut Act, drop_edits: bool) {
+        let problems = self.read_settings();
+        self.shell.appearance.apply(act);
+        self.apply_rendering(act);
+        settings::settings_changed(self, drop_edits);
+        for problem in problems {
+            self.toast(Tone::Danger, problem);
+        }
+    }
+
+    /// Apply live rendering preferences (`vsync`, `frame_rate_cap`, `scroll_speed_pct`,
+    /// `smooth_scrolling`, `emulate_media`) to the running Weft window immediately.
+    pub fn apply_rendering(&self, act: &mut Act) {
+        let r = &self.shell.rendering_prefs;
+        act.set_pacing(Pacing {
+            vsync: if r.vsync { Vsync::On } else { Vsync::Off },
+            unsteered_fps: None,
+            max_fps: match r.frame_rate_cap {
+                ::settings::rendering::FrameRateCap::Display => None,
+                ::settings::rendering::FrameRateCap::Fps120 => Some(120),
+                ::settings::rendering::FrameRateCap::Fps60 => Some(60),
+                ::settings::rendering::FrameRateCap::Fps30 => Some(30),
+            },
+        });
+        act.set_wheel(ui::wheel_for(r.scroll_speed_pct, r.smooth_scrolling));
+        let (light, dark) = self.shell.appearance.themes();
+        match r.emulate_media {
+            ::settings::rendering::MediaEmulation::None => {
+                act.set_themes(light, dark);
+                act.set_scheme(self.shell.appearance.theme.choice());
+                act.set_reduced_motion(false);
+            }
+            ::settings::rendering::MediaEmulation::ForceLight => {
+                act.set_themes(light, dark);
+                act.set_scheme(weft::SchemeChoice::Light);
+            }
+            ::settings::rendering::MediaEmulation::ForceDark => {
+                act.set_themes(light, dark);
+                act.set_scheme(weft::SchemeChoice::Dark);
+            }
+            ::settings::rendering::MediaEmulation::ReducedMotion => {
+                act.set_reduced_motion(true);
+            }
+            ::settings::rendering::MediaEmulation::MoreContrast => {
+                act.set_themes(light.more_contrast(), dark.more_contrast());
+            }
+        }
+    }
+
+    /// Show `msg` as a toast, keep it in notification history, and record a redacted structured
+    /// log entry (plus optional workspace file sink when `Settings -> Logs -> Write to file` is on).
     pub fn toast(&mut self, tone: Tone, msg: impl Into<String>) {
         let msg = ui::text::sanitize_display(msg);
+        let level = match tone {
+            Tone::Danger => domain::AppLogLevel::Error,
+            Tone::Warning => domain::AppLogLevel::Warn,
+            Tone::Success | Tone::Accent | Tone::Neutral => domain::AppLogLevel::Info,
+        };
+        if let Some(entry) = self.shell.app_logs.push(
+            host::now_ms(),
+            level,
+            "penta::desktop",
+            &msg,
+            std::collections::BTreeMap::new(),
+        ) && settings::logs_write_to_file(self)
+            && !self.inline
+            && let Some(host) = self.host.clone()
+            && let Ok(line) = serde_json::to_string(&entry)
+        {
+            let folder = host.folder.clone();
+            host.runtime().spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(root) = policy::WorkspaceRoot::open(&folder) {
+                        let mut existing = root
+                            .read_to_string("logs/penta-app.log")
+                            .unwrap_or_default();
+                        if existing.len() > 2 * 1024 * 1024 {
+                            existing.clear();
+                        }
+                        existing.push_str(&line);
+                        existing.push('\n');
+                        let _ = root.write_bytes("logs/penta-app.log", existing.as_bytes());
+                    }
+                })
+                .await;
+            });
+        }
         self.shell.push_note(tone, msg.clone());
         self.toasts.push(tone, msg);
+    }
+
+    /// Send an OS notification for an agent turn or approval request when enabled in
+    /// `Settings -> Agents -> Notifications`.
+    pub fn notify_agent(&mut self, act: &mut Act, title: &str, body: &str, needs_attention: bool) {
+        let prefs = settings::agent_notification_prefs(self);
+        let allowed = if needs_attention {
+            prefs.notify_needs_attention
+        } else {
+            prefs.notify_turn_finished
+        };
+        if !allowed || self.inline {
+            return;
+        }
+        act.notify("penta-agent", title, body);
+        if needs_attention {
+            act.set_badge("!");
+        }
     }
 
     /// A headless run (a script, `--snap`): what it shows must not change from run to run.
     pub fn headless(&self) -> bool {
         self.inline
+    }
+
+    /// Runs `done` on the UI thread once `wait` has passed. A headless run does not wait: it
+    /// runs every task where it is asked for, and a sleep there would hold its one thread.
+    pub fn later(
+        &self,
+        wait: std::time::Duration,
+        done: impl FnOnce(&mut App, &mut Act) + Send + 'static,
+    ) {
+        let wait = if self.inline {
+            std::time::Duration::ZERO
+        } else {
+            wait
+        };
+        self.spawn(
+            async move { tokio::time::sleep(wait).await },
+            move |app, act, ()| done(app, act),
+        );
     }
 
     /// Run `fut` on the host's tokio runtime, then `done(state, act, output)` on the UI thread.
@@ -219,7 +439,7 @@ impl App {
     }
 
     /// Go to `pane` where it is open; else put it in its group's island, or in a new tab.
-    pub fn open_pane(&mut self, act: &mut Act, pane: Pane) {
+    pub fn open_pane(&mut self, act: &mut Act, pane: impl Into<panes::Block>) {
         self.shell.reveal(pane);
         self.opened_active(act);
     }
@@ -362,15 +582,6 @@ impl App {
             self.shell.workspace_recent = catalog.list_recent().to_vec();
         }
 
-        let next_appearance = new_host
-            .saved_appearance()
-            .map(|raw| Appearance::parse(&raw))
-            .unwrap_or_default();
-        if next_appearance != self.shell.appearance {
-            self.shell.appearance = next_appearance;
-            next_appearance.apply(act);
-        }
-
         let new_name = new_host.name().to_owned();
         self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
         self.host = Some(Arc::clone(&new_host));
@@ -454,6 +665,20 @@ impl App {
 /// the workspace of `epoch` is the open one: an event of a workspace switched away from (its
 /// services stopping) never reaches the next one's panes. When the bridge falls behind and the
 /// bus drops events, the panes kept live by them read their data again.
+impl ui::UiState for App {
+    fn open_overflow(&self) -> Option<&str> {
+        self.shell.overflow.as_deref()
+    }
+
+    fn set_open_overflow(&mut self, key: Option<String>) {
+        self.shell.overflow = key;
+    }
+
+    fn toast(&mut self, tone: Tone, words: String) {
+        App::toast(self, tone, words);
+    }
+}
+
 fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
     let mut rx = host.bus().subscribe();
     let bridge = ui.clone();
@@ -537,22 +762,68 @@ fn view(app: &App, cx: &Cx) -> El<App> {
     // The palette last: it opens over any other popup, which stays open under it.
     let popups: Vec<El<App>> = shell::workspace_gate(app, cx)
         .into_iter()
-        .chain(settings::overlay(app, cx))
+        .chain(panes::settings::dialog(app, cx))
         .chain(panes::message::overlay(app, cx))
         .chain(shell::palette(app, cx))
         .collect();
     let toasts = toast_stack(app, cx);
+    let hud = frame_stats_hud(app, cx);
     col()
         .key("shell")
         .w_full()
         .h_full()
         .fill(t.colors.page)
         .children(toasts)
+        .children(hud)
         .children(panes::protect::vault_clock(app))
         .child(top)
         .child(stage)
         .children(footer)
         .children(popups)
+}
+
+/// Compact non-focusable top-right frame-stats HUD overlay shown when
+/// `Settings -> Rendering -> Frame rendering stats overlay` (or Monitoring HUD) is enabled.
+fn frame_stats_hud(app: &App, cx: &Cx) -> Option<El<App>> {
+    if !app.shell.rendering_prefs.show_frame_stats_hud {
+        return None;
+    }
+    let t = cx.theme();
+    let tk = ui::Tokens::of(t);
+    let (w, _) = cx.size();
+    let snap = app.shell.perf_monitor.summary();
+    let label = format!(
+        "{:.0} fps · avg {:.1} ms · p95 {:.1} ms · {} frames",
+        snap.current_fps, snap.avg_frame_ms, snap.p95_frame_ms, snap.frame_count
+    );
+    Some(
+        weft::overlay()
+            .key("shell-frame-hud")
+            .role(Role::Status)
+            .label("Frame rendering stats")
+            .no_focus()
+            .press_through(true)
+            .anchor_rect(weft::Rect::new(
+                w - tk.inset,
+                tk.bar_h + ui::space::SM,
+                0.0,
+                0.0,
+            ))
+            .placement(
+                weft::Placement::default()
+                    .side(weft::Side::Bottom)
+                    .cross(weft::Cross::End)
+                    .gap(0.0),
+            )
+            .child(
+                row()
+                    .pad_xy(ui::space::SM, ui::space::XS)
+                    .radius(tk.radius.control)
+                    .fill(t.colors.raised)
+                    .border(1.0, t.colors.line)
+                    .child(ui::text::caption(t, label)),
+            ),
+    )
 }
 
 /// How long a toast stays, in seconds: a warning or a failure longer, to be read.
@@ -735,12 +1006,25 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     let (light, dark) = appearance.themes();
     rt.set_themes(light, dark);
     rt.set_scheme(appearance.theme.choice());
+    let rendering = rt.state().shell.rendering_prefs.clone();
     rt.set_pacing(Pacing {
-        vsync: Vsync::On,
+        vsync: if rendering.vsync {
+            Vsync::On
+        } else {
+            Vsync::Off
+        },
         unsteered_fps: None,
-        ..Pacing::default()
+        max_fps: match rendering.frame_rate_cap {
+            ::settings::rendering::FrameRateCap::Display => None,
+            ::settings::rendering::FrameRateCap::Fps120 => Some(120),
+            ::settings::rendering::FrameRateCap::Fps60 => Some(60),
+            ::settings::rendering::FrameRateCap::Fps30 => Some(30),
+        },
     });
-    rt.set_wheel(ui::wheel());
+    rt.set_wheel(ui::wheel_for(
+        rendering.scroll_speed_pct,
+        rendering.smooth_scrolling,
+    ));
     rt.set_window_options(
         WindowOptions::default()
             .full_size_content()
@@ -748,7 +1032,26 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             .min_size(ui::MIN_WINDOW.0, ui::MIN_WINDOW.1)
             .remember("main"),
     );
-    rt.set_shortcuts(shell::shortcuts());
+    let kb = rt.state().shell.keyboard_prefs.clone();
+    rt.set_shortcuts(shell::shortcuts_for(&kb));
+    rt.on_key_window(|app: &mut App, act, ev| shell::dispatch_key_window(app, act, ev));
+    if !headless {
+        if !kb.global_toggle_hotkey.trim().is_empty()
+            && let Ok(chord) = ::settings::keymap::KeyChord::parse(&kb.global_toggle_hotkey, false)
+            && let Some(spec) = chord.to_weft_chord(kb.swap_ctrl_cmd)
+        {
+            let _ = rt.register_hotkey(&spec, |_: &mut App, act| act.show_main_window());
+        }
+        if !kb.quick_terminal_hotkey.trim().is_empty()
+            && let Ok(chord) = ::settings::keymap::KeyChord::parse(&kb.quick_terminal_hotkey, false)
+            && let Some(spec) = chord.to_weft_chord(kb.swap_ctrl_cmd)
+        {
+            let _ = rt.register_hotkey(&spec, |app: &mut App, act| {
+                act.show_main_window();
+                app.open_pane(act, Pane::Terminal);
+            });
+        }
+    }
     rt.on_file_choice(|app: &mut App, act, choice| {
         if choice.tag.starts_with("shell-") {
             app.on_shell_file_choice(act, choice);
@@ -781,6 +1084,42 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
         start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
         if !headless {
             shell::footer::watch(&host, &ui, rt.state().workspace_epoch);
+            let ui_hb = ui.clone();
+            let hb_epoch = rt.state().workspace_epoch;
+            let hb_store = host.store.clone();
+            host.runtime().spawn(async move {
+                let mins = tokio::task::spawn_blocking(move || {
+                    ::agent::AssistantPrefs::load(&hb_store)
+                        .ok()
+                        .filter(|p| p.enabled && p.heartbeat_interval_mins > 0)
+                        .map(|p| p.heartbeat_interval_mins)
+                })
+                .await
+                .ok()
+                .flatten();
+                let Some(mins) = mins else { return };
+                let period = std::time::Duration::from_secs(u64::from(mins) * 60);
+                let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    ui_hb.send(move |app: &mut App, act| {
+                        if app.workspace_epoch != hb_epoch {
+                            act.view_unchanged();
+                            return;
+                        }
+                        let (errs, warns, _) = app.shell.app_logs.counts();
+                        if errs > 0 {
+                            app.toast(
+                                Tone::Warning,
+                                format!("Diagnostic heartbeat: {errs} error(s), {warns} warning(s) logged."),
+                            );
+                        } else {
+                            act.view_unchanged();
+                        }
+                    });
+                }
+            });
             let ui_rest = ui.clone();
             let resume = host.resume_rest_api();
             host.runtime().spawn(async move {
@@ -794,6 +1133,12 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     }
     let handle = ui.clone();
     ui.send(move |app: &mut App, act| {
+        if !app.inline {
+            let reload = handle.clone();
+            app.settings_watch = app.settings.watch(move || {
+                reload.send(|app: &mut App, act| app.reload_settings(act));
+            });
+        }
         app.ui = Some(handle);
         shell::footer::refresh(app);
         if let Some((open, w)) = app.host.as_ref().and_then(|h| h.saved_files_panel()) {

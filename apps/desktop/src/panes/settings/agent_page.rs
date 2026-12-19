@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use penta_agent::BreakerStatus;
+use agent::BreakerStatus;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, col, el, row};
 
@@ -13,9 +13,9 @@ use crate::panes::agent::settings::{
     AcpAgentConfig, AgentSettings, AgentSettingsView, LlmKind, LlmProvider, get_settings_view,
     save_settings,
 };
-use crate::ui::{self, Kind, Tokens, space, text};
+use ui::{self, Kind, Tokens, space, text};
 
-use super::page::{Row, controls};
+use settings_ui::page::{Row, controls};
 
 #[derive(Debug, Default)]
 pub(super) struct AgentPageState {
@@ -366,7 +366,7 @@ const LLM_KINDS: [(LlmKind, &str); 3] = [
     (LlmKind::Ollama, "Ollama"),
 ];
 
-fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
+fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.agent_page;
@@ -630,7 +630,7 @@ fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
     ]
 }
 
-fn breakers_section(app: &App, cx: &Cx) -> Row {
+fn breakers_section(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let breakers = &app.scope.agent_page.breakers;
@@ -713,7 +713,7 @@ fn breakers_section(app: &App, cx: &Cx) -> Row {
     )
 }
 
-fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
+fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.agent_page;
@@ -943,7 +943,7 @@ fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
 }
 
 /// The provider, breaker and ACP rows; a placeholder row while the settings load.
-pub(super) fn model_rows(app: &App, cx: &Cx) -> Vec<Row> {
+pub(super) fn model_rows(app: &App, cx: &Cx) -> Vec<Row<App>> {
     let Some(view) = app.scope.agent_page.view.as_ref() else {
         return vec![Row::stacked(
             cx,

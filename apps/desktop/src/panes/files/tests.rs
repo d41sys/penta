@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use penta_core::code_review::GitMarks;
+use domain::code_review::GitMarks;
 use weft::Act;
 
 use super::doc::{Content, HEAD_LIMIT, VIEW_LIMIT, read_view};
@@ -200,7 +200,7 @@ fn the_tree_filters_dims_ignored_entries_and_marks_git_changes() {
 
 fn app_over(ws: &Path) -> App {
     let tmp_root = ws.parent().unwrap().join("home");
-    penta_core::init_workspace(&tmp_root.join(".penta/workspace"), "t", &[]).unwrap();
+    domain::init_workspace(&tmp_root.join(".penta/workspace"), "t", &[]).unwrap();
     App::new(&tmp_root, true)
 }
 

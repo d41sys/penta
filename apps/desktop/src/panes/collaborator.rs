@@ -1,5 +1,5 @@
 //! Collaborator (OAST) pane: built-in HTTP, DNS and SMTP callback catchers
-//! (`penta_proxy::oast`, `penta_proxy::oast_dns`, `penta_proxy::oast_smtp`), unique payload
+//! (`proxy::oast`, `proxy::oast_dns`, `proxy::oast_smtp`), unique payload
 //! identifier generation, live interaction attribution, and request, lookup and mail detail.
 
 use std::collections::{BTreeMap, HashMap};
@@ -7,15 +7,15 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use penta_core::{EventKind, OastCallbackRecord, WorkspaceEvent, WorkspaceStore};
-use penta_proxy::oast_dns::{
+use domain::{EventKind, OastCallbackRecord, WorkspaceEvent, WorkspaceStore};
+use proxy::oast_dns::{
     RunningDnsCatcher, default_answer_ip, normalize_dns_zone, start_dns_catcher,
 };
-use penta_proxy::oast_smtp::{
+use proxy::oast_smtp::{
     RunningSmtpCatcher, SMTP_LABEL, SmtpConversation, SmtpLimits, SmtpOutcome, SmtpTurn,
     smtp_payload_address, start_smtp_catcher,
 };
-use penta_proxy::{
+use proxy::{
     RunningOastCatcher, attribute_oast_callback, generate_oast_identifier, reachable_callback_addr,
     start_oast_catcher,
 };
@@ -28,7 +28,7 @@ use crate::App;
 use crate::host::Host;
 use crate::panes::Pane;
 use crate::panes::editor::pair::{self, Half, Pair};
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role};
 
 const SETTINGS_KV: &str = "collaborator_settings";
 const IDENTIFIERS_KV: &str = "collaborator_identifiers";
@@ -1507,7 +1507,7 @@ fn copy_text(app: &mut App, act: &mut Act, text: String, label: &str) {
 // ---- View rendering -----------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`): what called back, and the payloads handed out.
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "collaborator-tab",
         ["Interactions", "Payloads"],

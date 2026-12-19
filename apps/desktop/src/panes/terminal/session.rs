@@ -7,7 +7,7 @@
 //! per UI turn and waits until the UI took it, so a flood holds the program back rather than
 //! piling up in memory.
 //!
-//! The check itself is inside the shell (see `penta_pty`): Enter at a prompt makes the hook ask
+//! The check itself is inside the shell (see `pty`): Enter at a prompt makes the hook ask
 //! this pane's [`PaneGate`], which decides with the scope's lock and the saved rules, may ask
 //! the operator, and answers; a refused line is never run. A shell without the hook is
 //! unchecked, and the pane says so (`Checking`).
@@ -16,9 +16,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
-use penta_core::WorkspaceStore;
-use penta_policy::{PolicyDecision, ScopePolicy};
-use penta_pty::{
+use domain::WorkspaceStore;
+use policy::{PolicyDecision, ScopePolicy};
+use pty::{
     Checking, CommandGate, GateHandle, Integration, Mark as PtyMark, PasteRefused, PtyConfig,
     PtyIo, PtyOutput, PtySession, Unchecked, Verdict,
 };
@@ -286,6 +286,7 @@ pub(super) async fn spawn_pty_session_on_host(
     sid: String,
     cols: u16,
     rows: u16,
+    prefs: settings::terminal::TerminalPrefs,
     ui: Proxy<App>,
 ) -> Result<Started, String> {
     let proxy_url = host
@@ -305,11 +306,11 @@ pub(super) async fn spawn_pty_session_on_host(
     cfg.cols = cols.max(MIN_PTY_GRID.0);
     cfg.rows = rows.max(MIN_PTY_GRID.1);
     // Settings › Terminal › Shell and the native prompt.
-    crate::panes::settings::terminal_launch(&host.store, &mut cfg)?;
+    crate::panes::settings::terminal_launch(&prefs, &mut cfg)?;
     // The shell's hooks (zsh and bash) check each command line before the shell runs it and
     // throw away input typed while a program ran. A shell that cannot get them does not start.
     cfg.integration_dir = Some(
-        penta_pty::install_shell_integration(&integration_root()?)
+        pty::install_shell_integration(&integration_root()?)
             .map_err(|e| format!("Could not set up the shell's hooks: {e}"))?,
     );
     cfg.gate = Some(GateHandle::new(PaneGate {
@@ -505,12 +506,16 @@ pub(super) async fn read_output(
         };
         let (took, taken) = oneshot::channel();
         let sid_ui = sid.clone();
-        ui.send(move |app: &mut App, _| {
+        ui.send(move |app: &mut App, act| {
+            let clipboard = app.shell.terminal_security_prefs.clipboard_write;
             let Some(tab) = app.terminal.tab_by_id_mut(&sid_ui) else {
                 return;
             };
-            let replies = tab.take_output(out);
+            let (replies, events) = tab.take_program_output(out, clipboard);
             let pasted = tab.take_pending_paste();
+            for event in events {
+                super::osc::apply(app, act, &sid_ui, event);
+            }
             if let Some(cmd) = pasted {
                 paste_to_pty(app, &sid_ui, cmd, Input::Keys);
             }

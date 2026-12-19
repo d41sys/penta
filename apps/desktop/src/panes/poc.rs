@@ -10,8 +10,8 @@ use std::future::Future;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 
-use penta_core::HeaderList;
-use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+use domain::HeaderList;
+use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use weft::kit::{Banner, CodeEditor, Slider, SliderModel, Tone};
@@ -22,7 +22,7 @@ use crate::host::{Detail, Host};
 use crate::http_text::{parse_request, parse_response};
 use crate::panes::Pane;
 use crate::panes::message::Message;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, space, text as role};
 
 /// PoC pages are served under this hostname, never `127.0.0.1`: browsers ignore ports when
 /// deciding same-site, so `127.0.0.1` would count as same-site with loopback targets.
@@ -1464,7 +1464,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "poc-tab",
         ["CSRF", "Clickjacking"],

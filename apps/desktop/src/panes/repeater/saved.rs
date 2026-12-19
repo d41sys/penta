@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
-use penta_core::HeaderList;
-use penta_proxy::replay::{HttpVersion, RedirectMode, RedirectStop};
-use penta_proxy::{decode_body_b64, encode_body_b64};
+use domain::HeaderList;
+use proxy::replay::{HttpVersion, RedirectMode, RedirectStop};
+use proxy::{decode_body_b64, encode_body_b64};
 use serde_json::{Map, Value, json};
 
 use super::groups::TabGroup;
@@ -298,11 +298,11 @@ fn read_history(value: Option<&Value>) -> (Vec<Sent>, Option<usize>) {
 
 fn read_group(value: &Value) -> Option<TabGroup> {
     let row = value.as_object()?;
-    let color = str_of(row, "color").filter(|c| crate::theme::HIGHLIGHTS.contains(c));
+    let color = str_of(row, "color").filter(|c| ui::theme::HIGHLIGHTS.contains(c));
     Some(TabGroup {
         id: str_of(row, "id")?.to_string(),
         name: str_of(row, "name")?.to_string(),
-        color: color.unwrap_or(crate::theme::HIGHLIGHTS[0]).to_string(),
+        color: color.unwrap_or(ui::theme::HIGHLIGHTS[0]).to_string(),
         collapsed: row.get("collapsed") == Some(&Value::Bool(true)),
     })
 }

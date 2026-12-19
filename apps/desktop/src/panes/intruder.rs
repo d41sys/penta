@@ -1,6 +1,6 @@
 //! Intruder pane: Positions, Payloads, Settings (request engine and grep) and Results, wired
-//! directly to `penta_proxy::preview_intruder_attack`, `penta_proxy::builtin_intruder_presets`,
-//! and `penta_proxy::run_intruder_attack` under workspace `ScopePolicy` and `EgressPacer`.
+//! directly to `proxy::preview_intruder_attack`, `proxy::builtin_intruder_presets`,
+//! and `proxy::run_intruder_attack` under workspace `ScopePolicy` and `EgressPacer`.
 
 mod host;
 mod payloads;
@@ -13,10 +13,10 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use penta_core::HeaderList;
-use penta_proxy::payloads::PayloadSet;
-use penta_proxy::replay::RedirectMode;
-use penta_proxy::{
+use domain::HeaderList;
+use proxy::payloads::PayloadSet;
+use proxy::replay::RedirectMode;
+use proxy::{
     AttackControl, GrepSettings, IntruderAttack, IntruderConfig, IntruderMode, IntruderPreview,
     IntruderRow, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS, ResourcePool,
     builtin_intruder_presets, preview_intruder_attack,
@@ -30,7 +30,7 @@ use crate::panes::Pane;
 use crate::panes::editor::pair;
 use crate::panes::history::HistoryDetail;
 use crate::panes::message::Message;
-use crate::ui::{self, Item, Kind, Size, Tokens, space, text_w};
+use ui::{self, Item, Kind, Size, Tokens, space, text_w};
 
 use host::ControlAction;
 pub use sets::EditablePayloadSet;
@@ -420,7 +420,7 @@ impl State {
             Ok(attack) => {
                 self.build_error = None;
                 let preview = preview_intruder_attack(&attack);
-                self.samples = penta_proxy::payloads::build_payload_lists(
+                self.samples = proxy::payloads::build_payload_lists(
                     &attack.payload_sets,
                     &preview.positions,
                     SAMPLE_PAYLOADS,
@@ -450,7 +450,7 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 }
 
 /// The header's sub-tabs (`panes::subtabs`); Results counts its rows.
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     let at = Tab::ALL
         .iter()
         .position(|&x| x == app.intruder.tab)
@@ -605,7 +605,7 @@ pub(super) fn plan_summary(s: &State) -> String {
 
 /// The end of every section's toolbar: Start attack (the pane's one primary action), or while
 /// an attack runs its progress, Pause or Resume, and Stop. Also how wide they are together.
-pub(super) fn attack_items(app: &App, cx: &Cx) -> (Vec<Item>, f32) {
+pub(super) fn attack_items(app: &App, cx: &Cx) -> (Vec<Item<App>>, f32) {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.intruder;
@@ -991,7 +991,7 @@ fn request_config(
     })
 }
 
-/// Build a `penta_proxy::IntruderAttack` from the current pane state.
+/// Build a `proxy::IntruderAttack` from the current pane state.
 pub fn build_attack(state: &State) -> Result<IntruderAttack, String> {
     let origin = parse_target_origin(&state.target)?;
     let request = request_config(state, &origin, false)?;
@@ -1285,7 +1285,10 @@ mod tests {
         assert_eq!(s.tab, Tab::Positions);
         assert_eq!(s.position_count(), 1);
         assert!(s.build_error.is_none());
-        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Intruder);
+        assert_eq!(
+            app.shell.tabs[app.shell.active].focus,
+            Pane::Intruder.into()
+        );
 
         // A binary body is refused: the template stays as it was.
         let binary = Message {
@@ -1577,7 +1580,7 @@ mod tests {
         s.payload_sets[0]
             .rules
             .push(sets::EditableRule::new(sets::RuleKind::Case(
-                penta_proxy::payloads::CaseRule::Upper,
+                proxy::payloads::CaseRule::Upper,
             )));
         s.refresh_preview();
         assert_eq!(s.samples, Ok(vec![vec!["A".to_string(), "BC".to_string()]]));

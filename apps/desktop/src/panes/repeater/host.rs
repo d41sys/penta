@@ -7,21 +7,21 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use penta_core::{
+use domain::{
     Actor, AssetKind, AssetNode, AuthMacroRecord, EventKind, HeaderList, SessionCookieRecord,
     WorkspaceStore,
 };
-use penta_plugins::{Tier0ProbeResult, run_tier0_http_probe};
-use penta_proxy::group_send::{
+use plugins::{Tier0ProbeResult, run_tier0_http_probe};
+use proxy::group_send::{
     GroupRequest, GroupSendMode, GroupSendOutcome, has_vault_placeholders, send_group,
     text_has_vault_placeholders,
 };
-use penta_proxy::race::{LastByteRaceReport, run_last_byte_race};
-use penta_proxy::replay::ReplayOptions;
-use penta_proxy::{AuthMacroOutcome, ReplayRequest, decode_body_for_text, execute_auth_macro};
+use proxy::race::{LastByteRaceReport, run_last_byte_race};
+use proxy::replay::ReplayOptions;
+use proxy::{AuthMacroOutcome, ReplayRequest, decode_body_for_text, execute_auth_macro};
 use serde_json::json;
 
-use crate::host::{Host, request_hooks_enabled, unapplied_routing};
+use crate::host::{Host, unapplied_routing};
 
 /// Workspace KV key of the saved Repeater tabs, shared with React (`REPEATER_TABS_KV`).
 const REPEATER_TABS_KV: &str = "repeater_tabs_v2";
@@ -68,8 +68,14 @@ pub(crate) fn refuse_vault_placeholders<'a>(
 
 fn refuse_unapplied(store: &WorkspaceStore, framed: bool) -> Result<(), String> {
     let mut unapplied = unapplied_routing(store)?;
-    if framed && request_hooks_enabled(store)? {
-        unapplied.push("Luau request hooks");
+    if framed
+        && store
+            .list_luau_hooks()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|h| h.enabled && h.phase == "request")
+    {
+        unapplied.push("Luau request hooks (group/race send)");
     }
     if unapplied.is_empty() {
         return Ok(());

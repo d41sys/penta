@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use penta_plugins::{LicenseClass, PluginManifest};
+use ::plugins::{LicenseClass, PluginManifest};
 use weft::kit::{Banner, SwitchSize, Tone};
 use weft::md::Markdown;
 use weft::{Align, Builtin, Cursor, Cx, El, col, row};
@@ -19,7 +19,7 @@ use super::plugins::{self, Failure, Work, license_tone, license_warning};
 use super::{ExtensionsTab, State};
 use crate::App;
 use crate::panes::tools::LoadedPlugin;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
 
 /// What is chosen in the Installed list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,7 +224,7 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
         });
     }
     for t in &st.templates {
-        let parsed = penta_proxy::parse_yaml_template(&t.yaml_text);
+        let parsed = proxy::parse_yaml_template(&t.yaml_text);
         let active = parsed.as_ref().is_ok_and(|p| p.active.is_some());
         let state = match &parsed {
             Err(e) => StateCell::of("Invalid", Tone::Danger, e.clone()),
@@ -768,7 +768,7 @@ fn script_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
         InstalledView::Output => 1,
         InstalledView::Errors => 2,
     }))
-    .on_select(|app, _, i| {
+    .on_select(|app: &mut App, _, i| {
         app.extensions.catalog.installed_view = match i {
             1 => InstalledView::Output,
             2 => InstalledView::Errors,
@@ -1093,7 +1093,7 @@ fn available_detail(app: &App, cx: &Cx, size: Size, a: &Available) -> El<App> {
             tier: p.tier,
             source: m.map_or_else(|| "Penta registry".to_string(), |m| source_of(m, true)),
             license: &p.license,
-            class: penta_plugins::classify_license(&p.license),
+            class: ::plugins::classify_license(&p.license),
             perms: &a.permissions,
             needs: m
                 .and_then(|m| m.requirements().ok())
@@ -1419,8 +1419,8 @@ fn guide_section(cx: &Cx, cat: &Catalog, guide: &str) -> El<App> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_core::AuditTemplateRecord;
-    use penta_proxy::sample_audit_template_yaml;
+    use domain::AuditTemplateRecord;
+    use proxy::sample_audit_template_yaml;
 
     use super::super::data::ScriptRecord;
     use super::*;

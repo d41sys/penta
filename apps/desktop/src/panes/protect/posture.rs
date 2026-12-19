@@ -372,7 +372,7 @@ pub(super) fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
                             statuses.iter().map(|s| s.label()),
                         )
                         .selected(at)
-                        .on_select(move |s, _, i| {
+                        .on_select(move |s: &mut App, _, i| {
                             if let (Some(item), Some(next)) =
                                 (s.protect.posture_checks.get_mut(idx), statuses.get(i))
                             {

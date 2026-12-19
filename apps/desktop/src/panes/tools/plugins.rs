@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use penta_plugins::{DomainSuiteMeta, ParamKind};
-use penta_policy::PolicyDecision;
+use plugins::{DomainSuiteMeta, ParamKind};
+use policy::PolicyDecision;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cursor, Cx, El, KeyEvent, col, row};
 
@@ -17,7 +17,7 @@ use super::{OpenMenu, State};
 use crate::App;
 use crate::backend::approval_gate;
 use crate::panes::{Pane, terminal};
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
 
 /// The list's keyboard focus target.
 const LIST_KEY: &str = "tools-plugin-list";
@@ -85,7 +85,7 @@ impl State {
     }
 
     /// The tool `id` is chosen: its guide, a fresh form and the command of its first action.
-    pub(super) fn choose_tool(&mut self, id: &str, store: Option<&penta_core::WorkspaceStore>) {
+    pub(super) fn choose_tool(&mut self, id: &str, store: Option<&domain::WorkspaceStore>) {
         if !self.catalog.iter().any(|t| t.plugin.id == id) {
             return;
         }
@@ -119,7 +119,7 @@ impl State {
     }
 
     /// Asks the policy about the command in the bar.
-    fn judge(&mut self, store: Option<&penta_core::WorkspaceStore>) {
+    fn judge(&mut self, store: Option<&domain::WorkspaceStore>) {
         let cmd = self.shown_or_selected().and_then(|t| self.command(t).ok());
         self.run.gate = store
             .zip(cmd)
@@ -270,7 +270,7 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     .placeholder("Search tools")
     .leading_icon(Builtin::Search)
     .clearable(true)
-    .on_change(|app, _, v| app.tools.plugin_query = v)
+    .on_change(|app: &mut App, _, v| app.tools.plugin_query = v)
     .build(cx)
     .w_full();
     let search = row().w(search_w).child(search);
@@ -556,7 +556,7 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         ));
     }
     if !sel.license.is_empty() {
-        let class = penta_plugins::classify_license(&sel.license);
+        let class = plugins::classify_license(&sel.license);
         facts.push(form::row(
             cx,
             "tools-guide-license",
@@ -639,7 +639,7 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 // ---- The run form --------------------------------------------------------------------------------
 
 /// The help under an option: what the manifest says of it, and whether it has to be in scope.
-fn help_of(key: &str, spec: &penta_plugins::ActionParam) -> String {
+fn help_of(key: &str, spec: &plugins::ActionParam) -> String {
     let mut help = spec.description.clone().unwrap_or_default();
     let mut add = |note: &str| {
         if !help.is_empty() {
@@ -666,7 +666,7 @@ fn option_row(
     size: Size,
     index: usize,
     key: &str,
-    spec: &penta_plugins::ActionParam,
+    spec: &plugins::ActionParam,
 ) -> El<App> {
     let row_key = format!("tools-opt-{key}-row");
     let field_key = format!("tools-opt-{key}");

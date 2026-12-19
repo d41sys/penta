@@ -1,8 +1,8 @@
 //! The selected scan: a summary row with its controls, the progress line, then Issues (with
 //! the chosen issue's evidence and proof exchange), Requests and Log.
 
-use penta_proxy::active::{AuditIssue, Confidence};
-use penta_proxy::api_scan::EndpointFinding;
+use proxy::active::{AuditIssue, Confidence};
+use proxy::api_scan::EndpointFinding;
 use weft::kit::{Banner, ContextMenu, MenuOption, ProgressBar, Tone};
 use weft::{Act, Align, Builtin, ContextEvent, Cx, El, col, row};
 
@@ -14,7 +14,7 @@ use super::model::{
 use crate::App;
 use crate::panes::editor::pair::{Half, Pair, Which};
 use crate::panes::message::{self, MenuKind, Message};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, grid, space, text as role};
 
 fn confidence_label(c: Confidence) -> &'static str {
     match c {

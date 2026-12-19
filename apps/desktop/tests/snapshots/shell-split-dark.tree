@@ -131,7 +131,10 @@ generic #shell @0,0,1512,949 hov
             text @219.43,513.5,316.65,18 t="Start it, then turn Intercept on to hold requests here."
             button #intercept-start-proxy @332.38,539.5,90.73,32 lb="Start proxy" tab
              text @344.38,547.5,66.73,16 t="Start proxy"
-       generic #shell-island-intercept-focus @0,80,755.5,2
+       generic #shell-island-intercept-focus @0,41,755.5,1
+       generic @0,926,755.5,1
+       generic @0,41,1,886
+       generic @754.5,41,1,886
      separator #shell-gutter-4 @755.5,41,1,886 lb="Resize split right"
       generic @755.5,41,1,886
       generic @751.5,41,9,886

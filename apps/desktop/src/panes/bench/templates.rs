@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use penta_workflow::{
+use serde_json::json;
+use workflow::{
     EVAL_SUITE_SCHEMA_VERSION, EvalBudget, EvalOracleKind, EvalSampleSpec, EvalSuiteSpec,
     TokenPricing,
 };
-use serde_json::json;
 
 pub(super) const SUITE_LABELS: [&str; 3] =
     ["Cyber eval", "Prompt-injection ASR", "Tool-use canary"];

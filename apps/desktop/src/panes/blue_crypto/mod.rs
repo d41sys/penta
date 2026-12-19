@@ -10,10 +10,10 @@
 //! - **Detection** ([`detection`]): Sigma rules (`sigma-rust`) run over captured traffic mapped to
 //!   log-like events, with per-rule test cases; YARA and Falco on Penta's subset interpreter.
 //! - **Audit tools** ([`audit`]): OAuth 2 and OIDC, SAML, nonce and timing, key zeroization and
-//!   the known-answer tests (`penta_proxy::crypto_audit`).
+//!   the known-answer tests (`proxy::crypto_audit`).
 //! - **CTI and forensics** ([`cti`]): CISA KEV and STIX against the workspace, audit-log
-//!   compromise assessment, purple-team MTTD (`penta_core::{cti, forensics}`).
-//! - **IR tabletop** ([`tabletop`]): NIST SP 800-61r3 scenarios with scoring (`penta_agent`).
+//!   compromise assessment, purple-team MTTD (`domain::{cti, forensics}`).
+//! - **IR tabletop** ([`tabletop`]): NIST SP 800-61r3 scenarios with scoring (`agent`).
 //!
 //! Nothing is seeded. A tab with nothing in it says so, and its demo data is loaded on request
 //! and held in memory only.
@@ -33,34 +33,34 @@ mod tests;
 
 use std::collections::BTreeSet;
 
-use penta_agent::{
+use agent::{
     IrPhase, PhaseScoreSummary, TabletopAfterActionReport, TabletopScenario, TabletopSession,
     builtin_tabletop_scenarios,
 };
-use penta_core::{
+use domain::{
     AssetGraph, AuditLogSource, CompromiseAssessmentReport, CtiCorrelationReport, ForensicSeverity,
     ForensicTimeline, KevEntry, PurpleMttdReport, PurpleSimulationEvent, StixBundleSummary,
     compute_purple_mttd, correlate_cti_with_assets, ingest_audit_timeline, parse_kev_catalog,
     parse_stix_bundle, run_compromise_assessment,
 };
-use penta_proxy::{
+use proxy::{
     CryptoAuditCategory, CryptoAuditFinding, CryptoAuditSeverity, CryptoVectorSuiteReport,
     MIN_TIMING_SAMPLES_PER_CLASS, NonceSample, OAuthFlowSample, TimingAnalysisReport,
     analyze_timing_side_channel, audit_key_zeroization_source, audit_oauth_oidc_flow,
     audit_saml_assertion, detect_nonce_iv_reuse, run_crypto_test_vectors,
 };
-use penta_workflow::{DetectionRuleKind, DetectionTestCase};
 use serde_json::json;
 use weft::kit::{CodeEditor, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cursor, Cx, El, Role, TextAlign, col, row};
+use workflow::{DetectionRuleKind, DetectionTestCase};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::FadeScroll;
-use crate::ui::tool::{
+use ui::FadeScroll;
+use ui::tool::{
     detail, note, option_row, preview, region, result_scroll, select_w, summary, tone_ink,
 };
-use crate::ui::{self, Item, Kind, Tokens, grid, space};
+use ui::{self, Item, Kind, Tokens, grid, space};
 
 use samples::*;
 
@@ -122,7 +122,7 @@ pub struct State {
 // ---- Entry points -------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections("blue-crypto-tabs", TAB_LABELS, app.blue_crypto.tab.index())
 }
 
@@ -238,7 +238,7 @@ fn tool(app: &App, cx: &Cx, key: &str, width: f32, input: El<App>, result: El<Ap
 }
 
 /// The primary Run button on a tool's input bar, as a toolbar item.
-fn run_item(cx: &Cx, key: &str, label: &str, f: impl Fn(&mut App) + 'static) -> Item {
+fn run_item(cx: &Cx, key: &str, label: &str, f: impl Fn(&mut App) + 'static) -> Item<App> {
     let t = cx.theme();
     Item::new(
         ui::button(cx, key, label, Kind::Primary)
@@ -250,7 +250,7 @@ fn run_item(cx: &Cx, key: &str, label: &str, f: impl Fn(&mut App) + 'static) -> 
 }
 
 /// A select on a tool's input bar, as a toolbar item.
-fn select_item(cx: &Cx, select: El<App>, options: &[&str], max: f32) -> Item {
+fn select_item(cx: &Cx, select: El<App>, options: &[&str], max: f32) -> Item<App> {
     Item::new(select, select_w(cx.theme(), options, max))
 }
 

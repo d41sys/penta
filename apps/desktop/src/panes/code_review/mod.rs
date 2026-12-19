@@ -3,7 +3,7 @@
 //! threat model.
 //!
 //! Review reads a folder (through `ConfinedRepo`) or the files a range changed (through the
-//! hardened git runner), scans them with the engine in `penta_core::review` (regex rules and
+//! hardened git runner), scans them with the engine in `domain::review` (regex rules and
 //! tree-sitter taint for JavaScript, TypeScript and Python), and keeps findings and the
 //! reviewer's decisions in the workspace store. SARIF 2.1.0 comes in and goes out; Opengrep
 //! or Semgrep run only when asked, in the sandbox, with no network.
@@ -30,7 +30,7 @@ mod live;
 
 use std::path::PathBuf;
 
-use penta_core::{
+use domain::{
     CodeReviewAnnotationInput, CodeReviewAnnotationRecord, CodeReviewCoverageSummary,
     CodeReviewDiff, CodeReviewError, CodeReviewFileRecord, CodeReviewStatus, ConfinedRepo,
     DiffLineKind, FileChangeKind, HotspotCategory, HotspotScore, IntakeSource, PriorityTier,
@@ -38,19 +38,19 @@ use penta_core::{
     build_triage_queue, export_triage_queue_csv, export_triage_queue_markdown, parse_intake_json,
     parse_unified_diff, rank_diff_hotspots, scan_text_hotspots,
 };
-use penta_workflow::{
+use weft::kit::{Banner, CodeEditor, Dialog, MenuOption, Tone};
+use weft::{Act, Builtin, Cx, El, col};
+use workflow::{
     OpengrepVariantRule, RouteJumpIndex, SourceRoute, StrideError, SystemArchitectureInput,
     ThreatModelReport, ThreatSeverity, VariantError, VariantFindingInput, VariantSinkKind,
     correlate_routes_with_blackbox, extract_routes_from_repo, generate_opengrep_variant_rule,
     generate_stride_atlas_threat_model,
 };
-use weft::kit::{Banner, CodeEditor, Dialog, MenuOption, Tone};
-use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
 
 use self::bridges::*;
 use self::diff::*;
@@ -387,7 +387,7 @@ fn open_at_line(app: &mut App, act: &mut Act, path: String, line: u32) {
     scan::open_file(app, act, path, Some(line));
 }
 
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections("code-review-tabs", TAB_LABELS, app.code_review.tab.index())
 }
 

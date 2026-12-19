@@ -45,9 +45,9 @@ expect repeater-response-t6 text contains "asked": {
 # Headers and Hex views of the same response: the shared headers table, as History shows it.
 press repeater-response-mode:1
 settle
-expect repeater-response-t1-n text = Start line
-expect repeater-response-t1-v text = HTTP/1.1 200 OK
-expect repeater-response-t2-n text = content-type
+expect repeater-response-t0-n text = Start line
+expect repeater-response-t0-v text = HTTP/1.1 200 OK
+expect repeater-response-t1-n text = content-type
 press repeater-response-mode:3
 settle
 expect repeater-response-t0 text contains 48 54 54 50 2f 31 2e 31

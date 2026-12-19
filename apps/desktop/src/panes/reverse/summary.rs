@@ -1,13 +1,13 @@
 //! The file summary part (what the file is, how it is protected, where its bytes are random)
 //! and the Headers tab (the same in full: protections, signature, libraries, entitlements).
 
-use penta_core::re::{Arch, Format, Protection, SignatureKind};
+use domain::re::{Arch, Format, Protection, SignatureKind};
 use weft::kit::Tone;
 use weft::{Align, Cx, El, col, el, row, wrap_row};
 
 use super::{Doc, choose_slice};
 use crate::App;
-use crate::ui::{self, FadeScroll, Tokens, form, grid, space, text};
+use ui::{self, FadeScroll, Tokens, form, grid, space, text};
 
 pub(super) fn hex(addr: u64) -> String {
     format!("0x{addr:x}")

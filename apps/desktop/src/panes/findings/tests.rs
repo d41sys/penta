@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use penta_core::{
+use domain::{
     FindingEvidenceRecord, FindingRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord,
     TrafficRecord, WorkspaceStore,
 };

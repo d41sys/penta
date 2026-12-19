@@ -62,7 +62,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             .options(EXPORT_FORMAT_LABELS)
             .selected(Some(st.export_format.index()))
             .open(st.export_format_open)
-            .on_open(|s, open| s.policy_grc.checks.export_format_open = open)
+            .on_open(|s: &mut App, open| s.policy_grc.checks.export_format_open = open)
             .on_choose(|s, idx| {
                 s.policy_grc.checks.export_format = ExportFormat::from_index(idx);
                 render_active_export(s, false);

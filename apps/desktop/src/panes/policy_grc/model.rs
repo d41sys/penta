@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use penta_core::grc::catalogue::Catalogue;
-use penta_core::grc::posture::{
+use domain::grc::catalogue::Catalogue;
+use domain::grc::posture::{
     self, ControlState, EvidenceLink, EvidenceRef, GapKind, ImplStatus, Posture, date_of_ms,
 };
 use weft::kit::Tone;
@@ -16,8 +16,8 @@ use super::checks::Checks;
 use super::host::{Candidate, Entry, Opened, Source};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::listing::{Cache, Listing, stamp};
-use crate::ui::{Held, SplitState};
+use ui::listing::{Cache, Listing, stamp};
+use ui::{Held, SplitState};
 
 /// The sub-tabs, in the header's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,7 +68,7 @@ pub enum Load {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct GapRow {
     pub(super) index: usize,
-    pub(super) kinds: Vec<penta_core::grc::posture::GapKind>,
+    pub(super) kinds: Vec<domain::grc::posture::GapKind>,
 }
 
 /// The framework the workspace chose.
@@ -366,7 +366,7 @@ impl State {
     }
 
     /// The control chosen, when the open catalogue has it.
-    pub fn selected_control(&self) -> Option<&penta_core::grc::catalogue::CatControl> {
+    pub fn selected_control(&self) -> Option<&domain::grc::catalogue::CatControl> {
         let open = self.open.as_ref()?;
         let at = open.cat.position(self.selected.as_deref()?)?;
         open.cat.controls.get(at)

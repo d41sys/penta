@@ -99,7 +99,7 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
         bar = bar.end(Item::new(
             ui::segmented("protect-secrets-view", "Result", views)
                 .selected(Some(usize::from(st.secrets_view == SecretsView::Redacted)))
-                .on_select(|s, _, i| {
+                .on_select(|s: &mut App, _, i| {
                     s.protect.secrets_view = if i == 1 {
                         SecretsView::Redacted
                     } else {

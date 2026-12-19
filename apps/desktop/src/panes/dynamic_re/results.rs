@@ -8,7 +8,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use penta_policy::WorkspaceRoot;
+use policy::WorkspaceRoot;
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, KeyEvent, Role, ScrollState, col, list};
 
@@ -16,7 +16,7 @@ use super::trace::{self, Parsed};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::notes::list_confined_workspace_files;
-use crate::ui::{self, Held, Item, Kind, Size, grid, part};
+use ui::{self, Held, Item, Kind, Size, grid, part};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Source {
@@ -263,7 +263,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .options(st.files.iter().cloned())
         .selected(None)
         .open(st.files_open)
-        .on_open(|s, open| {
+        .on_open(|s: &mut App, open| {
             s.dynamic_re.results.files_open = open;
             if open {
                 list_files(s);
@@ -581,7 +581,7 @@ fn results_part(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     };
     let view = ui::segmented("dynamic-re-results-mode", "Show", modes)
         .selected(Some(selected))
-        .on_select(|s, _, i| {
+        .on_select(|s: &mut App, _, i| {
             s.dynamic_re.results.mode = if i == 0 { Mode::Calls } else { Mode::Strings };
         })
         .build(cx);

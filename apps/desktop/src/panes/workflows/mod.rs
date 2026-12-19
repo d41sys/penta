@@ -10,19 +10,19 @@ mod suites;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use penta_plugins::{DomainSuiteMeta, PluginRegistry, RegistryEntry};
-use penta_policy::ActionRisk;
-use penta_workflow::{
+use plugins::{DomainSuiteMeta, PluginRegistry, RegistryEntry};
+use policy::ActionRisk;
+use weft::kit::{MenuOption, Tone};
+use weft::{Act, Align, Builtin, Cursor, Cx, El, TextAlign, col, row};
+use workflow::{
     CbomReadinessReport, CryptoAssetFinding, QuantumPosture, SuiteId, WorkflowMode,
     WorkflowNodeKind, WorkflowSpec, analyze_cbom_text, builtin_workflows,
 };
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Align, Builtin, Cursor, Cx, El, TextAlign, col, row};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::tool::tone_ink;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
+use ui::tool::tone_ink;
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
 
 const DEFAULT_CBOM_INPUT: &str = "ssl_ecdh_curve X25519MLKEM768;\n\
 legacy_cert RSA-2048;\n\
@@ -154,7 +154,7 @@ pub fn build_workflow_cli_command(workspace_dir: &str, workflow_id: &str) -> Str
     format!("penta workflow run --workspace '{escaped}' --workflow {workflow_id}")
 }
 
-/// Build a fallback `PluginRegistry` from `penta_workflow::builtin_workflows()` when no
+/// Build a fallback `PluginRegistry` from `workflow::builtin_workflows()` when no
 /// `registry/registry.json` is found on disk.
 pub fn build_fallback_registry() -> PluginRegistry {
     let mut by_suite: BTreeMap<String, DomainSuiteMeta> = BTreeMap::new();
@@ -558,7 +558,7 @@ fn posture_label_tone(posture: QuantumPosture) -> (&'static str, Tone) {
 // ---- View ---------------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections("workflows-tabs", TAB_LABELS, app.workflows.tab.index())
 }
 

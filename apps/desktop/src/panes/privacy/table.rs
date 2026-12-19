@@ -12,7 +12,7 @@ use std::rc::Rc;
 use weft::{Act, Align, Cx, El, KeyEvent, Role, ScrollState, col, list};
 
 use crate::App;
-use crate::ui::{self, Held, grid};
+use ui::{self, Held, grid};
 
 /// The rows one table lists, as places in the data behind it, in the order shown.
 pub(super) struct Listing {

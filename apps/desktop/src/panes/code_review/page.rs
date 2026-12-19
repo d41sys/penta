@@ -1,7 +1,7 @@
 //! The Review section assembled: its toolbar (what is reviewed), the files and findings on
 //! the left, the code over the chosen finding on the right, and the dialogs.
 
-use penta_core::review::DismissReason;
+use domain::review::DismissReason;
 use weft::kit::{Banner, CodeEditor};
 use weft::{Align, col, row};
 
@@ -204,7 +204,7 @@ fn dismiss_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .options(DismissReason::ALL.map(DismissReason::label))
         .selected(Some(r.reason))
         .open(r.reason_open)
-        .on_open(|s, open| s.code_review.review.reason_open = open)
+        .on_open(|s: &mut App, open| s.code_review.review.reason_open = open)
         .on_choose(|s, i| s.code_review.review.reason = i)
         .build(cx);
     let note = ui::text_area("code-review-dismiss-note", "Note", r.note.clone())
@@ -249,7 +249,7 @@ fn link_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             .options(r.link_choices.iter().map(|c| c.1.clone()))
             .selected(r.link_pick)
             .open(r.link_open)
-            .on_open(|s, open| s.code_review.review.link_open = open)
+            .on_open(|s: &mut App, open| s.code_review.review.link_open = open)
             .on_choose(|s, i| s.code_review.review.link_pick = Some(i))
             .build(cx)
     };

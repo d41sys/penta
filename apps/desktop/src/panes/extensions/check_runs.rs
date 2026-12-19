@@ -136,7 +136,7 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
                     st.check_limit_text.as_str(),
                 )
                 .placeholder("1000")
-                .on_change(|app, _, v| app.extensions.check_limit_text = v)
+                .on_change(|app: &mut App, _, v| app.extensions.check_limit_text = v)
                 .build(cx)
                 .w(120.0),
             )],

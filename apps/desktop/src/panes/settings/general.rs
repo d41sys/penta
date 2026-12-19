@@ -4,10 +4,10 @@ use weft::kit::Tone;
 use weft::{Align, Cx, col, row};
 
 use super::change;
-use super::page::{self, Group, Row};
 use crate::App;
 use crate::shell::browser::{BrowserPrefs, ProfileMode};
-use crate::ui::{self, Size, Tokens, text};
+use settings_ui::page::{self, Group, Row};
+use ui::{self, Size, Tokens, text};
 use weft::kit::Choice;
 
 pub(super) fn load(app: &mut App) {
@@ -16,7 +16,7 @@ pub(super) fn load(app: &mut App) {
     }
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
     vec![
         browser_group(app, cx),
         Group::new(
@@ -27,7 +27,7 @@ pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group> {
                 "Reopen tabs",
                 "Open the tabs the workspace had when you closed it. Off starts with one HTTP History tab.",
                 app.shell.appearance.restore_tabs,
-                |s, act, on| change(s, act, |ap| ap.restore_tabs = on),
+                |s: &mut App, act, on| change(s, act, |ap| ap.restore_tabs = on),
             )],
         ),
     ]
@@ -55,7 +55,7 @@ fn save_browser_prefs(app: &mut App, prefs: BrowserPrefs) {
 /// What the testing browser rows say about it.
 const BROWSER_NOTE: &str = "Open browser starts it through the proxy with the Penta CA trusted. Chrome for Testing and Chromium do not update themselves or ask you to sign in, so runs stay repeatable.";
 
-fn browser_group(app: &App, cx: &Cx) -> Group {
+fn browser_group(app: &App, cx: &Cx) -> Group<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let Some(view) = &app.scope.browsers else {

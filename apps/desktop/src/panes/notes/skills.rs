@@ -1,6 +1,6 @@
 //! Methodology playbook skills.
 
-use penta_agent::{
+use agent::{
     ImportedSkillPackage, SkillPackage, import_skill_package, list_skill_packages,
     remove_skill_package, set_skill_package_enabled,
 };
@@ -240,9 +240,7 @@ fn import_found(app: &mut App, name: String) {
         return;
     };
     let ws = host.workspace_dir.clone();
-    let source = ws
-        .join(penta_agent::skill_packages::PACKAGES_DIR)
-        .join(&name);
+    let source = ws.join(agent::skill_packages::PACKAGES_DIR).join(&name);
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || import_skill_package(&ws, &source))

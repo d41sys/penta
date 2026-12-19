@@ -4,20 +4,20 @@
 
 use std::collections::BTreeMap;
 
-use penta_policy::ActionRisk;
-use penta_workflow::{
+use policy::ActionRisk;
+use weft::kit::{Banner, MenuOption, Tone};
+use weft::{Act, Builtin, Cx, El, col};
+use workflow::{
     BenchRun, RunMode, WorkflowSpec, export_inspect_eval_log_json, export_inspect_task_json,
     find_builtin_workflow, import_inspect_eval_log_json,
 };
-use weft::kit::{Banner, MenuOption, Tone};
-use weft::{Act, Builtin, Cx, El, col};
 
 use super::store;
 use super::templates::{SUITE_LABELS, SuiteTemplate, builtin_suite_template};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::{Pane, tools};
-use crate::ui::{self, Item, Size, Tokens, grid};
+use ui::{self, Item, Size, Tokens, grid};
 
 const GENAI_PLUGIN_IDS: [&str; 4] = ["promptfoo", "garak", "pyrit", "inspect-ai"];
 const BODY: &str = "bench-inspect-body";
@@ -320,7 +320,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         InspectView::Plugins => 1,
         InspectView::Workflow => 2,
     }))
-    .on_select(|s, _, idx| {
+    .on_select(|s: &mut App, _, idx| {
         s.bench.inspect.view = match idx {
             1 => InspectView::Plugins,
             2 => InspectView::Workflow,
@@ -340,7 +340,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .options(SUITE_LABELS)
                     .selected(Some(st.suite.index()))
                     .open(st.suite_open)
-                    .on_open(|s, open| s.bench.inspect.suite_open = open)
+                    .on_open(|s: &mut App, open| s.bench.inspect.suite_open = open)
                     .on_choose(|s, i| choose_suite(s, SuiteTemplate::from_index(i)))
                     .max_w(240.0)
                     .build(cx),

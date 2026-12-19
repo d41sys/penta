@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use penta_core::{BlobStore, FindingRecord, HeaderList, TrafficRecord, WorkspaceStore};
+use domain::{BlobStore, FindingRecord, HeaderList, TrafficRecord, WorkspaceStore};
 use weft::kit::Tone;
 
 use super::autonomous::update_setup;
@@ -326,7 +326,7 @@ pub fn set_attached(app: &mut App, kind: DocKind, source: String, on: bool) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_core::{TrafficScheme, TrafficState, TrafficTool};
+    use domain::{TrafficScheme, TrafficState, TrafficTool};
 
     use super::*;
 
@@ -334,7 +334,7 @@ mod tests {
     fn a_request_document_leaves_credentials_out_and_keeps_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let blobs = BlobStore::open(dir.path().join("blobs")).unwrap();
-        let pin = penta_core::blobs::pin();
+        let pin = domain::blobs::pin();
         let body = blobs.put(b"{\"id\":101}", &pin).unwrap();
         let mut request_headers = HeaderList::new();
         request_headers.push("Host", "shop.example");

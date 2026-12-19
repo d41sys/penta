@@ -14,19 +14,19 @@
 //! Find comments, Find scripts and Find references show what they find in a dialog
 //! ([`State`], drawn by [`overlay`]) with Copy. Open response in browser and Request in
 //! browser use the testing browser, which goes through the proxy: the response is served
-//! sandboxed from `penta_proxy::show`, never written to a file.
+//! sandboxed from `proxy::show`, never written to a file.
 
 use std::rc::Rc;
 
-use penta_core::store::TrafficAnnotationPatch;
-use penta_core::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
-use penta_proxy::codegen::{pastes_as_typed, printf_command, shell_escape, shell_line};
-use penta_proxy::linkfinder::{self, Script};
-use penta_proxy::{ReplayRequest, SnippetLang, decode_body_for_text, generate_request_snippet};
+use domain::store::TrafficAnnotationPatch;
+use domain::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
+use proxy::codegen::{pastes_as_typed, printf_command, shell_escape, shell_line};
+use proxy::linkfinder::{self, Script};
+use proxy::{ReplayRequest, SnippetLang, decode_body_for_text, generate_request_snippet};
 use weft::kit::{Dialog, MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col};
 
-use penta_policy::{ScopePolicy, ScopeRule, ScopeRuleKind};
+use policy::{ScopePolicy, ScopeRule, ScopeRuleKind};
 
 use crate::App;
 use crate::host::{Detail, record_url};
@@ -36,8 +36,8 @@ use crate::panes::{
     Pane, comparer, decoder, findings, history, intruder, organizer, poc, repeater, scans,
     sequencer, settings,
 };
-use crate::theme;
-use crate::ui::{self, Tokens, grid, space, text as role};
+use ui::theme;
+use ui::{self, Tokens, grid, space, text as role};
 
 /// One recorded or held exchange, as much of it as the sender has.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1013,9 +1013,9 @@ fn show_response(app: &mut App, msg: &Message) {
         app.toast(Tone::Neutral, "The message has no response.");
         return;
     };
-    let (head, body) = penta_proxy::show::split(resp);
+    let (head, body) = proxy::show::split(resp);
     let staged = if is_text_type(&header_value(head, "content-type").unwrap_or_default()) {
-        penta_proxy::show::stage(head, body, Some(&url)).map_err(|e| e.to_string())
+        proxy::show::stage(head, body, Some(&url)).map_err(|e| e.to_string())
     } else {
         Err("Penta holds this response as text only, so it cannot show it as received. Open it from History, which keeps the bytes.".to_string())
     };
@@ -1056,7 +1056,7 @@ fn stage_record(
     let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
     let body = match headers.get_joined("content-encoding") {
         Some(enc) => {
-            penta_proxy::encoding::decode_http_body(Some(&enc), &raw, penta_proxy::show::MAX_BYTES)
+            proxy::encoding::decode_http_body(Some(&enc), &raw, proxy::show::MAX_BYTES)
                 .map_err(|e| format!("the {enc} body could not be decoded: {e}"))?
                 .bytes
         }
@@ -1067,7 +1067,7 @@ fn stage_record(
         "HTTP/1.1 {}\r\nContent-Type: {content_type}",
         record.status_code
     );
-    penta_proxy::show::stage(&head, &body, Some(url)).map_err(|e| e.to_string())
+    proxy::show::stage(&head, &body, Some(url)).map_err(|e| e.to_string())
 }
 
 /// The value of header `name` in a response head (status line, then header lines).
@@ -1329,10 +1329,10 @@ mod tests {
     }
 
     fn rule(kind: ScopeRuleKind, host: &str) -> ScopeRule {
-        ScopeRule::try_from(penta_policy::ScopeRuleSpec {
+        ScopeRule::try_from(policy::ScopeRuleSpec {
             kind,
             enabled: true,
-            protocol: penta_policy::ScopeProtocol::Any,
+            protocol: policy::ScopeProtocol::Any,
             host: host.to_string(),
             host_regex: false,
             port: None,

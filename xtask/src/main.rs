@@ -1,0 +1,181 @@
+//! Cross-OS workspace automation (`cargo xtask <cmd>`) for macOS, Linux, and Windows.
+
+use std::collections::BTreeSet;
+use std::env;
+use std::process::{Command, ExitCode};
+
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct CargoMetadata {
+    packages: Vec<Package>,
+    workspace_members: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    id: String,
+    name: String,
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    kind: Option<String>,
+}
+
+/// Layer-1 pure-data crates must never depend on runtime, domain, CLI, UI, async, or DB crates.
+const PURE_DATA_CRATES: &[&str] = &["protocol", "settings"];
+const FORBIDDEN_IN_PURE_DATA: &[&str] = &[
+    "tokio", "rusqlite", "reqwest", "hyper", "weft", "domain", "policy", "protect", "proxy", "pty",
+    "re", "remote", "plugins", "agent", "workflow", "lab", "host", "cli", "daemon", "penta",
+];
+
+/// Layer-1 `os` must stay free of higher workspace layers and async/DB/UI engines.
+const FORBIDDEN_IN_OS: &[&str] = &[
+    "tokio", "rusqlite", "reqwest", "weft", "domain", "policy", "protect", "proxy", "pty", "re",
+    "remote", "plugins", "agent", "workflow", "lab", "host", "cli", "daemon", "penta",
+];
+
+/// The UI crates are drawn over any state: they know the UI engine and the pure-data crates,
+/// never a feature, a store or the app.
+const UI_CRATES: &[&str] = &["ui", "settings_ui", "workspace"];
+const FORBIDDEN_IN_UI: &[&str] = &[
+    "tokio", "rusqlite", "reqwest", "hyper", "domain", "policy", "protect", "proxy", "pty", "re",
+    "remote", "plugins", "agent", "workflow", "lab", "host", "cli", "daemon", "penta",
+];
+
+fn run(program: &str, args: &[&str]) -> Result<(), String> {
+    let status = Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|e| format!("failed to launch `{program}`: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "`{program} {}` exited with {status}",
+            args.join(" ")
+        ));
+    }
+    Ok(())
+}
+
+fn check_layers() -> Result<(), String> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .map_err(|e| format!("failed to run `cargo metadata`: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`cargo metadata` failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let meta: CargoMetadata = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("failed to parse `cargo metadata`: {e}"))?;
+    let members: BTreeSet<&str> = meta.workspace_members.iter().map(String::as_str).collect();
+    let mut errors: Vec<String> = Vec::new();
+
+    for pkg in meta
+        .packages
+        .iter()
+        .filter(|p| members.contains(p.id.as_str()))
+    {
+        if pkg.name.starts_with("penta-") {
+            errors.push(format!(
+                "workspace package `{}` must not use a redundant `penta-` prefix",
+                pkg.name
+            ));
+        }
+        for dep in &pkg.dependencies {
+            if dep.kind.as_deref() == Some("dev") {
+                continue;
+            }
+            if dep.name == "penta" && pkg.name != "penta" {
+                errors.push(format!(
+                    "workspace crate `{}` must not depend on `apps/desktop` (`penta`)",
+                    pkg.name
+                ));
+            }
+            if PURE_DATA_CRATES.contains(&pkg.name.as_str())
+                && FORBIDDEN_IN_PURE_DATA.contains(&dep.name.as_str())
+            {
+                errors.push(format!(
+                    "pure foundation crate `{}` must not depend on `{}`",
+                    pkg.name, dep.name
+                ));
+            }
+            if UI_CRATES.contains(&pkg.name.as_str())
+                && FORBIDDEN_IN_UI.contains(&dep.name.as_str())
+            {
+                errors.push(format!(
+                    "UI crate `{}` must not depend on `{}`",
+                    pkg.name, dep.name
+                ));
+            }
+            if pkg.name == "os" && FORBIDDEN_IN_OS.contains(&dep.name.as_str()) {
+                errors.push(format!(
+                    "OS boundary crate `os` must not depend on `{}`",
+                    dep.name
+                ));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(())
+}
+
+fn check_all() -> Result<(), String> {
+    run("cargo", &["fmt", "--all", "--", "--check"])?;
+    check_layers()?;
+    run(
+        "cargo",
+        &[
+            "clippy",
+            "--workspace",
+            "--exclude",
+            "penta",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    run("cargo", &["test", "--workspace", "--exclude", "penta"])?;
+    run(
+        "cargo",
+        &[
+            "clippy",
+            "-p",
+            "penta",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    run("cargo", &["test", "-p", "penta"])?;
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cmd = env::args().nth(1).unwrap_or_else(|| "help".to_string());
+    let res = match cmd.as_str() {
+        "layers" => check_layers(),
+        "check" => check_all(),
+        _ => {
+            println!("Usage: cargo xtask <layers|check>");
+            Ok(())
+        }
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("xtask failed:\n{err}");
+            ExitCode::FAILURE
+        }
+    }
+}

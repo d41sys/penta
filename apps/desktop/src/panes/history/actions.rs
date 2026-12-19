@@ -1,7 +1,7 @@
 //! What History's controls and row menu do: the detail read, annotations, Send to Repeater,
 //! scope, copies, Copy Code, HAR, purges, saved filters and the column choice.
 
-use penta_core::store::{DeletedTraffic, TrafficAnnotationPatch};
+use domain::store::{DeletedTraffic, TrafficAnnotationPatch};
 use weft::kit::{MenuOption, Tone};
 use weft::{Act, ContextEvent, Cx};
 
@@ -10,7 +10,6 @@ use super::{Log, NoteEdit, grid, reload};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, MenuKind, Message, Part};
-use crate::ui;
 
 /// The detail follows the selection; at most one read is in flight, and when it lands the
 /// newest selection is read next, so a run of arrow keys reads the row it stops on.
@@ -683,7 +682,7 @@ pub fn revert_filter(app: &mut App, log: Log) {
 
 #[cfg(test)]
 mod tests {
-    use penta_core::store::{DeletedTraffic, KeptReason, KeptTraffic};
+    use domain::store::{DeletedTraffic, KeptReason, KeptTraffic};
     use weft::kit::Tone;
 
     use super::{blob_failure_message, deletion_message};

@@ -10,7 +10,7 @@ use weft::md::Markdown;
 use weft::{Align, Builtin, Cx, El, Justify, Role, col, el, icon, row, wrap_row};
 
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind, Parts, Tokens, color, space, text};
+use ui::{self, FadeScroll, Kind, Parts, Tokens, color, space, text};
 
 thread_local! {
     /// The widest the message column gets, set for each view pass by [`set_column`].

@@ -9,11 +9,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use url::Url;
 
-use penta_agent::{
+use agent::{
     CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome, OwaspTop10, compute_finding_fingerprint,
     owasp_top10_for_cwe, owasp_top10_for_vuln_class,
 };
-use penta_core::{
+use domain::{
     AttestationInput, CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane,
     FindingRecord, FindingRetestRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord,
     SlaPolicy, WorkspaceStore, default_cvss4_for_finding, enrich_findings,
@@ -21,8 +21,8 @@ use penta_core::{
     export_findings_csv, export_findings_json, export_findings_markdown, export_findings_pdf,
     export_findings_sarif, finding_is_open, redact_enriched_findings,
 };
-use penta_protect::SecretScanner;
-use penta_proxy::ReplayResponse;
+use protect::SecretScanner;
+use proxy::ReplayResponse;
 use serde_json::json;
 
 use crate::host::now_ms;
@@ -328,7 +328,7 @@ pub fn weekly_trend(rows: &[IssueRow], now_ms: i64, weeks: usize) -> Vec<WeekCou
 /// of the Penta check whose id it is (active check slugs, API rule ids, passive rule ids).
 pub fn owasp_class_of(vuln_class: &str) -> Option<OwaspTop10> {
     owasp_top10_for_vuln_class(vuln_class).or_else(|| {
-        penta_proxy::issue_defs::find(vuln_class.trim())
+        proxy::issue_defs::find(vuln_class.trim())
             .and_then(|d| d.cwe)
             .and_then(owasp_top10_for_cwe)
     })
@@ -1060,7 +1060,7 @@ pub fn promote_passive_alert_in_store(
     Ok((rec, true))
 }
 
-/// Validate a coverage ledger entry using `penta_agent::CoverageOutcome::parse`.
+/// Validate a coverage ledger entry using `agent::CoverageOutcome::parse`.
 pub fn validate_coverage_entry(
     id: String,
     surface: String,
@@ -1190,7 +1190,7 @@ fn render_laid_out(
     workspace_name: &str,
     scope: &[String],
     format: ExportFormat,
-    enriched: &[penta_core::EnrichedFinding],
+    enriched: &[domain::EnrichedFinding],
 ) -> Result<RedactedExport, String> {
     let lanes: HashMap<String, FindingLane> = store
         .list_finding_lifecycles()

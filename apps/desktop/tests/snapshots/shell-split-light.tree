@@ -298,7 +298,10 @@ generic #shell @0,0,1512,949
                     generic #history-response-view-l0 @0,703,755.5,20 i=0
                      text #history-response-t0 @16,705,170.61,16 t="HTTP/1.1 204 No Content"
           generic #history-split:grab @0,476,755.5,9
-       generic #shell-island-history-focus @0,80,755.5,2
+       generic #shell-island-history-focus @0,41,755.5,1
+       generic @0,926,755.5,1
+       generic @0,41,1,886
+       generic @754.5,41,1,886
      separator #shell-gutter-4 @755.5,41,1,886 lb="Resize split right"
       generic @755.5,41,1,886
       generic @751.5,41,9,886

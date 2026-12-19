@@ -2,8 +2,8 @@
 //! Tauri command React's History uses: `purge_traffic_cmd`, `export_traffic_har_json` and the
 //! exchange detail with its exact body bytes for the Hex view.
 
-use penta_core::store::DeletedTraffic;
-use penta_core::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore, export_traffic_har};
+use domain::store::DeletedTraffic;
+use domain::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore, export_traffic_har};
 
 use crate::host::{Detail, Host};
 use crate::panes::editor::view::DetailView;
@@ -92,9 +92,7 @@ impl Host {
                 };
                 let har = export_traffic_har(&records, Some(&blobs));
                 let raw = serde_json::to_string_pretty(&har).map_err(|e| e.to_string())?;
-                Ok(penta_protect::SecretScanner::new()
-                    .redact_text_for_export(&raw)
-                    .0)
+                Ok(protect::SecretScanner::new().redact_text_for_export(&raw).0)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -135,7 +133,7 @@ impl Host {
         let workspace_dir = self.workspace_dir.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                let root = penta_policy::WorkspaceRoot::open(&workspace_dir)
+                let root = policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace folder: {e}"))?;
                 let folder = match ids.as_slice() {
                     [_] => std::path::PathBuf::from(EXPORT_DIR),
@@ -169,11 +167,10 @@ impl Host {
         let workspace_dir = self.workspace_dir.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                let root = penta_policy::WorkspaceRoot::open(&workspace_dir)
+                let root = policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace folder: {e}"))?;
                 let rel = std::path::Path::new(EXPORT_DIR).join(&file_name);
-                let (safe, _) =
-                    penta_protect::SecretScanner::new().redact_text_for_export(&content);
+                let (safe, _) = protect::SecretScanner::new().redact_text_for_export(&content);
                 root.write_bytes(&rel, safe.as_bytes())
                     .map_err(|e| format!("write {}: {e}", rel.display()))?;
                 Ok(workspace_dir.join(rel).display().to_string())
@@ -250,7 +247,7 @@ fn version(r: &TrafficRecord) -> &str {
 /// `first`, the header lines, a blank line and `body`, CRLF-separated as on the wire, with
 /// secrets redacted (the head always, the body when it is text).
 fn raw_message(first: &str, headers_json: &str, body: &[u8]) -> Vec<u8> {
-    let scanner = penta_protect::SecretScanner::new();
+    let scanner = protect::SecretScanner::new();
     let mut head = format!("{first}\r\n");
     for (name, value) in HeaderList::from_json(headers_json)
         .unwrap_or_default()

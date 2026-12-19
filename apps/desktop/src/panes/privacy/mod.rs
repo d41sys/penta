@@ -38,7 +38,7 @@ use self::store::{SAVED_KEY, Writer};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::editor;
-use crate::ui::{self, Kind};
+use ui::{self, Kind};
 
 const TAB_LABELS: [&str; 4] = ["Inventory", "PII in traffic", "Requests", "Exports"];
 
@@ -194,7 +194,7 @@ fn load(app: &mut App) {
 // ---- Entry points -------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     let mut tabs = super::sections("privacy-tabs", TAB_LABELS, app.privacy.tab.index());
     let open = app
         .privacy

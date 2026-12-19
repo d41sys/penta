@@ -6,7 +6,7 @@
 //! shared Pretty, Headers, Raw and Hex, and the jar and the macros are not part of one request
 //! but what every replay of the workspace shares, which is what a setting is.
 
-use penta_proxy::replay::RedirectMode;
+use proxy::replay::RedirectMode;
 use weft::kit::Tone;
 use weft::{Builtin, Cx, El, col, wrap_row};
 
@@ -16,7 +16,7 @@ use super::{
     toggle_reuse_connection, toggle_unpack,
 };
 use crate::App;
-use crate::ui::{self, Kind, Tokens, form};
+use ui::{self, Kind, Tokens, form};
 
 pub(super) const KEY: &str = "repeater-settings";
 /// Wide enough for a row's words beside its control.

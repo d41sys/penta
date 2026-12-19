@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use penta_agent::lesson_gate::{
+use agent::lesson_gate::{
     LessonGateError, LessonStage, PromotionVerifier, StagedLesson, promote_staged_lesson,
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
-use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficQueryRow, TrafficSort};
-use penta_core::{
+use domain::store::{TrafficPage, TrafficQueryFilter, TrafficQueryRow, TrafficSort};
+use domain::{
     Actor, CommandAuditRecord, EventKind, FindingRecord, LlmTurnRecord, SlaPolicy, WorkspaceEvent,
     WorkspaceStore,
 };
@@ -339,7 +339,7 @@ pub struct TrafficStats {
     pub hosts: Vec<(String, u64)>,
     /// One more than [`DURATION_BOUNDS_MS`]; counts only exchanges with a recorded time.
     pub durations: [u64; DURATION_BOUNDS_MS.len() + 1],
-    pub tools: Vec<(penta_core::TrafficTool, u64)>,
+    pub tools: Vec<(domain::TrafficTool, u64)>,
 }
 
 /// Counts exchanges one by one so a workspace is never held in memory whole.
@@ -350,7 +350,7 @@ pub struct TrafficTally {
     methods: HashMap<String, u64>,
     hosts: HashMap<String, u64>,
     durations: [u64; DURATION_BOUNDS_MS.len() + 1],
-    tools: Vec<(penta_core::TrafficTool, u64)>,
+    tools: Vec<(domain::TrafficTool, u64)>,
 }
 
 impl TrafficTally {

@@ -2,7 +2,7 @@
 //! identity, the owner's own response first) and, under a chosen cell, the shared message pair
 //! with what the cell means in plain words. Nothing shows in the pair until a cell is chosen.
 
-use penta_core::TrafficRecord;
+use domain::TrafficRecord;
 use weft::kit::{ContextMenu, MenuOption, ProgressBar, Tone};
 use weft::{Align, Builtin, Cx, El, col, el, row};
 
@@ -18,8 +18,8 @@ use crate::panes::Pane;
 use crate::panes::editor::pair::{Half, Pair, Status, Which};
 use crate::panes::filter_form::{Form, chip, chip_w, chips, line};
 use crate::panes::message::{self, MenuKind};
-use crate::theme;
-use crate::ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
+use ui::theme;
+use ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
 
 /// The width of the filter panel.
 const FILTER_W: f32 = 380.0;
@@ -228,7 +228,7 @@ fn toolbar(app: &App, cx: &Cx, width: f32, counts: VerdictCounts, shown: usize) 
             .options(["Newest", "Most serious", "Host"])
             .selected(Some(sort_idx))
             .open(s.open_menu == Some(OpenMenu::Sort))
-            .on_open(|app, open| {
+            .on_open(|app: &mut App, open| {
                 app.authz.open_menu = open.then_some(OpenMenu::Sort);
             })
             .on_choose(|app, idx| {

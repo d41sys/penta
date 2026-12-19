@@ -9,8 +9,8 @@ use super::{
     save_rename,
 };
 use crate::App;
-use crate::ui::{self, Kind, form, space};
-use penta_core::store::ORGANIZER_DEFAULT_COLLECTION_ID;
+use domain::store::ORGANIZER_DEFAULT_COLLECTION_ID;
+use ui::{self, Kind, form, space};
 
 /// New collection: its name and Create.
 pub(super) fn new_collection(o: &State, cx: &Cx) -> Vec<El<App>> {

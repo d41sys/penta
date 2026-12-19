@@ -6,7 +6,7 @@
 //!   comments left out. Nothing in it is fetched, run or styled;
 //! - anything else has no render (the Raw view shows it). To see a page as a browser draws it,
 //!   use the message menu's Open response in browser, which serves it sandboxed through the
-//!   proxy (`penta_proxy::show`).
+//!   proxy (`proxy::show`).
 
 use std::sync::LazyLock;
 

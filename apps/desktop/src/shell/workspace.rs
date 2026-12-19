@@ -9,7 +9,7 @@ use weft::{Align, Builtin, Cx, El, Icon, OpenOptions, col, el, icon, row};
 use super::footer::fit_middle;
 use super::{icons, now_ms, topbar::ago};
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind, Tokens, space, text};
+use ui::{self, FadeScroll, Kind, Tokens, space, text};
 
 /// The dialog's width.
 const DIALOG_W: f32 = 640.0;
@@ -77,9 +77,9 @@ pub(super) fn saved_tab_count(folder: &std::path::Path) -> Option<usize> {
         folder.to_path_buf(),
     ]
     .into_iter()
-    .find(|d| penta_core::WorkspaceLayout::from_root(d).db_file.is_file())?;
-    let layout = penta_core::WorkspaceLayout::from_root(data);
-    let store = penta_core::WorkspaceStore::open(&layout.db_file).ok()?;
+    .find(|d| domain::WorkspaceLayout::from_root(d).db_file.is_file())?;
+    let layout = domain::WorkspaceLayout::from_root(data);
+    let store = domain::WorkspaceStore::open(&layout.db_file).ok()?;
     let raw = store.get_kv(super::host::TABS_KV).ok().flatten()?;
     let saved: serde_json::Value = serde_json::from_str(&raw).ok()?;
     Some(saved.get("tabs")?.as_array()?.len()).filter(|n| *n > 0)
@@ -247,7 +247,8 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                 false,
                 path_w,
             )
-            .hover_fill(ui::color::hover(t))
+            // No fill under the pointer: the row itself does nothing, and a fill there is the
+            // grey of the Open button on it.
             .child(
                 ui::button(cx, &format!("shell-gate-open-{i}"), "Open", Kind::Quiet)
                     .on_press(move |s: &mut App, a| s.switch_workspace(a, open.clone()))
@@ -286,8 +287,18 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
             .align(Align::Center)
             .child(text::label(t, "Workspaces").color(t.colors.text_body))
             .child(el().grow(1.0));
+        // The three kinds are one choice: they stand in one track, the chosen one raised.
+        let mut kinds = row()
+            .key("shell-gate-kinds")
+            .role(weft::Role::RadioGroup)
+            .label("Kind of workspace")
+            .pad(space::XXS)
+            .gap(space::XXS)
+            .radius(Tokens::of(t).radius.control + space::XXS)
+            .fill(ui::color::well(t))
+            .border(1.0, ui::color::well_line(t));
         for k in WorkspaceKind::ALL {
-            heading = heading.child(
+            kinds = kinds.child(
                 ui::icon_button(
                     cx,
                     &format!("shell-gate-kind-{}", k.id()),
@@ -299,24 +310,27 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .build(cx),
             );
         }
-        heading = heading.child(el().w(space::SM).shrink(0.0)).child(
-            ui::icon_button(
-                cx,
-                "shell-gate-open-folder",
-                "Open folder",
-                icons::folder_2(),
-            )
-            .disabled(kind != WorkspaceKind::Local)
-            .on_press(|_: &mut App, act| {
-                act.open_panel(
-                    "shell-workspace-pick",
-                    OpenOptions::default()
-                        .directories(true)
-                        .title("Open workspace folder"),
-                );
-            })
-            .build(cx),
-        );
+        heading = heading
+            .child(kinds)
+            .child(el().w(space::SM).shrink(0.0))
+            .child(
+                ui::icon_button(
+                    cx,
+                    "shell-gate-open-folder",
+                    "Open folder",
+                    icons::folder_2(),
+                )
+                .disabled(kind != WorkspaceKind::Local)
+                .on_press(|_: &mut App, act| {
+                    act.open_panel(
+                        "shell-workspace-pick",
+                        OpenOptions::default()
+                            .directories(true)
+                            .title("Open workspace folder"),
+                    );
+                })
+                .build(cx),
+            );
         heading
     };
     let mut open_block = col().w_full().gap(space::SM).child(heading()).child(list);

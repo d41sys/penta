@@ -4,7 +4,7 @@
 //! Rules are saved to `intercept-rules.json` and applied to the running proxy, so the Penta app
 //! reads the same list.
 
-use penta_proxy::{
+use proxy::{
     InterceptPhase, InterceptRule, InterceptRuleAction, InterceptRuleScope, STATIC_FILE_EXTENSIONS,
     STATIC_FILES_RULE_ID, WsDirection,
 };
@@ -14,7 +14,7 @@ use weft::{Align, Builtin, Cx, El, col, row};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::filter_form as ff;
-use crate::ui::{self, Kind, Tokens, space, text as role};
+use ui::{self, Kind, Tokens, space, text as role};
 
 /// The editable text form of a rule; lists are comma-separated (`InterceptRuleDraft`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -890,7 +890,7 @@ mod tests {
         let mine = rule_from_draft(&Draft::default(), "mine".to_string(), true);
         let with = with_static_files_rule(std::slice::from_ref(&mine));
         assert_eq!(with[0].id, STATIC_FILES_RULE_ID);
-        assert_eq!(with[0], penta_proxy::default_intercept_rules()[0]);
+        assert_eq!(with[0], proxy::default_intercept_rules()[0]);
         assert_eq!(with_static_files_rule(&with), with);
     }
 }

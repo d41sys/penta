@@ -1,6 +1,6 @@
 //! Coverage: what was tested and found clean, a form to record it over the ledger.
 
-use penta_agent::CANONICAL_COVERAGE_OUTCOMES;
+use agent::CANONICAL_COVERAGE_OUTCOMES;
 use weft::kit::Tone;
 use weft::{Align, Cx, El, col, row};
 
@@ -8,7 +8,7 @@ use super::model::validate_coverage_entry;
 use super::{OpenMenu, issues_placeholder, outcome_label, reload};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Kind, Size, Tokens, grid, space};
+use ui::{self, Kind, Size, Tokens, grid, space};
 
 pub(super) fn add_coverage(app: &mut App) {
     let Some(host) = app.host.clone() else {

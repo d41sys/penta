@@ -4,10 +4,10 @@
 
 use std::path::PathBuf;
 
-use penta_core::{WorkspaceLayout, WorkspaceStore, load_manifest};
-use penta_protect::keychain::EncryptedFileKeySealer;
-use penta_protect::keychain::{KdfCost, KdfUpgrade, KeyFileState};
-use penta_protect::{ProtectVaultError, ProtectionAuditLog, SecretVault};
+use domain::{WorkspaceLayout, WorkspaceStore, load_manifest};
+use protect::keychain::EncryptedFileKeySealer;
+use protect::keychain::{KdfCost, KdfUpgrade, KeyFileState};
+use protect::{ProtectVaultError, ProtectionAuditLog, SecretVault};
 use zeroize::Zeroizing;
 
 use super::Phase;
@@ -171,7 +171,7 @@ pub(super) fn save_record(
             super::ACTOR,
             "vault_save_failed",
             key,
-            penta_protect::AuditDecision::Blocked,
+            protect::AuditDecision::Blocked,
             &why,
         );
         why

@@ -30,8 +30,8 @@ use crate::panes::Pane;
 use crate::panes::editor::pair::{Half, Pair, Which};
 use crate::panes::editor::view::Mode;
 use crate::panes::history::host::HistoryDetail;
-use crate::ui::grid::{self as cells, Col, Ink, Table};
-use crate::ui::{self, Item, Kind, Tokens};
+use ui::grid::{self as cells, Col, Ink, Table};
+use ui::{self, Item, Kind, Tokens};
 
 /// What the tab shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -671,7 +671,7 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
 // ---- The tab ------------------------------------------------------------------------------
 
 /// The segmented switch between what the tab shows.
-pub(super) fn switch(cx: &Cx, current: View) -> Item {
+pub(super) fn switch(cx: &Cx, current: View) -> Item<App> {
     let labels = ["Matches", "Pre-consent audit"];
     let w =
         ui::control_w(cx.theme(), labels[1], false) + ui::control_w(cx.theme(), labels[0], false);

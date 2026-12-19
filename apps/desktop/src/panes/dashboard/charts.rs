@@ -1,13 +1,13 @@
 //! The Overview's traffic charts: what the store holds, counted by [`super::model`] and drawn by
-//! [`crate::ui::chart`]. A chart's series are built apart from drawing so a test can compare
+//! [`ui::chart`]. A chart's series are built apart from drawing so a test can compare
 //! them with the store.
 
 use weft::{Cx, El, Theme, col, row};
 
 use super::model::{DURATION_BOUNDS_MS, TrafficStats};
 use crate::App;
-use crate::ui::chart::{self, Group};
-use crate::ui::{self, Size, Tokens, text as role};
+use ui::chart::{self, Group};
+use ui::{self, Size, Tokens, text as role};
 
 /// The series of the six charts, each a list of bars in drawing order.
 #[derive(Clone, Debug, PartialEq)]
@@ -185,8 +185,8 @@ pub fn view(cx: &Cx, size: Size, s: &TrafficStats) -> El<App> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
-    use penta_core::{TrafficRecord, TrafficTool, WorkspaceStore};
+    use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+    use domain::{TrafficRecord, TrafficTool, WorkspaceStore};
 
     use super::super::model::{compute_traffic_stats, traffic_stats_paged};
     use super::*;

@@ -10,26 +10,24 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
-use penta_core::{BlobStore, EventBus, HeaderList, WorkspaceStore};
-use penta_policy::{EgressPacer, ScopePolicy};
-use penta_proxy::active::{AuditEvent, AuditRequest, run_active_audit};
-use penta_proxy::api_scan::{ApiScanEvent, ApiScanOptions, EndpointFinding, run_api_scan};
-use penta_proxy::audit_config::AuditStrategy;
-use penta_proxy::browser::{
+use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
+use policy::{EgressPacer, ScopePolicy};
+use proxy::active::{AuditEvent, AuditRequest, run_active_audit};
+use proxy::api_scan::{ApiScanEvent, ApiScanOptions, EndpointFinding, run_api_scan};
+use proxy::audit_config::AuditStrategy;
+use proxy::browser::{
     Browser, BrowserCrawlEvent, BrowserCrawlReport, browser_crawl, find_chromium,
 };
-use penta_proxy::crawler::{CrawlConfig, CrawlOptions, CrawlReport, crawl_targets};
-use penta_proxy::desync::{DesyncEvent, run_desync_scan};
-use penta_proxy::discovery::{
-    DiscoveredPath, DiscoveryConfig, DiscoveryEvent, run_content_discovery,
-};
-use penta_proxy::intruder::{AttackContext, AttackControl};
-use penta_proxy::oast::RunningOastCatcher;
-use penta_proxy::oast_dns::RunningDnsCatcher;
-use penta_proxy::param_miner::{DiscoveredParam, ParamMinerEvent, run_param_miner};
-use penta_proxy::replay::ReplayRequest;
-use penta_proxy::{AuditTemplate, RunningProxy, decode_body_for_text, parse_yaml_template};
+use proxy::crawler::{CrawlConfig, CrawlOptions, CrawlReport, crawl_targets};
+use proxy::desync::{DesyncEvent, run_desync_scan};
+use proxy::discovery::{DiscoveredPath, DiscoveryConfig, DiscoveryEvent, run_content_discovery};
+use proxy::intruder::{AttackContext, AttackControl};
+use proxy::oast::RunningOastCatcher;
+use proxy::oast_dns::RunningDnsCatcher;
+use proxy::param_miner::{DiscoveredParam, ParamMinerEvent, run_param_miner};
+use proxy::replay::ReplayRequest;
+use proxy::{AuditTemplate, RunningProxy, decode_body_for_text, parse_yaml_template};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use weft::Proxy;
@@ -58,7 +56,7 @@ pub(crate) struct TaskEntry {
     pub(crate) summary: ScanTaskSummary,
     pub(crate) control: Arc<AttackControl>,
     pub(crate) log: Vec<ScanLogLine>,
-    pub(crate) issues: Vec<penta_proxy::active::AuditIssue>,
+    pub(crate) issues: Vec<proxy::active::AuditIssue>,
     pub(crate) crawl: Option<CrawlReport>,
     pub(crate) discovered: Vec<DiscoveredPath>,
     pub(crate) endpoint_findings: Vec<EndpointFinding>,
@@ -536,7 +534,7 @@ fn passive_from_traffic(
         host: record.host.clone(),
         path: record.path.clone(),
         status: (record.status_code > 0).then_some(record.status_code),
-        https: record.scheme == penta_core::store::TrafficScheme::Https,
+        https: record.scheme == domain::store::TrafficScheme::Https,
         origin: request_headers.get("origin").map(str::to_string),
         headers,
         body,
@@ -603,7 +601,7 @@ fn run_passive_scan(
         );
     });
     for (index, input) in inputs.iter().enumerate() {
-        let ctx = penta_proxy::passive::PassiveScanContext {
+        let ctx = proxy::passive::PassiveScanContext {
             status_code: input.status,
             request_origin: input.origin.as_deref(),
             is_https: input.https,
@@ -611,7 +609,7 @@ fn run_passive_scan(
             timestamp_ms: now_ms(),
         };
         let alerts = match input.traffic_id {
-            Some(tid) => penta_proxy::passive::scan_and_persist_passive_alerts_with_context(
+            Some(tid) => proxy::passive::scan_and_persist_passive_alerts_with_context(
                 &deps.store,
                 tid,
                 &input.host,
@@ -621,7 +619,7 @@ fn run_passive_scan(
                 &ctx,
             ),
             None => {
-                let alerts = penta_proxy::passive::analyze_response_with_context(
+                let alerts = proxy::passive::analyze_response_with_context(
                     None,
                     &input.host,
                     &input.path,

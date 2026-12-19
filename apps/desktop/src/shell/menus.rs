@@ -11,7 +11,7 @@ use weft::{Act, Align, Builtin, Cx, El, Role, col, icon, row};
 use super::{icons, palette, workspace::WorkspaceKind};
 use crate::App;
 use crate::panes::{Group, Pane};
-use crate::ui::{self, FadeScroll, Tokens, space, text};
+use ui::{self, FadeScroll, Tokens, space, text};
 
 /// The avatar menu's width.
 const MENU_W: f32 = 320.0;
@@ -46,6 +46,9 @@ pub struct Chrome {
     pub(super) menu_tab: Option<u32>,
     /// A group whose name is being edited, and the draft.
     pub(super) renaming: Option<(u32, String)>,
+    /// The pane context menu, and the pane it is open for.
+    pub(super) pane_menu: ContextMenuModel,
+    pub(super) menu_pane: Option<crate::panes::Block>,
     pub(super) scope: palette::Scope,
     pub(super) status: super::footer::Status,
 }

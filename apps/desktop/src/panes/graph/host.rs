@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
-use penta_agent::{ScanFormat, ScanIngestionReport, ingest_scan_output};
-use penta_core::{AssetNode, ExplorationNode, GraphSnapshot, HypothesisRecord};
-use penta_proxy::{ApiImportResult, AssetEnrichmentResult, enrich_asset_target, import_api_schema};
+use agent::{ScanFormat, ScanIngestionReport, ingest_scan_output};
+use domain::{AssetNode, ExplorationNode, GraphSnapshot, HypothesisRecord};
+use proxy::{ApiImportResult, AssetEnrichmentResult, enrich_asset_target, import_api_schema};
 
 use crate::host::Host;
 

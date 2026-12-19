@@ -10,12 +10,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use penta_core::grc::catalogue::{CatControl, Catalogue, CatalogueKind};
-use penta_core::grc::export::{parse_csv, parse_oscal_results};
-use penta_core::grc::posture::{
-    EvidenceLink, EvidenceRef, GapKind, ImplStatus, Posture, ScanSession,
-};
-use penta_core::{FindingRecord, WorkspaceLayout, WorkspaceStore};
+use domain::grc::catalogue::{CatControl, Catalogue, CatalogueKind};
+use domain::grc::export::{parse_csv, parse_oscal_results};
+use domain::grc::posture::{EvidenceLink, EvidenceRef, GapKind, ImplStatus, Posture, ScanSession};
+use domain::{FindingRecord, WorkspaceLayout, WorkspaceStore};
 use weft::{FileChoice, PanelKind, Runtime};
 
 use super::host::{self, Source};
@@ -612,7 +610,7 @@ fn a_hostile_catalogue_file_is_refused_or_bounded_and_leaves_the_choice_alone() 
     );
     let huge = dir.path().join("huge.csv");
     let file = std::fs::File::create(&huge).unwrap();
-    file.set_len(penta_core::grc::import::MAX_IMPORT_BYTES as u64 + 1)
+    file.set_len(domain::grc::import::MAX_IMPORT_BYTES as u64 + 1)
         .unwrap();
     assert!(
         rt.block_on(host.grc_import(huge.display().to_string()))

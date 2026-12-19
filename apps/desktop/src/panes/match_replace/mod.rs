@@ -13,7 +13,7 @@ use weft::{Act, Builtin, Cx, El, Role, col};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::intercept::table::{control_w, segmented_w};
-use crate::ui::{self, Item, Kind, Size, Tokens};
+use ui::{self, Item, Kind, Size, Tokens};
 
 /// Which rules the pane lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

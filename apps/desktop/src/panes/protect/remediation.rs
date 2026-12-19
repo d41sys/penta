@@ -54,7 +54,7 @@ pub(super) fn remediation_code_guidance(vuln_class: &str) -> (&'static str, &'st
         "CWE-22" => (
             "rust",
             "// Confine filesystem access through cap-std WorkspaceRoot\n\
-             let root = penta_policy::WorkspaceRoot::open(&workspace_dir)?;\n\
+             let root = policy::WorkspaceRoot::open(&workspace_dir)?;\n\
              let content = root.read_to_string(&validated_rel_path)?;",
         ),
         _ => (

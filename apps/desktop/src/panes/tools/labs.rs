@@ -1,9 +1,9 @@
 //! The Practice labs sub-tab: start the local vulnerable lab, and the starter labs to try on it.
 
-use penta_agent::AuthRole;
-use penta_core::{Actor, EventKind};
-use penta_lab::{STARTER_LABS, start_practice_lab};
-use penta_policy::ScopePolicy;
+use agent::AuthRole;
+use domain::{Actor, EventKind};
+use lab::{STARTER_LABS, start_practice_lab};
+use policy::ScopePolicy;
 use serde_json::json;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cursor, Cx, El, col, el, row};
@@ -11,7 +11,7 @@ use weft::{Align, Builtin, Cursor, Cx, El, col, el, row};
 use crate::App;
 use crate::host::VaultRoleSummary;
 use crate::panes::{Pane, terminal};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
 
 // ---- Practice Lab helpers ----------------------------------------------------------------
 
@@ -205,7 +205,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                 )
                 .child(
                     ui::icon_button(cx, "tools-lab-copy-url", "Copy URL", Builtin::Copy)
-                        .on_press(move |app, act| {
+                        .on_press(move |app: &mut App, act| {
                             act.copy(url_copy.clone());
                             app.toast(Tone::Neutral, "Copied the practice lab URL.");
                         })
@@ -315,7 +315,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                         Kind::Ghost,
                     )
                     .disabled(full.is_none())
-                    .on_press(move |app, act| {
+                    .on_press(move |app: &mut App, act| {
                         act.copy(copy_ep.clone());
                         app.toast(Tone::Neutral, "Copied the lab endpoint URL.");
                     })

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use penta_core::{WorkspaceStore, init_workspace};
+use domain::{WorkspaceStore, init_workspace};
 use weft::Runtime;
 use weft::script::{Options, run};
 
@@ -473,7 +473,7 @@ fn the_queue_over_a_live_proxy() {
 
 /// Frames, events and a hook as the proxy and the Penta app leave them in the store.
 fn seed_captures(folder: &Path) {
-    use penta_core::{LuauHookRecord, SseEventRecord, WebSocketFrameRecord};
+    use domain::{LuauHookRecord, SseEventRecord, WebSocketFrameRecord};
     let store = WorkspaceStore::open(folder.join(".penta/workspace/workspace.sqlite")).unwrap();
     for (direction, opcode, payload) in [
         ("client", "text", r#"{"op":"subscribe","topic":"orders"}"#),

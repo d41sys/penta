@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use penta_core::{WorkspaceStore, init_workspace};
+use domain::{WorkspaceStore, init_workspace};
 use weft::Runtime;
 use weft::script::{Options, run};
 
@@ -173,6 +173,114 @@ fn trees(name: &str) -> String {
 }
 
 const OPEN_TERMINAL: &str = "size 1280 800\na11y on\nsettle\nkey k cmd\ntick 100\nsettle\ntype Terminal\ntick 100\nkey Enter\ntick 300\nsettle\n";
+
+#[test]
+fn a_second_terminal_pane_runs_its_own_shell_beside_the_first() {
+    use crate::panes::{Block, Pane};
+    let text = |app: &App, pane: u32| {
+        app.terminal
+            .tab_of(pane)
+            .map(|t| t.screen.text())
+            .unwrap_or_default()
+    };
+    let (_guard, folder) = workspace("/bin/sh");
+    let mut rt = runtime(&folder);
+    step(&mut rt, &folder, OPEN_TERMINAL);
+    until(&mut rt, "the first shell's prompt", |app| {
+        app.terminal
+            .active_tab()
+            .is_some_and(|t| t.life == Life::Running && !t.screen.text().trim().is_empty())
+    });
+    step(
+        &mut rt,
+        &folder,
+        &format!("focus {INPUT_KEY}\ntype echo in-the-$((1+0))st\nkey Enter\n"),
+    );
+    until(&mut rt, "the first pane's output", |app| {
+        text(app, 0).contains("in-the-1st")
+    });
+
+    // Split right: another terminal, with a shell of its own, takes the keys.
+    rt.update(|app, act| app.split_another(act, crate::shell::Axis::Right, Pane::Terminal));
+    until(&mut rt, "the second shell's prompt", |app| {
+        app.terminal.current == 1
+            && app.terminal.tabs.len() == 2
+            && app
+                .terminal
+                .tab_of(1)
+                .is_some_and(|t| t.life == Life::Running && !t.screen.text().trim().is_empty())
+    });
+    let second_input = super::Of(1).key(INPUT_KEY);
+    step(
+        &mut rt,
+        &folder,
+        &format!(
+            "tick 100\nsettle\nexpect terminal-clear w > 10\nexpect terminal-2-clear w > 10\n\
+             focus {second_input}\ntype echo in-the-$((1+1))nd\nkey Enter\n"
+        ),
+    );
+    until(&mut rt, "the second pane's output", |app| {
+        text(app, 1).contains("in-the-2nd")
+    });
+    assert!(!text(rt.state(), 0).contains("in-the-2"));
+    assert!(!text(rt.state(), 1).contains("in-the-1st"));
+
+    // The focus back in the first pane: what is typed goes to its shell.
+    step(
+        &mut rt,
+        &folder,
+        &format!("focus {INPUT_KEY}\ntype echo back-$((2+1))\nkey Enter\n"),
+    );
+    until(&mut rt, "the first pane's second command", |app| {
+        text(app, 0).contains("back-3")
+    });
+    assert_eq!(rt.state().terminal.current, 0);
+    assert!(!text(rt.state(), 1).contains("back-"));
+
+    // Docked at the bottom, the second pane is in no tab: it still takes the keys, and a
+    // shortcut pressed in it acts on its own shell.
+    step(&mut rt, &folder, &format!("focus {second_input}\n"));
+    rt.update(|app, act| app.dock_focused_pane(act, ::workspace::Edge::Bottom));
+    step(
+        &mut rt,
+        &folder,
+        &format!(
+            "tick 100\nsettle\nexpect shell-dock-bottom-title text = Terminal 2\n\
+             focus {INPUT_KEY}\nfocus {second_input}\ntype echo docked-$((2+2))\nkey Enter\n"
+        ),
+    );
+    until(&mut rt, "the docked pane's output", |app| {
+        text(app, 1).contains("docked-4")
+    });
+    let app = rt.state();
+    assert_eq!(app.terminal.current, 1);
+    assert_eq!(
+        app.shell.active_tab().map(|t| t.focus),
+        Some(Block::first(Pane::Terminal))
+    );
+    assert!(!text(app, 0).contains("docked-"));
+    step(&mut rt, &folder, &format!("focus {INPUT_KEY}\n"));
+    assert_eq!(rt.state().terminal.current, 0);
+
+    // The second pane closes: its shell stays open, and the first keeps its own.
+    rt.update(|app, act| {
+        app.close_pane(
+            act,
+            Block {
+                kind: Pane::Terminal,
+                instance: 1,
+            },
+        );
+    });
+    let app = rt.state();
+    assert_eq!((app.terminal.current, app.terminal.tabs.len()), (0, 2));
+    assert!(text(app, 0).contains("back-3"));
+    step(
+        &mut rt,
+        &folder,
+        "tick 100\nsettle\nexpect-missing terminal-2-clear\nexpect terminal-clear w > 10\n",
+    );
+}
 
 #[test]
 fn programs_that_address_the_cursor_draw_where_they_asked() {
@@ -421,7 +529,7 @@ fn a_suggested_command_waits_at_the_prompt_and_tells_the_mentor() {
     let events = app.host.as_ref().unwrap().bus().snapshot();
     let told = events
         .iter()
-        .find(|e| e.kind == penta_core::EventKind::MentorExplanationReady)
+        .find(|e| e.kind == domain::EventKind::MentorExplanationReady)
         .expect("the mentor hears of the pasted command");
     assert_eq!(told.payload["command"], "echo penta-review");
     assert_eq!(told.payload["auto_executed"], false);
@@ -645,13 +753,14 @@ fn late_start_cleanup_kills_a_shell_from_a_closed_tab_or_previous_workspace() {
             sid.into(),
             40,
             10,
+            settings::terminal::TerminalPrefs::default(),
             ui.clone(),
         ));
         assert!(result.is_ok());
         rt.update(|app, _| super::spawned(app, &host, sid, result));
         until(&mut rt, "the abandoned shell to be killed", |_| {
             while let Ok(event) = events.try_recv() {
-                if event.kind == penta_core::EventKind::TerminalCommandFinished {
+                if event.kind == domain::EventKind::TerminalCommandFinished {
                     return true;
                 }
             }
@@ -669,7 +778,7 @@ fn late_start_cleanup_kills_a_shell_from_a_closed_tab_or_previous_workspace() {
 #[test]
 fn output_backpressure_bounds_a_50_mib_flood_without_delaying_ctrl_c() {
     use super::session::Foreground;
-    use penta_pty::{MAX_PENDING_OUTPUT, output_pipe};
+    use pty::{MAX_PENDING_OUTPUT, output_pipe};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -681,7 +790,7 @@ fn output_backpressure_bounds_a_50_mib_flood_without_delaying_ctrl_c() {
         fn program(&self) -> Option<String> {
             None
         }
-        fn checking(&self) -> Option<penta_pty::Checking> {
+        fn checking(&self) -> Option<pty::Checking> {
             None
         }
         fn discard_pending_input(&self) {}
@@ -936,7 +1045,7 @@ fn input_typed_while_a_program_runs_never_becomes_a_shell_command() {
     };
     let host = rt.state().host.clone().unwrap();
     host.store
-        .upsert_approval_rule(&penta_core::ApprovalRuleRecord {
+        .upsert_approval_rule(&domain::ApprovalRuleRecord {
             id: "deny-tool".into(),
             name: "Deny tool".into(),
             enabled: true,
@@ -1034,7 +1143,7 @@ fn answers_to_a_screens_questions_leave_the_prompt_line_empty() {
 
 #[test]
 fn the_lock_is_never_loosened_by_a_saved_rule_and_the_stricter_decision_wins() {
-    use penta_policy::PolicyDecision::{Allow, Deny, RequireApproval};
+    use policy::PolicyDecision::{Allow, Deny, RequireApproval};
     let approval = || RequireApproval { reason: "r".into() };
     let deny = || Deny { reason: "d".into() };
     for (a, b, want) in [
@@ -1059,7 +1168,7 @@ fn the_lock_is_never_loosened_by_a_saved_rule_and_the_stricter_decision_wins() {
     let host = rt.state().host.clone().unwrap();
     for (id, action) in [("allow-nmap", "allow"), ("ask-ls", "require_approval")] {
         host.store
-            .upsert_approval_rule(&penta_core::ApprovalRuleRecord {
+            .upsert_approval_rule(&domain::ApprovalRuleRecord {
                 id: id.into(),
                 name: id.into(),
                 enabled: true,
@@ -1073,8 +1182,8 @@ fn the_lock_is_never_loosened_by_a_saved_rule_and_the_stricter_decision_wins() {
             })
             .unwrap();
     }
-    let locked = penta_policy::ScopePolicy::default().with_passive_only_lock(true);
-    let open = penta_policy::ScopePolicy::default();
+    let locked = policy::ScopePolicy::default().with_passive_only_lock(true);
+    let open = policy::ScopePolicy::default();
     // A saved allow rule does not open the lock.
     assert!(matches!(
         super::decide_command(&host.store, &locked, "nmap -sS 10.0.0.1", "operator"),
@@ -1166,7 +1275,7 @@ fn ctrl_c_still_stops_a_line_mode_program_in_a_shell_without_the_hook() {
 
 use super::actions;
 use super::blocks::Block;
-use penta_pty::Checking;
+use pty::Checking;
 
 /// The shells with Penta's hooks: zsh and bash 3.2 (macOS's `/bin/bash`).
 const HOOKED: [&str; 2] = ["/bin/zsh", "/bin/bash"];
@@ -1291,7 +1400,7 @@ fn a_refused_command_never_runs_and_shows_its_reason() {
         };
         let host = rt.state().host.clone().unwrap();
         host.store
-            .upsert_approval_rule(&penta_core::ApprovalRuleRecord {
+            .upsert_approval_rule(&domain::ApprovalRuleRecord {
                 id: "deny-touch".into(),
                 name: "Deny touch".into(),
                 enabled: true,
@@ -1356,7 +1465,7 @@ fn a_command_that_needs_approval_waits_for_the_answer() {
         };
         let host = rt.state().host.clone().unwrap();
         host.store
-            .upsert_approval_rule(&penta_core::ApprovalRuleRecord {
+            .upsert_approval_rule(&domain::ApprovalRuleRecord {
                 id: "ask-printf".into(),
                 name: "Ask printf".into(),
                 enabled: true,
@@ -1578,7 +1687,7 @@ fn a_link_on_the_screen_opens_where_it_belongs() {
             &format!("down {x} {y}\nup {x} {y}\nsettle\n"),
         );
         let opened =
-            rt.state().shell.active_tab().map(|t| t.focus) == Some(crate::panes::Pane::File);
+            rt.state().shell.active_tab().map(|t| t.focus) == Some(crate::panes::Pane::File.into());
         assert!(
             opened,
             "{shell}: a file link opens a Files tab; notes: {:?}",
@@ -2111,7 +2220,7 @@ fn the_approval_banner_shows_a_long_command_whole_and_selectable() {
     };
     let host = rt.state().host.clone().unwrap();
     host.store
-        .upsert_approval_rule(&penta_core::ApprovalRuleRecord {
+        .upsert_approval_rule(&domain::ApprovalRuleRecord {
             id: "ask-printf".into(),
             name: "Ask printf".into(),
             enabled: true,

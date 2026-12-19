@@ -1,0 +1,30 @@
+# A note's Markdown editor takes the pane's remaining height, in Source and in Formatted, and a
+# click in its empty area focuses it.
+size 1512 949
+a11y on
+settle
+key k cmd
+tick 100
+type New note
+tick 100
+key Enter
+tick 500
+settle
+
+press note-mode:1
+tick 100
+settle
+expect note-input:area h > 650
+expect note-source h > 700
+press-at 1100 700
+tick 100
+type hello
+tick 100
+settle
+expect note-input:area value contains hello
+
+press note-mode:0
+tick 100
+settle
+expect note-input:area h > 650
+expect note-preview h > 700

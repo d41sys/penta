@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Search `penta_agent::search_knowledge` with support for both native frameworks
+/// Search `agent::search_knowledge` with support for both native frameworks
 /// (`CWE`, `WSTG`, `ATT&CK`) and OWASP topical views (`OWASP ASVS`, `OWASP Top 10`,
 /// `OWASP API`, `OWASP LLM`).
 pub fn query_knowledge_base(query: &str, framework_chip: &str) -> Vec<KnowledgeEntry> {
@@ -114,7 +114,7 @@ pub(super) fn kb_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         .options(KB_FRAMEWORKS.map(|(_, label)| label))
         .selected(at)
         .open(st.open == Some(OpenMenu::KbFramework))
-        .on_open(|s, o| s.notes.open = o.then_some(OpenMenu::KbFramework))
+        .on_open(|s: &mut App, o| s.notes.open = o.then_some(OpenMenu::KbFramework))
         .on_choose(|s, i| {
             if let Some((id, _)) = KB_FRAMEWORKS.get(i) {
                 s.notes.kb_framework = (*id).to_string();

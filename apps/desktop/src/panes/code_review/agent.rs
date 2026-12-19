@@ -6,8 +6,8 @@
 
 use std::sync::Arc;
 
-use penta_agent::{AgentMessage, LlmPool, LlmPoolEntry, estimate_request_tokens, request_body};
-use penta_core::review::{Engine, Level, ReviewFinding, fingerprint_for};
+use ::agent::{AgentMessage, LlmPool, LlmPoolEntry, estimate_request_tokens, request_body};
+use domain::review::{Engine, Level, ReviewFinding, fingerprint_for};
 use serde::Deserialize;
 
 use super::*;
@@ -213,7 +213,7 @@ pub(super) fn open(app: &mut App) {
     r.agent.reply = None;
     r.agent.suggestions.clear();
     r.agent.preview = None;
-    if let Err(why) = penta_core::review::agent_may_read(&file) {
+    if let Err(why) = domain::review::agent_may_read(&file) {
         r.agent.error = Some(why);
         r.dialog = Some(Modal::Agent);
         return;
@@ -299,7 +299,7 @@ pub(super) fn send(app: &mut App) {
         return;
     };
     // The file may have been marked since the preview was made.
-    if let Err(why) = penta_core::review::agent_may_read(&preview.file) {
+    if let Err(why) = domain::review::agent_may_read(&preview.file) {
         r.agent.error = Some(why);
         return;
     }

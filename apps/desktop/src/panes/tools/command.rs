@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use penta_plugins::{ActionParam, ParamKind, quote_command};
+use plugins::{ActionParam, ParamKind, quote_command};
 
 use super::registry::ToolAction;
 
@@ -18,11 +18,11 @@ pub(super) fn label(key: &str) -> String {
 }
 
 /// The first character of `text` that may not be pasted, by the one rule the Terminal's paste
-/// applies (`penta_pty::first_unreviewable_char`): a control character or tab, a space that is
+/// applies (`pty::first_unreviewable_char`): a control character or tab, a space that is
 /// not the ASCII one, a bidirectional control, a zero-width, tag or variation character, a filler
 /// or a blank braille cell. What the preview refuses is exactly what the paste would refuse.
 pub(super) fn unprintable(text: &str) -> Option<char> {
-    penta_pty::first_unreviewable_char(text).map(|(_, c)| c)
+    pty::first_unreviewable_char(text).map(|(_, c)| c)
 }
 
 /// `text` with every character [`unprintable`] writes as `\u{..}`, so it shows as it is.

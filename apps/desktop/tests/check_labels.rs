@@ -176,17 +176,29 @@ fn every_check_control_label_is_body_size() {
         words: 0,
         big: Vec::new(),
     };
-    for (id, title) in pane_titles() {
-        if only.as_deref().is_some_and(|o| o != id) {
-            continue;
-        }
-        match trees(&id, &title) {
-            Ok(all) => {
-                for (at, tree) in all {
-                    walk(&tree, None, &at, &mut seen);
+    let panes: Vec<(String, String)> = pane_titles()
+        .into_iter()
+        .filter(|(id, _)| only.as_deref().is_none_or(|o| o == id))
+        .collect();
+    // One headless run per pane, each over a workspace of its own: a few at a time.
+    let runs = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    for batch in panes.chunks(runs) {
+        let read: Vec<_> = std::thread::scope(|s| {
+            let going: Vec<_> = batch
+                .iter()
+                .map(|(id, title)| s.spawn(move || trees(id, title)))
+                .collect();
+            going.into_iter().map(|g| g.join().unwrap()).collect()
+        });
+        for all in read {
+            match all {
+                Ok(all) => {
+                    for (at, tree) in all {
+                        walk(&tree, None, &at, &mut seen);
+                    }
                 }
+                Err(e) => seen.big.push(e),
             }
-            Err(e) => seen.big.push(e),
         }
     }
     assert!(seen.big.is_empty(), "{}", seen.big.join("\n"));

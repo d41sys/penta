@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use penta_core::{EventKind, WorkspaceStore, init_workspace};
+use domain::{EventKind, WorkspaceStore, init_workspace};
 use weft::Runtime;
 use weft::script::{Options, run};
 
@@ -258,7 +258,7 @@ fn the_call_goes_to_the_selected_server_or_to_none() {
     let (_guard, folder) = workspace();
     let mut rt = open_tools(&folder);
     rt.update(|app, _| {
-        app.tools.mcp_servers = vec![penta_plugins::RemoteMcpServerConfig {
+        app.tools.mcp_servers = vec![plugins::RemoteMcpServerConfig {
             id: "mcp-1".into(),
             name: "s".into(),
             endpoint_url: "https://mcp.example.com/mcp".into(),

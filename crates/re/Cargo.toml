@@ -1,0 +1,20 @@
+[package]
+name = "re"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Disassembler workbench (Spec 03): NDJSON v2 external worker supervisor (Ghidra/IDA/Binja) with pure-Rust fallback, nav band, CFG, call graph, synchronized hex & patching, and undo/redo."
+
+[dependencies]
+domain = { path = "../domain" }
+os = { path = "../os" }
+policy = { path = "../policy" }
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

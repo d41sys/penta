@@ -1,0 +1,22 @@
+[package]
+name = "host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared Layer-3 workbench host controller, dynamic BlockRegistry, and authenticated daemon IPC."
+
+[dependencies]
+domain = { path = "../domain" }
+os = { path = "../os" }
+policy = { path = "../policy" }
+protocol = { path = "../protocol" }
+settings = { path = "../settings" }
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

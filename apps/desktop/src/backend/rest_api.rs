@@ -10,10 +10,10 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
-use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
-use penta_core::{FindingRecord, WorkspaceStore};
-use penta_policy::generate_run_nonce;
-use penta_proxy::payloads::{PayloadHash, hash_hex};
+use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+use domain::{FindingRecord, WorkspaceStore};
+use policy::generate_run_nonce;
+use proxy::payloads::{PayloadHash, hash_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -676,7 +676,7 @@ impl Host {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use penta_core::TrafficRecord;
+    use domain::TrafficRecord;
     use tokio::sync::Mutex as AsyncMutex;
 
     struct TestBackend {

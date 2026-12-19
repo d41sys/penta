@@ -10,11 +10,11 @@ mod notes;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use penta_core::store::{
+use domain::store::{
     NewOrganizerItem, ORGANIZER_DEFAULT_COLLECTION_ID, OrganizerCollection, OrganizerFilter,
     OrganizerItem, OrganizerStatus,
 };
-use penta_core::{BlobStore, HeaderList, TrafficTool, WorkspaceStore};
+use domain::{BlobStore, HeaderList, TrafficTool, WorkspaceStore};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
     Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, SortOrder, TextAlign, Theme, col, el,
@@ -26,8 +26,8 @@ use crate::host::Host;
 use crate::http_text::parse_request;
 use crate::panes::message::{self, MenuKind, Message};
 use crate::panes::{Pane, editor, repeater};
-use crate::theme;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
+use ui::theme;
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
 
 /// Most items one listing returns (`organizer_cmds.rs`).
 const ORGANIZER_LIST_LIMIT: usize = 5_000;
@@ -132,7 +132,7 @@ fn source_picture(store: &WorkspaceStore, blobs: &BlobStore, id: i64) -> Option<
     let raw = blobs.get(record.response_blob_hash.as_deref()?).ok()?;
     let body = match headers.get_joined("content-encoding") {
         Some(enc) => {
-            penta_proxy::encoding::decode_http_body(Some(&enc), &raw, MAX_PICTURE_BYTES)
+            proxy::encoding::decode_http_body(Some(&enc), &raw, MAX_PICTURE_BYTES)
                 .ok()?
                 .bytes
         }
@@ -278,8 +278,8 @@ pub fn stash_into_store(
     blobs: &BlobStore,
     input: StashInput,
 ) -> Result<OrganizerItem, String> {
-    // Pinned from writing the bodies until the item names them (see `penta_core::blobs::pin`).
-    let pin = penta_core::blobs::pin();
+    // Pinned from writing the bodies until the item names them (see `domain::blobs::pin`).
+    let pin = domain::blobs::pin();
     let request_blob_hash = blobs
         .put(input.request_raw.as_bytes(), &pin)
         .map_err(|e| e.to_string())?;
@@ -464,16 +464,16 @@ impl Host {
                 let tool = tool_db_str(rec.tool).to_string();
                 let method = rec.method.clone();
                 let url = crate::host::record_url(&rec);
-                let req_headers = penta_core::HeaderList::from_json(&rec.request_headers_json)
-                    .unwrap_or_default();
-                let resp_headers = penta_core::HeaderList::from_json(&rec.response_headers_json)
-                    .unwrap_or_default();
+                let req_headers =
+                    domain::HeaderList::from_json(&rec.request_headers_json).unwrap_or_default();
+                let resp_headers =
+                    domain::HeaderList::from_json(&rec.response_headers_json).unwrap_or_default();
                 let req_body = rec
                     .request_blob_hash
                     .as_deref()
                     .and_then(|h| blobs.get(h).ok())
                     .map(|b| {
-                        penta_proxy::decode_body_for_text(
+                        proxy::decode_body_for_text(
                             req_headers.get_joined("content-encoding").as_deref(),
                             &b,
                         )
@@ -484,7 +484,7 @@ impl Host {
                     .as_deref()
                     .and_then(|h| blobs.get(h).ok())
                     .map(|b| {
-                        penta_proxy::decode_body_for_text(
+                        proxy::decode_body_for_text(
                             resp_headers.get_joined("content-encoding").as_deref(),
                             &b,
                         )
@@ -2151,9 +2151,11 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
             open_menu(app, MenuTarget::Detail, ev.at);
         });
 
+    // The item's own line is a heading on the island, not a strip: the request and the
+    // response under it have the strips.
+    let heading = ui::heading_bar(t, "organizer-detail-strip", &title, [status_sel, move_sel]);
     ui::part("organizer-detail")
-        .title(title)
-        .actions([status_sel, move_sel])
+        .bar(heading)
         .body([messages, notes::area(app, cx, item)])
         .build(t)
 }
@@ -2161,7 +2163,7 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
 // ---- Root view ---------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`): Organizer is one view.
-pub fn subtabs(_app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
     Vec::new()
 }
 
@@ -2247,6 +2249,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .w_full()
             .h_full()
             .child(sidebar_view(app, cx))
+            .child(ui::vdivider(cx.theme()))
             .child(main_col)
     };
     pane.children(dialogs::open(&app.organizer, cx))
@@ -2375,7 +2378,10 @@ mod tests {
             ..Message::default()
         };
         receive(&mut app, &mut act, &msg);
-        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Organizer);
+        assert_eq!(
+            app.shell.tabs[app.shell.active].focus,
+            Pane::Organizer.into()
+        );
 
         let input = stash_input(app.organizer.collection_id, &msg);
         assert_eq!(input.collection_id, 7);

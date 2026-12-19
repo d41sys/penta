@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use penta_core::protocols::fields::Kind;
-use penta_core::protocols::framing::Framing;
+use domain::protocols::fields::Kind;
+use domain::protocols::framing::Framing;
 use weft::{FileChoice, PanelKind, Runtime};
 
 use super::load::Load;
@@ -381,7 +381,7 @@ fn counting_echo() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
 impl Window {
     /// A capture loaded, its first message's counter chosen, and the run aimed at `port` in a
     /// workspace whose scope is `policy`.
-    fn aimed(&mut self, port: u16, policy: penta_policy::ScopePolicy) {
+    fn aimed(&mut self, port: u16, policy: policy::ScopePolicy) {
         self.paste(
             &(1..=8)
                 .map(|i| hex(&message(i, 1 + (i % 2) as u8, "hello")))
@@ -411,7 +411,7 @@ fn a_fuzz_run_the_policy_wants_approved_waits_for_the_operators_yes() {
     let (port, connections) = counting_echo();
     w.aimed(
         port,
-        penta_policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true),
+        policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true),
     );
     w.fuzz();
     w.until("the confirmation", |s| s.run.confirm.is_some());
@@ -445,7 +445,7 @@ fn a_fuzz_run_the_policy_denies_is_refused_without_a_question() {
     let (port, connections) = counting_echo();
     w.aimed(
         port,
-        penta_policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true)
+        policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true)
             .with_passive_only_lock(true),
     );
     w.fuzz();
@@ -463,7 +463,7 @@ fn a_decision_that_requires_approval_yields_no_fuzz_approval_until_confirmed() {
         host: "127.0.0.1".into(),
         port: 9,
     };
-    let scope = penta_policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
+    let scope = policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
     // `replay::fuzz` takes a `FuzzApproval` by value; the gate hands one out only on `Go`.
     let Gate::Ask(reason) = gate(&scope, &target) else {
         panic!("an intrusive send to an in-scope host should need approval");
@@ -478,7 +478,7 @@ fn the_policy_gate_tells_allow_ask_and_refuse_apart() {
         host: "127.0.0.1".into(),
         port: 9,
     };
-    let scope = penta_policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
+    let scope = policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
     assert!(matches!(gate(&scope, &target), Gate::Ask(_)));
     assert!(matches!(
         gate(&scope.clone().with_passive_only_lock(true), &target),

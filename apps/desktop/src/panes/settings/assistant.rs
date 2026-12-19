@@ -1,19 +1,19 @@
 //! The Assistant section: self-owned in-app Diagnostic & Debug Assistant for inspecting
 //! Penta's own workspace state, memory files, scheduled health checks, and layout undo.
 
-use penta_agent::{
+use agent::{
     ASSISTANT_MEMORY_DIR, AppDiagnosticSnapshot, AssistantMemoryStore, AssistantPrefs,
     DiagnosticSchedule, HEARTBEAT_INTERVAL_RANGE_MINS, MemoryFile, ScheduleWhen, WriteMode,
     run_self_diagnostic_report,
 };
-use penta_core::AppLogLevel;
+use domain::AppLogLevel;
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, col, row};
 
-use super::page::{self, Group, Row, Stepper, footer, nudge, status_text};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use settings_ui::page::{self, Group, Row, Stepper, footer, nudge, status_text};
+use ui::{self, Kind, Size, Tokens, space, text};
 
 #[derive(Debug, Default)]
 pub(super) struct AssistantSettingsState {
@@ -223,7 +223,7 @@ fn add_scheduled_task(app: &mut App) {
     }
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let st = &app.scope.assistant;
     let p = &st.prefs;
     let d = AssistantPrefs::default();
@@ -239,7 +239,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     }
     .build(
         cx,
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.assistant.prefs.heartbeat_interval_mins,
                 false,
@@ -247,7 +247,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 HEARTBEAT_INTERVAL_RANGE_MINS,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.assistant.prefs.heartbeat_interval_mins,
                 true,
@@ -255,7 +255,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 HEARTBEAT_INTERVAL_RANGE_MINS,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             s.scope.assistant.prefs.heartbeat_interval_mins =
                 AssistantPrefs::default().heartbeat_interval_mins
         },
@@ -268,7 +268,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Enable Diagnostic Assistant",
             "Self-owned in-app assistant for inspecting Penta logs, frame stats, workspace health, and layouts.",
             p.enabled,
-            |s, _, on| s.scope.assistant.prefs.enabled = on,
+            |s: &mut App, _, on| s.scope.assistant.prefs.enabled = on,
         ),
         Row::auto(
             cx,
@@ -293,7 +293,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Snapshot layout before rearrangement",
             "Automatically capture a restore snapshot before the assistant rearranges tabs or splits.",
             p.auto_capture_layout_undo,
-            |s, _, on| s.scope.assistant.prefs.auto_capture_layout_undo = on,
+            |s: &mut App, _, on| s.scope.assistant.prefs.auto_capture_layout_undo = on,
         ),
         Row::inline(
             cx,

@@ -1,0 +1,29 @@
+# Findings → Issues: the Evidence part shows the request/response pair only when an exchange is
+# bound. F-bare has none: the strip and one line, the Bind action, and no pair or mode switches.
+# F-bound is raised on exchange #1: the pair with its mode switches.
+size 1512 949
+a11y on
+settle
+key 4 cmd
+tick 300
+settle
+expect findings-evidence w > 300
+expect findings-request-mode w > 20
+expect findings-response-view w > 20
+
+press findings-row-F-bare
+tick 300
+settle
+expect findings-evidence w > 300
+expect findings-evidence h < 140
+expect findings-evidence-none w > 50
+expect findings-bind w > 20
+expect-missing findings-request-mode
+expect-missing findings-response-view
+expect-missing findings-pair
+
+press findings-row-F-bound
+tick 300
+settle
+expect findings-request-mode w > 20
+expect findings-response-view w > 20

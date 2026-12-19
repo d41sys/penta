@@ -1,9 +1,7 @@
 //! Async host operations for the Dashboard (Analytics & Logs) pane.
 
-use penta_agent::lesson_gate::StagedLesson;
-use penta_core::{
-    CommandAuditRecord, LlmTurnRecord, RsiLessonRecord, TaskGoalRecord, WorkspaceEvent,
-};
+use agent::lesson_gate::StagedLesson;
+use domain::{CommandAuditRecord, LlmTurnRecord, RsiLessonRecord, TaskGoalRecord, WorkspaceEvent};
 
 use super::model::{
     RemediationMetrics, WorkspaceAnalytics, compute_workspace_analytics, load_staged_lessons_kv,

@@ -12,8 +12,8 @@ use super::{
     set_string_enc, set_string_query, set_sym_filter, set_symbol_query, show_function,
 };
 use crate::App;
-use crate::ui::{self, Kind, Tokens, grid, space, text};
 use grid::Col;
+use ui::{self, Kind, Tokens, grid, space, text};
 
 const FUNCTION_COLS: [Col; 3] = [
     Col::fill("Function", 160.0),
@@ -53,7 +53,7 @@ pub(super) enum SectionRow {
 }
 
 fn lists_segments(doc: &Doc) -> bool {
-    doc.summary.format != penta_core::re::Format::Pe
+    doc.summary.format != domain::re::Format::Pe
 }
 
 pub(super) fn section_count(doc: &Doc) -> usize {

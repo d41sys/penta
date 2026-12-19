@@ -1,10 +1,10 @@
-//! The workspace's files as a tree: the listing (through `penta_policy::WorkspaceRoot`), git's
+//! The workspace's files as a tree: the listing (through `policy::WorkspaceRoot`), git's
 //! marks over it, and the rows a filter, the hidden-files option and the folded folders leave.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use penta_policy::{EntryKind, WorkspaceRoot};
+use policy::{EntryKind, WorkspaceRoot};
 
 use crate::panes::notes::validate_workspace_user_rel_path;
 
@@ -89,7 +89,7 @@ pub(super) struct Git {
 }
 
 impl Git {
-    pub(super) fn from_marks(marks: penta_core::code_review::GitMarks) -> Git {
+    pub(super) fn from_marks(marks: domain::code_review::GitMarks) -> Git {
         Git {
             changed: marks.changed.into_iter().collect(),
             ignored: marks.ignored,

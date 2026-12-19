@@ -1,0 +1,697 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-15T00:37:00Z",
+  "title": "Design System: Penta",
+  "extensions": {
+    "colorMeta": {
+      "accent": {
+        "role": "primary",
+        "displayName": "Electric Cobalt",
+        "canonical": "oklch(52% 0.19 258)",
+        "tonalRamp": [
+          "oklch(18% 0.08 258)",
+          "oklch(28% 0.13 258)",
+          "oklch(39% 0.16 258)",
+          "oklch(52% 0.19 258)",
+          "oklch(64% 0.16 258)",
+          "oklch(76% 0.12 258)",
+          "oklch(87% 0.06 258)",
+          "oklch(95% 0.025 258)"
+        ]
+      },
+      "accent-deep": {
+        "role": "primary",
+        "displayName": "Deep Cobalt",
+        "canonical": "oklch(43% 0.2 262)",
+        "tonalRamp": [
+          "oklch(17% 0.09 262)",
+          "oklch(27% 0.14 262)",
+          "oklch(35% 0.18 262)",
+          "oklch(43% 0.2 262)",
+          "oklch(57% 0.17 262)",
+          "oklch(71% 0.12 262)",
+          "oklch(84% 0.06 262)",
+          "oklch(94% 0.022 262)"
+        ]
+      },
+      "accent-edge": {
+        "role": "primary",
+        "displayName": "Cobalt Keycap Edge",
+        "canonical": "oklch(39% 0.16 260)",
+        "tonalRamp": [
+          "oklch(16% 0.07 260)",
+          "oklch(26% 0.11 260)",
+          "oklch(39% 0.16 260)",
+          "oklch(51% 0.16 260)",
+          "oklch(63% 0.13 260)",
+          "oklch(75% 0.09 260)",
+          "oklch(86% 0.045 260)",
+          "oklch(95% 0.018 260)"
+        ]
+      },
+      "accent-2": {
+        "role": "primary",
+        "displayName": "Sky Cobalt",
+        "canonical": "oklch(76% 0.13 254)",
+        "tonalRamp": [
+          "oklch(18% 0.06 254)",
+          "oklch(30% 0.09 254)",
+          "oklch(42% 0.12 254)",
+          "oklch(54% 0.14 254)",
+          "oklch(66% 0.14 254)",
+          "oklch(76% 0.13 254)",
+          "oklch(87% 0.065 254)",
+          "oklch(95% 0.024 254)"
+        ]
+      },
+      "accent-wash": {
+        "role": "primary",
+        "displayName": "Cobalt Wash",
+        "canonical": "oklch(95% 0.028 256)",
+        "tonalRamp": [
+          "oklch(18% 0.03 256)",
+          "oklch(30% 0.045 256)",
+          "oklch(44% 0.055 256)",
+          "oklch(58% 0.06 256)",
+          "oklch(71% 0.055 256)",
+          "oklch(83% 0.045 256)",
+          "oklch(91% 0.035 256)",
+          "oklch(95% 0.028 256)"
+        ]
+      },
+      "accent-ink": {
+        "role": "primary",
+        "displayName": "Paper White on Cobalt",
+        "canonical": "oklch(98.6% 0.005 250)",
+        "tonalRamp": [
+          "oklch(18% 0.008 250)",
+          "oklch(30% 0.009 250)",
+          "oklch(44% 0.01 250)",
+          "oklch(58% 0.01 250)",
+          "oklch(72% 0.009 250)",
+          "oklch(84% 0.008 250)",
+          "oklch(93% 0.006 250)",
+          "oklch(98.6% 0.005 250)"
+        ]
+      },
+      "focus": {
+        "role": "primary",
+        "displayName": "Cobalt Focus Ring",
+        "canonical": "oklch(52% 0.19 258)",
+        "tonalRamp": [
+          "oklch(18% 0.08 258)",
+          "oklch(28% 0.13 258)",
+          "oklch(39% 0.16 258)",
+          "oklch(52% 0.19 258)",
+          "oklch(64% 0.16 258)",
+          "oklch(76% 0.12 258)",
+          "oklch(87% 0.06 258)",
+          "oklch(95% 0.025 258)"
+        ]
+      },
+      "success": {
+        "role": "semantic",
+        "displayName": "Ledger Green",
+        "canonical": "oklch(50% 0.12 150)",
+        "tonalRamp": [
+          "oklch(18% 0.05 150)",
+          "oklch(29% 0.08 150)",
+          "oklch(39% 0.1 150)",
+          "oklch(50% 0.12 150)",
+          "oklch(63% 0.11 150)",
+          "oklch(76% 0.085 150)",
+          "oklch(87% 0.05 150)",
+          "oklch(95% 0.028 150)"
+        ]
+      },
+      "error": {
+        "role": "semantic",
+        "displayName": "Ledger Vermilion",
+        "canonical": "oklch(52% 0.19 27)",
+        "tonalRamp": [
+          "oklch(18% 0.07 27)",
+          "oklch(29% 0.12 27)",
+          "oklch(40% 0.16 27)",
+          "oklch(52% 0.19 27)",
+          "oklch(64% 0.16 27)",
+          "oklch(76% 0.12 27)",
+          "oklch(87% 0.065 27)",
+          "oklch(95% 0.032 27)"
+        ]
+      },
+      "graphite-ok": {
+        "role": "semantic",
+        "displayName": "Console Mint",
+        "canonical": "oklch(78% 0.13 152)",
+        "tonalRamp": [
+          "oklch(18% 0.05 152)",
+          "oklch(30% 0.08 152)",
+          "oklch(42% 0.11 152)",
+          "oklch(54% 0.13 152)",
+          "oklch(66% 0.13 152)",
+          "oklch(78% 0.13 152)",
+          "oklch(88% 0.07 152)",
+          "oklch(95% 0.028 152)"
+        ]
+      },
+      "graphite-err": {
+        "role": "semantic",
+        "displayName": "Console Coral",
+        "canonical": "oklch(76% 0.16 25)",
+        "tonalRamp": [
+          "oklch(18% 0.06 25)",
+          "oklch(30% 0.1 25)",
+          "oklch(42% 0.14 25)",
+          "oklch(54% 0.17 25)",
+          "oklch(65% 0.17 25)",
+          "oklch(76% 0.16 25)",
+          "oklch(87% 0.085 25)",
+          "oklch(95% 0.03 25)"
+        ]
+      },
+      "key-face": {
+        "role": "neutral",
+        "displayName": "Porcelain Key Face",
+        "canonical": "oklch(99.4% 0.003 250)",
+        "tonalRamp": [
+          "oklch(18% 0.008 250)",
+          "oklch(30% 0.008 250)",
+          "oklch(44% 0.008 250)",
+          "oklch(58% 0.007 250)",
+          "oklch(72% 0.006 250)",
+          "oklch(85% 0.005 250)",
+          "oklch(94% 0.004 250)",
+          "oklch(99.4% 0.003 250)"
+        ]
+      },
+      "paper": {
+        "role": "neutral",
+        "displayName": "Daylight Drafting Paper",
+        "canonical": "oklch(98.6% 0.005 250)",
+        "tonalRamp": [
+          "oklch(21% 0.024 262)",
+          "oklch(36% 0.022 260)",
+          "oklch(50% 0.018 258)",
+          "oklch(80% 0.016 254)",
+          "oklch(83% 0.012 252)",
+          "oklch(90% 0.009 252)",
+          "oklch(96.2% 0.008 252)",
+          "oklch(98.6% 0.005 250)"
+        ]
+      },
+      "paper-2": {
+        "role": "neutral",
+        "displayName": "Drafting Sheet",
+        "canonical": "oklch(96.2% 0.008 252)",
+        "tonalRamp": [
+          "oklch(20% 0.015 252)",
+          "oklch(34% 0.015 252)",
+          "oklch(48% 0.014 252)",
+          "oklch(62% 0.013 252)",
+          "oklch(75% 0.012 252)",
+          "oklch(86% 0.01 252)",
+          "oklch(93% 0.011 252)",
+          "oklch(96.2% 0.008 252)"
+        ]
+      },
+      "paper-3": {
+        "role": "neutral",
+        "displayName": "Sunken Tray",
+        "canonical": "oklch(93% 0.011 252)",
+        "tonalRamp": [
+          "oklch(19% 0.016 252)",
+          "oklch(32% 0.016 252)",
+          "oklch(46% 0.015 252)",
+          "oklch(60% 0.014 252)",
+          "oklch(73% 0.013 252)",
+          "oklch(84% 0.012 252)",
+          "oklch(93% 0.011 252)",
+          "oklch(97% 0.007 252)"
+        ]
+      },
+      "rule": {
+        "role": "neutral",
+        "displayName": "Blue-Grey Hairline",
+        "canonical": "oklch(90% 0.009 252)",
+        "tonalRamp": [
+          "oklch(18% 0.014 252)",
+          "oklch(31% 0.014 252)",
+          "oklch(45% 0.014 252)",
+          "oklch(59% 0.013 252)",
+          "oklch(72% 0.012 252)",
+          "oklch(83% 0.012 252)",
+          "oklch(90% 0.009 252)",
+          "oklch(96% 0.006 252)"
+        ]
+      },
+      "rule-2": {
+        "role": "neutral",
+        "displayName": "Drafting Rule Strong",
+        "canonical": "oklch(83% 0.012 252)",
+        "tonalRamp": [
+          "oklch(18% 0.016 252)",
+          "oklch(31% 0.016 252)",
+          "oklch(45% 0.016 252)",
+          "oklch(59% 0.015 252)",
+          "oklch(72% 0.014 252)",
+          "oklch(83% 0.012 252)",
+          "oklch(91% 0.009 252)",
+          "oklch(96% 0.006 252)"
+        ]
+      },
+      "key-edge": {
+        "role": "neutral",
+        "displayName": "Porcelain Key Edge",
+        "canonical": "oklch(80% 0.016 254)",
+        "tonalRamp": [
+          "oklch(18% 0.018 254)",
+          "oklch(30% 0.02 254)",
+          "oklch(44% 0.02 254)",
+          "oklch(58% 0.019 254)",
+          "oklch(70% 0.018 254)",
+          "oklch(80% 0.016 254)",
+          "oklch(90% 0.01 254)",
+          "oklch(96% 0.006 254)"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Slate Muted",
+        "canonical": "oklch(50% 0.018 258)",
+        "tonalRamp": [
+          "oklch(17% 0.018 258)",
+          "oklch(28% 0.02 258)",
+          "oklch(39% 0.02 258)",
+          "oklch(50% 0.018 258)",
+          "oklch(63% 0.016 258)",
+          "oklch(76% 0.013 258)",
+          "oklch(87% 0.009 258)",
+          "oklch(95% 0.006 258)"
+        ]
+      },
+      "ink-2": {
+        "role": "neutral",
+        "displayName": "Drafting Ink Secondary",
+        "canonical": "oklch(36% 0.022 260)",
+        "tonalRamp": [
+          "oklch(16% 0.022 260)",
+          "oklch(26% 0.024 260)",
+          "oklch(36% 0.022 260)",
+          "oklch(49% 0.02 260)",
+          "oklch(62% 0.017 260)",
+          "oklch(75% 0.013 260)",
+          "oklch(86% 0.009 260)",
+          "oklch(95% 0.006 260)"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Deep Blueprint Ink",
+        "canonical": "oklch(21% 0.028 262)",
+        "tonalRamp": [
+          "oklch(15% 0.024 262)",
+          "oklch(21% 0.028 262)",
+          "oklch(33% 0.025 262)",
+          "oklch(46% 0.022 262)",
+          "oklch(60% 0.018 262)",
+          "oklch(74% 0.014 262)",
+          "oklch(86% 0.01 262)",
+          "oklch(95% 0.006 262)"
+        ]
+      },
+      "graphite": {
+        "role": "neutral",
+        "displayName": "Deep Graphite Bay",
+        "canonical": "oklch(21% 0.024 262)",
+        "tonalRamp": [
+          "oklch(15% 0.02 262)",
+          "oklch(21% 0.024 262)",
+          "oklch(26.5% 0.026 262)",
+          "oklch(34% 0.025 262)",
+          "oklch(48% 0.024 262)",
+          "oklch(72% 0.022 256)",
+          "oklch(85% 0.014 252)",
+          "oklch(93% 0.010 250)"
+        ]
+      },
+      "graphite-2": {
+        "role": "neutral",
+        "displayName": "Raised Graphite Chrome",
+        "canonical": "oklch(26.5% 0.026 262)",
+        "tonalRamp": [
+          "oklch(15% 0.02 262)",
+          "oklch(21% 0.024 262)",
+          "oklch(26.5% 0.026 262)",
+          "oklch(34% 0.025 262)",
+          "oklch(48% 0.022 262)",
+          "oklch(64% 0.018 260)",
+          "oklch(80% 0.013 256)",
+          "oklch(93% 0.010 250)"
+        ]
+      },
+      "graphite-rule": {
+        "role": "neutral",
+        "displayName": "Graphite Hairline",
+        "canonical": "oklch(34% 0.025 262)",
+        "tonalRamp": [
+          "oklch(16% 0.02 262)",
+          "oklch(24% 0.024 262)",
+          "oklch(34% 0.025 262)",
+          "oklch(46% 0.023 262)",
+          "oklch(59% 0.02 262)",
+          "oklch(72% 0.016 262)",
+          "oklch(85% 0.011 262)",
+          "oklch(94% 0.007 262)"
+        ]
+      },
+      "graphite-select": {
+        "role": "neutral",
+        "displayName": "Graphite Cobalt Selection",
+        "canonical": "oklch(30% 0.065 258)",
+        "tonalRamp": [
+          "oklch(16% 0.04 258)",
+          "oklch(23% 0.055 258)",
+          "oklch(30% 0.065 258)",
+          "oklch(43% 0.07 258)",
+          "oklch(57% 0.06 258)",
+          "oklch(71% 0.045 258)",
+          "oklch(84% 0.028 258)",
+          "oklch(94% 0.014 258)"
+        ]
+      },
+      "graphite-muted": {
+        "role": "neutral",
+        "displayName": "Graphite Secondary Ink",
+        "canonical": "oklch(72% 0.022 256)",
+        "tonalRamp": [
+          "oklch(17% 0.018 256)",
+          "oklch(29% 0.022 256)",
+          "oklch(42% 0.024 256)",
+          "oklch(56% 0.024 256)",
+          "oklch(72% 0.022 256)",
+          "oklch(82% 0.016 256)",
+          "oklch(90% 0.011 256)",
+          "oklch(96% 0.006 256)"
+        ]
+      },
+      "graphite-ink": {
+        "role": "neutral",
+        "displayName": "Graphite Primary Ink",
+        "canonical": "oklch(93% 0.010 250)",
+        "tonalRamp": [
+          "oklch(18% 0.012 250)",
+          "oklch(30% 0.014 250)",
+          "oklch(44% 0.014 250)",
+          "oklch(58% 0.014 250)",
+          "oklch(72% 0.013 250)",
+          "oklch(84% 0.012 250)",
+          "oklch(93% 0.010 250)",
+          "oklch(97% 0.006 250)"
+        ]
+      },
+      "glyph-1": {
+        "role": "neutral",
+        "displayName": "ASCII Field Step 1",
+        "canonical": "oklch(89% 0.025 254)",
+        "tonalRamp": [
+          "oklch(20% 0.03 254)",
+          "oklch(33% 0.045 254)",
+          "oklch(46% 0.055 254)",
+          "oklch(60% 0.13 257)",
+          "oklch(70% 0.085 256)",
+          "oklch(81% 0.045 255)",
+          "oklch(89% 0.025 254)",
+          "oklch(96% 0.012 254)"
+        ]
+      },
+      "glyph-2": {
+        "role": "neutral",
+        "displayName": "ASCII Field Step 2",
+        "canonical": "oklch(81% 0.045 255)",
+        "tonalRamp": [
+          "oklch(20% 0.035 255)",
+          "oklch(33% 0.055 255)",
+          "oklch(46% 0.075 255)",
+          "oklch(60% 0.13 257)",
+          "oklch(70% 0.085 256)",
+          "oklch(81% 0.045 255)",
+          "oklch(89% 0.025 254)",
+          "oklch(96% 0.012 255)"
+        ]
+      },
+      "glyph-3": {
+        "role": "neutral",
+        "displayName": "ASCII Field Step 3",
+        "canonical": "oklch(70% 0.085 256)",
+        "tonalRamp": [
+          "oklch(20% 0.05 256)",
+          "oklch(33% 0.08 256)",
+          "oklch(46% 0.11 256)",
+          "oklch(60% 0.13 257)",
+          "oklch(70% 0.085 256)",
+          "oklch(81% 0.045 255)",
+          "oklch(89% 0.025 254)",
+          "oklch(96% 0.014 256)"
+        ]
+      },
+      "glyph-4": {
+        "role": "neutral",
+        "displayName": "ASCII Field Step 4",
+        "canonical": "oklch(60% 0.13 257)",
+        "tonalRamp": [
+          "oklch(20% 0.07 257)",
+          "oklch(33% 0.12 257)",
+          "oklch(43% 0.2 262)",
+          "oklch(60% 0.13 257)",
+          "oklch(70% 0.085 256)",
+          "oklch(81% 0.045 255)",
+          "oklch(89% 0.025 254)",
+          "oklch(96% 0.016 257)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "Hero headline (max 15ch) and mast footer wordmark."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Primary section headings (max 30ch)."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Workflow step titles, Q&A questions, and subsection headings (max 40ch)."
+      },
+      "lead": {
+        "displayName": "Lead",
+        "purpose": "Section introductions and hero lead statements in secondary ink (max 40ch–52ch)."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Editorial paragraphs, table prose, and form fields (max 65ch)."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Keycap buttons, navigation links, tray tabs, workbench tabs, form labels, and table headers."
+      },
+      "mono": {
+        "displayName": "Monospace Data",
+        "purpose": "Raw HTTP payloads, CLI commands, policy targets, BLAKE3 hashes, crate names, and standards identifiers only."
+      }
+    },
+    "shadows": [
+      {
+        "name": "shadow-card",
+        "value": "0 1px 2px oklch(21% 0.028 262 / 0.06)",
+        "purpose": "Subtle hairline separation for the floating top navigation bar and unpressed tray keys."
+      },
+      {
+        "name": "shadow-key",
+        "value": "0 3px 0 0 var(--color-key-edge), 0 6px 8px -4px oklch(21% 0.028 262 / 0.28), inset 0 1px 0 oklch(100% 0 0 / 0.9)",
+        "purpose": "3px mechanical porcelain bottom lip and top specular highlight on quiet keycaps."
+      },
+      {
+        "name": "shadow-key-accent",
+        "value": "0 3px 0 0 var(--color-accent-edge), 0 6px 8px -4px oklch(30% 0.12 260 / 0.45), inset 0 1px 0 oklch(100% 0 0 / 0.22)",
+        "purpose": "3px mechanical cobalt bottom lip on primary CTA keycaps."
+      },
+      {
+        "name": "shadow-key-press",
+        "value": "inset 0 1px 2px oklch(21% 0.028 262 / 0.14)",
+        "purpose": "Depressed inner shadow for pressed keycaps and latched tray keys."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-out",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Default snappy deceleration for keycap travel, hover colors, and link underlines."
+      },
+      {
+        "name": "ease-in",
+        "value": "cubic-bezier(0.7, 0, 0.84, 0)",
+        "purpose": "Acceleration curve reserved for exit motion."
+      },
+      {
+        "name": "ease-in-out",
+        "value": "cubic-bezier(0.65, 0, 0.35, 1)",
+        "purpose": "Symmetric transition easing."
+      },
+      {
+        "name": "dur-micro",
+        "value": "120ms",
+        "purpose": "Tactile keycap press, tab switch, segmented selection, and link underline timing."
+      },
+      {
+        "name": "dur-short",
+        "value": "220ms",
+        "purpose": "Short state transitions."
+      },
+      {
+        "name": "dur-long",
+        "value": "420ms",
+        "purpose": "Longer structural reveals."
+      },
+      {
+        "name": "reduced-motion",
+        "value": "0.01ms",
+        "purpose": "Under prefers-reduced-motion: reduce, all non-exempt transitions and animations collapse to 0.01ms and the ASCII field freezes."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "sm",
+        "value": "40rem (640px)"
+      },
+      {
+        "name": "md",
+        "value": "60rem (960px)"
+      },
+      {
+        "name": "container",
+        "value": "1440px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Cobalt Keycap",
+      "kind": "button",
+      "refersTo": "keycap-primary",
+      "description": "Single primary call-to-action per viewport with a 3px mechanical cobalt bottom edge that depresses on press.",
+      "html": "<button type=\"button\" class=\"ds-key ds-key-primary\">Join Wave 1 whitelist</button>",
+      "css": ".ds-key { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 48px; padding: 0 24px; border: 1px solid var(--color-rule-2, oklch(83% 0.012 252)); border-radius: var(--radius-input, 6px); font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; font-size: var(--text-md, 1rem); line-height: 1; white-space: nowrap; cursor: pointer; transition: transform var(--dur-micro, 120ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1)), box-shadow var(--dur-micro, 120ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1)), background-color var(--dur-micro, 120ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1)); } .ds-key-primary { background: var(--color-accent, oklch(52% 0.19 258)); border-color: var(--color-accent-edge, oklch(39% 0.16 260)); color: var(--color-accent-ink, oklch(98.6% 0.005 250)); box-shadow: var(--shadow-key-accent, 0 3px 0 0 oklch(39% 0.16 260), 0 6px 8px -4px oklch(30% 0.12 260 / 0.45), inset 0 1px 0 oklch(100% 0 0 / 0.22)); } .ds-key-primary:hover { background: var(--color-accent-deep, oklch(43% 0.2 262)); transform: translateY(-1px); } .ds-key-primary:active { transform: translateY(3px); box-shadow: var(--shadow-key-press, inset 0 1px 2px oklch(21% 0.028 262 / 0.14)); } .ds-key-primary:focus-visible { outline: 2px solid var(--color-focus, oklch(52% 0.19 258)); outline-offset: 2px; }"
+    },
+    {
+      "name": "Quiet Porcelain Keycap",
+      "kind": "button",
+      "refersTo": "keycap-quiet",
+      "description": "Secondary daylight keycap pairing porcelain key-face top with a 3px cool-grey mechanical bottom lip.",
+      "html": "<button type=\"button\" class=\"ds-key-quiet\">Try live intercept</button>",
+      "css": ".ds-key-quiet { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 48px; padding: 0 24px; border: 1px solid var(--color-rule-2, oklch(83% 0.012 252)); border-radius: var(--radius-input, 6px); background: var(--color-key-face, oklch(99.4% 0.003 250)); color: var(--color-ink, oklch(21% 0.028 262)); font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; font-size: var(--text-md, 1rem); line-height: 1; white-space: nowrap; cursor: pointer; box-shadow: var(--shadow-key, 0 3px 0 0 oklch(80% 0.016 254), 0 6px 8px -4px oklch(21% 0.028 262 / 0.28), inset 0 1px 0 oklch(100% 0 0 / 0.9)); transition: transform var(--dur-micro, 120ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1)), box-shadow var(--dur-micro, 120ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1)), background-color var(--dur-micro, 120ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1)); } .ds-key-quiet:hover { transform: translateY(-1px); background: var(--color-paper, oklch(98.6% 0.005 250)); } .ds-key-quiet:active { transform: translateY(3px); box-shadow: var(--shadow-key-press, inset 0 1px 2px oklch(21% 0.028 262 / 0.14)); } .ds-key-quiet:focus-visible { outline: 2px solid var(--color-focus, oklch(52% 0.19 258)); outline-offset: 2px; }"
+    },
+    {
+      "name": "Sunken Keycap Tray",
+      "kind": "chip",
+      "refersTo": "tray",
+      "description": "Recessed paper-3 switcher tray whose active key latches downward with an electric cobalt border.",
+      "html": "<div class=\"ds-tray\" role=\"tablist\" aria-label=\"Policy mode\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"ds-tray-key ds-is-pressed\">Allowlist active</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"ds-tray-key\">Passive-only (NIST 800-82)</button></div>",
+      "css": ".ds-tray { display: inline-flex; flex-wrap: wrap; gap: 8px; padding: 8px; border-radius: var(--radius-card, 8px); background: var(--color-paper-3, oklch(93% 0.011 252)); border: 1px solid var(--color-rule, oklch(90% 0.009 252)); } .ds-tray-key { min-height: 44px; padding: 0 16px; border: 1px solid var(--color-rule-2, oklch(83% 0.012 252)); border-radius: var(--radius-input, 6px); background: var(--color-key-face, oklch(99.4% 0.003 250)); color: var(--color-ink-2, oklch(36% 0.022 260)); font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; font-size: var(--text-sm, 0.875rem); white-space: nowrap; cursor: pointer; box-shadow: var(--shadow-card, 0 1px 2px oklch(21% 0.028 262 / 0.06)); transition: transform var(--dur-micro, 120ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1)), background-color var(--dur-micro, 120ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1)), color var(--dur-micro, 120ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1)); } .ds-tray-key:hover { color: var(--color-ink, oklch(21% 0.028 262)); } .ds-tray-key.ds-is-pressed { background: var(--color-paper, oklch(98.6% 0.005 250)); border-color: var(--color-accent, oklch(52% 0.19 258)); color: var(--color-ink, oklch(21% 0.028 262)); box-shadow: var(--shadow-key-press, inset 0 1px 2px oklch(21% 0.028 262 / 0.14)); transform: translateY(1px); } .ds-tray-key:focus-visible { outline: 2px solid var(--color-focus, oklch(52% 0.19 258)); outline-offset: 2px; }"
+    },
+    {
+      "name": "Floating Cut Top Bar",
+      "kind": "nav",
+      "refersTo": "nav-bar",
+      "description": "Sticky cut-corner porcelain navigation bar pairing the chamfered cobalt wordmark mark with section anchors and a compact keycap CTA.",
+      "html": "<header class=\"ds-nav\"><a href=\"#top\" class=\"ds-wordmark\"><svg class=\"ds-wordmark-mark\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M2 2H18V13.5L13.5 18H2V2Z\" fill=\"currentColor\"/><path d=\"M6 7H14M6 11H11\" stroke=\"currentColor\" stroke-opacity=\"0.98\" stroke-width=\"2\" stroke-linecap=\"square\" class=\"ds-wordmark-stroke\"/></svg>Penta</a><nav class=\"ds-nav-links\" aria-label=\"Primary\"><a href=\"#policy\">Policy</a><a href=\"#workflow\">Workflow</a><a href=\"#registry\">Registry</a><a href=\"#questions\">Questions</a></nav><a href=\"#whitelist\" class=\"ds-nav-cta\">Request Wave 1</a></header>",
+      "css": ".ds-nav { display: flex; align-items: center; justify-content: space-between; gap: 24px; min-height: 60px; padding: 8px 16px; background: var(--color-key-face, oklch(99.4% 0.003 250)); border: 1px solid var(--color-rule-2, oklch(83% 0.012 252)); border-radius: var(--radius-card, 8px); box-shadow: var(--shadow-card, 0 1px 2px oklch(21% 0.028 262 / 0.06)); } @supports (corner-shape: bevel) { .ds-nav { border-radius: 16px 4px 16px 4px; corner-shape: bevel round bevel round; } } .ds-wordmark { display: inline-flex; align-items: center; gap: 8px; font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-size: 1.25rem; font-weight: 600; letter-spacing: -0.028em; color: var(--color-ink, oklch(21% 0.028 262)); text-decoration: none; } .ds-wordmark-mark { width: 18px; height: 18px; color: var(--color-accent, oklch(52% 0.19 258)); } .ds-wordmark-stroke { stroke: var(--color-accent-ink, oklch(98.6% 0.005 250)); } .ds-nav-links { display: flex; align-items: center; gap: 24px; } .ds-nav-links a { font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; font-size: 0.875rem; color: var(--color-ink-2, oklch(36% 0.022 260)); text-decoration: none; padding: 8px 4px; } .ds-nav-links a:hover { color: var(--color-ink, oklch(21% 0.028 262)); text-decoration: underline; text-decoration-color: var(--color-accent, oklch(52% 0.19 258)); text-underline-offset: 0.2em; } .ds-nav-links a:focus-visible, .ds-wordmark:focus-visible, .ds-nav-cta:focus-visible { outline: 2px solid var(--color-focus, oklch(52% 0.19 258)); outline-offset: 2px; } .ds-nav-cta { display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; border: 1px solid var(--color-rule-2, oklch(83% 0.012 252)); border-radius: var(--radius-input, 6px); background: var(--color-key-face, oklch(99.4% 0.003 250)); color: var(--color-ink, oklch(21% 0.028 262)); font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; font-size: 0.875rem; text-decoration: none; box-shadow: var(--shadow-key, 0 3px 0 0 oklch(80% 0.016 254), 0 6px 8px -4px oklch(21% 0.028 262 / 0.28), inset 0 1px 0 oklch(100% 0 0 / 0.9)); transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-nav-cta:hover { transform: translateY(-1px); background: var(--color-paper, oklch(98.6% 0.005 250)); } .ds-nav-cta:active { transform: translateY(3px); box-shadow: var(--shadow-key-press, inset 0 1px 2px oklch(21% 0.028 262 / 0.14)); }"
+    },
+    {
+      "name": "CLI Copy Chip",
+      "kind": "chip",
+      "refersTo": "cli-chip",
+      "description": "Cut-corner command strip pairing a JetBrains Mono CLI invocation and cobalt prompt with a compact copy keycap.",
+      "html": "<div class=\"ds-cli-chip\"><code class=\"ds-cli-code\"><span class=\"ds-cli-prompt\" aria-hidden=\"true\">$</span> penta proxy --workspace ./audit</code><button type=\"button\" class=\"ds-cli-copy\">Copy</button></div>",
+      "css": ".ds-cli-chip { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 8px 8px 16px; background: var(--color-key-face, oklch(99.4% 0.003 250)); border: 1px solid var(--color-rule-2, oklch(83% 0.012 252)); border-radius: var(--radius-card, 8px); } @supports (corner-shape: bevel) { .ds-cli-chip { border-radius: 16px 4px 16px 4px; corner-shape: bevel round bevel round; } } .ds-cli-code { font-family: var(--font-outlier, \"JetBrains Mono\", ui-monospace, monospace); font-size: 0.875rem; color: var(--color-ink, oklch(21% 0.028 262)); white-space: nowrap; overflow-x: auto; } .ds-cli-prompt { color: var(--color-accent, oklch(52% 0.19 258)); } .ds-cli-copy { min-height: 44px; padding: 0 16px; border: 1px solid var(--color-rule-2, oklch(83% 0.012 252)); border-radius: var(--radius-input, 6px); background: var(--color-key-face, oklch(99.4% 0.003 250)); color: var(--color-ink, oklch(21% 0.028 262)); font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; font-size: 0.875rem; cursor: pointer; box-shadow: var(--shadow-key, 0 3px 0 0 oklch(80% 0.016 254), 0 6px 8px -4px oklch(21% 0.028 262 / 0.28), inset 0 1px 0 oklch(100% 0 0 / 0.9)); transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-cli-copy:hover { transform: translateY(-1px); background: var(--color-paper, oklch(98.6% 0.005 250)); } .ds-cli-copy:active { transform: translateY(3px); box-shadow: var(--shadow-key-press, inset 0 1px 2px oklch(21% 0.028 262 / 0.14)); } .ds-cli-copy:focus-visible { outline: 2px solid var(--color-focus, oklch(52% 0.19 258)); outline-offset: 2px; }"
+    },
+    {
+      "name": "Daylight Input & OS Segment",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "48px daylight text input with inset cobalt focus ring paired with a 3-way OS radio segment group.",
+      "html": "<div class=\"ds-form-group\"><label class=\"ds-label\" for=\"ds-email\">Work or research email</label><input id=\"ds-email\" class=\"ds-input\" type=\"email\" placeholder=\"researcher@example.com\" /><div class=\"ds-seg\" role=\"radiogroup\" aria-label=\"Primary operating system\"><button type=\"button\" role=\"radio\" aria-checked=\"true\" class=\"ds-seg-opt ds-seg-checked\">macOS</button><button type=\"button\" role=\"radio\" aria-checked=\"false\" class=\"ds-seg-opt\">Windows</button><button type=\"button\" role=\"radio\" aria-checked=\"false\" class=\"ds-seg-opt\">Linux</button></div></div>",
+      "css": ".ds-form-group { display: flex; flex-direction: column; gap: 12px; max-width: 420px; } .ds-label { font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; font-size: 0.875rem; color: var(--color-ink, oklch(21% 0.028 262)); } .ds-input { width: 100%; min-height: 48px; padding: 0 16px; border: 1px solid var(--color-muted, oklch(50% 0.018 258)); border-radius: var(--radius-input, 6px); background: var(--color-key-face, oklch(99.4% 0.003 250)); color: var(--color-ink, oklch(21% 0.028 262)); font-family: var(--font-body, \"IBM Plex Sans\", system-ui, sans-serif); font-size: 1rem; outline: 2px solid transparent; outline-offset: -3px; } .ds-input::placeholder { color: var(--color-muted, oklch(50% 0.018 258)); } .ds-input:focus-visible { outline-color: var(--color-focus, oklch(52% 0.19 258)); } .ds-input[aria-invalid=\"true\"] { border-color: var(--color-error, oklch(52% 0.19 27)); } .ds-seg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; } .ds-seg-opt { min-height: 48px; padding: 0 16px; border: 1px solid var(--color-muted, oklch(50% 0.018 258)); border-radius: var(--radius-input, 6px); background: var(--color-key-face, oklch(99.4% 0.003 250)); color: var(--color-ink, oklch(21% 0.028 262)); font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; font-size: 0.875rem; cursor: pointer; transition: background-color 120ms cubic-bezier(0.16, 1, 0.3, 1), border-color 120ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-seg-checked { background: var(--color-accent-wash, oklch(95% 0.028 256)); border-color: var(--color-accent, oklch(52% 0.19 258)); } .ds-seg-opt:focus-visible { outline: 2px solid var(--color-focus, oklch(52% 0.19 258)); outline-offset: 2px; }"
+    },
+    {
+      "name": "Graphite Console Bay",
+      "kind": "card",
+      "refersTo": "graphite-console",
+      "description": "Cut-corner dark instrument bay with raised graphite chrome bars, cobalt-tinted active tabs, monospace HTTP traffic, and outlined console actions.",
+      "html": "<div class=\"ds-console\"><div class=\"ds-console-bar\"><div class=\"ds-console-tabs\"><button type=\"button\" class=\"ds-wb-tab ds-wb-active\">Intercept</button><button type=\"button\" class=\"ds-wb-tab\">Repeater</button><button type=\"button\" class=\"ds-wb-tab\">CLI</button></div><span class=\"ds-console-meta\">127.0.0.1:8788</span></div><div class=\"ds-console-body\"><div class=\"ds-console-line\"><span class=\"ds-token\">POST</span> /api/v1/export HTTP/1.1</div><div class=\"ds-console-line\"><span class=\"ds-console-muted\">Policy:</span> <span class=\"ds-ok\">127.0.0.1:3000 allowed</span> · <span class=\"ds-err\">169.254.169.254 refused</span></div></div><div class=\"ds-console-foot\"><button type=\"button\" class=\"ds-wb-btn ds-wb-btn-accent\">Forward</button><button type=\"button\" class=\"ds-wb-btn\">Drop</button></div></div>",
+      "css": ".ds-console { overflow: hidden; background: var(--color-graphite, oklch(21% 0.024 262)); color: var(--color-graphite-ink, oklch(93% 0.010 250)); border: 1px solid var(--color-graphite-rule, oklch(34% 0.025 262)); border-radius: var(--radius-card, 8px); } @supports (corner-shape: bevel) { .ds-console { border-radius: 16px 4px 16px 4px; corner-shape: bevel round bevel round; } } .ds-console-bar, .ds-console-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; background: var(--color-graphite-2, oklch(26.5% 0.026 262)); } .ds-console-bar { border-bottom: 1px solid var(--color-graphite-rule, oklch(34% 0.025 262)); } .ds-console-foot { justify-content: flex-start; border-top: 1px solid var(--color-graphite-rule, oklch(34% 0.025 262)); } .ds-console-tabs { display: flex; gap: 8px; } .ds-wb-tab { min-height: 44px; padding: 0 16px; border: 1px solid transparent; border-radius: var(--radius-input, 6px); background: transparent; color: var(--color-graphite-muted, oklch(72% 0.022 256)); font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; font-size: 0.875rem; cursor: pointer; } .ds-wb-tab:hover { color: var(--color-graphite-ink, oklch(93% 0.010 250)); background: var(--color-graphite, oklch(21% 0.024 262)); } .ds-wb-active { background: var(--color-graphite-select, oklch(30% 0.065 258)); border-color: var(--color-accent-2, oklch(76% 0.13 254)); color: var(--color-graphite-ink, oklch(93% 0.010 250)); } .ds-console-meta { font-family: var(--font-outlier, \"JetBrains Mono\", ui-monospace, monospace); font-size: 0.8125rem; color: var(--color-graphite-muted, oklch(72% 0.022 256)); } .ds-console-body { padding: 24px; display: flex; flex-direction: column; gap: 8px; font-family: var(--font-outlier, \"JetBrains Mono\", ui-monospace, monospace); font-size: 0.875rem; line-height: 1.6; } .ds-token { color: var(--color-accent-2, oklch(76% 0.13 254)); } .ds-console-muted { color: var(--color-graphite-muted, oklch(72% 0.022 256)); } .ds-ok { color: var(--color-graphite-ok, oklch(78% 0.13 152)); } .ds-err { color: var(--color-graphite-err, oklch(76% 0.16 25)); } .ds-wb-btn { min-height: 44px; padding: 0 16px; border: 1px solid var(--color-graphite-rule, oklch(34% 0.025 262)); border-radius: var(--radius-input, 6px); background: transparent; color: var(--color-graphite-ink, oklch(93% 0.010 250)); font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; font-size: 0.875rem; cursor: pointer; transition: border-color 120ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-wb-btn:hover { border-color: var(--color-accent-2, oklch(76% 0.13 254)); } .ds-wb-btn-accent { border-color: var(--color-accent-2, oklch(76% 0.13 254)); color: var(--color-accent-2, oklch(76% 0.13 254)); } .ds-wb-tab:focus-visible, .ds-wb-btn:focus-visible { outline: 2px solid var(--color-focus, oklch(52% 0.19 258)); outline-offset: 2px; }"
+    },
+    {
+      "name": "Hairline Ledger Table",
+      "kind": "custom",
+      "refersTo": "data-table",
+      "description": "Horizontal-rule daylight specification table with cobalt-wash highlight row and monospace technical columns.",
+      "html": "<table class=\"ds-table\"><thead><tr><th>Crate</th><th>Responsibility</th><th>Boundary</th></tr></thead><tbody><tr class=\"ds-row-wash\"><td class=\"ds-name ds-mono\">penta-policy</td><td>Fail-closed scope, SSRF pin, and passive-only gate</td><td class=\"ds-mono\">single choke point</td></tr><tr><td class=\"ds-name ds-mono\">penta-proxy</td><td>HTTP, HTTPS, WS, and SOCKS5 MITM proxy</td><td class=\"ds-mono\">127.0.0.1:8788</td></tr></tbody></table>",
+      "css": ".ds-table { width: 100%; border-collapse: collapse; border-top: 1px solid var(--color-rule-2, oklch(83% 0.012 252)); background: var(--color-paper, oklch(98.6% 0.005 250)); color: var(--color-ink, oklch(21% 0.028 262)); font-family: var(--font-body, \"IBM Plex Sans\", system-ui, sans-serif); } .ds-table th, .ds-table td { padding: 16px; text-align: left; border-bottom: 1px solid var(--color-rule, oklch(90% 0.009 252)); vertical-align: top; } .ds-table th { font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; font-size: 0.875rem; color: var(--color-muted, oklch(50% 0.018 258)); white-space: nowrap; } .ds-name { font-family: var(--font-display, \"Familjen Grotesk\", system-ui, sans-serif); font-weight: 500; color: var(--color-ink, oklch(21% 0.028 262)); white-space: nowrap; } .ds-mono { font-family: var(--font-outlier, \"JetBrains Mono\", ui-monospace, monospace); font-size: 0.875rem; } .ds-row-wash { background: var(--color-accent-wash, oklch(95% 0.028 256)); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Daylight Packet Ledger",
+    "overview": "Penta's web design system treats a security workbench like an open daylight technical specification and live packet ledger rather than a dark-mode hacker terminal. Cool drafting paper, crisp blue-grey hairlines, and balanced grotesk typography establish calm editorial clarity across the page, while deep graphite console bays hold live HTTP traffic, policy verdicts, and CLI output in sharp material contrast.\n\nEvery physical affordance is restrained and mechanical. Panels wear asymmetric chamfered corners, primary and secondary actions behave like tactile keycaps with 3px bottom lips that depress on click, and a single electric cobalt signal carries focus and primary intent without competing neon accents. Dark-mode cyberpunk clichés, glowing terminal tropes, and generic icon-card SaaS grids are explicitly rejected in favor of real interactive instruments and tabular engineering evidence.",
+    "keyCharacteristics": [
+      "Cool daylight paper surfaces paired with deep graphite console bays for live technical artifacts",
+      "Single electric cobalt accent family (plus sky-cobalt highlights inside dark consoles)",
+      "Asymmetric cut-corner geometry (16px bevels paired with 4px rounded corners where supported, 8px fallback)",
+      "Mechanical 3px-edge keycap buttons and sunken keycap trays with 120ms physical detent motion",
+      "Strict three-font hierarchy: Familjen Grotesk for display and labels, IBM Plex Sans for prose, JetBrains Mono strictly for HTTP, CLI, and policy data",
+      "Subtle 8px × 16px ASCII traffic field in the hero with explicit user pause and reduced-motion freezing"
+    ],
+    "rules": [
+      {
+        "name": "The One Cobalt Signal Rule",
+        "body": "Electric cobalt (accent) marks at most one solid primary keycap per viewport plus focused controls; buttons inside dark graphite bays step down to outlined sky-cobalt (accent-2) so the page's primary call to action stays unambiguous.",
+        "section": "colors"
+      },
+      {
+        "name": "The Split-Temperature Surface Rule",
+        "body": "Editorial prose, navigation, tables, and forms live on daylight paper (paper, paper-2, key-face); deep graphite (graphite, graphite-2) is reserved strictly for machine artifacts such as raw HTTP traffic, CLI sessions, and policy gate mappings.",
+        "section": "colors"
+      },
+      {
+        "name": "The Strict Monospace Boundary Rule",
+        "body": "JetBrains Mono is reserved exclusively for protocol payloads, CLI commands, hostnames, hashes, crate names, and standards codes—never for marketing headlines, navigation links, or body copy.",
+        "section": "typography"
+      },
+      {
+        "name": "The Balanced Measure Rule",
+        "body": "Headings disable synthetic bolding (font-synthesis: none) and use text-wrap: balance with -0.028em tracking; body copy uses text-wrap: pretty and never exceeds 65ch.",
+        "section": "typography"
+      },
+      {
+        "name": "The Mechanical Detent Rule",
+        "body": "Never add ambient blur shadows or glowing halos to cards, tables, or graphite bays; depth belongs to 1px hairlines, paper tonal steps, and 3px keycap edges that physically depress on interaction.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep editorial sections on daylight paper (paper, paper-2, key-face) and isolate deep graphite (graphite, graphite-2) strictly to live machine surfaces such as HTTP traffic, CLI output, and policy mappings.",
+      "Do limit solid electric cobalt (accent) to one primary keycap per viewport and active/focus indicators, using sky-cobalt (accent-2) outlines for secondary actions inside dark graphite bays.",
+      "Do use JetBrains Mono strictly for machine artifacts (HTTP headers, paths, hostnames, CLI commands, hashes, crate names, standards) and Familjen Grotesk / IBM Plex Sans for all human UI and prose.",
+      "Do give every interactive button, tab, toggle, and input at least a 44px–48px target height, keyboard navigation for tablists, and the 2px cobalt :focus-visible ring.",
+      "Do respect prefers-reduced-motion: reduce by collapsing transitions to 0.01ms and freezing ambient canvas motion, while keeping the manual Pause field toggle available.",
+      "Do label all interactive network demonstrations explicitly as synthetic loopback traffic (127.0.0.1) and maintain authorized-use framing."
+    ],
+    "donts": [
+      "Don't turn the page into a dark-mode cyberpunk terminal or introduce neon glows, drop-shadowed cards, or decorative gradient blobs.",
+      "Don't use JetBrains Mono for marketing headlines, section titles, button labels, or prose paragraphs.",
+      "Don't place multiple solid cobalt primary keycaps inside the same viewport or put solid accent fills inside graphite console toolbars.",
+      "Don't replace asymmetric cut-corner frames or hairline ledger tables with generic rounded icon-card SaaS grids or vertical table borders.",
+      "Don't fabricate metrics, user counts, seat caps, release dates, customer logos, or testimonials anywhere in UI copy or component previews."
+    ]
+  }
+}

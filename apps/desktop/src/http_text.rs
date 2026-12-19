@@ -1,7 +1,7 @@
 //! HTTP messages as the editors show them: a start line, `Name: value` header lines, a blank
 //! line, then the body. Parsing takes LF or CRLF line breaks; serialising writes LF.
 
-use penta_core::HeaderList;
+use domain::HeaderList;
 
 use crate::host::reason_phrase;
 
@@ -138,7 +138,7 @@ pub fn request_text(request: &RawRequest) -> String {
     }
     out.push('\n');
     out.push_str(&request.body);
-    crate::ui::text::sanitize_display(out)
+    ui::text::sanitize_display(out)
 }
 
 /// The editor text of a response: status line, headers, a blank line and `body`.
@@ -152,7 +152,7 @@ pub fn response_text(status: u16, version: &str, headers: &HeaderList, body: &st
     }
     out.push('\n');
     out.push_str(body);
-    crate::ui::text::sanitize_display(out)
+    ui::text::sanitize_display(out)
 }
 
 #[cfg(test)]

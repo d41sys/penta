@@ -11,7 +11,7 @@
 //! line of Penta's. The command is checked inside the shell: its hook (zsh and bash 3.2 and
 //! later, installed under `~/.penta`, never in a workspace) asks this pane's gate on Enter
 //! (`session`), and a line the gate refuses never runs. What is not checked is said in the
-//! pane: see `penta_pty::Checking`.
+//! pane: see `pty::Checking`.
 //!
 //! The shell's marks (prompt, command, output, exit) become blocks (`blocks`) on the rows
 //! they were printed at, which the view dresses: the native prompt bar, the status and
@@ -25,6 +25,7 @@ mod links;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod live;
+mod osc;
 mod paint;
 mod replay;
 mod screen;
@@ -34,13 +35,13 @@ mod view;
 pub use self::actions::footer_info;
 pub(crate) use self::actions::reveal_row;
 pub(crate) use self::paint::text_metrics;
-pub(crate) use self::screen::SCROLLBACK_ROWS;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use penta_core::{Actor, EventKind, WorkspaceStore};
-use penta_policy::{PolicyDecision, ScopePolicy, evaluate_shell_command_with_policy};
-use penta_pty::{Checking, Integration, Unchecked, validate_command_for_review};
+use domain::{Actor, EventKind, WorkspaceStore};
+use policy::{PolicyDecision, ScopePolicy, evaluate_shell_command_with_policy};
+use pty::{Checking, Integration, Unchecked, validate_command_for_review};
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, Mods, Point, Role, col, row};
 
@@ -54,7 +55,7 @@ use crate::App;
 use crate::backend::approval_gate;
 use crate::host::Host;
 use crate::panes::Pane;
-use crate::ui::{self, Kind, Tokens, space, text as role};
+use ui::{self, Kind, Tokens, space, text as role};
 
 pub const MAX_PTY_SESSIONS: usize = 16;
 /// Hard cap for a single write to a PTY stdin handle.
@@ -146,6 +147,11 @@ pub struct TerminalTab {
     jump_from: Option<u64>,
     /// A command pasted before the shell opened: it goes to the prompt once it has.
     pending_paste: Option<String>,
+    /// What reads the output for clipboard writes, links and notifications before the screen
+    /// does; it holds a sequence cut by the end of a batch until the rest arrives.
+    osc: pty::OscSecurityFilter,
+    /// When this terminal last said a clipboard write was refused, and last showed a notification.
+    quiet: osc::Quiet,
 }
 
 /// The pointer over a program that asked for mouse reports.
@@ -184,6 +190,8 @@ impl TerminalTab {
             mouse: MouseState::default(),
             jump_from: None,
             pending_paste: None,
+            osc: pty::OscSecurityFilter::default(),
+            quiet: osc::Quiet::default(),
         }
     }
 
@@ -285,6 +293,19 @@ impl TerminalTab {
     #[cfg(test)]
     fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.screen.feed(bytes)
+    }
+
+    /// [`take_output`](Self::take_output) for what a program printed: the clipboard writes,
+    /// links and notifications in it are taken out first, by the terminal's security settings,
+    /// and handed back for the app to act on. The marks keep their places in what is left.
+    fn take_program_output(
+        &mut self,
+        mut out: Output,
+        clipboard: settings::terminal::ClipboardWritePolicy,
+    ) -> (Vec<u8>, Vec<pty::TerminalOscEvent>) {
+        let (kept, events) = osc::guard(&mut self.osc, &out.bytes, &mut out.marks, clipboard);
+        out.bytes = kept;
+        (self.take_output(out), events)
     }
 
     /// A batch of the reader's: who holds the terminal now, then the output with its marks.
@@ -389,7 +410,13 @@ fn unchecked_words(u: &Unchecked) -> String {
 #[derive(Default)]
 pub struct State {
     tabs: Vec<TerminalTab>,
+    /// The session the current terminal pane shows.
     active_idx: usize,
+    /// The terminal pane the keys, the header's actions and the commands go to: the focused
+    /// one, else the one focused last.
+    current: u32,
+    /// The session each other terminal pane shows, by the pane's number.
+    shown: BTreeMap<u32, String>,
     /// The number of the last shell's title in this workspace (`Shell 3`).
     next_shell_num: usize,
     /// A command the shell's hook is waiting on the operator's answer for.
@@ -413,13 +440,169 @@ impl State {
     fn tab_by_id_mut(&mut self, id: &str) -> Option<&mut TerminalTab> {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
+
+    /// The session terminal pane `pane` shows.
+    fn tab_of(&self, pane: u32) -> Option<&TerminalTab> {
+        if pane == self.current {
+            self.active_tab()
+        } else {
+            self.shown.get(&pane).and_then(|sid| self.tab_by_id(sid))
+        }
+    }
+
+    /// Makes terminal pane `pane` the current one. The pane that was current keeps its
+    /// session; a pane that has none yet starts with none (`opened` gives it a shell).
+    pub(crate) fn make_current(&mut self, pane: u32) {
+        if pane == self.current {
+            return;
+        }
+        if let Some(sid) = self.active_tab().map(|t| t.id.clone()) {
+            self.shown.insert(self.current, sid);
+        }
+        self.current = pane;
+        let at = self
+            .shown
+            .remove(&pane)
+            .and_then(|sid| self.tabs.iter().position(|t| t.id == sid));
+        // No session of its own: past the last one, so it shows none.
+        self.active_idx = at.unwrap_or(self.tabs.len());
+    }
+
+    /// Shows the session at `index` in the current pane. Another pane that showed it takes
+    /// the one this pane showed: a session is in one pane at a time, since each pane sizes
+    /// the terminal it shows.
+    fn show(&mut self, index: usize) {
+        let Some(sid) = self.tabs.get(index).map(|t| t.id.clone()) else {
+            return;
+        };
+        let before = self.active_tab().map(|t| t.id.clone());
+        if let Some(other) = self
+            .shown
+            .iter()
+            .find(|(_, shown)| **shown == sid)
+            .map(|(pane, _)| *pane)
+        {
+            match before {
+                Some(before) => self.shown.insert(other, before),
+                None => self.shown.remove(&other),
+            };
+        }
+        self.active_idx = index;
+    }
+
+    /// A session ended at `removed`: each pane keeps the session it showed, and the one
+    /// that showed it takes a session no pane shows, else none.
+    fn closed(&mut self, removed: &TerminalTab, at: usize) {
+        self.shown.retain(|_, sid| *sid != removed.id);
+        if at < self.active_idx {
+            self.active_idx -= 1;
+        } else if at == self.active_idx {
+            // The session after the one that ended, else the one before it, as a pane alone
+            // always had it; with other panes, one of those they do not show.
+            let free = |i: usize| {
+                self.tabs
+                    .get(i)
+                    .is_some_and(|t| !self.shown.values().any(|sid| *sid == t.id))
+            };
+            self.active_idx = if free(at) {
+                at
+            } else if at > 0 && free(at - 1) {
+                at - 1
+            } else {
+                (0..self.tabs.len())
+                    .find(|i| free(*i))
+                    .unwrap_or(self.tabs.len())
+            };
+        }
+    }
+
+    /// The first session no terminal pane shows.
+    fn unshown(&self) -> Option<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .position(|(i, t)| i != self.active_idx && !self.shown.values().any(|sid| *sid == t.id))
+    }
+
+    /// Terminal pane `pane` closed: its session stays open, for another pane to show.
+    fn forget(&mut self, pane: u32) {
+        if pane == self.current {
+            // The first pane left takes the keys.
+            let next = self.shown.keys().next().copied().unwrap_or(0);
+            let sid = self.shown.remove(&next);
+            self.current = next;
+            // The pane that closed shows nothing now: its session is free.
+            self.active_idx = self.tabs.len();
+            self.active_idx = sid
+                .and_then(|sid| self.tabs.iter().position(|t| t.id == sid))
+                .or_else(|| self.unshown())
+                .unwrap_or(self.tabs.len());
+        } else {
+            self.shown.remove(&pane);
+        }
+    }
+}
+
+/// Which terminal pane an element is in. The first pane's keys are the plain ones
+/// (`terminal-console`); the others carry the pane's number (`terminal-2-console`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Of(pub u32);
+
+impl Of {
+    pub(crate) fn key(self, base: &str) -> String {
+        match self.0 {
+            0 => base.to_string(),
+            n => base.replacen("terminal-", &format!("terminal-{}-", n + 1), 1),
+        }
+    }
 }
 
 // ---- Lifecycle & public cross-pane API ---------------------------------------------------
 
-pub fn opened(app: &mut App, _act: &mut Act) {
-    if app.terminal.tabs.is_empty() && app.host.is_some() {
-        spawn_new_shell(app);
+/// Terminal pane `pane` came into view: one that shows no session takes one no pane shows,
+/// else a new shell.
+pub fn opened(app: &mut App, _act: &mut Act, pane: u32) {
+    if app.host.is_none() || app.terminal.tab_of(pane).is_some() {
+        return;
+    }
+    let was = app.terminal.current;
+    app.terminal.make_current(pane);
+    match app.terminal.unshown() {
+        Some(free) => app.terminal.active_idx = free,
+        None => {
+            spawn_new_shell(app);
+        }
+    }
+    app.terminal.make_current(was);
+}
+
+/// Whether a terminal pane in view shows session `sid`.
+pub(crate) fn in_view(app: &App, sid: &str) -> bool {
+    app.shell.blocks().into_iter().any(|b| {
+        b.kind == Pane::Terminal
+            && app.shell.visible(b)
+            && app.terminal.tab_of(b.instance).is_some_and(|t| t.id == sid)
+    })
+}
+
+/// Keeps the terminal panes in step with the layout: a pane that closed lets go of its
+/// session (which stays open), and the focused terminal pane is the current one.
+pub fn sync(app: &mut App) {
+    let open: Vec<u32> = app
+        .shell
+        .blocks()
+        .into_iter()
+        .filter(|b| b.kind == Pane::Terminal)
+        .map(|b| b.instance)
+        .collect();
+    let st = &mut app.terminal;
+    st.shown.retain(|pane, _| open.contains(pane));
+    if !open.contains(&st.current) && !open.is_empty() {
+        st.forget(st.current);
+    }
+    let focus = app.shell.active_tab().map(|t| t.focus);
+    if let Some(focus) = focus.filter(|b| b.kind == Pane::Terminal) {
+        app.terminal.make_current(focus.instance);
     }
 }
 
@@ -504,7 +687,7 @@ fn paste_decided(
             "The command is at the prompt. Read it, then press Return to run it."
         },
     );
-    act.focus(input::INPUT_KEY);
+    act.focus(Of(app.terminal.current).key(input::INPUT_KEY));
 }
 
 fn ensure_active_tab(app: &mut App) -> String {
@@ -541,7 +724,8 @@ fn spawn_new_shell(app: &mut App) -> String {
     let proxy_url = app.proxy_addr.as_ref().map(|a| format!("http://{a}"));
 
     // Settings › Terminal › Scrollback, for this terminal from its first line.
-    let scrollback = crate::panes::settings::terminal_scrollback(&host.store);
+    let prefs = app.shell.terminal_prefs.clone();
+    let scrollback = prefs.scrollback;
     app.terminal.tabs.push(TerminalTab::new(
         sid.clone(),
         title,
@@ -557,7 +741,8 @@ fn spawn_new_shell(app: &mut App) -> String {
     let start = async move {
         let (cols, rows) = INITIAL_PTY_GRID;
         let result =
-            spawn_pty_session_on_host(launching, sid_done.clone(), cols, rows, ui.clone()).await;
+            spawn_pty_session_on_host(launching, sid_done.clone(), cols, rows, prefs, ui.clone())
+                .await;
         // Unlike App::spawn, run this completion even after a workspace switch: it owns cleanup.
         ui.send(move |app, _| {
             if let Some(host) = host_done.upgrade() {
@@ -638,9 +823,7 @@ fn close_tab(app: &mut App, idx: usize) {
         return;
     }
     let removed = app.terminal.tabs.remove(idx);
-    if app.terminal.active_idx >= app.terminal.tabs.len() {
-        app.terminal.active_idx = app.terminal.tabs.len().saturating_sub(1);
-    }
+    app.terminal.closed(&removed, idx);
     if app
         .terminal
         .pending_approval
@@ -678,6 +861,14 @@ fn clear_active_tab(app: &mut App) {
     }
 }
 
+/// [`restart_tab`] for the session terminal pane `pane` shows.
+fn restart_session(app: &mut App, pane: u32, sid: &str) {
+    app.terminal.make_current(pane);
+    if let Some(idx) = app.terminal.tabs.iter().position(|t| t.id == sid) {
+        restart_tab(app, idx);
+    }
+}
+
 /// Ends the session at `idx` and starts a fresh shell in its place, as its sub-tab.
 fn restart_tab(app: &mut App, idx: usize) {
     if idx >= app.terminal.tabs.len() {
@@ -706,98 +897,128 @@ fn raw_mode(tab: &TerminalTab) -> bool {
 
 /// The header's sub-tabs (`panes::subtabs`): one per shell session, when there is more than
 /// one.
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App, pane: u32) -> Vec<ui::SubTab> {
     let tabs = &app.terminal.tabs;
     if tabs.len() < 2 {
         return Vec::new();
     }
+    let shown = app.terminal.tab_of(pane).map(|t| t.id.as_str());
+    let of = Of(pane);
     tabs.iter()
         .enumerate()
-        .map(|(i, tab)| super::SubTab {
-            key: format!("terminal-session:{i}"),
+        .map(|(i, tab)| ui::SubTab {
+            key: of.key(&format!("terminal-session:{i}")),
             label: match tab.life {
                 Life::Exited | Life::Failed(_) => format!("{} (exited)", tab.title),
                 Life::Starting | Life::Running => tab.title.clone(),
             },
             count: None,
-            active: i == app.terminal.active_idx,
+            active: shown == Some(tab.id.as_str()),
         })
         .collect()
 }
 
-/// The header's sub-tab at `index` was chosen.
-pub fn select_section(app: &mut App, index: usize) {
-    if index < app.terminal.tabs.len() {
-        app.terminal.active_idx = index;
-    }
+/// The sub-tab at `index` of terminal pane `pane`'s header was chosen.
+pub fn select_section(app: &mut App, pane: u32, index: usize) {
+    app.terminal.make_current(pane);
+    app.terminal.show(index);
 }
 
 /// The island header's actions (`panes::header_actions`): the previous and next prompt, New
 /// session, Clear and Close.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+pub fn header_actions(app: &App, cx: &Cx, pane: u32) -> Vec<El<App>> {
     let st = &app.terminal;
+    let of = Of(pane);
     let can_add = st.tabs.len() < MAX_PTY_SESSIONS && app.host.is_some();
-    let active = st.active_tab();
+    let active = st.tab_of(pane);
     let has_tab = active.is_some();
     // At the prompt Clear works whatever a program left on the screen; while a program holds
     // a full screen there is no scrollback to clear.
     let can_clear = active.is_some_and(|t| !(raw_mode(t) && t.screen.alternate()));
     let jumps = active.is_some_and(|t| !t.screen.alternate() && t.screen.blocks().list().len() > 1);
-    let active_idx = st.active_idx;
+    // A header's button acts on its own pane's session, whichever pane had the keys.
     vec![
         ui::chrome_button(
-            "terminal-prompt-previous",
+            &of.key("terminal-prompt-previous"),
             "Previous prompt",
             Builtin::ArrowUp,
         )
         .disabled(!jumps)
-        .on_press(|app: &mut App, act: &mut Act| actions::jump_prompt(app, act, false))
+        .on_press(move |app: &mut App, act: &mut Act| {
+            app.terminal.make_current(pane);
+            actions::jump_prompt(app, act, false);
+        })
         .build(cx)
         .tooltip("Previous prompt (Cmd+Up)"),
-        ui::chrome_button("terminal-prompt-next", "Next prompt", Builtin::ArrowDown)
-            .disabled(!jumps)
-            .on_press(|app: &mut App, act: &mut Act| actions::jump_prompt(app, act, true))
-            .build(cx)
-            .tooltip("Next prompt (Cmd+Down)"),
-        ui::chrome_button("terminal-new-shell", "New session", Builtin::Plus)
+        ui::chrome_button(
+            &of.key("terminal-prompt-next"),
+            "Next prompt",
+            Builtin::ArrowDown,
+        )
+        .disabled(!jumps)
+        .on_press(move |app: &mut App, act: &mut Act| {
+            app.terminal.make_current(pane);
+            actions::jump_prompt(app, act, true);
+        })
+        .build(cx)
+        .tooltip("Next prompt (Cmd+Down)"),
+        ui::chrome_button(&of.key("terminal-new-shell"), "New session", Builtin::Plus)
             .disabled(!can_add)
-            .on_press(|app: &mut App, _| {
+            .on_press(move |app: &mut App, _| {
+                app.terminal.make_current(pane);
                 spawn_new_shell(app);
             })
             .build(cx)
             .tooltip("New session"),
-        ui::chrome_button("terminal-clear", "Clear", Builtin::CircleMinus)
+        ui::chrome_button(&of.key("terminal-clear"), "Clear", Builtin::CircleMinus)
             .disabled(!can_clear)
-            .on_press(|app: &mut App, _| clear_active_tab(app))
+            .on_press(move |app: &mut App, _| {
+                app.terminal.make_current(pane);
+                clear_active_tab(app);
+            })
             .build(cx)
             .tooltip("Clear the screen and its scrollback"),
-        ui::chrome_button("terminal-close-tab", "Close session", Builtin::Close)
-            .disabled(!has_tab)
-            .on_press(move |app: &mut App, _| close_tab(app, active_idx))
-            .build(cx)
-            .tooltip("Close this session"),
+        ui::chrome_button(
+            &of.key("terminal-close-tab"),
+            "Close session",
+            Builtin::Close,
+        )
+        .disabled(!has_tab)
+        .on_press(move |app: &mut App, _| {
+            app.terminal.make_current(pane);
+            close_tab(app, app.terminal.active_idx);
+        })
+        .build(cx)
+        .tooltip("Close this session"),
     ]
 }
 
-pub fn view(app: &App, cx: &Cx) -> El<App> {
+pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
     let t = cx.theme();
+    let of = Of(pane);
     let root = col()
-        .key("terminal-root")
+        .key(of.key("terminal-root"))
         .w_full()
         .h_full()
         .fill(ui::color::well(t));
-    let Some(tab) = app.terminal.active_tab() else {
+    let Some(tab) = app.terminal.tab_of(pane) else {
         let action = app.host.is_some().then(|| {
-            ui::button(cx, "terminal-empty-new", "New session", Kind::Primary)
-                .icon(Builtin::Plus)
-                .on_press(|app, _| {
-                    spawn_new_shell(app);
-                })
-                .build(cx)
+            ui::button(
+                cx,
+                &of.key("terminal-empty-new"),
+                "New session",
+                Kind::Primary,
+            )
+            .icon(Builtin::Plus)
+            .on_press(move |app: &mut App, _| {
+                app.terminal.make_current(pane);
+                spawn_new_shell(app);
+            })
+            .build(cx)
         });
         return root.child(ui::empty_state(
             cx,
-            "terminal-empty",
+            &of.key("terminal-empty"),
             "No shell running",
             Some(if app.host.is_some() {
                 "A session opens in the workspace folder with the proxy set."
@@ -810,19 +1031,29 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 
     let mut root = root;
     if let Some((check, words)) = tab.check_status() {
-        root = root.child(check_strip(cx, check, words));
+        root = root.child(check_strip(cx, of, check, words));
     }
-    if let Some(msg) = &app.terminal.blocked_banner {
+    if let Some(msg) = app
+        .terminal
+        .blocked_banner
+        .as_ref()
+        .filter(|_| pane == app.terminal.current)
+    {
         root = root.child(notice(
             cx,
-            "terminal-blocked-banner",
+            &of.key("terminal-blocked-banner"),
             Tone::Danger,
             "Command blocked by policy",
             msg,
             vec![
-                ui::button(cx, "terminal-blocked-dismiss", "Dismiss", Kind::Ghost)
-                    .on_press(|app, _| app.terminal.blocked_banner = None)
-                    .build(cx),
+                ui::button(
+                    cx,
+                    &of.key("terminal-blocked-dismiss"),
+                    "Dismiss",
+                    Kind::Ghost,
+                )
+                .on_press(|app: &mut App, _| app.terminal.blocked_banner = None)
+                .build(cx),
             ],
         ));
     }
@@ -839,29 +1070,39 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             weft::rich([weft::span(pending.command.clone()).color(cx.theme().colors.text_body)])
                 .family(weft::Family::Mono)
                 .font_size(tk.text.label.size)
-                .key("terminal-approval-command")
+                .key(of.key("terminal-approval-command"))
                 .w_full()
                 .shrink(0.0)
                 .selectable();
         root = root.child(notice(
             cx,
-            "terminal-approval-banner",
+            &of.key("terminal-approval-banner"),
             Tone::Warning,
             "This command needs your approval",
             &pending.reason,
             vec![
-                ui::button(cx, "terminal-approval-cancel", "Do not run", Kind::Ghost)
-                    .on_press(move |app, _| {
-                        let _ = no.send(false);
-                        app.terminal.pending_approval = None;
-                    })
-                    .build(cx),
-                ui::button(cx, "terminal-approval-confirm", "Run it", Kind::Primary)
-                    .on_press(move |app, _| {
-                        let _ = yes.send(true);
-                        app.terminal.pending_approval = None;
-                    })
-                    .build(cx),
+                ui::button(
+                    cx,
+                    &of.key("terminal-approval-cancel"),
+                    "Do not run",
+                    Kind::Ghost,
+                )
+                .on_press(move |app: &mut App, _| {
+                    let _ = no.send(false);
+                    app.terminal.pending_approval = None;
+                })
+                .build(cx),
+                ui::button(
+                    cx,
+                    &of.key("terminal-approval-confirm"),
+                    "Run it",
+                    Kind::Primary,
+                )
+                .on_press(move |app: &mut App, _| {
+                    let _ = yes.send(true);
+                    app.terminal.pending_approval = None;
+                })
+                .build(cx),
             ],
         ));
         root = root.child(
@@ -872,41 +1113,78 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 .child(command),
         );
     }
-    let idx = app.terminal.active_idx;
+    let sid = tab.id.clone();
     let delta = app.shell.appearance.terminal_text;
     match &tab.life {
         Life::Starting => root.child(ui::loading_state(
             cx,
-            "terminal-starting",
+            &of.key("terminal-starting"),
             &format!("Starting {}…", tab.title),
         )),
         Life::Failed(err) => root.child(ui::error_state(
             cx,
-            "terminal-error",
+            &of.key("terminal-error"),
             &format!("{} did not start: {err}", tab.title),
-            move |app, _| restart_tab(app, idx),
+            move |app, _| restart_session(app, pane, &sid),
         )),
-        Life::Running => root.child(view::build_console(cx, app, tab, delta)),
+        Life::Running => root
+            .child(view::build_console(cx, app, of, tab, delta))
+            .children(active_lens_panel(app, cx, of, tab)),
         Life::Exited => root
-            .on_key_with(|app, act, ev: &weft::KeyEvent| {
+            .on_key_with(move |app, act, ev: &weft::KeyEvent| {
                 let copy = ev.mods.cmd
                     && ev.mods.shift
                     && !ev.mods.ctrl
                     && !ev.mods.alt
                     && ev.key.eq_ignore_ascii_case("c");
                 if copy {
+                    app.terminal.make_current(pane);
                     actions::copy_active_output(app, act);
                 }
                 copy
             })
-            .child(view::build_console(cx, app, tab, delta))
-            .child(exited_strip(cx, tab, idx)),
+            .child(view::build_console(cx, app, of, tab, delta))
+            .children(active_lens_panel(app, cx, of, tab))
+            .child(exited_strip(cx, of, tab)),
     }
+}
+
+/// If the latest completed command block matches an enabled Security Command Lens
+/// (`nmap`, `httpx`, `nuclei`, `ffuf`, `dig`, `curl`, `openssl`, `git`, `jq`, `ss`/`lsof`),
+/// render its bounded [`protocol::UiNode`] natively beneath the terminal stream.
+fn active_lens_panel(app: &App, cx: &Cx, of: Of, tab: &TerminalTab) -> Option<El<App>> {
+    if !app.shell.terminal_security_prefs.command_lenses_enabled {
+        return None;
+    }
+    let block = tab
+        .screen
+        .blocks()
+        .list()
+        .iter()
+        .rev()
+        .find(|b| b.finished())?;
+    let cmd = block.command.as_deref()?;
+    let stdout = actions::output_text(tab, block.id)?;
+    let frame = plugins::lenses::evaluate_builtin_lens(
+        block.id,
+        cmd,
+        &stdout,
+        &app.shell.terminal_security_prefs,
+    )?;
+    let view_node = frame.view?;
+    Some(
+        col()
+            .key(of.key(&format!("terminal-lens-{}", frame.lens_id)))
+            .w_full()
+            .max_h(220.0)
+            .pad_xy(Tokens::of(cx.theme()).inset, space::XS)
+            .child(ui::plugin_view::render_ui_node(&view_node, cx)),
+    )
 }
 
 /// The line under the island header that says whether what is typed here is checked: said
 /// plainly, in the warning colour when it is not.
-fn check_strip(cx: &Cx, check: Check, words: String) -> El<App> {
+fn check_strip(cx: &Cx, of: Of, check: Check, words: String) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let (icon, color) = match check {
@@ -915,7 +1193,7 @@ fn check_strip(cx: &Cx, check: Check, words: String) -> El<App> {
         Check::Unchecked => (Builtin::Warning, t.colors.warning),
     };
     row()
-        .key("terminal-checking")
+        .key(of.key("terminal-checking"))
         .role(Role::Status)
         .label(words.clone())
         .tooltip(CHECK_LIMITS)
@@ -979,11 +1257,13 @@ fn notice(
 
 /// Under the last screen of a shell that ended: what happened, with Restart right after the
 /// words (the far end of the strip is where toasts stack).
-fn exited_strip(cx: &Cx, tab: &TerminalTab, idx: usize) -> El<App> {
+fn exited_strip(cx: &Cx, of: Of, tab: &TerminalTab) -> El<App> {
+    let pane = of.0;
+    let sid = tab.id.clone();
     let t = cx.theme();
     let tk = Tokens::of(t);
     row()
-        .key("terminal-exited")
+        .key(of.key("terminal-exited"))
         .w_full()
         .shrink(0.0)
         .pad_xy(tk.inset, space::SM)
@@ -999,12 +1279,12 @@ fn exited_strip(cx: &Cx, tab: &TerminalTab, idx: usize) -> El<App> {
         .child(
             ui::button(
                 cx,
-                input::RESTART_KEY,
+                &of.key(input::RESTART_KEY),
                 "Restart in the same folder",
                 Kind::Quiet,
             )
             .icon(Builtin::RotateCcw)
-            .on_press(move |app, _| restart_tab(app, idx))
+            .on_press(move |app, _| restart_session(app, pane, &sid))
             .build(cx),
         )
 }
@@ -1012,7 +1292,7 @@ fn exited_strip(cx: &Cx, tab: &TerminalTab, idx: usize) -> El<App> {
 /// The active session's scrollback and screen as text, built when called, for find. Line `i`
 /// of it is the row `i` after the first one the terminal still holds (`reveal_row`).
 pub(crate) fn find_output(app: &App) -> Option<impl Fn() -> String + '_> {
-    let tab = app.terminal.active_tab()?;
+    let tab = app.terminal.tab_of(crate::shell::find::instance(app))?;
     Some(move || tab.screen.text())
 }
 
@@ -1024,7 +1304,7 @@ mod tests {
     #[test]
     fn the_strip_claims_a_check_only_for_the_engines_checked_phase() {
         use super::{Check, check_of};
-        use penta_pty::{Checking, Unchecked};
+        use pty::{Checking, Unchecked};
         let looks = |p: Checking| check_of(&p);
         assert_eq!(looks(Checking::Checked).0, Check::Checked);
         assert!(
@@ -1057,8 +1337,8 @@ mod tests {
     use super::paint::{ansi_palette, xterm_256};
     use super::screen::{Ink, SCROLLBACK_ROWS, Style, line_text};
     use super::*;
-    use penta_core::{ApprovalRuleRecord, EventBus, WorkspaceStore};
-    use penta_pty::{PtyConfig, PtySession};
+    use domain::{ApprovalRuleRecord, EventBus, WorkspaceStore};
+    use pty::{PtyConfig, PtySession};
     use weft::{Color, ColorExt};
 
     fn running_tab(cols: u16, rows: u16) -> TerminalTab {
@@ -1121,6 +1401,124 @@ mod tests {
             program: None,
             ..Output::default()
         }
+    }
+
+    #[test]
+    fn what_a_program_asks_of_the_app_is_kept_off_the_screen_and_handed_over() {
+        use settings::terminal::ClipboardWritePolicy;
+        let mut tab = running_tab(40, 6);
+        // The clipboard write is cut by the end of the first batch.
+        let (_, events) = tab.take_program_output(
+            output(b"one\x1b]52;c;aGVs", Some(false)),
+            ClipboardWritePolicy::Ask,
+        );
+        assert!(events.is_empty());
+        let (_, events) = tab.take_program_output(
+            output(b"bG8=\x07two\x1b]9;done\x07", Some(false)),
+            ClipboardWritePolicy::Ask,
+        );
+        assert_eq!(row_text(&tab, 0), "onetwo");
+        assert!(matches!(
+            events.as_slice(),
+            [
+                pty::TerminalOscEvent::Osc52Clipboard { payload_b64, .. },
+                pty::TerminalOscEvent::OscNotification { body, .. },
+            ] if payload_b64 == "aGVsbG8=" && body == "done"
+        ));
+    }
+
+    fn sessions(ids: &[&str]) -> State {
+        State {
+            tabs: ids
+                .iter()
+                .map(|id| {
+                    TerminalTab::new(
+                        (*id).into(),
+                        (*id).into(),
+                        "/tmp".into(),
+                        None,
+                        SCROLLBACK_ROWS,
+                    )
+                })
+                .collect(),
+            ..State::default()
+        }
+    }
+
+    fn shown(st: &State, pane: u32) -> Option<&str> {
+        st.tab_of(pane).map(|t| t.id.as_str())
+    }
+
+    #[test]
+    fn each_terminal_pane_keeps_its_own_session() {
+        let mut st = sessions(&["a", "b", "c"]);
+        assert_eq!(shown(&st, 0), Some("a"));
+        // A pane that has no session yet shows none until it is given one.
+        st.make_current(1);
+        assert_eq!((shown(&st, 0), shown(&st, 1)), (Some("a"), None));
+        st.show(1);
+        assert_eq!((shown(&st, 0), shown(&st, 1)), (Some("a"), Some("b")));
+        // The keys go back to the first pane: both keep what they showed.
+        st.make_current(0);
+        assert_eq!((shown(&st, 0), shown(&st, 1)), (Some("a"), Some("b")));
+        // Choosing the session the other pane shows swaps the two.
+        st.show(1);
+        assert_eq!((shown(&st, 0), shown(&st, 1)), (Some("b"), Some("a")));
+        // One no pane shows is just shown.
+        st.show(2);
+        assert_eq!((shown(&st, 0), shown(&st, 1)), (Some("c"), Some("a")));
+        assert_eq!(st.unshown(), Some(1));
+    }
+
+    #[test]
+    fn a_session_that_ends_leaves_the_other_panes_theirs() {
+        let mut st = sessions(&["a", "b", "c"]);
+        st.make_current(1);
+        st.show(2);
+        st.make_current(0);
+        // Pane 0 shows a, pane 1 shows c. Session a ends: pane 0 takes b, the one no pane shows.
+        let removed = st.tabs.remove(0);
+        st.closed(&removed, 0);
+        assert_eq!((shown(&st, 0), shown(&st, 1)), (Some("b"), Some("c")));
+        // Session b ends: only c is left and pane 1 shows it, so pane 0 shows none.
+        let removed = st.tabs.remove(0);
+        st.closed(&removed, 0);
+        assert_eq!((shown(&st, 0), shown(&st, 1)), (None, Some("c")));
+        // Session c ends in the other pane.
+        let removed = st.tabs.remove(0);
+        st.closed(&removed, 0);
+        assert_eq!((shown(&st, 0), shown(&st, 1)), (None, None));
+    }
+
+    #[test]
+    fn a_pane_alone_goes_to_the_next_session_when_its_own_ends() {
+        let mut st = sessions(&["a", "b", "c"]);
+        st.show(1);
+        let removed = st.tabs.remove(1);
+        st.closed(&removed, 1);
+        assert_eq!(shown(&st, 0), Some("c"));
+        let removed = st.tabs.remove(1);
+        st.closed(&removed, 1);
+        assert_eq!(shown(&st, 0), Some("a"));
+    }
+
+    #[test]
+    fn a_terminal_pane_that_closes_leaves_its_session_for_another() {
+        let mut st = sessions(&["a", "b"]);
+        st.make_current(1);
+        st.show(1);
+        // The pane with the keys closes: the first pane takes them and keeps its session.
+        st.forget(1);
+        assert_eq!(st.current, 0);
+        assert_eq!(shown(&st, 0), Some("a"));
+        assert_eq!(st.unshown(), Some(1), "b is open and in no pane");
+        // The keys' pane keys are the plain ones; another pane's carry its number.
+        assert_eq!(Of(0).key("terminal-console"), "terminal-console");
+        assert_eq!(Of(1).key("terminal-console"), "terminal-2-console");
+        assert_eq!(
+            Of(2).key(input::INPUT_KEY),
+            "terminal-3-console:input:input"
+        );
     }
 
     #[test]

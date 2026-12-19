@@ -3,16 +3,16 @@
 
 use std::rc::Rc;
 
-use penta_workflow::{BenchRun, CaseResult, RunComparison, compare_runs};
 use weft::kit::{MenuOption, Tone};
 use weft::{Builtin, Cx, El, col, row};
+use workflow::{BenchRun, CaseResult, RunComparison, compare_runs};
 
 use super::vgrid::{Cells, VGrid, vgrid};
 use super::{duration, pct, stats, usd};
 use crate::App;
 use crate::panes::comparer::{self, LineMark, SideBySideRow};
-use crate::ui::tool::tone_ink;
-use crate::ui::{self, Item, Size, Tokens, grid};
+use ui::tool::tone_ink;
+use ui::{self, Item, Size, Tokens, grid};
 
 const PICK_W: f32 = 260.0;
 const BODY: &str = "bench-compare-body";
@@ -214,7 +214,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .options(options.clone())
         .selected(at(cmp.a))
         .open(cmp.a_open)
-        .on_open(|s, open| s.bench.compare.a_open = open)
+        .on_open(|s: &mut App, open| s.bench.compare.a_open = open)
         .on_choose(|s, i| pick(s, true, i))
         .max_w(PICK_W)
         .build(cx);
@@ -222,7 +222,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .options(options)
         .selected(at(cmp.b))
         .open(cmp.b_open)
-        .on_open(|s, open| s.bench.compare.b_open = open)
+        .on_open(|s: &mut App, open| s.bench.compare.b_open = open)
         .on_choose(|s, i| pick(s, false, i))
         .max_w(PICK_W)
         .build(cx);
@@ -235,7 +235,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         CompareView::Cases => 0,
         CompareView::Statistics => 1,
     }))
-    .on_select(|s, _, i| {
+    .on_select(|s: &mut App, _, i| {
         s.bench.compare.view = if i == 1 {
             CompareView::Statistics
         } else {
@@ -445,7 +445,7 @@ fn metrics_part(cx: &Cx, a: &BenchRun, b: &BenchRun) -> El<App> {
         .build(t)
 }
 
-fn side_words(side: Option<penta_workflow::CaseSide>) -> (String, Tone) {
+fn side_words(side: Option<workflow::CaseSide>) -> (String, Tone) {
     match side {
         None => ("Not in run".to_string(), Tone::Neutral),
         Some(s) if !s.scored => ("View only".to_string(), Tone::Neutral),

@@ -7,17 +7,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use penta_core::protocols::fields::{self, Edit, Field, Kind};
-use penta_core::protocols::framing::write_uint;
-use penta_core::protocols::fuzz;
-use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy};
+use domain::protocols::fields::{self, Edit, Field, Kind};
+use domain::protocols::framing::write_uint;
+use domain::protocols::fuzz;
+use policy::{ActionRisk, PolicyDecision, ScopePolicy};
 use weft::kit::Tone;
 use weft::{Builtin, Cx, El, col, row};
 
 use super::model::{dir_index, edit_schema};
 use super::replay::{self, Case, Egress, MAX_SEQUENCE, Outcome, Target};
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind as Look, Tokens, form, grid};
+use ui::{self, FadeScroll, Kind as Look, Tokens, form, grid};
 
 /// How long a send waits for the first reply bytes.
 const REPLY_WAIT: Duration = Duration::from_millis(800);

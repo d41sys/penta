@@ -1,14 +1,14 @@
 //! The remediation SLA panel: days to fix per severity, stored per workspace, with the mean
 //! time to remediate so far.
 
-use penta_core::SlaPolicy;
+use domain::SlaPolicy;
 use weft::kit::Tone;
 use weft::{Align, Cx, El, el, row};
 
 use super::model::{SEVERITIES, mttr_by_severity, sla_days, with_sla_days};
 use super::{DAY_MS, Mttr, Panel, set_panel};
 use crate::App;
-use crate::ui::{self, Tokens, text as role};
+use ui::{self, Tokens, text as role};
 
 /// Open the SLA panel, its fields filled from the stored policy.
 pub(super) fn open(app: &mut App) {

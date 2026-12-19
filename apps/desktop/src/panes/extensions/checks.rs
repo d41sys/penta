@@ -106,7 +106,7 @@ pub(super) fn view_yaml_templates(app: &App, cx: &Cx, width: f32, size: Size) ->
         .start(
             Item::new(
                 ui::button(cx, "extensions-tpl-sample-active", active_l, Kind::Quiet)
-                    .on_press(|app, _| {
+                    .on_press(|app: &mut App, _| {
                         app.extensions.selected_template_id = None;
                         app.extensions.yaml_enabled = true;
                         app.extensions

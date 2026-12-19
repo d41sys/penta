@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 
-use penta_core::HeaderList;
-use penta_proxy::{
+use domain::HeaderList;
+use proxy::{
     HeldWsFrame, InterceptPhase, InterceptResolution, PendingIntercept, QuickExclusion,
     decode_body_b64, encode_body_b64, path_directory, path_extension,
 };
@@ -20,7 +20,7 @@ use crate::panes::Pane;
 use crate::panes::editor::pair::{Half, Pair};
 use crate::panes::message::{self, MenuKind, Message};
 use crate::panes::websockets::{PayloadViewMode, format_bytes};
-use crate::ui::{self, FadeScroll, Size, grid, text as role};
+use ui::{self, FadeScroll, Size, grid, text as role};
 
 /// A held message and its editor text, made once when it arrives.
 pub struct Held {
@@ -1140,7 +1140,7 @@ pub(crate) fn find_set_held(app: &mut App, text: &str) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use penta_proxy::HeldRequest;
+    use proxy::HeldRequest;
 
     fn held(
         phase: InterceptPhase,

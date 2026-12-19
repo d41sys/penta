@@ -3,12 +3,12 @@
 //! and Available lists show it as badges, the detail part as the full list, and the install
 //! confirmation names every line before anything is written.
 
-use penta_plugins::{IngestTarget, PluginManifest};
+use plugins::{IngestTarget, PluginManifest};
 use weft::kit::Tone;
 use weft::{Align, Cx, El, col, row};
 
 use crate::App;
-use crate::ui::{self, Tokens, text as role};
+use ui::{self, Tokens, text as role};
 
 /// A kind of access; a badge in a list is one of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -200,7 +200,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     if rt
         .host
         .as_ref()
-        .is_some_and(|h| h.cwd == penta_plugins::HostCwd::Source)
+        .is_some_and(|h| h.cwd == plugins::HostCwd::Source)
     {
         add(
             Area::Files,
@@ -270,8 +270,8 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         }
     }
     for (risk, label) in [
-        (penta_policy::ActionRisk::Active, "active"),
-        (penta_policy::ActionRisk::Intrusive, "intrusive"),
+        (policy::ActionRisk::Active, "active"),
+        (policy::ActionRisk::Intrusive, "intrusive"),
     ] {
         let names: Vec<&str> = m
             .actions
@@ -295,7 +295,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
             action
                 .output
                 .iter()
-                .map(|o| penta_plugins::manifest::ingest_target(&o.ingest_as)),
+                .map(|o| plugins::manifest::ingest_target(&o.ingest_as)),
         );
         for target in targets {
             match target {
@@ -322,7 +322,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
             );
         }
     }
-    let with_args: Vec<&penta_plugins::PluginAction> = m
+    let with_args: Vec<&plugins::PluginAction> = m
         .actions
         .iter()
         .filter(|a| !a.args_template.is_empty())
@@ -351,7 +351,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     let literal: Vec<String> = m
         .env
         .iter()
-        .filter(|(_, var)| var.from == penta_plugins::EnvSource::Literal)
+        .filter(|(_, var)| var.from == plugins::EnvSource::Literal)
         .map(|(name, var)| format!("{name}={}", var.value.as_deref().unwrap_or_default()))
         .collect();
     if !literal.is_empty() {
@@ -385,7 +385,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     let secrets: Vec<&str> = m
         .env
         .iter()
-        .filter(|(_, var)| var.from == penta_plugins::EnvSource::Vault)
+        .filter(|(_, var)| var.from == plugins::EnvSource::Vault)
         .map(|(name, _)| name.as_str())
         .collect();
     if !secrets.is_empty() {
@@ -530,11 +530,11 @@ mod tests {
 
     fn with_artifact(url: &str) -> PluginManifest {
         let mut m = manifest("none", "none");
-        m.runtime.binary = Some(penta_plugins::manifest::BinaryRuntime {
+        m.runtime.binary = Some(plugins::manifest::BinaryRuntime {
             entrypoint: "probe".to_string(),
             artifacts: [(
                 "linux-amd64".to_string(),
-                penta_plugins::manifest::BinaryArtifact {
+                plugins::manifest::BinaryArtifact {
                     url: url.to_string(),
                     sha256: "0".repeat(64),
                 },
@@ -582,13 +582,13 @@ mod tests {
         let old = of(&manifest("none", "none"));
         let mut m = manifest("none", "none");
         m.runtime.host.as_mut().unwrap().requires = vec!["docker".to_string()];
-        m.runtime.host.as_mut().unwrap().cwd = penta_plugins::HostCwd::Source;
+        m.runtime.host.as_mut().unwrap().cwd = plugins::HostCwd::Source;
         m.actions[0].command = Some(vec!["sh".to_string(), "-c".to_string()]);
         m.actions[0].args_template = vec!["--go".to_string(), "--also".to_string()];
         m.env.insert(
             "MODE".to_string(),
-            penta_plugins::EnvVar {
-                from: penta_plugins::EnvSource::Literal,
+            plugins::EnvVar {
+                from: plugins::EnvSource::Literal,
                 value: Some("fast".to_string()),
                 required: false,
                 description: None,
@@ -617,7 +617,7 @@ mod tests {
     #[test]
     fn a_skill_is_wide_and_says_it_steers_the_agent() {
         let mut m = manifest("none", "none");
-        m.runtime.skill = Some(penta_plugins::SkillRuntime {
+        m.runtime.skill = Some(plugins::SkillRuntime {
             dir: ".".to_string(),
             entry: "SKILL.md".to_string(),
         });
@@ -658,16 +658,16 @@ mod tests {
         );
 
         let mut m = manifest("none", "none");
-        m.actions[0].risk = penta_policy::ActionRisk::Intrusive;
+        m.actions[0].risk = policy::ActionRisk::Intrusive;
         m.actions[0].outputs = vec![
-            penta_plugins::ActionOutputFile {
+            plugins::ActionOutputFile {
                 path_glob: "out.json".to_string(),
-                format: penta_plugins::OutputFormat::Json,
+                format: plugins::OutputFormat::Json,
                 ingest_as: "finding_candidate".to_string(),
             },
-            penta_plugins::ActionOutputFile {
+            plugins::ActionOutputFile {
                 path_glob: "hosts.json".to_string(),
-                format: penta_plugins::OutputFormat::Json,
+                format: plugins::OutputFormat::Json,
                 ingest_as: "asset_service".to_string(),
             },
         ];
@@ -689,7 +689,7 @@ mod tests {
         );
         assert_eq!(
             IngestTarget::Artifact,
-            penta_plugins::manifest::ingest_target("artifact")
+            plugins::manifest::ingest_target("artifact")
         );
     }
 }

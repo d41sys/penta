@@ -3,7 +3,7 @@
 //! classes, MIME types, tools, colours) are chips on a grid of equal columns, selected ones
 //! filled and every one outlined.
 
-use penta_core::TrafficTool;
+use domain::TrafficTool;
 use weft::{Align, Cx, El, col};
 
 use super::actions::{self as a, set_filter};
@@ -15,8 +15,8 @@ use super::toolbar::{FILTER_W, control_w, httpql_block, preset_row, set_panel};
 use super::{Log, Panel};
 use crate::App;
 use crate::panes::filter_form::{self as form, Form, check_w, checks, chip_w, chips, grid, line};
-use crate::theme;
-use crate::ui::{self, Kind, Tokens, space};
+use ui::theme;
+use ui::{self, Kind, Tokens, space};
 
 /// A checkbox of the form that changes the filter.
 fn check(

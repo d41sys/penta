@@ -1,7 +1,7 @@
 //! Demo inputs for the tools: loaded on request, never present at start.
 
 use super::*;
-use penta_core::{AssetKind, AssetNode, FindingRecord};
+use domain::{AssetKind, AssetNode, FindingRecord};
 
 // ---- Deterministic Built-in Samples & Parsers ---------------------------------------------
 
@@ -620,8 +620,8 @@ pub(super) fn live_missed_controls(session: &TabletopSession) -> Vec<String> {
 
 /// Demo data: an assessment of `demo.example`, a server that takes TLS 1.2 and 1.3 and has a
 /// certificate that expired. Nothing was probed; it is never stored.
-pub(super) fn demo_tls_assessment(now_ms: i64) -> penta_proxy::TlsAssessment {
-    use penta_proxy::{
+pub(super) fn demo_tls_assessment(now_ms: i64) -> proxy::TlsAssessment {
+    use proxy::{
         CertFacts, GradeStep, GroupResult, Negotiated, Probe, ProtocolResult, SuiteResult,
         TlsFinding, TlsGrade, Trust,
     };
@@ -634,7 +634,7 @@ pub(super) fn demo_tls_assessment(now_ms: i64) -> penta_proxy::TlsAssessment {
     };
     let day = 86_400;
     let now = now_ms / 1000;
-    penta_proxy::TlsAssessment {
+    proxy::TlsAssessment {
         host: "demo.example".to_string(),
         port: 443,
         address: "192.0.2.10:443".to_string(),
@@ -711,7 +711,7 @@ pub(super) fn demo_tls_assessment(now_ms: i64) -> penta_proxy::TlsAssessment {
             reason: Some("the certificate has expired".to_string()),
         },
         ocsp_stapled: Some(false),
-        not_tested: penta_proxy::standard_not_tested(),
+        not_tested: proxy::standard_not_tested(),
         findings: vec![TlsFinding {
             id: "tls-cert-expired".to_string(),
             severity: CryptoAuditSeverity::High,

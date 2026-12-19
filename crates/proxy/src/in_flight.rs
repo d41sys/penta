@@ -1,0 +1,274 @@
+//! History rows for live proxy exchanges while they are in flight.
+//!
+//! A row is written `Pending` when the request goes upstream (or is held at Intercept) and is
+//! finished exactly once: completed with the response, dropped at Intercept, or failed. A row
+//! whose exchange is abandoned (proxy error response, client gone, task cancelled) fails when
+//! its [`InFlight`] is dropped, so no row stays pending while the process runs.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use bytes::Bytes;
+use domain::{
+    Actor, EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficState, TrafficTool,
+};
+use http_body_util::{BodyExt, Full};
+use hyper::Response;
+use serde_json::json;
+
+use crate::{ProxyState, encoding, maybe_store_blob, now_ms};
+
+/// Longest proxy error text kept as a failure reason.
+const MAX_REASON_CHARS: usize = 512;
+const CLIENT_GONE_REASON: &str = "client disconnected before the response";
+
+/// History label for a hyper protocol version: "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | ...
+#[must_use]
+pub(crate) fn version_label(version: hyper::Version) -> &'static str {
+    match version {
+        hyper::Version::HTTP_09 => "HTTP/0.9",
+        hyper::Version::HTTP_10 => "HTTP/1.0",
+        hyper::Version::HTTP_2 => "HTTP/2",
+        hyper::Version::HTTP_3 => "HTTP/3",
+        _ => "HTTP/1.1",
+    }
+}
+
+/// The request as it stands when the exchange starts.
+pub(crate) struct ExchangeStart<'a> {
+    pub scheme: &'a str,
+    pub host_port: &'a str,
+    pub method: &'a str,
+    pub path_and_query: &'a str,
+    pub headers: &'a HeaderList,
+    pub body: &'a [u8],
+    pub tool: TrafficTool,
+    pub http_version: &'static str,
+}
+
+/// Holds the pending row of the exchange being forwarded, if it is recorded.
+#[derive(Default)]
+pub(crate) struct InFlightSlot(Option<InFlight>);
+
+impl InFlightSlot {
+    /// Write the pending row and announce it. A store failure leaves the exchange unrecorded,
+    /// as a failed insert after the response did before.
+    pub(crate) fn begin(&mut self, state: &Arc<ProxyState>, start: &ExchangeStart<'_>) {
+        let body = Bytes::copy_from_slice(start.body);
+        // Pinned from writing the body until the pending row names it.
+        let blob_pin = domain::blobs::pin();
+        let record = TrafficRecord {
+            id: 0,
+            timestamp_ms: now_ms(),
+            method: start.method.to_string(),
+            host: start.host_port.to_string(),
+            path: start.path_and_query.to_string(),
+            status_code: 0,
+            request_blob_hash: maybe_store_blob(state, &body, &blob_pin),
+            response_blob_hash: None,
+            request_headers_json: start.headers.to_json(),
+            response_headers_json: HeaderList::new().to_json(),
+            scheme: TrafficScheme::from_scheme(start.scheme),
+            tool: start.tool,
+            http_version: start.http_version.to_string(),
+            state: TrafficState::Pending,
+            state_reason: String::new(),
+        };
+        let req_text = encoding::decode_body_for_text(
+            start.headers.get_joined("content-encoding").as_deref(),
+            &body,
+        );
+        let recorded = state
+            .store
+            .record_traffic_timed(&record, &req_text, "", None);
+        drop(blob_pin);
+        let Ok(traffic_id) = recorded else {
+            return;
+        };
+        state.bus.publish_with_payload(
+            Actor::System,
+            EventKind::TrafficExchangeStarted,
+            format!(
+                "{} {}{} -> pending",
+                record.method, record.host, record.path
+            ),
+            json!({
+                "traffic_id": traffic_id,
+                "timestamp_ms": record.timestamp_ms,
+                "method": record.method,
+                "host": record.host,
+                "path": record.path,
+                "scheme": start.scheme,
+                "tool": record.tool,
+                "http_version": record.http_version,
+                "state": TrafficState::Pending,
+            }),
+        );
+        self.0 = Some(InFlight {
+            state: Arc::clone(state),
+            traffic_id,
+            started: Instant::now(),
+            finished: false,
+        });
+    }
+
+    /// The pending row, for the code path that finishes it.
+    pub(crate) fn take(&mut self) -> Option<InFlight> {
+        self.0.take()
+    }
+
+    /// The exchange ended with `resp` while its row was still pending: the proxy answered on
+    /// its own (policy, upstream or hook error), so the row fails with that answer as reason.
+    pub(crate) async fn fail_with_response(
+        &mut self,
+        resp: Response<Full<Bytes>>,
+    ) -> Response<Full<Bytes>> {
+        let Some(pending) = self.0.take() else {
+            return resp;
+        };
+        let (parts, body) = resp.into_parts();
+        let body = match body.collect().await {
+            Ok(collected) => collected.to_bytes(),
+            Err(never) => match never {},
+        };
+        let text = String::from_utf8_lossy(&body);
+        let reason: String = format!("{}: {}", parts.status, text.trim())
+            .chars()
+            .take(MAX_REASON_CHARS)
+            .collect();
+        pending.fail(&reason);
+        Response::from_parts(parts, Full::new(body))
+    }
+}
+
+/// A pending History row; finish it with one of the consuming methods.
+pub(crate) struct InFlight {
+    state: Arc<ProxyState>,
+    traffic_id: i64,
+    started: Instant,
+    finished: bool,
+}
+
+/// What became of a pending row the finished exchange was written to.
+pub(crate) enum Completion {
+    /// The row now holds the exchange.
+    Recorded(i64),
+    /// The row was gone (History cleared) or already finished elsewhere.
+    Gone,
+    /// Writing failed; the row failed without a response.
+    Failed,
+}
+
+impl InFlight {
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Replace the pending row with the finished exchange (`record.state` is `Complete`, or
+    /// `Dropped` when the response was dropped at Intercept). On [`Completion::Recorded`] the
+    /// caller runs passive checks and publishes the capture.
+    pub(crate) fn complete(
+        mut self,
+        record: &TrafficRecord,
+        req_text: &str,
+        resp_text: &str,
+        duration_ms: u64,
+    ) -> Completion {
+        self.finished = true;
+        match self.state.store.complete_traffic(
+            self.traffic_id,
+            record,
+            req_text,
+            resp_text,
+            Some(duration_ms),
+        ) {
+            Ok(true) => Completion::Recorded(self.traffic_id),
+            Ok(false) => Completion::Gone,
+            // Never leave the row pending: it fails, with why, as a row without a response.
+            Err(err) => {
+                self.fail_row(&format!("recording the response failed: {err}"));
+                Completion::Failed
+            }
+        }
+    }
+
+    /// The operator dropped the request at Intercept: the row keeps the request, no response.
+    pub(crate) fn drop_request(mut self, reason: &str) {
+        self.finished = true;
+        let reason = if reason.trim().is_empty() {
+            "request dropped at Intercept".to_string()
+        } else {
+            format!("request dropped at Intercept: {}", reason.trim())
+        };
+        let Ok(Some(row)) = self.finish_row(TrafficState::Dropped, &reason) else {
+            return;
+        };
+        self.state.bus.publish_with_payload(
+            Actor::System,
+            EventKind::TrafficExchangeCaptured,
+            format!(
+                "{} {}{} -> dropped at Intercept",
+                row.method, row.host, row.path
+            ),
+            json!({
+                "traffic_id": self.traffic_id,
+                "method": row.method,
+                "host": row.host,
+                "path": row.path,
+                "status": 0,
+                "dropped": true,
+                "state": TrafficState::Dropped,
+            }),
+        );
+    }
+
+    /// The exchange ended without a response.
+    pub(crate) fn fail(mut self, reason: &str) {
+        self.finished = true;
+        self.fail_row(reason);
+    }
+
+    fn fail_row(&self, reason: &str) {
+        let Ok(Some(row)) = self.finish_row(TrafficState::Failed, reason) else {
+            return;
+        };
+        self.state.bus.publish_with_payload(
+            Actor::System,
+            EventKind::TrafficExchangeFailed,
+            format!(
+                "{} {}{} -> failed: {reason}",
+                row.method, row.host, row.path
+            ),
+            json!({
+                "traffic_id": self.traffic_id,
+                "method": row.method,
+                "host": row.host,
+                "path": row.path,
+                "state": TrafficState::Failed,
+                "reason": reason,
+            }),
+        );
+    }
+
+    /// Finish the pending row in `state`; `Ok(Some(row))` when this call finished it.
+    fn finish_row(
+        &self,
+        state: TrafficState,
+        reason: &str,
+    ) -> Result<Option<TrafficRecord>, domain::StoreError> {
+        let store = &self.state.store;
+        if !store.finish_pending_traffic(self.traffic_id, state, reason, Some(self.elapsed_ms()))? {
+            return Ok(None);
+        }
+        store.get_traffic_by_id(self.traffic_id)
+    }
+}
+
+impl Drop for InFlight {
+    /// Unfinished when dropped: the client went away (or the task was cancelled) mid-exchange.
+    fn drop(&mut self) {
+        if !self.finished {
+            self.fail_row(CLIENT_GONE_REASON);
+        }
+    }
+}

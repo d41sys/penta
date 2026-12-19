@@ -17,8 +17,8 @@ mod rules;
 pub(crate) mod table;
 mod ws;
 
-use penta_core::{EventKind, WorkspaceEvent};
-use penta_proxy::{
+use domain::{EventKind, WorkspaceEvent};
+use proxy::{
     InterceptController, InterceptDecision, InterceptPhase, InterceptRule, QuickExclusion,
 };
 use weft::kit::{ContextMenuModel, MenuOption, Tone};
@@ -26,8 +26,8 @@ use weft::{Act, Align, Builtin, Cx, El, Role, col, row};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, text as role, text_w};
 use table::{control_w, empty, segmented_w};
+use ui::{self, Item, Kind, Size, Tokens, text as role, text_w};
 
 pub use queue::shortcut;
 

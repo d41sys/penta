@@ -9,10 +9,10 @@ Cross-OS (macOS · Windows · Linux) security workbench and CLI built with Rust 
 cargo test --workspace
 
 # Run the CLI
-cargo run -p penta-cli -- --help
+cargo run -p cli -- --help
 
 # Run the desktop app in development
-cargo run --manifest-path apps/desktop/Cargo.toml
+cargo run -p penta --bin penta
 ```
 
 ## Capture, intercept, and replay traffic

@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use penta_core::store::{DeletedTraffic, WsFrameAnnotation};
-use penta_core::{HeaderList, WebSocketFrameRecord, WsConnectionRecord};
-use penta_policy::PinnedResolver;
-use penta_proxy::{
+use domain::store::{DeletedTraffic, WsFrameAnnotation};
+use domain::{HeaderList, WebSocketFrameRecord, WsConnectionRecord};
+use policy::PinnedResolver;
+use proxy::{
     DEFAULT_WS_TIMEOUT_MS, HeldWsFrame, WsDirection, WsHandshakeAudit, WsLoggedFrame, WsOpcode,
     WsRepeaterRecorder, WsRepeaterSession, WsRepeaterTarget, WsRewriteRule, WsSecurityFinding,
     analyze_ws_security, load_ws_rewrite_rules, open_ws_repeater, repeater_headers_from_handshake,
@@ -268,14 +268,14 @@ impl Host {
                 let (name, bytes) = match &payload.text {
                     Some(text) => (
                         format!("ws-frame-{frame_id}.txt"),
-                        penta_protect::SecretScanner::new()
+                        protect::SecretScanner::new()
                             .redact_text_for_export(text)
                             .0
                             .into_bytes(),
                     ),
                     None => (format!("ws-frame-{frame_id}.bin"), hex_bytes(&payload.hex)),
                 };
-                let root = penta_policy::WorkspaceRoot::open(&workspace_dir)
+                let root = policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace folder: {e}"))?;
                 let rel = std::path::Path::new("exports").join(name);
                 root.write_bytes(&rel, &bytes)
@@ -287,7 +287,7 @@ impl Host {
         }
     }
 
-    /// Run passive WebSocket security analysis (`penta_proxy::analyze_ws_security`) on a stored
+    /// Run passive WebSocket security analysis (`proxy::analyze_ws_security`) on a stored
     /// connection's upgrade handshake and captured frames.
     pub fn ws_connection_security(
         &self,
@@ -590,9 +590,9 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use penta_lab::start_practice_lab;
-    use penta_policy::ScopePolicy;
-    use penta_proxy::{WsFrameDecoder, encode_ws_frame};
+    use lab::start_practice_lab;
+    use policy::ScopePolicy;
+    use proxy::{WsFrameDecoder, encode_ws_frame};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 

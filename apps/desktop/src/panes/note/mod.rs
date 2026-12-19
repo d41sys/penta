@@ -12,8 +12,9 @@ use weft::md::Markdown;
 use weft::{Act, Cx, El};
 
 use crate::App;
-use crate::panes::{Pane, SubTab};
+use crate::panes::Pane;
 use crate::shell::Axis;
+use ui::SubTab;
 
 pub use store::{Attach, Meta};
 use store::{WORKSPACE_PATH, fresh_id};
@@ -53,7 +54,7 @@ pub struct State {
     writer: writer::Writer,
     panel: Option<Panel>,
     rename: String,
-    splits: crate::ui::Splits,
+    splits: ui::Splits,
 }
 
 impl Default for State {
@@ -69,7 +70,7 @@ impl Default for State {
             writer: writer::Writer::default(),
             panel: None,
             rename: String::new(),
-            splits: crate::ui::Splits::default(),
+            splits: ui::Splits::default(),
         }
     }
 }
@@ -135,7 +136,7 @@ impl State {
                 for (path, text) in loaded.texts {
                     // What was typed before the read landed is not given up.
                     self.drafts.entry(path).or_insert_with(|| {
-                        let text = crate::ui::text::sanitize_display(text.unwrap_or_default());
+                        let text = ui::text::sanitize_display(text.unwrap_or_default());
                         Draft {
                             stored: text.clone(),
                             text,

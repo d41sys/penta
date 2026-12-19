@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use penta_core::{BlobStore, TrafficTool, WebSocketFrameRecord, WorkspaceStore};
+use domain::{BlobStore, TrafficTool, WebSocketFrameRecord, WorkspaceStore};
 
 use crate::common::T0;
 
@@ -12,7 +12,7 @@ use crate::common::T0;
 pub fn seed_panes(folder: &Path) {
     seed_ws(folder);
     seed_pii(folder);
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let tab = |id: &str, name: &str, raw: &str| {
         serde_json::json!({
@@ -38,32 +38,28 @@ pub fn seed_panes(folder: &Path) {
 /// holds an email the PII detector reports (it skips `*.example` addresses), for the Privacy
 /// pages. Only the lint seeds it.
 fn seed_pii(folder: &Path) {
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
     let body = r#"{"contact":"ada.lovelace@corp.test"}"#;
-    let mut headers = penta_core::HeaderList::new();
+    let mut headers = domain::HeaderList::new();
     // The same four request headers as the last of History's writes: it is the newest exchange,
     // so the one Organizer's "stash latest" holds, and its pages address the header rows by index.
     headers.push("Host", "corp.test");
     headers.push("User-Agent", "Mozilla/5.0 (Macintosh)");
     headers.push("Accept", "*/*");
     headers.push("Content-Type", "application/json");
-    let record = penta_core::TrafficRecord {
+    let record = domain::TrafficRecord {
         timestamp_ms: T0 + 60_000,
         method: "POST".to_string(),
         host: "corp.test:443".to_string(),
         path: "/api/profile".to_string(),
         status_code: 200,
-        request_blob_hash: Some(
-            blobs
-                .put(body.as_bytes(), &penta_core::blobs::pin())
-                .unwrap(),
-        ),
+        request_blob_hash: Some(blobs.put(body.as_bytes(), &domain::blobs::pin()).unwrap()),
         request_headers_json: headers.to_json(),
-        scheme: penta_core::TrafficScheme::Https,
+        scheme: domain::TrafficScheme::Https,
         http_version: "HTTP/1.1".to_string(),
-        ..penta_core::TrafficRecord::default()
+        ..domain::TrafficRecord::default()
     };
     store
         .record_traffic_timed(&record, body, "", Some(5))
@@ -74,11 +70,11 @@ fn seed_pii(folder: &Path) {
 /// frame (#4) that belongs to no connection, for the WebSockets pages. Only the lint seeds it,
 /// so the script snapshots stay as they are.
 fn seed_ws(folder: &Path) {
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
     let conn = store
-        .open_ws_connection(&penta_core::store::NewWsConnection {
+        .open_ws_connection(&domain::store::NewWsConnection {
             traffic_id: None,
             url: "wss://shop.example/socket".to_string(),
             tool: TrafficTool::Proxy,
@@ -103,7 +99,7 @@ fn seed_ws(folder: &Path) {
     ];
     for (i, (connection_id, direction, payload)) in frames.into_iter().enumerate() {
         let hash = blobs
-            .put(payload.as_bytes(), &penta_core::blobs::pin())
+            .put(payload.as_bytes(), &domain::blobs::pin())
             .unwrap();
         store
             .record_ws_frame(&WebSocketFrameRecord {

@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
-use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
-use penta_core::{AuditTemplateRecord, BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
-use penta_plugins::run_luau_http_hook;
-use penta_proxy::active::{AuditRequest, CustomCheckTestReport, test_custom_check};
-use penta_proxy::intruder::{AttackContext, AttackControl};
-use penta_proxy::templates::{AuditTemplate, sample_active_template_yaml};
-use penta_proxy::{
+use ::plugins::run_luau_http_hook;
+use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+use domain::{AuditTemplateRecord, BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
+use proxy::active::{AuditRequest, CustomCheckTestReport, test_custom_check};
+use proxy::intruder::{AttackContext, AttackControl};
+use proxy::templates::{AuditTemplate, sample_active_template_yaml};
+use proxy::{
     decode_body_for_text, evaluate_yaml_template, parse_yaml_template, sample_audit_template_yaml,
 };
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ use crate::App;
 use crate::host::{Host, now_ms, record_url};
 use crate::http_text::parse_request;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
 
 mod actions;
 mod bench;
@@ -290,7 +290,7 @@ impl State {
 // ---- View --------------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "extensions-subtab",
         ExtensionsTab::LABELS,

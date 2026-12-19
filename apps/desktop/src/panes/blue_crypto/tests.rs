@@ -1,13 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use penta_core::PurpleSimulationEvent;
+use domain::PurpleSimulationEvent;
 
 use super::audit::TimingVerdict;
-use penta_workflow::{DetectionRuleInput, export_detection_rule_pack, run_detection_test_suite};
+use workflow::{DetectionRuleInput, export_detection_rule_pack, run_detection_test_suite};
 
 use super::*;
 
-use penta_proxy::WELCH_SIGNIFICANCE_THRESHOLD;
+use proxy::WELCH_SIGNIFICANCE_THRESHOLD;
 
 #[test]
 fn crypto_auditors_detect_real_flaws_and_all_nist_rfc_kats_pass()
@@ -238,11 +238,11 @@ fn timing_verdict_calls_an_undefined_t_inconclusive_not_constant_time()
 mod ui_path {
     use std::sync::Arc;
 
-    use penta_core::{
+    use domain::{
         BlobStore, HeaderList, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceLayout,
         WorkspaceStore,
     };
-    use penta_policy::ScopePolicy;
+    use policy::ScopePolicy;
     use rcgen::{CertificateParams, KeyPair, SanType};
     use rustls::pki_types::PrivatePkcs8KeyDer;
     use tokio::io::AsyncWriteExt;
@@ -450,7 +450,7 @@ mod ui_path {
         assert!(rows.iter().any(|r| r.0.name == "TLS 1.3"));
         let cbom = super::super::inventory::cbom_json(&rows).unwrap();
         let json: serde_json::Value = serde_json::from_str(&cbom).unwrap();
-        penta_workflow::crypto_inventory::validate_cbom(&json).unwrap();
+        workflow::crypto_inventory::validate_cbom(&json).unwrap();
         w.press("blue-crypto-inv-save");
         assert!(w.rt.state().blue_crypto.inventory.error.is_none());
 

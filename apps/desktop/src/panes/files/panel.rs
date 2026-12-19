@@ -9,7 +9,7 @@ use super::doc::{head_lines, size_words};
 use super::tree::{self, Row, View};
 use super::{Menu, PREVIEW_BYTES, PREVIEW_LINES, Preview, State};
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind, Tokens, form, space};
+use ui::{self, FadeScroll, Kind, Tokens, form, space};
 
 /// The panel's content; the shell gives it its column.
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
@@ -326,11 +326,8 @@ fn card(app: &App, cx: &Cx) -> El<App> {
     let well = match &st.preview {
         Preview::Ready { path: p, content } if *p == path => match content {
             super::Content::Text(text) => {
-                let head = crate::ui::text::sanitize_display(head_lines(
-                    text,
-                    PREVIEW_LINES,
-                    PREVIEW_BYTES,
-                ));
+                let head =
+                    ui::text::sanitize_display(head_lines(text, PREVIEW_LINES, PREVIEW_BYTES));
                 let v = ui::text_version(&head);
                 ui::code_view("files-preview-text", head, v)
                     .max_height(PREVIEW_LINES as f32 * 18.0)

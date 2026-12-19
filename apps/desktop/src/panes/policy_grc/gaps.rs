@@ -3,16 +3,16 @@
 
 use std::rc::Rc;
 
-use penta_core::grc::posture::{Counts, GapKind, ImplStatus};
+use domain::grc::posture::{Counts, GapKind, ImplStatus};
 use weft::kit::Tone;
 use weft::{Act, Cx, El, col, el};
 
 use super::controls::status_tone;
 use super::model::{self, Tab};
 use crate::App;
-use crate::ui::listing::{self, Grid};
-use crate::ui::tool::{select_w, tone_ink};
-use crate::ui::{self, Item, Kind, Tokens, grid, space, text as role, text_w};
+use ui::listing::{self, Grid};
+use ui::tool::{select_w, tone_ink};
+use ui::{self, Item, Kind, Tokens, grid, space, text as role, text_w};
 
 const GRID_KEY: &str = "policy-grc-gaps-grid";
 
@@ -117,7 +117,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             .max_lines(1),
     );
 
-    let head: listing::HeadFn = Rc::new(move |_: &App, cx: &Cx| {
+    let head: listing::HeadFn<App> = Rc::new(move |_: &App, cx: &Cx| {
         grid::Table::new(&grid::Ink::of(cx.theme()), &COLS)
             .fit(width)
             .head()
@@ -149,7 +149,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 None,
             ))
     } else {
-        let row: listing::RowFn = {
+        let row: listing::RowFn<App> = {
             let listing = Rc::clone(&listing);
             Rc::new(move |app: &App, cx: &Cx, r: usize| {
                 let t = cx.theme();

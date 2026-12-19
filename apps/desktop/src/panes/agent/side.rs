@@ -2,7 +2,7 @@
 //! own (kept only while the app runs) and answers from a snapshot of the workspace with no
 //! tools; nothing of it is added to the chat, and the chat's messages are not sent with it.
 
-use penta_agent::{LlmPool, SideQuestionExchange, answer_side_question_with_pool};
+use agent::{LlmPool, SideQuestionExchange, answer_side_question_with_pool};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
@@ -10,7 +10,7 @@ use super::autonomous::{Resolved, resolve_provider};
 use super::backend::provider_error_words;
 use super::{chat, settings};
 use crate::App;
-use crate::ui::{self, Kind, SplitState, Tokens};
+use ui::{self, Kind, SplitState, Tokens};
 
 /// The most turns the panel keeps; the oldest go first.
 const MAX_TURNS: usize = 40;

@@ -1,7 +1,7 @@
 //! Firmware: the hardening checklist `penta-plugins` ships, to read and work through by hand.
 //! Penta does not test a firmware image.
 
-use penta_plugins::{
+use plugins::{
     FirmwareAuditChecklist, HardeningCategory, HardeningSeverity,
     default_firmware_hardening_checklist,
 };
@@ -9,7 +9,7 @@ use weft::kit::Tone;
 use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
-use crate::ui::{self, FadeScroll, grid, part};
+use ui::{self, FadeScroll, grid, part};
 
 pub(super) struct State {
     checklist: FirmwareAuditChecklist,

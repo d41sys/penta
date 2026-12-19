@@ -5,7 +5,7 @@
 use weft::{Cx, El, Family, Role, TextAlign, Theme, row};
 
 use crate::App;
-use crate::ui::{self, Tokens, grid, space, text as role, text_w};
+use ui::{self, Tokens, grid, space, text as role, text_w};
 
 /// A column's width: fixed, or a share of what the fixed ones leave.
 #[derive(Clone, Copy, Debug, PartialEq)]

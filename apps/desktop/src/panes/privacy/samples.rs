@@ -2,15 +2,15 @@
 //! Nothing here is read at start-up; every value is synthetic.
 
 use super::model::{Date, Dir, Extension, Group, Kind, Part, Regime, Request, Step};
-use penta_core::{
+use domain::{
     DpiaRiskItem, DsarSummary, HeaderList, LinddunCategory as ExportLinddunCategory,
     PrivacyEvidencePackInput, PrivacyFramework, PrivacyRiskLevel, RopaActivity,
 };
-use penta_protect::{
+use protect::{
     ConsentBasis, PiiCategory, PrivacyLineageInput, PrivacySurfaceInput, SchemaColumn, SchemaKind,
     SchemaTable, TrafficDirection,
 };
-use penta_proxy::PreConsentExchange;
+use proxy::PreConsentExchange;
 
 /// Deterministic multi-surface Shadow-PII & LINDDUN sample covering SQL DDL, S3, BigQuery
 /// (with AI training-data governance alert), Snowflake, SourceArtifact, and HTTP/LLM payload.

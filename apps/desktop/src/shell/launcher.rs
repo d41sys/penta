@@ -6,12 +6,12 @@
 use std::collections::HashMap;
 
 use weft::kit::DropdownModel;
-use weft::{Act, Align, Builtin, Cx, El, Role, col, el, icon, row};
+use weft::{Act, Align, Builtin, Cx, El, Justify, Role, col, el, icon, row};
 
 use super::{Axis, icons};
 use crate::App;
 use crate::panes::{Group, Pane};
-use crate::ui::{self, FadeScroll, Tokens, space, text};
+use ui::{self, FadeScroll, Tokens, space, text};
 
 /// A cell is never narrower than this, whatever the names.
 const CELL_MIN_W: f32 = 160.0;
@@ -372,19 +372,25 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
             )
         })
         .collect();
+    // The grid is as wide as its columns whatever the filter leaves, so the menu keeps its
+    // width and place while the person types.
+    let grid_w = n as f32 * cell + (n - 1) as f32 * COLUMN_GAP;
     let mut body = row()
         .key("shell-add-body")
+        .w(grid_w)
         .align(Align::Start)
         .gap(COLUMN_GAP);
     if parts.is_empty() {
         body = body.child(
-            text::body(t, "No tool matches")
+            row()
                 .key("shell-add-empty")
-                .color(t.colors.text_muted)
-                .pad_xy(space::SM, space::MD),
+                .grow(1.0)
+                .justify(Justify::Center)
+                .pad_xy(0.0, space::XL)
+                .child(text::body(t, "No tool matches").color(t.colors.text_muted)),
         );
     }
-    for column in deal(parts, n) {
+    for column in deal(parts, n).into_iter().filter(|c| !c.is_empty()) {
         body = body.child(col().w(cell).shrink(0.0).gap(space::SM).children(column));
     }
     let scroller = col()
@@ -503,7 +509,7 @@ fn cell(app: &App, cx: &Cx, tool: Tool) -> El<App> {
         .align(Align::Center)
         .on_press_with(move |s: &mut App, a| {
             set_open(s, false);
-            s.open_in_new_tab(a, pane);
+            s.open_with_placement(a, pane);
         })
         .child(
             icon(tool.icon())

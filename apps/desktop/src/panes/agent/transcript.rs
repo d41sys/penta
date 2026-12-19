@@ -16,7 +16,7 @@ use super::model::{
     result_summary, tool_target,
 };
 use crate::App;
-use crate::ui::{self, Kind, Tokens, space, text};
+use ui::{self, Kind, Tokens, space, text};
 
 const EXAMPLE_PROMPTS: [&str; 3] = [
     "List the in-scope hosts and the endpoints History has seen for each.",

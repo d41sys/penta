@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 
-use penta_agent::{AgentMessage, ToolDecision};
-use penta_core::WorkspaceStore;
+use agent::{AgentMessage, ToolDecision};
+use domain::WorkspaceStore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 

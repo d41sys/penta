@@ -24,7 +24,7 @@ use weft::{Act, Cx, El, col};
 
 use crate::App;
 use crate::panes::{Pane, protocols};
-use crate::ui::{self, Size};
+use ui::{self, Size};
 
 const TAB_LABELS: [&str; 7] = [
     "Sessions",
@@ -113,7 +113,7 @@ pub fn opened(app: &mut App, act: &mut Act) {
 }
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections("dynamic-re-tabs", TAB_LABELS, app.dynamic_re.tab.index())
 }
 

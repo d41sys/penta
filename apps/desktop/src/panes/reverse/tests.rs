@@ -1,6 +1,6 @@
 //! The pane as a person drives it: files chosen with the file panel or dropped on the pane,
 //! read through the policy, in the headless window over a real workspace. Samples of each
-//! format are built here (`penta_core::re::samples`) and written outside the workspace.
+//! format are built here (`domain::re::samples`) and written outside the workspace.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -9,11 +9,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use penta_core::re::samples::{ELF_RODATA, ELF_TEXT, elf_x86, elf64, fat, macho_arm64, pe_x64};
-use penta_core::re::{Format, MAX_RE_BINARY_BYTES, SignatureKind};
-use penta_core::static_re::PagedReResult;
-use penta_plugins::load_re_project;
-use penta_policy::WorkspaceRoot;
+use domain::re::samples::{ELF_RODATA, ELF_TEXT, elf_x86, elf64, fat, macho_arm64, pe_x64};
+use domain::re::{Format, MAX_RE_BINARY_BYTES, SignatureKind};
+use domain::static_re::PagedReResult;
+use plugins::load_re_project;
+use policy::WorkspaceRoot;
 use serde_json::Value;
 use weft::{FileChoice, PanelKind, Runtime};
 
@@ -625,7 +625,7 @@ fn an_ad_hoc_signed_copy_reports_an_ad_hoc_signature() {
 
 /// A 100 MiB ELF: its code, and a data section of zeros with a short string every 4 KiB.
 fn big_elf() -> Vec<u8> {
-    let fx = penta_core::re::samples::x86_code(ELF_TEXT, ELF_RODATA + 8);
+    let fx = domain::re::samples::x86_code(ELF_TEXT, ELF_RODATA + 8);
     let mut data = vec![0u8; 100 << 20];
     for (i, chunk) in data.chunks_mut(4096).enumerate() {
         let s = format!("string number {i}");

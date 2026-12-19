@@ -4,9 +4,9 @@
 
 use std::rc::Rc;
 
-use penta_workflow::{Attempt, CaseResult};
 use weft::kit::{Banner, MenuOption, Tone};
 use weft::{Builtin, Cx, El, col, wrap_row};
+use workflow::{Attempt, CaseResult};
 
 use super::launch;
 use super::templates::{SUITE_LABELS, SuiteTemplate};
@@ -14,8 +14,8 @@ use super::vgrid::{Cells, VGrid, vgrid};
 use super::{duration, pct, usd};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::tool::tone_ink;
-use crate::ui::{self, FadeScroll, Item, Size, Tokens, form, grid};
+use ui::tool::tone_ink;
+use ui::{self, FadeScroll, Item, Size, Tokens, form, grid};
 
 const BODY: &str = "bench-runs-body";
 const RIGHT: &str = "bench-runs-right";
@@ -525,7 +525,7 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
             (1..=case.attempts.len()).map(|n| n.to_string()),
         )
         .selected(Some(app.bench.chosen_attempt.min(case.attempts.len() - 1)))
-        .on_select(|s, _, i| s.bench.chosen_attempt = i)
+        .on_select(|s: &mut App, _, i| s.bench.chosen_attempt = i)
         .build(cx);
         part = part.actions([picker]);
     }
@@ -644,7 +644,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         ["Run the agent", "Replay a recording"],
     )
     .selected(Some(usize::from(d.mode == Mode::Replay)))
-    .on_select(|s, _, i| {
+    .on_select(|s: &mut App, _, i| {
         if let Some(d) = s.bench.dialog.as_mut() {
             d.mode = if i == 1 { Mode::Replay } else { Mode::Agent };
             d.error = None;
@@ -689,7 +689,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .options(names)
                     .selected((!providers.is_empty()).then_some(d.provider.min(providers.len() - 1)))
                     .open(d.provider_open)
-                    .on_open(|s, open| {
+                    .on_open(|s: &mut App, open| {
                         if let Some(d) = s.bench.dialog.as_mut() {
                             d.provider_open = open;
                         }
@@ -877,7 +877,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .options(SUITE_LABELS)
                     .selected(Some(d.suite.index()))
                     .open(d.suite_open)
-                    .on_open(|s, open| {
+                    .on_open(|s: &mut App, open| {
                         if let Some(d) = s.bench.dialog.as_mut() {
                             d.suite_open = open;
                         }
@@ -912,7 +912,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                         }))
                         .selected(Some(d.session.min(list.len() - 1)))
                         .open(d.session_open)
-                        .on_open(|s, open| {
+                        .on_open(|s: &mut App, open| {
                             if let Some(d) = s.bench.dialog.as_mut() {
                                 d.session_open = open;
                             }

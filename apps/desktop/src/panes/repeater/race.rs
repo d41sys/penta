@@ -1,13 +1,13 @@
 //! The results of a last-byte race: one summary line over a table of the requests it sent.
 
-use penta_proxy::race::LastByteRaceReport;
+use proxy::race::LastByteRaceReport;
 use weft::{Builtin, Cx, El};
 
 use super::close_race;
 use crate::App;
-use crate::theme::status_color;
-use crate::ui::grid::{self, Col, Table};
-use crate::ui::{self, Tokens};
+use ui::grid::{self, Col, Table};
+use ui::theme::status_color;
+use ui::{self, Tokens};
 
 const COLS: [Col<'static>; 6] = [
     Col::num("#", 48.0),

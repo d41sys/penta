@@ -2,16 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use penta_core::HeaderList;
-use penta_proxy::active::{ActiveAuditConfig, AuditIssue, AuditRequest, CheckId};
-use penta_proxy::api_audit::ApiAuditSeverity;
-use penta_proxy::api_scan::{EndpointFinding, requests_from_spec};
-use penta_proxy::audit_config::AuditStrategy;
-use penta_proxy::browser::{BrowserCrawlConfig, BrowserCrawlReport};
-use penta_proxy::crawler::{CrawlConfig, CrawlReport};
-use penta_proxy::desync::DesyncOptions;
-use penta_proxy::discovery::DiscoveredPath;
-use penta_proxy::param_miner::{DiscoveredParam, ParamLocation, ParamMinerConfig};
+use domain::HeaderList;
+use proxy::active::{ActiveAuditConfig, AuditIssue, AuditRequest, CheckId};
+use proxy::api_audit::ApiAuditSeverity;
+use proxy::api_scan::{EndpointFinding, requests_from_spec};
+use proxy::audit_config::AuditStrategy;
+use proxy::browser::{BrowserCrawlConfig, BrowserCrawlReport};
+use proxy::crawler::{CrawlConfig, CrawlReport};
+use proxy::desync::DesyncOptions;
+use proxy::discovery::DiscoveredPath;
+use proxy::param_miner::{DiscoveredParam, ParamLocation, ParamMinerConfig};
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
 

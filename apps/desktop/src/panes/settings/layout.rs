@@ -5,23 +5,19 @@
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, row};
 
-use super::page::{self, Group, Named, Row, Stepper, footer, nudge, status_text};
-use super::prefs::{load_kv_json, save_kv_json};
 use crate::App;
 use crate::host::now_ms;
 use crate::shell::layout_state::{
-    DIM_STRENGTH_RANGE, LAYOUT_PREFS_KV, LAYOUT_PRESETS_KV, LayoutPrefs, LayoutSnapshot,
-    NewPanePlacement, PANE_PADDING_RANGE, SIDE_TAB_WIDTH_RANGE, StatusBarStyle,
-    default_status_segments,
+    DIM_STRENGTH_RANGE, GROUP, LayoutPrefs, NewPanePlacement, PANE_PADDING_RANGE, PRESETS_GROUP,
+    SIDE_TAB_WIDTH_RANGE, StatusBarStyle, default_status_segments,
 };
-use crate::ui::{self, Kind, Size, Tokens, space};
+use settings_ui::page::{self, Group, Named, Row, Stepper, nudge};
+use ui::{self, Kind, Size, Tokens, space};
 
 #[derive(Debug, Default)]
 pub(super) struct LayoutSettingsState {
-    pub loaded: bool,
     pub prefs: LayoutPrefs,
     pub saved: Option<LayoutPrefs>,
-    pub saving: bool,
     pub preset_name_draft: String,
 }
 
@@ -33,91 +29,30 @@ impl LayoutSettingsState {
     }
 }
 
+/// Start the draft from what the settings file says, once.
 pub(super) fn load(app: &mut App) {
-    if app.scope.layout.loaded {
+    if app.scope.layout.saved.is_some() {
         return;
     }
-    let Some(host) = app.host.clone() else {
-        app.scope.layout.loaded = true;
-        app.scope.layout.saved = Some(app.scope.layout.prefs.clone());
-        return;
-    };
-    app.scope.layout.loaded = true;
-    app.spawn(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let prefs = load_kv_json::<LayoutPrefs>(&host.store, LAYOUT_PREFS_KV)?.normalized();
-                let presets = load_kv_json::<Vec<LayoutSnapshot>>(&host.store, LAYOUT_PRESETS_KV)?;
-                Ok::<_, String>((prefs, presets))
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        },
-        |app, _, res| match res {
-            Ok((prefs, presets)) => {
-                app.shell.layout_prefs = prefs.clone();
-                app.shell.layout_runtime.presets = presets;
-                app.scope.layout.prefs = prefs.clone();
-                app.scope.layout.saved = Some(prefs);
-            }
-            Err(e) => app.toast(Tone::Danger, format!("Layout settings: {e}")),
-        },
-    );
+    let prefs = app.shell.layout_prefs.clone();
+    app.scope.layout.prefs = prefs.clone();
+    app.scope.layout.saved = Some(prefs);
 }
 
-fn save(app: &mut App) {
-    if app.scope.layout.saving {
+pub(super) fn save(app: &mut App) {
+    let prefs = app.scope.layout.prefs.clone().normalized();
+    if !app.save_setting(GROUP, &prefs) {
         return;
     }
-    let prefs = app.scope.layout.prefs.clone().normalized();
     app.scope.layout.prefs = prefs.clone();
     app.shell.layout_prefs = prefs.clone();
-    let presets = app.shell.layout_runtime.presets.clone();
-    let Some(host) = app.host.clone() else {
-        app.scope.layout.saved = Some(prefs);
-        return;
-    };
-    app.scope.layout.saving = true;
-    app.spawn(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                save_kv_json(&host.store, LAYOUT_PREFS_KV, &prefs)?;
-                save_kv_json(&host.store, LAYOUT_PRESETS_KV, &presets)?;
-                Ok::<_, String>(prefs)
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        },
-        |app, _, res| {
-            app.scope.layout.saving = false;
-            match res {
-                Ok(prefs) => {
-                    app.scope.layout.saved = Some(prefs);
-                    app.toast(Tone::Success, "Layout settings saved.");
-                }
-                Err(e) => app.toast(Tone::Danger, format!("Layout settings not saved: {e}")),
-            }
-        },
-    );
+    app.scope.layout.saved = Some(prefs);
+    app.toast(Tone::Success, "Layout settings saved.");
 }
 
 fn persist_presets(app: &mut App) {
     let presets = app.shell.layout_runtime.presets.clone();
-    let Some(host) = app.host.clone() else { return };
-    app.spawn(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                save_kv_json(&host.store, LAYOUT_PRESETS_KV, &presets)
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        },
-        |app, _, res| {
-            if let Err(e) = res {
-                app.toast(Tone::Danger, format!("Layout presets not saved: {e}"));
-            }
-        },
-    );
+    app.save_setting(PRESETS_GROUP, &presets);
 }
 
 fn save_current_preset(app: &mut App) {
@@ -136,7 +71,7 @@ fn save_current_preset(app: &mut App) {
     }
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let p = &app.scope.layout.prefs;
     let d = LayoutPrefs::default();
     let tk = Tokens::of(cx.theme());
@@ -150,7 +85,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     }
     .build(
         cx,
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.layout.prefs.pane_padding_h,
                 false,
@@ -158,7 +93,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 PANE_PADDING_RANGE,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.layout.prefs.pane_padding_h,
                 true,
@@ -166,7 +101,9 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 PANE_PADDING_RANGE,
             )
         },
-        |s, _| s.scope.layout.prefs.pane_padding_h = LayoutPrefs::default().pane_padding_h,
+        |s: &mut App, _| {
+            s.scope.layout.prefs.pane_padding_h = LayoutPrefs::default().pane_padding_h
+        },
     );
 
     let pad_v = Stepper {
@@ -178,7 +115,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     }
     .build(
         cx,
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.layout.prefs.pane_padding_v,
                 false,
@@ -186,7 +123,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 PANE_PADDING_RANGE,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.layout.prefs.pane_padding_v,
                 true,
@@ -194,7 +131,9 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 PANE_PADDING_RANGE,
             )
         },
-        |s, _| s.scope.layout.prefs.pane_padding_v = LayoutPrefs::default().pane_padding_v,
+        |s: &mut App, _| {
+            s.scope.layout.prefs.pane_padding_v = LayoutPrefs::default().pane_padding_v
+        },
     );
 
     let dim_strength = Stepper {
@@ -206,7 +145,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     }
     .build(
         cx,
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.layout.prefs.dim_unfocused_strength,
                 false,
@@ -214,7 +153,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 DIM_STRENGTH_RANGE,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.layout.prefs.dim_unfocused_strength,
                 true,
@@ -222,7 +161,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 DIM_STRENGTH_RANGE,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             s.scope.layout.prefs.dim_unfocused_strength =
                 LayoutPrefs::default().dim_unfocused_strength
         },
@@ -237,7 +176,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     }
     .build(
         cx,
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.layout.prefs.side_tab_width,
                 false,
@@ -245,7 +184,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 SIDE_TAB_WIDTH_RANGE,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.layout.prefs.side_tab_width,
                 true,
@@ -253,7 +192,9 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 SIDE_TAB_WIDTH_RANGE,
             )
         },
-        |s, _| s.scope.layout.prefs.side_tab_width = LayoutPrefs::default().side_tab_width,
+        |s: &mut App, _| {
+            s.scope.layout.prefs.side_tab_width = LayoutPrefs::default().side_tab_width
+        },
     );
 
     let panes_group = vec![
@@ -268,7 +209,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             },
             &NewPanePlacement::ALL.map(|m| (m, m.label())),
             p.new_pane_placement,
-            |s, _, v| s.scope.layout.prefs.new_pane_placement = v,
+            |s: &mut App, _, v| s.scope.layout.prefs.new_pane_placement = v,
         ),
         page::switch(
             cx,
@@ -276,7 +217,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Balance splits automatically",
             "Re-equalize sibling split ratios whenever a pane is added or closed.",
             p.balance_splits_automatically,
-            |s, _, on| s.scope.layout.prefs.balance_splits_automatically = on,
+            |s: &mut App, _, on| s.scope.layout.prefs.balance_splits_automatically = on,
         ),
         Row::inline(
             cx,
@@ -339,7 +280,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Auto-hide side tab bar",
             "Collapse the side tab bar until hovered or toggled via shortcut.",
             p.hide_side_tabs,
-            |s, _, on| s.scope.layout.prefs.hide_side_tabs = on,
+            |s: &mut App, _, on| s.scope.layout.prefs.hide_side_tabs = on,
         ),
         page::switch(
             cx,
@@ -347,7 +288,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Scroll side tabs to switch",
             "Mouse wheel or trackpad scrolling over the side tab bar cycles active tabs.",
             p.scroll_over_side_tabs,
-            |s, _, on| s.scope.layout.prefs.scroll_over_side_tabs = on,
+            |s: &mut App, _, on| s.scope.layout.prefs.scroll_over_side_tabs = on,
         ),
         page::switch(
             cx,
@@ -355,7 +296,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Number tabs across sessions",
             "Continue sequential tab numbering across all workspace sessions.",
             p.number_side_tabs_across_sessions,
-            |s, _, on| s.scope.layout.prefs.number_side_tabs_across_sessions = on,
+            |s: &mut App, _, on| s.scope.layout.prefs.number_side_tabs_across_sessions = on,
         ),
         page::switch(
             cx,
@@ -363,7 +304,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Compact single-child folders",
             "Join a lone subfolder with its parent path in the Files sidebar.",
             p.compact_folders,
-            |s, _, on| s.scope.layout.prefs.compact_folders = on,
+            |s: &mut App, _, on| s.scope.layout.prefs.compact_folders = on,
         ),
         page::switch(
             cx,
@@ -371,7 +312,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Reveal active file in sidebar",
             "Keep the Files sidebar scrolled to whichever file is focused.",
             p.reveal_active_file,
-            |s, _, on| s.scope.layout.prefs.reveal_active_file = on,
+            |s: &mut App, _, on| s.scope.layout.prefs.reveal_active_file = on,
         ),
     ];
 
@@ -386,7 +327,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
         },
         &StatusBarStyle::ALL.map(|st| (st, st.label())),
         p.status_bar_style,
-        |s, _, v| s.scope.layout.prefs.status_bar_style = v,
+        |s: &mut App, _, v| s.scope.layout.prefs.status_bar_style = v,
     )];
     let seg_len = p.status_segments.len();
     for (idx, seg) in p.status_segments.iter().enumerate() {
@@ -588,28 +529,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     ]
 }
 
-pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
-    let st = &app.scope.layout;
-    let dirty = st.dirty();
-    let has_custom = st.prefs != LayoutPrefs::default();
-    Some(footer(
-        cx,
-        status_text(
-            cx,
-            "settings-layout-status",
-            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
-        ),
-        vec![
-            ui::button(cx, "settings-layout-reset", "Reset layout", Kind::Quiet)
-                .icon(Builtin::Refresh)
-                .disabled(!has_custom)
-                .on_press(|s: &mut App, _| s.scope.layout.prefs = LayoutPrefs::default())
-                .build(cx),
-            ui::button(cx, "settings-layout-save", "Save", Kind::Primary)
-                .disabled(!dirty)
-                .loading(st.saving)
-                .on_press(|s: &mut App, _| save(s))
-                .build(cx),
-        ],
-    ))
+/// Whether the draft differs from what is saved.
+pub(super) fn dirty(app: &App) -> bool {
+    app.scope.layout.dirty()
+}
+
+/// Puts the draft back at the defaults; Save keeps them.
+pub(super) fn reset_button(app: &App, cx: &Cx) -> El<App> {
+    ui::button(cx, "settings-layout-reset", "Reset layout", Kind::Quiet)
+        .disabled(app.scope.layout.prefs == LayoutPrefs::default())
+        .on_press(|s: &mut App, _| s.scope.layout.prefs = LayoutPrefs::default())
+        .build(cx)
 }

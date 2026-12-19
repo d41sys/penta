@@ -6,10 +6,10 @@
 //! other process can read; this app keeps the same JSON under the same key names in the
 //! workspace's key-value table instead.
 
-use penta_core::TrafficTool;
+use domain::TrafficTool;
 
 use super::Log;
-use penta_core::store::{MimeClass, TrafficQueryFilter, TrafficSearch};
+use domain::store::{MimeClass, TrafficQueryFilter, TrafficSearch};
 use serde::{Deserialize, Serialize};
 
 pub const STATIC_EXTENSIONS: &str = "png jpg jpeg gif svg ico css js woff woff2 ttf map";
@@ -106,7 +106,7 @@ pub fn expression_error(expression: &str) -> Option<String> {
     if src.is_empty() {
         return None;
     }
-    penta_core::store::FilterExpr::parse(src).err()
+    domain::store::FilterExpr::parse(src).err()
 }
 
 /// Add `value`, or take it away when it is there; the order is kept.

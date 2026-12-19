@@ -24,9 +24,9 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use penta_agent::ScanIngestionReport;
-use penta_core::{AssetNode, ExplorationNode, GraphSnapshot, HypothesisRecord, SearchableAsset};
-use penta_proxy::ImportedApiEndpoint;
+use agent::ScanIngestionReport;
+use domain::{AssetNode, ExplorationNode, GraphSnapshot, HypothesisRecord, SearchableAsset};
+use proxy::ImportedApiEndpoint;
 use weft::kit::{ContextMenu, ContextMenuModel};
 use weft::{Act, Cx, El, KeyEvent, Path, col, el};
 
@@ -34,7 +34,7 @@ use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
 use crate::panes::message::{self, MenuKind, Message};
-use crate::ui::{self, Size, Tokens, color, space};
+use ui::{self, Size, Tokens, color, space};
 
 use actions::{asset_message, open_menu};
 use model::{
@@ -518,7 +518,7 @@ fn marker(t: &weft::Theme, g: &Group) -> El<App> {
 // ---- View --------------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "graph-tabs",
         GraphTab::ALL.map(GraphTab::label),
