@@ -901,6 +901,7 @@ async fn run_autonomous_task(req: RunRequest) {
                             );
                         }
                     }
+                    AgentRunEvent::Compacted(_) => {}
                 }
             }
             notify_ui(&event_ui, chat_id, Refresh::Chat);

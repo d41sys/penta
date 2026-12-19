@@ -13,10 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::autonomous::{
-    AgentMessage, HttpLlmBackend, LlmBackend, LlmTurnResponse, MAX_COMPLETION_TOKENS, TokenUsage,
-    ToolCall, ToolSchema, parse_provider_response, provider_request_body,
+    AgentMessage, FinishReason, HttpLlmBackend, LlmBackend, LlmTurnResponse, TokenUsage, ToolCall,
+    ToolSchema, parse_provider_response, provider_request_body,
 };
-use crate::llm::{LlmError, LlmProviderKind, ModelProfile, ReasoningEffort, build_llm_http_client};
+use crate::llm::{
+    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelLimits, ModelProfile, ReasoningEffort,
+    build_llm_http_client, context_overflow_in,
+};
 
 const COOLDOWN_LADDER_MS: &[i64] = &[60_000, 300_000, 1_800_000];
 const RATE_LIMIT_BACKOFF_MS: &[i64] = &[15_000, 30_000, 60_000];
@@ -100,6 +103,7 @@ fn classify_llm_error(err: &LlmError) -> FailureClass {
         },
         LlmError::InvalidResponse(msg) => classify_error_message(msg),
         LlmError::InvalidBaseUrl(_) => FailureClass::AuthOrQuota,
+        LlmError::ContextOverflow(_) => FailureClass::Transient,
     }
 }
 
@@ -325,6 +329,7 @@ pub struct SseStreamParser {
     tool_calls: BTreeMap<usize, PartialToolCall>,
     usage: TokenUsage,
     saw_done: bool,
+    finish: FinishReason,
     emitted_any: bool,
 }
 
@@ -369,6 +374,7 @@ impl SseStreamParser {
             tool_calls: BTreeMap::new(),
             usage: TokenUsage::default(),
             saw_done: false,
+            finish: FinishReason::Stop,
             emitted_any: false,
         }
     }
@@ -478,7 +484,9 @@ impl SseStreamParser {
             .filter(|tc| !tc.name.is_empty())
             .map(|tc| {
                 let arguments = if !tc.arguments_raw.trim().is_empty() {
-                    serde_json::from_str(&tc.arguments_raw).unwrap_or_else(|_| json!({}))
+                    // Undecodable text stays a string: the loop tells the model it is not an object.
+                    serde_json::from_str(&tc.arguments_raw)
+                        .unwrap_or_else(|_| Value::String(tc.arguments_raw.clone()))
                 } else {
                     tc.initial_input.unwrap_or_else(|| json!({}))
                 };
@@ -498,6 +506,7 @@ impl SseStreamParser {
             content: self.content,
             tool_calls,
             usage: self.usage,
+            finish: self.finish,
         })
     }
 
@@ -587,8 +596,9 @@ impl SseStreamParser {
             .and_then(Value::as_array)
             .and_then(|arr| arr.first())
         {
-            if choice.get("finish_reason").is_some_and(|fr| !fr.is_null()) {
+            if let Some(fr) = choice.get("finish_reason").filter(|fr| !fr.is_null()) {
                 self.saw_done = true;
+                self.finish = FinishReason::from_provider(fr.as_str());
             }
             if let Some(delta) = choice.get("delta") {
                 if let Some(text) = delta.get("content").and_then(Value::as_str) {
@@ -702,12 +712,13 @@ impl SseStreamParser {
                 {
                     self.usage.completion_tokens = out_tok;
                 }
-                if val
+                if let Some(sr) = val
                     .get("delta")
                     .and_then(|d| d.get("stop_reason"))
-                    .is_some_and(|sr| !sr.is_null())
+                    .filter(|sr| !sr.is_null())
                 {
                     self.saw_done = true;
+                    self.finish = FinishReason::from_provider(sr.as_str());
                 }
             }
             "message_stop" => {
@@ -836,6 +847,13 @@ async fn stream_once(
                 "LLM provider redirect refused (HTTP {})",
                 resp.status()
             )),
+            emitted_any: false,
+        });
+    }
+    let mut resp = resp;
+    if let Some(overflow) = context_overflow_in(&mut resp).await {
+        return Err(StreamAttemptError {
+            error: overflow,
             emitted_any: false,
         });
     }
@@ -1094,6 +1112,7 @@ impl LlmPool {
                     provider: entry.provider,
                     base_url: entry.base_url.clone(),
                     model: entry.model.clone(),
+                    limits_override: None,
                 },
                 entry.api_key.clone(),
                 client.clone(),
@@ -1205,6 +1224,7 @@ impl LlmPool {
                 provider: entry.provider,
                 base_url: entry.base_url.clone(),
                 model: entry.model.clone(),
+                limits_override: None,
             };
 
             match stream_http_completion(
@@ -1212,7 +1232,7 @@ impl LlmPool {
                 &profile,
                 &provider_name,
                 entry.api_key.as_deref(),
-                MAX_COMPLETION_TOKENS,
+                profile.limits().max_output_tokens.max(MIN_OUTPUT_TOKENS),
                 self.reasoning_effort,
                 &self.effort_dropped,
                 messages,
@@ -1331,6 +1351,16 @@ impl LlmBackend for LlmPool {
     fn last_turn_telemetry(&self) -> Option<PoolTurnTelemetry> {
         self.last_telemetry()
     }
+
+    /// The smallest window among the enabled profiles: any of them may serve the next turn.
+    fn limits(&self) -> ModelLimits {
+        self.profiles
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| ModelLimits::for_model(p.provider, &p.model))
+            .min_by_key(|l| l.context_tokens)
+            .unwrap_or(ModelLimits::DEFAULT)
+    }
 }
 
 fn entry_provider_label(entry: &LlmPoolEntry) -> String {
@@ -1372,10 +1402,13 @@ fn is_content_policy_refusal(err_msg: &str) -> bool {
 /// A deterministic client error caused by this request (bad payload, unknown model route), not
 /// by the profile's health (ARTEX: non-failover failures clear the state on atomic calls).
 fn is_request_scoped_client_error(err: &LlmError) -> bool {
-    matches!(
-        err,
-        LlmError::Http(e) if e.status().is_some_and(|s| matches!(s.as_u16(), 400 | 404 | 413 | 422))
-    )
+    match err {
+        LlmError::Http(e) => e
+            .status()
+            .is_some_and(|s| matches!(s.as_u16(), 400 | 404 | 413 | 422)),
+        LlmError::ContextOverflow(_) => true,
+        LlmError::InvalidBaseUrl(_) | LlmError::InvalidResponse(_) => false,
+    }
 }
 
 fn is_retryable_failover_error(err: &LlmError) -> bool {
@@ -1387,7 +1420,10 @@ fn is_retryable_failover_error(err: &LlmError) -> bool {
             // Transport / DNS / connection reset / timeout error before first token.
             None => true,
         },
-        LlmError::InvalidBaseUrl(_) | LlmError::InvalidResponse(_) => false,
+        // The same request overflows on every profile of the pool; the loop shrinks it.
+        LlmError::InvalidBaseUrl(_)
+        | LlmError::InvalidResponse(_)
+        | LlmError::ContextOverflow(_) => false,
     }
 }
 

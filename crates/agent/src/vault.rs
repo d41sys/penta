@@ -153,6 +153,23 @@ impl CredentialVault {
             .map_err(|_| VaultError::DecryptFailed)
     }
 
+    /// Every stored secret as it can appear in text: the header value and, for `Scheme token`
+    /// values, the token alone. For scrubbing text that leaves the process.
+    #[must_use]
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut values = Vec::new();
+        for sealed in self.entries.values() {
+            if let Ok(value) = self.unseal_record(sealed) {
+                if let Some((_, token)) = value.rsplit_once(' ') {
+                    values.push(token.to_string());
+                }
+                values.push(value);
+            }
+        }
+        values.retain(|v| v.len() >= 4);
+        values
+    }
+
     pub fn header_for_role(&self, role: AuthRole) -> Result<(String, String), VaultError> {
         let sealed = self
             .entries

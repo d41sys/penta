@@ -770,7 +770,7 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
         .lock()
         .map_err(|_| "mutex poisoned")?
         .clone();
-    assert!(bodies[1].contains("record_coverage error: invalid outcome 'tested'"));
+    assert!(bodies[1].contains("field 'outcome' must be one of"));
     assert!(bodies[2].contains("requires a non-empty 'close_reason'"));
     assert!(
         bodies[3].contains("requires both non-empty 'new_evidence' and non-empty 'reopen_reason'")

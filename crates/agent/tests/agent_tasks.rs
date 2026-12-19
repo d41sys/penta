@@ -53,9 +53,14 @@ impl LlmBackend for ScriptedLlm {
     fn complete<'a>(
         &'a self,
         messages: &'a [AgentMessage],
-        _tools: &'a [ToolSchema],
+        tools: &'a [ToolSchema],
     ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
         Box::pin(async move {
+            // The tool-less request is the loop asking for a checkpoint: this script has none,
+            // so the loop falls back to dropping old turns.
+            if tools.is_empty() {
+                return Err(LlmError::InvalidResponse("no checkpoint scripted".into()));
+            }
             if let Ok(mut seen) = self.seen.lock() {
                 seen.push(messages.to_vec());
             }
@@ -73,6 +78,7 @@ fn turn(content: &str, calls: Vec<ToolCall>) -> LlmTurnResponse {
         content: content.into(),
         tool_calls: calls,
         usage: TokenUsage::default(),
+        finish: agent::FinishReason::Stop,
     }
 }
 
@@ -294,7 +300,7 @@ async fn cancel_stops_a_run_waiting_for_approval() -> TestResult {
     assert_eq!(summary.tool_calls_executed, 0);
     // Every call still gets a result, so the conversation can be continued.
     for id in ["c1", "c2"] {
-        assert!(tool_result(&summary.messages, id).is_some_and(|r| r.contains("Cancelled")));
+        assert!(tool_result(&summary.messages, id).is_some_and(|r| r.contains("Not run")));
     }
     Ok(())
 }

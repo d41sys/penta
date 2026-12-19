@@ -65,6 +65,7 @@ fn turn(content: &str, calls: Vec<ToolCall>) -> LlmTurnResponse {
         content: content.into(),
         tool_calls: calls,
         usage: TokenUsage::default(),
+        finish: agent::FinishReason::Stop,
     }
 }
 

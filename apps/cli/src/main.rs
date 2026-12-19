@@ -2903,6 +2903,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         provider: kind,
                         base_url,
                         model,
+                        limits_override: None,
                     },
                     api_key,
                 );

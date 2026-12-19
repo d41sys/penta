@@ -384,6 +384,7 @@ mod tests {
             provider: LlmProviderKind::OpenAiCompatible,
             base_url: format!("http://{addr}/v1/chat/completions"),
             model: "gpt-test".to_string(),
+            limits_override: None,
         };
 
         let resp =

@@ -5,6 +5,7 @@ pub mod acp;
 pub mod acp_client;
 pub mod attack_chain;
 pub mod autonomous;
+pub mod compaction;
 pub mod fingerprint;
 pub mod guardrails;
 pub mod ingest;
@@ -19,6 +20,7 @@ pub mod side_question;
 pub mod skill_packages;
 pub mod skills;
 pub mod tabletop;
+mod tool_args;
 pub mod vault;
 pub mod verifier;
 pub mod workbench_settings;
@@ -37,7 +39,7 @@ pub use autonomous::{
     AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
     CANONICAL_COVERAGE_OUTCOMES, ContextDocument, CoverageOutcome, DEFAULT_REMOTE_MCP_TIMEOUT_SECS,
-    FINISH_GOAL_TOOL, HttpLlmBackend, LlmBackend, LlmTurnResponse, MAX_COMPLETION_TOKENS,
+    FINISH_GOAL_TOOL, FinishReason, HttpLlmBackend, LlmBackend, LlmTurnResponse,
     MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
     RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
     RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
@@ -46,6 +48,7 @@ pub use autonomous::{
     preview_request, qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
     run_autonomous_loop_with_options, run_autonomous_loop_with_vault, tool_reaches_target,
 };
+pub use compaction::CompactionReport;
 pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
@@ -64,7 +67,10 @@ pub use lesson_gate::{
     PromotionVerifier, StagedLesson, compute_lesson_receipt_blake3, promote_staged_lesson,
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
-pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, ReasoningEffort, TaskTier};
+pub use llm::{
+    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelLimits, ModelProfile, ModelRouter,
+    ReasoningEffort, TaskTier,
+};
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
 pub use pool::{
     AgentStreamChunk, BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry, MAX_SSE_CHUNKS,
@@ -309,6 +315,7 @@ mod tests {
                 provider: LlmProviderKind::OpenAiCompatible,
                 base_url: format!("http://{llm_addr}/v1/chat/completions"),
                 model: "gpt-test".to_string(),
+                limits_override: None,
             },
             Some("sk-test".to_string()),
         );

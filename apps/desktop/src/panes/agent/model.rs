@@ -258,6 +258,8 @@ pub enum FinishReason {
     GoalImpossible,
     TurnLimit,
     Cancelled,
+    /// The last reply hit the output-token cap before it finished.
+    CutOff,
     Error,
 }
 
@@ -269,6 +271,7 @@ impl FinishReason {
             Self::GoalImpossible => "Goal impossible",
             Self::TurnLimit => "Turn limit reached",
             Self::Cancelled => "Cancelled",
+            Self::CutOff => "Reply cut off at the output limit",
             Self::Error => "Error",
         }
     }
@@ -282,6 +285,7 @@ impl From<StopReason> for FinishReason {
             StopReason::GoalImpossible => Self::GoalImpossible,
             StopReason::TurnLimit => Self::TurnLimit,
             StopReason::Cancelled => Self::Cancelled,
+            StopReason::CutOff => Self::CutOff,
         }
     }
 }
