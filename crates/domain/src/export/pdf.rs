@@ -512,15 +512,16 @@ pub fn export_findings_pdf(
 
     for (i, item) in deduped.iter().enumerate() {
         let f = &item.finding;
-        let cvss = item.resolved_cvss4();
         blocks.push(PdfBlock::Heading(format!("{}. {}", i + 1, f.title)));
         let mut facts = format!(
-            "Severity {}. Lane {}. Status {}. CVSS v4.0 {:.1}.",
+            "Severity {}. Lane {}. Status {}.",
             capitalised(&f.severity),
             lane_of(lanes, &f.id).label(),
             triage_of(item).replace('_', " "),
-            cvss.score
         );
+        if let Some(cvss) = &item.cvss4 {
+            let _ = write!(facts, " CVSS v4.0 {:.1}.", cvss.score);
+        }
         if !f.vuln_class.trim().is_empty() {
             let _ = write!(facts, " {}.", f.vuln_class);
         }

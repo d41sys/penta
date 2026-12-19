@@ -22,8 +22,8 @@ pub use pdf::{PdfBlock, export_findings_pdf, render_pdf};
 
 use crate::fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
 use crate::store::{
-    CoverageEntryRecord, FindingEvidenceRecord, FindingRecord, FindingRetestRecord,
-    FindingTriageRecord, PassiveAlertRecord,
+    CoverageEntryRecord, FindingCvss4Record, FindingEvidenceRecord, FindingRecord,
+    FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -159,65 +159,6 @@ pub fn parse_and_score_cvss4(vector_str: &str) -> Result<CvssV4Score, CvssV4Erro
     validate_cvss4_vector(vector_str)
 }
 
-/// Return a canonical, FIRST-validated CVSS v4.0 base vector string for a vulnerability class
-/// (falling back to a severity-calibrated vector when the class is unmapped).
-#[must_use]
-pub fn default_cvss4_vector(vuln_class: &str, severity: &str) -> &'static str {
-    let key = normalize_vuln_class(vuln_class).to_ascii_uppercase();
-    match key.as_str() {
-        // OS Command Injection (full vulnerable + subsequent system compromise)
-        "CWE-78" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H",
-        // Code Injection
-        "CWE-94" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:N",
-        // Command Injection
-        "CWE-77" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:L/SI:L/SA:L",
-        // SQL Injection
-        "CWE-89" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
-        // Deserialization of Untrusted Data
-        "CWE-502" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
-        // Use of Hard-coded Credentials / Exposed Secrets
-        "CWE-798" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:L/SI:L/SA:N",
-        // Improper Verification of Cryptographic Signature (JWT / signature bypass)
-        "CWE-347" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
-        // Improper Authentication
-        "CWE-287" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
-        // Improper Restriction of XML External Entity Reference (XXE)
-        "CWE-611" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:L/SC:L/SI:N/SA:N",
-        // Path Traversal
-        "CWE-22" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N",
-        // Server-Side Request Forgery (SSRF)
-        "CWE-918" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:L/VA:N/SC:H/SI:L/SA:N",
-        // Authorization Bypass Through User-Controlled Key (IDOR / BOLA)
-        "CWE-639" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:L/VA:N/SC:N/SI:N/SA:N",
-        // Race Condition / TOCTOU (Attack Requirements Present)
-        "CWE-362" => "CVSS:4.0/AV:N/AC:H/AT:P/PR:L/UI:N/VC:N/VI:H/VA:L/SC:N/SI:N/SA:N",
-        // Exposure of Sensitive Information to an Unauthorized Actor
-        "CWE-200" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N",
-        // Cross-Site Scripting (XSS)
-        "CWE-79" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:P/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N",
-        _ => match severity.trim().to_ascii_lowercase().as_str() {
-            "critical" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
-            "high" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
-            "medium" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:P/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N",
-            "low" => "CVSS:4.0/AV:N/AC:H/AT:N/PR:L/UI:P/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N",
-            _ => "CVSS:4.0/AV:N/AC:H/AT:P/PR:H/UI:A/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N",
-        },
-    }
-}
-
-/// Derive a canonical, FIRST-validated CVSS v4.0 base vector and numeric score for a finding
-/// when an explicit operator-supplied vector is not already attached.
-#[must_use]
-pub fn default_cvss4_for_finding(vuln_class: &str, severity: &str) -> CvssV4Score {
-    let vector = default_cvss4_vector(vuln_class, severity);
-    validate_cvss4_vector(vector).unwrap_or_else(|_| CvssV4Score {
-        vector: vector.to_string(),
-        score: 0.0,
-        severity: "none".to_string(),
-        nomenclature: "CVSS-B".to_string(),
-    })
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrichedFinding {
     pub finding: FindingRecord,
@@ -241,14 +182,6 @@ impl EnrichedFinding {
     pub fn with_retests(mut self, retests: Vec<FindingRetestRecord>) -> Self {
         self.retests = retests;
         self
-    }
-
-    /// Return the explicit CVSS v4.0 score if attached, or compute the canonical class/severity default.
-    #[must_use]
-    pub fn resolved_cvss4(&self) -> CvssV4Score {
-        self.cvss4.clone().unwrap_or_else(|| {
-            default_cvss4_for_finding(&self.finding.vuln_class, &self.finding.severity)
-        })
     }
 
     /// Compute the staleness classification for this enriched finding using its attached retest
@@ -405,14 +338,17 @@ fn current_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Merge raw findings with their triage metadata, bound traffic evidence links, and CVSS v4.0 scores.
+/// Merge raw findings with their triage metadata, bound traffic evidence links, and the CVSS v4.0
+/// score computed from each finding's stored base metrics. A finding without stored metrics has
+/// no CVSS score.
 #[must_use]
 pub fn enrich_findings(
     findings: &[FindingRecord],
     triages: &[FindingTriageRecord],
     evidence: &[FindingEvidenceRecord],
+    cvss4_vectors: &[FindingCvss4Record],
 ) -> Vec<EnrichedFinding> {
-    enrich_findings_with_retests(findings, triages, evidence, &[])
+    enrich_findings_with_retests(findings, triages, evidence, &[], cvss4_vectors)
 }
 
 /// Merge raw findings with triage metadata, bound traffic evidence links, retest history, and CVSS v4.0 scores.
@@ -422,7 +358,16 @@ pub fn enrich_findings_with_retests(
     triages: &[FindingTriageRecord],
     evidence: &[FindingEvidenceRecord],
     retests: &[FindingRetestRecord],
+    cvss4_vectors: &[FindingCvss4Record],
 ) -> Vec<EnrichedFinding> {
+    let cvss_map: HashMap<&str, CvssV4Score> = cvss4_vectors
+        .iter()
+        .filter_map(|r| {
+            validate_cvss4_vector(&r.vector)
+                .ok()
+                .map(|s| (r.finding_id.as_str(), s))
+        })
+        .collect();
     let triage_map: HashMap<&str, &FindingTriageRecord> =
         triages.iter().map(|t| (t.finding_id.as_str(), t)).collect();
     let mut ev_map: HashMap<&str, Vec<FindingEvidenceRecord>> = HashMap::new();
@@ -445,7 +390,7 @@ pub fn enrich_findings_with_retests(
             finding: f.clone(),
             triage: triage_map.get(f.id.as_str()).copied().cloned(),
             evidence: ev_map.remove(f.id.as_str()).unwrap_or_default(),
-            cvss4: Some(default_cvss4_for_finding(&f.vuln_class, &f.severity)),
+            cvss4: cvss_map.get(f.id.as_str()).cloned(),
             retests: retest_map.remove(f.id.as_str()).unwrap_or_default(),
         })
         .collect()
@@ -466,7 +411,7 @@ pub fn export_findings_csv(items: &[EnrichedFinding]) -> String {
             .map_or("pending", |t| t.triage_status.as_str());
         let poe = item.triage.as_ref().map_or("L1", |t| t.poe_level.as_str());
         let fp = item.triage.as_ref().map_or("", |t| t.fingerprint.as_str());
-        let cvss = item.resolved_cvss4();
+        let cvss = item.cvss4.as_ref();
         let row = [
             csv_escape(&f.id),
             csv_escape(&f.title),
@@ -479,8 +424,8 @@ pub fn export_findings_csv(items: &[EnrichedFinding]) -> String {
             f.traffic_id.map_or_else(String::new, |id| id.to_string()),
             item.evidence.len().to_string(),
             csv_escape(fp),
-            format!("{:.1}", cvss.score),
-            csv_escape(&cvss.vector),
+            cvss.map_or_else(String::new, |c| format!("{:.1}", c.score)),
+            csv_escape(cvss.map_or("", |c| c.vector.as_str())),
             csv_escape(&f.summary),
         ]
         .join(",");
@@ -508,10 +453,7 @@ pub fn export_findings_json_with_staleness(
     let deduped = deduplicate_enriched_findings(items);
     let enriched: Vec<JsonExportFinding> = deduped
         .into_iter()
-        .map(|mut item| {
-            if item.cvss4.is_none() {
-                item.cvss4 = Some(item.resolved_cvss4());
-            }
+        .map(|item| {
             let staleness = item.staleness(now_ms, stale_after_days);
             JsonExportFinding {
                 enriched: item,
@@ -552,7 +494,6 @@ pub fn export_findings_markdown_with_staleness(
             .as_ref()
             .map_or("pending", |t| t.triage_status.as_str());
         let poe = item.triage.as_ref().map_or("L1", |t| t.poe_level.as_str());
-        let cvss = item.resolved_cvss4();
         let staleness = item.staleness(now_ms, stale_after_days);
         let rem = lookup_living_remediation(&f.vuln_class);
         out.push_str(&format!(
@@ -578,13 +519,17 @@ pub fn export_findings_markdown_with_staleness(
                 staleness.stale_after_days
             ));
         }
-        out.push_str(&format!(
-            "- **CVSS v4.0:** {:.1} ({} · {}) — `{}`\n",
-            cvss.score,
-            cvss.nomenclature,
-            cvss.severity.to_ascii_uppercase(),
-            cvss.vector
-        ));
+        if let Some(cvss) = &item.cvss4 {
+            out.push_str(&format!(
+                "- **CVSS v4.0:** {:.1} ({} · {}) — `{}`\n",
+                cvss.score,
+                cvss.nomenclature,
+                cvss.severity.to_ascii_uppercase(),
+                cvss.vector
+            ));
+        } else {
+            out.push_str("- **CVSS v4.0:** not scored (no base metrics recorded)\n");
+        }
         if let Some(asset) = &f.asset_id {
             out.push_str(&format!("- **Asset:** `{asset}`\n"));
         }
@@ -666,7 +611,8 @@ pub fn export_findings_sarif_value_with_staleness(
     for item in &deduped {
         let f = &item.finding;
         let level = sarif_level(&f.severity);
-        let cvss = item.resolved_cvss4();
+        let cvss = item.cvss4.as_ref();
+        let cvss_score = cvss.map_or(0.0, |c| c.score);
         let staleness = item.staleness(now_ms, stale_after_days);
         let rule_id = canonical_sarif_rule_id(&f.vuln_class);
 
@@ -685,7 +631,9 @@ pub fn export_findings_sarif_value_with_staleness(
         };
 
         let rule_index = if let Some(&idx) = rule_indices.get(&rule_id) {
-            if cvss.score > rule_max_scores[idx] {
+            if let Some(cvss) = cvss
+                && cvss.score > rule_max_scores[idx]
+            {
                 rule_max_scores[idx] = cvss.score;
                 if let Some(props) = rules[idx]
                     .get_mut("properties")
@@ -711,9 +659,9 @@ pub fn export_findings_sarif_value_with_staleness(
         } else {
             let idx = rules.len();
             rule_indices.insert(rule_id.clone(), idx);
-            rule_max_scores.push(cvss.score);
+            rule_max_scores.push(cvss_score);
             rule_max_levels.push(level);
-            rules.push(build_sarif_rule(&rule_id, level, &cvss, taxon_ref.as_ref()));
+            rules.push(build_sarif_rule(&rule_id, level, cvss, taxon_ref.as_ref()));
             idx
         };
 
@@ -724,7 +672,7 @@ pub fn export_findings_sarif_value_with_staleness(
             .map_or("pending", |t| t.triage_status.as_str());
         let artifact_uri = normalize_sarif_artifact_uri(f.asset_id.as_deref());
         let primary_hash = compute_primary_location_line_hash(item, &rule_id, &artifact_uri);
-        let rank = ((cvss.score * 100.0).round() / 10.0).clamp(0.0, 100.0);
+        let rank = cvss.map(|c| ((c.score * 100.0).round() / 10.0).clamp(0.0, 100.0));
 
         let mut partial_fingerprints = json!({
             "primaryLocationLineHash": primary_hash
@@ -743,7 +691,6 @@ pub fn export_findings_sarif_value_with_staleness(
             "ruleId": rule_id,
             "ruleIndex": rule_index,
             "level": level,
-            "rank": rank,
             "message": { "text": format!("{}: {}", f.title, f.summary) },
             "locations": [{
                 "physicalLocation": {
@@ -764,10 +711,6 @@ pub fn export_findings_sarif_value_with_staleness(
                 "evidence_count": item.evidence.len(),
                 "retest_count": item.retests.len(),
                 "retests": item.retests,
-                "security-severity": format!("{:.1}", cvss.score),
-                "cvss4_score": cvss.score,
-                "cvss4_vector": cvss.vector,
-                "cvss4_nomenclature": cvss.nomenclature,
                 "poc": f.poc_script,
                 "staleness": staleness.status.as_str(),
                 "stalenessAgeDays": staleness.age_days,
@@ -775,6 +718,25 @@ pub fn export_findings_sarif_value_with_staleness(
                 "stalenessThresholdDays": staleness.stale_after_days
             }
         });
+
+        if let Some(cvss) = cvss
+            && let Some(props) = result_obj
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+        {
+            props.insert(
+                "security-severity".to_string(),
+                json!(format!("{:.1}", cvss.score)),
+            );
+            props.insert("cvss4_score".to_string(), json!(cvss.score));
+            props.insert("cvss4_vector".to_string(), json!(cvss.vector));
+            props.insert("cvss4_nomenclature".to_string(), json!(cvss.nomenclature));
+        }
+        if let Some(rank) = rank
+            && let Some(obj) = result_obj.as_object_mut()
+        {
+            obj.insert("rank".to_string(), json!(rank));
+        }
 
         if let Some(obj) = result_obj.as_object_mut() {
             if let Some(tref) = taxon_ref {
@@ -1153,7 +1115,7 @@ fn strip_known_url_scheme(input: &str) -> Option<&str> {
 fn build_sarif_rule(
     rule_id: &str,
     default_level: &str,
-    cvss: &CvssV4Score,
+    cvss: Option<&CvssV4Score>,
     taxon_ref: Option<&Value>,
 ) -> Value {
     let rem = lookup_living_remediation(rule_id);
@@ -1209,11 +1171,18 @@ fn build_sarif_rule(
         },
         "properties": {
             "tags": tags,
-            "precision": "high",
-            "security-severity": format!("{:.1}", cvss.score),
-            "cvss4_vector": cvss.vector
+            "precision": "high"
         }
     });
+    if let Some(cvss) = cvss
+        && let Some(props) = rule.get_mut("properties").and_then(Value::as_object_mut)
+    {
+        props.insert(
+            "security-severity".to_string(),
+            json!(format!("{:.1}", cvss.score)),
+        );
+        props.insert("cvss4_vector".to_string(), json!(cvss.vector));
+    }
 
     if let Some(tref) = taxon_ref
         && let Some(obj) = rule.as_object_mut()
@@ -1358,7 +1327,9 @@ pub fn export_executive_report_html_with_staleness(
             .triage
             .as_ref()
             .map_or("pending", |t| t.triage_status.as_str());
-        let cvss = item.resolved_cvss4();
+        let cvss_badge = item.cvss4.as_ref().map_or_else(String::new, |c| {
+            format!("<span class=\"badge\">CVSS 4.0 {:.1}</span>", c.score)
+        });
         let staleness = item.staleness(now_ms, stale_after_days);
         let staleness_badge = if let Some(days) = staleness.age_days {
             format!(
@@ -1409,7 +1380,7 @@ pub fn export_executive_report_html_with_staleness(
             "<article class=\"card\">
               <div class=\"meta\">
                 <span class=\"badge sev-{sev_lc}\">{sev}</span>
-                <span class=\"badge\">CVSS 4.0 {cvss_score:.1}</span>
+                {cvss_badge}
                 <span class=\"badge\">{vuln}</span>
                 <span class=\"badge\">PoE {poe}</span>
                 <span class=\"badge\">{triage}</span>
@@ -1427,7 +1398,7 @@ pub fn export_executive_report_html_with_staleness(
             </article>",
             sev_lc = html_escape(&f.severity.to_ascii_lowercase()),
             sev = html_escape(&f.severity.to_ascii_uppercase()),
-            cvss_score = cvss.score,
+            cvss_badge = cvss_badge,
             vuln = html_escape(&f.vuln_class),
             poe = html_escape(poe),
             triage = html_escape(triage),
@@ -3887,7 +3858,10 @@ mod tests {
                 note: "Cross-tenant 200 OK".to_string(),
                 created_at_ms: 1001,
             }],
-            cvss4: None,
+            cvss4: parse_and_score_cvss4(
+                "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:L/VA:N/SC:N/SI:N/SA:N",
+            )
+            .ok(),
             retests: Vec::new(),
         }];
         let csv = export_findings_csv(&enriched);

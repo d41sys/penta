@@ -311,7 +311,9 @@ fn target(cx: &Cx, issue: &IssueRow) -> El<App> {
         .child(ui::form::fact(
             t,
             "Severity",
-            format!("{sev}, CVSS {:.1}", issue.cvss_score),
+            issue
+                .cvss_score
+                .map_or_else(|| sev.to_string(), |s| format!("{sev}, CVSS {s:.1}")),
         ))
         .child(ui::form::fact(
             t,

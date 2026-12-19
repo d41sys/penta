@@ -925,6 +925,7 @@ async fn findings_report_lists_scan_findings() -> TestResult {
         &findings,
         &ws.store.list_finding_triages()?,
         &ws.store.list_finding_evidence(None)?,
+        &ws.store.list_finding_cvss4_vectors()?,
     );
     let md = export_findings_markdown(&enriched);
     let sarif: serde_json::Value = serde_json::from_str(&export_findings_sarif(&enriched))?;

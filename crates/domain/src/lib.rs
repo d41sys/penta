@@ -9,6 +9,7 @@ pub mod code_review;
 pub mod crash_triage;
 pub mod cti;
 pub mod cve_patch_check;
+pub mod cvss4;
 pub mod dsl;
 pub mod events;
 pub mod export;
@@ -78,13 +79,18 @@ pub use cti::{
     EpssEntry, KevEntry, MAX_CTI_ENTRIES, MAX_CTI_FIELD_CHARS, MAX_CTI_JSON_BYTES,
     MAX_IOCS_PER_PATTERN, RansomwareCampaignUse, StixBundleSummary, StixIndicator, StixIoc,
     StixIocKind, StixMalware, StixThreatActor, StixVulnerability, correlate_cti_with_assets,
-    parse_epss_feed, parse_kev_catalog, parse_stix_bundle, validate_epss_probability,
+    normalize_cve_id, parse_epss_feed, parse_kev_catalog, parse_stix_bundle,
+    validate_epss_probability,
 };
 pub use cve_patch_check::{
     CvePatchAdvisory, CvePatchAssessment, CvePatchVerdict, DistroEcosystem, MAX_ADVISORY_PATTERNS,
     MAX_LIFTED_CODE_BYTES, MAX_VERSION_LEN, VersionComparison, VersionParseError,
     compare_dpkg_versions, compare_ecosystem_versions, compare_rpm_versions,
     compare_semver_versions, evaluate_cve_patch_status,
+};
+pub use cvss4::{
+    AttackComplexity, AttackRequirements, AttackVector, CvssV4Metrics, CvssV4MetricsError, Impact,
+    PrivilegesRequired, UserInteraction, severity_label,
 };
 pub use dsl::{
     DslError, SearchableAsset, SiteMapEndpoint, SiteMapHost, build_site_map, filter_assets_dsl,
@@ -95,7 +101,7 @@ pub use export::{
 };
 pub use export::{
     CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,
-    LivingRemediation, deduplicate_enriched_findings, default_cvss4_for_finding, enrich_findings,
+    LivingRemediation, deduplicate_enriched_findings, enrich_findings,
     enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
     export_findings_json, export_findings_markdown, export_findings_sarif,
     export_findings_sarif_value, lookup_living_remediation, parse_and_score_cvss4,
@@ -189,29 +195,32 @@ pub use static_re::{
 };
 pub use store::{
     AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, AuditTemplateRecord,
-    AuthMacroRecord, CommandAuditRecord, CoverageEntryRecord, CustomToolRecord,
-    FindingEvidenceRecord, FindingLane, FindingLifecycle, FindingRecord, FindingRetestInput,
-    FindingRetestRecord, FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport,
-    KmsKeyRow, LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
-    MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
-    MAX_LLM_TELEMETRY_LIMIT, NewWsConnection, OastCallbackRecord, PamDynamicLeaseRow,
-    PamElevationRow, PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule,
-    PkiCertificateRow, PocReplayRecord, ProtectionAuditRow, ProviderTelemetrySummary,
-    ProxyPoolRecord, RESOLVED_FINDING_STATUSES, RetestTransitionOutcome, RetestVerdict,
-    RsiLessonRecord, SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord,
-    TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme,
-    TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord,
-    WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
+    AuthMacroRecord, CatalogStatus, CommandAuditRecord, CoverageEntryRecord, CustomToolRecord,
+    EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord, FindingLane, FindingLifecycle,
+    FindingRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord, HoneytokenRow,
+    HypothesisRecord, IntegrityReport, KEV_CATALOG, KmsKeyRow, LlmTelemetryRecord, LlmTurnRecord,
+    LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
+    MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
+    OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
+    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord,
+    ProtectionAuditRow, ProvenFinding, ProviderTelemetrySummary, ProxyPoolRecord,
+    RESOLVED_FINDING_STATUSES, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord,
+    SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord,
+    TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme, TrafficSearchHit,
+    TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow,
+    WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
 };
 pub use triage::{
-    EpssScore, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM, MAX_CWE_IDS_PER_ITEM,
-    MAX_FIELD_CHARS, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES, MAX_REFERENCE_URLS_PER_ITEM,
-    PriorityTier, SlaAssessment, SlaPolicy, SlaStatus, TriageError, TriageFinding, TriagePriority,
-    TriageQueueEntry, TriageSeverity, build_triage_queue, compute_triage_priority,
-    detect_intake_source, escape_html, evaluate_sla_staleness, export_triage_queue_csv,
-    export_triage_queue_html, export_triage_queue_markdown, parse_bugcrowd_json,
-    parse_hackerone_json, parse_intake_json, parse_sarif_json, sanitize_csv_cell,
-    sanitize_markdown_cell, sort_triage_queue, validate_epss_value, validate_safe_reference_url,
+    EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
+    MAX_CWE_IDS_PER_ITEM, MAX_FIELD_CHARS, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES,
+    MAX_REFERENCE_URLS_PER_ITEM, Priority, PriorityInputs, PriorityTier, SSVC_EPSS_POC_THRESHOLD,
+    SlaAssessment, SlaPolicy, SlaStatus, SsvcDecision, TriageError, TriageFinding, TriagePriority,
+    TriageQueueEntry, TriageSeverity, build_triage_queue, compute_priority,
+    compute_triage_priority, detect_intake_source, escape_html, evaluate_sla_staleness,
+    export_triage_queue_csv, export_triage_queue_html, export_triage_queue_markdown,
+    parse_bugcrowd_json, parse_hackerone_json, parse_intake_json, parse_sarif_json,
+    sanitize_csv_cell, sanitize_markdown_cell, sort_triage_queue, validate_epss_value,
+    validate_safe_reference_url,
 };
 pub use wasm_re::{
     MAX_WASM_BYTES, MAX_WASM_DATA_SCAN_BYTES, MAX_WASM_DATA_SEGMENTS, MAX_WASM_EXPORTS,
@@ -309,6 +318,7 @@ mod tests {
                 "0025_blob_and_evidence_reference_indexes",
                 "0026_blob_removal_queue",
                 "0027_review_findings",
+                "0029_finding_priority",
             ]
         );
 
