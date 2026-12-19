@@ -14,8 +14,10 @@ hex.workspace = true
 mlua.workspace = true
 domain = { path = "../domain" }
 policy = { path = "../policy" }
+proxy = { path = "../proxy" }
 protocol = { path = "../protocol" }
 settings = { path = "../settings" }
+regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -967,6 +967,18 @@ pub struct LlmTurnRecord {
     pub completion_tokens: u64,
 }
 
+/// One decision of the approval audit trail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalHistoryRecord {
+    pub id: i64,
+    pub timestamp_ms: i64,
+    pub action_summary: String,
+    pub risk: String,
+    /// `allow`, `ask` or `deny`.
+    pub decision: String,
+    pub decided_by: String,
+}
+
 /// Persisted command/tool approval rule (`string`, `regex`, or AST `argv_prefix`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRuleRecord {
@@ -2185,6 +2197,32 @@ impl WorkspaceStore {
             params![timestamp_ms, action_summary, risk, decision, decided_by],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// The newest approval decisions, latest first.
+    pub fn list_approval_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ApprovalHistoryRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp_ms, action_summary, risk, decision, decided_by
+             FROM approval_history ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![clamp_query_limit(limit)], |row| {
+            Ok(ApprovalHistoryRecord {
+                id: row.get(0)?,
+                timestamp_ms: row.get(1)?,
+                action_summary: row.get(2)?,
+                risk: row.get(3)?,
+                decision: row.get(4)?,
+                decided_by: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn upsert_approval_rule(&self, rule: &ApprovalRuleRecord) -> Result<(), StoreError> {

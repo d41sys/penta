@@ -209,6 +209,31 @@ pub fn resolve_registry_path() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Locate Penta's command-line program, which an agent session starts as `mcp serve`. A release
+/// build trusts only what ships beside the app; a debug build also takes the one built in this
+/// repository's target folder.
+pub fn resolve_penta_cli() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "cli.exe" } else { "cli" };
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(name));
+    }
+    #[cfg(debug_assertions)]
+    {
+        candidates.push(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/debug")
+                .join(name),
+        );
+        if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
+            candidates.push(PathBuf::from(target).join("debug").join(name));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 /// Build a fallback `PluginRegistry` populated from built-in workflows when `registry.json` is absent.
 pub fn build_fallback_registry() -> PluginRegistry {
     let mut by_suite: BTreeMap<String, DomainSuiteMeta> = BTreeMap::new();

@@ -7,12 +7,14 @@
 //! [`evaluate_acp_tool_call`].
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use plugins::mcp::{MAX_RPC_LINE_BYTES, build_sanitized_subprocess_env};
+use plugins::mcp::{
+    MAX_RPC_LINE_BYTES, build_sanitized_subprocess_env, is_read_tool, is_write_tool,
+};
 use policy::sandbox::is_forbidden_env_key;
 use policy::{ActionRisk, PolicyDecision, ScopePolicy, ShellLaunch};
 use protect::SecretScanner;
@@ -211,6 +213,127 @@ fn collect_option_values(options: Option<&Value>, out: &mut Vec<AcpModel>) {
     }
 }
 
+/// Name of the MCP server entry Penta offers every ACP session.
+pub const PENTA_MCP_SERVER_NAME: &str = "penta";
+
+/// A stdio MCP server an ACP session starts, as `session/new` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpMcpServer {
+    pub name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl AcpMcpServer {
+    /// The `mcpServers` entry: `{name, command, args, env: [{name, value}]}`.
+    #[must_use]
+    pub fn to_acp(&self) -> Value {
+        json!({
+            "name": self.name,
+            "command": self.command.display().to_string(),
+            "args": self.args,
+            "env": self
+                .env
+                .iter()
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Penta's own MCP server for `workspace`: the CLI binary run as `mcp serve`, with only the
+/// recording proxy address in its environment (nothing of the agent's own, so no API keys).
+/// `source` is the folder `source_list`, `source_read` and `source_grep` serve.
+///
+/// # Errors
+/// The reason Penta's tools are unavailable when `penta_bin` is not a file, so a caller says so
+/// instead of starting the session with no tools.
+pub fn penta_mcp_server(
+    penta_bin: &Path,
+    workspace: &Path,
+    source: Option<&Path>,
+    proxy_url: Option<&str>,
+) -> Result<AcpMcpServer, String> {
+    if !penta_bin.is_file() {
+        return Err(format!(
+            "Penta's command-line program was not found at {}",
+            penta_bin.display()
+        ));
+    }
+    let mut args = vec![
+        "mcp".to_string(),
+        "serve".to_string(),
+        "--workspace".to_string(),
+        workspace.display().to_string(),
+    ];
+    if let Some(source) = source {
+        args.push("--source".to_string());
+        args.push(source.display().to_string());
+    }
+    let mut env = BTreeMap::new();
+    if let Some(proxy) = proxy_url {
+        args.push("--proxy-url".to_string());
+        args.push(proxy.to_string());
+        env.insert("PENTA_PROXY_URL".to_string(), proxy.to_string());
+    }
+    Ok(AcpMcpServer {
+        name: PENTA_MCP_SERVER_NAME.to_string(),
+        command: penta_bin.to_path_buf(),
+        args,
+        env,
+    })
+}
+
+/// Whether an agent's `initialize` result allows stdio MCP servers. Stdio is the baseline of
+/// ACP, so only an explicit `agentCapabilities.mcpCapabilities.stdio: false` says no.
+#[must_use]
+pub fn supports_stdio_mcp(initialize: &Value) -> bool {
+    initialize
+        .pointer("/agentCapabilities/mcpCapabilities/stdio")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// The tool of Penta's MCP server a tool call runs (`send_http`), read from the title or the
+/// agent's own tool name (`mcp__penta__send_http`, `penta - send_http (MCP)`).
+#[must_use]
+pub fn penta_mcp_tool(tool_call: &Value) -> Option<String> {
+    // An MCP call has kind `other`; a title alone must not turn a shell command into a tool.
+    let titled = matches!(
+        tool_call.get("kind").and_then(Value::as_str),
+        None | Some("other")
+    );
+    let paths: &[&str] = if titled {
+        &["/_meta/claudeCode/toolName", "/_meta/toolName", "/title"]
+    } else {
+        &["/_meta/claudeCode/toolName", "/_meta/toolName"]
+    };
+    paths
+        .iter()
+        .filter_map(|p| tool_call.pointer(p).and_then(Value::as_str))
+        .find_map(penta_tool_from_label)
+}
+
+/// The tool in a label that is exactly Penta's server prefix and a tool name: `mcp__penta__X`,
+/// `penta - X (MCP)` or `penta - X`. A server merely named like Penta (`mypenta`) never matches.
+fn penta_tool_from_label(label: &str) -> Option<String> {
+    let label = label.trim();
+    let tool = label
+        .strip_prefix("mcp__penta__")
+        .or_else(|| {
+            label
+                .strip_prefix("penta - ")
+                .map(|t| t.strip_suffix(" (MCP)").unwrap_or(t))
+        })?
+        .trim();
+    (!tool.is_empty()
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+    .then(|| tool.to_string())
+}
+
 /// The shell command a tool call runs, if it is one: `rawInput.command` (a string or argv), else
 /// the title of an `execute` call (some agents put the command line only there), so an execute
 /// call never escapes the shell policy by leaving `rawInput.command` out. An argv is quoted back
@@ -258,9 +381,14 @@ pub fn evaluate_acp_tool_call(policy: &ScopePolicy, tool_call: &Value) -> Policy
             reason: "fetch without a readable http(s) URL".to_string(),
         };
     }
-    let risk = match kind {
-        Some("read" | "search" | "think" | "fetch") => ActionRisk::Passive,
-        _ => ActionRisk::Active,
+    // Penta's own tools are gated again by the server that holds the scope and the store, so
+    // here only the risk they carry decides: its read tools are passive, every other one,
+    // an unknown name included, is active.
+    let risk = match (penta_mcp_tool(tool_call), kind) {
+        (Some(tool), _) if is_read_tool(&tool) && !is_write_tool(&tool) => ActionRisk::Passive,
+        (Some(_), _) => ActionRisk::Active,
+        (None, Some("read" | "search" | "think" | "fetch")) => ActionRisk::Passive,
+        (None, _) => ActionRisk::Active,
     };
     evaluate_acp_permission(policy, command.as_deref(), url, risk)
 }
@@ -419,12 +547,18 @@ impl AcpClient {
         .await
     }
 
-    /// `session/new` in `cwd`, with the models the agent offers.
-    pub async fn new_session(&self, cwd: &std::path::Path) -> Result<AcpSessionInfo, AcpError> {
+    /// `session/new` in `cwd`, with the models the agent offers. The agent starts every server
+    /// of `mcp_servers` (stdio) and calls its tools itself.
+    pub async fn new_session(
+        &self,
+        cwd: &Path,
+        mcp_servers: &[AcpMcpServer],
+    ) -> Result<AcpSessionInfo, AcpError> {
+        let servers: Vec<Value> = mcp_servers.iter().map(AcpMcpServer::to_acp).collect();
         let result = self
             .request(
                 "session/new",
-                json!({ "cwd": cwd.display().to_string(), "mcpServers": [] }),
+                json!({ "cwd": cwd.display().to_string(), "mcpServers": servers }),
                 Some(ACP_SETUP_TIMEOUT),
             )
             .await?;
@@ -774,7 +908,7 @@ done
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client = AcpClient::spawn(sh_launch(FAKE_AGENT, &[("PENTA_TEST_KEY", "k1")]), tx)?;
         client.initialize().await?;
-        let session = client.new_session(&std::env::temp_dir()).await?;
+        let session = client.new_session(&std::env::temp_dir(), &[]).await?;
         assert_eq!(session.session_id, "s1");
         assert_eq!(session.current_model.as_deref(), Some("m-a"));
         assert_eq!(
@@ -957,6 +1091,146 @@ done
             evaluate_acp_tool_call(&scoped, &no_url),
             PolicyDecision::RequireApproval { .. }
         ));
+    }
+
+    /// An agent that writes the `session/new` request it got to `$PENTA_TEST_OUT`.
+    const ECHO_AGENT: &str = r#"
+id_of() { printf '%s' "$1" | sed -n 's/^{"id":\([0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "$line" > "$PENTA_TEST_OUT"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
+  esac
+done
+"#;
+
+    #[tokio::test]
+    async fn session_new_lists_penta_mcp_server_with_a_minimal_environment() -> TestResult {
+        let dir = std::env::temp_dir().join(format!("penta-acp-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let out = dir.join("session-new.json");
+        let bin = dir.join("cli");
+        std::fs::write(&bin, "")?;
+        let ws = dir.join("ws");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = AcpClient::spawn(
+            sh_launch(
+                ECHO_AGENT,
+                &[
+                    ("PENTA_TEST_OUT", &out.display().to_string()),
+                    ("ANTHROPIC_API_KEY", "sk-secret-agent-key"),
+                ],
+            ),
+            tx,
+        )?;
+        client.initialize().await?;
+        let server = penta_mcp_server(&bin, &ws, Some(&dir), Some("http://127.0.0.1:8080"))?;
+        client.new_session(&dir, &[server]).await?;
+        client.shutdown().await;
+
+        let sent: Value = serde_json::from_str(&std::fs::read_to_string(&out)?)?;
+        let entry = &sent["params"]["mcpServers"][0];
+        assert_eq!(entry["name"], "penta");
+        assert_eq!(entry["command"], bin.display().to_string());
+        let args: Vec<&str> = entry["args"]
+            .as_array()
+            .ok_or("args")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            args[..4],
+            ["mcp", "serve", "--workspace", &ws.display().to_string()]
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--proxy-url", "http://127.0.0.1:8080"])
+        );
+        assert!(args.windows(2).any(|w| w[0] == "--source"));
+        assert_eq!(
+            entry["env"],
+            json!([{ "name": "PENTA_PROXY_URL", "value": "http://127.0.0.1:8080" }])
+        );
+        assert!(!sent.to_string().contains("sk-secret-agent-key"));
+        Ok(())
+    }
+
+    #[test]
+    fn penta_mcp_server_omits_the_proxy_when_off_and_reports_a_missing_binary() -> TestResult {
+        let dir = std::env::temp_dir().join(format!("penta-acp-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let bin = dir.join("cli");
+        std::fs::write(&bin, "")?;
+        let server = penta_mcp_server(&bin, Path::new("/ws"), None, None)?;
+        assert_eq!(server.args, ["mcp", "serve", "--workspace", "/ws"]);
+        assert!(server.env.is_empty());
+        let missing = penta_mcp_server(&dir.join("absent"), Path::new("/ws"), None, None);
+        assert!(missing.is_err_and(|why| why.contains("not found")));
+        Ok(())
+    }
+
+    #[test]
+    fn stdio_mcp_is_offered_unless_the_agent_says_it_cannot_take_it() {
+        assert!(supports_stdio_mcp(&json!({ "protocolVersion": 1 })));
+        assert!(supports_stdio_mcp(
+            &json!({ "agentCapabilities": { "mcpCapabilities": { "http": true } } })
+        ));
+        assert!(!supports_stdio_mcp(
+            &json!({ "agentCapabilities": { "mcpCapabilities": { "stdio": false } } })
+        ));
+    }
+
+    #[test]
+    fn penta_tools_are_named_from_the_title_or_the_agents_tool_name() {
+        let titled = |t: &str| json!({ "kind": "other", "title": t });
+        assert_eq!(
+            penta_mcp_tool(&titled("penta - send_http (MCP)")).as_deref(),
+            Some("send_http")
+        );
+        assert_eq!(
+            penta_mcp_tool(&titled("mcp__penta__source_read")).as_deref(),
+            Some("source_read")
+        );
+        let meta = json!({ "kind": "other", "title": "x", "_meta": { "claudeCode": { "toolName": "mcp__penta__record_finding" } } });
+        assert_eq!(penta_mcp_tool(&meta).as_deref(), Some("record_finding"));
+        assert_eq!(
+            penta_mcp_tool(&titled("some_other_server - send_http")),
+            None
+        );
+        // A shell command that mentions penta is not one of its tools.
+        let shell = json!({ "kind": "execute", "title": "cat penta/list_findings", "rawInput": { "command": "cat penta/list_findings" } });
+        assert_eq!(penta_mcp_tool(&shell), None);
+    }
+
+    #[test]
+    fn penta_read_tools_are_passive_and_every_other_penta_tool_is_active() {
+        let locked = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+            .with_passive_only_lock(true);
+        let call = |t: &str| json!({ "kind": "other", "title": t, "rawInput": {} });
+        for read in ["penta - source_read (MCP)", "penta - list_findings (MCP)"] {
+            assert_eq!(
+                evaluate_acp_tool_call(&locked, &call(read)),
+                PolicyDecision::Allow,
+                "{read}"
+            );
+        }
+        for write in [
+            "penta - send_http (MCP)",
+            "penta - record_finding (MCP)",
+            "penta - re_rename (MCP)",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_acp_tool_call(&locked, &call(write)),
+                    PolicyDecision::Deny { .. }
+                ),
+                "{write}"
+            );
+        }
     }
 
     #[test]
