@@ -6,9 +6,11 @@
 //! code flow, partial fingerprints, suppressions. Every analysis here is bounded in file size,
 //! file count, result count and trace length, and never runs anything from the folder.
 
+pub mod rootcause;
 mod rules;
 mod sarif;
 mod taint;
+pub mod walkthrough;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +22,7 @@ use crate::code_review::{CodeReviewDiff, ConfinedRepo, DiffLineKind, FileChangeK
 
 pub use rules::RULES;
 pub use sarif::{SarifImport, export_sarif, parse_sarif};
+pub use taint::{CallAnalysis, CallNote, CallNoteKind, FnSpan, analyze_calls};
 
 /// Largest file the built-in analysis reads; a larger one is skipped and listed.
 pub const MAX_SCAN_FILE_BYTES: u64 = 1024 * 1024;

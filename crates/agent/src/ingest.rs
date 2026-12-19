@@ -573,7 +573,7 @@ fn ingest_nuclei_jsonl(
             let _ = store.upsert_finding_triage(&FindingTriageRecord {
                 finding_id: fid,
                 fingerprint: fp,
-                poe_level: "L1".to_string(),
+                poe_level: domain::PoeLevel::L1.as_str().to_string(),
                 triage_status: "pending".to_string(),
                 verification_note: "Ingested from nuclei JSONL; awaiting PoC replay verification."
                     .to_string(),
@@ -905,7 +905,7 @@ fn ingest_capa_json(
                 let _ = store.upsert_finding_triage(&FindingTriageRecord {
                     finding_id: fid,
                     fingerprint: fp,
-                    poe_level: "L1".to_string(),
+                    poe_level: domain::PoeLevel::L1.as_str().to_string(),
                     triage_status: "pending".to_string(),
                     verification_note: "Ingested deterministically from Mandiant Capa JSON report."
                         .to_string(),
@@ -1059,7 +1059,7 @@ fn ingest_floss_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note:
                                 "Flagged deterministically as untrusted prompt-injection payload in binary string."
@@ -1134,7 +1134,7 @@ fn ingest_floss_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note: "Extracted deterministically from FLOSS JSON."
                                 .to_string(),
@@ -1203,7 +1203,7 @@ fn ingest_floss_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note: "Extracted deterministically from FLOSS JSON."
                                 .to_string(),
@@ -1249,7 +1249,7 @@ fn ingest_floss_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note: "Extracted deterministically from FLOSS JSON."
                                 .to_string(),
@@ -1461,7 +1461,7 @@ fn ingest_trivy_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note: "Ingested deterministically from Trivy JSON."
                                 .to_string(),
@@ -1539,7 +1539,7 @@ fn ingest_trivy_json(
                         let _ = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
-                            poe_level: "L1".to_string(),
+                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
                             triage_status: "pending".to_string(),
                             verification_note: "Ingested deterministically from Trivy JSON."
                                 .to_string(),
@@ -1767,7 +1767,7 @@ fn ingest_sarif_json(
                     let _ = store.upsert_finding_triage(&FindingTriageRecord {
                         finding_id: fid,
                         fingerprint: fp,
-                        poe_level: "L1".to_string(),
+                        poe_level: domain::PoeLevel::L1.as_str().to_string(),
                         triage_status: "pending".to_string(),
                         verification_note: format!(
                             "Ingested deterministically from SARIF 2.1.0 ({tool_name})."

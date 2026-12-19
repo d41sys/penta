@@ -4,7 +4,7 @@
 //! mapping of CWEs.
 
 mod index;
-mod intel;
+pub(crate) mod intel;
 mod tool;
 
 pub use index::{

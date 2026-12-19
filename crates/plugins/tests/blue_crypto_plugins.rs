@@ -247,10 +247,14 @@ fn track4_and_track5_plugins_pass_conformance_digests_sandbox_and_passive_lock()
             .container
             .as_ref()
             .ok_or_else(|| format!("plugin '{plugin_id}' missing runtime.container"))?;
+        // Suricata ships as the upstream project's published image, pinned by digest.
+        let prefix = if plugin_id == "suricata" {
+            "docker.io/jasonish/suricata@sha256:".to_string()
+        } else {
+            format!("ghcr.io/penta-plugins/{plugin_id}@sha256:")
+        };
         assert!(
-            container
-                .image
-                .starts_with(&format!("ghcr.io/penta-plugins/{plugin_id}@sha256:")),
+            container.image.starts_with(&prefix),
             "unexpected OCI image prefix for '{plugin_id}': {}",
             container.image
         );

@@ -483,6 +483,16 @@ impl IntelClient {
         Ok(body)
     }
 
+    /// Body of an allowlisted advisory URL (OSV, GitHub advisories, NVD), cached for six hours.
+    pub(crate) async fn advisory_text(&self, url: &str) -> Result<Arc<str>, IntelError> {
+        self.get_text(url, JSON_HEADERS, CVE_TTL).await
+    }
+
+    /// The NVD record URL of a validated CVE id.
+    pub(crate) fn nvd_url(id: &str) -> String {
+        format!("{NVD_URL}?cveId={id}")
+    }
+
     async fn kev_catalog(&self) -> Result<Arc<KevCatalog>, IntelError> {
         if let Some((at, cat)) = &*self.kev.lock().unwrap_or_else(PoisonError::into_inner)
             && at.elapsed() < CVE_TTL
@@ -620,7 +630,7 @@ pub async fn exploit_search(
 
 /// Recorded-response transport shared by the unit tests of this module and the tool glue.
 #[cfg(test)]
-pub(super) mod testing {
+pub(crate) mod testing {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;

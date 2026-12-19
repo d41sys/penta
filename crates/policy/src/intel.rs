@@ -25,6 +25,8 @@ pub enum IntelFeedKind {
     Kev,
     Epss,
     ExploitIndex,
+    /// Package advisories with affected version ranges and fix commits (OSV).
+    Advisory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,18 @@ pub const INTEL_FEEDS: &[IntelFeed] = &[
         host: "www.exploit-db.com",
         path_prefix: "/search",
         max_response_bytes: 1024 * 1024,
+    },
+    IntelFeed {
+        kind: IntelFeedKind::Advisory,
+        host: "api.osv.dev",
+        path_prefix: "/v1/vulns",
+        max_response_bytes: 2 * 1024 * 1024,
+    },
+    IntelFeed {
+        kind: IntelFeedKind::Advisory,
+        host: "api.github.com",
+        path_prefix: "/advisories",
+        max_response_bytes: 2 * 1024 * 1024,
     },
 ];
 
@@ -228,6 +242,8 @@ mod tests {
             "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
             "https://api.first.org/data/v1/epss?cve=CVE-2021-44228",
             "https://www.exploit-db.com/search?q=log4j&length=5",
+            "https://api.osv.dev/v1/vulns/CVE-2021-44228",
+            "https://api.github.com/advisories?cve_id=CVE-2021-44228",
             "https://API.FIRST.ORG./data/v1/epss",
         ] {
             IntelEgress::authorize(raw)?;
@@ -246,6 +262,8 @@ mod tests {
             "https://api.first.org.evil.example/data/v1/epss",
             "https://evil.example/data/v1/epss",
             "https://www.cisa.gov/",
+            "https://api.github.com/repos/o/r/contents",
+            "https://api.osv.dev/v1/query",
             "https://169.254.169.254/latest/meta-data",
             "https://127.0.0.1/search",
             "ftp://www.exploit-db.com/search",

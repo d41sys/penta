@@ -37,6 +37,7 @@ pub mod oast_smtp;
 pub mod param_miner;
 pub mod passive;
 pub mod payloads;
+pub mod poc_identity;
 pub mod privacy_audit;
 pub mod race;
 mod raw_http;
@@ -762,7 +763,7 @@ async fn handle_proxy_request(
     if req.method() == Method::CONNECT {
         return Ok(handle_connect(req, state, conn).await);
     }
-    Ok(forward_http_request(req, state, None, false, conn).await)
+    Ok(forward_http_request(req, state, None, false, false, conn).await)
 }
 
 /// A TLS client that connected straight to the listener: the target host is the ClientHello's
@@ -814,7 +815,7 @@ async fn serve_invisible_tls<S>(
                 prefix: Bytes::from(hello),
                 inner: stream,
             };
-            serve_mitm(client, server_cfg, state, host, port, conn).await;
+            serve_mitm(client, server_cfg, state, host, port, false, conn).await;
         }
         Err(refusal) => {
             record_refusal(&state, &conn, &host, port, &refusal);
@@ -987,6 +988,7 @@ async fn forward_http_request(
     state: Arc<ProxyState>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
+    poc_connect: bool,
     conn: job_egress::Conn,
 ) -> Response<Full<Bytes>> {
     let method = req.method().as_str().to_string();
@@ -1011,6 +1013,7 @@ async fn forward_http_request(
         Arc::clone(&state),
         mitm_host,
         upstream_tls,
+        poc_connect,
         &mut guard.in_flight,
         &conn,
     )
@@ -1100,6 +1103,7 @@ async fn forward_http_exchange(
     state: Arc<ProxyState>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
+    poc_connect: bool,
     in_flight: &mut InFlightSlot,
     conn: &job_egress::Conn,
 ) -> Response<Full<Bytes>> {
@@ -1207,6 +1211,11 @@ async fn forward_http_exchange(
         .get_all(CRAWLER_TOOL_HEADER)
         .any(|v| v == CRAWLER_TOKEN.as_str());
     req_headers.remove(CRAWLER_TOOL_HEADER);
+    // A client's proxy credential is the proxy's business: it identifies a PoC run and goes no
+    // further, and it is not recorded.
+    let from_poc =
+        poc_connect || poc_identity::identifies_run(req_headers.get_all("proxy-authorization"));
+    req_headers.remove("proxy-authorization");
     let (parts, body) = req.into_parts();
     let mut req_bytes =
         match read_incoming_body_bounded(&parts.headers, body, MAX_PROXY_BODY_BYTES).await {
@@ -1279,6 +1288,8 @@ async fn forward_http_exchange(
         || initial_policy.url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"));
     let traffic_tool = if from_crawler {
         TrafficTool::Crawler
+    } else if from_poc {
+        TrafficTool::Poc
     } else {
         TrafficTool::Proxy
     };
@@ -2215,6 +2226,13 @@ async fn handle_connect(
     };
     let host = authority.host().to_string();
     let port = authority.port_u16().unwrap_or(443);
+    // The credential rides on the CONNECT; the requests inside the tunnel carry none.
+    let poc = poc_identity::identifies_run(
+        req.headers()
+            .get_all(hyper::header::PROXY_AUTHORIZATION)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    );
     let plan = match plan_tls_target(&state, &host, port, &conn).await {
         Ok(plan) => plan,
         Err(refusal) => {
@@ -2242,7 +2260,7 @@ async fn handle_connect(
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             }
             TlsPlan::Mitm(server_cfg) => {
-                serve_mitm(client, server_cfg, state, host, port, conn).await;
+                serve_mitm(client, server_cfg, state, host, port, poc, conn).await;
             }
         }
     });
@@ -2361,6 +2379,7 @@ async fn serve_mitm<S>(
     state: Arc<ProxyState>,
     host: String,
     port: u16,
+    poc: bool,
     conn: job_egress::Conn,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -2374,7 +2393,9 @@ async fn serve_mitm<S>(
         let target = target.clone();
         let conn = conn.clone();
         async move {
-            Ok::<_, hyper::Error>(forward_http_request(req, state, Some(target), true, conn).await)
+            Ok::<_, hyper::Error>(
+                forward_http_request(req, state, Some(target), true, poc, conn).await,
+            )
         }
     });
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
@@ -2937,6 +2958,7 @@ mod traffic_provenance;
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::fs;
 
     #[test]

@@ -753,6 +753,8 @@ pub enum ToolSource {
     Discovery,
     Sequencer,
     Authz,
+    /// A proof of concept replayed against a lab target.
+    Poc,
     Plugin(String),
 }
 
@@ -770,6 +772,7 @@ impl ToolSource {
             Self::Discovery => TrafficTool::Discovery,
             Self::Sequencer => TrafficTool::Sequencer,
             Self::Authz => TrafficTool::Authz,
+            Self::Poc => TrafficTool::Poc,
             Self::Race | Self::Plugin(_) => TrafficTool::Unknown,
         }
     }
@@ -788,6 +791,7 @@ impl ToolSource {
             Self::Discovery => "discovery",
             Self::Sequencer => "sequencer",
             Self::Authz => "authz",
+            Self::Poc => "poc",
             Self::Plugin(name) => name.as_str(),
         }
     }

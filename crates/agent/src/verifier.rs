@@ -80,11 +80,11 @@ impl ProofLevel {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::L1Claim => "L1",
-            Self::L2Evidence => "L2",
-            Self::L3Replayed => "L3",
-            Self::L4FixVerified => "L4",
-            Self::L5Formal => "L5",
+            Self::L1Claim => domain::PoeLevel::L1.as_str(),
+            Self::L2Evidence => domain::PoeLevel::L2.as_str(),
+            Self::L3Replayed => domain::PoeLevel::L3.as_str(),
+            Self::L4FixVerified => domain::PoeLevel::L4.as_str(),
+            Self::L5Formal => domain::PoeLevel::L5.as_str(),
         }
     }
 }
@@ -224,6 +224,11 @@ impl Oracle {
                     .map(CompiledOracle::All)
             }
         }
+    }
+
+    /// Whether the oracle holds on `obs`.
+    pub fn evaluate(&self, obs: &Observation) -> Result<bool, VerifyError> {
+        Ok(self.compile(0)?.holds(obs))
     }
 
     /// Reject an oracle that cannot be evaluated, without sending anything.

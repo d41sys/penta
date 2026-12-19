@@ -4,16 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Bundled loopback-only beginner practice labs for Penta (4 starter labs, zero Docker required)."
+description = "Bundled loopback-only practice labs for Penta (zero Docker required) and the sandboxed stand-up of a vulnerable container target."
 
 [dependencies]
 axum.workspace = true
 base64.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+plugins = { path = "../plugins" }
+policy = { path = "../policy" }
 rusqlite = { workspace = true, features = ["limits", "hooks"] }
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+hex.workspace = true
 sha1 = "0.10"
 thiserror.workspace = true
 tokio.workspace = true
