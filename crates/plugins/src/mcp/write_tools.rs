@@ -40,7 +40,7 @@ use crate::manifest::PluginManifest;
 use crate::runner::{
     DockerClient, ParamValue, RunDirs, RunLimits, build_tier2_run_argv, container_name_for,
     plan_host_action, render_and_gate_action_args, resolve_plugin_env, run_host_plan,
-    run_tier0_http_probe, run_tier2_job,
+    run_tier2_job,
 };
 
 /// A boxed future of one tool call; `Err` is a refusal or failure the caller can read.
@@ -117,6 +117,8 @@ pub struct McpWriteContext<'a> {
     /// The recording proxy, handed to plugins that must send their traffic through it.
     pub proxy_url: Option<String>,
     pub verifier: Option<&'a dyn PocVerifier>,
+    /// The docker client for tier 2 plugins; `None` prepares the user's `docker` on demand.
+    pub docker: Option<DockerClient>,
 }
 
 impl std::fmt::Debug for McpWriteContext<'_> {
@@ -941,21 +943,6 @@ async fn run_plugin_action(
     let (_keep_open, cancel) = watch::channel(false);
     let refuse = |e: crate::runner::RunnerError| e.to_string();
     let result = match manifest.runtime.tier {
-        0 => {
-            let url = text_values
-                .get("url")
-                .ok_or("a tier 0 probe needs a 'url' argument")?;
-            let probe = run_tier0_http_probe(policy, url, ctx.proxy_url.as_deref())
-                .await
-                .map_err(refuse)?;
-            json!({
-                "url": probe.url,
-                "status_code": probe.status_code,
-                "title": probe.title,
-                "server_header": probe.server_header,
-                "detected_tech": probe.detected_tech,
-            })
-        }
         3 => {
             let run_name = format!("mcp-{}", now_ms());
             let dirs = RunDirs::prepare(&ctx.workspace, &manifest, &run_name).map_err(refuse)?;
@@ -980,7 +967,10 @@ async fn run_plugin_action(
             let argv =
                 build_tier2_run_argv(&manifest, &rendered, &ctx.workspace, &dirs.run_dir, &name)
                     .map_err(refuse)?;
-            let client = DockerClient::prepare().await.map_err(refuse)?;
+            let client = match &ctx.docker {
+                Some(client) => client.clone(),
+                None => DockerClient::prepare().await.map_err(refuse)?,
+            };
             let outcome = run_tier2_job(
                 &argv,
                 &name,
@@ -997,7 +987,7 @@ async fn run_plugin_action(
         }
         tier => {
             return Err(format!(
-                "tier {tier} plugins run from the desktop app only; this server runs tier 0, 2 and 3 plugins"
+                "tier {tier} plugins run from the desktop app only; this server runs tier 2 and 3 plugins"
             ));
         }
     };

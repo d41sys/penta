@@ -3730,6 +3730,7 @@ async fn serve_mcp_stdio(
         workspace: layout.root.clone(),
         proxy_url: proxy_url.or_else(|| std::env::var("PENTA_PROXY_URL").ok()),
         verifier: None,
+        docker: None,
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -4130,6 +4131,7 @@ mod tests {
             workspace: PathBuf::new(),
             proxy_url: None,
             verifier: None,
+            docker: None,
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)
             .await

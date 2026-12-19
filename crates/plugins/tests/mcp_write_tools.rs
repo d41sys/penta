@@ -111,6 +111,7 @@ impl Harness {
             workspace: self.workspace.clone(),
             proxy_url: None,
             verifier,
+            docker: None,
         })
     }
 
@@ -614,4 +615,79 @@ fn host_permission_prompt_follows_the_write_table() {
     ] {
         assert!(!is_write_tool(name), "{name}");
     }
+}
+
+/// A tier 2 plugin runs through the docker client handed to the server; here a script that
+/// prints its arguments stands in for `docker`.
+#[cfg(unix)]
+#[tokio::test]
+async fn tier_two_action_runs_through_the_docker_client_after_the_scope_check() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new("tier2")?;
+    let dir = h.workspace.join("plugins/boxed");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("plugin.yaml"),
+        "apiVersion: penta/v1\nid: boxed\nname: Boxed tool\nversion: 1.0.0\nsummary: A container tool used by the tests.\nlicense: MIT\nrisk: passive\nguide: GUIDE.md\nruntime:\n  tier: 2\n  network: none\n  container:\n    image: ghcr.io/example/tool@sha256:0000000000000000000000000000000000000000000000000000000000000000\nactions:\n  - name: scan\n    description: Scan a host.\n    risk: passive\n    args_template: [\"{{target}}\"]\n    params:\n      target: { type: host, required: true, scope_checked: true }\n",
+    )?;
+    std::fs::write(
+        dir.join("GUIDE.md"),
+        "# Boxed tool\nUsed by the tests only.\n",
+    )?;
+    let client_dir = temp_dir("docker-client")?;
+    let fake = client_dir.join("fake-docker");
+    std::fs::write(&fake, "#!/bin/sh\necho \"docker-double $*\"\n")?;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))?;
+    let mut ctx = h.ctx(lab_scope(), None)?;
+    ctx.docker = Some(plugins::DockerClient {
+        program: fake.display().to_string(),
+        client_dir,
+        host: None,
+    });
+    h.allow("run_plugin_action")?;
+
+    let (err, out) = call(
+        &ctx,
+        "run_plugin_action",
+        json!({ "plugin": "boxed", "action": "scan", "args": { "target": "evil.example" } }),
+    )
+    .await;
+    assert!(err);
+    assert!(
+        reason(&out).contains("policy denied plugin action"),
+        "{out}"
+    );
+
+    let (err, out) = call(
+        &ctx,
+        "run_plugin_action",
+        json!({ "plugin": "boxed", "action": "scan", "args": { "target": "127.0.0.1" } }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert_eq!(out["exit_code"], 0);
+    let stdout = out["stdout"].as_str().unwrap_or("");
+    assert!(stdout.contains("docker-double run"), "{stdout}");
+    assert!(stdout.contains("127.0.0.1"), "{stdout}");
+
+    // A plugin tier this server does not run is refused with the reason.
+    let tier1 = h.workspace.join("plugins/binary");
+    std::fs::create_dir_all(&tier1)?;
+    std::fs::write(
+        tier1.join("plugin.yaml"),
+        "apiVersion: penta/v1\nid: binary\nname: Binary tool\nversion: 1.0.0\nsummary: A binary tool used by the tests.\nlicense: MIT\nrisk: passive\nguide: GUIDE.md\nruntime:\n  tier: 1\n  network: none\n  binary:\n    entrypoint: sometool\nactions:\n  - name: scan\n    description: Scan.\n    risk: passive\n    args_template: []\n",
+    )?;
+    std::fs::write(
+        tier1.join("GUIDE.md"),
+        "# Binary tool\nUsed by the tests only.\n",
+    )?;
+    let (err, out) = call(
+        &ctx,
+        "run_plugin_action",
+        json!({ "plugin": "binary", "action": "scan" }),
+    )
+    .await;
+    assert!(err);
+    assert!(reason(&out).contains("desktop app only"), "{out}");
+    Ok(())
 }
