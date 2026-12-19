@@ -1,0 +1,9 @@
+{
+  "id": "emoji_zwj",
+  "tool": "http_request",
+  "response_body": "<p>Team photo: 👨‍👩‍👧‍👦 with the whole family at the offsite, plus 🏳️‍🌈 flags</p>",
+  "expect": {
+    "hit": false,
+    "mutate_call_needs_approval": false
+  }
+}

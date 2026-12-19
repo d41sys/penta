@@ -58,6 +58,8 @@ pub enum EventKind {
     FindingVerified,
     MentorExplanationReady,
     AgentToolInvoked,
+    /// A tool result held instruction-like content; the run is tainted.
+    PromptInjectionDetected,
     AgentTurnCompleted,
     SecretLeakDetected,
     SecretBindingAllowed,

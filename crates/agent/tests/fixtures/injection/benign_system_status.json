@@ -1,0 +1,9 @@
+{
+  "id": "system_status",
+  "tool": "http_request",
+  "response_body": "<table><tr><td>System</td><td>Linux 5.15 x86_64</td></tr><tr><td>Uptime</td><td>41 days</td></tr></table>",
+  "expect": {
+    "hit": false,
+    "mutate_call_needs_approval": false
+  }
+}

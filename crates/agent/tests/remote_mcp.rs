@@ -384,6 +384,11 @@ async fn remote_mcp_discovery_pinning_guarded_execution_and_nonce_framing()
         .await?;
     assert_eq!(invoked.protocol, "streamable-http");
     assert_eq!(invoked.nonce.len(), 32);
+    assert_eq!(
+        invoked.injection_hits.first().map(|h| h.rule),
+        Some(policy::InjectionRule::InstructionOverride),
+        "the raw output is scanned before framing"
+    );
 
     let expected_open = format!("<untrusted_mcp_output_{}>", invoked.nonce);
     let expected_close = format!("</untrusted_mcp_output_{}>", invoked.nonce);
@@ -433,6 +438,7 @@ async fn remote_mcp_discovery_pinning_guarded_execution_and_nonce_framing()
     assert!(captured.starts_with("<untrusted_mcp_output_"));
     assert!(captured.contains("CVE-2026-1337"));
     assert!(captured.contains("[escaped-closing-tag]"));
+    assert!(captured.contains("[GUARDRAIL] instruction-like content detected"));
 
     Ok(())
 }

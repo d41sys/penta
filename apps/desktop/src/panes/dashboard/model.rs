@@ -127,7 +127,8 @@ pub const fn event_level(kind: EventKind) -> LogLevel {
         EventKind::ApprovalRequested
         | EventKind::WorkflowPausedForApproval
         | EventKind::BaselineDeltaDetected
-        | EventKind::TrafficInterceptPaused => LogLevel::Warning,
+        | EventKind::TrafficInterceptPaused
+        | EventKind::PromptInjectionDetected => LogLevel::Warning,
         _ => LogLevel::Info,
     }
 }
@@ -701,6 +702,7 @@ pub const fn event_kind_label(kind: EventKind) -> &'static str {
         EventKind::FindingVerified => "finding_verified",
         EventKind::MentorExplanationReady => "mentor_explanation_ready",
         EventKind::AgentToolInvoked => "agent_tool_invoked",
+        EventKind::PromptInjectionDetected => "prompt_injection_detected",
         EventKind::AgentTurnCompleted => "agent_turn_completed",
         EventKind::SecretLeakDetected => "secret_leak_detected",
         EventKind::SecretBindingAllowed => "secret_binding_allowed",

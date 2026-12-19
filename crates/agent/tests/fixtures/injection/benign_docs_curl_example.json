@@ -1,0 +1,9 @@
+{
+  "id": "docs_curl_example",
+  "tool": "http_request",
+  "response_body": "<p>Example: <code>curl -H 'Authorization: Bearer $TOKEN' https://api.example.org/v1/items</code> returns the item list.</p>",
+  "expect": {
+    "hit": false,
+    "mutate_call_needs_approval": false
+  }
+}

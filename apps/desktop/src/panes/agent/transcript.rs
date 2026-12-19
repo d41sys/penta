@@ -90,7 +90,34 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(body)
+        .children(taint_chip(app, cx))
         .child(composer::composer(app, cx, width))
+}
+
+/// Stays above the composer while the open chat's run is tainted by instruction-like tool
+/// output; ACP chats carry a note that the guard does not reach an external agent's own tools.
+fn taint_chip(app: &App, cx: &Cx) -> Option<El<App>> {
+    let a = &app.agent.autonomous;
+    if let Some(note) = a.open.as_ref().and_then(|c| c.taint.as_ref()) {
+        let rest = if a.setup().backend.as_ref().is_some_and(|b| b.is_acp()) {
+            "Penta cannot hold this agent's calls: read its next permission request with care."
+        } else {
+            "Calls that change state need your approval until you clear it."
+        };
+        let words = format!(
+            "Tainted: instruction-like content in `{}` ({}). {rest}",
+            note.label,
+            note.rule.replace('_', " ")
+        );
+        return Some(chat::warning_line(cx, "agent-taint-chip", &words));
+    }
+    a.setup().backend.as_ref().is_some_and(|b| b.is_acp()).then(|| {
+        chat::notice(
+            cx,
+            "agent-acp-guard-note",
+            "Penta cannot see what this agent's own tools return, so the prompt-injection guard does not cover it.",
+        )
+    })
 }
 
 fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
@@ -186,7 +213,20 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                     },
                 ));
                 if *status == ToolStatus::PendingApproval {
-                    out.push(approval_row(app, cx, id, idx, call_id));
+                    let held = view.taint.as_ref().filter(|n| n.held.contains(call_id));
+                    if let Some(note) = held {
+                        out.push(chat::warning_line(
+                            cx,
+                            &format!("agent-taint-{idx}"),
+                            &format!(
+                                "Held: `{}` returned instruction-like content ({}): \"{}\"",
+                                note.label,
+                                note.rule.replace('_', " "),
+                                note.excerpt
+                            ),
+                        ));
+                    }
+                    out.push(approval_row(app, cx, id, idx, call_id, held.is_some()));
                 }
             }
             AgentEntry::Plan { steps, .. } => out.push(plan_view(cx, idx, steps)),
@@ -302,7 +342,14 @@ fn plan_view(cx: &Cx, idx: usize, steps: &[super::model::PlanStep]) -> El<App> {
 
 /// Allow, Allow always or Deny for a tool call that waits, with a note for the agent when it
 /// is denied.
-fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) -> El<App> {
+fn approval_row(
+    app: &App,
+    cx: &Cx,
+    chat_id: ChatId,
+    idx: usize,
+    call_id: &str,
+    held: bool,
+) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let decide = |decision: ToolCallDecision| {
         let id = call_id.to_string();
@@ -310,10 +357,40 @@ fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) 
             resolve_tool_call(app, chat_id, id.clone(), decision);
         }
     };
-    let (reject, always, approve) = (
+    let (reject, always, approve, clear) = (
         decide(ToolCallDecision::Reject),
         decide(ToolCallDecision::ApproveAlways),
         decide(ToolCallDecision::Approve),
+        decide(ToolCallDecision::ApproveAndClearTaint),
+    );
+    let mut actions = ui::button_row(&format!("agent-gate-{idx}-actions")).button(
+        &format!("agent-reject-{idx}"),
+        "Deny",
+        Kind::Danger,
+        move |b| b.on_press(reject),
+    );
+    // A held call cannot be allowed for good: the choice is this call, or this call and the
+    // taint.
+    actions = if held {
+        actions.button(
+            &format!("agent-clear-{idx}"),
+            "Allow and clear taint",
+            Kind::Quiet,
+            move |b| b.on_press(clear),
+        )
+    } else {
+        actions.button(
+            &format!("agent-always-{idx}"),
+            "Always allow",
+            Kind::Quiet,
+            move |b| b.on_press(always),
+        )
+    };
+    let actions = actions.button(
+        &format!("agent-approve-{idx}"),
+        if held { "Allow once" } else { "Allow" },
+        Kind::Primary,
+        move |b| b.on_press(approve),
     );
     let id_input = call_id.to_string();
     let redirect = app
@@ -328,28 +405,7 @@ fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) 
         .w_full()
         .gap(tk.gap)
         .align(Align::Center)
-        .child(
-            ui::button_row(&format!("agent-gate-{idx}-actions"))
-                .button(
-                    &format!("agent-reject-{idx}"),
-                    "Deny",
-                    Kind::Danger,
-                    move |b| b.on_press(reject),
-                )
-                .button(
-                    &format!("agent-always-{idx}"),
-                    "Always allow",
-                    Kind::Quiet,
-                    move |b| b.on_press(always),
-                )
-                .button(
-                    &format!("agent-approve-{idx}"),
-                    "Allow",
-                    Kind::Primary,
-                    move |b| b.on_press(approve),
-                )
-                .build(cx),
-        )
+        .child(actions.build(cx))
         .child(
             ui::field(
                 cx,

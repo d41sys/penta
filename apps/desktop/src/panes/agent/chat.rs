@@ -238,6 +238,30 @@ pub fn notice(cx: &Cx, key: &str, words: &str) -> El<App> {
         .child(text::body(t, words.to_string()).color(t.colors.text_muted))
 }
 
+/// A warning that stays in view: a shield and the words, in the warning colour.
+pub fn warning_line(cx: &Cx, key: &str, words: &str) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    row()
+        .key(key)
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Start)
+        .child(
+            icon(Builtin::Shield)
+                .size(tk.icon)
+                .color(t.colors.warning)
+                .el()
+                .shrink(0.0),
+        )
+        .child(
+            text::body(t, words.to_string())
+                .color(t.colors.warning)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
 /// What went wrong with a turn, and Retry when it can be run again.
 pub fn error_turn(cx: &Cx, key: &str, words: &str, retry: Option<El<App>>) -> El<App> {
     let tk = Tokens::of(cx.theme());
