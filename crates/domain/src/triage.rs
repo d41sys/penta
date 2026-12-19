@@ -1338,10 +1338,11 @@ pub struct PriorityInputs {
     pub technical_impact_total: bool,
 }
 
-/// Deterministic priority: tier from the weighted score, decision from the SSVC table.
+/// Deterministic priority: tier from the weighted score, decision from the SSVC-style table.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Priority {
-    pub tier: PriorityTier,
+    /// `None` when the finding has no CVSS score: it is unscored, not low priority.
+    pub tier: Option<PriorityTier>,
     pub ssvc: SsvcDecision,
     pub exploitation: Exploitation,
     pub score: u8,
@@ -1358,7 +1359,9 @@ fn severity_for_cvss(score: Option<f64>) -> TriageSeverity {
     }
 }
 
-/// Fixed SSVC table over exploitation, automatable and technical impact. Exposure then lowers
+/// A fixed decision table in the spirit of CISA's SSVC over exploitation, automatable and
+/// technical impact. It is this project's own table, not CISA's published tree: some cells
+/// differ, and "technical impact total" means all three of C/I/A at High. Exposure then lowers
 /// the decision one step for a target that is only reachable locally.
 const fn ssvc_decision(
     exploitation: Exploitation,
@@ -1386,7 +1389,8 @@ const fn ssvc_decision(
 
 /// Combine CVSS, KEV listing, EPSS and exposure into a tier and an SSVC decision. Pure: the same
 /// inputs give the same answer. KEV listing means active exploitation; EPSS at or above
-/// [`SSVC_EPSS_POC_THRESHOLD`] means a proof of concept is likely public.
+/// [`SSVC_EPSS_POC_THRESHOLD`] stands in for "a proof of concept is public", which is a local
+/// heuristic and not a fact about the vulnerability. Without a CVSS score the tier is `None`.
 #[must_use]
 pub fn compute_priority(inputs: &PriorityInputs) -> Priority {
     let exploitation = if inputs.in_kev {
@@ -1428,7 +1432,7 @@ pub fn compute_priority(inputs: &PriorityInputs) -> Priority {
         SsvcDecision::TrackStar | SsvcDecision::Track => PriorityTier::P3Low,
     };
     Priority {
-        tier: by_score.max(floor),
+        tier: inputs.cvss.map(|_| by_score.max(floor)),
         ssvc,
         exploitation,
         score,

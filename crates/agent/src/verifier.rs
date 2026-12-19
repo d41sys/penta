@@ -233,6 +233,24 @@ impl Oracle {
 }
 
 impl CompiledOracle {
+    fn any(&self, pred: &dyn Fn(&Self) -> bool) -> bool {
+        pred(self)
+            || match self {
+                Self::All(all) => all.iter().any(|o| o.any(pred)),
+                _ => false,
+            }
+    }
+
+    /// The oracle pins a status itself, so a non-2xx attack answer is deliberate.
+    fn names_status(&self) -> bool {
+        self.any(&|o| matches!(o, Self::Status(_)))
+    }
+
+    /// The oracle depends on how long the response took, which one sample cannot show.
+    fn is_timing(&self) -> bool {
+        self.any(&|o| matches!(o, Self::Time(_)))
+    }
+
     fn holds(&self, obs: &Observation) -> bool {
         match self {
             Self::Status(s) => obs.status == *s,
@@ -255,6 +273,11 @@ pub struct PocProof {
     /// The attack with the payload removed or replaced by a benign value.
     pub control: PocRequest,
     pub oracle: Oracle,
+    /// The status the control is expected to return when it is not a 2xx or 3xx, for example
+    /// 401 for an IDOR control sent without credentials. Without it a control must answer 2xx
+    /// or 3xx, or the attack's status class.
+    #[serde(default)]
+    pub expected_control_status: Option<u16>,
 }
 
 /// One response as the harness saw it.
@@ -290,8 +313,17 @@ pub enum DismissalReason {
     OracleHeldOnControl,
     /// The attack held once and did not hold on a fresh replay.
     ReplayDiverged,
-    /// The control answered with a server error, so it says nothing about the payload.
+    /// The control did not answer like a working request (a 2xx or 3xx, or the attack's status
+    /// class), so it says nothing about the payload.
     ControlInvalid(u16),
+    /// The attack was answered with an error status and the oracle does not name one, so a
+    /// match is more likely an echo in an error page than a vulnerability.
+    AttackNotSuccessful(u16),
+    /// The replay came from a cache (`Age` above 0 or a cache hit header), not the server.
+    ReplayCached,
+    /// A fix check: the attack now meets an auth wall, a missing page or a rate limit, which
+    /// blocks the request without fixing anything.
+    AttackBlocked(u16),
     EvidenceMissing(String),
     NoCounterevidence,
     /// A fix check: the attack still satisfies the oracle after the patch.
@@ -318,6 +350,16 @@ impl DismissalReason {
                     "The control request returned HTTP {status}, so it is not a valid baseline."
                 )
             }
+            Self::AttackNotSuccessful(status) => format!(
+                "The attack returned HTTP {status} and the oracle does not name a status; an error page is not proof."
+            ),
+            Self::ReplayCached => {
+                "The replay was served from a cache, so it is not a fresh request to the server."
+                    .into()
+            }
+            Self::AttackBlocked(status) => format!(
+                "The attack returned HTTP {status} after the fix, which is a block and not a fix."
+            ),
             Self::EvidenceMissing(why) => format!("Cited evidence failed the check: {why}"),
             Self::NoCounterevidence => {
                 "No counterevidence was considered; a finding cannot pass L2 without it.".into()
@@ -350,6 +392,16 @@ pub async fn send_once(
     policy: &ScopePolicy,
     req: &PocRequest,
     proxy_url: Option<&str>,
+) -> Result<Observation, VerifyError> {
+    send_limited(policy, req, proxy_url, MAX_POC_RESPONSE_BYTES).await
+}
+
+/// [`send_once`] with a different response size limit, for feeds larger than a PoC response.
+pub async fn send_limited(
+    policy: &ScopePolicy,
+    req: &PocRequest,
+    proxy_url: Option<&str>,
+    max_bytes: usize,
 ) -> Result<Observation, VerifyError> {
     let method_str = req.method.trim().to_ascii_uppercase();
     if method_str.is_empty() {
@@ -445,17 +497,17 @@ pub async fn send_once(
         })
         .collect();
     if let Some(len) = resp.content_length()
-        && len > MAX_POC_RESPONSE_BYTES as u64
+        && len > max_bytes as u64
     {
         return Err(VerifyError::ResponseTooLarge {
-            limit_bytes: MAX_POC_RESPONSE_BYTES,
+            limit_bytes: max_bytes,
         });
     }
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
-        if body.len().saturating_add(chunk.len()) > MAX_POC_RESPONSE_BYTES {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
             return Err(VerifyError::ResponseTooLarge {
-                limit_bytes: MAX_POC_RESPONSE_BYTES,
+                limit_bytes: max_bytes,
             });
         }
         body.extend_from_slice(&chunk);
@@ -474,7 +526,85 @@ fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
             "the control request must differ from the attack request".to_string(),
         ));
     }
+    let host = |req: &PocRequest| {
+        Url::parse(&req.url)
+            .ok()
+            .and_then(|u| {
+                u.host_str().map(|h| {
+                    format!(
+                        "{}:{}",
+                        h.to_ascii_lowercase(),
+                        u.port_or_known_default().unwrap_or(0)
+                    )
+                })
+            })
+            .ok_or_else(|| VerifyError::InvalidSpec(format!("invalid target URL '{}'", req.url)))
+    };
+    if host(&proof.attack)? != host(&proof.control)? {
+        return Err(VerifyError::InvalidSpec(
+            "the control request must go to the same host and port as the attack".to_string(),
+        ));
+    }
     proof.oracle.compile(0)
+}
+
+const TIMING_SAMPLES: usize = 3;
+
+/// Send `req` once, or [`TIMING_SAMPLES`] times for a timing oracle and keep the response with
+/// the median elapsed time, so one slow or fast answer does not decide.
+async fn sample(
+    policy: &ScopePolicy,
+    req: &PocRequest,
+    proxy_url: Option<&str>,
+    oracle: &CompiledOracle,
+) -> Result<Observation, VerifyError> {
+    let n = if oracle.is_timing() {
+        TIMING_SAMPLES
+    } else {
+        1
+    };
+    let mut all = Vec::with_capacity(n);
+    for _ in 0..n {
+        all.push(send_once(policy, req, proxy_url).await?);
+    }
+    all.sort_by_key(|o| o.elapsed);
+    Ok(all.swap_remove(n / 2))
+}
+
+fn is_success(status: u16) -> bool {
+    (200..400).contains(&status)
+}
+
+/// A control is a valid baseline when it answers like a working request: 2xx or 3xx, or the
+/// same status class as the attack. A 401, 403, 404 or 429 control proves nothing unless the proof declares it as expected.
+fn control_is_valid(attack: u16, control: u16, declared: Option<u16>) -> bool {
+    match declared {
+        Some(expected) => control == expected,
+        None => is_success(control) || (control < 500 && control / 100 == attack / 100),
+    }
+}
+
+/// A response that came from a cache rather than the server.
+fn served_from_cache(obs: &Observation) -> bool {
+    obs.headers.iter().any(|(k, v)| {
+        let k = k.to_ascii_lowercase();
+        (k == "age" && v.trim().parse::<u64>().is_ok_and(|a| a > 0))
+            || (matches!(
+                k.as_str(),
+                "x-cache" | "x-cache-status" | "cf-cache-status" | "x-proxy-cache"
+            ) && v.to_ascii_uppercase().contains("HIT"))
+    })
+}
+
+/// The attack with headers asking caches to go to the origin.
+fn uncached(req: &PocRequest) -> PocRequest {
+    let mut fresh = req.clone();
+    for (name, value) in [("Cache-Control", "no-cache"), ("Pragma", "no-cache")] {
+        if !fresh.headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+            fresh.headers.insert(name.to_string(), value.to_string());
+        }
+    }
+    fresh
 }
 
 fn dismissed(
@@ -496,7 +626,10 @@ fn dismissed(
 }
 
 /// Run the L3 proof: the oracle must hold on the attack, fail on the control, and hold again on
-/// a second attack request. Anything else is a dismissal, not an error; an error means the
+/// an uncached second attack request. Unless the oracle names a status itself, the attack must
+/// be answered 2xx or 3xx, and the control must go to the same host, answer 2xx or 3xx (or the
+/// attack's status class) and not satisfy the oracle. A timing oracle is judged on the median of
+/// three samples of both attack and control. Anything else is a dismissal, not an error; an error means the
 /// proof could not be run (bad spec, policy denial, transport failure).
 pub async fn run_proof(
     policy: &ScopePolicy,
@@ -504,7 +637,7 @@ pub async fn run_proof(
     proxy_url: Option<&str>,
 ) -> Result<ProofReport, VerifyError> {
     let oracle = check_proof(proof)?;
-    let attack = send_once(policy, &proof.attack, proxy_url).await?;
+    let attack = sample(policy, &proof.attack, proxy_url, &oracle).await?;
     if !oracle.holds(&attack) {
         return Ok(dismissed(
             attack,
@@ -515,8 +648,19 @@ pub async fn run_proof(
             proof,
         ));
     }
-    let control = send_once(policy, &proof.control, proxy_url).await?;
-    if control.status >= 500 {
+    if !is_success(attack.status) && !oracle.names_status() {
+        let status = attack.status;
+        return Ok(dismissed(
+            attack,
+            None,
+            None,
+            DismissalReason::AttackNotSuccessful(status),
+            ProofLevel::L1Claim,
+            proof,
+        ));
+    }
+    let control = sample(policy, &proof.control, proxy_url, &oracle).await?;
+    if !control_is_valid(attack.status, control.status, proof.expected_control_status) {
         let status = control.status;
         return Ok(dismissed(
             attack,
@@ -537,7 +681,17 @@ pub async fn run_proof(
             proof,
         ));
     }
-    let replay = send_once(policy, &proof.attack, proxy_url).await?;
+    let replay = sample(policy, &uncached(&proof.attack), proxy_url, &oracle).await?;
+    if served_from_cache(&replay) {
+        return Ok(dismissed(
+            attack,
+            Some(control),
+            Some(replay),
+            DismissalReason::ReplayCached,
+            ProofLevel::L1Claim,
+            proof,
+        ));
+    }
     if !oracle.holds(&replay) {
         return Ok(dismissed(
             attack,
@@ -559,17 +713,16 @@ pub async fn run_proof(
 }
 
 /// Run the L4 check against a patched target: the oracle must no longer hold on the attack, the
-/// attack must not crash the server, and the control must still answer as a valid baseline
-/// without satisfying the oracle. A removed endpoint passes both requests with a 404; pair this
-/// with a control that exercises behaviour the fix must keep. A failed
-/// check leaves the finding at L3 and reports why.
+/// attack must not crash the server (5xx) or be blocked (401, 403, 404, 429 are walls, not
+/// fixes), and the control must answer 2xx without satisfying the oracle. A removed endpoint is
+/// a 404 and is therefore refused. A failed check leaves the finding at L3 and reports why.
 pub async fn verify_fix(
     policy: &ScopePolicy,
     proof: &PocProof,
     proxy_url: Option<&str>,
 ) -> Result<ProofReport, VerifyError> {
     let oracle = check_proof(proof)?;
-    let attack = send_once(policy, &proof.attack, proxy_url).await?;
+    let attack = sample(policy, &proof.attack, proxy_url, &oracle).await?;
     if oracle.holds(&attack) {
         return Ok(dismissed(
             attack,
@@ -591,8 +744,23 @@ pub async fn verify_fix(
             proof,
         ));
     }
-    let control = send_once(policy, &proof.control, proxy_url).await?;
-    if control.status >= 500 {
+    if matches!(attack.status, 401 | 403 | 404 | 429) {
+        let status = attack.status;
+        return Ok(dismissed(
+            attack,
+            None,
+            None,
+            DismissalReason::AttackBlocked(status),
+            ProofLevel::L3Replayed,
+            proof,
+        ));
+    }
+    let control = sample(policy, &proof.control, proxy_url, &oracle).await?;
+    let control_ok = match proof.expected_control_status {
+        Some(expected) => control.status == expected,
+        None => (200..300).contains(&control.status),
+    };
+    if !control_ok {
         let status = control.status;
         return Ok(dismissed(
             attack,
@@ -654,6 +822,8 @@ fn is_sensitive_header(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use crate::test_support::serve;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -725,6 +895,7 @@ mod tests {
         let attack = get("http://127.0.0.1:3000/?q=x".to_string());
         let control = get("http://127.0.0.1:3000/?q=y".to_string());
         let proof = |oracle: Oracle| PocProof {
+            expected_control_status: None,
             attack: attack.clone(),
             control: control.clone(),
             oracle,
@@ -753,6 +924,7 @@ mod tests {
 
         // Identical attack and control prove nothing.
         let same = PocProof {
+            expected_control_status: None,
             attack: attack.clone(),
             control: attack.clone(),
             oracle: body_has("ok"),
@@ -784,6 +956,7 @@ mod tests {
 
         // Cloud metadata is blocked at dial time even when allowlisted.
         let metadata = PocProof {
+            expected_control_status: None,
             attack: get("http://169.254.169.254/latest/meta-data/".to_string()),
             control: get("http://169.254.169.254/latest/".to_string()),
             oracle: body_has("ami-id"),
@@ -846,6 +1019,7 @@ mod tests {
     async fn an_always_matching_page_fails_at_the_control_step() -> TestResult {
         let addr = serve(|_, _| (200, "welcome PENTA-MARK".to_string(), zero())).await?;
         let proof = PocProof {
+            expected_control_status: None,
             attack: get(format!("http://{addr}/p?q=PENTA-MARK")),
             control: get(format!("http://{addr}/p?q=benign")),
             oracle: body_has("PENTA-MARK"),
@@ -869,6 +1043,7 @@ mod tests {
         })
         .await?;
         let proof = PocProof {
+            expected_control_status: None,
             attack: get(format!(
                 "http://{addr}/search?q=%3Csvg%2Fonload%3Dalert(1)%3E"
             )),
@@ -896,6 +1071,7 @@ mod tests {
         })
         .await?;
         let proof = PocProof {
+            expected_control_status: None,
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
@@ -916,6 +1092,7 @@ mod tests {
         })
         .await?;
         let proof = PocProof {
+            expected_control_status: None,
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
@@ -930,6 +1107,7 @@ mod tests {
     {
         let addr = serve(|_, _| (200, "nothing here".to_string(), zero())).await?;
         let proof = PocProof {
+            expected_control_status: None,
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
@@ -955,6 +1133,7 @@ mod tests {
         })
         .await?;
         let proof = PocProof {
+            expected_control_status: None,
             attack: get(format!("http://{addr}/?v=slow")),
             control: get(format!("http://{addr}/?v=fast")),
             oracle: Oracle::TimeAtLeastMs { ms: 300 },
@@ -968,6 +1147,7 @@ mod tests {
     async fn an_all_oracle_that_also_holds_on_the_control_is_dismissed() -> TestResult {
         let addr = serve(|_, _| (200, "x".to_string(), zero())).await?;
         let proof = PocProof {
+            expected_control_status: None,
             attack: get(format!("http://{addr}/?v=a")),
             control: get(format!("http://{addr}/?v=b")),
             oracle: Oracle::All {
@@ -1005,6 +1185,7 @@ mod tests {
         })
         .await?;
         let proof_for = |addr: std::net::SocketAddr| PocProof {
+            expected_control_status: None,
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
@@ -1019,6 +1200,198 @@ mod tests {
 
         let crash = verify_fix(&local_policy(crashing), &proof_for(crashing), None).await?;
         assert_eq!(crash.dismissal, Some(DismissalReason::AttackErrored(500)));
+        Ok(())
+    }
+
+    fn marker_server(
+        control_status: u16,
+        attack_status: u16,
+    ) -> impl std::future::Future<Output = Result<std::net::SocketAddr, Box<dyn std::error::Error>>>
+    {
+        serve(move |target, _| {
+            if target.contains("attack") {
+                (attack_status, "PENTA-MARK".to_string(), zero())
+            } else {
+                (control_status, "denied".to_string(), zero())
+            }
+        })
+    }
+
+    fn marker_proof(addr: std::net::SocketAddr) -> PocProof {
+        PocProof {
+            expected_control_status: None,
+            attack: get(format!("http://{addr}/?v=attack")),
+            control: get(format!("http://{addr}/?v=control")),
+            oracle: body_has("PENTA-MARK"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_control_is_a_baseline_only_when_the_proof_declares_it() -> TestResult {
+        for refused in [400, 401, 403, 404, 429] {
+            let addr = marker_server(refused, 200).await?;
+            let report = run_proof(&local_policy(addr), &marker_proof(addr), None).await?;
+            assert_eq!(
+                report.dismissal,
+                Some(DismissalReason::ControlInvalid(refused)),
+                "an undeclared {refused} control proves nothing"
+            );
+        }
+        let addr = marker_server(401, 200).await?;
+        let mut proof = marker_proof(addr);
+        proof.expected_control_status = Some(401);
+        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        assert_eq!(report.level, ProofLevel::L3Replayed);
+        // A declared status must be the one that came back.
+        proof.expected_control_status = Some(403);
+        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        assert_eq!(report.dismissal, Some(DismissalReason::ControlInvalid(401)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_control_to_another_host_is_refused_before_anything_is_sent() -> TestResult {
+        let addr = marker_server(200, 200).await?;
+        let mut proof = marker_proof(addr);
+        proof.control = get("http://127.0.0.1:1/?v=control".to_string());
+        assert!(matches!(
+            run_proof(&local_policy(addr), &proof, None).await,
+            Err(VerifyError::InvalidSpec(m)) if m.contains("same host")
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_error_page_that_echoes_the_marker_is_not_an_attack_success() -> TestResult {
+        let addr = marker_server(200, 404).await?;
+        let report = run_proof(&local_policy(addr), &marker_proof(addr), None).await?;
+        assert_eq!(
+            report.dismissal,
+            Some(DismissalReason::AttackNotSuccessful(404))
+        );
+        // An oracle that names the status makes the 404 deliberate.
+        let mut proof = marker_proof(addr);
+        proof.oracle = Oracle::All {
+            oracles: vec![Oracle::Status { status: 404 }, body_has("PENTA-MARK")],
+        };
+        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        assert_eq!(report.dismissal, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_slow_control_answer_does_not_decide_a_timing_oracle() -> TestResult {
+        let control_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&control_hits);
+        let addr = serve(move |target, _| {
+            if target.contains("slow") {
+                return (200, "ok".to_string(), Duration::from_millis(400));
+            }
+            // The first control answer is slow, the rest are fast: the median is fast.
+            let nth = counter.fetch_add(1, Ordering::SeqCst);
+            let delay = if nth == 0 {
+                Duration::from_millis(400)
+            } else {
+                zero()
+            };
+            (200, "ok".to_string(), delay)
+        })
+        .await?;
+        let proof = PocProof {
+            expected_control_status: None,
+            attack: get(format!("http://{addr}/?v=slow")),
+            control: get(format!("http://{addr}/?v=fast")),
+            oracle: Oracle::TimeAtLeastMs { ms: 300 },
+        };
+        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        assert_eq!(report.level, ProofLevel::L3Replayed);
+        assert_eq!(
+            control_hits.load(Ordering::SeqCst),
+            3,
+            "control is sampled three times"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_replay_served_from_a_cache_is_dismissed() -> TestResult {
+        for (name, value) in [
+            ("Age", "30"),
+            ("X-Cache", "HIT from edge"),
+            ("CF-Cache-Status", "HIT"),
+        ] {
+            let addr = crate::test_support::serve_raw(move |target, nth| {
+                let hit = target.contains("attack") && nth > 0;
+                let headers = if hit {
+                    vec![(name.to_string(), value.to_string())]
+                } else {
+                    Vec::new()
+                };
+                let body = if target.contains("attack") {
+                    "PENTA-MARK"
+                } else {
+                    "plain"
+                };
+                (200, headers, body.to_string(), zero())
+            })
+            .await?;
+            let report = run_proof(&local_policy(addr), &marker_proof(addr), None).await?;
+            assert_eq!(
+                report.dismissal,
+                Some(DismissalReason::ReplayCached),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_replay_asks_caches_to_go_to_the_origin_without_overriding_the_callers_headers() {
+        let mut req = get("http://x/".to_string());
+        req.headers
+            .insert("cache-control".to_string(), "max-age=0".to_string());
+        let fresh = uncached(&req);
+        assert_eq!(
+            fresh.headers.get("cache-control").map(String::as_str),
+            Some("max-age=0")
+        );
+        assert_eq!(
+            fresh.headers.get("Pragma").map(String::as_str),
+            Some("no-cache")
+        );
+        let plain = uncached(&get("http://x/".to_string()));
+        assert_eq!(
+            plain.headers.get("Cache-Control").map(String::as_str),
+            Some("no-cache")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fix_check_rejects_walls_and_non_2xx_controls() -> TestResult {
+        for wall in [401, 403, 404, 429] {
+            let addr = marker_server(200, wall).await?;
+            // The oracle no longer matches the wall's body.
+            let mut proof = marker_proof(addr);
+            proof.oracle = body_has("NO-SUCH-TEXT");
+            let report_nomatch = verify_fix(&local_policy(addr), &proof, None).await?;
+            assert_eq!(
+                report_nomatch.dismissal,
+                Some(DismissalReason::AttackBlocked(wall)),
+                "a {wall} is a block, not a fix"
+            );
+            assert_eq!(report_nomatch.level, ProofLevel::L3Replayed);
+        }
+        for control in [301, 400, 404] {
+            let addr = marker_server(control, 200).await?;
+            let mut proof = marker_proof(addr);
+            proof.oracle = body_has("NO-SUCH-TEXT");
+            let report = verify_fix(&local_policy(addr), &proof, None).await?;
+            assert_eq!(
+                report.dismissal,
+                Some(DismissalReason::ControlInvalid(control)),
+                "the fix control must answer 2xx"
+            );
+        }
         Ok(())
     }
 }

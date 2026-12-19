@@ -15,6 +15,8 @@ pub const MAX_CODE_REFS: usize = 16;
 pub const MAX_BLOB_HASHES: usize = 16;
 /// A cited range may not cover more than this many lines.
 pub const MAX_CODE_REF_LINES: u32 = 200;
+/// An excerpt of `}` or `);` shows nothing; require this many letters or digits.
+const MIN_EXCERPT_ALNUM: usize = 8;
 const MAX_CODE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A source range and the text the claim says is there.
@@ -76,6 +78,14 @@ pub enum EvidenceError {
     },
     #[error("excerpt of '{path}' lines {start}-{end} does not match the file")]
     ExcerptMismatch { path: String, start: u32, end: u32 },
+    #[error(
+        "no cited traffic id is an exchange with {host}: the evidence must include at least one request to the host under attack"
+    )]
+    NoTrafficForTarget { host: String },
+    #[error(
+        "excerpt of '{path}' is too short to show anything: it needs at least {MIN_EXCERPT_ALNUM} letters or digits"
+    )]
+    TrivialExcerpt { path: String },
     #[error("blob {0} cannot be checked: no blob store is available")]
     NoBlobStore(String),
     #[error("blob {0} is not in the blob store")]
@@ -158,6 +168,42 @@ pub fn check_evidence(
     }
 }
 
+fn bare_host(host: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    match host.rsplit_once(':') {
+        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) && !h.contains(':') => {
+            h.to_string()
+        }
+        _ => host,
+    }
+}
+
+/// At least one cited traffic id must be an exchange with the host the attack targets, so a
+/// finding cannot lean on an unrelated row of the workspace. Call after [`check_evidence`]
+/// passed; ids that cannot be read simply do not count.
+pub fn check_traffic_matches_target(
+    store: &WorkspaceStore,
+    attack_url: &str,
+    claim: &EvidenceClaim,
+) -> Result<(), EvidenceError> {
+    let target = url::Url::parse(attack_url)
+        .ok()
+        .and_then(|u| u.host_str().map(bare_host))
+        .unwrap_or_default();
+    let matched = claim.traffic_ids.iter().any(|id| {
+        store
+            .get_traffic_by_id(*id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| bare_host(&row.host) == target)
+    });
+    if matched {
+        Ok(())
+    } else {
+        Err(EvidenceError::NoTrafficForTarget { host: target })
+    }
+}
+
 fn check_code_ref(
     root: Option<&Result<WorkspaceRoot, policy::FsConfinementError>>,
     r: &CodeRef,
@@ -174,6 +220,10 @@ fn check_code_ref(
             start: r.line_start,
             end: r.line_end,
         });
+        return;
+    }
+    if r.excerpt.chars().filter(|c| c.is_alphanumeric()).count() < MIN_EXCERPT_ALNUM {
+        errors.push(EvidenceError::TrivialExcerpt { path });
         return;
     }
     let root = match root {
@@ -322,7 +372,7 @@ mod tests {
             Err(e) if matches!(e[0], EvidenceError::ExcerptMismatch { .. })
         ));
 
-        let past_end = claim_with_code("src/a.rs", 3, 9, "fn b() {}");
+        let past_end = claim_with_code("src/a.rs", 3, 9, "fn function_b() {}");
         assert!(matches!(
             check_evidence(&store, None, root, &past_end),
             Err(e) if matches!(e[0], EvidenceError::LineOutOfRange { file_lines: 3, .. })
@@ -334,13 +384,13 @@ mod tests {
             Err(e) if matches!(e[0], EvidenceError::BadRange { .. })
         ));
 
-        let missing = claim_with_code("src/none.rs", 1, 1, "x");
+        let missing = claim_with_code("src/none.rs", 1, 1, "let missing_file = 1;");
         assert!(matches!(
             check_evidence(&store, None, root, &missing),
             Err(e) if matches!(e[0], EvidenceError::CodeFile { .. })
         ));
 
-        let escape = claim_with_code("../outside.rs", 1, 1, "x");
+        let escape = claim_with_code("../outside.rs", 1, 1, "let outside_root = 1;");
         assert!(matches!(
             check_evidence(&store, None, root, &escape),
             Err(e) if matches!(e[0], EvidenceError::CodeFile { .. })
@@ -393,5 +443,69 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn traffic_must_include_an_exchange_with_the_attacked_host() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let here = store.record_traffic(&traffic())?;
+        let mut other = traffic();
+        other.host = "unrelated.example:8443".to_string();
+        let elsewhere = store.record_traffic(&other)?;
+        let claim = |ids: Vec<i64>| EvidenceClaim {
+            traffic_ids: ids,
+            ..EvidenceClaim::default()
+        };
+        for url in ["http://127.0.0.1:3000/a", "http://127.0.0.1/a"] {
+            assert_eq!(
+                check_traffic_matches_target(&store, url, &claim(vec![here])),
+                Ok(())
+            );
+            assert_eq!(
+                check_traffic_matches_target(&store, url, &claim(vec![elsewhere, here])),
+                Ok(())
+            );
+        }
+        // A row for a different host, and a claim with no traffic at all, do not count.
+        assert!(matches!(
+            check_traffic_matches_target(&store, "http://127.0.0.1:3000/a", &claim(vec![elsewhere])),
+            Err(EvidenceError::NoTrafficForTarget { host }) if host == "127.0.0.1"
+        ));
+        assert!(check_traffic_matches_target(&store, "http://127.0.0.1/", &claim(vec![])).is_err());
+        // The port in the stored host is ignored, so a recorded host:port matches.
+        assert_eq!(
+            check_traffic_matches_target(
+                &store,
+                "https://unrelated.example/x",
+                &claim(vec![elsewhere])
+            ),
+            Ok(())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_excerpt_with_no_substance_is_refused() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let dir = tempfile_dir()?;
+        std::fs::write(dir.join("a.rs"), "fn a() {\n    }\n}\n")?;
+        for trivial in ["}", "    }", "});", "{ }"] {
+            let errors = check_evidence(
+                &store,
+                None,
+                Some(&dir),
+                &claim_with_code("a.rs", 2, 2, trivial),
+            )
+            .err()
+            .unwrap_or_default();
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e, EvidenceError::TrivialExcerpt { .. })),
+                "{trivial:?} must be refused, got {errors:?}"
+            );
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

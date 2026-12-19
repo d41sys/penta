@@ -4,17 +4,19 @@
 
 use std::collections::BTreeMap;
 
-use domain::{StoreError, WorkspaceStore, parse_epss_feed, parse_kev_catalog};
+use domain::{StoreError, WorkspaceStore, normalize_cve_id, parse_epss_feed, parse_kev_catalog};
 use policy::ScopePolicy;
 use thiserror::Error;
 
-use crate::verifier::{PocRequest, VerifyError, send_once};
+use crate::verifier::{PocRequest, VerifyError, send_limited};
 
 /// CISA's Known Exploited Vulnerabilities catalog.
 pub const KEV_FEED_URL: &str =
     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 /// FIRST's EPSS API; queried with `?cve=<id>,<id>`.
 pub const EPSS_FEED_URL: &str = "https://api.first.org/data/v1/epss";
+/// Largest feed body accepted. The KEV catalog is a few MiB and grows.
+const MAX_FEED_BYTES: usize = 32 * 1024 * 1024;
 /// EPSS ids per request.
 const EPSS_BATCH: usize = 50;
 /// A catalog older than this is reported as stale.
@@ -26,6 +28,10 @@ pub enum RefreshError {
     Fetch(#[from] VerifyError),
     #[error("feed returned HTTP {0}")]
     Status(u16),
+    #[error("'{0}' is not a CVE id")]
+    BadCveId(String),
+    #[error("the KEV feed lists no vulnerabilities, so the stored catalog was kept")]
+    EmptyKev,
     #[error("feed could not be parsed: {0}")]
     Parse(String),
     #[error("could not store the catalog: {0}")]
@@ -43,7 +49,7 @@ async fn fetch(
     url: &str,
     proxy_url: Option<&str>,
 ) -> Result<String, RefreshError> {
-    let obs = send_once(
+    let obs = send_limited(
         policy,
         &PocRequest {
             method: "GET".to_string(),
@@ -52,6 +58,7 @@ async fn fetch(
             body: None,
         },
         proxy_url,
+        MAX_FEED_BYTES,
     )
     .await?;
     if obs.status != 200 {
@@ -70,6 +77,9 @@ pub async fn refresh_kev(
 ) -> Result<RefreshReport, RefreshError> {
     let body = fetch(policy, feed_url, proxy_url).await?;
     let entries = parse_kev_catalog(&body).map_err(|e| RefreshError::Parse(e.to_string()))?;
+    if entries.is_empty() {
+        return Err(RefreshError::EmptyKev);
+    }
     store.replace_kev_catalog(&entries, now_ms)?;
     Ok(RefreshReport {
         entries: entries.len(),
@@ -85,8 +95,12 @@ pub async fn refresh_epss(
     proxy_url: Option<&str>,
     now_ms: i64,
 ) -> Result<RefreshReport, RefreshError> {
+    let ids = cve_ids
+        .iter()
+        .map(|id| normalize_cve_id(id).map_err(|_| RefreshError::BadCveId(id.clone())))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut all = Vec::new();
-    for batch in cve_ids.chunks(EPSS_BATCH) {
+    for batch in ids.chunks(EPSS_BATCH) {
         let url = format!("{feed_url}?cve={}", batch.join(","));
         let body = fetch(policy, &url, proxy_url).await?;
         all.extend(parse_epss_feed(&body).map_err(|e| RefreshError::Parse(e.to_string()))?);
@@ -191,6 +205,48 @@ mod tests {
             Err(RefreshError::Fetch(VerifyError::PolicyDenied(_)))
         ));
         assert!(store.load_kev_catalog()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_empty_kev_feed_and_a_bad_cve_id_are_refused() -> TestResult {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = std::sync::Arc::clone(&seen);
+        let addr = serve(move |target, _| {
+            if let Ok(mut l) = log.lock() {
+                l.push(target.to_string());
+            }
+            if target.starts_with("/kev") {
+                (200, r#"{"vulnerabilities":[]}"#.to_string(), Duration::ZERO)
+            } else {
+                (200, r#"{"data":[]}"#.to_string(), Duration::ZERO)
+            }
+        })
+        .await?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let store = WorkspaceStore::open_in_memory()?;
+        store.replace_kev_catalog(&[], 1)?;
+
+        let empty = refresh_kev(&policy, &store, &format!("http://{addr}/kev"), None, 2).await;
+        assert!(matches!(empty, Err(RefreshError::EmptyKev)));
+
+        let injected = refresh_epss(
+            &policy,
+            &store,
+            &format!("http://{addr}/epss"),
+            &["CVE-2024-0001&pretty=true".to_string()],
+            None,
+            3,
+        )
+        .await;
+        assert!(matches!(injected, Err(RefreshError::BadCveId(_))));
+        assert!(
+            seen.lock()
+                .map_err(|e| e.to_string())?
+                .iter()
+                .all(|t| !t.starts_with("/epss")),
+            "no request is sent for an invalid id"
+        );
         Ok(())
     }
 }

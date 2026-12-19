@@ -1,5 +1,5 @@
 //! Stored CVSS v4.0 base vectors per finding and the on-demand KEV and EPSS catalogs
-//! (`0028_finding_priority`).
+//! (`0029_finding_priority`).
 //!
 //! A finding stores only its base vector; score and severity are computed on read. The catalogs
 //! keep the time they were fetched so a reader can tell a stale one from a fresh one.
@@ -10,12 +10,16 @@ use serde::{Deserialize, Serialize};
 use crate::cti::{EpssEntry, KevEntry};
 use crate::export::validate_cvss4_vector;
 
-use super::{StoreError, WorkspaceStore};
+use super::issues::FindingLane;
+use super::{
+    FindingEvidenceRecord, FindingRecord, FindingTriageRecord, PocReplayRecord, StoreError,
+    WorkspaceStore,
+};
 
-pub(super) const MIGRATION_0028_NAME: &str = "0028_finding_priority";
-pub(super) const MIGRATION_0028_SQL: &str = r#"
+pub(super) const MIGRATION_0029_NAME: &str = "0029_finding_priority";
+pub(super) const MIGRATION_0029_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS finding_cvss4 (
-    finding_id TEXT PRIMARY KEY,
+    finding_id TEXT PRIMARY KEY REFERENCES findings(id) ON DELETE CASCADE,
     vector TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
@@ -47,6 +51,18 @@ pub const EPSS_CATALOG: &str = "epss";
 pub struct FindingCvss4Record {
     pub finding_id: String,
     pub vector: String,
+}
+
+/// Everything the proof gate records for one finding, written together.
+#[derive(Debug)]
+pub struct ProvenFinding<'a> {
+    pub finding: &'a FindingRecord,
+    /// The CVSS v4.0 vector the finding's severity was computed from.
+    pub cvss4_vector: &'a str,
+    pub lane: FindingLane,
+    pub triage: &'a FindingTriageRecord,
+    pub evidence: &'a [FindingEvidenceRecord],
+    pub replay: Option<&'a PocReplayRecord>,
 }
 
 /// When a catalog was last fetched and whether it is past `max_age_ms`.
@@ -87,6 +103,77 @@ impl WorkspaceStore {
                 vector = excluded.vector, updated_at_ms = excluded.updated_at_ms",
             params![finding_id, assessed.vector, now_ms],
         )?;
+        Ok(())
+    }
+
+    /// Write a gated finding and everything that belongs to it in one transaction: the finding,
+    /// its CVSS vector, lane, triage row, evidence bindings and the PoC replay row. Either all of
+    /// it is stored or none of it is.
+    pub fn record_proven_finding(&self, p: &ProvenFinding<'_>) -> Result<(), StoreError> {
+        let assessed = validate_cvss4_vector(p.cvss4_vector)
+            .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
+        let f = p.finding;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO findings
+                (id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title, severity = excluded.severity, status = excluded.status,
+                traffic_id = excluded.traffic_id, summary = excluded.summary,
+                poc_script = excluded.poc_script",
+            params![
+                f.id, f.title, f.severity, f.vuln_class, f.status, f.asset_id, f.traffic_id,
+                f.summary, f.poc_script, f.created_at_ms
+            ],
+        )?;
+        tx.execute(
+            "UPDATE findings SET lane = ?2 WHERE id = ?1",
+            params![f.id, p.lane.as_str()],
+        )?;
+        tx.execute(
+            "INSERT INTO finding_cvss4 (finding_id, vector, updated_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(finding_id) DO UPDATE SET
+                vector = excluded.vector, updated_at_ms = excluded.updated_at_ms",
+            params![f.id, assessed.vector, p.triage.updated_at_ms],
+        )?;
+        let t = p.triage;
+        tx.execute(
+            "INSERT INTO finding_triage (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(finding_id) DO UPDATE SET
+               fingerprint = CASE WHEN excluded.fingerprint != '' THEN excluded.fingerprint ELSE finding_triage.fingerprint END,
+               poe_level = excluded.poe_level,
+               triage_status = excluded.triage_status,
+               verification_note = excluded.verification_note,
+               updated_at_ms = excluded.updated_at_ms",
+            params![t.finding_id, t.fingerprint, t.poe_level, t.triage_status, t.verification_note, t.updated_at_ms],
+        )?;
+        for e in p.evidence {
+            tx.execute(
+                "INSERT INTO finding_evidence (finding_id, traffic_id, poe_level, note, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![e.finding_id, e.traffic_id, e.poe_level, e.note, e.created_at_ms],
+            )?;
+        }
+        if let Some(r) = p.replay {
+            tx.execute(
+                "INSERT INTO poc_replays (finding_id, timestamp_ms, passed, exit_code, evidence_blob_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    r.finding_id,
+                    r.timestamp_ms,
+                    i64::from(r.passed),
+                    i64::from(r.exit_code),
+                    r.evidence_blob_hash
+                ],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

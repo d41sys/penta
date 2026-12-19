@@ -1,7 +1,8 @@
 use domain::{
-    CvssV4Metrics, EPSS_CATALOG, EpssEntry, EpssScore, Exploitation, ExposureFactor, FindingRecord,
-    KEV_CATALOG, KevEntry, PriorityInputs, PriorityTier, RansomwareCampaignUse, SsvcDecision,
-    WorkspaceStore, compute_priority, enrich_findings,
+    CvssV4Metrics, EPSS_CATALOG, EpssEntry, EpssScore, Exploitation, ExposureFactor,
+    FindingEvidenceRecord, FindingLane, FindingRecord, FindingTriageRecord, KEV_CATALOG, KevEntry,
+    PocReplayRecord, PriorityInputs, PriorityTier, ProvenFinding, RansomwareCampaignUse,
+    SsvcDecision, WorkspaceStore, compute_priority, enrich_findings,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -38,7 +39,7 @@ fn kev_listed_automatable_total_impact_is_act_and_p0() -> TestResult {
     )?);
     assert_eq!(p.exploitation, Exploitation::Active);
     assert_eq!(p.ssvc, SsvcDecision::Act);
-    assert_eq!(p.tier, PriorityTier::P0Critical);
+    assert_eq!(p.tier, Some(PriorityTier::P0Critical));
     Ok(())
 }
 
@@ -54,7 +55,7 @@ fn high_epss_means_poc_and_low_epss_or_no_data_means_none() -> TestResult {
     )?);
     assert_eq!(high.exploitation, Exploitation::Poc);
     assert_eq!(high.ssvc, SsvcDecision::Attend);
-    assert!(high.tier >= PriorityTier::P1High);
+    assert!(high.tier >= Some(PriorityTier::P1High));
 
     for epss in [Some(0.01), None] {
         let low = compute_priority(&inputs(
@@ -111,7 +112,10 @@ fn no_cvss_no_kev_no_epss_stays_low() -> TestResult {
         false,
         false,
     )?);
-    assert_eq!(p.tier, PriorityTier::P3Low);
+    assert_eq!(
+        p.tier, None,
+        "no CVSS score means unscored, not low priority"
+    );
     assert_eq!(p.ssvc, SsvcDecision::Track);
     Ok(())
 }
@@ -212,5 +216,78 @@ fn kev_replace_is_wholesale_epss_merges_and_staleness_is_flagged() -> TestResult
             .fetched_at_ms,
         Some(4_000)
     );
+    Ok(())
+}
+
+#[test]
+fn deleting_a_finding_removes_its_stored_vector() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    store.upsert_finding(&finding("F-1"))?;
+    store.set_finding_cvss4_vector("F-1", VECTOR, 10)?;
+    store.delete_findings(&["F-1".to_string()])?;
+    assert!(store.list_finding_cvss4_vectors()?.is_empty());
+    Ok(())
+}
+
+fn triage(id: &str) -> FindingTriageRecord {
+    FindingTriageRecord {
+        finding_id: id.to_string(),
+        fingerprint: "fp".to_string(),
+        poe_level: "L3".to_string(),
+        triage_status: "confirmed".to_string(),
+        verification_note: "n".to_string(),
+        updated_at_ms: 5,
+    }
+}
+
+#[test]
+fn a_proven_finding_is_written_whole_or_not_at_all() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    let f = finding("F-1");
+    let t = triage("F-1");
+    let replay = |id: &str| PocReplayRecord {
+        id: 0,
+        finding_id: id.to_string(),
+        timestamp_ms: 5,
+        passed: true,
+        exit_code: 0,
+        evidence_blob_hash: None,
+    };
+    let evidence = [FindingEvidenceRecord {
+        id: 0,
+        finding_id: "F-1".to_string(),
+        traffic_id: 1,
+        poe_level: "L2".to_string(),
+        note: "n".to_string(),
+        created_at_ms: 5,
+    }];
+    // The replay row names a finding that does not exist: the whole write is refused.
+    let bad = replay("F-404");
+    let failed = store.record_proven_finding(&ProvenFinding {
+        finding: &f,
+        cvss4_vector: VECTOR,
+        lane: FindingLane::Exploited,
+        triage: &t,
+        evidence: &evidence,
+        replay: Some(&bad),
+    });
+    assert!(failed.is_err());
+    assert!(store.list_findings()?.is_empty(), "no partial finding");
+    assert!(store.list_finding_triages()?.is_empty());
+
+    let good = replay("F-1");
+    store.record_proven_finding(&ProvenFinding {
+        finding: &f,
+        cvss4_vector: VECTOR,
+        lane: FindingLane::Exploited,
+        triage: &t,
+        evidence: &evidence,
+        replay: Some(&good),
+    })?;
+    assert_eq!(store.list_findings()?.len(), 1);
+    assert_eq!(store.list_finding_triages()?.len(), 1);
+    assert_eq!(store.list_finding_cvss4_vectors()?.len(), 1);
+    assert_eq!(store.list_poc_replays("F-1")?.len(), 1);
+    assert_eq!(store.list_finding_evidence(Some("F-1"))?.len(), 1);
     Ok(())
 }

@@ -934,6 +934,10 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
                     },
                     "attack": { "$ref": "#/$defs/request" },
                     "control": { "$ref": "#/$defs/request" },
+                    "expected_control_status": {
+                        "type": "integer",
+                        "description": "Only when the control is expected to be refused (for example 401 for a request without credentials). Otherwise the control must answer 2xx or 3xx and go to the same host as the attack."
+                    },
                     "oracle": {
                         "type": "object",
                         "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | all {oracles}",
@@ -1887,9 +1891,9 @@ async fn execute_agent_tool(
                 Ok(GateOutcome::Dismissed { reason, .. }) => {
                     (format!("DISMISSED: {}", reason.note()), None)
                 }
-                Err(
-                    e @ (GateError::Store(_) | GateError::Blob(_) | GateError::Serde(_)),
-                ) => (store_failed(store_fault, "the finding", &e), None),
+                Err(e @ (GateError::Store(_) | GateError::Blob(_) | GateError::Serde(_))) => {
+                    (store_failed(store_fault, "the finding", &e), None)
+                }
                 Err(e) => (format!("verify_poc error: {e}"), None),
             }
         }

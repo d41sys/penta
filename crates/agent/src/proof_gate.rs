@@ -8,13 +8,14 @@ use std::path::Path;
 use domain::blobs::{BlobError, BlobStore};
 use domain::{
     CvssV4Metrics, FindingEvidenceRecord, FindingLane, FindingRecord, FindingTriageRecord,
-    PocReplayRecord, StoreError, WorkspaceStore, compute_finding_fingerprint, severity_label,
+    PocReplayRecord, ProvenFinding, StoreError, WorkspaceStore, compute_finding_fingerprint,
+    severity_label,
 };
 use policy::ScopePolicy;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::evidence::{EvidenceClaim, check_evidence};
+use crate::evidence::{EvidenceClaim, check_evidence, check_traffic_matches_target};
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
     VerifyError, run_proof,
@@ -187,6 +188,16 @@ pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
             }
         },
     };
+    let expected_control_status = match args.get("expected_control_status") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64().and_then(|n| u16::try_from(n).ok()) {
+            Some(n) if (100..=599).contains(&n) => Some(n),
+            _ => {
+                problems.push("'expected_control_status' must be an HTTP status".to_string());
+                None
+            }
+        },
+    };
     let evidence = match args.get("evidence") {
         None => {
             problems.push("missing 'evidence'".to_string());
@@ -210,6 +221,7 @@ pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
         ) if problems.is_empty() => Ok(ParsedSubmission {
             draft,
             proof: PocProof {
+                expected_control_status,
                 attack,
                 control,
                 oracle,
@@ -279,6 +291,12 @@ pub enum GateError {
     Draft(#[from] DraftError),
     #[error("proof could not run: {0}")]
     Verify(#[from] VerifyError),
+    #[error("finding id '{0}' already belongs to a different finding; choose another id")]
+    IdInUse(String),
+    #[error(
+        "a verified finding keeps its proof artifacts as blobs, and no blob store is available"
+    )]
+    NoBlobStore,
     #[error("could not store the finding: {0}")]
     Store(#[from] StoreError),
     #[error("could not store the proof artifacts: {0}")]
@@ -338,8 +356,27 @@ pub async fn submit_finding(
     })?;
     let severity = severity_label(&score).to_string();
     let fp = fingerprint(draft, proof);
+
+    // An id that already names a finding is never overwritten by a failed proof, and a finding
+    // that belongs to something else is never taken over by a passing one.
+    let existing = ctx.store.get_finding(&draft.id)?;
+    let existing_fingerprint = match &existing {
+        Some(_) => ctx
+            .store
+            .list_finding_triages()?
+            .into_iter()
+            .find(|t| t.finding_id == draft.id)
+            .map(|t| t.fingerprint),
+        None => None,
+    };
+    let dismissed_id = match &existing {
+        Some(f) if f.status != FindingStage::Dismissed.as_str() => {
+            format!("{}-dismissed-{}", draft.id, ctx.now_ms)
+        }
+        _ => draft.id.clone(),
+    };
     let dismiss = |reason: DismissalReason, level: ProofLevel, report: Option<ProofReport>| {
-        let finding = record(
+        let mut finding = record(
             draft,
             &severity,
             FindingStage::Dismissed,
@@ -348,6 +385,7 @@ pub async fn submit_finding(
             None,
             ctx.now_ms,
         );
+        finding.id.clone_from(&dismissed_id);
         store_dismissed(ctx, &fp, &finding, &score.vector, &reason, level).map(|()| {
             GateOutcome::Dismissed {
                 finding,
@@ -357,8 +395,15 @@ pub async fn submit_finding(
         })
     };
 
-    if let Err(errors) = check_evidence(ctx.store, ctx.blobs, ctx.repo_root, claim) {
-        let why = errors
+    let mut evidence_errors = check_evidence(ctx.store, ctx.blobs, ctx.repo_root, claim)
+        .err()
+        .unwrap_or_default();
+    if evidence_errors.is_empty() {
+        evidence_errors
+            .extend(check_traffic_matches_target(ctx.store, &proof.attack.url, claim).err());
+    }
+    if !evidence_errors.is_empty() {
+        let why = evidence_errors
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -386,6 +431,17 @@ pub async fn submit_finding(
         return Ok(dismiss(reason, ProofLevel::L2Evidence, Some(report))?);
     }
 
+    // L3 keeps the observations as blobs; without a blob store there is nothing to point at.
+    let Some(blobs) = ctx.blobs else {
+        return Err(GateError::NoBlobStore);
+    };
+    if existing.as_ref().is_some_and(|f| {
+        f.status != FindingStage::Dismissed.as_str()
+            && existing_fingerprint.as_deref() != Some(fp.as_str())
+    }) {
+        return Err(GateError::IdInUse(draft.id.clone()));
+    }
+
     let finding = record(
         draft,
         &severity,
@@ -395,16 +451,22 @@ pub async fn submit_finding(
         Some(report.curl_command.clone()),
         ctx.now_ms,
     );
-    store_verified(ctx, &fp, &finding, &score.vector, claim, &report)?;
+    store_verified(ctx, blobs, &fp, &finding, &score.vector, claim, &report)?;
     Ok(GateOutcome::Verified { finding, report })
 }
 
+/// Fingerprint of a finding: class, host and attack URL, so the same bug found twice shares one.
 fn fingerprint(draft: &FindingDraft, proof: &PocProof) -> String {
-    let host = url::Url::parse(&proof.attack.url)
+    fingerprint_for(&draft.cwe, &proof.attack.url)
+}
+
+/// [`fingerprint`] from a CWE and the attacked URL.
+pub(crate) fn fingerprint_for(cwe: &str, attack_url: &str) -> String {
+    let host = url::Url::parse(attack_url)
         .ok()
         .and_then(|u| u.host_str().map(ToString::to_string))
         .unwrap_or_else(|| "workspace".to_string());
-    compute_finding_fingerprint(&draft.cwe, &host, &proof.attack.url)
+    compute_finding_fingerprint(cwe, &host, attack_url)
 }
 
 fn store_dismissed(
@@ -415,79 +477,80 @@ fn store_dismissed(
     reason: &DismissalReason,
     level: ProofLevel,
 ) -> Result<(), StoreError> {
-    ctx.store.upsert_finding(finding)?;
-    ctx.store
-        .set_finding_cvss4_vector(&finding.id, vector, ctx.now_ms)?;
-    ctx.store
-        .set_findings_lane(std::slice::from_ref(&finding.id), FindingLane::Refuted)?;
-    ctx.store.upsert_finding_triage(&FindingTriageRecord {
-        finding_id: finding.id.clone(),
-        fingerprint: fingerprint.to_string(),
-        poe_level: level.as_str().to_string(),
-        triage_status: "pending".to_string(),
-        verification_note: format!("Dismissed: {}", reason.note()),
-        updated_at_ms: ctx.now_ms,
+    ctx.store.record_proven_finding(&ProvenFinding {
+        finding,
+        cvss4_vector: vector,
+        lane: FindingLane::Refuted,
+        triage: &FindingTriageRecord {
+            finding_id: finding.id.clone(),
+            fingerprint: fingerprint.to_string(),
+            poe_level: level.as_str().to_string(),
+            triage_status: "pending".to_string(),
+            verification_note: format!("Dismissed: {}", reason.note()),
+            updated_at_ms: ctx.now_ms,
+        },
+        evidence: &[],
+        replay: None,
     })
 }
 
+/// Write the observation blobs first, then the finding and everything that belongs to it in a
+/// single transaction.
 fn store_verified(
     ctx: &GateContext<'_>,
+    blobs: &BlobStore,
     fingerprint: &str,
     finding: &FindingRecord,
     vector: &str,
     claim: &EvidenceClaim,
     report: &ProofReport,
 ) -> Result<(), GateError> {
-    ctx.store.upsert_finding(finding)?;
-    ctx.store
-        .set_finding_cvss4_vector(&finding.id, vector, ctx.now_ms)?;
-    ctx.store
-        .set_findings_lane(std::slice::from_ref(&finding.id), FindingLane::Exploited)?;
-    ctx.store.upsert_finding_triage(&FindingTriageRecord {
-        finding_id: finding.id.clone(),
-        fingerprint: fingerprint.to_string(),
-        poe_level: report.level.as_str().to_string(),
-        triage_status: "confirmed".to_string(),
-        verification_note: "Oracle held on the attack and on a fresh replay and failed on the control."
-            .to_string(),
-        updated_at_ms: ctx.now_ms,
-    })?;
+    // Pinned from writing the blobs until the replay row names them.
+    let pin = domain::blobs::pin();
+    let put = |obs: &crate::verifier::Observation| blobs.put(&obs.to_blob_json(), &pin);
+    let attack = put(&report.attack)?;
+    let control = report.control.as_ref().map(put).transpose()?;
+    let replay = report.replay.as_ref().map(put).transpose()?;
+    let manifest = serde_json::json!({ "attack": attack, "control": control, "replay": replay });
+    let manifest_hash = blobs.put(manifest.to_string().as_bytes(), &pin)?;
+
     let mut ids = claim.traffic_ids.clone();
     ids.sort_unstable();
     ids.dedup();
-    for traffic_id in ids {
-        ctx.store.bind_finding_evidence(&FindingEvidenceRecord {
+    let evidence: Vec<FindingEvidenceRecord> = ids
+        .into_iter()
+        .map(|traffic_id| FindingEvidenceRecord {
             id: 0,
             finding_id: finding.id.clone(),
             traffic_id,
             poe_level: ProofLevel::L2Evidence.as_str().to_string(),
             note: "Cited by the finding and found in the workspace.".to_string(),
             created_at_ms: ctx.now_ms,
-        })?;
-    }
-
-    // Pinned from writing the blobs until the replay row names them.
-    let pin = domain::blobs::pin();
-    let manifest_hash = match ctx.blobs {
-        Some(blobs) => {
-            let put = |obs: &crate::verifier::Observation| blobs.put(&obs.to_blob_json(), &pin);
-            let attack = put(&report.attack)?;
-            let control = report.control.as_ref().map(put).transpose()?;
-            let replay = report.replay.as_ref().map(put).transpose()?;
-            let manifest = serde_json::json!({
-                "attack": attack, "control": control, "replay": replay,
-            });
-            Some(blobs.put(manifest.to_string().as_bytes(), &pin)?)
-        }
-        None => None,
-    };
-    ctx.store.record_poc_replay(&PocReplayRecord {
-        id: 0,
-        finding_id: finding.id.clone(),
-        timestamp_ms: ctx.now_ms,
-        passed: true,
-        exit_code: 0,
-        evidence_blob_hash: manifest_hash,
+        })
+        .collect();
+    ctx.store.record_proven_finding(&ProvenFinding {
+        finding,
+        cvss4_vector: vector,
+        lane: FindingLane::Exploited,
+        triage: &FindingTriageRecord {
+            finding_id: finding.id.clone(),
+            fingerprint: fingerprint.to_string(),
+            poe_level: report.level.as_str().to_string(),
+            triage_status: "confirmed".to_string(),
+            verification_note:
+                "Oracle held on the attack and on a fresh replay and failed on the control."
+                    .to_string(),
+            updated_at_ms: ctx.now_ms,
+        },
+        evidence: &evidence,
+        replay: Some(&PocReplayRecord {
+            id: 0,
+            finding_id: finding.id.clone(),
+            timestamp_ms: ctx.now_ms,
+            passed: true,
+            exit_code: 0,
+            evidence_blob_hash: Some(manifest_hash),
+        }),
     })?;
     drop(pin);
     Ok(())
@@ -813,6 +876,174 @@ mod tests {
         b["severity"] = json!("critical");
         let parsed = parse_submission(&b)?;
         assert_eq!(severity_label(&parsed.draft.metrics.score()?), "medium");
+        Ok(())
+    }
+
+    struct Rig {
+        store: WorkspaceStore,
+        policy: ScopePolicy,
+        blobs: BlobStore,
+        dir: std::path::PathBuf,
+        traffic_id: i64,
+    }
+
+    fn rig(addr: std::net::SocketAddr) -> Result<Rig, Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let traffic_id = store.record_traffic(&traffic())?;
+        let dir = scratch_dir()?;
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        Ok(Rig {
+            store,
+            policy: ScopePolicy::new(vec![addr.to_string()], vec![], true),
+            blobs,
+            dir,
+            traffic_id,
+        })
+    }
+
+    impl Rig {
+        fn ctx(&self, now_ms: i64, with_blobs: bool) -> GateContext<'_> {
+            GateContext {
+                policy: &self.policy,
+                store: &self.store,
+                blobs: with_blobs.then_some(&self.blobs),
+                repo_root: None,
+                proxy_url: None,
+                now_ms,
+            }
+        }
+    }
+
+    async fn submit(
+        ctx: &GateContext<'_>,
+        a: &Value,
+    ) -> Result<GateOutcome, Box<dyn std::error::Error>> {
+        let parsed = parse_submission(a)?;
+        Ok(submit_finding(ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await?)
+    }
+
+    #[tokio::test]
+    async fn a_failed_reproof_never_overwrites_a_verified_finding() -> TestResult {
+        let (_, server) = reflecting_server();
+        let good = server.await?;
+        let r = rig(good)?;
+        let first = submit(&r.ctx(5, true), &args(good, r.traffic_id)).await?;
+        assert!(matches!(first, GateOutcome::Verified { .. }));
+
+        // The same id again, against a page that matches everything: dismissed, but under a new id.
+        let always =
+            serve(|_, _| (200, "<svg/onload=alert(1)>".to_string(), Duration::ZERO)).await?;
+        let policy = ScopePolicy::new(vec![always.to_string()], vec![], true);
+        let ctx = GateContext {
+            policy: &policy,
+            ..r.ctx(9, true)
+        };
+        let second = submit(&ctx, &args(always, r.traffic_id)).await?;
+        let GateOutcome::Dismissed { finding, .. } = second else {
+            return Err("the always-matching page must be dismissed".into());
+        };
+        assert_eq!(finding.id, "F-XSS-1-dismissed-9");
+
+        let original = r.store.get_finding("F-XSS-1")?.ok_or("original kept")?;
+        assert_eq!(original.status, "verified");
+        assert_eq!(original.title, "Reflected XSS in /search");
+        assert_eq!(r.store.list_poc_replays("F-XSS-1")?.len(), 1);
+        let triage = r.store.list_finding_triages()?;
+        let kept = triage
+            .iter()
+            .find(|t| t.finding_id == "F-XSS-1")
+            .ok_or("triage")?;
+        assert_eq!(
+            (kept.poe_level.as_str(), kept.triage_status.as_str()),
+            ("L3", "confirmed")
+        );
+        assert_eq!(
+            r.store
+                .get_finding("F-XSS-1-dismissed-9")?
+                .map(|f| f.status),
+            Some("dismissed".to_string())
+        );
+        std::fs::remove_dir_all(&r.dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_passing_proof_cannot_take_over_another_findings_id() -> TestResult {
+        let (_, server) = reflecting_server();
+        let addr = server.await?;
+        let r = rig(addr)?;
+        assert!(matches!(
+            submit(&r.ctx(5, true), &args(addr, r.traffic_id)).await?,
+            GateOutcome::Verified { .. }
+        ));
+        // Same id, different endpoint (so a different fingerprint).
+        let mut other = args(addr, r.traffic_id);
+        other["attack"]["url"] = json!(format!(
+            "http://{addr}/other?q=%3Csvg%2Fonload%3Dalert(1)%3E"
+        ));
+        other["control"]["url"] = json!(format!("http://{addr}/other?q=harmless"));
+        let parsed = parse_submission(&other)?;
+        let err = submit_finding(
+            &r.ctx(6, true),
+            &parsed.draft,
+            &parsed.proof,
+            &parsed.evidence,
+        )
+        .await
+        .err()
+        .ok_or("must refuse")?;
+        assert!(matches!(err, GateError::IdInUse(id) if id == "F-XSS-1"));
+        assert_eq!(r.store.list_findings()?.len(), 1);
+
+        // The same finding proven again is fine and keeps one row.
+        assert!(matches!(
+            submit(&r.ctx(7, true), &args(addr, r.traffic_id)).await?,
+            GateOutcome::Verified { .. }
+        ));
+        assert_eq!(r.store.list_findings()?.len(), 1);
+        std::fs::remove_dir_all(&r.dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn l3_is_refused_without_a_blob_store_and_stores_nothing() -> TestResult {
+        let (_, server) = reflecting_server();
+        let addr = server.await?;
+        let r = rig(addr)?;
+        let parsed = parse_submission(&args(addr, r.traffic_id))?;
+        let err = submit_finding(
+            &r.ctx(5, false),
+            &parsed.draft,
+            &parsed.proof,
+            &parsed.evidence,
+        )
+        .await
+        .err()
+        .ok_or("L3 needs somewhere to keep its artifacts")?;
+        assert!(matches!(err, GateError::NoBlobStore));
+        assert!(r.store.list_findings()?.is_empty());
+        assert!(r.store.list_finding_triages()?.is_empty());
+        std::fs::remove_dir_all(&r.dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn traffic_for_another_host_does_not_count_as_evidence() -> TestResult {
+        let (hits, server) = reflecting_server();
+        let addr = server.await?;
+        let r = rig(addr)?;
+        let mut elsewhere = traffic();
+        elsewhere.host = "unrelated.example".to_string();
+        let unrelated = r.store.record_traffic(&elsewhere)?;
+        let outcome = submit(&r.ctx(5, true), &args(addr, unrelated)).await?;
+        let GateOutcome::Dismissed { reason, .. } = outcome else {
+            return Err("unrelated traffic must not verify".into());
+        };
+        assert!(
+            matches!(&reason, DismissalReason::EvidenceMissing(why) if why.contains("127.0.0.1"))
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&r.dir)?;
         Ok(())
     }
 }

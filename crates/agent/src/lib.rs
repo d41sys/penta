@@ -23,9 +23,9 @@ pub mod side_question;
 pub mod skill_packages;
 pub mod skills;
 pub mod tabletop;
-mod tool_args;
 #[cfg(test)]
 mod test_support;
+mod tool_args;
 pub mod vault;
 pub mod verifier;
 pub mod workbench_settings;
@@ -60,7 +60,7 @@ pub use cti_refresh::{
 };
 pub use evidence::{
     CodeRef, EvidenceClaim, EvidenceError, MAX_BLOB_HASHES, MAX_CODE_REF_LINES, MAX_CODE_REFS,
-    MAX_TRAFFIC_IDS, check_evidence,
+    MAX_TRAFFIC_IDS, check_evidence, check_traffic_matches_target,
 };
 pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
@@ -303,6 +303,7 @@ mod tests {
                                                 "method": "GET",
                                                 "url": format!("{lab_url_for_llm}/api/invoices/102")
                                             },
+                                            "expected_control_status": 401,
                                             "oracle": {
                                                 "type": "all",
                                                 "oracles": [
@@ -366,6 +367,9 @@ mod tests {
             },
             Some("sk-test".to_string()),
         );
+        let blob_dir = std::env::temp_dir().join(format!("penta-loop-{}", std::process::id()));
+        let blobs = domain::blobs::BlobStore::open(blob_dir.join("live"))?;
+        let replay_blobs = domain::blobs::BlobStore::open(blob_dir.join("replay"))?;
         let cfg = AutonomousConfig::new("sess-idor-live");
         let summary = run_autonomous_loop(
             &backend,
@@ -373,7 +377,7 @@ mod tests {
             "Test /api/invoices/102 for cross-user authorization bypass.",
             &policy,
             &store,
-            None,
+            Some(&blobs),
             &bus,
             &vault,
             None,
@@ -409,12 +413,13 @@ mod tests {
             "Replay assessment",
             &policy,
             &replay_store,
-            None,
+            Some(&replay_blobs),
             &bus,
             &vault,
             None,
         )
         .await?;
+        std::fs::remove_dir_all(&blob_dir)?;
         assert_eq!(replayed.turns_executed, 3);
         assert_eq!(replayed.verified_findings.len(), 1);
         assert_eq!(replayed.verified_findings[0].id, "F-AUTO-IDOR");

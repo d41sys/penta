@@ -43,7 +43,9 @@ mod review;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
 };
-pub use finding_priority::{CatalogStatus, EPSS_CATALOG, FindingCvss4Record, KEV_CATALOG};
+pub use finding_priority::{
+    CatalogStatus, EPSS_CATALOG, FindingCvss4Record, KEV_CATALOG, ProvenFinding,
+};
 pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
     finding_is_open, finding_is_resolved,
@@ -697,8 +699,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
     (review::MIGRATION_0027_NAME, review::MIGRATION_0027_SQL),
     (
-        finding_priority::MIGRATION_0028_NAME,
-        finding_priority::MIGRATION_0028_SQL,
+        finding_priority::MIGRATION_0029_NAME,
+        finding_priority::MIGRATION_0029_SQL,
     ),
 ];
 

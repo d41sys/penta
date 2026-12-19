@@ -79,7 +79,8 @@ pub use cti::{
     EpssEntry, KevEntry, MAX_CTI_ENTRIES, MAX_CTI_FIELD_CHARS, MAX_CTI_JSON_BYTES,
     MAX_IOCS_PER_PATTERN, RansomwareCampaignUse, StixBundleSummary, StixIndicator, StixIoc,
     StixIocKind, StixMalware, StixThreatActor, StixVulnerability, correlate_cti_with_assets,
-    parse_epss_feed, parse_kev_catalog, parse_stix_bundle, validate_epss_probability,
+    normalize_cve_id, parse_epss_feed, parse_kev_catalog, parse_stix_bundle,
+    validate_epss_probability,
 };
 pub use cve_patch_check::{
     CvePatchAdvisory, CvePatchAssessment, CvePatchVerdict, DistroEcosystem, MAX_ADVISORY_PATTERNS,
@@ -202,12 +203,12 @@ pub use store::{
     MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
     OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
     PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord,
-    ProtectionAuditRow, ProviderTelemetrySummary, ProxyPoolRecord, RESOLVED_FINDING_STATUSES,
-    RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord, SseEventRecord,
-    StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TestedSystem, TrafficAnnotationRecord,
-    TrafficRecord, TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow,
-    WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open,
-    finding_is_resolved,
+    ProtectionAuditRow, ProvenFinding, ProviderTelemetrySummary, ProxyPoolRecord,
+    RESOLVED_FINDING_STATUSES, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord,
+    SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord,
+    TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme, TrafficSearchHit,
+    TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow,
+    WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
 };
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
@@ -317,7 +318,7 @@ mod tests {
                 "0025_blob_and_evidence_reference_indexes",
                 "0026_blob_removal_queue",
                 "0027_review_findings",
-                "0028_finding_priority",
+                "0029_finding_priority",
             ]
         );
 

@@ -1360,7 +1360,8 @@ fn parse_unit_interval_number(
     Ok(parsed)
 }
 
-fn normalize_cve_id(raw: &str) -> Result<String, CtiError> {
+/// Canonical `CVE-YYYY-NNNN` form of `raw`, or an error when it is not a CVE id.
+pub fn normalize_cve_id(raw: &str) -> Result<String, CtiError> {
     let candidate = raw.trim().to_ascii_uppercase();
     if is_valid_cve_id(&candidate) {
         Ok(candidate)

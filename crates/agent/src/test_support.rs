@@ -10,11 +10,26 @@ use tokio::net::TcpListener;
 /// What a test server answers: status, body and a delay before answering.
 pub type Reply = (u16, String, Duration);
 
+/// [`serve`] for replies that carry extra response headers.
+pub type RawReply = (u16, Vec<(String, String)>, String, Duration);
+
 /// Serve every connection on a local port; `handler(request_target, nth_request)` decides
 /// the reply. The task ends with the test runtime.
 pub async fn serve<F>(handler: F) -> Result<std::net::SocketAddr, Box<dyn std::error::Error>>
 where
     F: Fn(&str, usize) -> Reply + Send + Sync + 'static,
+{
+    serve_raw(move |target, nth| {
+        let (status, body, delay) = handler(target, nth);
+        (status, Vec::new(), body, delay)
+    })
+    .await
+}
+
+/// Like [`serve`], with response headers.
+pub async fn serve_raw<F>(handler: F) -> Result<std::net::SocketAddr, Box<dyn std::error::Error>>
+where
+    F: Fn(&str, usize) -> RawReply + Send + Sync + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -32,10 +47,11 @@ where
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let target = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let (status, body, delay) = handler(&target, nth);
+                let (status, extra, body, delay) = handler(&target, nth);
                 tokio::time::sleep(delay).await;
+                let extra: String = extra.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
                 let resp = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
