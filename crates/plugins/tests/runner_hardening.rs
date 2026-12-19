@@ -298,7 +298,8 @@ guide: GUIDE.md
 }
 
 #[test]
-fn tier2_container_runs_the_manifest_entrypoint_user_and_workdir_before_the_image() {
+fn tier2_container_runs_the_manifest_entrypoint_user_and_workdir_before_the_image()
+-> Result<(), Box<dyn std::error::Error>> {
     let run = |extra: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let ws = EphemeralPluginDir::create(&std::env::temp_dir(), "tier2-entry")?;
         let manifest = container_manifest(extra)?;
@@ -313,30 +314,41 @@ fn tier2_container_runs_the_manifest_entrypoint_user_and_workdir_before_the_imag
     let image = format!("docker.io/library/tool@sha256:{VALID_DIGEST}");
 
     let argv =
-        run("    entrypoint: [\"tool\", \"--fixed\"]\n    user: \"994:994\"\n    workdir: /tmp")
-            .expect("argv");
+        run("    entrypoint: [\"tool\", \"--fixed\"]\n    user: \"994:994\"\n    workdir: /tmp")?;
     let at = |flag: &str| argv.iter().position(|a| a == flag);
-    let image_at = argv.iter().position(|a| *a == image).expect("image");
-    assert_eq!(argv[at("--entrypoint").expect("--entrypoint") + 1], "tool");
-    assert_eq!(argv[at("--user").expect("--user") + 1], "994:994");
-    assert_eq!(argv[at("--workdir").expect("--workdir") + 1], "/tmp");
+    let image_at = argv
+        .iter()
+        .position(|a| *a == image)
+        .ok_or("the image is in the argv")?;
+    let value = |flag: &str| -> Result<&String, String> {
+        let i = at(flag).ok_or_else(|| format!("{flag} is in the argv"))?;
+        Ok(&argv[i + 1])
+    };
+    assert_eq!(value("--entrypoint")?, "tool");
+    assert_eq!(value("--user")?, "994:994");
+    assert_eq!(value("--workdir")?, "/tmp");
     assert!(at("--entrypoint") < Some(image_at) && at("--user") < Some(image_at));
     // The rest of the entrypoint, then the action's arguments, follow the image.
     assert_eq!(argv[image_at + 1..], ["--fixed", "--flag", "value"]);
 
     // No entrypoint: the image's own runs, and gets the arguments directly.
-    let bare = run("").expect("argv");
+    let bare = run("")?;
     assert!(
         !bare
             .iter()
             .any(|a| a == "--entrypoint" || a == "--user" || a == "--workdir")
     );
-    let image_at = bare.iter().position(|a| *a == image).expect("image");
+    let image_at = bare
+        .iter()
+        .position(|a| *a == image)
+        .ok_or("the image is in the argv")?;
     assert_eq!(bare[image_at + 1..], ["--flag", "value"]);
+    Ok(())
 }
 
 #[test]
-fn tier2_container_rejects_a_non_numeric_user_and_a_relative_or_escaping_workdir() {
+fn tier2_container_rejects_a_non_numeric_user_and_a_relative_or_escaping_workdir()
+-> Result<(), Box<dyn std::error::Error>> {
     for extra in [
         "    user: root",
         "    user: \"994:abc\"",
@@ -344,15 +356,15 @@ fn tier2_container_rejects_a_non_numeric_user_and_a_relative_or_escaping_workdir
         "    workdir: /tmp/../etc",
         "    workdir: \"/tmp; id\"",
     ] {
-        let manifest = container_manifest(extra).expect("parses");
+        let manifest = container_manifest(extra)?;
         assert!(manifest.validate().is_err(), "accepted: {extra}");
     }
     assert!(
-        container_manifest("    user: \"0\"\n    workdir: /tmp")
-            .expect("parses")
+        container_manifest("    user: \"0\"\n    workdir: /tmp")?
             .validate()
             .is_ok()
     );
+    Ok(())
 }
 
 #[test]

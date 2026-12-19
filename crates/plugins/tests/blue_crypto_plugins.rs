@@ -425,7 +425,7 @@ fn sigma_and_volatility_are_source_pinned_tier3_plugins_that_pass_conformance()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = repo_root();
     let examples_dir = root.join("examples/plugins");
-    let registry = PluginRegistry::load(&root.join("registry/registry.json"))?;
+    let registry = PluginRegistry::load(root.join("registry/registry.json"))?;
     let policy =
         ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true).with_passive_only_lock(true);
     let builtins = BTreeMap::from([

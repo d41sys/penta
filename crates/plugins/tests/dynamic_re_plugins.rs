@@ -266,7 +266,7 @@ fn frida_is_a_source_pinned_tier3_plugin_with_hash_locked_requirements()
     let hashes = requirements.matches("--hash=sha256:").count();
     assert!(pins >= 2 && hashes >= pins, "{pins} pins, {hashes} hashes");
 
-    let registry = PluginRegistry::load(&root.join("registry/registry.json"))?;
+    let registry = PluginRegistry::load(root.join("registry/registry.json"))?;
     let reg_entry = registry
         .plugins
         .iter()
