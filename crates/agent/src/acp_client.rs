@@ -81,6 +81,12 @@ pub struct AcpLaunch {
     /// The proxy's CA certificate (PEM), trusted through `NODE_EXTRA_CA_CERTS`, which adds to
     /// the system roots. `SSL_CERT_FILE` would replace them and break the tunneled model API.
     pub ca_cert_path: Option<PathBuf>,
+    /// Run the agent inside this OS sandbox (`policy::wrap_command`): with `proxy_only`, its
+    /// only way out is the proxy, so even a request that skips `HTTP_PROXY` is refused. Its
+    /// `working_dir`, `env_allowlist` and `proxy_url` are replaced with this launch's. Opt-in,
+    /// because an agent that writes outside its folder (a home-folder cache) cannot run in
+    /// the sandbox.
+    pub sandbox: Option<policy::SandboxProfile>,
 }
 
 /// What the agent tells the client while it runs.
@@ -459,12 +465,28 @@ impl AcpClient {
             env.insert(key.to_string(), v);
         }
 
-        let mut cmd = tokio::process::Command::new(&launch.command.program);
-        cmd.args(&launch.command.args)
-            .current_dir(&launch.cwd)
-            .env_clear()
-            .envs(env)
-            .stdin(std::process::Stdio::piped())
+        let mut cmd = match launch.sandbox.clone() {
+            Some(mut profile) => {
+                profile.working_dir = launch.cwd.clone();
+                profile.proxy_url = launch.proxy_url.clone();
+                profile.env_allowlist = env;
+                policy::wrap_command(
+                    &launch.command.program.to_string_lossy(),
+                    &launch.command.args,
+                    &profile,
+                )
+                .map_err(|e| AcpError::Spawn(format!("the agent's sandbox: {e}")))?
+            }
+            None => {
+                let mut cmd = tokio::process::Command::new(&launch.command.program);
+                cmd.args(&launch.command.args)
+                    .current_dir(&launch.cwd)
+                    .env_clear()
+                    .envs(env);
+                cmd
+            }
+        };
+        cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -880,7 +902,55 @@ done
             search_path: Some("/usr/bin:/bin".into()),
             proxy_url: None,
             ca_cert_path: None,
+            sandbox: None,
         }
+    }
+
+    /// An agent that tries to connect straight to `decoy_port`, writes the outcome to `out`, and
+    /// then answers `initialize`.
+    fn probing_agent(decoy_port: u16, out: &std::path::Path) -> String {
+        format!(
+            r#"
+if (exec 3<>/dev/tcp/127.0.0.1/{decoy_port}) 2>/dev/null; then echo open > '{out}'; else echo blocked > '{out}'; fi
+read -r line
+printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}\n'
+sleep 1
+"#,
+            out = out.display()
+        )
+    }
+
+    /// With a proxy-only sandbox the agent's direct connection fails; without one it succeeds.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_sandboxed_agent_cannot_connect_around_the_proxy() -> TestResult {
+        if policy::detect_sandbox_backend(true) != policy::SandboxBackend::MacOsSeatbelt {
+            return Ok(());
+        }
+        let decoy = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let dir = std::env::temp_dir().join(format!("penta-acp-sbx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let mut outcomes = Vec::new();
+        for sandboxed in [false, true] {
+            let out = dir.join(format!("out-{sandboxed}"));
+            let mut launch = sh_launch(&probing_agent(decoy.local_addr()?.port(), &out), &[]);
+            launch.cwd = dir.clone();
+            launch.proxy_url = Some(format!("http://{}", proxy.local_addr()?));
+            if sandboxed {
+                let mut profile = policy::SandboxProfile::for_workspace(dir.clone(), None);
+                profile.proxy_only = true;
+                launch.sandbox = Some(profile);
+            }
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let client = AcpClient::spawn(launch, tx)?;
+            client.initialize().await?;
+            outcomes.push(std::fs::read_to_string(&out)?.trim().to_string());
+            client.shutdown().await;
+        }
+        assert_eq!(outcomes, ["open", "blocked"]);
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
     }
 
     fn chunk_text(event: &AcpEvent) -> Option<String> {

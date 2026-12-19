@@ -7,6 +7,8 @@
 //! - Workspace custom `SKILL.md` + active `task_goals` injection, shared `Arc<EgressPacer>`, streaming
 //! - Pooled `/btw` side-question failover with zero tool definitions and nonce framing
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -513,7 +515,7 @@ async fn stagnation_detector_triggers_and_resets_and_redirects_autonomous_loop()
         &cfg,
         "Run assessment",
         &ctx,
-        &AutonomousRunOptions::default(),
+        &AutonomousRunOptions::new().with_engagement(common::active_engagement()),
     )
     .await?;
 
@@ -748,7 +750,7 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
         &cfg,
         "Verify coverage and hypothesis invariants",
         &ctx,
-        &AutonomousRunOptions::default(),
+        &AutonomousRunOptions::new().with_engagement(common::active_engagement()),
     )
     .await?;
     assert_eq!(summary.turns_executed, 4);
@@ -881,6 +883,7 @@ async fn workspace_skills_and_active_task_goals_injected_with_shared_pacer_and_s
         proxy_url: None,
     };
     let options = AutonomousRunOptions::new()
+        .with_engagement(common::active_engagement())
         .with_workspace_dir(&ws_dir)
         .with_pacer(shared_pacer)
         .with_stream_callback(cb);
