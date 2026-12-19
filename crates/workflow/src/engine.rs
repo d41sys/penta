@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent::{
     AutonomousConfig, CredentialVault, LlmBackend, list_playbook_skills,
-    run_autonomous_loop_with_vault, run_two_phase_assessment,
+    run_autonomous_loop_with_vault,
 };
 use domain::{
     Actor, AssetKind, AssetNode, BlobStore, EventBus, EventKind, ExplorationKind, ExplorationNode,
@@ -757,52 +757,17 @@ pub async fn run_workflow_with_hooks(
                 }
             }
             WorkflowNodeKind::VerifyPoc => {
-                if let Some(ref target) = ctx.target_url
-                    && !guard.state.passive_only_enforced
-                {
-                    match tokio::time::timeout(
-                        remaining,
-                        run_two_phase_assessment(
-                            target,
-                            &effective_policy,
-                            runtime.store,
-                            runtime.bus,
-                            runtime.vault,
-                            runtime.registry,
-                            ctx.proxy_url.as_deref(),
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(report)) => {
-                            guard.state.verified_findings_count = report.verified_findings.len();
-                            Ok(format!(
-                                "PoC oracle verified {} finding(s) on {target}",
-                                report.verified_findings.len()
-                            ))
-                        }
-                        Ok(Err(e)) => Err((NodeExecutionStatus::Failed, e)),
-                        Err(_) => Err((
-                            NodeExecutionStatus::Failed,
-                            format!(
-                                "workflow wall-clock timeout ({}s) exceeded during node '{}'",
-                                spec.safety.wall_clock_timeout_sec, node.id
-                            ),
-                        )),
-                    }
-                } else {
-                    let verified = runtime
-                        .store
-                        .list_findings()
-                        .map_err(|e| WorkflowEngineError::Store(e.to_string()))?
-                        .into_iter()
-                        .filter(|f| f.status.eq_ignore_ascii_case("verified"))
-                        .count();
-                    guard.state.verified_findings_count = verified;
-                    Ok(format!(
-                        "PoC oracle confirmed {verified} verified finding(s) in ledger (passive/offline mode)"
-                    ))
-                }
+                let verified = runtime
+                    .store
+                    .list_findings()
+                    .map_err(|e| WorkflowEngineError::Store(e.to_string()))?
+                    .into_iter()
+                    .filter(|f| f.status.eq_ignore_ascii_case("verified"))
+                    .count();
+                guard.state.verified_findings_count = verified;
+                Ok(format!(
+                    "PoC oracle confirmed {verified} verified finding(s) in ledger"
+                ))
             }
             WorkflowNodeKind::ExportReport => {
                 let findings = runtime

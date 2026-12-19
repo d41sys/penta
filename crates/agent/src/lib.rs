@@ -1,4 +1,4 @@
-//! Upper intelligence layer: 2-phase LLM orchestration, model-tier routing, AES-GCM AAD
+//! Upper intelligence layer: LLM orchestration, model-tier routing, AES-GCM AAD
 //! Credential Vault, PoC Verifier Gate, Minimal Mentor Lens, and ACP client.
 
 pub mod acp;
@@ -12,7 +12,6 @@ pub mod knowledge;
 pub mod lesson_gate;
 pub mod llm;
 pub mod mentor;
-pub mod planner;
 pub mod pool;
 pub mod routing;
 pub mod self_debug;
@@ -67,7 +66,6 @@ pub use lesson_gate::{
 };
 pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, ReasoningEffort, TaskTier};
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
-pub use planner::{AssessmentReport, run_two_phase_assessment};
 pub use pool::{
     AgentStreamChunk, BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry, MAX_SSE_CHUNKS,
     MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
@@ -190,32 +188,6 @@ mod tests {
             ),
             PolicyDecision::RequireApproval { .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn two_phase_assessment_verifies_all_four_starter_lab_vulnerabilities()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let lab = start_practice_lab(0).await?;
-        let policy = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true);
-        let store = WorkspaceStore::open_in_memory()?;
-        let bus = EventBus::new();
-        let mut vault = CredentialVault::generate_ephemeral();
-        vault.store_role_secret(
-            "alice",
-            AuthRole::UserA,
-            "Authorization",
-            "Bearer demo-token-alice",
-        )?;
-
-        let report =
-            run_two_phase_assessment(&lab.base_url(), &policy, &store, &bus, &vault, None, None)
-                .await?;
-
-        assert_eq!(report.verified_findings.len(), 4);
-        assert!(report.discovered_assets >= 5);
-        assert_eq!(store.list_findings()?.len(), 4);
-        lab.shutdown();
-        Ok(())
     }
 
     #[tokio::test]

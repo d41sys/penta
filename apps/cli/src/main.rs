@@ -15,9 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
-    AuthRole, AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
+    AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
     ReplayLlmBackend, ScanFormat, ingest_scan_output, run_autonomous_loop,
-    run_two_phase_assessment,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
@@ -29,10 +28,10 @@ use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
 use domain::{
     AssetGraph, BlobStore, EventBus, ExportRedactionGate, ExportRedactor, FindingRecord,
     FindingRetestInput, HeaderList, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
-    enrich_findings_with_retests, export_executive_report_html, export_finding_markdown_redacted,
-    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_traffic_har, export_traffic_har_redacted, export_workspace_archive, import_traffic_har,
-    init_workspace, load_manifest, redact_enriched_findings, restore_workspace_archive, sha256_hex,
+    enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
+    export_findings_json, export_findings_markdown, export_findings_sarif, export_traffic_har,
+    export_traffic_har_redacted, export_workspace_archive, import_traffic_har, load_manifest,
+    redact_enriched_findings, restore_workspace_archive, sha256_hex,
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
@@ -92,16 +91,6 @@ enum Commands {
     Lab {
         #[command(subcommand)]
         action: LabCommands,
-    },
-    /// Run a scoped 2-phase assessment (or self-contained --lab demo run).
-    Run {
-        #[arg(long)]
-        workspace: PathBuf,
-        #[arg(long)]
-        target: Option<String>,
-        /// Boot an ephemeral bundled local Practice Lab and assess it end-to-end.
-        #[arg(long)]
-        lab: bool,
     },
     /// Start the local scoped MITM recording proxy for a workspace.
     Proxy {
@@ -2626,11 +2615,6 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
         },
-        Commands::Run {
-            workspace,
-            target,
-            lab,
-        } => run_assessment_cmd(&workspace, target.as_deref(), lab).await,
         Commands::Proxy { workspace, listen } => {
             let listen_addr = validate_loopback_listen_addr(&listen)?;
             let layout = WorkspaceLayout::from_root(&workspace);
@@ -3562,81 +3546,6 @@ async fn execute(cli: Cli) -> Result<(), String> {
     }
 }
 
-async fn run_assessment_cmd(
-    workspace: &Path,
-    target: Option<&str>,
-    lab_mode: bool,
-) -> Result<(), String> {
-    let layout = if workspace.join("penta.yaml").exists() {
-        WorkspaceLayout::from_root(workspace)
-    } else {
-        let name = workspace
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("workspace");
-        let seed = target.map_or_else(Vec::new, |t| vec![t.to_string()]);
-        init_workspace(workspace, name, &seed).map_err(|e| e.to_string())?
-    };
-
-    let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-    let base_policy = scope_policy_from_manifest(&manifest);
-    if base_policy.passive_only_lock() {
-        return Err(
-            "passive_only_lock is active (NIST SP 800-82 safety lock): active two-phase assessment (`penta run`) is denied"
-                .to_string(),
-        );
-    }
-
-    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-    let bus = EventBus::new();
-    let mut vault = CredentialVault::generate_ephemeral();
-
-    let (base_url, policy, running_lab) = if lab_mode {
-        let lab = start_practice_lab(0).await.map_err(|e| e.to_string())?;
-        let url = lab.base_url();
-        let pol = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true)
-            .with_passive_only_lock(base_policy.passive_only_lock());
-        vault
-            .store_role_secret(
-                "alice",
-                AuthRole::UserA,
-                "Authorization",
-                "Bearer demo-token-alice",
-            )
-            .map_err(|e| e.to_string())?;
-        (url, pol, Some(lab))
-    } else {
-        let url = target
-            .ok_or_else(|| "either --target <url> or --lab must be specified".to_string())?
-            .to_string();
-        (url, base_policy, None)
-    };
-
-    let report =
-        run_two_phase_assessment(&base_url, &policy, &store, &bus, &vault, None, None).await?;
-    let export_redactor = CliExportRedactor::new(Vec::new());
-    for finding in &report.verified_findings {
-        let _ = export_finding_markdown_redacted(&layout, finding, &export_redactor);
-    }
-
-    println!("Assessment complete against {}", report.target_url);
-    println!("  Discovered assets:  {}", report.discovered_assets);
-    println!("  Verified findings:  {}", report.verified_findings.len());
-    for f in &report.verified_findings {
-        println!(
-            "    - [{}] {} ({})",
-            f.severity.to_uppercase(),
-            f.title,
-            f.vuln_class
-        );
-    }
-
-    if let Some(lab) = running_lab {
-        lab.shutdown();
-    }
-    Ok(())
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum BoundedLine {
     Eof,
@@ -3838,6 +3747,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::init_workspace;
 
     #[test]
     fn sarif_export_produces_valid_2_1_0_structure() {
