@@ -233,6 +233,7 @@ dependencies = [
  "proxy",
  "rand 0.9.5",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

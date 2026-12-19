@@ -553,6 +553,7 @@ pub(crate) fn llm_pool_entries(host: &Host, mut primary: LlmPoolEntry) -> Vec<Ll
             api_key: secrets.get(&provider_key_slot(&p.id)).cloned(),
             enabled: true,
             priority,
+            limits_override: None,
         })
         .collect();
     std::iter::once(primary).chain(fallbacks).collect()

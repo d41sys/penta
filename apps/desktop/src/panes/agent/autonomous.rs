@@ -732,6 +732,7 @@ pub(super) fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result
                 api_key: (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key),
                 enabled: true,
                 priority: 0,
+                limits_override: None,
             },
             name: cfg.name,
             kind: cfg.provider,
@@ -750,6 +751,7 @@ pub(super) fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result
                 api_key: None,
                 enabled: true,
                 priority: 0,
+                limits_override: None,
             },
             name: "Ollama".to_string(),
             kind: LlmKind::Ollama,
@@ -901,6 +903,7 @@ async fn run_autonomous_task(req: RunRequest) {
                             );
                         }
                     }
+                    AgentRunEvent::Compacted(_) => {}
                 }
             }
             notify_ui(&event_ui, chat_id, Refresh::Chat);

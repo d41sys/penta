@@ -153,6 +153,32 @@ impl CredentialVault {
             .map_err(|_| VaultError::DecryptFailed)
     }
 
+    /// Every stored secret as it can appear in plain text: the header value, the token of a
+    /// `Scheme token` value, and each `;`-, `=`- or space-delimited component of at least 8
+    /// characters (a cookie echoed in pieces). Encoded echoes (URL-encoded, base64) are out of
+    /// scope. For scrubbing text that leaves the process.
+    #[must_use]
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut values = std::collections::BTreeSet::new();
+        for sealed in self.entries.values() {
+            let Ok(value) = self.unseal_record(sealed) else {
+                continue;
+            };
+            for part in value.split([';', '=', ' ']) {
+                let part = part.trim();
+                if part.len() >= 8 {
+                    values.insert(part.to_string());
+                }
+            }
+            if value.len() >= 4 {
+                values.insert(value);
+            }
+        }
+        let mut values: Vec<String> = values.into_iter().collect();
+        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        values
+    }
+
     pub fn header_for_role(&self, role: AuthRole) -> Result<(String, String), VaultError> {
         let sealed = self
             .entries
@@ -289,5 +315,21 @@ mod tests {
             vault.store_role_secret("c5", AuthRole::UserA, "Authorization", "Bearer ok\0null"),
             Err(VaultError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn secret_values_include_delimited_components_of_a_cookie() -> Result<(), VaultError> {
+        let mut vault = CredentialVault::generate_ephemeral();
+        vault.store_role_secret(
+            "c",
+            AuthRole::UserA,
+            "Cookie",
+            "session=abcdefgh12345678; theme=dark",
+        )?;
+        let values = vault.secret_values();
+        assert!(values.contains(&"session=abcdefgh12345678; theme=dark".to_string()));
+        assert!(values.contains(&"abcdefgh12345678".to_string()));
+        assert!(!values.iter().any(|v| v == "dark"));
+        Ok(())
     }
 }

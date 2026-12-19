@@ -1,6 +1,6 @@
 //! End-to-end Sprint 2 & Sprint 3 integration tests:
 //! 1. White-Box + Black-Box hybrid workflow (`web-full-audit`): correlates local repo routes + detects
-//!    hardcoded secrets + exploits live `penta-lab` through PoC oracle + exports redacted report.
+//!    hardcoded secrets + counts the verified findings in the ledger + exports redacted report.
 //! 2. OT/ICS `hardware-ot-purple` workflow enforces hard NIST SP 800-82 `passive_only_lock`.
 //! 3. 6-Suite consolidated `registry/registry.json` + Layer-0 Data Packs + Living Findings dedup.
 
@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent::{AuthRole, CredentialVault, evaluate_acp_permission};
 use domain::{
-    AssetKind, BlobStore, EventBus, EventKind, HeaderList, WorkspaceLayout, WorkspaceStore,
-    init_workspace, lookup_living_remediation,
+    AssetKind, BlobStore, EventBus, EventKind, FindingRecord, HeaderList, WorkspaceLayout,
+    WorkspaceStore, init_workspace, lookup_living_remediation,
 };
 use lab::start_practice_lab;
 use plugins::mcp::evaluate_mcp_tool_policy;
@@ -63,6 +63,25 @@ async fn whitebox_plus_blackbox_workflow_runs_end_to_end_against_live_lab()
     let blobs = BlobStore::open(&layout.blobs_dir)?;
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+    // The PoC node reports the verified findings of the ledger; it sends no probes of its own.
+    for (id, status) in [
+        ("F-1", "verified"),
+        ("F-2", "verified"),
+        ("F-3", "candidate"),
+    ] {
+        store.upsert_finding(&FindingRecord {
+            id: id.to_string(),
+            title: format!("Finding {id}"),
+            severity: "high".to_string(),
+            vuln_class: "CWE-639".to_string(),
+            status: status.to_string(),
+            asset_id: None,
+            traffic_id: None,
+            summary: String::new(),
+            poc_script: None,
+            created_at_ms: 0,
+        })?;
+    }
 
     let mut vault = CredentialVault::generate_ephemeral();
     vault.store_role_secret(
@@ -104,8 +123,8 @@ async fn whitebox_plus_blackbox_workflow_runs_end_to_end_against_live_lab()
         "3-stage secret scanner must flag leaked GitHub PAT"
     );
     assert_eq!(
-        state.verified_findings_count, 4,
-        "PoC verification oracle must verify all 4 live lab vulnerabilities"
+        state.verified_findings_count, 2,
+        "the PoC node counts the verified findings of the ledger, not candidates"
     );
 
     // Confirm cross-plane AssetGraph recorded Repository, ExposedSecret, Origin, and Endpoints

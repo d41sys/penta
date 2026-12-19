@@ -32,17 +32,19 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
+use crate::compaction::{self, CompactionError, CompactionJob, CompactionReport};
 use crate::fingerprint::compute_finding_fingerprint;
 use crate::guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
 };
 use crate::knowledge::search_knowledge;
 use crate::llm::{
-    LlmError, LlmProviderKind, MAX_LLM_JSON_RESPONSE_BYTES, ModelProfile, ReasoningEffort,
-    build_llm_http_client, read_bounded_json_response,
+    LlmError, LlmProviderKind, MAX_LLM_JSON_RESPONSE_BYTES, ModelLimits, ModelProfile,
+    ReasoningEffort, build_llm_http_client, read_bounded_json_response,
 };
 use crate::pool::{AgentStreamChunk, PoolTurnTelemetry, StreamCallback, stream_http_completion};
 use crate::skills::list_playbook_skills;
+use crate::tool_args;
 use crate::vault::{AuthRole, CredentialVault};
 use crate::verifier::{FindingStage, HttpPocSpec, verify_http_poc};
 
@@ -150,11 +152,39 @@ pub struct TokenUsage {
     pub completion_tokens: u64,
 }
 
+/// Why a model reply ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    /// The model finished. Also what recordings made before this field existed load as.
+    #[default]
+    Stop,
+    ToolUse,
+    /// The reply hit the output-token cap and may be cut mid-sentence or mid-call.
+    Length,
+    Other,
+}
+
+impl FinishReason {
+    /// Reads the provider's own stop word (`stop_reason` / `finish_reason`).
+    #[must_use]
+    pub fn from_provider(raw: Option<&str>) -> Self {
+        match raw {
+            None | Some("stop" | "end_turn" | "stop_sequence") => Self::Stop,
+            Some("tool_use" | "tool_calls" | "function_call") => Self::ToolUse,
+            Some("length" | "max_tokens") => Self::Length,
+            Some(_) => Self::Other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmTurnResponse {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: TokenUsage,
+    #[serde(default)]
+    pub finish: FinishReason,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +238,17 @@ pub trait LlmBackend: Send + Sync {
     fn last_turn_telemetry(&self) -> Option<PoolTurnTelemetry> {
         None
     }
+
+    /// Context window and reply cap of the model behind this backend.
+    fn limits(&self) -> ModelLimits {
+        ModelLimits::DEFAULT
+    }
+
+    /// Whether `complete` may be asked for a compaction summary. A backend that replays
+    /// recorded turns cannot: the extra request would take a recorded turn of the run.
+    fn supports_summary(&self) -> bool {
+        true
+    }
 }
 
 /// Live HTTP LLM backend supporting Anthropic Messages API and OpenAI/Ollama Chat Completions API.
@@ -243,9 +284,9 @@ impl HttpLlmBackend {
         let client =
             build_llm_http_client(std::time::Duration::from_secs(60)).map_err(|e| e.to_string());
         Self {
+            max_tokens: profile.limits().max_output_tokens,
             profile,
             api_key,
-            max_tokens: MAX_COMPLETION_TOKENS,
             reasoning_effort: None,
             client,
         }
@@ -258,9 +299,9 @@ impl HttpLlmBackend {
         client: reqwest::Client,
     ) -> Self {
         Self {
+            max_tokens: profile.limits().max_output_tokens,
             profile,
             api_key,
-            max_tokens: MAX_COMPLETION_TOKENS,
             reasoning_effort: None,
             client: Ok(client),
         }
@@ -360,6 +401,10 @@ impl LlmBackend for HttpLlmBackend {
     ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
         Box::pin(async move { self.complete_streaming(messages, tools, on_chunk).await })
     }
+
+    fn limits(&self) -> ModelLimits {
+        self.profile.limits()
+    }
 }
 
 /// Deterministic offline replay backend powered by recorded `llm_sessions` turns (`llmrec`).
@@ -368,6 +413,7 @@ pub struct ReplayLlmBackend {
     provider: String,
     model: String,
     turns: Mutex<VecDeque<LlmTurnResponse>>,
+    limits: ModelLimits,
 }
 
 impl ReplayLlmBackend {
@@ -392,7 +438,15 @@ impl ReplayLlmBackend {
             provider,
             model,
             turns: Mutex::new(queue),
+            limits: ModelLimits::DEFAULT,
         })
+    }
+
+    /// The limits of the recorded model, so the replay compacts where the recording did.
+    #[must_use]
+    pub fn with_limits(mut self, limits: ModelLimits) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
@@ -403,6 +457,14 @@ impl LlmBackend for ReplayLlmBackend {
 
     fn model_label(&self) -> String {
         self.model.clone()
+    }
+
+    fn supports_summary(&self) -> bool {
+        false
+    }
+
+    fn limits(&self) -> ModelLimits {
+        self.limits
     }
 
     fn complete<'a>(
@@ -581,6 +643,8 @@ pub enum AgentRunEvent {
         /// Rejected by the operator or cancelled; the tool did not run.
         rejected: bool,
     },
+    /// Earlier turns were replaced by a checkpoint (or dropped, when the summary failed).
+    Compacted(CompactionReport),
 }
 
 pub type AgentEventCallback = Arc<dyn Fn(AgentRunEvent) + Send + Sync>;
@@ -601,6 +665,8 @@ pub enum StopReason {
     GoalImpossible,
     TurnLimit,
     Cancelled,
+    /// The last reply hit the output-token cap and carried no tool call: it is not an answer.
+    CutOff,
 }
 
 /// Name of the tool a goal-mode run ends with.
@@ -712,7 +778,7 @@ fn finish_goal_schema() -> ToolSchema {
     }
 }
 
-async fn cancellation(flag: Option<&AtomicBool>) {
+pub(crate) async fn cancellation(flag: Option<&AtomicBool>) {
     match flag {
         Some(flag) => {
             while !flag.load(Ordering::Relaxed) {
@@ -949,6 +1015,17 @@ pub async fn run_autonomous_loop_with_vault(
 }
 
 /// The goal of a run: only the autonomous agent works toward one.
+/// The most messages a request keeps before old turns are dropped without a summary. A backend
+/// that can summarize is limited by the context window instead, so the count is only a hard
+/// safety cap there.
+fn history_cap(config: &AutonomousConfig, summarizing: bool) -> usize {
+    if summarizing {
+        config.max_history_messages.saturating_mul(4)
+    } else {
+        config.max_history_messages
+    }
+}
+
 fn effective_goal(options: &AutonomousRunOptions) -> Option<&str> {
     options
         .goal
@@ -1107,17 +1184,10 @@ pub fn preview_request(
         tools,
         mut objective_idx,
     } = prepare_request(config, objective, store, options, &run_nonce);
-    drop_prior_turns(
-        &mut messages,
-        &mut objective_idx,
-        config.max_history_messages,
-    );
-    compact_history(&mut messages, config.max_history_messages);
+    drop_prior_turns(&mut messages, &mut objective_idx, history_cap(config, true));
+    compact_history(&mut messages, history_cap(config, true));
     RequestPreview { messages, tools }
 }
-
-/// The most tokens a model call may write back.
-pub const MAX_COMPLETION_TOKENS: u32 = 2048;
 
 /// The body a streamed call to `provider` carries: the exact bytes `HttpLlmBackend` and
 /// `LlmPool` post for these messages and tools.
@@ -1125,6 +1195,7 @@ pub const MAX_COMPLETION_TOKENS: u32 = 2048;
 pub fn request_body(
     provider: LlmProviderKind,
     model: &str,
+    limits: ModelLimits,
     effort: Option<ReasoningEffort>,
     messages: &[AgentMessage],
     tools: &[ToolSchema],
@@ -1132,7 +1203,7 @@ pub fn request_body(
     provider_request_body(
         provider,
         model,
-        MAX_COMPLETION_TOKENS,
+        limits.max_output_tokens,
         effort,
         messages,
         tools,
@@ -1182,6 +1253,11 @@ pub async fn run_autonomous_loop_with_options(
         }
     };
 
+    let limits = backend.limits();
+    let keep_tail = (config.max_history_messages / 3).clamp(6, 16);
+    let count_cap = history_cap(config, backend.supports_summary());
+    let secrets = ctx.vault.secret_values();
+    let mut next_summary_at = 0_usize;
     let mut total_prompt = 0_u64;
     let mut total_completion = 0_u64;
     let mut tool_calls_executed = 0_usize;
@@ -1191,29 +1267,80 @@ pub async fn run_autonomous_loop_with_options(
     let mut stop_reason = StopReason::TurnLimit;
 
     for turn_idx in 0..config.max_turns {
-        drop_prior_turns(
-            &mut messages,
-            &mut objective_idx,
-            config.max_history_messages,
-        );
-        compact_history(&mut messages, config.max_history_messages);
+        drop_prior_turns(&mut messages, &mut objective_idx, count_cap);
+        // The model writes a summary only when the request nears the window; the message
+        // count is a hard cap that drops old turns for free (`compact_history` below). A
+        // failed summary is not retried until the history has grown by a tail's worth.
+        if messages.len() >= next_summary_at
+            && compaction::needs_compaction(&messages, &tools, &limits)
+        {
+            let (usage, summarized) = shrink_history(
+                &CompactionJob {
+                    backend,
+                    limits,
+                    tools: &tools,
+                    objective_idx,
+                    keep_tail,
+                    secrets: &secrets,
+                    token_room: config
+                        .max_total_tokens
+                        .saturating_sub(total_prompt.saturating_add(total_completion)),
+                },
+                &mut messages,
+                cancel,
+                &emit,
+            )
+            .await;
+            if !summarized {
+                next_summary_at = messages.len() + keep_tail;
+            }
+            total_prompt = total_prompt.saturating_add(usage.prompt_tokens);
+            total_completion = total_completion.saturating_add(usage.completion_tokens);
+        }
+        compact_history(&mut messages, count_cap);
         if is_cancelled() {
             stop_reason = StopReason::Cancelled;
             break;
         }
 
-        let completion = async {
-            if let Some(cb) = &options.stream_callback {
-                backend
-                    .complete_stream(&messages, &tools, Some(Arc::clone(cb)))
-                    .await
-            } else {
-                backend.complete(&messages, &tools).await
+        // A context overflow is retried twice: once with every tool result cut to 2 KiB, then
+        // after a forced compaction.
+        let mut overflow_retries = 0_u8;
+        let response = loop {
+            let completion = complete_turn(backend, &messages, &tools, options);
+            let outcome = tokio::select! {
+                outcome = completion => Some(outcome),
+                () = cancellation(cancel) => None,
+            };
+            match outcome {
+                Some(Err(LlmError::ContextOverflow(_))) if overflow_retries < 2 => {
+                    overflow_retries += 1;
+                    if overflow_retries == 1 {
+                        compaction::cut_tool_results(&mut messages, compaction::CUT_RESULT_BYTES);
+                    } else {
+                        let (usage, _) = shrink_history(
+                            &CompactionJob {
+                                backend,
+                                limits,
+                                tools: &tools,
+                                objective_idx,
+                                keep_tail,
+                                secrets: &secrets,
+                                token_room: config
+                                    .max_total_tokens
+                                    .saturating_sub(total_prompt.saturating_add(total_completion)),
+                            },
+                            &mut messages,
+                            cancel,
+                            &emit,
+                        )
+                        .await;
+                        total_prompt = total_prompt.saturating_add(usage.prompt_tokens);
+                        total_completion = total_completion.saturating_add(usage.completion_tokens);
+                    }
+                }
+                other => break other,
             }
-        };
-        let response = tokio::select! {
-            response = completion => Some(response),
-            () = cancellation(cancel) => None,
         };
         let Some(response) = response else {
             stop_reason = StopReason::Cancelled;
@@ -1233,7 +1360,7 @@ pub async fn run_autonomous_loop_with_options(
         total_completion = total_completion.saturating_add(response.usage.completion_tokens);
 
         if config.record_turns {
-            let _ = ctx.store.record_llm_turn(&LlmTurnRecord {
+            let recorded = ctx.store.record_llm_turn(&LlmTurnRecord {
                 id: 0,
                 session_id: config.session_id.clone(),
                 turn_index: i64::try_from(turn_idx).unwrap_or(0),
@@ -1246,6 +1373,14 @@ pub async fn run_autonomous_loop_with_options(
                 prompt_tokens: response.usage.prompt_tokens,
                 completion_tokens: response.usage.completion_tokens,
             });
+            if let Err(e) = recorded {
+                return Err(store_failure(
+                    ctx.bus,
+                    &config.session_id,
+                    turn_idx + 1,
+                    &format!("failed to record LLM turn: {e}"),
+                ));
+            }
         }
 
         ctx.bus.publish_with_payload(
@@ -1291,6 +1426,10 @@ pub async fn run_autonomous_loop_with_options(
 
         if response.tool_calls.is_empty() {
             final_answer = response.content;
+            if response.finish == FinishReason::Length {
+                stop_reason = StopReason::CutOff;
+                break;
+            }
             if goal.is_some() {
                 messages.push(AgentMessage::User {
                     content: GOAL_NUDGE.to_string(),
@@ -1302,6 +1441,7 @@ pub async fn run_autonomous_loop_with_options(
         }
 
         let mut finished_goal = None;
+        let reply_cut_off = response.finish == FinishReason::Length;
         for call in &response.tool_calls {
             let skip = |messages: &mut Vec<AgentMessage>, result: String| {
                 emit(AgentRunEvent::ToolResult {
@@ -1316,13 +1456,17 @@ pub async fn run_autonomous_loop_with_options(
                 });
             };
             if is_cancelled() {
-                skip(
-                    &mut messages,
-                    "Cancelled by the operator; the tool did not run.".into(),
-                );
+                skip(&mut messages, CANCELLED_NOT_RUN.into());
                 continue;
             }
             emit(AgentRunEvent::ToolCall { call: call.clone() });
+            if reply_cut_off {
+                skip(
+                    &mut messages,
+                    "Not run: the reply was cut off at the output limit, so the arguments of this call may be incomplete. Send a shorter call.".into(),
+                );
+                continue;
+            }
             if options.mode != RunMode::Act && !tools.iter().any(|t| t.name == call.name) {
                 skip(
                     &mut messages,
@@ -1331,6 +1475,12 @@ pub async fn run_autonomous_loop_with_options(
                         call.name
                     ),
                 );
+                continue;
+            }
+            if let Some(schema) = tools.iter().find(|t| t.name == call.name)
+                && let Err(message) = tool_args::validate_arguments(schema, &call.arguments)
+            {
+                skip(&mut messages, format!("Not run: {message}"));
                 continue;
             }
             if goal.is_some() && call.name == FINISH_GOAL_TOOL {
@@ -1369,7 +1519,7 @@ pub async fn run_autonomous_loop_with_options(
                 };
                 if let ToolDecision::Reject { message } = decision {
                     let result = if is_cancelled() {
-                        "Cancelled by the operator; the tool did not run.".to_string()
+                        CANCELLED_NOT_RUN.to_string()
                     } else {
                         match message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
                             Some(m) => format!(
@@ -1390,14 +1540,30 @@ pub async fn run_autonomous_loop_with_options(
                 json!({ "session_id": config.session_id, "tool": call.name, "call_id": call.id }),
             );
 
-            let (mut result_text, maybe_finding) = execute_agent_tool(
-                call,
-                &run_nonce,
-                pacer.as_ref(),
-                ctx,
-                options.remote_mcp.as_deref(),
-            )
-            .await;
+            let mut store_fault = None;
+            let outcome = tokio::select! {
+                outcome = execute_agent_tool(
+                    call,
+                    &run_nonce,
+                    pacer.as_ref(),
+                    ctx,
+                    options.remote_mcp.as_deref(),
+                    &mut store_fault,
+                ) => Some(outcome),
+                () = cancellation(cancel) => None,
+            };
+            if let Some(fault) = store_fault {
+                return Err(store_failure(
+                    ctx.bus,
+                    &config.session_id,
+                    turn_idx + 1,
+                    &fault,
+                ));
+            }
+            let Some((mut result_text, maybe_finding)) = outcome else {
+                skip(&mut messages, CANCELLED_NOT_RUN.into());
+                continue;
+            };
 
             let canonical_args = serde_json::to_string(&call.arguments).unwrap_or_default();
             if let Some(nudge) = anti_poll.observe(&call.name, &canonical_args, &result_text) {
@@ -1461,6 +1627,7 @@ async fn execute_agent_tool(
     pacer: &EgressPacer,
     ctx: &AutonomousContext<'_>,
     remote_mcp: Option<&RemoteMcpRegistry>,
+    store_fault: &mut Option<String>,
 ) -> (String, Option<FindingRecord>) {
     let policy = ctx.policy;
     let store = ctx.store;
@@ -1684,27 +1851,43 @@ async fn execute_agent_tool(
                             poc_script: Some(outcome.curl_command.clone()),
                             created_at_ms: now_ms(),
                         };
-                        let _ = store.upsert_finding(&finding);
-                        let _ = store.upsert_finding_triage(&FindingTriageRecord {
+                        if let Err(e) = store.upsert_finding(&finding) {
+                            return (store_failed(store_fault, "the finding", &e), None);
+                        }
+                        if let Err(e) = store.upsert_finding_triage(&FindingTriageRecord {
                             finding_id: finding_id.clone(),
                             fingerprint: fp,
                             poe_level: "L3".to_string(),
                             triage_status: "confirmed".to_string(),
                             verification_note: "Verified by deterministic PoC replay.".to_string(),
                             updated_at_ms: now_ms(),
-                        });
+                        }) {
+                            return (store_failed(store_fault, "the finding triage", &e), None);
+                        }
                         // Pinned from writing the evidence until the row names it.
                         let pin = domain::blobs::pin();
-                        let _ = store.record_poc_replay(&PocReplayRecord {
+                        let evidence_blob_hash = match blobs {
+                            Some(b) => match b.put(outcome.evidence_excerpt.as_bytes(), &pin) {
+                                Ok(hash) => Some(hash),
+                                Err(e) => {
+                                    return (
+                                        store_failed(store_fault, "the PoC evidence", &e),
+                                        None,
+                                    );
+                                }
+                            },
+                            None => None,
+                        };
+                        if let Err(e) = store.record_poc_replay(&PocReplayRecord {
                             id: 0,
                             finding_id,
                             timestamp_ms: now_ms(),
                             passed: true,
                             exit_code: 0,
-                            evidence_blob_hash: blobs.and_then(|b| {
-                                b.put(outcome.evidence_excerpt.as_bytes(), &pin).ok()
-                            }),
-                        });
+                            evidence_blob_hash,
+                        }) {
+                            return (store_failed(store_fault, "the PoC replay", &e), None);
+                        }
                         drop(pin);
                         bus.publish(Actor::Agent, EventKind::FindingVerified, &title);
                         (
@@ -1837,7 +2020,7 @@ async fn execute_agent_tool(
             };
             match store.upsert_hypothesis(&rec) {
                 Ok(()) => (format!("Saved hypothesis '{id}'"), None),
-                Err(e) => (format!("upsert_hypothesis error: {e}"), None),
+                Err(e) => (store_failed(store_fault, "the hypothesis", &e), None),
             }
         }
         "record_coverage" => {
@@ -1897,7 +2080,7 @@ async fn execute_agent_tool(
                     ),
                     None,
                 ),
-                Err(e) => (format!("record_coverage error: {e}"), None),
+                Err(e) => (store_failed(store_fault, "the coverage entry", &e), None),
             }
         }
         other => {
@@ -1914,6 +2097,80 @@ async fn execute_agent_tool(
             } else {
                 (format!("unknown tool '{other}'"), None)
             }
+        }
+    }
+}
+
+/// Result text of a call that never ran because the operator cancelled the run.
+const CANCELLED_NOT_RUN: &str = "Not run: cancelled by the operator.";
+
+/// Records that a store write failed: the run ends with `fault`. Returns the tool result text.
+fn store_failed(slot: &mut Option<String>, what: &str, err: &dyn fmt::Display) -> String {
+    *slot = Some(format!("failed to write {what}: {err}"));
+    format!("error: the workspace store rejected the write of {what}; the run ends.")
+}
+
+/// Ends the run because a store write failed, leaving the failure in the run log.
+fn store_failure(bus: &EventBus, session_id: &str, turn: usize, message: &str) -> AgentLoopError {
+    bus.publish_with_payload(
+        Actor::Agent,
+        EventKind::AgentTurnCompleted,
+        format!("Agent turn {turn} failed: {message}"),
+        json!({
+            "session_id": session_id,
+            "turn": turn,
+            "status": "store_failed",
+            "error": message,
+        }),
+    );
+    AgentLoopError::Store(message.to_string())
+}
+
+/// One model call, streamed when the run has a stream callback.
+async fn complete_turn(
+    backend: &dyn LlmBackend,
+    messages: &[AgentMessage],
+    tools: &[ToolSchema],
+    options: &AutonomousRunOptions,
+) -> Result<LlmTurnResponse, LlmError> {
+    match &options.stream_callback {
+        Some(cb) => {
+            backend
+                .complete_stream(messages, tools, Some(Arc::clone(cb)))
+                .await
+        }
+        None => backend.complete(messages, tools).await,
+    }
+}
+
+/// Shrinks the history: a checkpoint written by the model, or, when that fails, dropping the
+/// oldest turns. Reports it to the caller of the run. Returns what the summary call cost and whether the model wrote a checkpoint.
+async fn shrink_history(
+    job: &CompactionJob<'_>,
+    messages: &mut Vec<AgentMessage>,
+    cancel: Option<&AtomicBool>,
+    emit: &(dyn Fn(AgentRunEvent) + Sync),
+) -> (TokenUsage, bool) {
+    let before = messages.len();
+    let tokens_before = compaction::estimate_tokens(messages, job.tools);
+    match job.run(messages, cancel).await {
+        Ok(report) => {
+            let usage = report.usage.clone();
+            emit(AgentRunEvent::Compacted(report));
+            (usage, true)
+        }
+        Err(CompactionError::Cancelled) => (TokenUsage::default(), false),
+        Err(reason) => {
+            compact_history(messages, job.keep_tail);
+            emit(AgentRunEvent::Compacted(CompactionReport {
+                summarized: false,
+                messages_replaced: before.saturating_sub(messages.len()),
+                tokens_before,
+                tokens_after: compaction::estimate_tokens(messages, job.tools),
+                usage: TokenUsage::default(),
+                fallback_reason: Some(reason.describe()),
+            }));
+            (TokenUsage::default(), false)
         }
     }
 }
@@ -1952,7 +2209,7 @@ fn measure_progress_snapshot(store: &WorkspaceStore) -> ProgressSnapshot {
     )
 }
 
-fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
         return input;
     }
@@ -2108,7 +2365,7 @@ fn compact_history(messages: &mut Vec<AgentMessage>, max_messages: usize) {
     messages.drain(keep_prefix..cut_idx);
 
     let note = format!(
-        "[Context compacted: {dropped} earlier message(s) summarized and retained in SQLite ledger.]"
+        "[Context compacted: {dropped} earlier message(s) dropped; the full record stays in the SQLite ledger.]"
     );
 
     // Attach the compaction note into the preserved User message instead of emitting two
@@ -2434,6 +2691,7 @@ pub(crate) fn parse_provider_response(
                 content: text,
                 tool_calls,
                 usage,
+                finish: FinishReason::from_provider(resp["stop_reason"].as_str()),
             })
         }
         LlmProviderKind::OpenAiCompatible | LlmProviderKind::Ollama => {
@@ -2464,8 +2722,9 @@ pub(crate) fn parse_provider_response(
                         .to_string();
                     let raw_args = func.and_then(|f| f.get("arguments"));
                     let arguments = match raw_args {
+                        // Undecodable text stays a string: the loop tells the model it is not an object.
                         Some(Value::String(s)) => {
-                            serde_json::from_str(s).unwrap_or_else(|_| json!({}))
+                            serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone()))
                         }
                         Some(v) => v.clone(),
                         None => json!({}),
@@ -2481,10 +2740,12 @@ pub(crate) fn parse_provider_response(
                 prompt_tokens: resp["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
                 completion_tokens: resp["usage"]["completion_tokens"].as_u64().unwrap_or(0),
             };
+            let finish = FinishReason::from_provider(resp["choices"][0]["finish_reason"].as_str());
             Ok(LlmTurnResponse {
                 content,
                 tool_calls,
                 usage,
+                finish,
             })
         }
     }
@@ -3765,7 +4026,8 @@ mod tests {
                 "test_role": "user_a",
             }),
         };
-        let (diff_out, _) = execute_agent_tool(&diff_call, nonce, &pacer, &ctx, None).await;
+        let (diff_out, _) =
+            execute_agent_tool(&diff_call, nonce, &pacer, &ctx, None, &mut None).await;
         assert!(diff_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
         assert!(diff_out.contains(&format!("</untrusted_data nonce=\"{nonce}\">")));
 
@@ -3774,7 +4036,8 @@ mod tests {
             name: "list_assets".to_string(),
             arguments: json!({}),
         };
-        let (assets_out, _) = execute_agent_tool(&assets_call, nonce, &pacer, &ctx, None).await;
+        let (assets_out, _) =
+            execute_agent_tool(&assets_call, nonce, &pacer, &ctx, None, &mut None).await;
         assert!(assets_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
         assert!(assets_out.contains(&format!("</untrusted_data nonce=\"{nonce}\">")));
 
@@ -3788,7 +4051,7 @@ mod tests {
                     "outcome": "no_issue_found",
                 }),
             };
-            let _ = execute_agent_tool(&cov_call, nonce, &pacer, &ctx, None).await;
+            let _ = execute_agent_tool(&cov_call, nonce, &pacer, &ctx, None, &mut None).await;
         }
         assert_eq!(store.list_coverage_entries()?.len(), 5);
 
@@ -3801,7 +4064,7 @@ mod tests {
                 "outcome": "needs_followup",
             }),
         };
-        let _ = execute_agent_tool(&recheck, nonce, &pacer, &ctx, None).await;
+        let _ = execute_agent_tool(&recheck, nonce, &pacer, &ctx, None, &mut None).await;
         let cov = store.list_coverage_entries()?;
         assert_eq!(
             cov.len(),
@@ -3821,6 +4084,7 @@ mod tests {
                 provider: LlmProviderKind::Anthropic,
                 base_url: "https://api.example.invalid".to_string(),
                 model: "claude".to_string(),
+                limits_override: None,
             },
             Some("sk-super-secret-value".to_string()),
         );
@@ -3899,6 +4163,7 @@ mod tests {
                 provider: LlmProviderKind::OpenAiCompatible,
                 base_url: format!("http://{srv_addr}/v1/chat/completions"),
                 model: "gpt-test".to_string(),
+                limits_override: None,
             },
             Some("sk-live-secret".to_string()),
         )?;

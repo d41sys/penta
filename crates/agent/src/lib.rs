@@ -1,10 +1,11 @@
-//! Upper intelligence layer: 2-phase LLM orchestration, model-tier routing, AES-GCM AAD
+//! Upper intelligence layer: LLM orchestration, model-tier routing, AES-GCM AAD
 //! Credential Vault, PoC Verifier Gate, Minimal Mentor Lens, and ACP client.
 
 pub mod acp;
 pub mod acp_client;
 pub mod attack_chain;
 pub mod autonomous;
+pub mod compaction;
 pub mod fingerprint;
 pub mod guardrails;
 pub mod ingest;
@@ -12,7 +13,6 @@ pub mod knowledge;
 pub mod lesson_gate;
 pub mod llm;
 pub mod mentor;
-pub mod planner;
 pub mod pool;
 pub mod routing;
 pub mod self_debug;
@@ -20,6 +20,7 @@ pub mod side_question;
 pub mod skill_packages;
 pub mod skills;
 pub mod tabletop;
+mod tool_args;
 pub mod vault;
 pub mod verifier;
 pub mod workbench_settings;
@@ -38,7 +39,7 @@ pub use autonomous::{
     AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
     CANONICAL_COVERAGE_OUTCOMES, ContextDocument, CoverageOutcome, DEFAULT_REMOTE_MCP_TIMEOUT_SECS,
-    FINISH_GOAL_TOOL, HttpLlmBackend, LlmBackend, LlmTurnResponse, MAX_COMPLETION_TOKENS,
+    FINISH_GOAL_TOOL, FinishReason, HttpLlmBackend, LlmBackend, LlmTurnResponse,
     MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
     RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
     RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
@@ -47,6 +48,7 @@ pub use autonomous::{
     preview_request, qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
     run_autonomous_loop_with_options, run_autonomous_loop_with_vault, tool_reaches_target,
 };
+pub use compaction::CompactionReport;
 pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
@@ -65,9 +67,11 @@ pub use lesson_gate::{
     PromotionVerifier, StagedLesson, compute_lesson_receipt_blake3, promote_staged_lesson,
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
-pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, ReasoningEffort, TaskTier};
+pub use llm::{
+    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelLimits, ModelProfile, ModelRouter,
+    ReasoningEffort, TaskTier,
+};
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
-pub use planner::{AssessmentReport, run_two_phase_assessment};
 pub use pool::{
     AgentStreamChunk, BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry, MAX_SSE_CHUNKS,
     MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
@@ -193,32 +197,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_phase_assessment_verifies_all_four_starter_lab_vulnerabilities()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let lab = start_practice_lab(0).await?;
-        let policy = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true);
-        let store = WorkspaceStore::open_in_memory()?;
-        let bus = EventBus::new();
-        let mut vault = CredentialVault::generate_ephemeral();
-        vault.store_role_secret(
-            "alice",
-            AuthRole::UserA,
-            "Authorization",
-            "Bearer demo-token-alice",
-        )?;
-
-        let report =
-            run_two_phase_assessment(&lab.base_url(), &policy, &store, &bus, &vault, None, None)
-                .await?;
-
-        assert_eq!(report.verified_findings.len(), 4);
-        assert!(report.discovered_assets >= 5);
-        assert_eq!(store.list_findings()?.len(), 4);
-        lab.shutdown();
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn autonomous_llm_loop_calls_tools_verifies_idor_records_and_replays()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::Arc;
@@ -337,6 +315,7 @@ mod tests {
                 provider: LlmProviderKind::OpenAiCompatible,
                 base_url: format!("http://{llm_addr}/v1/chat/completions"),
                 model: "gpt-test".to_string(),
+                limits_override: None,
             },
             Some("sk-test".to_string()),
         );

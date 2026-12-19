@@ -50,6 +50,11 @@ impl LlmBackend for ScriptedLlm {
         "scripted".into()
     }
 
+    /// Like a replay: old turns are dropped by message count, never summarized.
+    fn supports_summary(&self) -> bool {
+        false
+    }
+
     fn complete<'a>(
         &'a self,
         messages: &'a [AgentMessage],
@@ -73,6 +78,7 @@ fn turn(content: &str, calls: Vec<ToolCall>) -> LlmTurnResponse {
         content: content.into(),
         tool_calls: calls,
         usage: TokenUsage::default(),
+        finish: agent::FinishReason::Stop,
     }
 }
 
@@ -294,7 +300,7 @@ async fn cancel_stops_a_run_waiting_for_approval() -> TestResult {
     assert_eq!(summary.tool_calls_executed, 0);
     // Every call still gets a result, so the conversation can be continued.
     for id in ["c1", "c2"] {
-        assert!(tool_result(&summary.messages, id).is_some_and(|r| r.contains("Cancelled")));
+        assert!(tool_result(&summary.messages, id).is_some_and(|r| r.contains("Not run")));
     }
     Ok(())
 }
