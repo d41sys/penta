@@ -5,6 +5,7 @@ pub mod dns_pin;
 pub mod fs_root;
 pub mod host_policy;
 pub mod identity;
+pub mod intel;
 pub mod nonce;
 pub mod pace;
 pub mod risk;
@@ -30,6 +31,10 @@ pub use host_policy::{
     validate_username,
 };
 pub use identity::{AssessmentIdentity, validate_upstream_proxy_url};
+pub use intel::{
+    INTEL_FEEDS, INTEL_TIMEOUT, IntelEgress, IntelEgressError, IntelFeed, IntelFeedKind,
+    IntelRequest, MAX_INTEL_REDIRECTS,
+};
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
 pub use pace::{
     CircuitState, EgressPacer, GovernorConfig, HostHealthSnapshot, HostPaceStats, MAX_BACKOFF_MS,
