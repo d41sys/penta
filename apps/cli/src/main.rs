@@ -5,6 +5,7 @@ pub mod describe_cmd;
 pub mod doctor;
 pub mod jobs_cmd;
 pub mod openapi_cmd;
+pub mod poc_cmd;
 pub mod proof_verifier;
 pub mod review_cmd;
 
@@ -145,9 +146,23 @@ enum Commands {
         status_code: Option<u16>,
         #[arg(long)]
         notes: Option<String>,
+        /// Re-run this stored PoC against a lab target and record the result instead of a hand-written verdict.
+        #[arg(long)]
+        replay: Option<String>,
+        /// The lab target (started with `poc up`) that `--replay` runs against.
+        #[arg(long)]
+        target: Option<String>,
+        /// Run `--replay` against the built-in practice lab.
+        #[arg(long, default_value_t = false)]
+        lab: bool,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Proofs of concept: import, reproduce in a lab, explain, verify a fix, write detections.
+    Poc {
+        #[command(subcommand)]
+        action: poc_cmd::PocCommands,
     },
     /// Full-text search (SQLite FTS5) over captured workspace HTTP traffic.
     Search {
@@ -3134,8 +3149,16 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             verdict,
             status_code,
             notes,
+            replay,
+            target,
+            lab,
             json: as_json,
         } => {
+            if let Some(poc_id) = replay {
+                return poc_cmd::retest_replay(&workspace, &poc_id, &finding, target, lab)
+                    .await
+                    .map(|()| ExitCode::SUCCESS);
+            }
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
@@ -3148,6 +3171,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         status_code,
                         summary: notes.as_deref().unwrap_or(""),
                         evidence_blob_hash: None,
+                        poe_level: None,
                     },
                     Some(&bus),
                 )
@@ -3396,6 +3420,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             review_cmd::list_agents(&workspace, root.as_deref())
         }
         Commands::Engagement { action } => run_engagement_command(action),
+        Commands::Poc { action } => poc_cmd::run(action).await,
         Commands::Protect { action } => match action {
             ProtectCommands::Scan {
                 path,

@@ -76,7 +76,7 @@ pub use runner::{
     finding_candidates_to_sarif, parse_asset_records, plan_host_action, probe_requirements,
     quote_command, read_output_file, remove_leftover_containers, render_action_argv,
     render_and_gate_action_args, resolve_plugin_env, run_host_plan, run_tier0_http_probe,
-    run_tier2_job, sandbox_read_rules, workspace_readable,
+    run_tier2_job, sandbox_read_rules, validate_oci_image_ref, workspace_readable,
 };
 pub use toolreg::{
     CompositeHost, JobEgress, JobRoute, MAX_TOOL_NAME_LEN, TargetKind, TargetParam, ToolCx,

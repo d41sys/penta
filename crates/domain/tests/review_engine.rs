@@ -656,3 +656,114 @@ fn the_agent_reads_only_source_and_never_the_names_that_hold_secrets() {
         assert!(agent_may_read(no).is_err(), "{no}");
     }
 }
+
+const CHAIN_JS: &str = r#"const express = require('express');
+const app = express();
+
+function runQuery(sql) {
+  return db.query(sql);
+}
+
+function buildQuery(term) {
+  return runQuery("SELECT * FROM products WHERE name LIKE '%" + term + "%'");
+}
+
+function search(input) {
+  return buildQuery(input);
+}
+
+app.get('/search', (req, res) => {
+  res.json(search(req.query.q));
+});
+"#;
+
+fn never() -> std::sync::atomic::AtomicBool {
+    std::sync::atomic::AtomicBool::new(false)
+}
+
+#[test]
+fn request_data_is_followed_through_three_calls_to_the_sink() {
+    // The plain analysis cannot see across functions.
+    assert!(
+        analyze_text("app.js", CHAIN_JS)
+            .iter()
+            .all(|f| f.rule_id != "penta.sql-injection")
+    );
+    let got = analyze_calls("app.js", CHAIN_JS, &never(), 3);
+    let f = got
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "penta.sql-injection")
+        .expect("the sink is reached through search -> buildQuery -> runQuery");
+    assert_eq!(f.line, 5);
+    assert_eq!(f.trace.first().map(|s| s.role), Some(StepRole::Source));
+    assert_eq!(f.trace.last().map(|s| s.role), Some(StepRole::Sink));
+    let hops: Vec<&str> = f
+        .trace
+        .iter()
+        .filter(|s| s.message.starts_with("passed to"))
+        .map(|s| s.message.as_str())
+        .collect();
+    assert_eq!(hops.len(), 3, "{hops:?}");
+    assert!(hops[0].contains("search") && hops[2].contains("runQuery"));
+    let names: Vec<_> = got.functions.iter().map(|f| f.name.as_str()).collect();
+    assert!(names.contains(&"buildQuery"));
+}
+
+#[test]
+fn following_stops_at_the_depth_limit_and_says_so() {
+    let got = analyze_calls("app.js", CHAIN_JS, &never(), 2);
+    assert!(
+        got.findings
+            .iter()
+            .all(|f| f.rule_id != "penta.sql-injection"),
+        "a sink three calls deep must not be reported with a limit of two"
+    );
+    assert!(
+        got.notes
+            .iter()
+            .any(|n| n.kind == CallNoteKind::DepthLimit && n.callee == "runQuery"),
+        "{:?}",
+        got.notes
+    );
+}
+
+#[test]
+fn a_call_to_something_not_in_the_file_is_listed_as_not_analysed() {
+    let js = "const lib = require('./lib');\nfunction h(req) { return external(req.query.id); }\n";
+    let got = analyze_calls("h.js", js, &never(), 3);
+    assert!(
+        got.notes
+            .iter()
+            .any(|n| n.callee == "external" && n.kind == CallNoteKind::Unresolved)
+    );
+}
+
+#[test]
+fn python_methods_pass_request_data_to_their_parameters() {
+    let py = "from flask import request\n\ndef lookup(conn, name):\n    conn.execute(\"SELECT * FROM t WHERE n = '\" + name + \"'\")\n\ndef view():\n    lookup(None, request.args.get('n'))\n";
+    let got = analyze_calls("v.py", py, &never(), 3);
+    let f = got
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "penta.sql-injection")
+        .expect("flask view -> lookup -> execute");
+    assert_eq!(f.line, 4);
+}
+
+#[test]
+fn recursion_and_wide_fan_out_stay_bounded() {
+    let mut js = String::from(
+        "function a(x) { return b(x) + b(x) + b(x); }\nfunction b(x) { return a(x) + c(x) + c(x); }\nfunction c(x) { return a(x) + b(x); }\napp.get('/', (req) => a(req.query.v));\n",
+    );
+    for i in 0..300 {
+        js.push_str(&format!("function g{i}(x) {{ return a(x) + b(x); }}\napp.get('/g{i}', (req) => g{i}(req.query.v));\n"));
+    }
+    let start = std::time::Instant::now();
+    let _ = analyze_calls("r.js", &js, &never(), 3);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(6),
+        "{:?}",
+        start.elapsed()
+    );
+}

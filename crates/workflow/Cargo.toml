@@ -12,6 +12,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex.workspace = true
 agent = { path = "../agent" }
 domain = { path = "../domain" }
+lab = { path = "../lab" }
 plugins = { path = "../plugins" }
 policy = { path = "../policy" }
 protect = { path = "../protect" }

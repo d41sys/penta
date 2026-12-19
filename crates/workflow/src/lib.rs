@@ -10,13 +10,17 @@ pub mod diff;
 pub mod distiller;
 pub mod engine;
 pub mod eval_inspect;
+pub mod nuclei_gen;
+pub mod poc_detection;
 pub mod policy_sspm;
+pub mod rootcause;
 pub mod spec;
 pub mod stats;
 pub mod stride;
 pub mod tools;
 pub mod traffic_detection;
 pub mod variant;
+pub mod variant_validate;
 
 pub use bench::{
     BenchmarkBudget, BenchmarkCheckResult, BenchmarkReport, EVAL_RECEIPT_SCHEMA_VERSION,
@@ -85,6 +89,7 @@ pub use policy_sspm::{
     PolicySspmError, PolicySspmFinding, PolicySspmReport, SspmBaselinePolicy, SspmProvider,
     SspmSnapshot, audit_policy_and_sspm, audit_policy_and_sspm_with_policy,
 };
+pub use rootcause::{MAX_CALL_DEPTH, TraceError, save_root_cause, trace_web};
 pub use spec::{
     SuiteId, WorkflowMode, WorkflowNodeKind, WorkflowNodeSpec, WorkflowSafety, WorkflowSpec,
     WorkflowSpecError,

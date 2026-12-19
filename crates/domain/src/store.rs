@@ -43,6 +43,7 @@ mod finding_priority;
 mod issues;
 mod jobs;
 mod refutation;
+mod poc;
 mod review;
 pub use approvals::{ApprovalError, ApprovalRefusal, ApprovalRow, ApprovalState};
 pub use code_review::{
@@ -61,6 +62,7 @@ pub use jobs::{
     retry_backoff_ms,
 };
 pub use refutation::{AgentNodeRecord, FindingRefutationRecord, RefuteVerdict};
+pub use poc::{PocArtifactRow, PocReportRow, RootCauseRow};
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
@@ -724,6 +726,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         refutation::MIGRATION_0033_SQL,
     ),
     (jobs::MIGRATION_0034_NAME, jobs::MIGRATION_0034_SQL),
+    (poc::MIGRATION_0034_NAME, poc::MIGRATION_0034_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -833,6 +836,8 @@ pub enum TrafficTool {
     Import,
     Agent,
     Authz,
+    /// A proof of concept replayed against a lab target.
+    Poc,
     #[default]
     Unknown,
 }
@@ -850,6 +855,7 @@ impl TrafficTool {
             Self::Import => "import",
             Self::Agent => "agent",
             Self::Authz => "authz",
+            Self::Poc => "poc",
             Self::Unknown => "",
         }
     }
@@ -868,6 +874,7 @@ impl rusqlite::types::FromSql for TrafficTool {
             "import" => Self::Import,
             "agent" => Self::Agent,
             "authz" => Self::Authz,
+            "poc" => Self::Poc,
             _ => Self::Unknown,
         })
     }
@@ -1078,6 +1085,9 @@ pub struct FindingRetestInput<'a> {
     pub status_code: Option<u16>,
     pub summary: &'a str,
     pub evidence_blob_hash: Option<&'a str>,
+    /// The proof level the retest itself established (a lab-verified fix is L4, a replayed PoC
+    /// L3). The stored level only rises; `None` leaves it as it is.
+    pub poe_level: Option<crate::PoeLevel>,
 }
 
 /// Deterministic outcome of recording a finding retest and updating finding lifecycle status.
@@ -2383,6 +2393,7 @@ impl WorkspaceStore {
                 status_code,
                 summary,
                 evidence_blob_hash,
+                poe_level: None,
             },
             None,
         )?;
@@ -2426,6 +2437,7 @@ impl WorkspaceStore {
                 ],
             )?;
             let retest_id = tx.last_insert_rowid();
+            let established = input.poe_level.map(crate::PoeLevel::as_str);
 
             // A fixed replay closes the finding at the retest's time (triage follows); a
             // reproduced one proves it (lane exploited) and reopens a resolved triage state.
@@ -2440,11 +2452,13 @@ impl WorkspaceStore {
                     tx.execute(
                         "INSERT INTO finding_triage
                             (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
-                         VALUES (?1, '', 'L1', 'fixed', '', ?2)
+                         VALUES (?1, '', COALESCE(?3, 'L1'), 'fixed', '', ?2)
                          ON CONFLICT(finding_id) DO UPDATE SET
                             triage_status = 'fixed',
+                            poe_level = CASE WHEN ?3 > finding_triage.poe_level
+                                THEN ?3 ELSE finding_triage.poe_level END,
                             updated_at_ms = excluded.updated_at_ms",
-                        params![input.finding_id, input.timestamp_ms],
+                        params![input.finding_id, input.timestamp_ms, established],
                     )?;
                     "fixed".to_string()
                 }
@@ -2458,6 +2472,12 @@ impl WorkspaceStore {
                     tx.execute(
                         "UPDATE findings SET status = 'verified', lane = 'exploited' WHERE id = ?1",
                         params![input.finding_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE finding_triage
+                         SET poe_level = ?2
+                         WHERE finding_id = ?1 AND ?2 > poe_level",
+                        params![input.finding_id, established],
                     )?;
                     "verified".to_string()
                 }
@@ -5995,6 +6015,7 @@ mod retest_tests {
                 status_code: Some(403),
                 summary: "Server now returns 403 Forbidden",
                 evidence_blob_hash: None,
+                poe_level: None,
             },
             Some(&bus),
         )?;
@@ -6015,6 +6036,7 @@ mod retest_tests {
                 status_code: Some(503),
                 summary: "Staging backend unavailable",
                 evidence_blob_hash: None,
+                poe_level: None,
             },
             Some(&bus),
         )?;
@@ -6034,6 +6056,7 @@ mod retest_tests {
                 status_code: Some(200),
                 summary: "Regression after deploy; invoice 102 readable again",
                 evidence_blob_hash: None,
+                poe_level: None,
             },
             Some(&bus),
         )?;

@@ -8,7 +8,14 @@
 //! 5. `lab-05-privacy-dsar` — `/dsar/erase/{subject}` leaves residual PII in `/dsar/cache/{subject}` unless purged
 //! 6. `lab-06-websockets`   — `/ws-lab`: a live order ticker and a chat echo over WebSocket, no `Origin` check and a chat that trusts the client's `user_id`
 
+mod target;
 mod ws;
+
+pub use target::{
+    EnvFingerprint, HttpReady, ImageFingerprint, PublishedPort, Readiness, RunningTarget,
+    TargetError, TargetOptions, TargetSpec, ValidatedCompose, build_image, docker_available, reset,
+    stand_up, tear_down, validate_compose,
+};
 
 use std::collections::HashMap;
 use std::ffi::c_int;
@@ -287,6 +294,27 @@ impl RunningLab {
     #[must_use]
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// This lab as a reproduction target: one loopback port, no container.
+    #[must_use]
+    pub fn as_target(&self) -> RunningTarget {
+        RunningTarget {
+            project: "practice-lab".to_string(),
+            compose_path: std::path::PathBuf::new(),
+            ports: vec![PublishedPort {
+                service: "lab".to_string(),
+                container_port: self.addr.port(),
+                host_port: self.addr.port(),
+            }],
+            urls: vec![self.base_url()],
+            fingerprint: EnvFingerprint {
+                compose_sha256: "practice-lab".to_string(),
+                images: Vec::new(),
+                observed_version: None,
+            },
+            readiness: Readiness::default(),
+        }
     }
 
     pub fn shutdown(mut self) {

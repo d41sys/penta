@@ -1002,11 +1002,12 @@ fn build_sarif_code_flows(item: &EnrichedFinding, artifact_uri: &str) -> Option<
                 ev.traffic_id, ev.poe_level
             )
         };
-        let importance = if ev.poe_level.eq_ignore_ascii_case("L3") {
-            "essential"
-        } else {
-            "important"
-        };
+        let importance =
+            if crate::PoeLevel::rank_of(&ev.poe_level) >= crate::PoeLevel::rank_of("L3") {
+                "essential"
+            } else {
+                "important"
+            };
         steps.push(TraceStep {
             timestamp_ms: ev.created_at_ms,
             kind_order: 0,
@@ -1880,7 +1881,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
 
 /// Cross-tool fingerprint deduplication: collapses duplicate findings sharing the same normalized
 /// triage fingerprint (or canonical `compute_finding_fingerprint` fallback), keeping the highest
-/// severity, CVSS v4.0 score, lifecycle status, PoE level (`L1 < L2 < L3`), and triage status while
+/// severity, CVSS v4.0 score, lifecycle status, PoE level (`L1 < L2 < L3 < L4`), and triage status while
 /// merging all distinct bound evidence receipts, verification notes, and retest history.
 #[must_use]
 pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedFinding> {
@@ -1987,12 +1988,7 @@ fn sev_weight(sev: &str) -> u8 {
 }
 
 fn poe_rank(level: &str) -> u8 {
-    match level.trim().to_ascii_uppercase().as_str() {
-        "L3" => 3,
-        "L2" => 2,
-        "L1" => 1,
-        _ => 0,
-    }
+    crate::PoeLevel::rank_of(level)
 }
 
 fn triage_status_rank(status: &str) -> u8 {

@@ -79,6 +79,7 @@ fn tool_label(tool: TrafficTool) -> &'static str {
         TrafficTool::Import => "Import",
         TrafficTool::Agent => "Agent",
         TrafficTool::Authz => "Authz",
+        TrafficTool::Poc => "PoC",
         TrafficTool::Unknown => "Unknown",
     }
 }

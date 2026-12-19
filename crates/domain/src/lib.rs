@@ -21,10 +21,12 @@ pub mod grc;
 pub mod har;
 pub mod headers;
 pub mod hosts;
+pub mod http_pcap;
 pub mod identity_graph;
 pub mod js_deobf;
 pub mod monitor;
 pub mod notify;
+pub mod poe;
 pub mod privacy_export;
 pub mod project_search;
 pub mod protocols;
@@ -135,7 +137,8 @@ pub use grc::{
     render_retest_attestation_markdown,
 };
 pub use har::{
-    HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
+    HarEntryRequest, HarError, export_traffic_har, export_traffic_har_redacted, har_entry_request,
+    import_traffic_har, redact_har_value,
 };
 pub use headers::HeaderList;
 pub use hosts::{
@@ -160,6 +163,7 @@ pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
     severity_rank, should_dispatch_alert,
 };
+pub use poe::{PoeLevel, PoeLevelParseError};
 pub use privacy_export::{
     DpiaRiskItem, DsarSummary, LinddunCategory, MAX_AI_GOVERNANCE_NOTES, MAX_FIELD_LEN,
     MAX_LIST_ITEMS_PER_FIELD, MAX_PRIVACY_ACTIVITIES, MAX_PRIVACY_RISKS,
@@ -221,6 +225,7 @@ pub use store::{
     ApprovalError, ApprovalRefusal, ApprovalRow, ApprovalState, CallEffect, CallStatus, JobCallRow,
     JobCheckpoint, JobEventRow, JobRow, JobState, WatchRow, retry_backoff_ms,
 };
+pub use store::{PocArtifactRow, PocReportRow, RootCauseRow};
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
     MAX_CWE_IDS_PER_ITEM, MAX_FIELD_CHARS, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES,

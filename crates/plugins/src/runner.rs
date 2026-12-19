@@ -1891,7 +1891,10 @@ impl DockerClient {
         env
     }
 
-    fn profile(&self, vault: &BTreeMap<String, String>, limits: RunLimits) -> SandboxProfile {
+    /// The sandbox profile a docker client command runs under: the client's own folder and
+    /// environment, `vault` values passed on by name, direct network to the daemon.
+    #[must_use]
+    pub fn profile(&self, vault: &BTreeMap<String, String>, limits: RunLimits) -> SandboxProfile {
         SandboxProfile {
             working_dir: self.client_dir.clone(),
             allow_network: true,
