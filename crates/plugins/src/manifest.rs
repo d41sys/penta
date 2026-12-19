@@ -212,6 +212,12 @@ pub struct HostRuntime {
     pub cwd: HostCwd,
     /// Loopback ports (1024 and up, at most 4) the tool may bind and connect to besides the
     /// proxy, for a tool that starts its own local server. Needs `network: proxy_required`.
+    ///
+    /// Residual exposure on macOS: Seatbelt allows the port, not its owner. While the run lasts,
+    /// other local processes can connect to the tool's listener, and the tool can connect to
+    /// whatever else holds the port. The runner refuses to start when something already
+    /// listens on a declared port; a service that starts later is not covered. Linux gives the
+    /// run a private loopback and has no such exposure.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_ports: Vec<u16>,
 }

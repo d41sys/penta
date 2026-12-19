@@ -735,6 +735,27 @@ fn a_value_written_into_a_json_option_cannot_carry_a_quote_or_backslash() -> Tes
         render("https://app.test/v1")?,
         ["--json", "{\"uri\": \"https://app.test/v1\"}"]
     );
+    // The guard follows the quote, wherever the template puts it.
+    let mut embedded = parse(&tier3(ENDPOINT_RUNTIME))?;
+    for action in &mut embedded.actions {
+        for tpl in &mut action.args_template {
+            *tpl = tpl.replacen('{', "--cfg= {", 1);
+        }
+    }
+    assert!(matches!(
+        render_action_argv(
+            &embedded,
+            "send",
+            &values(&[(
+                "url",
+                ParamValue::Text("https://app.test/\", \"x\": \"1".into())
+            )]),
+            &BTreeMap::new(),
+            &policy(),
+            false,
+        ),
+        Err(RunnerError::Invalid(_))
+    ));
     for evil in [
         "https://app.test/\", \"extra\": \"1",
         "https://app.test/\\u0022",
@@ -758,4 +779,45 @@ fn host_local_ports_are_few_unprivileged_and_need_the_proxy_network() {
     assert!(parse(&with("[80]", "proxy_required")).is_err());
     assert!(parse(&with("[2000, 2001, 2002, 2003, 2004]", "proxy_required")).is_err());
     assert!(parse(&with("[8000]", "none")).is_err());
+}
+
+#[tokio::test]
+async fn a_run_is_refused_when_a_declared_local_port_is_already_listening() -> TestResult {
+    let ws = temp_workspace("busy-port")?;
+    let manifest = install_fake_tool(&ws)?;
+    let dirs = RunDirs::prepare(&ws, &manifest, "scan-busy")?;
+    let vals = values(&[("target", ParamValue::Text("app.test".into()))]);
+    let mut plan = plan_host_action(
+        &manifest,
+        "scan",
+        &vals,
+        &dirs,
+        &policy(),
+        &policy::EffectRules::default(),
+        true,
+    )?;
+    let busy = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = busy.local_addr()?.port();
+    plan.local_ports = vec![port];
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let result = run_host_plan(
+        &plan,
+        BTreeMap::new(),
+        None,
+        None,
+        RunLimits {
+            timeout_secs: 5,
+            max_output_bytes: 1024,
+        },
+        Arc::new(|_, _: &str| {}),
+        cancel_rx,
+    )
+    .await;
+    match result {
+        Err(RunnerError::PolicyDenied(why)) => {
+            assert!(why.contains(&port.to_string()), "{why}");
+            Ok(())
+        }
+        other => Err(format!("expected a refusal, got {other:?}").into()),
+    }
 }

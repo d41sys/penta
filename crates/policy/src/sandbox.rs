@@ -175,8 +175,10 @@ pub struct SandboxProfile {
     #[serde(default)]
     pub egress: Option<EgressConfinement>,
     /// With `proxy_only`, loopback ports besides the proxy's the process may bind and connect
-    /// to (a tool that runs its own local server). Seatbelt names them in its rules; on Linux
-    /// the empty network namespace already has a private loopback.
+    /// to (a tool that runs its own local server). Seatbelt names them in its rules, and only
+    /// ports from 1024 up, at most [`MAX_LOCAL_PORTS`] of them, are written; the rest are
+    /// ignored. On Linux the empty network namespace already has a private loopback.
+    /// Seatbelt matches the port, not its owner (see `runtime.host.local_ports`).
     #[serde(default)]
     pub local_ports: Vec<u16>,
 }
@@ -430,6 +432,20 @@ pub fn render_macos_seatbelt_profile_with_home(
     seatbelt_profile(working_dir, net_rule, home_dir)
 }
 
+/// Most local server ports a proxy-only profile names.
+pub const MAX_LOCAL_PORTS: usize = 4;
+
+/// The ports a profile may name: unprivileged, distinct, and few.
+fn allowed_local_ports(ports: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for port in ports.iter().copied().filter(|p| *p >= 1024) {
+        if out.len() < MAX_LOCAL_PORTS && !out.contains(&port) {
+            out.push(port);
+        }
+    }
+    out
+}
+
 /// [`render_macos_seatbelt_profile_with_home`] whose only network access is outbound to
 /// `localhost:<proxy_port>`; `None` denies all network access.
 #[must_use]
@@ -445,7 +461,7 @@ pub fn render_macos_seatbelt_proxy_only_profile(
         }
         None => "(deny network*)\n".to_string(),
     };
-    for port in local_ports {
+    for port in allowed_local_ports(local_ports) {
         net_rule.push_str(&format!(
             "(allow network-bind (local ip \"localhost:{port}\"))\n\
              (allow network-inbound (local ip \"localhost:{port}\"))\n\
@@ -2507,6 +2523,17 @@ mod tests {
             assert!(local.contains("(allow network-bind (local ip \"localhost:8000\"))"));
             assert!(local.contains("(allow network-outbound (remote ip \"localhost:8000\"))"));
             assert!(!local.contains("localhost:*"));
+
+            // The renderer holds the limits itself: no privileged port, at most four.
+            let many = render_macos_seatbelt_proxy_only_profile(
+                Path::new("/w"),
+                Some(8788),
+                &[22, 80, 2001, 2002, 2003, 2004, 2005],
+                None,
+            );
+            assert!(!many.contains("localhost:22\"") && !many.contains("localhost:80\""));
+            assert!(many.contains("localhost:2004\""));
+            assert!(!many.contains("localhost:2005\""));
         }
 
         /// Live on macOS: under Seatbelt with `proxy_only`, the proxy port is reachable and

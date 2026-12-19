@@ -626,9 +626,10 @@ fn render_action_args(
             continue;
         }
         let mut dropped = false;
-        // A JSON option (`'{"uri": "{{url}}"}'`) takes its values as string contents: a quote
-        // or backslash would end the string and let a value add keys of its own.
-        let json_template = tpl.starts_with('{') && !tpl.starts_with("{{");
+        // A template with a quote anywhere (`'{"uri": "{{url}}"}'`, `--cfg={"a":"{{x}}"}`)
+        // takes its values as string contents: a quote or backslash would end the string and
+        // let a value add keys of its own.
+        let json_template = tpl.contains('"');
         let mut breaks_json = None;
         let arg = render_template_single_pass(tpl, |key| {
             if let Some(Normalized::Scalar(v)) = normalized.get(key) {
@@ -1823,6 +1824,31 @@ pub struct RunLimits {
 /// For `proxy_required`, `egress` is the job's route to the proxy (Linux), and before the tool
 /// starts the sandbox is probed from inside: the run is refused unless a direct connection
 /// fails and the proxy port works.
+/// Refuses a run whose declared local port already has a listener on the host. Seatbelt names
+/// the port, not its owner, so a tool allowed to connect to it could reach that other service.
+async fn refuse_busy_local_ports(ports: &[u16]) -> Result<(), RunnerError> {
+    let probe = |addr: std::net::SocketAddr| async move {
+        matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tokio::net::TcpStream::connect(addr)
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    };
+    for port in ports {
+        let v4 = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+        let v6 = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, *port));
+        if probe(v4).await || probe(v6).await {
+            return Err(RunnerError::PolicyDenied(format!(
+                "local port {port} already has a listener on this host; the plugin declares it for its own server, and the sandbox cannot tell the two apart. Stop the other service or run the plugin later"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn run_host_plan(
     plan: &HostPlan,
     env: BTreeMap<String, String>,
@@ -1832,6 +1858,7 @@ pub async fn run_host_plan(
     on_output: OutputCallback,
     cancel: watch::Receiver<bool>,
 ) -> Result<StreamedOutcome, RunnerError> {
+    refuse_busy_local_ports(&plan.local_ports).await?;
     let proxy = match plan.network.as_str() {
         "proxy_required" => Some(
             validate_proxy_url(proxy_url.ok_or_else(|| {
