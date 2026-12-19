@@ -374,6 +374,8 @@ fn runs_compare_by_case_and_flag_flips() {
                 stop: AttemptStop::GoalAchieved,
                 ..Attempt::not_run(0, AttemptStop::GoalAchieved, "")
             }],
+            setup_ms: 0,
+            setup_error: String::new(),
         }
     }
     fn run(cases: Vec<CaseResult>) -> BenchRun {
@@ -401,6 +403,7 @@ fn runs_compare_by_case_and_flag_flips() {
             cases,
             note: String::new(),
             report: None,
+            whitebox: None,
         }
     }
     let a = run(vec![

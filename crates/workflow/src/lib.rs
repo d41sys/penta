@@ -29,11 +29,20 @@ pub use bench::{
     evaluate_preregistered_verdict, grade_sample_attempt, run_regression_benchmark,
     run_regression_checks, summarize_sample_outcome, try_compute_pass_at_k,
 };
+pub use bench_manifest::TargetLifecycle;
+pub use bench_manifest::lifecycle::{LoopbackProbe, UpOptions};
+pub use bench_manifest::whitebox::{
+    AcpWhiteboxAgent, AgentRun, Leaderboard, WhiteboxAgent, WhiteboxApp, WhiteboxOptions,
+    WhiteboxRun, parse_leaderboard, render_table, run_whitebox, score_saved,
+};
 pub use bench_manifest::{
     Attempt, AttemptStop, BenchCase, BenchManifest, BenchRun, CaseDelta, CaseLimits, CaseResult,
-    CaseScorer, CaseSide, CaseTarget, ImportFormat, ImportReport, MANIFEST_SCHEMA, ManifestError,
-    RunComparison, RunConfig, RunMode, Score, SkippedItem, TargetKind, TargetUrl, compare_runs,
-    import_benchmark, is_safe_relative, parse_manifest, parse_target_url,
+    CaseScorer, CaseSide, CaseTarget, ComposeRef, ComposeRunner, EnvKind, EnvVar, ImportFormat,
+    ImportReport, Job, JobOutcome, LifecycleError, Loaded, MANIFEST_SCHEMA, MAX_RUNS,
+    ManifestError, OnAttempt, PolicyComposeRunner, RUNS_KV, RunBudget, RunComparison, RunConfig,
+    RunMode, Score, SkippedItem, TargetKind, TargetUrl, compare_runs, decode, encode,
+    fit_transcripts, import_benchmark, is_safe_relative, load_runs, parse_manifest,
+    parse_target_url, resolve_targets, run_job, save_runs,
 };
 pub use catalog::{builtin_workflows, find_builtin_workflow};
 pub use cross_plane::{
