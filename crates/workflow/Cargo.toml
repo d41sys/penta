@@ -8,6 +8,7 @@ description = "Hybrid deterministic YAML DAG + bounded AI workflow engine, delta
 
 [dependencies]
 blake3.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex.workspace = true
 agent = { path = "../agent" }
 domain = { path = "../domain" }

@@ -312,6 +312,7 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
             config: config.clone(),
             scope,
             noise,
+            lifecycle: None,
         };
         let outcome = run_job(job, Arc::new(backend), stop, on_attempt).await;
         Ok::<_, String>((manifest, config, outcome))

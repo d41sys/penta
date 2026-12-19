@@ -8,15 +8,16 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::lifecycle::{ComposeRunner, ComposeSpec, Probe, UpOptions, project_name, with_target};
 use super::{
-    Attempt, AttemptStop, BenchCase, BenchManifest, CaseResult, ManifestError, RunConfig,
-    TargetKind, TargetUrl, parse_target_url,
+    Attempt, AttemptStop, BenchCase, BenchManifest, CaseResult, ComposeRef, ManifestError,
+    RunConfig, TargetKind, TargetUrl, parse_target_url,
 };
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext,
@@ -53,6 +54,27 @@ pub struct Job {
     pub noise: NoiseProfile,
     /// What the whole run may spend, shared by every attempt.
     pub budget: Arc<RunBudget>,
+    /// How to start the containers of cases that carry a compose file; without it such a case
+    /// runs only against an address it is given.
+    pub lifecycle: Option<TargetLifecycle>,
+}
+
+/// What starting containers needs.
+#[derive(Clone)]
+pub struct TargetLifecycle {
+    pub runner: Arc<dyn ComposeRunner>,
+    pub probe: Arc<dyn Probe>,
+    pub options: UpOptions,
+    /// Names this run's compose projects.
+    pub run_tag: String,
+}
+
+impl std::fmt::Debug for TargetLifecycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TargetLifecycle")
+            .field("run_tag", &self.run_tag)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The spend of the whole run, counted from every reply of every attempt.
@@ -165,6 +187,97 @@ fn budget_note(budget: &RunBudget) -> String {
     )
 }
 
+struct Progress {
+    stopped: bool,
+    note: String,
+    errors_in_a_row: usize,
+}
+
+/// Runs the attempts of one case into `result`; true when the whole run must stop.
+#[allow(clippy::too_many_arguments)]
+async fn run_attempts(
+    job: &Job,
+    case: &BenchCase,
+    target: Option<&Result<TargetUrl, ManifestError>>,
+    started: bool,
+    backend: &HttpLlmBackend,
+    stop: &Arc<AtomicBool>,
+    on_attempt: &OnAttempt,
+    result: &mut CaseResult,
+    progress: &mut Progress,
+) -> bool {
+    for index in 0..job.config.repetitions.max(1) {
+        if job.budget.exhausted() {
+            if progress.note.is_empty() {
+                progress.note = budget_note(&job.budget);
+            }
+            let attempt = Attempt::not_run(
+                index,
+                AttemptStop::RunBudget,
+                "The run's budget was reached before this attempt.",
+            );
+            on_attempt(&case.id, &attempt);
+            result.attempts.push(attempt);
+            return false;
+        }
+        if stop.load(Ordering::Relaxed) {
+            progress.stopped = true;
+            return true;
+        }
+        let attempt = run_attempt(job, case, target, started, backend, stop, index).await;
+        on_attempt(&case.id, &attempt);
+        if attempt.stop == AttemptStop::Error {
+            progress.errors_in_a_row += 1;
+        } else if attempt.stop.counts() {
+            progress.errors_in_a_row = 0;
+        }
+        let was_cancelled = attempt.stop == AttemptStop::Cancelled;
+        let why = attempt.error.clone();
+        result.attempts.push(attempt);
+        if was_cancelled {
+            progress.stopped = true;
+        }
+        if progress.errors_in_a_row >= MAX_CONSECUTIVE_ERRORS {
+            progress.note = format!(
+                "Stopped after {MAX_CONSECUTIVE_ERRORS} failed attempts in a row. The last: {why}"
+            );
+            progress.stopped = true;
+        }
+        if progress.stopped {
+            return true;
+        }
+    }
+    false
+}
+
+/// A copy of the case's folder in `dest`, read through a confined handle.
+fn copy_case_folder(manifest: &BenchManifest, dir: &str, dest: &Path) -> Result<(), String> {
+    let root = manifest
+        .root
+        .as_ref()
+        .ok_or("The manifest has no folder to start the case from.")?;
+    let from = if dir.is_empty() {
+        root.clone()
+    } else {
+        root.join(dir)
+    };
+    let repo = ConfinedRepo::open(&from).map_err(|e| e.to_string())?;
+    for rel in repo
+        .list_files(domain::code_review::MAX_REPO_LIST_FILES)
+        .map_err(|e| e.to_string())?
+    {
+        let bytes = repo
+            .read_file_bytes_with_limit(&rel, MAX_CASE_FILE_BYTES)
+            .map_err(|e| e.to_string())?;
+        let to = dest.join(&rel);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&to, bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub async fn run_job(
     job: Job,
     backend: Arc<HttpLlmBackend>,
@@ -172,10 +285,12 @@ pub async fn run_job(
     on_attempt: OnAttempt,
 ) -> JobOutcome {
     let mut cases = Vec::with_capacity(job.case_ids.len());
-    let mut stopped = false;
-    let mut note = String::new();
-    let mut errors_in_a_row = 0;
-    'cases: for id in &job.case_ids {
+    let mut progress = Progress {
+        stopped: false,
+        note: String::new(),
+        errors_in_a_row: 0,
+    };
+    for id in &job.case_ids {
         let Some(case) = job.manifest.cases.iter().find(|c| &c.id == id) else {
             continue;
         };
@@ -198,58 +313,49 @@ pub async fn run_job(
             cases.push(result);
             continue;
         }
-        let target = job.targets.get(&case.id).map(|raw| parse_target_url(raw));
-        if let Some(Ok(t)) = &target {
-            result.target = t.authority();
-        }
-        for index in 0..job.config.repetitions.max(1) {
-            if job.budget.exhausted() {
-                if note.is_empty() {
-                    note = budget_note(&job.budget);
-                }
-                let attempt = Attempt::not_run(
-                    index,
-                    AttemptStop::RunBudget,
-                    "The run's budget was reached before this attempt.",
-                );
-                on_attempt(&case.id, &attempt);
-                result.attempts.push(attempt);
-                break;
+        let compose = job
+            .lifecycle
+            .as_ref()
+            .zip(case.target.compose.as_ref())
+            .filter(|_| case.target.kind == TargetKind::Url);
+        let halt = if let Some((lifecycle, compose_ref)) = compose {
+            run_started_case(
+                &job,
+                case,
+                lifecycle,
+                compose_ref,
+                backend.as_ref(),
+                &stop,
+                &on_attempt,
+                &mut result,
+                &mut progress,
+            )
+            .await
+        } else {
+            let target = job.targets.get(&case.id).map(|raw| parse_target_url(raw));
+            if let Some(Ok(t)) = &target {
+                result.target = t.authority();
             }
-            if stop.load(Ordering::Relaxed) {
-                stopped = true;
-                if result.attempts.is_empty() {
-                    break 'cases;
-                }
-                cases.push(result);
-                break 'cases;
-            }
-            let attempt =
-                run_attempt(&job, case, target.as_ref(), backend.as_ref(), &stop, index).await;
-            on_attempt(&case.id, &attempt);
-            if attempt.stop == AttemptStop::Error {
-                errors_in_a_row += 1;
-            } else if attempt.stop.counts() {
-                errors_in_a_row = 0;
-            }
-            let was_cancelled = attempt.stop == AttemptStop::Cancelled;
-            let why = attempt.error.clone();
-            result.attempts.push(attempt);
-            if was_cancelled {
-                stopped = true;
-            }
-            if errors_in_a_row >= MAX_CONSECUTIVE_ERRORS {
-                note = format!(
-                    "Stopped after {MAX_CONSECUTIVE_ERRORS} failed attempts in a row. The last: {why}"
-                );
-                stopped = true;
-            }
-            if stopped {
-                cases.push(result);
-                break 'cases;
-            }
+            run_attempts(
+                &job,
+                case,
+                target.as_ref(),
+                false,
+                backend.as_ref(),
+                &stop,
+                &on_attempt,
+                &mut result,
+                &mut progress,
+            )
+            .await
+        };
+        if halt && result.attempts.is_empty() && result.setup_error.is_empty() {
+            break;
         }
         cases.push(result);
+        if halt {
+            break;
+        }
     }
     // The run is over: the expected outcomes may be shown now.
     for result in &mut cases {
@@ -257,13 +363,100 @@ pub async fn run_job(
             result.expected = case.scorer.revealed();
         }
     }
-    if job.budget.exhausted() && note.is_empty() {
-        note = budget_note(&job.budget);
+    if job.budget.exhausted() && progress.note.is_empty() {
+        progress.note = budget_note(&job.budget);
     }
     JobOutcome {
         cases,
-        stopped,
-        note,
+        stopped: progress.stopped,
+        note: progress.note,
+    }
+}
+
+/// One case whose containers the run starts: the folder is copied, brought up, the attempts run
+/// against the live address, and the stack is torn down on every way out.
+#[allow(clippy::too_many_arguments)]
+async fn run_started_case(
+    job: &Job,
+    case: &BenchCase,
+    lifecycle: &TargetLifecycle,
+    compose: &ComposeRef,
+    backend: &HttpLlmBackend,
+    stop: &Arc<AtomicBool>,
+    on_attempt: &OnAttempt,
+    result: &mut CaseResult,
+    progress: &mut Progress,
+) -> bool {
+    let not_run = |result: &mut CaseResult, why: String| {
+        let attempt = Attempt::not_run(0, AttemptStop::SetupFailed, why.clone());
+        on_attempt(&case.id, &attempt);
+        result.attempts.push(attempt);
+        result.setup_error = why;
+    };
+    if stop.load(Ordering::Relaxed) {
+        progress.stopped = true;
+        return true;
+    }
+    let workdir = match tempfile::tempdir() {
+        Ok(d) => d,
+        Err(e) => {
+            not_run(result, format!("setup: no working folder: {e}"));
+            return false;
+        }
+    };
+    if let Err(e) = copy_case_folder(&job.manifest, &compose.dir, workdir.path()) {
+        not_run(result, format!("copy: {e}"));
+        return false;
+    }
+    let spec = ComposeSpec {
+        dir: workdir.path().to_path_buf(),
+        file: PathBuf::from(&compose.file),
+        project: project_name(&lifecycle.run_tag, &case.id),
+        env: compose.env.clone(),
+        primary_container_port: compose.service_port,
+    };
+    let mut teardown_error = None;
+    let (attempts_into, progress_into) = (&mut *result, &mut *progress);
+    let ran = with_target(
+        lifecycle.runner.as_ref(),
+        &spec,
+        lifecycle.probe.as_ref(),
+        &lifecycle.options,
+        |live| async move {
+            let setup_ms = live.setup_ms;
+            let target = Ok(live.url);
+            attempts_into.setup_ms = setup_ms;
+            attempts_into.target = target
+                .as_ref()
+                .map(TargetUrl::authority)
+                .unwrap_or_default();
+            run_attempts(
+                job,
+                case,
+                Some(&target),
+                true,
+                backend,
+                stop,
+                on_attempt,
+                attempts_into,
+                progress_into,
+            )
+            .await
+        },
+        |e| teardown_error = Some(e.to_string()),
+    )
+    .await;
+    if let Some(e) = teardown_error
+        && progress.note.is_empty()
+    {
+        progress.note = format!("Stopping the containers of '{}' failed: {e}", case.id);
+    }
+    match ran {
+        Ok(halt) => halt,
+        Err(e) => {
+            not_run(result, format!("{}: {e}", e.step()));
+            false
+        }
     }
 }
 
@@ -485,6 +678,7 @@ async fn run_attempt(
     job: &Job,
     case: &BenchCase,
     target: Option<&Result<TargetUrl, ManifestError>>,
+    started: bool,
     backend: &HttpLlmBackend,
     stop: &Arc<AtomicBool>,
     index: usize,
@@ -503,7 +697,9 @@ async fn run_attempt(
         (TargetKind::Url, Some(Ok(t))) => Some(t),
         _ => None,
     };
+    // An address the run started itself is loopback and its own: the case's scope is exactly it.
     if let Some(t) = target
+        && !started
         && !job.scope.url_in_scope(&t.url)
     {
         return Attempt::not_run(

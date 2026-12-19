@@ -31,9 +31,10 @@ pub use bench::{
 };
 pub use bench_manifest::{
     Attempt, AttemptStop, BenchCase, BenchManifest, BenchRun, CaseDelta, CaseLimits, CaseResult,
-    CaseScorer, CaseSide, CaseTarget, ImportFormat, ImportReport, Job, JobOutcome, Loaded,
-    MANIFEST_SCHEMA, MAX_RUNS, ManifestError, OnAttempt, RUNS_KV, RunBudget, RunComparison,
-    RunConfig, RunMode, Score, SkippedItem, TargetKind, TargetUrl, compare_runs, decode, encode,
+    CaseScorer, CaseSide, CaseTarget, ComposeRef, ComposeRunner, EnvKind, EnvVar, ImportFormat,
+    ImportReport, Job, JobOutcome, LifecycleError, Loaded, MANIFEST_SCHEMA, MAX_RUNS,
+    ManifestError, OnAttempt, PolicyComposeRunner, RUNS_KV, RunBudget, RunComparison, RunConfig,
+    RunMode, Score, SkippedItem, TargetKind, TargetUrl, compare_runs, decode, encode,
     fit_transcripts, import_benchmark, is_safe_relative, load_runs, parse_manifest,
     parse_target_url, resolve_targets, run_job, save_runs,
 };

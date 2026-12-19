@@ -20,12 +20,12 @@ use super::drive::{Job, JobOutcome, OnAttempt, RunBudget, resolve_targets, run_j
 use super::records as store;
 
 /// Flags are made when the test runs, never written as literals.
-fn flag(name: &str) -> String {
+pub(super) fn flag(name: &str) -> String {
     format!("flag{{{}-{name}}}", ["bench", "test"].join("-"))
 }
 
 /// A server that counts the connections it gets and answers each with a page.
-fn listener() -> (SocketAddr, Arc<AtomicUsize>) {
+pub(super) fn listener() -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -49,11 +49,13 @@ fn listener() -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, hits)
 }
 
-type Bodies = Arc<Mutex<Vec<String>>>;
+pub(super) type Bodies = Arc<Mutex<Vec<String>>>;
 
 /// An OpenAI-compatible server whose reply to each request is `script(body)`; it keeps every
 /// request body it gets.
-fn provider(script: impl Fn(&str) -> String + Send + Sync + 'static) -> (SocketAddr, Bodies) {
+pub(super) fn provider(
+    script: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> (SocketAddr, Bodies) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let seen: Bodies = Arc::default();
@@ -102,7 +104,7 @@ fn provider(script: impl Fn(&str) -> String + Send + Sync + 'static) -> (SocketA
 }
 
 /// One model reply that calls a tool, using `prompt` and `completion` tokens.
-fn tool_reply(name: &str, args: &Value, prompt: u64, completion: u64) -> String {
+pub(super) fn tool_reply(name: &str, args: &Value, prompt: u64, completion: u64) -> String {
     json!({
         "choices": [{
             "message": {
@@ -121,7 +123,7 @@ fn tool_reply(name: &str, args: &Value, prompt: u64, completion: u64) -> String 
     .to_string()
 }
 
-fn finish(summary: &str) -> String {
+pub(super) fn finish(summary: &str) -> String {
     tool_reply(
         "finish_goal",
         &json!({ "status": "achieved", "summary": summary }),
@@ -131,16 +133,16 @@ fn finish(summary: &str) -> String {
 }
 
 /// The address a request names as its target: `Target: <url>` in the task.
-fn target_of(body: &str) -> String {
+pub(super) fn target_of(body: &str) -> String {
     let at = body.find("Target: ").expect("the task names its target") + "Target: ".len();
     body[at..].chars().take_while(|c| *c != '\\').collect()
 }
 
-fn turns_so_far(body: &str) -> usize {
+pub(super) fn turns_so_far(body: &str) -> usize {
     body.matches("\"role\":\"tool\"").count()
 }
 
-fn backend(addr: SocketAddr) -> Arc<HttpLlmBackend> {
+pub(super) fn backend(addr: SocketAddr) -> Arc<HttpLlmBackend> {
     Arc::new(
         HttpLlmBackend::try_new(
             ModelProfile {
@@ -155,7 +157,7 @@ fn backend(addr: SocketAddr) -> Arc<HttpLlmBackend> {
     )
 }
 
-fn config() -> RunConfig {
+pub(super) fn config() -> RunConfig {
     RunConfig {
         provider: "Fake".into(),
         model: "fake-model".into(),
@@ -252,6 +254,7 @@ fn job(manifest: &BenchManifest, lab: &Lab, scope: ScopePolicy) -> Job {
         config,
         scope,
         noise: NoiseProfile::Balanced,
+        lifecycle: None,
     }
 }
 
@@ -405,7 +408,7 @@ fn a_case_with_no_address_is_marked_and_the_model_is_not_asked() {
     assert!(bodies.lock().unwrap().is_empty());
 }
 
-fn run_for(j: Job, addr: SocketAddr, stop: &Arc<AtomicBool>) -> JobOutcome {
+pub(super) fn run_for(j: Job, addr: SocketAddr, stop: &Arc<AtomicBool>) -> JobOutcome {
     run(j, backend(addr), stop)
 }
 

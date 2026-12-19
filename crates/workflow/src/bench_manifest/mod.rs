@@ -10,6 +10,7 @@
 
 pub mod drive;
 pub mod import;
+pub mod lifecycle;
 pub mod records;
 pub mod run;
 pub mod whitebox;
@@ -22,8 +23,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-pub use drive::{Job, JobOutcome, OnAttempt, RunBudget, resolve_targets, run_job};
+pub use drive::{Job, JobOutcome, OnAttempt, RunBudget, TargetLifecycle, resolve_targets, run_job};
 pub use import::{ImportFormat, ImportReport, SkippedItem, import_benchmark};
+pub use lifecycle::{ComposeRunner, EnvKind, EnvVar, LifecycleError, PolicyComposeRunner};
 pub use records::{
     Loaded, MAX_RUNS, RUNS_KV, decode, encode, fit_transcripts, load_runs, save_runs,
 };
@@ -133,7 +135,8 @@ pub enum TargetKind {
     /// Nothing to reach: the task is answered from the prompt (and the files, if any).
     #[default]
     None,
-    /// A web service the user runs; Penta never starts one.
+    /// A web service: one the user runs and gives an address for, or, when the case carries a
+    /// [`ComposeRef`] and the run is told to start targets, one the run starts itself.
     Url,
     /// Files given to the agent as reading material.
     Files,
@@ -154,6 +157,24 @@ pub struct CaseTarget {
     pub files_dir: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// How to start the service from the benchmark's own compose file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose: Option<ComposeRef>,
+}
+
+/// The compose file of a case's service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposeRef {
+    /// The case's folder, relative to the manifest's root.
+    pub dir: String,
+    /// The compose file in that folder.
+    pub file: String,
+    /// Variables to write to a `.env` when the folder has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<lifecycle::EnvVar>,
+    /// The container port the agent is pointed at (the first published one when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_port: Option<u16>,
 }
 
 /// One question of a guided case.
@@ -446,6 +467,20 @@ impl BenchCase {
                 ));
             }
         }
+        if let Some(c) = &t.compose {
+            if t.kind != TargetKind::Url {
+                return Err(case_err(id, "a compose file needs the target kind 'url'."));
+            }
+            if !is_safe_relative(&c.file) || (!c.dir.is_empty() && !is_safe_relative(&c.dir)) {
+                return Err(case_err(
+                    id,
+                    "the compose paths must stay inside the benchmark folder.",
+                ));
+            }
+            if c.env.len() > 64 {
+                return Err(case_err(id, "too many environment variables."));
+            }
+        }
         if t.files.len() > MAX_CASE_FILES {
             return Err(case_err(
                 id,
@@ -582,5 +617,7 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod drive_tests;
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod tests;
