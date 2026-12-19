@@ -58,6 +58,7 @@ impl Fixture {
             workspace: None,
             repo_root: None,
             proxy_url: None,
+            proxy_ca_spki: None,
             effects: &self.effects,
             approved,
             cancel: None,

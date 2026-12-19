@@ -178,6 +178,8 @@ pub struct ToolCx<'a> {
     /// The workspace's source folder, for the tools that read code.
     pub repo_root: Option<&'a Path>,
     pub proxy_url: Option<&'a str>,
+    /// Base64 SHA-256 of the proxy CA's public key, so a browser the tool starts trusts that CA alone.
+    pub proxy_ca_spki: Option<&'a str>,
     /// What the engagement says about each effect class (plugin runs are planned under it).
     pub effects: &'a EffectRules,
     /// The operator (or a stored approval rule) approved this call.

@@ -147,6 +147,7 @@ mod tests {
             workspace: None,
             repo_root: None,
             proxy_url: None,
+            proxy_ca_spki: None,
             effects: &effects,
             approved: false,
             cancel: None,

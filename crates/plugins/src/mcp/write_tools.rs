@@ -116,6 +116,8 @@ pub struct McpWriteContext<'a> {
     pub workspace: PathBuf,
     /// The recording proxy, handed to plugins that must send their traffic through it.
     pub proxy_url: Option<String>,
+    /// SPKI hash of the proxy's CA, for tools that start a browser behind it.
+    pub proxy_ca_spki: Option<String>,
     pub verifier: Option<&'a dyn PocVerifier>,
     /// The workspace's engagement record, read on every call like the scope. The tools that act
     /// on a target refuse to run without one in force, and its effect rules decide which
@@ -493,6 +495,7 @@ async fn call_registry_tool(ctx: &McpWriteContext<'_>, name: &str, args: &Value)
             workspace: Some(&ctx.workspace),
             repo_root: ctx.repo.as_ref().map(ConfinedRepo::root_path),
             proxy_url: ctx.proxy_url.as_deref(),
+            proxy_ca_spki: ctx.proxy_ca_spki.as_deref(),
             effects: &effects,
             approved,
             cancel: None,

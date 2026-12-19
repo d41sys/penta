@@ -110,6 +110,7 @@ impl Harness {
             repo: Some(ConfinedRepo::open(&self.source)?),
             workspace: self.workspace.clone(),
             proxy_url: None,
+            proxy_ca_spki: None,
             verifier,
             engagement: Box::new(|| Ok(Some(active_engagement()))),
             docker: None,

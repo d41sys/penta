@@ -601,6 +601,8 @@ pub struct AutonomousRunOptions {
     pub tools: Option<Arc<dyn ToolHost>>,
     /// Routes a sandboxed plugin job through the running proxy with its own tag.
     pub job_egress: Option<Arc<dyn JobEgress>>,
+    /// SPKI hash (base64 SHA-256) of the proxy's CA; a browser a tool starts trusts that CA alone.
+    pub proxy_ca_spki: Option<String>,
 }
 
 /// Looks up the saved approval rule that matches a tool call.
@@ -2523,6 +2525,7 @@ async fn execute_agent_tool(
                     workspace: options.workspace_dir.as_deref(),
                     repo_root,
                     proxy_url,
+                    proxy_ca_spki: options.proxy_ca_spki.as_deref(),
                     effects: &effects,
                     approved,
                     cancel: options.cancel.as_deref(),

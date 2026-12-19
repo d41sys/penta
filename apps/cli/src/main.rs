@@ -4100,6 +4100,7 @@ async fn serve_mcp_stdio(
         repo,
         workspace: layout.root.clone(),
         proxy_url: proxy_url.or_else(|| std::env::var("PENTA_PROXY_URL").ok()),
+        proxy_ca_spki: std::env::var("PENTA_PROXY_CA_SPKI").ok(),
         verifier: Some(&verifier),
         engagement: Box::new(move || {
             load_manifest(&engagement_layout)
@@ -4520,6 +4521,7 @@ mod tests {
             repo: None,
             workspace: PathBuf::new(),
             proxy_url: None,
+            proxy_ca_spki: None,
             verifier: None,
             engagement: Box::new(|| Ok(None)),
             docker: None,

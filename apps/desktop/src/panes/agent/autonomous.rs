@@ -879,6 +879,13 @@ async fn run_autonomous_task(req: RunRequest) {
             .map(|p| format!("http://{}", client_proxy_addr(p.addr))),
     };
 
+    let proxy_ca_spki = host
+        .proxy
+        .lock()
+        .await
+        .as_ref()
+        .map(|p| p.ca_spki_sha256.clone());
+
     let resolved = tokio::task::spawn_blocking({
         let host = Arc::clone(&host);
         let backend = plan.setup.backend.clone();
@@ -1013,6 +1020,7 @@ async fn run_autonomous_task(req: RunRequest) {
             notify_ui(&event_ui, chat_id, Refresh::Chat);
         })),
         job_egress: Some(Arc::new(HostJobEgress(Arc::clone(&host)))),
+        proxy_ca_spki,
         ..plan.options(&host)
     };
 

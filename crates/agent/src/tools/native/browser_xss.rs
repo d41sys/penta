@@ -23,11 +23,17 @@ const HITS_LISTED: usize = 20;
 pub(super) struct BrowserXssCheck;
 
 /// The browser's proxy flags: everything, loopback targets included, goes through the proxy.
-fn browser_flags(proxy_url: &str) -> Vec<String> {
-    vec![
+/// The one certificate authority the browser trusts beyond its own store is the proxy's, named by
+/// the hash of its public key; certificate errors are never ignored in general.
+fn browser_flags(proxy_url: &str, ca_spki: Option<&str>) -> Vec<String> {
+    let mut flags = vec![
         format!("--proxy-server={proxy_url}"),
         "--proxy-bypass-list=<-loopback>".to_string(),
-    ]
+    ];
+    if let Some(spki) = ca_spki {
+        flags.push(format!("--ignore-certificate-errors-spki-list={spki}"));
+    }
+    flags
 }
 
 impl NativeEngine for BrowserXssCheck {
@@ -97,10 +103,14 @@ impl NativeEngine for BrowserXssCheck {
                 .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
             let profile = base.join(format!("browser-xss-profile-{}", now_ms()));
             let _ = std::fs::remove_dir_all(&profile);
-            let browser = Browser::launch(&executable, &profile, &browser_flags(proxy))
-                .await
-                .map_err(failed)?
-                .via_penta_proxy();
+            let browser = Browser::launch(
+                &executable,
+                &profile,
+                &browser_flags(proxy, cx.proxy_ca_spki),
+            )
+            .await
+            .map_err(failed)?
+            .via_penta_proxy();
             let control = proxy::AttackControl::default();
             let mut errors = Vec::new();
             let result = with_cancel(
@@ -159,8 +169,16 @@ mod tests {
 
     #[test]
     fn every_request_including_loopback_goes_through_the_proxy() {
-        let flags = browser_flags("http://127.0.0.1:8080");
+        let flags = browser_flags("http://127.0.0.1:8080", None);
         assert!(flags.contains(&"--proxy-server=http://127.0.0.1:8080".to_string()));
         assert!(flags.contains(&"--proxy-bypass-list=<-loopback>".to_string()));
+        assert!(!flags.iter().any(|f| f.contains("certificate")));
+    }
+
+    #[test]
+    fn only_the_proxy_ca_is_trusted_never_all_certificates() {
+        let flags = browser_flags("http://127.0.0.1:8080", Some("AbC+/9=="));
+        assert!(flags.contains(&"--ignore-certificate-errors-spki-list=AbC+/9==".to_string()));
+        assert!(!flags.iter().any(|f| f == "--ignore-certificate-errors"));
     }
 }
