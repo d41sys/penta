@@ -26,10 +26,10 @@ use thiserror::Error;
 use tokio::sync::{Semaphore, watch};
 
 use crate::autonomous::{
-    AgentEventCallback, AgentLoopError, AgentRunEvent, ApprovalRuleLookup, AutonomousConfig,
-    AutonomousContext, AutonomousRunOptions, AutonomousRunSummary, LlmBackend, RemoteMcpRegistry,
-    RunMode, StopReason, TokenUsage, ToolApprover, ToolSchema, cancellation,
-    run_autonomous_loop_with_options,
+    AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, ApprovalRuleLookup,
+    AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
+    ContextDocument, LlmBackend, RemoteMcpRegistry, RunMode, StopReason, TokenUsage, ToolApprover,
+    ToolSchema, cancellation, run_autonomous_loop_with_options,
 };
 use crate::knowledge::IntelClient;
 use crate::refute::RefuteOptions;
@@ -396,6 +396,14 @@ pub struct SwarmEnv {
     pub vault: Arc<CredentialVault>,
     pub vault_broker: Option<Arc<AgentVaultBroker>>,
     pub proxy_url: Option<String>,
+}
+
+/// What the coordinator of a run carries over from the conversation it continues.
+#[derive(Debug, Clone, Default)]
+pub struct RootStart {
+    pub history: Vec<AgentMessage>,
+    pub context_documents: Vec<ContextDocument>,
+    pub selected_skills: Vec<String>,
 }
 
 /// How a tree runs.
@@ -857,6 +865,18 @@ impl SwarmRuntime {
         coordinator: &str,
         objective: &str,
     ) -> Result<AutonomousRunSummary, AgentLoopError> {
+        self.run_root_from(coordinator, objective, RootStart::default())
+            .await
+    }
+
+    /// [`run_root`](Self::run_root) for a coordinator that continues a conversation: it starts
+    /// with `start`'s earlier messages, reference documents and chosen skills.
+    pub async fn run_root_from(
+        self: &Arc<Self>,
+        coordinator: &str,
+        objective: &str,
+        start: RootStart,
+    ) -> Result<AutonomousRunSummary, AgentLoopError> {
         let profile = self
             .profile(coordinator)
             .map_err(|e| AgentLoopError::Store(format!("cannot start the coordinator: {e}")))?;
@@ -871,9 +891,16 @@ impl SwarmRuntime {
         let (id, cancel, inbox) = self
             .register(None, &profile, task.clone(), model.clone())
             .map_err(|e| AgentLoopError::Store(e.to_string()))?;
-        let Some(options) = self.options_for(id, &profile, cancel, inbox, &task) else {
+        let Some(mut options) = self.options_for(id, &profile, cancel, inbox, &task) else {
             return Err(AgentLoopError::Store("the run is over".to_string()));
         };
+        options.history = start.history;
+        options.context_documents = start.context_documents;
+        for skill in start.selected_skills {
+            if !options.selected_skills.contains(&skill) {
+                options.selected_skills.push(skill);
+            }
+        }
         let outcome = self
             .run_loop(id, &profile, backend.as_ref(), &options, objective)
             .await;

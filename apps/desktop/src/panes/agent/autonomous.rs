@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -111,6 +112,8 @@ pub struct AutonomousState {
     pub skills: Vec<PlaybookSkill>,
     pub skills_loaded: bool,
     pub redirect_inputs: HashMap<String, String>,
+    /// The note typed for an agent of a tree, by chat and agent.
+    pub steer_inputs: HashMap<(ChatId, agent::AgentId), String>,
     pub md: chat::MdCache,
     pub composer: composer::ComposerState,
     pub list: list::ListState,
@@ -133,6 +136,7 @@ impl Default for AutonomousState {
             skills: Vec::new(),
             skills_loaded: false,
             redirect_inputs: HashMap::new(),
+            steer_inputs: HashMap::new(),
             md: chat::MdCache::default(),
             composer: composer::ComposerState::default(),
             list: list::ListState::default(),
@@ -424,6 +428,32 @@ pub fn set_backend(app: &mut App, backend: Backend) {
     update_setup(app, |s| s.backend = Some(backend));
 }
 
+/// Send the note typed for agent `agent` of chat `id`.
+pub fn steer_agent(app: &mut App, id: ChatId, agent: agent::AgentId) {
+    let note = app
+        .agent
+        .autonomous
+        .steer_inputs
+        .get(&(id, agent))
+        .cloned()
+        .unwrap_or_default();
+    match app.agent.autonomous.registry.steer_agent(id, agent, &note) {
+        Ok(()) => {
+            app.agent.autonomous.steer_inputs.remove(&(id, agent));
+            app.toast(Tone::Success, format!("Note sent to {agent}."));
+        }
+        Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
+/// Stop agent `agent` of chat `id` and the agents below it.
+pub fn stop_agent(app: &mut App, id: ChatId, agent: agent::AgentId) {
+    match app.agent.autonomous.registry.stop_agent(id, agent) {
+        Ok(()) => app.toast(Tone::Success, format!("Stopping {agent}.")),
+        Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
 pub fn resolve_tool_call(app: &mut App, id: ChatId, call_id: String, decision: ToolCallDecision) {
     let redirect = app.agent.autonomous.redirect_inputs.remove(&call_id);
     let redirect = (decision == ToolCallDecision::Reject)
@@ -480,6 +510,8 @@ pub struct RunPlan {
     pub history: Vec<AgentMessage>,
     /// Reference material that does not come from the chat's attachments (Mentor's cards).
     pub extra_docs: Vec<ContextDocument>,
+    /// The repository the code review pane has open: the source agents may read.
+    pub repo_root: Option<PathBuf>,
 }
 
 impl RunPlan {
@@ -504,6 +536,7 @@ impl RunPlan {
         AutonomousRunOptions {
             history: self.history.clone(),
             workspace_dir: Some(host.workspace_dir.clone()),
+            repo_root: self.repo_root.clone(),
             intel: settings::intel_client(host),
             selected_skills: self.setup.skills.iter().cloned().collect(),
             goal: self.goal.clone().filter(|_| self.setup.mode.acts()),
@@ -564,6 +597,7 @@ pub fn plan_for(app: &App, raw: &str) -> RunPlan {
         setup,
         history,
         extra_docs,
+        repo_root: crate::panes::code_review::repo_root(app),
     }
 }
 
@@ -897,6 +931,8 @@ async fn run_specialists(
     cfg.noise = config.noise_profile;
     cfg.workspace_dir = Some(host.workspace_dir.clone());
     cfg.pacer.clone_from(&options.pacer);
+    cfg.repo_root.clone_from(&options.repo_root);
+    cfg.remote_mcp.clone_from(&options.remote_mcp);
     cfg.intel.clone_from(&options.intel);
     cfg.approval_rule.clone_from(&options.approval_rule);
     cfg.refute.clone_from(&options.refute);
@@ -964,6 +1000,9 @@ async fn run_specialists(
         proxy_url: proxy_url.map(str::to_string),
     };
     let runtime = agent::SwarmRuntime::new(env, cfg, agent::builtin_profiles());
+    if let Some(task) = registry.lock().get_mut(&chat_id) {
+        task.swarm = Some(Arc::clone(&runtime));
+    }
     // Stop is the chat's: it reaches every agent of the tree.
     let stop = options.cancel.clone();
     let watcher = {
@@ -976,9 +1015,20 @@ async fn run_specialists(
         })
     };
     let outcome = runtime
-        .run_root(agent::specialists::COORDINATOR, objective)
+        .run_root_from(
+            agent::specialists::COORDINATOR,
+            objective,
+            agent::RootStart {
+                history: options.history.clone(),
+                context_documents: options.context_documents.clone(),
+                selected_skills: options.selected_skills.clone(),
+            },
+        )
         .await;
     watcher.abort();
+    if let Some(task) = registry.lock().get_mut(&chat_id) {
+        task.swarm = None;
+    }
     outcome
 }
 

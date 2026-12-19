@@ -64,6 +64,9 @@ pub enum RefuteVerdict {
     Unsure,
 }
 
+/// Triage states only an operator sets; a review never replaces them.
+const OPERATOR_STATES: [&str; 3] = ["false_positive", "fixed", "duplicate"];
+
 impl RefuteVerdict {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -229,29 +232,38 @@ impl WorkspaceStore {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        let previous_note: Option<String> = tx
+        let previous: Option<(String, String)> = tx
             .query_row(
-                "SELECT verification_note FROM finding_triage WHERE finding_id = ?1",
+                "SELECT triage_status, verification_note FROM finding_triage WHERE finding_id = ?1",
                 params![rec.finding_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let note = review_note(previous_note.as_deref().unwrap_or_default(), rec);
-        if previous_note.is_some() {
-            tx.execute(
-                "UPDATE finding_triage
-                 SET triage_status = ?2, verification_note = ?3, updated_at_ms = ?4
-                 WHERE finding_id = ?1",
-                params![rec.finding_id, rec.verdict.triage_status(), note, rec.ts_ms],
-            )?;
-        } else {
-            tx.execute(
-                "INSERT INTO finding_triage
-                    (finding_id, fingerprint, poe_level, triage_status, verification_note,
-                     updated_at_ms)
-                 VALUES (?1, '', 'L1', ?2, ?3, ?4)",
-                params![rec.finding_id, rec.verdict.triage_status(), note, rec.ts_ms],
-            )?;
+        let note = review_note(previous.as_ref().map_or("", |(_, n)| n.as_str()), rec);
+        match previous {
+            Some((status, _)) => {
+                // What the operator decided stays: a verdict adds its note and no more.
+                let status = if OPERATOR_STATES.contains(&status.as_str()) {
+                    status
+                } else {
+                    rec.verdict.triage_status().to_string()
+                };
+                tx.execute(
+                    "UPDATE finding_triage
+                     SET triage_status = ?2, verification_note = ?3, updated_at_ms = ?4
+                     WHERE finding_id = ?1",
+                    params![rec.finding_id, status, note, rec.ts_ms],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO finding_triage
+                        (finding_id, fingerprint, poe_level, triage_status, verification_note,
+                         updated_at_ms)
+                     VALUES (?1, '', 'L1', ?2, ?3, ?4)",
+                    params![rec.finding_id, rec.verdict.triage_status(), note, rec.ts_ms],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(id)
@@ -424,6 +436,25 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].verdict, RefuteVerdict::Confirm);
         assert_eq!(all[1].evidence_ids, vec![3, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_review_never_replaces_what_the_operator_decided() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        store.upsert_finding(&finding("F-1"))?;
+        store.record_refutation(&review("F-1", RefuteVerdict::Confirm, "held up"))?;
+        for state in ["false_positive", "fixed", "duplicate"] {
+            store.set_findings_triage_state(&["F-1".to_string()], state)?;
+            store.record_refutation(&review("F-1", RefuteVerdict::Refute, "control matched"))?;
+            let triage = store
+                .list_finding_triages()?
+                .into_iter()
+                .find(|t| t.finding_id == "F-1")
+                .ok_or("no triage row")?;
+            assert_eq!(triage.triage_status, state);
+            assert!(triage.verification_note.contains("control matched"));
+        }
         Ok(())
     }
 

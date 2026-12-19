@@ -601,3 +601,150 @@ async fn the_packet_holds_the_claim_and_the_recorded_evidence_only() -> TestResu
     assert!(build_packet(&ws.store, Some(&ws.blobs), "F-CLAIM").is_err());
     Ok(())
 }
+
+fn reviewer_results(reviewer: &Script) -> Vec<String> {
+    reviewer
+        .requests()
+        .last()
+        .map(|(m, _)| m.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|m| match m {
+            AgentMessage::ToolResult { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_reviewer_replays_only_safe_methods_or_the_proofs_own_and_the_first_verdict_stands()
+-> TestResult {
+    let addr = target().await?;
+    let ws = Workspace::new(addr)?;
+    verified_finding(&ws, addr).await?;
+    let retest = |id: &str, method: &str, headers: Value| {
+        call(
+            id,
+            "retest_poc",
+            json!({
+                "attack": { "method": method, "url": format!("http://{addr}/echo?q=PAYLOAD-F-REAL-1"), "headers": headers },
+                "control": { "method": "GET", "url": format!("http://{addr}/echo?q=other") },
+                "oracle": { "type": "body_regex", "pattern": "PAYLOAD-F-REAL-1" }
+            }),
+        )
+    };
+    let reviewer = Script::new(
+        "reviewer-model",
+        vec![
+            turn(
+                "",
+                vec![
+                    // The proof under review is a GET, so a POST or DELETE replay is refused.
+                    retest("post", "POST", json!({})),
+                    retest("del", "DELETE", json!({})),
+                    // A GET that asks the server to treat it as another method is refused.
+                    retest("ovr", "GET", json!({ "X-HTTP-Method-Override": "DELETE" })),
+                    retest("ok", "GET", json!({})),
+                    call(
+                        "v1",
+                        "submit_verdict",
+                        json!({ "verdict": "refute", "reason": "First verdict." }),
+                    ),
+                    call(
+                        "v2",
+                        "submit_verdict",
+                        json!({ "verdict": "confirm", "reason": "Second verdict." }),
+                    ),
+                    call("late", "search_traffic", json!({ "query": "x" })),
+                ],
+            ),
+            turn("unreachable", Vec::new()),
+        ],
+    );
+    let rec = review(&ws, &reviewer, 6).await?;
+    assert_eq!(rec.verdict, RefuteVerdict::Refute);
+    assert_eq!(rec.reason, "First verdict.");
+    assert_eq!(reviewer.calls(), 1);
+    assert_eq!(ws.store.list_refutations(Some("F-REAL-1"))?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_proof_stores_roles_not_credentials_and_a_review_that_cannot_run_is_unsure() -> TestResult
+{
+    let addr = target().await?;
+    let mut ws = Workspace::new(addr)?;
+    ws.vault.store_role_secret(
+        "c1",
+        agent::AuthRole::UserA,
+        "Authorization",
+        "Bearer SESSION-TOKEN-1",
+    )?;
+    let traffic = ws.seed_traffic("/echo")?;
+    let key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+    let with_header = |role: Option<&str>| {
+        let mut args = proof_args("F-REAL-1", addr, traffic, true);
+        args["attack"]["headers"] = json!({ "Authorization": "Bearer LITERAL-TOKEN" });
+        if let Some(role) = role {
+            args["attack"]["role"] = json!(role);
+        }
+        // A key-shaped value in the URL must not reach the stored proof as written.
+        args["attack"]["url"] = json!(format!("http://{addr}/echo?q=PAYLOAD-F-REAL-1&key={key}"));
+        args
+    };
+    let author = Script::new(
+        "author-model",
+        vec![
+            turn(
+                "",
+                vec![
+                    // A credential header without a role cannot be replayed: refused.
+                    call("bare", "verify_poc", with_header(None)),
+                    call("role", "verify_poc", with_header(Some("user_a"))),
+                ],
+            ),
+            turn("done", Vec::new()),
+        ],
+    );
+    run_autonomous_loop_with_options(
+        &author,
+        &AutonomousConfig::new("author"),
+        "Test",
+        &ws.ctx(),
+        &AutonomousRunOptions {
+            engagement: Some(common::active_engagement()),
+            ..AutonomousRunOptions::default()
+        },
+    )
+    .await?;
+    let results = reviewer_results(&author);
+    assert!(results[0].contains("without a role"), "{}", results[0]);
+    assert!(results[1].starts_with("VERIFIED"), "{}", results[1]);
+    let stored = ws
+        .store
+        .finding_poc_spec("F-REAL-1")?
+        .ok_or("no stored proof")?;
+    assert!(!stored.contains("LITERAL-TOKEN"));
+    assert!(!stored.contains("SESSION-TOKEN-1"));
+    assert!(!stored.contains(&key));
+    assert!(stored.contains("user_a"));
+    let packet = build_packet(&ws.store, Some(&ws.blobs), "F-REAL-1")?;
+    let prompt = packet.to_prompt("n");
+    assert!(!prompt.contains("<REDACTED>"));
+    assert!(prompt.contains("user_a"));
+
+    // A review that could not run is on record as undecided.
+    let broken = Script::new("reviewer-model", Vec::new());
+    let rec = agent::record_failed_review(
+        &ws.store,
+        &broken,
+        "F-REAL-1",
+        "The review could not run: x",
+    )?;
+    assert_eq!(rec.verdict, RefuteVerdict::Unsure);
+    assert_eq!(
+        ws.store.list_finding_triages()?[0].triage_status,
+        "needs_review"
+    );
+    Ok(())
+}

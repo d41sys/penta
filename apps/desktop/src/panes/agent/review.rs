@@ -78,6 +78,25 @@ pub(crate) async fn challenge(
     };
     let policy = host.scope.lock().await.clone();
     let vault = host.vault.lock().await.clone();
+    let pacer = Arc::new(host.pacer.lock().await.clone());
+    // Like an agent run, the review goes out through its own port on the recording proxy. With
+    // the proxy running and no port to be had, it does not go out at all.
+    let job = host
+        .job_port(
+            &format!("review-{finding_id}-{}", crate::host::now_ms()),
+            &[],
+        )
+        .await;
+    if job.is_none() && host.proxy.lock().await.is_some() {
+        return Err(
+            "The recording proxy is running but a port for this review could not be opened, so the review would bypass it. Try again."
+                .to_string(),
+        );
+    }
+    let proxy_url = job
+        .as_ref()
+        .and_then(|j| j.addr())
+        .map(|a| format!("http://{a}"));
     let ctx = AutonomousContext {
         policy: &policy,
         store: &host.store,
@@ -85,10 +104,11 @@ pub(crate) async fn challenge(
         bus: &host.bus,
         vault: &vault,
         vault_broker: None,
-        proxy_url: None,
+        proxy_url: proxy_url.as_deref(),
     };
     let inherit = AutonomousRunOptions {
         engagement: crate::host::workspace_engagement(&host.workspace_dir),
+        pacer: Some(pacer),
         ..AutonomousRunOptions::default()
     };
     review_stored_finding(&finder, &ctx, &inherit, &finding_id)

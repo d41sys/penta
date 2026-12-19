@@ -104,7 +104,7 @@ pub use proof_gate::{
 pub use refute::{
     EvidenceItem, PocSpec, REFUTE_POLICY_KV, RefutationPacket, RefuteError, RefuteOptions,
     RefutePolicy, RefuterConfig, ReviewError, SUBMIT_VERDICT_TOOL, SubmittedVerdict, build_packet,
-    refute_finding, review_stored_finding,
+    record_failed_review, refute_finding, review_stored_finding,
 };
 pub use routing::{
     BranchError, BranchTurn, ModelRole, ModelRoleRouting, PlaybookRefinementProposal,
@@ -132,8 +132,9 @@ pub use skills::{
 };
 pub use specialists::{builtin_profiles, delegable};
 pub use swarm::{
-    AgentId, AgentNode, AgentReport, AgentStatus, BackendFactory, Delegator, Inbox, SharedBudget,
-    SpecialistProfile, SwarmConfig, SwarmEnv, SwarmError, SwarmRuntime, TaskSpec, route_backends,
+    AgentId, AgentNode, AgentReport, AgentStatus, BackendFactory, Delegator, Inbox, RootStart,
+    SharedBudget, SpecialistProfile, SwarmConfig, SwarmEnv, SwarmError, SwarmRuntime, TaskSpec,
+    route_backends,
 };
 pub use tabletop::{
     IrPhase, MAX_TABLETOP_RATIONALE_BYTES, PhaseScoreSummary, RubricCriterion,

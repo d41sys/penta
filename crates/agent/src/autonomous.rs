@@ -50,7 +50,8 @@ use crate::proof_gate::{
 };
 use crate::refute::{
     PocSpec, REFUTE_TOOLS, REVIEWER_ROLE_PROMPT, RefuteOptions, RefutePolicy, SUBMIT_VERDICT_TOOL,
-    SubmittedVerdict, build_packet, refute_finding, submit_verdict_schema,
+    SubmittedVerdict, build_packet, record_failed_review, refute_finding, retest_refusal,
+    submit_verdict_schema, without_method_override,
 };
 use crate::skills::list_playbook_skills;
 use crate::taint::{TaintState, TaintSummary, tool_risk};
@@ -60,7 +61,7 @@ use crate::swarm::{
 };
 use crate::tool_args;
 use crate::vault::{AuthRole, CredentialVault};
-use crate::verifier::run_proof;
+use crate::verifier::{is_sensitive_header, run_proof};
 
 const MAX_SKILLS_PROMPT_BYTES: usize = 8 * 1024;
 const MAX_TASK_GOALS_PROMPT_BYTES: usize = 4 * 1024;
@@ -616,6 +617,9 @@ pub struct AutonomousRunOptions {
     pub proxy_ca_spki: Option<String>,
     /// Has an independent reviewer try to refute each finding that passes `verify_poc`.
     pub refute: Option<Arc<RefuteOptions>>,
+    /// The proof a reviewer is checking: `retest_poc` may use only safe methods and the ones
+    /// this proof itself uses.
+    pub reviewed_proof: Option<Arc<PocSpec>>,
     /// Messages for this run from its coordinator or the operator; read before each model call.
     pub inbox: Option<Arc<Inbox>>,
     /// One token and cost budget shared by every agent of a tree.
@@ -958,6 +962,7 @@ impl fmt::Debug for AutonomousRunOptions {
             .field("tools", &self.tools.is_some())
             .field("job_egress", &self.job_egress.is_some())
             .field("refute", &self.refute)
+            .field("reviewed_proof", &self.reviewed_proof.is_some())
             .field("budget", &self.budget)
             .field("delegator", &self.delegator.is_some())
             .field("agent_id", &self.agent_id)
@@ -2037,6 +2042,13 @@ pub async fn run_autonomous_loop_with_options(
                 skip(&mut messages, CANCELLED_NOT_RUN.into());
                 continue;
             }
+            if finished_goal.is_some() {
+                skip(
+                    &mut messages,
+                    "Not run: an earlier call of this turn already ended the run.".into(),
+                );
+                continue;
+            }
             if let Some(engagement) = engagement {
                 engagement.check_active(now_ms())?;
             }
@@ -2091,6 +2103,14 @@ pub async fn run_autonomous_loop_with_options(
                     &mut messages,
                     "Not run: a reviewer sends only GET, HEAD or OPTIONS requests. Use `retest_poc` to replay a proof.".into(),
                 );
+                continue;
+            }
+            if options.mode == RunMode::Refute
+                && call.name == "retest_poc"
+                && let Some(why) =
+                    retest_refusal(&call.arguments, options.reviewed_proof.as_deref())
+            {
+                skip(&mut messages, format!("Not run: {why}"));
                 continue;
             }
             if options.mode == RunMode::Refute && call.name == SUBMIT_VERDICT_TOOL {
@@ -2236,6 +2256,14 @@ pub async fn run_autonomous_loop_with_options(
                     .as_ref()
                     .and_then(|lookup| lookup(call))
                     == Some(ApprovalRuleAction::Allow);
+            // A reviewer's GET carries no header that makes the server treat it as another method.
+            let reviewed_call;
+            let call = if options.mode == RunMode::Refute && call.name == "http_request" {
+                reviewed_call = without_method_override(call);
+                &reviewed_call
+            } else {
+                call
+            };
             tool_calls_executed += 1;
             ctx.bus.publish_with_payload(
                 Actor::Agent,
@@ -2529,12 +2557,28 @@ async fn execute_agent_tool(
                 Ok(p) => p,
                 Err(e) => return (format!("verify_poc error: {e}"), None),
             };
-            // The proof as written, before credentials are attached: this is what is stored.
-            let spec = PocSpec {
+            if let Err(e) = require_roles(
+                &parsed.proof,
+                parsed.attack_role.as_deref(),
+                parsed.control_role.as_deref(),
+            ) {
+                return (format!("verify_poc error: {e}"), None);
+            }
+            // The proof as written, before credentials are attached, and without any
+            // credential header: this is what is stored, and a replay names the roles.
+            let mut spec = PocSpec {
                 proof: parsed.proof.clone(),
                 attack_role: parsed.attack_role.clone(),
                 control_role: parsed.control_role.clone(),
             };
+            spec.proof
+                .attack
+                .headers
+                .retain(|k, _| !is_sensitive_header(k));
+            spec.proof
+                .control
+                .headers
+                .retain(|k, _| !is_sensitive_header(k));
             if let Err(e) = attach_roles(
                 vault,
                 &mut parsed.proof,
@@ -2554,9 +2598,12 @@ async fn execute_agent_tool(
             match submit_finding(&gate, &parsed.draft, &parsed.proof, &parsed.evidence).await {
                 Ok(GateOutcome::Verified { finding, report }) => {
                     let spec_json = match serde_json::to_string(&spec) {
-                        Ok(j) => j,
+                        Ok(j) => protect::SecretScanner::new().redact_text_for_export(&j).0,
                         Err(e) => return (store_failed(store_fault, "the proof", &e), None),
                     };
+                    if let Err(e) = serde_json::from_str::<PocSpec>(&spec_json) {
+                        return (store_failed(store_fault, "the proof", &e), None);
+                    }
                     if let Err(e) = store.save_finding_poc_spec(&finding.id, &spec_json, now_ms()) {
                         return (store_failed(store_fault, "the proof", &e), None);
                     }
@@ -2573,7 +2620,7 @@ async fn execute_agent_tool(
                         .as_deref()
                         .filter(|r| r.config.policy != RefutePolicy::Off)
                     {
-                        match build_packet(store, blobs, &finding.id) {
+                        let failure = match build_packet(store, blobs, &finding.id) {
                             Ok(packet) => match refute_finding(
                                 review.reviewer.as_ref(),
                                 &review.config,
@@ -2583,17 +2630,39 @@ async fn execute_agent_tool(
                             )
                             .await
                             {
+                                Ok(rec) => {
+                                    text.push_str(&format!(
+                                        " | REVIEW: {} — {}",
+                                        rec.verdict.as_str(),
+                                        rec.reason
+                                    ));
+                                    None
+                                }
+                                Err(AgentLoopError::Store(e)) => {
+                                    return (store_failed(store_fault, "the review", &e), None);
+                                }
+                                Err(e) => Some(e.to_string()),
+                            },
+                            Err(e) => Some(e.to_string()),
+                        };
+                        // A review that could not run is on record as undecided, so a gated
+                        // export does not publish what nobody checked.
+                        if let Some(why) = failure {
+                            match record_failed_review(
+                                store,
+                                review.reviewer.as_ref(),
+                                &finding.id,
+                                &format!("The review could not run: {why}"),
+                            ) {
                                 Ok(rec) => text.push_str(&format!(
                                     " | REVIEW: {} — {}",
                                     rec.verdict.as_str(),
                                     rec.reason
                                 )),
-                                Err(AgentLoopError::Store(e)) => {
+                                Err(e) => {
                                     return (store_failed(store_fault, "the review", &e), None);
                                 }
-                                Err(e) => text.push_str(&format!(" | REVIEW: not run ({e})")),
-                            },
-                            Err(e) => text.push_str(&format!(" | REVIEW: not run ({e})")),
+                            }
                         }
                     }
                     (text, Some(finding))
@@ -2612,6 +2681,13 @@ async fn execute_agent_tool(
                 Ok(p) => p,
                 Err(e) => return (format!("retest_poc error: {e}"), None),
             };
+            if let Err(e) = require_roles(
+                &parsed.proof,
+                parsed.attack_role.as_deref(),
+                parsed.control_role.as_deref(),
+            ) {
+                return (format!("retest_poc error: {e}"), None);
+            }
             if let Err(e) = attach_roles(
                 vault,
                 &mut parsed.proof,
@@ -2933,6 +3009,28 @@ async fn execute_agent_tool(
             }
         }
     }
+}
+
+/// A request that carries a credential header must name a role instead: the harness attaches
+/// the role's credential, so a proof can be stored without it and replayed with it.
+fn require_roles(
+    proof: &crate::verifier::PocProof,
+    attack_role: Option<&str>,
+    control_role: Option<&str>,
+) -> Result<(), String> {
+    for (which, req, role) in [
+        ("attack", &proof.attack, attack_role),
+        ("control", &proof.control, control_role),
+    ] {
+        if role.is_none()
+            && let Some(name) = req.headers.keys().find(|k| is_sensitive_header(k))
+        {
+            return Err(format!(
+                "the {which} request sends a credential header ({name}) without a role. Name the role (anon, user_a, user_b or admin) instead of the header, so the proof can be replayed"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Attach the credentials of the named roles to the attack and control requests.
