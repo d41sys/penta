@@ -118,6 +118,23 @@ impl TaskRecord {
         self.touch();
     }
 
+    /// Show `nodes` as the run's agent tree, in the entry that already holds it.
+    pub fn set_agents(&mut self, nodes: Vec<agent::AgentNode>) {
+        match self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|e| matches!(e, AgentEntry::Agents { .. }))
+        {
+            Some(AgentEntry::Agents { nodes: current, .. }) => *current = nodes,
+            _ => self.push(AgentEntry::Agents {
+                at_ms: now_ms(),
+                nodes,
+            }),
+        }
+        self.touch();
+    }
+
     pub fn tool_entry_mut(&mut self, call_id: &str) -> Option<&mut AgentEntry> {
         self.entries
             .iter_mut()

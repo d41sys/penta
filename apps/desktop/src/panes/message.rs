@@ -107,6 +107,51 @@ impl Message {
         }
     }
 
+    /// The requests an agent tool call sends, each with what to call it: an `http_request`, or the
+    /// attack and the control of a `verify_poc` or `retest_poc`. Empty for any other tool.
+    pub fn from_tool_call(
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Vec<(&'static str, Message)> {
+        let parts: &[(&'static str, &str)] = match tool {
+            "http_request" => &[("Request", "")],
+            "verify_poc" | "retest_poc" => &[("Attack", "attack"), ("Control", "control")],
+            _ => return Vec::new(),
+        };
+        parts
+            .iter()
+            .filter_map(|(label, key)| {
+                let args = if key.is_empty() {
+                    arguments
+                } else {
+                    arguments.get(key)?
+                };
+                let url = args.get("url")?.as_str()?;
+                let method = args
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase();
+                let host = url_host(url).to_string();
+                let rest = url.split_once("://").map_or(url, |(_, after)| after);
+                let path = rest.find(['/', '?']).map_or("/", |i| &rest[i..]);
+                let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+                if let Some(headers) = args.get("headers").and_then(serde_json::Value::as_object) {
+                    for (name, value) in headers {
+                        if let Some(value) = value.as_str() {
+                            raw.push_str(&format!("{name}: {value}\r\n"));
+                        }
+                    }
+                }
+                raw.push_str("\r\n");
+                if let Some(body) = args.get("body").and_then(serde_json::Value::as_str) {
+                    raw.push_str(body);
+                }
+                Some((*label, Message::from_raw(url, raw, None, "Agent")))
+            })
+            .collect()
+    }
+
     /// An Organizer item with its request and response read.
     pub fn from_organizer(d: &OrganizerItemDetail) -> Message {
         Message {
@@ -1488,5 +1533,29 @@ mod tests {
         assert!(c.contains("-H 'X-A: 1'"));
         assert!(!c.contains("Host:"));
         assert!(c.contains("--data-raw 'q=1'"));
+    }
+
+    #[test]
+    fn a_proof_call_opens_its_attack_and_control_and_other_tools_open_nothing() {
+        let proof = serde_json::json!({
+            "attack": { "method": "post", "url": "http://shop.test:8080/a?q=1", "headers": { "X-A": "1" }, "body": "b=2" },
+            "control": { "method": "GET", "url": "http://shop.test:8080/a?q=0" }
+        });
+        let msgs = Message::from_tool_call("verify_poc", &proof);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].0, "Attack");
+        assert_eq!(msgs[0].1.method, "POST");
+        assert_eq!(msgs[0].1.host, "shop.test:8080");
+        assert_eq!(msgs[0].1.headers().get("x-a"), Some("1"));
+        assert_eq!(msgs[0].1.body(), b"b=2");
+        assert!(msgs[0].1.request.starts_with("POST /a?q=1 HTTP/1.1"));
+        assert_eq!(msgs[1].0, "Control");
+        let single = Message::from_tool_call(
+            "http_request",
+            &serde_json::json!({ "url": "https://x.test/p" }),
+        );
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].1.method, "GET");
+        assert!(Message::from_tool_call("list_assets", &serde_json::json!({})).is_empty());
     }
 }

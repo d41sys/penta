@@ -82,6 +82,8 @@ pub fn triage_label(state: &str) -> &'static str {
         "false_positive" => "False positive",
         "fixed" => "Fixed",
         "duplicate" => "Duplicate",
+        "disputed" => "Disputed",
+        "needs_review" => "Needs review",
         _ => "New",
     }
 }
@@ -191,6 +193,8 @@ pub struct IssueRow {
     pub path: Option<String>,
     pub evidence: Vec<FindingEvidenceRecord>,
     pub retests: Vec<FindingRetestRecord>,
+    /// What an independent reviewer concluded, oldest first.
+    pub reviews: Vec<domain::FindingRefutationRecord>,
     /// Computed from the finding's stored base metrics; `None` when it has none.
     pub cvss_score: Option<f64>,
     pub cvss_vector: Option<String>,
@@ -528,6 +532,13 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
             .or_default()
             .push(rt);
     }
+    let mut review_map: HashMap<String, Vec<domain::FindingRefutationRecord>> = HashMap::new();
+    for review in store.list_refutations(None).map_err(|e| e.to_string())? {
+        review_map
+            .entry(review.finding_id.clone())
+            .or_default()
+            .push(review);
+    }
     let cvss_map: HashMap<String, domain::export::CvssV4Score> = store
         .list_finding_cvss4_vectors()
         .map_err(|e| e.to_string())?
@@ -602,10 +613,12 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
             let cvss = cvss_map.get(&finding.id);
             let evidence = evidence_map.remove(&finding.id).unwrap_or_default();
             let retests = retest_map.remove(&finding.id).unwrap_or_default();
+            let reviews = review_map.remove(&finding.id).unwrap_or_default();
             let updated_ms = evidence
                 .iter()
                 .map(|e| e.created_at_ms)
                 .chain(retests.iter().map(|r| r.timestamp_ms))
+                .chain(reviews.iter().map(|r| r.ts_ms))
                 .chain(triage_updated)
                 .fold(finding.created_at_ms, i64::max);
             let (lane, closed_at_ms) = lifecycles.remove(&finding.id).unwrap_or_default();
@@ -621,6 +634,7 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 path,
                 evidence,
                 retests,
+                reviews,
                 cvss_score: cvss.map(|c| c.score),
                 cvss_vector: cvss.map(|c| c.vector.clone()),
                 updated_ms,
@@ -1168,7 +1182,10 @@ pub fn render_redacted_export(
     let cvss4 = store
         .list_finding_cvss4_vectors()
         .map_err(|e| e.to_string())?;
-    let enriched = enrich_findings(&findings, &triages, &evidence, &cvss4);
+    let enriched = gate_reviewed(
+        store,
+        enrich_findings(&findings, &triages, &evidence, &cvss4),
+    )?;
     let rendered = match format {
         ExportFormat::Html => {
             let coverage = store
@@ -1203,8 +1220,10 @@ pub fn render_redacted_export(
             let retests = store
                 .list_finding_retests(None)
                 .map_err(|e| e.to_string())?;
-            let enriched =
-                enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4);
+            let enriched = gate_reviewed(
+                store,
+                enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4),
+            )?;
             return render_laid_out(store, workspace_name, scope, engagement, format, &enriched);
         }
     };
@@ -1214,6 +1233,19 @@ pub fn render_redacted_export(
         content: redacted,
         secrets_redacted,
         findings_count: findings.len(),
+    })
+}
+
+/// Under the Gate review policy, drops what the reviewer disputed or could not decide.
+fn gate_reviewed(
+    store: &WorkspaceStore,
+    enriched: Vec<domain::EnrichedFinding>,
+) -> Result<Vec<domain::EnrichedFinding>, String> {
+    let policy = agent::RefutePolicy::load(store).map_err(|e| e.to_string())?;
+    Ok(if policy == agent::RefutePolicy::Gate {
+        domain::withhold_unreviewed(enriched)
+    } else {
+        enriched
     })
 }
 

@@ -198,6 +198,26 @@ impl EnrichedFinding {
     }
 }
 
+/// Whether an independent reviewer left this finding disputed or needing review, so that no
+/// one has decided yet that it is real.
+#[must_use]
+pub fn is_under_review(item: &EnrichedFinding) -> bool {
+    item.triage.as_ref().is_some_and(|t| {
+        matches!(
+            t.triage_status.trim().to_ascii_lowercase().as_str(),
+            "disputed" | "needs_review"
+        )
+    })
+}
+
+/// `items` without the findings a reviewer disputed or could not decide on, for exports that
+/// must hold only findings someone stands behind. An operator's triage decision lifts the
+/// hold, because it replaces the status.
+#[must_use]
+pub fn withhold_unreviewed(items: Vec<EnrichedFinding>) -> Vec<EnrichedFinding> {
+    items.into_iter().filter(|i| !is_under_review(i)).collect()
+}
+
 /// Default threshold (in days) after which a verified finding is considered [`StalenessStatus::Stale`].
 pub const DEFAULT_STALE_AFTER_DAYS: u64 = 30;
 
@@ -506,6 +526,21 @@ pub fn export_findings_markdown_with_staleness(
             "- **Status:** {} | **Triage:** {} | **PoE Level:** {}\n",
             f.status, triage, poe
         ));
+        if is_under_review(item) {
+            let note = item
+                .triage
+                .as_ref()
+                .and_then(|t| t.verification_note.split_once("Independent review ("))
+                .map_or("", |(_, rest)| rest);
+            out.push_str(&format!(
+                "- **Review:** [{}] independent review ({note}\n",
+                if triage == "disputed" {
+                    "DISPUTED"
+                } else {
+                    "NEEDS REVIEW"
+                }
+            ));
+        }
         if let Some(days) = staleness.age_days {
             out.push_str(&format!(
                 "- **Staleness:** {} ({days}d since last verification; stale after {}d)\n",

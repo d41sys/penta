@@ -177,6 +177,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                     summary: String::new(),
                     tone: Tone::Neutral,
                     details: vec![("Thought", words.clone())],
+                    requests: Vec::new(),
                 },
             )),
             AgentEntry::Tool {
@@ -210,6 +211,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                         summary: result.as_deref().map(result_summary).unwrap_or_default(),
                         tone: status.tone(),
                         details,
+                        requests: crate::panes::message::Message::from_tool_call(name, arguments),
                     },
                 ));
                 if *status == ToolStatus::PendingApproval {
@@ -230,6 +232,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                 }
             }
             AgentEntry::Plan { steps, .. } => out.push(plan_view(cx, idx, steps)),
+            AgentEntry::Agents { nodes, .. } => out.push(agents_view(cx, idx, nodes)),
             AgentEntry::Notice {
                 at_ms,
                 text: words,
@@ -303,6 +306,69 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
 
 fn retry_for(cx: &Cx, offer: bool, id: ChatId) -> Option<El<App>> {
     offer.then(|| chat::retry_button(cx, "agent-retry", move |app| retry_last(app, id)))
+}
+
+/// The agents of a run with specialists as a tree: who started whom, what each is doing, how
+/// much it has spent and with which model.
+fn agents_view(cx: &Cx, idx: usize, nodes: &[agent::AgentNode]) -> El<App> {
+    use agent::AgentStatus;
+    let t = cx.theme();
+    let mut list = col()
+        .key(format!("agent-tree-{idx}"))
+        .w_full()
+        .gap(space::XS)
+        .child(text::caption(t, "Agents"));
+    // Depth-first from the coordinator, children in the order they started.
+    let mut order: Vec<(&agent::AgentNode, usize)> = Vec::new();
+    fn walk<'a>(
+        nodes: &'a [agent::AgentNode],
+        parent: Option<agent::AgentId>,
+        depth: usize,
+        out: &mut Vec<(&'a agent::AgentNode, usize)>,
+    ) {
+        for node in nodes.iter().filter(|n| n.parent == parent) {
+            out.push((node, depth));
+            walk(nodes, Some(node.id), depth + 1, out);
+        }
+    }
+    walk(nodes, None, 0, &mut order);
+    for (node, depth) in order {
+        let tone = match node.status {
+            AgentStatus::Done => Tone::Success,
+            AgentStatus::Failed => Tone::Danger,
+            AgentStatus::Running | AgentStatus::Waiting | AgentStatus::Queued => Tone::Accent,
+            AgentStatus::BudgetStopped => Tone::Warning,
+            AgentStatus::Cancelled => Tone::Neutral,
+        };
+        let detail = format!(
+            "{} tokens · {}",
+            node.tokens,
+            if node.model.is_empty() {
+                "no model yet"
+            } else {
+                node.model.as_str()
+            }
+        );
+        list = list.child(
+            row()
+                .key(format!("agent-tree-{idx}-{}", node.id))
+                .w_full()
+                .gap(space::SM)
+                .align(Align::Center)
+                .pad_start(space::LG * depth as f32)
+                .child(text::data(t, format!("{} {}", node.id, node.specialist)).shrink(0.0))
+                .child(ui::tag(cx, node.status.as_str(), tone))
+                .child(
+                    text::caption(t, node.task.objective.clone())
+                        .max_lines(1)
+                        .tooltip(node.task.objective.clone())
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .child(text::caption(t, detail).shrink(0.0)),
+        );
+    }
+    list
 }
 
 fn plan_view(cx: &Cx, idx: usize, steps: &[super::model::PlanStep]) -> El<App> {

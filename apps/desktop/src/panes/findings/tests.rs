@@ -72,6 +72,7 @@ pub(super) fn issue(id: &str, title: &str, severity: &str, state: &str) -> Issue
         path: None,
         evidence: Vec::new(),
         retests: Vec::new(),
+        reviews: Vec::new(),
         cvss_score: None,
         cvss_vector: None,
         updated_ms: 1,

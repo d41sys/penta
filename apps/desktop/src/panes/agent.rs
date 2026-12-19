@@ -18,6 +18,7 @@ mod live;
 mod mentor;
 mod meter;
 mod model;
+pub(crate) mod review;
 pub(crate) mod settings;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
