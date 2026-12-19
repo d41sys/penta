@@ -94,6 +94,8 @@ pub struct TaskRecord {
     pub cancel: Arc<AtomicBool>,
     pub running: bool,
     pub stream_text: String,
+    /// The agents of the run that is going on, when it has specialists.
+    pub swarm: Option<Arc<agent::SwarmRuntime>>,
 }
 
 impl TaskRecord {
@@ -114,6 +116,23 @@ impl TaskRecord {
         if self.entries.len() > MAX_ENTRIES {
             let excess = self.entries.len() - MAX_ENTRIES;
             self.entries.drain(..excess);
+        }
+        self.touch();
+    }
+
+    /// Show `nodes` as the run's agent tree, in the entry that already holds it.
+    pub fn set_agents(&mut self, nodes: Vec<agent::AgentNode>) {
+        match self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|e| matches!(e, AgentEntry::Agents { .. }))
+        {
+            Some(AgentEntry::Agents { nodes: current, .. }) => *current = nodes,
+            _ => self.push(AgentEntry::Agents {
+                at_ms: now_ms(),
+                nodes,
+            }),
         }
         self.touch();
     }
@@ -198,6 +217,7 @@ impl TaskRecord {
             cancel: Arc::new(AtomicBool::new(false)),
             running: false,
             stream_text: String::new(),
+            swarm: None,
         }
     }
 }
@@ -305,6 +325,7 @@ impl TaskRegistry {
             cancel: Arc::new(AtomicBool::new(false)),
             running: false,
             stream_text: String::new(),
+            swarm: None,
         };
         let mut guard = self.lock();
         if guard.len() >= MAX_CHATS {
@@ -352,6 +373,35 @@ impl TaskRegistry {
             task.cancel.store(true, Ordering::Relaxed);
             task.release_pending();
         }
+    }
+
+    /// The agent tree of the run going on in chat `id`.
+    fn swarm_of(&self, id: ChatId) -> Result<Arc<agent::SwarmRuntime>, String> {
+        self.lock()
+            .get(&id)
+            .and_then(|t| t.swarm.clone())
+            .ok_or_else(|| "No run with agents is going on in this chat.".to_string())
+    }
+
+    /// Give agent `agent_id` of chat `id` a note it reads before its next model call.
+    pub fn steer_agent(
+        &self,
+        id: ChatId,
+        agent_id: agent::AgentId,
+        note: &str,
+    ) -> Result<(), String> {
+        let note = note.trim();
+        if note.is_empty() {
+            return Err("Write what the agent should do differently.".to_string());
+        }
+        agent::Delegator::steer(self.swarm_of(id)?.as_ref(), agent_id, note.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Stop agent `agent_id` of chat `id` and everything it started; the others go on.
+    pub fn stop_agent(&self, id: ChatId, agent_id: agent::AgentId) -> Result<(), String> {
+        agent::Delegator::abort(self.swarm_of(id)?.as_ref(), agent_id, true);
+        Ok(())
     }
 
     pub fn resolve_tool(

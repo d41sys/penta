@@ -107,8 +107,8 @@ pub use export::{
     LivingRemediation, deduplicate_enriched_findings, enrich_findings,
     enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
     export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_findings_sarif_value, lookup_living_remediation, parse_and_score_cvss4,
-    redact_enriched_findings, redact_export_text,
+    export_findings_sarif_value, is_under_review, lookup_living_remediation, parse_and_score_cvss4,
+    redact_enriched_findings, redact_export_text, withhold_unreviewed,
 };
 pub use fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
 pub use forensics::{
@@ -200,22 +200,22 @@ pub use static_re::{
     triage_binary, triage_binary_with_corpus, verify_byte_ground_proof,
 };
 pub use store::{
-    AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord,
-    AuditTemplateRecord, AuthMacroRecord, CatalogStatus, CommandAuditRecord, CoverageEntryRecord,
-    CustomToolRecord, EPSS_CATALOG, EgressLogRow, FindingCvss4Record, FindingEvidenceRecord,
-    FindingLane, FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord,
-    FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport, KEV_CATALOG, KmsKeyRow,
-    LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
-    MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
-    MAX_LLM_TELEMETRY_LIMIT, NewWsConnection, OastCallbackRecord, PamDynamicLeaseRow,
-    PamElevationRow, PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule,
-    PkiCertificateRow, PocReplayRecord, ProtectionAuditRow, ProvenFinding,
-    ProviderTelemetrySummary, ProxyPoolRecord, RESOLVED_FINDING_STATUSES, RetestTransitionOutcome,
-    RetestVerdict, RsiLessonRecord, SessionCookieRecord, SseEventRecord, StoreError,
-    StoredBinaryTriageRecord, TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord,
-    TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow,
-    WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open,
-    finding_is_resolved,
+    AgentNodeRecord, AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord,
+    AssetInterceptRuleRecord, AuditTemplateRecord, AuthMacroRecord, CatalogStatus,
+    CommandAuditRecord, CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG, EgressLogRow,
+    FindingCvss4Record, FindingEvidenceRecord, FindingLane, FindingLifecycle, FindingRecord,
+    FindingRefutationRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord,
+    HoneytokenRow, HypothesisRecord, IntegrityReport, KEV_CATALOG, KmsKeyRow, LlmTelemetryRecord,
+    LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
+    MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
+    OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
+    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord,
+    ProtectionAuditRow, ProvenFinding, ProviderTelemetrySummary, ProxyPoolRecord,
+    RESOLVED_FINDING_STATUSES, RefuteVerdict, RetestTransitionOutcome, RetestVerdict,
+    RsiLessonRecord, SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord,
+    TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme,
+    TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord,
+    WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
 };
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
@@ -327,6 +327,7 @@ mod tests {
                 "0027_review_findings",
                 "0029_finding_priority",
                 "0030_egress_log",
+                "0033_finding_review_and_agent_tree",
             ]
         );
 

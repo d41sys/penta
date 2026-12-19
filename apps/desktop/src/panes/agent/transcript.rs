@@ -177,6 +177,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                     summary: String::new(),
                     tone: Tone::Neutral,
                     details: vec![("Thought", words.clone())],
+                    requests: Vec::new(),
                 },
             )),
             AgentEntry::Tool {
@@ -210,6 +211,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                         summary: result.as_deref().map(result_summary).unwrap_or_default(),
                         tone: status.tone(),
                         details,
+                        requests: crate::panes::message::Message::from_tool_call(name, arguments),
                     },
                 ));
                 if *status == ToolStatus::PendingApproval {
@@ -230,6 +232,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                 }
             }
             AgentEntry::Plan { steps, .. } => out.push(plan_view(cx, idx, steps)),
+            AgentEntry::Agents { nodes, .. } => out.push(agents_view(app, cx, id, idx, nodes)),
             AgentEntry::Notice {
                 at_ms,
                 text: words,
@@ -303,6 +306,143 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
 
 fn retry_for(cx: &Cx, offer: bool, id: ChatId) -> Option<El<App>> {
     offer.then(|| chat::retry_button(cx, "agent-retry", move |app| retry_last(app, id)))
+}
+
+/// The agents of a run with specialists as a tree: who started whom, what each is doing, how
+/// much it has spent and with which model.
+fn agents_view(
+    app: &App,
+    cx: &Cx,
+    chat_id: ChatId,
+    idx: usize,
+    nodes: &[agent::AgentNode],
+) -> El<App> {
+    use agent::AgentStatus;
+    let t = cx.theme();
+    let mut list = col()
+        .key(format!("agent-tree-{idx}"))
+        .w_full()
+        .gap(space::XS)
+        .child(text::caption(t, "Agents"));
+    // Depth-first from the coordinator, children in the order they started.
+    let mut order: Vec<(&agent::AgentNode, usize)> = Vec::new();
+    fn walk<'a>(
+        nodes: &'a [agent::AgentNode],
+        parent: Option<agent::AgentId>,
+        depth: usize,
+        out: &mut Vec<(&'a agent::AgentNode, usize)>,
+    ) {
+        for node in nodes.iter().filter(|n| n.parent == parent) {
+            out.push((node, depth));
+            walk(nodes, Some(node.id), depth + 1, out);
+        }
+    }
+    walk(nodes, None, 0, &mut order);
+    for (node, depth) in order {
+        let tone = match node.status {
+            AgentStatus::Done => Tone::Success,
+            AgentStatus::Failed => Tone::Danger,
+            AgentStatus::Running | AgentStatus::Waiting | AgentStatus::Queued => Tone::Accent,
+            AgentStatus::BudgetStopped => Tone::Warning,
+            AgentStatus::Cancelled => Tone::Neutral,
+        };
+        let detail = format!(
+            "{} tokens · {}",
+            node.tokens,
+            if node.model.is_empty() {
+                "no model yet"
+            } else {
+                node.model.as_str()
+            }
+        );
+        let line = row()
+            .key(format!("agent-tree-{idx}-{}", node.id))
+            .w_full()
+            .gap(space::SM)
+            .align(Align::Center)
+            .pad_start(space::LG * depth as f32)
+            .child(text::data(t, format!("{} {}", node.id, node.specialist)).shrink(0.0))
+            .child(ui::tag(cx, node.status.as_str(), tone))
+            .child(
+                text::caption(t, node.task.objective.clone())
+                    .max_lines(1)
+                    .tooltip(node.task.objective.clone())
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .child(text::caption(t, detail).shrink(0.0));
+        list = list.child(line);
+        if !node.status.is_terminal() {
+            list = list.child(agent_controls(app, cx, chat_id, idx, node.id, depth));
+        }
+    }
+    list
+}
+
+/// A note field and a Stop button for one running agent of the tree.
+fn agent_controls(
+    app: &App,
+    cx: &Cx,
+    chat_id: ChatId,
+    idx: usize,
+    agent_id: agent::AgentId,
+    depth: usize,
+) -> El<App> {
+    let note = app
+        .agent
+        .autonomous
+        .steer_inputs
+        .get(&(chat_id, agent_id))
+        .cloned()
+        .unwrap_or_default();
+    row()
+        .key(format!("agent-tree-{idx}-{agent_id}-controls"))
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Center)
+        .pad_start(space::LG * (depth + 1) as f32)
+        .child(
+            ui::field(
+                cx,
+                &format!("agent-steer-{idx}-{agent_id}"),
+                &format!("Note for {agent_id}"),
+                note,
+            )
+            .placeholder("Tell this agent what to do differently")
+            .on_change(move |app: &mut App, _, v| {
+                app.agent
+                    .autonomous
+                    .steer_inputs
+                    .insert((chat_id, agent_id), v);
+            })
+            .build(cx)
+            .grow(1.0)
+            .min_w(160.0),
+        )
+        .child(
+            ui::button_row(&format!("agent-tree-{idx}-{agent_id}-actions"))
+                .button(
+                    &format!("agent-steer-send-{idx}-{agent_id}"),
+                    "Send note",
+                    Kind::Quiet,
+                    move |b| {
+                        b.on_press(move |app: &mut App, _: &mut weft::Act| {
+                            super::autonomous::steer_agent(app, chat_id, agent_id);
+                        })
+                    },
+                )
+                .button(
+                    &format!("agent-stop-{idx}-{agent_id}"),
+                    "Stop",
+                    Kind::Danger,
+                    move |b| {
+                        b.on_press(move |app: &mut App, _: &mut weft::Act| {
+                            super::autonomous::stop_agent(app, chat_id, agent_id);
+                        })
+                    },
+                )
+                .build(cx),
+        )
 }
 
 fn plan_view(cx: &Cx, idx: usize, steps: &[super::model::PlanStep]) -> El<App> {

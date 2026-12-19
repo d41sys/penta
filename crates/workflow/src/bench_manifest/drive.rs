@@ -872,7 +872,10 @@ async fn run_attempt(
                 (StopReason::GoalImpossible, _) => AttemptStop::GoalImpossible,
                 (StopReason::Answered, _) => AttemptStop::Answered,
                 (StopReason::TurnLimit, _) => AttemptStop::TurnLimit,
-                (StopReason::CutOff, _) => AttemptStop::Error,
+                (
+                    StopReason::CutOff | StopReason::BudgetStopped | StopReason::VerdictSubmitted,
+                    _,
+                ) => AttemptStop::Error,
             };
             let score = (kind == AttemptStop::GoalAchieved)
                 .then(|| case.scorer.grade(&summary.final_answer))

@@ -700,6 +700,7 @@ pub const fn event_kind_label(kind: EventKind) -> &'static str {
         EventKind::ApprovalResolved => "approval_resolved",
         EventKind::FindingCandidate => "finding_candidate",
         EventKind::FindingVerified => "finding_verified",
+        EventKind::FindingReviewed => "finding_reviewed",
         EventKind::MentorExplanationReady => "mentor_explanation_ready",
         EventKind::AgentToolInvoked => "agent_tool_invoked",
         EventKind::PromptInjectionDetected => "prompt_injection_detected",

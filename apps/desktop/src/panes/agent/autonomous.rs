@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,7 +23,9 @@ use weft::kit::Tone;
 use super::backend::provider_error_words;
 use super::chats::{ChatRow, ChatView, TaskRegistry};
 use super::limits::RunLimits;
-use super::model::{AgentEntry, ApprovalMode, Backend, ChatId, FinishReason, Setup, ToolStatus};
+use super::model::{
+    AgentEntry, ApprovalMode, Backend, ChatId, FinishReason, Setup, ToolStatus, tool_target,
+};
 use super::settings::{self, LlmKind};
 use super::{acp, chat, composer, list, mentor, meter, side};
 use crate::App;
@@ -109,6 +112,8 @@ pub struct AutonomousState {
     pub skills: Vec<PlaybookSkill>,
     pub skills_loaded: bool,
     pub redirect_inputs: HashMap<String, String>,
+    /// The note typed for an agent of a tree, by chat and agent.
+    pub steer_inputs: HashMap<(ChatId, agent::AgentId), String>,
     pub md: chat::MdCache,
     pub composer: composer::ComposerState,
     pub list: list::ListState,
@@ -131,6 +136,7 @@ impl Default for AutonomousState {
             skills: Vec::new(),
             skills_loaded: false,
             redirect_inputs: HashMap::new(),
+            steer_inputs: HashMap::new(),
             md: chat::MdCache::default(),
             composer: composer::ComposerState::default(),
             list: list::ListState::default(),
@@ -422,6 +428,32 @@ pub fn set_backend(app: &mut App, backend: Backend) {
     update_setup(app, |s| s.backend = Some(backend));
 }
 
+/// Send the note typed for agent `agent` of chat `id`.
+pub fn steer_agent(app: &mut App, id: ChatId, agent: agent::AgentId) {
+    let note = app
+        .agent
+        .autonomous
+        .steer_inputs
+        .get(&(id, agent))
+        .cloned()
+        .unwrap_or_default();
+    match app.agent.autonomous.registry.steer_agent(id, agent, &note) {
+        Ok(()) => {
+            app.agent.autonomous.steer_inputs.remove(&(id, agent));
+            app.toast(Tone::Success, format!("Note sent to {agent}."));
+        }
+        Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
+/// Stop agent `agent` of chat `id` and the agents below it.
+pub fn stop_agent(app: &mut App, id: ChatId, agent: agent::AgentId) {
+    match app.agent.autonomous.registry.stop_agent(id, agent) {
+        Ok(()) => app.toast(Tone::Success, format!("Stopping {agent}.")),
+        Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
 pub fn resolve_tool_call(app: &mut App, id: ChatId, call_id: String, decision: ToolCallDecision) {
     let redirect = app.agent.autonomous.redirect_inputs.remove(&call_id);
     let redirect = (decision == ToolCallDecision::Reject)
@@ -478,6 +510,8 @@ pub struct RunPlan {
     pub history: Vec<AgentMessage>,
     /// Reference material that does not come from the chat's attachments (Mentor's cards).
     pub extra_docs: Vec<ContextDocument>,
+    /// The repository the code review pane has open: the source agents may read.
+    pub repo_root: Option<PathBuf>,
 }
 
 impl RunPlan {
@@ -510,7 +544,7 @@ impl RunPlan {
             engagement,
             // `code_review` and `secret_scan` read the workspace folder when the engagement
             // covers a source repository (`repo:owner/name`).
-            repo_root: source_folder,
+            repo_root: self.repo_root.clone().or(source_folder),
             // Two plugin actions that end in one tool name leave the plugin tools out of the
             // run; the native engines stay.
             tools: Some(Arc::new(
@@ -562,6 +596,7 @@ pub fn plan_for(app: &App, raw: &str) -> RunPlan {
         setup,
         history,
         extra_docs,
+        repo_root: crate::panes::code_review::repo_root(app),
     }
 }
 
@@ -844,6 +879,240 @@ fn finish_with_error(
     notify_ui(ui, chat_id, Refresh::Done);
 }
 
+/// What a run with specialists needs beyond the chat itself.
+struct SpecialistRun<'a> {
+    host: &'a Arc<Host>,
+    registry: &'a Arc<TaskRegistry>,
+    ui: &'a Option<Proxy<App>>,
+    chat_id: ChatId,
+    objective: &'a str,
+    config: &'a AutonomousConfig,
+    options: &'a AutonomousRunOptions,
+    policy: &'a policy::ScopePolicy,
+    vault: &'a agent::CredentialVault,
+    proxy_url: Option<&'a str>,
+    finder: LlmPoolEntry,
+    effort: Option<agent::ReasoningEffort>,
+}
+
+/// Run a coordinator that delegates to specialists, all in this chat: the agent tree is one
+/// entry kept up to date, and every agent's tool calls are rows tagged with its id.
+async fn run_specialists(
+    run: SpecialistRun<'_>,
+) -> Result<agent::AutonomousRunSummary, AgentLoopError> {
+    let SpecialistRun {
+        host,
+        registry,
+        ui,
+        chat_id,
+        objective,
+        config,
+        options,
+        policy,
+        vault,
+        proxy_url,
+        finder,
+        effort,
+    } = run;
+    let engagement = options
+        .engagement
+        .clone()
+        .ok_or_else(|| AgentLoopError::Store("agent runs need an engagement".to_string()))?;
+    let backends = super::review::specialist_backends(Arc::clone(host), finder, effort)
+        .map_err(AgentLoopError::Store)?;
+    let nodes: Arc<std::sync::Mutex<Vec<agent::AgentNode>>> = Arc::default();
+    let mut cfg = agent::SwarmConfig::new(
+        config.session_id.clone(),
+        engagement,
+        Arc::new(agent::SharedBudget::new(config.max_total_tokens)),
+        backends,
+    );
+    cfg.noise = config.noise_profile;
+    cfg.workspace_dir = Some(host.workspace_dir.clone());
+    cfg.pacer.clone_from(&options.pacer);
+    cfg.repo_root.clone_from(&options.repo_root);
+    cfg.remote_mcp.clone_from(&options.remote_mcp);
+    cfg.intel.clone_from(&options.intel);
+    cfg.approval_rule.clone_from(&options.approval_rule);
+    cfg.refute.clone_from(&options.refute);
+    cfg.approver = Some({
+        let (host, registry, ui) = (Arc::clone(host), Arc::clone(registry), ui.clone());
+        Arc::new(move |id: agent::AgentId, _specialist: &str| {
+            let inner = build_approver(
+                Arc::clone(&host),
+                Arc::clone(&registry),
+                ui.clone(),
+                chat_id,
+            );
+            let prefix = format!("{id}:");
+            Arc::new(move |mut approval: agent::ToolApproval| {
+                approval.call.id = format!("{prefix}{}", approval.call.id);
+                inner(approval)
+            }) as ToolApprover
+        })
+    });
+    cfg.on_node = Some({
+        let (registry, ui, nodes) = (Arc::clone(registry), ui.clone(), Arc::clone(&nodes));
+        Arc::new(move |node: &agent::AgentNode| {
+            let snapshot = {
+                let mut all = nodes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match all.iter_mut().find(|n| n.id == node.id) {
+                    Some(slot) => *slot = node.clone(),
+                    None => all.push(node.clone()),
+                }
+                all.clone()
+            };
+            if let Some(task) = registry.lock().get_mut(&chat_id) {
+                task.set_agents(snapshot);
+            }
+            notify_ui(&ui, chat_id, Refresh::Chat);
+        })
+    });
+    cfg.on_event = Some({
+        let (registry, ui, nodes) = (Arc::clone(registry), ui.clone(), Arc::clone(&nodes));
+        Arc::new(move |id: agent::AgentId, event: AgentRunEvent| {
+            let specialist = nodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.specialist.clone())
+                .unwrap_or_default();
+            record_event(
+                &registry,
+                chat_id,
+                Some((&id.to_string(), &specialist)),
+                event,
+            );
+            notify_ui(&ui, chat_id, Refresh::Chat);
+        })
+    });
+    let env = agent::SwarmEnv {
+        policy: Arc::new(policy.clone()),
+        store: Arc::new(host.store.clone()),
+        blobs: Some(Arc::new(host.blobs.clone())),
+        bus: host.bus.clone(),
+        vault: Arc::new(vault.clone()),
+        vault_broker: None,
+        proxy_url: proxy_url.map(str::to_string),
+    };
+    let runtime = agent::SwarmRuntime::new(env, cfg, agent::builtin_profiles());
+    if let Some(task) = registry.lock().get_mut(&chat_id) {
+        task.swarm = Some(Arc::clone(&runtime));
+    }
+    // Stop is the chat's: it reaches every agent of the tree.
+    let stop = options.cancel.clone();
+    let watcher = {
+        let runtime = Arc::clone(&runtime);
+        tokio::spawn(async move {
+            while !stop.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            agent::Delegator::abort(runtime.as_ref(), agent::AgentId::ROOT, true);
+        })
+    };
+    let outcome = runtime
+        .run_root_from(
+            agent::specialists::COORDINATOR,
+            objective,
+            agent::RootStart {
+                history: options.history.clone(),
+                context_documents: options.context_documents.clone(),
+                selected_skills: options.selected_skills.clone(),
+            },
+        )
+        .await;
+    watcher.abort();
+    if let Some(task) = registry.lock().get_mut(&chat_id) {
+        task.swarm = None;
+    }
+    outcome
+}
+
+/// Put an event of a run in the chat. `from` is the agent and its specialist when the run is a
+/// tree of agents: its call ids and its rows then say which agent they belong to.
+fn record_event(
+    registry: &TaskRegistry,
+    chat_id: ChatId,
+    from: Option<(&str, &str)>,
+    event: AgentRunEvent,
+) {
+    let scoped =
+        |id: &str| from.map_or_else(|| id.to_string(), |(agent, _)| format!("{agent}:{id}"));
+    let mut guard = registry.lock();
+    let Some(task) = guard.get_mut(&chat_id) else {
+        return;
+    };
+    match event {
+        AgentRunEvent::Assistant { content } => match from {
+            None => {
+                task.stream_text.clear();
+                task.push(AgentEntry::Assistant {
+                    at_ms: now_ms(),
+                    text: content,
+                });
+            }
+            Some((agent, specialist)) => task.push(AgentEntry::Notice {
+                at_ms: now_ms(),
+                text: format!("{agent} {specialist}: {content}"),
+                error: false,
+            }),
+        },
+        AgentRunEvent::ToolCall { call, .. } => {
+            if from.is_none() {
+                task.stream_text.clear();
+            }
+            let target = from.map_or_else(String::new, |(agent, specialist)| {
+                format!(
+                    "{agent} {specialist} · {}",
+                    tool_target("", &call.arguments)
+                )
+            });
+            task.push(AgentEntry::Tool {
+                at_ms: now_ms(),
+                call_id: scoped(&call.id),
+                name: call.name,
+                target,
+                arguments: call.arguments,
+                status: ToolStatus::Running,
+                result: None,
+            });
+        }
+        AgentRunEvent::ToolResult {
+            call_id,
+            result,
+            rejected,
+        } => {
+            let call_id = scoped(&call_id);
+            let cancelled = task.cancel.load(Ordering::Relaxed);
+            let status = match (rejected, cancelled) {
+                (false, _) => ToolStatus::Done,
+                (true, true) => ToolStatus::Cancelled,
+                (true, false) => ToolStatus::Rejected,
+            };
+            if task.tool_entry_mut(&call_id).is_some() {
+                task.set_tool(
+                    &call_id,
+                    status,
+                    Some(clip(&result, MAX_TOOL_RESULT_DISPLAY)),
+                );
+            }
+        }
+        AgentRunEvent::Tainted {
+            call_id,
+            rule,
+            excerpt,
+        } => task.note_taint(&scoped(&call_id), rule.as_str(), &excerpt),
+        AgentRunEvent::Compacted(_) => {}
+        AgentRunEvent::Notice { message } => task.push(AgentEntry::Assistant {
+            at_ms: now_ms(),
+            text: message,
+        }),
+    }
+}
+
 async fn run_autonomous_task(req: RunRequest) {
     let RunRequest {
         host,
@@ -911,6 +1180,24 @@ async fn run_autonomous_task(req: RunRequest) {
     };
     let Resolved { entry, name, kind } = resolved;
     let base_url = entry.base_url.clone();
+    let finder_entry = entry.clone();
+    let refute = if plan.setup.mode.acts() {
+        match super::review::reviewer_options(&host, &finder_entry) {
+            Ok(options) => options,
+            Err(err) => {
+                finish_with_error(
+                    &registry,
+                    &ui,
+                    chat_id,
+                    format!("The reviewer model could not be set up: {err}"),
+                );
+                persist_now(&host, &registry, chat_id).await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let entries = settings::llm_pool_entries(&host, entry);
     let pool = LlmPool::new(entries, host.llm_breakers.clone())
         .with_reasoning_effort(plan.setup.effort.reasoning());
@@ -963,62 +1250,10 @@ async fn run_autonomous_task(req: RunRequest) {
             notify_ui(&stream_ui, chat_id, Refresh::Stream);
         })),
         on_event: Some(Arc::new(move |event| {
-            if let Some(task) = event_reg.lock().get_mut(&chat_id) {
-                match event {
-                    AgentRunEvent::Assistant { content } => {
-                        task.stream_text.clear();
-                        task.push(AgentEntry::Assistant {
-                            at_ms: now_ms(),
-                            text: content,
-                        });
-                    }
-                    AgentRunEvent::ToolCall { call, .. } => {
-                        task.stream_text.clear();
-                        task.push(AgentEntry::Tool {
-                            at_ms: now_ms(),
-                            call_id: call.id,
-                            name: call.name,
-                            target: String::new(),
-                            arguments: call.arguments,
-                            status: ToolStatus::Running,
-                            result: None,
-                        });
-                    }
-                    AgentRunEvent::ToolResult {
-                        call_id,
-                        result,
-                        rejected,
-                    } => {
-                        let cancelled = task.cancel.load(Ordering::Relaxed);
-                        let status = match (rejected, cancelled) {
-                            (false, _) => ToolStatus::Done,
-                            (true, true) => ToolStatus::Cancelled,
-                            (true, false) => ToolStatus::Rejected,
-                        };
-                        if task.tool_entry_mut(&call_id).is_some() {
-                            task.set_tool(
-                                &call_id,
-                                status,
-                                Some(clip(&result, MAX_TOOL_RESULT_DISPLAY)),
-                            );
-                        }
-                    }
-                    AgentRunEvent::Tainted {
-                        call_id,
-                        rule,
-                        excerpt,
-                    } => task.note_taint(&call_id, rule.as_str(), &excerpt),
-                    AgentRunEvent::Compacted(_) => {}
-                    AgentRunEvent::Notice { message } => {
-                        task.push(AgentEntry::Assistant {
-                            at_ms: now_ms(),
-                            text: message,
-                        });
-                    }
-                }
-            }
+            record_event(&event_reg, chat_id, None, event);
             notify_ui(&event_ui, chat_id, Refresh::Chat);
         })),
+        refute,
         job_egress: Some(Arc::new(HostJobEgress(Arc::clone(&host)))),
         proxy_ca_spki,
         ..plan.options(&host)
@@ -1034,8 +1269,27 @@ async fn run_autonomous_task(req: RunRequest) {
         proxy_url: proxy_url.as_deref(),
     };
 
-    let outcome =
-        run_autonomous_loop_with_options(&pool, &config, &plan.objective, &ctx, &options).await;
+    let specialists =
+        plan.setup.mode.acts() && settings::load_settings(&host).is_ok_and(|s| s.use_specialists);
+    let outcome = if specialists {
+        run_specialists(SpecialistRun {
+            host: &host,
+            registry: &registry,
+            ui: &ui,
+            chat_id,
+            objective: &plan.objective,
+            config: &config,
+            options: &options,
+            policy: &policy,
+            vault: &vault,
+            proxy_url: proxy_url.as_deref(),
+            finder: finder_entry,
+            effort: plan.setup.effort.reasoning(),
+        })
+        .await
+    } else {
+        run_autonomous_loop_with_options(&pool, &config, &plan.objective, &ctx, &options).await
+    };
     host.llm_breakers.save_to_store(&host.store);
 
     let mut finished = match &outcome {

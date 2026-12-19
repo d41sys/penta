@@ -89,7 +89,9 @@ pub fn tool_risk(call: &ToolCall, remote_read_only: impl Fn(&str) -> bool) -> Ac
         |args: &Value| ActionRisk::from_http_method(args["method"].as_str().unwrap_or("GET"));
     match call.name.as_str() {
         "http_request" | "diff_auth_roles" => method(&call.arguments),
-        "verify_poc" => method(&call.arguments["attack"]).max(method(&call.arguments["control"])),
+        "verify_poc" | "retest_poc" => {
+            method(&call.arguments["attack"]).max(method(&call.arguments["control"]))
+        }
         name if !tool_reaches_target(name) => ActionRisk::Passive,
         name if remote_read_only(name) => ActionRisk::Passive,
         _ => ActionRisk::Active,

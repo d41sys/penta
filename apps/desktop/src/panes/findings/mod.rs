@@ -163,6 +163,8 @@ pub struct State {
     bind_poe_level: String,
     bind_note: String,
     retest_busy: bool,
+    /// A reviewer is checking the chosen finding.
+    challenge_busy: bool,
     // The row menus
     issue_menu: ContextMenuModel,
     issue_menu_row: Option<String>,
@@ -246,6 +248,7 @@ impl Default for State {
             bind_poe_level: "L2".to_string(),
             bind_note: String::new(),
             retest_busy: false,
+            challenge_busy: false,
             issue_menu: ContextMenuModel::new(),
             issue_menu_row: None,
             message_menu: ContextMenuModel::new(),
@@ -459,6 +462,7 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
         ev.kind,
         EventKind::FindingCandidate
             | EventKind::FindingVerified
+            | EventKind::FindingReviewed
             | EventKind::TrafficExchangeCaptured
             | EventKind::SecretLeakDetected
     ) {
@@ -901,6 +905,40 @@ fn retest(app: &mut App, finding_id: String) {
             Err(e) => app.toast(Tone::Danger, format!("Retest failed: {e}")),
         }
     });
+}
+
+fn challenge_selected(app: &mut App) {
+    let Some(id) = app.findings.selected_id.clone() else {
+        return;
+    };
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    if app.findings.challenge_busy {
+        return;
+    }
+    app.findings.challenge_busy = true;
+    app.spawn(
+        crate::panes::agent::review::challenge(host, id),
+        |app, _, result| {
+            app.findings.challenge_busy = false;
+            match result {
+                Ok(review) => {
+                    let tone = match review.verdict {
+                        domain::RefuteVerdict::Confirm => Tone::Success,
+                        domain::RefuteVerdict::Refute => Tone::Danger,
+                        domain::RefuteVerdict::Unsure => Tone::Warning,
+                    };
+                    app.toast(
+                        tone,
+                        format!("Review {}: {}", review.verdict.as_str(), review.reason),
+                    );
+                    reload(app);
+                }
+                Err(e) => app.toast(Tone::Danger, format!("Review failed: {e}")),
+            }
+        },
+    );
 }
 
 // ---- Helpers -----------------------------------------------------------------------------

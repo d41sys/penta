@@ -572,6 +572,12 @@ fn over_detail(
 // ---- Find ---------------------------------------------------------------------------------
 
 /// The file viewer is on screen: Review, with a file read.
+/// The repository the code review pane has open, else the path typed there: what an agent
+/// reads source from.
+pub(crate) fn repo_root(app: &App) -> Option<PathBuf> {
+    scan::root_of(&app.code_review)
+}
+
 pub(crate) fn find_viewer(app: &App) -> bool {
     let st = &app.code_review;
     st.tab == CodeReviewTab::Review && st.review.viewer.doc.is_some()

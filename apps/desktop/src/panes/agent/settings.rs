@@ -94,6 +94,13 @@ pub(crate) struct AgentSettings {
     pub default_acp_agent: String,
     /// Agent runs skip CVE, KEV, EPSS and exploit-index lookups when set. Off by default.
     pub offline_intel: bool,
+    /// The provider whose model reviews findings; empty uses the model that found them.
+    pub reviewer_provider: String,
+    /// The provider the coordinator and the code, binary and AI specialists use; empty uses
+    /// the run's own model.
+    pub reasoning_provider: String,
+    /// Autonomous runs start a coordinator that delegates to specialists. Off by default.
+    pub use_specialists: bool,
 }
 
 impl AgentSettings {
@@ -378,6 +385,9 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
         providers,
         acp_agents,
         offline_intel: false,
+        reviewer_provider: String::new(),
+        reasoning_provider: String::new(),
+        use_specialists: false,
     }
 }
 
@@ -703,6 +713,9 @@ mod tests {
             }],
             default_acp_agent: "omp".into(),
             offline_intel: false,
+            reviewer_provider: String::new(),
+            reasoning_provider: String::new(),
+            use_specialists: false,
         }
     }
 

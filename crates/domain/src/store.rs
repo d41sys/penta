@@ -40,6 +40,7 @@ mod code_review;
 mod egress;
 mod finding_priority;
 mod issues;
+mod refutation;
 mod review;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
@@ -52,6 +53,7 @@ pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
     finding_is_open, finding_is_resolved,
 };
+pub use refutation::{AgentNodeRecord, FindingRefutationRecord, RefuteVerdict};
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
@@ -705,6 +707,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         finding_priority::MIGRATION_0029_SQL,
     ),
     (egress::MIGRATION_0030_NAME, egress::MIGRATION_0030_SQL),
+    (
+        refutation::MIGRATION_0033_NAME,
+        refutation::MIGRATION_0033_SQL,
+    ),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

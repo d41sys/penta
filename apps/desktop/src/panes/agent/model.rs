@@ -260,6 +260,8 @@ pub enum FinishReason {
     Cancelled,
     /// The last reply hit the output-token cap before it finished.
     CutOff,
+    /// The token budget shared by the run's agents ran out.
+    BudgetStopped,
     Error,
 }
 
@@ -272,6 +274,7 @@ impl FinishReason {
             Self::TurnLimit => "Turn limit reached",
             Self::Cancelled => "Cancelled",
             Self::CutOff => "Reply cut off at the output limit",
+            Self::BudgetStopped => "Token budget used up",
             Self::Error => "Error",
         }
     }
@@ -286,6 +289,8 @@ impl From<StopReason> for FinishReason {
             StopReason::TurnLimit => Self::TurnLimit,
             StopReason::Cancelled => Self::Cancelled,
             StopReason::CutOff => Self::CutOff,
+            StopReason::BudgetStopped => Self::BudgetStopped,
+            StopReason::VerdictSubmitted => Self::Answered,
         }
     }
 }
@@ -332,6 +337,11 @@ pub enum AgentEntry {
     Plan {
         at_ms: i64,
         steps: Vec<PlanStep>,
+    },
+    /// The agents of a run with specialists and how each is doing, updated in place.
+    Agents {
+        at_ms: i64,
+        nodes: Vec<agent::AgentNode>,
     },
     /// A line that is not a message: a cancelled turn, the proxy is off, a decision made for
     /// the operator.

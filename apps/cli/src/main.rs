@@ -5,6 +5,7 @@ pub mod describe_cmd;
 pub mod doctor;
 pub mod openapi_cmd;
 pub mod proof_verifier;
+pub mod review_cmd;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -17,10 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
-    AutonomousConfig, AutonomousContext, AutonomousRunOptions, CredentialVault, HttpLlmBackend,
-    IntelClient, LlmProviderKind, ModelProfile, ReplayLlmBackend, ScanFormat, cve_intel,
-    exploit_search, ingest_apk_manifest, ingest_aws_iam_policy, ingest_scan_output,
-    run_autonomous_loop, run_autonomous_loop_with_options,
+    AutonomousConfig, AutonomousContext, AutonomousRunOptions, CredentialVault, IntelClient,
+    ReplayLlmBackend, ScanFormat, cve_intel, exploit_search, ingest_apk_manifest,
+    ingest_aws_iam_policy, ingest_scan_output, run_autonomous_loop,
+    run_autonomous_loop_with_options,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
@@ -197,6 +198,21 @@ enum Commands {
         api_key_env: Option<String>,
         #[arg(long)]
         session_id: Option<String>,
+        #[command(flatten)]
+        reviewer: review_cmd::ReviewerOptions,
+        /// Run a coordinator that delegates to web, API/auth, code, binary, cloud and AI
+        /// specialists, all under one engagement and one budget.
+        #[arg(long)]
+        swarm: bool,
+        /// Model for the coordinator and the code, binary and AI specialists (swarm only).
+        #[arg(long)]
+        reasoning_model: Option<String>,
+        /// Tokens the whole agent tree may spend (swarm only).
+        #[arg(long, default_value_t = 1_000_000)]
+        budget_tokens: u64,
+        /// A repository checkout the agent may read (needed for the code specialist).
+        #[arg(long)]
+        repo: Option<PathBuf>,
         /// Deterministically replay a previously recorded LLM session ID offline.
         #[arg(long)]
         replay_session: Option<String>,
@@ -206,6 +222,27 @@ enum Commands {
         /// Send intel lookups through this proxy (http, https, socks5 or socks5h URL with port).
         #[arg(long)]
         intel_proxy: Option<String>,
+    },
+    /// Have an independent reviewer, with a fresh context, try to refute a stored finding and
+    /// record its verdict (confirm, refute or unsure).
+    Review {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Finding id.
+        #[arg(long)]
+        finding: String,
+        #[command(flatten)]
+        model: review_cmd::ModelOptions,
+        #[command(flatten)]
+        reviewer: review_cmd::ReviewerOptions,
+    },
+    /// List the agent trees recorded in a workspace (coordinator and specialists).
+    Agents {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Only this run.
+        #[arg(long)]
+        root: Option<String>,
     },
     /// Look up public vulnerability intelligence (CVE record, CISA KEV, EPSS, exploit index)
     /// through Penta's fixed intel-egress allowlist.
@@ -2805,8 +2842,13 @@ fn render_workspace_export(
             let cvss4 = store
                 .list_finding_cvss4_vectors()
                 .map_err(|e| e.to_string())?;
-            let enriched =
+            let mut enriched =
                 enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4);
+            if agent::RefutePolicy::load(store).map_err(|e| e.to_string())?
+                == agent::RefutePolicy::Gate
+            {
+                enriched = domain::withhold_unreviewed(enriched);
+            }
 
             let (items, pre_count) = if no_redact {
                 (enriched, 0)
@@ -3204,6 +3246,11 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             model,
             api_key_env,
             session_id,
+            reviewer,
+            swarm,
+            reasoning_model,
+            budget_tokens,
+            repo,
             replay_session,
             offline_intel,
             intel_proxy,
@@ -3237,21 +3284,41 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 .await
                 .map_err(|e| e.to_string())?
             } else {
-                let kind = match provider.to_ascii_lowercase().as_str() {
-                    "anthropic" => LlmProviderKind::Anthropic,
-                    "ollama" => LlmProviderKind::Ollama,
-                    _ => LlmProviderKind::OpenAiCompatible,
+                let model_opts = review_cmd::ModelOptions {
+                    provider,
+                    base_url,
+                    model,
+                    api_key_env,
                 };
-                let api_key = api_key_env.and_then(|env_name| std::env::var(env_name).ok());
-                let backend = HttpLlmBackend::new(
-                    ModelProfile {
-                        id: "cli".to_string(),
-                        provider: kind,
-                        base_url,
-                        model,
-                        limits_override: None,
-                    },
-                    api_key,
+                let refute = reviewer.refute(&model_opts, &store, unix_ms_now())?;
+                if swarm {
+                    let engagement = manifest.engagement.clone().ok_or_else(|| {
+                        "agent runs need an active engagement; create one with `engagement create`"
+                            .to_string()
+                    })?;
+                    let (answer, nodes) = review_cmd::run_swarm(review_cmd::SwarmRun {
+                        root_id: cfg.session_id.clone(),
+                        objective: &objective,
+                        model: &model_opts,
+                        reasoning_model,
+                        budget_tokens,
+                        repo,
+                        refute,
+                        engagement,
+                        policy,
+                        store,
+                        blobs,
+                    })
+                    .await?;
+                    review_cmd::print_agent_tree(&nodes);
+                    println!("{answer}");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                let backend = review_cmd::http_backend(
+                    &model_opts.provider,
+                    &model_opts.base_url,
+                    &model_opts.model,
+                    model_opts.api_key_env.as_deref(),
                 );
                 let ctx = AutonomousContext {
                     policy: &policy,
@@ -3267,6 +3334,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let mut options = AutonomousRunOptions {
                     engagement: manifest.engagement.clone().map(std::sync::Arc::new),
                     workspace_dir: Some(layout.root.clone()),
+                    refute,
+                    repo_root: repo,
                     ..AutonomousRunOptions::default()
                 }
                 .with_tools(std::sync::Arc::new(tools));
@@ -3286,6 +3355,29 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             );
             println!("{}", summary.final_answer);
             Ok(())
+        }
+        Commands::Review {
+            workspace,
+            finding,
+            model,
+            reviewer,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+            let policy = scope_policy_from_manifest(&manifest);
+            review_cmd::run_review(
+                &workspace,
+                &finding,
+                &model,
+                &reviewer,
+                manifest.engagement.clone(),
+                &policy,
+                unix_ms_now(),
+            )
+            .await
+        }
+        Commands::Agents { workspace, root } => {
+            review_cmd::list_agents(&workspace, root.as_deref())
         }
         Commands::Engagement { action } => run_engagement_command(action),
         Commands::Protect { action } => match action {

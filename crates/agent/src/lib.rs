@@ -19,11 +19,14 @@ pub mod llm;
 pub mod mentor;
 pub mod pool;
 pub mod proof_gate;
+pub mod refute;
 pub mod routing;
 pub mod self_debug;
 pub mod side_question;
 pub mod skill_packages;
 pub mod skills;
+pub mod specialists;
+pub mod swarm;
 pub mod tabletop;
 pub mod taint;
 #[cfg(test)]
@@ -50,9 +53,9 @@ pub use autonomous::{
     RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
     ToolApproval, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
     compute_remote_mcp_tool_pin_sha256, estimate_request_tokens, frame_untrusted_mcp_output,
-    preview_request, qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
-    run_autonomous_loop_with_options, run_autonomous_loop_with_vault, tool_reaches_target,
-    verify_poc_input_schema,
+    preview_request, qualified_remote_mcp_tool_name, request_body, retest_poc_input_schema,
+    run_autonomous_loop, run_autonomous_loop_with_options, run_autonomous_loop_with_vault,
+    tool_reaches_target, verify_poc_input_schema,
 };
 pub use compaction::CompactionReport;
 pub use cti_refresh::{
@@ -95,8 +98,13 @@ pub use pool::{
     MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
 };
 pub use proof_gate::{
-    DraftError, FindingDraft, GateContext, GateError, GateOutcome, ParsedSubmission,
-    parse_submission, submit_finding,
+    DraftError, FindingDraft, GateContext, GateError, GateOutcome, ParsedProof, ParsedSubmission,
+    parse_retest, parse_submission, submit_finding,
+};
+pub use refute::{
+    EvidenceItem, PocSpec, REFUTE_POLICY_KV, RefutationPacket, RefuteError, RefuteOptions,
+    RefutePolicy, RefuterConfig, ReviewError, SUBMIT_VERDICT_TOOL, SubmittedVerdict, build_packet,
+    record_failed_review, refute_finding, review_stored_finding,
 };
 pub use routing::{
     BranchError, BranchTurn, ModelRole, ModelRoleRouting, PlaybookRefinementProposal,
@@ -121,6 +129,12 @@ pub use skills::{
     InstalledSkillFolder, PlaybookSkill, install_skill_folder, is_builtin_skill_id,
     list_playbook_skills, list_skill_files, read_skill_companion, remove_skill_folder,
     save_playbook_skill,
+};
+pub use specialists::{builtin_profiles, delegable};
+pub use swarm::{
+    AgentId, AgentNode, AgentReport, AgentStatus, BackendFactory, Delegator, Inbox, RootStart,
+    SharedBudget, SpecialistProfile, SwarmConfig, SwarmEnv, SwarmError, SwarmRuntime, TaskSpec,
+    route_backends,
 };
 pub use tabletop::{
     IrPhase, MAX_TABLETOP_RATIONALE_BYTES, PhaseScoreSummary, RubricCriterion,
