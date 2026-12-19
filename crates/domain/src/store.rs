@@ -42,8 +42,8 @@ mod egress;
 mod finding_priority;
 mod issues;
 mod jobs;
-mod refutation;
 mod poc;
+mod refutation;
 mod review;
 pub use approvals::{ApprovalError, ApprovalRefusal, ApprovalRow, ApprovalState};
 pub use code_review::{
@@ -61,8 +61,8 @@ pub use jobs::{
     CallEffect, CallStatus, JobCallRow, JobCheckpoint, JobEventRow, JobRow, JobState, WatchRow,
     retry_backoff_ms,
 };
-pub use refutation::{AgentNodeRecord, FindingRefutationRecord, RefuteVerdict};
 pub use poc::{PocArtifactRow, PocReportRow, RootCauseRow};
+pub use refutation::{AgentNodeRecord, FindingRefutationRecord, RefuteVerdict};
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
