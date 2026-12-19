@@ -257,6 +257,7 @@ async fn run_opengrep(
         deny_read,
         allow_read,
         egress: None,
+        local_ports: Vec::new(),
     };
     let out = run_sandboxed_command(&program.display().to_string(), &args, &profile)
         .await

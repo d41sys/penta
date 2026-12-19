@@ -456,6 +456,7 @@ async fn run_process(
         deny_read,
         allow_read,
         egress: None,
+        local_ports: Vec::new(),
     };
     let out = match run_sandboxed_command(&program, &args, &profile).await {
         Ok(o) => o,
@@ -1302,6 +1303,7 @@ mod tests {
             deny_read,
             allow_read,
             egress: None,
+            local_ports: Vec::new(),
         };
         let cat = |file: PathBuf| {
             let profile = &profile;

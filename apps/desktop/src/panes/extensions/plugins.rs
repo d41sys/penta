@@ -118,6 +118,8 @@ enum Start {
 struct Pending {
     manifest: PluginManifest,
     action: String,
+    /// The parameters the operator filled in; an endpoint variable must match one of them.
+    values: BTreeMap<String, ParamValue>,
     dirs: RunDirs,
     command: String,
     sandbox: String,
@@ -1334,6 +1336,7 @@ async fn plan_in(
     Ok(Pending {
         manifest: manifest.clone(),
         action: action.to_string(),
+        values: values.clone(),
         dirs: dirs.clone(),
         command,
         sandbox,
@@ -1381,7 +1384,7 @@ fn start_job(app: &mut App, p: Pending) {
         return;
     };
     let secrets = app.extensions.plugins.secrets.for_plugin(&p.manifest.id);
-    let env = match resolve_plugin_env(&p.manifest, &secrets) {
+    let env = match resolve_plugin_env(&p.manifest, &p.action, &p.values, &secrets) {
         Ok(env) => env,
         Err(e) => {
             app.toast(Tone::Warning, e.to_string());
@@ -1657,6 +1660,7 @@ fn tier1_profile(
         max_output_bytes: limits.max_output_bytes,
         env_allowlist: env,
         egress: None,
+        local_ports: Vec::new(),
     }
 }
 
@@ -3009,7 +3013,7 @@ printf '# Report\n' > out/report.md
         .unwrap();
         let mut secrets = BTreeMap::new();
         secrets.insert("FAKE_TOKEN".to_string(), "abc".to_string());
-        let env = resolve_plugin_env(&manifest, &secrets).unwrap();
+        let env = resolve_plugin_env(&manifest, "scan", &values, &secrets).unwrap();
 
         let log = Arc::new(StdMutex::new(JobLog::default()));
         let sink = Arc::clone(&log);

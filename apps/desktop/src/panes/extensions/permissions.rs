@@ -597,6 +597,7 @@ mod tests {
                 value: Some("fast".to_string()),
                 required: false,
                 description: None,
+                must_match_param: None,
             },
         );
         let new = of(&m);

@@ -268,6 +268,7 @@ impl TemplateRunner for NucleiBinary {
             deny_read,
             allow_read,
             egress: None,
+            local_ports: Vec::new(),
         };
         let out = run_sandboxed_command(&self.program.display().to_string(), &args, &profile)
             .await
