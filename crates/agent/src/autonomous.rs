@@ -2013,8 +2013,7 @@ pub async fn run_autonomous_loop_with_options(
                 json!({ "session_id": config.session_id, "tool": call.name, "call_id": call.id }),
             );
 
-            let mut store_fault = None;
-            let mut scanned = None;
+            let mut side = ToolSideChannel::default();
             let outcome = tokio::select! {
                 outcome = execute_agent_tool(
                     call,
@@ -2023,12 +2022,11 @@ pub async fn run_autonomous_loop_with_options(
                     ctx,
                     options,
                     approved,
-                    &mut store_fault,
-                    &mut scanned,
+                    &mut side,
                 ) => Some(outcome),
                 () = cancellation(cancel) => None,
             };
-            if let Some(fault) = store_fault {
+            if let Some(fault) = side.store_fault {
                 return Err(store_failure(
                     ctx.bus,
                     &config.session_id,
@@ -2047,7 +2045,7 @@ pub async fn run_autonomous_loop_with_options(
                 result_text.push_str(&nudge);
             }
 
-            let hits = scanned.unwrap_or_else(|| scan_untrusted(&result_text));
+            let hits = side.scanned.unwrap_or_else(|| scan_untrusted(&result_text));
             if !hits.is_empty() {
                 for hit in &hits {
                     ctx.bus.publish_with_payload(
@@ -2123,6 +2121,14 @@ pub async fn run_autonomous_loop_with_options(
     })
 }
 
+/// What a tool run reports besides its result: a store write that failed (it ends the run) and
+/// the injection hits found in the output while it was still raw.
+#[derive(Default)]
+struct ToolSideChannel {
+    store_fault: Option<String>,
+    scanned: Option<Vec<InjectionHit>>,
+}
+
 async fn execute_agent_tool(
     call: &ToolCall,
     run_nonce: &str,
@@ -2130,8 +2136,7 @@ async fn execute_agent_tool(
     ctx: &AutonomousContext<'_>,
     options: &AutonomousRunOptions,
     approved: bool,
-    store_fault: &mut Option<String>,
-    scanned: &mut Option<Vec<InjectionHit>>,
+    side: &mut ToolSideChannel,
 ) -> (String, Option<FindingRecord>) {
     let remote_mcp = options.remote_mcp.as_deref();
     let repo_root = options.repo_root.as_deref();
@@ -2201,7 +2206,7 @@ async fn execute_agent_tool(
                     }
                     // Scan the whole body: the model only sees the first 4096 characters, but
                     // the scan must not depend on where a page hides its instruction.
-                    *scanned = Some(scan_untrusted(&resp.body_utf8));
+                    side.scanned = Some(scan_untrusted(&resp.body_utf8));
                     let snippet: String = resp.body_utf8.chars().take(4096).collect();
                     let framed = frame_untrusted_output(run_nonce, "http_response", &snippet);
                     (
@@ -2333,7 +2338,7 @@ async fn execute_agent_tool(
                     (format!("DISMISSED: {}", reason.note()), None)
                 }
                 Err(e @ (GateError::Store(_) | GateError::Blob(_) | GateError::Serde(_))) => {
-                    (store_failed(store_fault, "the finding", &e), None)
+                    (store_failed(&mut side.store_fault, "the finding", &e), None)
                 }
                 Err(e) => (format!("verify_poc error: {e}"), None),
             }
@@ -2442,7 +2447,10 @@ async fn execute_agent_tool(
             };
             match store.upsert_hypothesis(&rec) {
                 Ok(()) => (format!("Saved hypothesis '{id}'"), None),
-                Err(e) => (store_failed(store_fault, "the hypothesis", &e), None),
+                Err(e) => (
+                    store_failed(&mut side.store_fault, "the hypothesis", &e),
+                    None,
+                ),
             }
         }
         "record_coverage" => {
@@ -2502,7 +2510,10 @@ async fn execute_agent_tool(
                     ),
                     None,
                 ),
-                Err(e) => (store_failed(store_fault, "the coverage entry", &e), None),
+                Err(e) => (
+                    store_failed(&mut side.store_fault, "the coverage entry", &e),
+                    None,
+                ),
             }
         }
         other => {
@@ -2552,7 +2563,7 @@ async fn execute_agent_tool(
                     .await
                 {
                     Ok(invoked) => {
-                        *scanned = Some(invoked.injection_hits);
+                        side.scanned = Some(invoked.injection_hits);
                         (invoked.framed_output, None)
                     }
                     Err(err) => (format!("remote_mcp tool '{other}' error: {err}"), None),
@@ -4548,8 +4559,7 @@ mod tests {
             &ctx,
             &AutonomousRunOptions::default(),
             false,
-            &mut None,
-            &mut None,
+            &mut ToolSideChannel::default(),
         )
         .await;
         assert!(diff_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
@@ -4567,8 +4577,7 @@ mod tests {
             &ctx,
             &AutonomousRunOptions::default(),
             false,
-            &mut None,
-            &mut None,
+            &mut ToolSideChannel::default(),
         )
         .await;
         assert!(assets_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
@@ -4591,8 +4600,7 @@ mod tests {
                 &ctx,
                 &AutonomousRunOptions::default(),
                 false,
-                &mut None,
-                &mut None,
+                &mut ToolSideChannel::default(),
             )
             .await;
         }
@@ -4614,8 +4622,7 @@ mod tests {
             &ctx,
             &AutonomousRunOptions::default(),
             false,
-            &mut None,
-            &mut None,
+            &mut ToolSideChannel::default(),
         )
         .await;
         let cov = store.list_coverage_entries()?;
