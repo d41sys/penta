@@ -49,6 +49,8 @@ pub struct Chrome {
     /// The pane context menu, and the pane it is open for.
     pub(super) pane_menu: ContextMenuModel,
     pub(super) menu_pane: Option<crate::panes::Block>,
+    /// Where a tab held over the strip would land (`tab_drag`).
+    pub(super) tab_slot: Option<super::tab_drag::Slot>,
     pub(super) scope: palette::Scope,
     pub(super) status: super::footer::Status,
 }

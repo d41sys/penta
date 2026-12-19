@@ -19,8 +19,9 @@ const FLUSH_GUTTER: f32 = 1.0;
 const FLUSH_GRAB: f32 = space::XS;
 /// The close button's glyph, smaller than the top bar's icons; its hit area is chrome high.
 const CLOSE_GLYPH: f32 = 12.0;
-/// The grip's width (`.tn-grip`); it is chrome high, like the close button.
-const GRIP_W: f32 = 34.0;
+/// The grip's pill (`.tn-grip`), hanging from the middle of the island's top edge.
+const GRIP_W: f32 = 36.0;
+const GRIP_H: f32 = 14.0;
 /// What a pane's grip carries: this and the pane's id.
 const PANE_PAYLOAD: &str = "pane:";
 /// The share of an island's width or height each edge drop target takes.
@@ -640,24 +641,27 @@ fn subtab_strip(app: &App, cx: &Cx, pane: impl Into<Block>) -> Option<El<App>> {
     ))
 }
 
-/// The six-dot handle a pane is dragged by, shown while the pointer is on its island.
-fn grip(cx: &Cx, pane: impl Into<Block>) -> El<App> {
+/// The six-dot handle a pane is dragged by: a pill on the middle of the island's top edge,
+/// shown while the pointer is on the island (`.tn-grip`).
+fn grip(cx: &Cx, pane: impl Into<Block>, island_w: f32) -> El<App> {
     let pane = pane.into();
     let t = cx.theme();
-    let tk = Tokens::of(t);
     row()
         .key(format!("shell-island-{}-grip", pane.id()))
         .role(Role::Button)
         .label(format!("Move {}", pane.title()))
         .tooltip("Drag to move")
+        .absolute()
+        .top(0.0)
+        .left(((island_w - GRIP_W) / 2.0).max(0.0))
         .w(GRIP_W)
-        .h(tk.chrome_h)
-        .shrink(0.0)
-        .radius(tk.radius.control)
+        .h(GRIP_H)
+        .radius(GRIP_H / 2.0)
+        .fill(ui::color::surface(t))
+        .hover_fill(ui::color::hover(t))
         .align(Align::Center)
         .justify(Justify::Center)
         .cursor(Cursor::Grab)
-        .hover_fill(ui::color::hover(t))
         .child(Grip::horizontal().build(cx))
         .draggable(format!("{PANE_PAYLOAD}{}", pane.id()))
         .show_on_hover()
@@ -853,7 +857,6 @@ fn island(
             .map(|a| a.shrink(0.0)),
     );
     if many && header == Header::Full {
-        bar = bar.child(grip(cx, pane));
         bar = bar.child(
             ui::pill_close_button(
                 cx,
@@ -893,6 +896,7 @@ fn island(
         .children((header != Header::None).then_some(bar))
         .children((header != Header::None).then(|| ui::divider(t)))
         .child(body)
+        .children(many.then(|| grip(cx, pane, size.0)))
         // A press anywhere in the island focuses its pane. It listens to the drag every press
         // starts, not to the press: a press handler would take the press from text selection
         // in every pane.
@@ -1190,7 +1194,7 @@ fn node(
 }
 
 fn side_tabs(app: &App, cx: &Cx) -> El<App> {
-    let mut list = col()
+    let mut list = topbar::takes_gap_drops(col())
         .role(Role::TabList)
         .label("Workspace tabs")
         .w(side_tabs_w(app))
@@ -1215,7 +1219,7 @@ fn side_tabs(app: &App, cx: &Cx) -> El<App> {
         list = list.child(item);
     }
     list.child(
-        topbar::end_zone(cx, "shell-side-tabs-end", true)
+        topbar::end_zone(app, cx, "shell-side-tabs-end", true)
             .w_full()
             .grow(1.0)
             .min_h(space::XL),

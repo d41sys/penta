@@ -24,6 +24,7 @@ mod menus;
 mod palette;
 pub mod rendering;
 mod stage;
+mod tab_drag;
 pub mod tabs;
 mod topbar;
 mod workspace;

@@ -495,17 +495,19 @@ impl<'a> Pair<'a> {
                 inner = inner.child(rule.shrink(0.0).key(format!("{key}-rule")));
             }
             inner = inner.child(if stacked {
-                half.w_full().h(stacked_h(t)).shrink(0.0)
+                half.w_full().h(0.0).grow(1.0).min_h(stacked_h(t))
             } else {
                 half.w(0.0).grow(1.0).h_full()
             });
         }
         let body = if stacked {
+            // The halves share the pane's height; under two halves' least they scroll.
+            let least = count as f32 * stacked_h(t) + sep;
             col()
                 .fade_scroll_y(cx, &format!("{key}-pair-scroll"), ui::Surface::Island)
                 .w_full()
                 .h_full()
-                .child(inner.w_full())
+                .child(inner.w_full().h_full().min_h(least))
         } else {
             inner.w_full().h_full()
         };
@@ -522,7 +524,7 @@ impl<'a> Pair<'a> {
     }
 }
 
-/// Each half of a stacked pair is this high: a handful of lines under its header.
+/// Each half of a stacked pair is at least this high: a handful of lines under its header.
 fn stacked_h(t: &Theme) -> f32 {
     let tk = Tokens::of(t);
     4.0 * tk.row_h + tk.block + tk.control_h

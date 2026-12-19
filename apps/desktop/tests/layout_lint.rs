@@ -96,7 +96,7 @@ const CHROME_CONTROL_H: f32 = 28.0;
 const SEGMENT_PAD: f32 = 12.0;
 /// How much wider than its shown label a select may be: room for a longer option.
 const SELECT_SLACK: f32 = 160.0;
-const SIZES: [(u32, u32); 3] = [(900, 600), (1280, 800), (1512, 949)];
+const SIZES: [(u32, u32); 5] = [(480, 820), (680, 820), (900, 600), (1280, 800), (1512, 949)];
 const EPS: f32 = 0.5;
 /// A grid cell's padding at its end.
 const CELL_PAD: f32 = 8.0;

@@ -3,12 +3,14 @@
 //! browser, find and replace, the command palette, notifications and Settings.
 
 use weft::kit::{ContextMenu, MenuOption, Tone};
+use weft::motion::Motion;
 use weft::{
     Act, Align, Color, ContextEvent, Cross, Cx, Edges, El, Icon, Justify, KeyEvent, Role, Side,
     col, el, icon, row, text_field,
 };
 
 use super::appearance::TabsPlace;
+use super::tab_drag::{self, Item, Slide};
 use super::tabs::{self, TabColor};
 use super::{Note, icons, menus, now_ms};
 use crate::App;
@@ -27,7 +29,7 @@ const RENAME_W: f32 = 140.0;
 pub(super) const TAB_PAYLOAD: &str = "tab:";
 /// The colour dot of a group chip.
 const GROUP_DOT: f32 = space::SM;
-/// The line a group's tabs share, and the insertion line of a drag.
+/// The line a group's tabs share.
 const GROUP_LINE: f32 = space::XXS;
 /// A held tab's opacity.
 const HELD_OPACITY: f32 = 0.92;
@@ -206,55 +208,33 @@ fn tab_menu(app: &App, at: usize) -> Vec<MenuOption<App>> {
 }
 
 /// The id of the tab a drag carries, when it is one.
-fn tab_payload(payload: &str) -> Option<u32> {
+pub(super) fn tab_payload(payload: &str) -> Option<u32> {
     payload.strip_prefix(TAB_PAYLOAD)?.parse().ok()
-}
-
-/// The accent line that shows where a dragged tab would land: on the `after` side of the
-/// element it is over, down the strip's side or across the side column's.
-fn insertion_line(key: &str, side: bool, after: bool, accent: Color) -> El<App> {
-    let line = el()
-        .key(format!("{key}:line"))
-        .absolute()
-        .fill(accent)
-        .radius(1.0);
-    match (side, after) {
-        (false, false) => line.top(0.0).bottom(0.0).start(-1.0).w(GROUP_LINE),
-        (false, true) => line.top(0.0).bottom(0.0).end(-1.0).w(GROUP_LINE),
-        (true, false) => line.left(0.0).right(0.0).top(-1.0).h(GROUP_LINE),
-        (true, true) => line.left(0.0).right(0.0).bottom(-1.0).h(GROUP_LINE),
-    }
-}
-
-/// The pointer's half of the element `key` while a tab is held over it (`true`: the later half),
-/// and the held tab's id.
-fn held_over(cx: &Cx, key: &str, side: bool) -> Option<(u32, bool)> {
-    let drag = cx.drag()?;
-    let moved = tab_payload(&drag.payload)?;
-    let over = drag
-        .over
-        .filter(|o| o.key.as_ref().is_some_and(|k| k.as_str() == key))?;
-    Some((moved, if side { over.after_y } else { over.after_x }))
 }
 
 /// The free room after the last tab: a tab dropped here goes last and loose. It is the
 /// strip's drag handle too.
-pub(super) fn end_zone(cx: &Cx, key: &str, side: bool) -> El<App> {
-    let t = cx.theme();
-    let mut zone = el()
+pub(super) fn end_zone(app: &App, cx: &Cx, key: &str, side: bool) -> El<App> {
+    let zone = el()
         .key(key)
         .on_item_drop_with(move |s: &mut App, a: &mut Act, drop| {
-            if let Some(moved) = tab_payload(&drop.payload)
-                && s.shell.drop_at_end(moved)
-            {
-                s.save_tabs();
-                a.scroll_into_view(format!("shell-tab-{moved}"));
+            if let Some(moved) = tab_payload(&drop.payload) {
+                tab_drag::land(s, a, moved, |sh| sh.drop_at_end(moved));
             }
         });
-    if held_over(cx, key, side).is_some() {
-        zone = zone.child(insertion_line(key, side, false, t.colors.accent));
+    match Slide::of(app, cx, side) {
+        Some(slide) => slide.end(zone),
+        None => zone,
     }
-    zone
+}
+
+/// The strip or the side column around the tabs takes a tab let go over the gap it was given.
+pub(super) fn takes_gap_drops(list: El<App>) -> El<App> {
+    list.on_item_drop_with(|s: &mut App, a: &mut Act, drop| {
+        if let Some(moved) = tab_payload(&drop.payload) {
+            tab_drag::land(s, a, moved, |_| false);
+        }
+    })
 }
 
 /// One tab: its panes' icons and title, and a close button (on the active tab, or while the
@@ -262,7 +242,7 @@ pub(super) fn end_zone(cx: &Cx, key: &str, side: bool) -> El<App> {
 /// the colour marks the icons. `side` lays it out for the side column. A secondary press opens
 /// its context menu; it is dragged by a press that moves, and dropped on another tab to go
 /// before or after it (in or out of that tab's group).
-pub(super) fn tab_button(app: &App, cx: &Cx, at: usize, side: bool) -> El<App> {
+fn tab_button(app: &App, cx: &Cx, at: usize, side: bool, slide: Option<&Slide>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let Some(tab) = app.shell.tabs.get(at) else {
@@ -305,10 +285,7 @@ pub(super) fn tab_button(app: &App, cx: &Cx, at: usize, side: bool) -> El<App> {
                 return;
             };
             let after = if side { drop.after_y() } else { drop.after_x() };
-            if s.shell.drop_tab(moved, id, after) {
-                s.save_tabs();
-                a.scroll_into_view(format!("shell-tab-{moved}"));
-            }
+            tab_drag::land(s, a, moved, |sh| sh.drop_tab(moved, id, after));
         })
         .on_key_with(move |s: &mut App, a: &mut Act, ev: &KeyEvent| {
             let m = ev.mods;
@@ -348,16 +325,20 @@ pub(super) fn tab_button(app: &App, cx: &Cx, at: usize, side: bool) -> El<App> {
     if let Some(fill) = tabs::fill(t, active) {
         b = b.fill(fill);
     }
-    if let Some(drag) = cx.drag().filter(|d| tab_payload(&d.payload).is_some()) {
-        if drag.source.as_ref().is_some_and(|k| k.as_str() == key) {
-            b = b.shadow(t.shadows.mid).opacity(HELD_OPACITY);
-        }
-        if let Some((moved, after)) = held_over(cx, &key, side)
-            && moved != id
+    b = match slide {
+        // The held tab follows the pointer, and lands where it is let go without sliding.
+        Some(_)
+            if cx
+                .drag()
+                .is_some_and(|d| d.source.as_ref().is_some_and(|k| k.as_str() == key)) =>
         {
-            b = b.child(insertion_line(&key, side, after, t.colors.accent));
+            b.shadow(t.shadows.mid).opacity(HELD_OPACITY)
         }
-    }
+        Some(slide) => slide
+            .item(b, Item::Tab(id))
+            .animate(Motion::ease(t.motion.fast)),
+        None => tab_drag::forget(b).animate(Motion::ease(t.motion.fast)),
+    };
     if closable {
         let mut close = ui::pill_close_button(
             cx,
@@ -416,6 +397,7 @@ fn group_box(
 /// The tabs in order, each group's chip and tabs in a box of their own and a folded group's
 /// tabs left out: for the top strip, or the side column (`side`).
 pub(super) fn tab_items(app: &App, cx: &Cx, side: bool) -> Vec<El<App>> {
+    let slide = Slide::of(app, cx, side);
     let mut out = Vec::new();
     let mut members: Vec<El<App>> = Vec::new();
     let mut open: Option<&tabs::TabGroup> = None;
@@ -435,10 +417,10 @@ pub(super) fn tab_items(app: &App, cx: &Cx, side: bool) -> Vec<El<App>> {
         }
         if let Some(group) = starts {
             open = Some(group);
-            members.push(group_chip(app, cx, group, side));
+            members.push(group_chip(app, cx, group, side, slide.as_ref()));
         }
         if app.shell.tab_shown(at) {
-            let tab = tab_button(app, cx, at, side);
+            let tab = tab_button(app, cx, at, side, slide.as_ref());
             if open.is_some() {
                 members.push(tab);
             } else {
@@ -455,7 +437,13 @@ pub(super) fn tab_items(app: &App, cx: &Cx, side: bool) -> Vec<El<App>> {
 /// A group's chip before its first tab: its colour as a dot, its name and how many tabs it
 /// holds. A press folds or unfolds the tabs in place, a tab dropped on its later half joins
 /// the group and on its earlier half stands just before it. While renamed it is a field.
-fn group_chip(app: &App, cx: &Cx, group: &super::tabs::TabGroup, side: bool) -> El<App> {
+fn group_chip(
+    app: &App,
+    cx: &Cx,
+    group: &super::tabs::TabGroup,
+    side: bool,
+    slide: Option<&Slide>,
+) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let gid = group.id;
@@ -534,10 +522,7 @@ fn group_chip(app: &App, cx: &Cx, group: &super::tabs::TabGroup, side: bool) -> 
                 return;
             };
             let join = if side { drop.after_y() } else { drop.after_x() };
-            if s.shell.drop_on_chip(moved, gid, join) {
-                s.save_tabs();
-                a.scroll_into_view(format!("shell-tab-{moved}"));
-            }
+            tab_drag::land(s, a, moved, |sh| sh.drop_on_chip(moved, gid, join));
         })
         .on_press(move |s: &mut App| {
             s.shell.toggle_group(gid);
@@ -585,15 +570,11 @@ fn group_chip(app: &App, cx: &Cx, group: &super::tabs::TabGroup, side: bool) -> 
     if side {
         chip = chip.w_full();
     }
-    if let Some((_, join)) = held_over(cx, &key, side) {
-        chip = if join {
-            // Into the group: the chip is ringed.
-            chip.border(1.0, t.colors.accent)
-        } else {
-            chip.child(insertion_line(&key, side, false, t.colors.accent))
-        };
+    match slide {
+        Some(slide) => slide.item(chip, Item::Chip(gid)),
+        None => chip,
     }
-    chip
+    .animate(Motion::ease(t.motion.fast))
 }
 
 /// React's `formatRelativeTime`.
@@ -826,12 +807,14 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
 /// The tab strip with its group chips, and + right after the last tab.
 fn tab_strip(app: &App, cx: &Cx) -> El<App> {
     let _t = cx.theme();
-    let mut strip = row()
-        .key("shell-tabs")
-        .role(Role::TabList)
-        .label("Workspace tabs")
-        .gap(space::XXS)
-        .align(Align::Center);
+    let mut strip = takes_gap_drops(
+        row()
+            .key("shell-tabs")
+            .role(Role::TabList)
+            .label("Workspace tabs")
+            .gap(space::XXS)
+            .align(Align::Center),
+    );
     for item in tab_items(app, cx, false) {
         strip = strip.child(item);
     }
@@ -1028,7 +1011,7 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
     }
     // `.tern-drag-spacer`: the bar's free room moves the window, and takes a tab dropped on it.
     left = left.child(
-        end_zone(cx, "shell-tabs-end", false)
+        end_zone(app, cx, "shell-tabs-end", false)
             .grow(1.0)
             .h_full()
             .titlebar(),
