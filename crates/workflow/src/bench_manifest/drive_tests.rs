@@ -281,6 +281,7 @@ fn as_run(outcome: JobOutcome, name: &str) -> BenchRun {
         cases: outcome.cases,
         note: outcome.note,
         report: None,
+        whitebox: None,
     }
 }
 
@@ -559,6 +560,8 @@ fn sample_run(cases: usize, transcript: usize) -> BenchRun {
         wall_ms: 5,
         answer: "answer".into(),
         transcript: "x".repeat(transcript),
+        findings: 0,
+        matches: 0,
     };
     BenchRun {
         id: 0,
@@ -577,10 +580,13 @@ fn sample_run(cases: usize, transcript: usize) -> BenchRun {
                 target: String::new(),
                 expected: String::new(),
                 attempts: vec![attempt(i)],
+                setup_ms: 0,
+                setup_error: String::new(),
             })
             .collect(),
         note: String::new(),
         report: None,
+        whitebox: None,
     }
 }
 

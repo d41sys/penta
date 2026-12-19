@@ -22,6 +22,8 @@ fn sample_run(cases: usize) -> BenchRun {
         wall_ms: 1,
         answer: String::new(),
         transcript: "x".into(),
+        findings: 0,
+        matches: 0,
     };
     BenchRun {
         id: 0,
@@ -52,10 +54,13 @@ fn sample_run(cases: usize) -> BenchRun {
                 target: String::new(),
                 expected: String::new(),
                 attempts: vec![attempt(i)],
+                setup_ms: 0,
+                setup_error: String::new(),
             })
             .collect(),
         note: String::new(),
         report: None,
+        whitebox: None,
     }
 }
 

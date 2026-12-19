@@ -12,6 +12,7 @@ pub mod drive;
 pub mod import;
 pub mod records;
 pub mod run;
+pub mod whitebox;
 
 use std::collections::HashSet;
 use std::fmt;

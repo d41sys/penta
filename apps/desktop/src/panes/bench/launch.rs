@@ -448,6 +448,7 @@ fn finished(
         cases: outcome.cases,
         note: outcome.note,
         report: None,
+        whitebox: None,
     };
     add(app, run);
 }

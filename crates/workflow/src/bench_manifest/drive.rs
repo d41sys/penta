@@ -190,6 +190,8 @@ pub async fn run_job(
             target: String::new(),
             expected: String::new(),
             attempts: Vec::new(),
+            setup_ms: 0,
+            setup_error: String::new(),
         };
         if !case.scorer.is_scored() {
             // Shown, never run: no agent time on a case no score counts.
@@ -689,6 +691,8 @@ async fn run_attempt(
         wall_ms,
         answer: clip(&answer, MAX_ANSWER_BYTES),
         transcript: text,
+        findings: 0,
+        matches: 0,
     }
 }
 
