@@ -378,7 +378,28 @@ fn mcp_acting_tools_need_an_engagement_and_follow_its_effect_rules() -> Result<(
             .collect::<std::collections::BTreeMap<_, _>>(),
     );
     save_manifest(&layout, &manifest)?;
-    let ran = mcp_session(&ws_arg, vec![get(), post()])?;
+    // A GET that asks for another method through a header, or a form `_method`, is judged by
+    // the method it asks for.
+    let overridden = || {
+        (
+            "send_http",
+            json!({ "url": url.clone(), "headers": { "X-HTTP-Method-Override": "DELETE" } }),
+        )
+    };
+    let form_override = || {
+        (
+            "send_http",
+            json!({
+                "method": "POST", "url": url.clone(),
+                "headers": { "Content-Type": "application/x-www-form-urlencoded" },
+                "body": "_method=PUT&x=1",
+            }),
+        )
+    };
+    let ran = mcp_session(&ws_arg, vec![get(), post(), overridden(), form_override()])?;
+    for blocked in &ran[2..] {
+        assert!(blocked.0 && blocked.1.contains("refused"), "{ran:?}");
+    }
     assert!(!ran[0].0, "{ran:?}");
     assert!(ran[0].1.contains("results for"), "{ran:?}");
     assert!(ran[1].0 && ran[1].1.contains("refused"), "{ran:?}");

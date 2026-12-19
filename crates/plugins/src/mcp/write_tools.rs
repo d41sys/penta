@@ -132,7 +132,28 @@ impl std::fmt::Debug for McpWriteContext<'_> {
 }
 
 /// What one call wants to do, as far as policy is concerned.
+#[derive(Default)]
+struct HttpParts {
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpParts {
+    fn of(req: &ReplayRequest) -> Self {
+        Self {
+            headers: req
+                .headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            body: req.body.clone(),
+        }
+    }
+}
+
 struct Intent {
+    /// The headers and body the request carries; a method override in either raises its class.
+    parts: HttpParts,
     risk: ActionRisk,
     /// The network target, when the call sends a request.
     url: Option<String>,
@@ -413,8 +434,8 @@ fn engagement_verdict(
         &ToolAction::Http {
             method,
             url,
-            headers: &[],
-            body: None,
+            headers: &intent.parts.headers,
+            body: Some(&intent.parts.body),
         },
         &engagement.rules.effects,
         policy,
@@ -718,6 +739,7 @@ fn parse_send_http(args: &Value) -> Result<ReplayRequest, String> {
 fn send_http_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
     let req = parse_send_http(args)?;
     Ok(Intent {
+        parts: HttpParts::of(&req),
         risk: ActionRisk::from_http_method(&req.method),
         subject: http_subject(&req.method, &req.url),
         url: Some(req.url),
@@ -769,6 +791,7 @@ async fn send_recorded(
         // Each hop is its own call: scope, deny rules and the audit trail see its URL. A hop
         // that is refused ends the chain at the 3xx that pointed to it.
         let intent = Intent {
+            parts: HttpParts::of(&next),
             risk: ActionRisk::from_http_method(&next.method),
             subject: http_subject(&next.method, &next.url),
             url: Some(next.url.clone()),
@@ -954,6 +977,7 @@ fn build_repeat(
 fn repeat_request_intent(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
     let (req, _) = build_repeat(ctx, args)?;
     Ok(Intent {
+        parts: HttpParts::of(&req),
         risk: ActionRisk::from_http_method(&req.method),
         subject: http_subject(&req.method, &req.url),
         url: Some(req.url),
@@ -1076,6 +1100,7 @@ fn run_plugin_action_intent(ctx: &McpWriteContext<'_>, args: &Value) -> Result<I
         .ok_or_else(|| format!("plugin '{plugin}' has no action '{action}'"))?;
     // A plugin starts a process or a container, so it is never a passive action.
     Ok(Intent {
+        parts: HttpParts::default(),
         risk: declared.risk.max(ActionRisk::Active),
         url: None,
         subject: format!("plugin {plugin} {action}"),
@@ -1201,6 +1226,7 @@ fn source_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String
         .find_map(|k| args.get(*k).and_then(Value::as_str))
         .unwrap_or("source folder");
     Ok(Intent {
+        parts: HttpParts::default(),
         risk: ActionRisk::Passive,
         url: None,
         subject: format!("source {}", truncate_chars(subject, 120)),
@@ -1410,6 +1436,7 @@ fn record_finding_schema() -> Value {
 
 fn record_finding_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
     Ok(Intent {
+        parts: HttpParts::default(),
         risk: ActionRisk::Passive,
         url: None,
         subject: format!(
@@ -1606,6 +1633,7 @@ fn verify_poc_schema() -> Value {
 struct PocStep {
     method: String,
     url: String,
+    parts: HttpParts,
 }
 
 fn poc_step(args: &Value, key: &str) -> Result<PocStep, String> {
@@ -1623,7 +1651,15 @@ fn poc_step(args: &Value, key: &str) -> Result<PocStep, String> {
         Some(Value::String(m)) if !m.trim().is_empty() => m.trim().to_ascii_uppercase(),
         Some(_) => return Err(format!("'{key}.method' must be a non-empty string")),
     };
-    Ok(PocStep { method, url })
+    let headers = headers_arg(&Value::Object(req.clone()), "headers")?;
+    let body = opt_str_arg(&Value::Object(req.clone()), "body")?
+        .map(|b| b.as_bytes().to_vec())
+        .unwrap_or_default();
+    Ok(PocStep {
+        method,
+        url,
+        parts: HttpParts { headers, body },
+    })
 }
 
 fn poc_risk(attack: &PocStep, control: &PocStep) -> ActionRisk {
@@ -1636,6 +1672,10 @@ fn poc_risk(attack: &PocStep, control: &PocStep) -> ActionRisk {
 
 fn poc_intent(step: &PocStep, risk: ActionRisk) -> Intent {
     Intent {
+        parts: HttpParts {
+            headers: step.parts.headers.clone(),
+            body: step.parts.body.clone(),
+        },
         risk,
         subject: http_subject(&step.method, &step.url),
         url: Some(step.url.clone()),
