@@ -516,6 +516,10 @@ pub struct ScopePolicy {
     deny_paths: Vec<String>,
     #[serde(default)]
     rules: Vec<ScopeRule>,
+    /// The engagement's end (Unix ms). Tools that hold a connection open, such as the proxy,
+    /// refuse new work after it; `None` means the scope does not expire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at_ms: Option<i64>,
     /// Set by [`Self::for_operator`]; never persisted.
     #[serde(skip)]
     operator: bool,
@@ -542,8 +546,22 @@ impl ScopePolicy {
             allow_paths: Vec::new(),
             deny_paths: Vec::new(),
             rules: Vec::new(),
+            expires_at_ms: None,
             operator: false,
         }
+    }
+
+    /// This scope ending at `expires_at_ms`.
+    #[must_use]
+    pub const fn with_expiry(mut self, expires_at_ms: i64) -> Self {
+        self.expires_at_ms = Some(expires_at_ms);
+        self
+    }
+
+    /// The end of the scope, if it has one.
+    #[must_use]
+    pub const fn expires_at_ms(&self) -> Option<i64> {
+        self.expires_at_ms
     }
 
     /// Policy for traffic a person drives by hand: their own browser through the proxy and
@@ -563,6 +581,20 @@ impl ScopePolicy {
     pub fn denies(&self, host: &str) -> bool {
         let normalized = normalize_host_rule(host);
         self.deny_hosts.iter().any(|d| host_matches(&normalized, d))
+    }
+
+    /// Whether `host` is in scope only through a `*.domain` allowlist entry (no exact entry,
+    /// no advanced include rule names it). Such a name could be pointed anywhere by whoever
+    /// controls that domain, so it must resolve to public addresses.
+    #[must_use]
+    pub fn matched_only_by_wildcard(&self, host: &str) -> bool {
+        let normalized = normalize_host_rule(host);
+        let matching: Vec<&String> = self
+            .allow_hosts
+            .iter()
+            .filter(|a| host_matches(&normalized, a))
+            .collect();
+        !matching.is_empty() && matching.iter().all(|a| a.starts_with("*."))
     }
 
     /// Whether `host` (optionally `host:port`) is inside the workspace scope, ignoring action risk.
@@ -1108,7 +1140,40 @@ fn rule_has_port(rule: &str) -> bool {
     }
 }
 
+/// An IP network written `address/prefix` (`10.0.0.0/24`, `fd00::/8`); `None` for anything else.
+pub(crate) fn parse_cidr(raw: &str) -> Option<(IpAddr, u8)> {
+    let (addr, prefix) = raw.trim().split_once('/')?;
+    let addr: IpAddr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    (prefix <= max).then_some((addr, prefix))
+}
+
+fn cidr_contains((net, prefix): (IpAddr, u8), ip: IpAddr) -> bool {
+    fn masked(bits: u128, width: u32, prefix: u8) -> u128 {
+        match u32::from(prefix) {
+            0 => 0,
+            p => bits >> (width - p) << (width - p),
+        }
+    }
+    match (net, ip) {
+        (IpAddr::V4(n), IpAddr::V4(i)) => {
+            masked(u128::from(u32::from(n)), 32, prefix)
+                == masked(u128::from(u32::from(i)), 32, prefix)
+        }
+        (IpAddr::V6(n), IpAddr::V6(i)) => {
+            masked(u128::from(n), 128, prefix) == masked(u128::from(i), 128, prefix)
+        }
+        _ => false,
+    }
+}
+
 fn host_matches(host: &str, rule: &str) -> bool {
+    if let Some(cidr) = parse_cidr(rule) {
+        return strip_port(host)
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| cidr_contains(cidr, ip));
+    }
     if let Some(suffix) = rule.strip_prefix("*.") {
         let host_no_port = strip_port(host);
         host_no_port == suffix || host_no_port.ends_with(&format!(".{suffix}"))

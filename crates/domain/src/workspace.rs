@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 /// Maximum accepted byte size for a workspace `penta.yaml` manifest (1 MiB).
 pub const MAX_WORKSPACE_MANIFEST_BYTES: u64 = 1024 * 1024;
 
+use policy::{Engagement, ScopePolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::events::OperatingMode;
@@ -33,8 +34,42 @@ pub struct WorkspaceManifest {
     pub name: String,
     pub mode: OperatingMode,
     pub scope: WorkspaceScopeConfig,
+    /// Who authorized testing of what, until when. When present it is the scope: `scope` above
+    /// is then ignored. Without it the agent does not run; manual operator traffic still uses
+    /// `scope`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engagement: Option<Engagement>,
     #[serde(default)]
     pub plugins: Vec<String>,
+}
+
+impl WorkspaceManifest {
+    /// The scope tools run under: derived from the engagement record when there is one,
+    /// else the legacy `scope` block.
+    #[must_use]
+    pub fn scope_policy(&self) -> ScopePolicy {
+        match &self.engagement {
+            Some(engagement) => engagement.to_scope_policy(),
+            None => ScopePolicy::new(
+                self.scope.allow.clone(),
+                self.scope.deny.clone(),
+                self.scope.allow_loopback_lab,
+            )
+            .with_passive_only_lock(self.scope.passive_only_lock),
+        }
+    }
+}
+
+/// Write `manifest` to `penta.yaml`, refusing an invalid engagement record (a bare wildcard
+/// target, no targets, a reversed or missing expiry, a range broader than the record allows).
+pub fn save_manifest(layout: &WorkspaceLayout, manifest: &WorkspaceManifest) -> io::Result<()> {
+    if let Some(engagement) = &manifest.engagement {
+        engagement
+            .validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
+    let yaml = serde_yaml_ng::to_string(manifest).map_err(io::Error::other)?;
+    fs::write(&layout.config_file, yaml)
 }
 
 /// Portable engagement folder layout (`penta.yaml`, `workspace.sqlite`, `blobs/`, `findings/`, `plugins/`, `notes.md`).
@@ -102,10 +137,10 @@ pub fn init_workspace_with_passive_lock(
                 allow_loopback_lab,
                 passive_only_lock,
             },
+            engagement: None,
             plugins: Vec::new(),
         };
-        let yaml = serde_yaml_ng::to_string(&manifest).map_err(io::Error::other)?;
-        fs::write(&layout.config_file, yaml)?;
+        save_manifest(&layout, &manifest)?;
     }
 
     if !layout.notes_file.exists() {
@@ -262,6 +297,80 @@ mod tests {
         assert!(!disk.contains(&aws_key));
         assert!(disk.contains("Remediation (CWE-798)"));
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn engagement_manifest_dir(label: &str) -> std::io::Result<(PathBuf, WorkspaceLayout)> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-ws-eng-{label}-{nanos}"));
+        let layout = init_workspace(&dir, "eng-lab", &["lab.example".to_string()])?;
+        Ok((dir, layout))
+    }
+
+    fn sample_engagement(targets: Vec<policy::Target>) -> Engagement {
+        Engagement {
+            id: "ENG-1".to_string(),
+            authorizer: policy::Authorizer {
+                name: "Ada".to_string(),
+                organization: "Acme".to_string(),
+                contact: "ada@acme.example".to_string(),
+                reference: None,
+            },
+            targets,
+            rules: policy::Rules::default(),
+            not_before_ms: 1,
+            not_after_ms: i64::MAX / 2,
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn saving_an_engagement_with_a_bare_wildcard_is_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, layout) = engagement_manifest_dir("wild")?;
+        let mut manifest = load_manifest(&layout)?;
+        manifest.engagement = Some(sample_engagement(vec![policy::Target::Host(
+            "*".to_string(),
+        )]));
+        let refused = save_manifest(&layout, &manifest);
+        assert_eq!(
+            refused.map_err(|e| e.kind()),
+            Err(io::ErrorKind::InvalidInput)
+        );
+        assert!(
+            load_manifest(&layout)?.engagement.is_none(),
+            "nothing was written"
+        );
+
+        // A hand-edited file cannot smuggle one in either.
+        let yaml = fs::read_to_string(&layout.config_file)?
+            + "engagement:\n  id: e\n  authorizer: {name: a}\n  targets: ['*']\n  not_before_ms: 1\n  not_after_ms: 2\n";
+        fs::write(&layout.config_file, yaml)?;
+        assert!(load_manifest(&layout).is_err());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn engagement_round_trips_and_derives_the_scope() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, layout) = engagement_manifest_dir("scope")?;
+        let mut manifest = load_manifest(&layout)?;
+        manifest.engagement = Some(sample_engagement(vec![policy::Target::parse(
+            "app.acme.example",
+        )?]));
+        save_manifest(&layout, &manifest)?;
+        let loaded = load_manifest(&layout)?;
+        assert_eq!(loaded.engagement, manifest.engagement);
+        let scope = loaded.scope_policy();
+        assert!(scope.in_scope("app.acme.example"));
+        assert!(
+            !scope.in_scope("lab.example"),
+            "the legacy scope block no longer applies"
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

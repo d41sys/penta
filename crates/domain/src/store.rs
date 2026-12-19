@@ -38,6 +38,7 @@ pub use organizer::{
 };
 mod code_review;
 mod finding_priority;
+mod egress;
 mod issues;
 mod review;
 pub use code_review::{
@@ -46,6 +47,7 @@ pub use code_review::{
 pub use finding_priority::{
     CatalogStatus, EPSS_CATALOG, FindingCvss4Record, KEV_CATALOG, ProvenFinding,
 };
+pub use egress::EgressLogRow;
 pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
     finding_is_open, finding_is_resolved,
@@ -702,6 +704,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         finding_priority::MIGRATION_0029_NAME,
         finding_priority::MIGRATION_0029_SQL,
     ),
+    (egress::MIGRATION_0030_NAME, egress::MIGRATION_0030_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

@@ -1511,6 +1511,109 @@ pub fn export_executive_report_html(
     )
 }
 
+fn summary_text<'a>(summary: &'a Value, path: &[&str]) -> &'a str {
+    path.iter()
+        .try_fold(summary, |v, key| v.get(*key))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn summary_targets(summary: &Value) -> Vec<&str> {
+    summary
+        .get("targets")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// The engagement record (`Engagement::report_summary`) as a Markdown section, for the top of
+/// a report: who authorized the testing, of what, and until when.
+#[must_use]
+pub fn engagement_markdown_section(summary: &Value) -> String {
+    let window = |key: &str| {
+        summary
+            .get("window")
+            .and_then(|w| w.get(key))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    };
+    let mut out = String::from("## Engagement\n\n");
+    out.push_str(&format!(
+        "- Engagement: `{}`\n",
+        summary_text(summary, &["id"])
+    ));
+    out.push_str(&format!(
+        "- Authorized by: {} ({}), {}\n",
+        summary_text(summary, &["authorizer", "name"]),
+        summary_text(summary, &["authorizer", "organization"]),
+        summary_text(summary, &["authorizer", "contact"]),
+    ));
+    out.push_str(&format!(
+        "- Window (Unix ms): {} to {}\n",
+        window("not_before_ms"),
+        window("not_after_ms")
+    ));
+    out.push_str(&format!(
+        "- Targets: {}\n",
+        summary_targets(summary)
+            .iter()
+            .map(|t| format!("`{t}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    let signed = summary
+        .get("signed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    out.push_str(&format!(
+        "- Signed scope: {}\n\n",
+        if signed { "yes" } else { "no" }
+    ));
+    out
+}
+
+/// `report_json` (an exported findings JSON document) with the engagement record added under
+/// `"engagement"`. A document that is not a JSON object is returned unchanged.
+#[must_use]
+pub fn embed_engagement_json(report_json: &str, summary: &Value) -> String {
+    let Ok(Value::Object(mut doc)) = serde_json::from_str::<Value>(report_json) else {
+        return report_json.to_string();
+    };
+    doc.insert("engagement".to_string(), summary.clone());
+    serde_json::to_string_pretty(&Value::Object(doc)).unwrap_or_else(|_| report_json.to_string())
+}
+
+/// `report_html` with the engagement record as a section right after the opening `<body>`.
+#[must_use]
+pub fn embed_engagement_html(report_html: &str, summary: &Value) -> String {
+    let section = format!(
+        "<section class=\"engagement\"><h2>Engagement</h2><p>Engagement <code>{}</code>, authorized by {} ({}). Targets: {}. Signed scope: {}.</p></section>",
+        html_escape(summary_text(summary, &["id"])),
+        html_escape(summary_text(summary, &["authorizer", "name"])),
+        html_escape(summary_text(summary, &["authorizer", "organization"])),
+        html_escape(&summary_targets(summary).join(", ")),
+        if summary
+            .get("signed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "yes"
+        } else {
+            "no"
+        },
+    );
+    match report_html.find("<body") {
+        Some(start) => match report_html[start..].find('>') {
+            Some(end) => {
+                let at = start + end + 1;
+                format!("{}{section}{}", &report_html[..at], &report_html[at..])
+            }
+            None => report_html.to_string(),
+        },
+        None => report_html.to_string(),
+    }
+}
+
 /// Standardized entry from Penta's Living Findings & Remediation Library (SysReptor/Ghostwriter pattern).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LivingRemediation {
@@ -3931,6 +4034,45 @@ mod tests {
         assert!(parse_and_score_cvss4("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H").is_err());
         assert!(parse_and_score_cvss4("CVSS:4.0/AV:N/AC:L").is_err());
         assert!(parse_and_score_cvss4("not-a-vector").is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod engagement_section_tests {
+    use super::*;
+
+    fn summary() -> Value {
+        json!({
+            "id": "ENG-9",
+            "authorizer": {"name": "Ada <script>", "organization": "Acme", "contact": "ada@acme.example"},
+            "targets": ["app.acme.example", "10.1.2.0/24"],
+            "window": {"not_before_ms": 10, "not_after_ms": 20},
+            "signed": false,
+        })
+    }
+
+    #[test]
+    fn reports_carry_the_engagement_record() -> Result<(), serde_json::Error> {
+        let md = engagement_markdown_section(&summary());
+        assert!(
+            md.contains("ENG-9") && md.contains("`app.acme.example`") && md.contains("10 to 20")
+        );
+        let json_doc =
+            embed_engagement_json(r#"{"schema":"penta.findings.v1","count":0}"#, &summary());
+        let parsed: Value = serde_json::from_str(&json_doc)?;
+        assert_eq!(parsed["engagement"]["id"], "ENG-9");
+        assert_eq!(parsed["count"], 0);
+        assert_eq!(embed_engagement_json("not json", &summary()), "not json");
+        let html = embed_engagement_html(
+            "<html><body class=\"x\"><h1>R</h1></body></html>",
+            &summary(),
+        );
+        assert!(html.contains("<body class=\"x\"><section class=\"engagement\">"));
+        assert!(
+            html.contains("Ada &lt;script&gt;"),
+            "the authorizer text is escaped"
+        );
         Ok(())
     }
 }

@@ -98,7 +98,8 @@ pub use dsl::{
 };
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
 pub use export::{
-    AttestationInput, PdfBlock, export_attestation_markdown, export_findings_pdf, render_pdf,
+    AttestationInput, PdfBlock, embed_engagement_html, embed_engagement_json,
+    engagement_markdown_section, export_attestation_markdown, export_findings_pdf, render_pdf,
 };
 pub use export::{
     CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,
@@ -200,7 +201,7 @@ pub use static_re::{
 pub use store::{
     AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord,
     AuditTemplateRecord, AuthMacroRecord, CatalogStatus, CommandAuditRecord, CoverageEntryRecord,
-    CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord, FindingLane,
+    CustomToolRecord, EPSS_CATALOG, EgressLogRow, FindingCvss4Record, FindingEvidenceRecord, FindingLane,
     FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord,
     HoneytokenRow, HypothesisRecord, IntegrityReport, KEV_CATALOG, KmsKeyRow, LlmTelemetryRecord,
     LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
@@ -238,7 +239,7 @@ pub use wasm_re::{
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
-    export_finding_markdown_redacted, init_workspace, load_manifest,
+    export_finding_markdown_redacted, init_workspace, load_manifest, save_manifest,
 };
 
 #[cfg(test)]
@@ -323,6 +324,7 @@ mod tests {
                 "0026_blob_removal_queue",
                 "0027_review_findings",
                 "0029_finding_priority",
+                "0030_egress_log",
             ]
         );
 

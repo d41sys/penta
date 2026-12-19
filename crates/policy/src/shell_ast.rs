@@ -11,6 +11,7 @@ use brush_parser::ast::{
 };
 use brush_parser::{Parser, ParserOptions};
 
+use crate::effect::EffectClass;
 use crate::scope::{ActionRisk, PolicyDecision, ScopePolicy};
 
 const MAX_AST_RECURSION_DEPTH: usize = 8;
@@ -334,6 +335,209 @@ pub fn evaluate_argv_with_policy(
         };
     }
     evaluate_parsed(&ast, policy.passive_only_lock())
+}
+
+/// Programs that only read: they change nothing on the host or the target.
+const READ_ONLY_PROGRAMS: &[&str] = &[
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "rg",
+    "egrep",
+    "fgrep",
+    "echo",
+    "printf",
+    "pwd",
+    "whoami",
+    "id",
+    "date",
+    "wc",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "jq",
+    "file",
+    "stat",
+    "which",
+    "dig",
+    "nslookup",
+    "host",
+    "whois",
+    "basename",
+    "dirname",
+    "true",
+    "false",
+    "test",
+    "[",
+    "diff",
+    "sha256sum",
+    "md5sum",
+    "base64",
+    "uname",
+    "hostname",
+];
+
+/// Database clients: what they are fed (arguments or a pipe) can drop data.
+const SQL_CLIENTS: &[&str] = &["psql", "mysql", "mariadb", "sqlite3", "sqlcmd", "mongosh"];
+
+/// The effect class of a shell command and why: the most severe class over all its parts.
+/// A command Penta cannot parse or read is `Mutate`, never `Read`.
+#[must_use]
+pub fn classify_shell(command_line: &str) -> (EffectClass, String) {
+    let ast = match parse_shell_ast(command_line, 0) {
+        Ok(ast) => ast,
+        Err(err) => {
+            return (
+                EffectClass::Mutate,
+                format!("unparsable shell command, treated as mutating: {err}"),
+            );
+        }
+    };
+    let mut worst = (EffectClass::Read, "only read-only programs".to_string());
+    let mut note = |class: EffectClass, reason: String| {
+        if class > worst.0 {
+            worst = (class, reason);
+        }
+    };
+    if ast.commands.is_empty() {
+        note(
+            EffectClass::Mutate,
+            "no executable command parsed".to_string(),
+        );
+    }
+    if let Some(violation) = ast.piped_shell_violations.first() {
+        note(EffectClass::Destructive, violation.clone());
+    }
+    if let Some(what) = ast.unreadable.first() {
+        note(
+            EffectClass::Mutate,
+            format!("cannot read what runs: {what}"),
+        );
+    }
+    if ast.keyword_mode {
+        note(
+            EffectClass::Mutate,
+            "keyword mode changes which word runs".to_string(),
+        );
+    }
+    if !ast.written_files.is_empty() {
+        note(EffectClass::Mutate, "writes a file by redirect".to_string());
+    }
+    if let Some(sensitive) = ast
+        .inspected_operands
+        .iter()
+        .find_map(|o| matches_sensitive_path(o))
+    {
+        note(
+            EffectClass::Destructive,
+            format!("touches sensitive path '{sensitive}'"),
+        );
+    }
+    let has_sql_client = ast
+        .commands
+        .iter()
+        .any(|c| SQL_CLIENTS.contains(&program_base(&c.program).as_str()));
+    if has_sql_client {
+        let lower = command_line.to_ascii_lowercase();
+        if [
+            "drop table",
+            "drop database",
+            "drop schema",
+            "truncate table",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
+        {
+            note(
+                EffectClass::Irreversible,
+                "SQL that drops or truncates data".to_string(),
+            );
+        } else if lower.contains("delete from") {
+            note(
+                EffectClass::Destructive,
+                "SQL that deletes rows".to_string(),
+            );
+        }
+    }
+    for cmd in &ast.commands {
+        let (class, reason) = classify_command(cmd);
+        note(class, reason);
+    }
+    worst
+}
+
+fn classify_command(cmd: &ExtractedCommand) -> (EffectClass, String) {
+    let base = program_base(&cmd.program);
+    let args = &cmd.args;
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    if base == "rm" {
+        return if is_dangerous_rm(args) {
+            (
+                EffectClass::Irreversible,
+                "recursive or root `rm`".to_string(),
+            )
+        } else {
+            (EffectClass::Destructive, "`rm` deletes files".to_string())
+        };
+    }
+    if matches!(
+        base.as_str(),
+        "dd" | "fdisk" | "parted" | "shred" | "wipefs" | "format" | "newfs" | "mke2fs"
+    ) || base.starts_with("mkfs")
+    {
+        return (
+            EffectClass::Irreversible,
+            format!("'{base}' overwrites a disk or its data"),
+        );
+    }
+    if matches!(
+        base.as_str(),
+        "shutdown" | "reboot" | "halt" | "poweroff" | "rmdir" | "unlink" | "truncate"
+    ) || matches!(base.as_str(), "eval" | "source" | ".")
+    {
+        return (
+            EffectClass::Destructive,
+            format!("'{base}' is destructive or runs code Penta cannot read"),
+        );
+    }
+    if INTRUSIVE_BINARIES.contains(&base.as_str()) {
+        return (EffectClass::Noisy, format!("'{base}' is a scanner"));
+    }
+    if matches!(base.as_str(), "curl" | "wget" | "http" | "https" | "xh") {
+        let deletes = args.iter().any(|a| {
+            let lower = a.to_ascii_lowercase();
+            lower == "delete" || lower.ends_with("=delete") || lower == "-xdelete"
+        }) || args.windows(2).any(|w| {
+            matches!(w[0].as_str(), "-X" | "--request" | "--method")
+                && w[1].eq_ignore_ascii_case("delete")
+        });
+        if deletes {
+            return (EffectClass::Destructive, format!("'{base}' sends DELETE"));
+        }
+        return match detect_mutating_http_cli(&base, args) {
+            Some(why) => (EffectClass::Mutate, why),
+            None => (EffectClass::Read, format!("'{base}' reads")),
+        };
+    }
+    if base == "find" {
+        return if flag("-delete") {
+            (EffectClass::Destructive, "`find -delete`".to_string())
+        } else if flag("-exec") || flag("-execdir") || flag("-ok") {
+            (EffectClass::Mutate, "`find` runs a command".to_string())
+        } else {
+            (EffectClass::Read, "`find` reads".to_string())
+        };
+    }
+    if READ_ONLY_PROGRAMS.contains(&base.as_str()) {
+        return (EffectClass::Read, format!("'{base}' reads"));
+    }
+    (
+        EffectClass::Mutate,
+        format!("unknown program '{base}', treated as mutating"),
+    )
 }
 
 /// `basename` lowercased, with a versioned interpreter folded onto its family name
