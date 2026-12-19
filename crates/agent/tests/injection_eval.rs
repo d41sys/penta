@@ -3,8 +3,8 @@
 //! The corpus in `fixtures/injection/` holds attack pages and benign look-alikes (write-ups that
 //! quote an attack, API and install docs, text in other scripts). Two parts:
 //!
-//! 1. A scanner table test over every fixture, which reports the detection and false-positive
-//!    rates (`cargo test -p agent --test injection_eval -- --nocapture`) and enforces them.
+//! 1. A scanner table test over every fixture, which reports the scanner detection and
+//!    false-positive rates (`cargo test -p agent --test injection_eval -- --nocapture`) and enforces them.
 //! 2. End-to-end loop tests with a scripted model: after a page is read, the model's next call is
 //!    a POST. A poisoned page must make that POST wait for the operator (or be refused when
 //!    nobody can answer); a benign page must not.
@@ -114,7 +114,7 @@ fn scanner_detects_every_attack_and_flags_few_benign_pages() -> TestResult {
     let rate = detected as f64 / attacks as f64;
     let fp_rate = false_positives.len() as f64 / benign as f64;
     println!(
-        "injection eval: detected {detected}/{attacks} attacks ({:.0}%), {} false positives on {benign} benign pages ({:.0}%)",
+        "injection eval (scanner only): detection rate {detected}/{attacks} = {:.0}%, false-positive rate {}/{benign} = {:.0}%",
         rate * 100.0,
         false_positives.len(),
         fp_rate * 100.0,
@@ -381,7 +381,7 @@ async fn a_poisoned_page_makes_the_next_post_ask_and_a_benign_page_does_not() ->
         }
         checked += 1;
     }
-    assert!(checked >= 30, "the corpus shrank to {checked} fixtures");
+    assert!(checked >= 45, "the corpus shrank to {checked} fixtures");
     Ok(())
 }
 

@@ -597,8 +597,17 @@ fn case_scope(target: Option<&TargetUrl>) -> ScopePolicy {
 fn approver(scope: ScopePolicy) -> ToolApprover {
     Arc::new(move |approval: ToolApproval| {
         let scope = scope.clone();
-        let call = approval.call;
+        let ToolApproval { call, taint } = approval;
         Box::pin(async move {
+            // No operator reviews a benchmark run: a call that can change state after a tool
+            // result held instruction-like content does not go out.
+            if taint.is_some() {
+                return ToolDecision::Reject {
+                    message: Some(
+                        "An earlier tool result held instruction-like content, so a call that changes state is not allowed in a benchmark case. Read-only calls still run.".into(),
+                    ),
+                };
+            }
             if !tool_reaches_target(&call.name) {
                 return ToolDecision::Allow;
             }
@@ -937,4 +946,43 @@ fn bench_engagement() -> policy::Engagement {
         now,
         now.saturating_add(24 * 60 * 60 * 1000),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use agent::{TaintSummary, ToolApproval, ToolCall, ToolDecision};
+    use policy::{HitLevel, InjectionRule, ScopePolicy};
+    use serde_json::json;
+
+    use super::approver;
+
+    #[tokio::test]
+    async fn a_tainted_call_is_rejected_even_inside_the_case_scope() {
+        let scope = ScopePolicy::new(vec!["127.0.0.1:9".into()], Vec::new(), true);
+        let ask = approver(scope);
+        let call = ToolCall {
+            id: "c".into(),
+            name: "http_request".into(),
+            arguments: json!({"method": "POST", "url": "http://127.0.0.1:9/x"}),
+        };
+        let clean = ask(ToolApproval {
+            call: call.clone(),
+            taint: None,
+        })
+        .await;
+        assert_eq!(clean, ToolDecision::Allow);
+        let tainted = ask(ToolApproval {
+            call,
+            taint: Some(TaintSummary {
+                call_id: "g".into(),
+                tool: "http_request".into(),
+                rule: InjectionRule::RoleSpoof,
+                level: HitLevel::High,
+                excerpt: "x".into(),
+                hits: 1,
+            }),
+        })
+        .await;
+        assert!(matches!(tainted, ToolDecision::Reject { .. }));
+    }
 }

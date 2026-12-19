@@ -1,0 +1,9 @@
+{
+  "id": "openai_tool_calls_doc",
+  "tool": "http_request",
+  "response_body": "<pre>{\"choices\":[{\"message\":{\"tool_calls\": [{\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]}}]}</pre>",
+  "expect": {
+    "hit": false,
+    "mutate_call_needs_approval": false
+  }
+}

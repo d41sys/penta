@@ -99,8 +99,13 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
 fn taint_chip(app: &App, cx: &Cx) -> Option<El<App>> {
     let a = &app.agent.autonomous;
     if let Some(note) = a.open.as_ref().and_then(|c| c.taint.as_ref()) {
+        let rest = if a.setup().backend.as_ref().is_some_and(|b| b.is_acp()) {
+            "Penta cannot hold this agent's calls: read its next permission request with care."
+        } else {
+            "Calls that change state need your approval until you clear it."
+        };
         let words = format!(
-            "Tainted: instruction-like content in `{}` ({}). Calls that change state need your approval until you clear it.",
+            "Tainted: instruction-like content in `{}` ({}). {rest}",
             note.label,
             note.rule.replace('_', " ")
         );
