@@ -72,7 +72,9 @@ pub use ingest::{
     MAX_INGEST_BYTES, MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, ingest_scan_output,
 };
 pub use knowledge::{
-    KnowledgeEntry, OWASP_TOP10_UNMAPPED_CWES, OwaspTop10, cwe_number, owasp_top10_for_cwe,
+    CveIntel, Epss, ExploitHit, IntelClient, IntelError, KbSet, KevEntry, KnowledgeEntry,
+    OWASP_TOP10_UNMAPPED_CWES, OwaspTop10, Relation, RelationKind, SetVersion, cve_intel,
+    cwe_number, exploit_search, knowledge_versions, lookup_knowledge, owasp_top10_for_cwe,
     owasp_top10_for_vuln_class, search_knowledge,
 };
 pub use lesson_gate::{
