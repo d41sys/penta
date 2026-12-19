@@ -3543,6 +3543,37 @@ impl WorkspaceStore {
         Ok(conn.last_insert_rowid())
     }
 
+    /// The newest callbacks whose token is exactly `token` (ASCII case aside).
+    pub fn list_oast_callbacks_for_token(
+        &self,
+        token: &str,
+        limit: usize,
+    ) -> Result<Vec<OastCallbackRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = clamp_query_limit(limit);
+        let mut stmt = conn.prepare(
+            "SELECT id, token, label, method, path, headers_json, body_preview, remote_addr, timestamp_ms
+             FROM oast_callbacks WHERE lower(token) = lower(?1) ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![token, lim], |row| {
+            Ok(OastCallbackRecord {
+                id: row.get(0)?,
+                token: row.get(1)?,
+                label: row.get(2)?,
+                method: row.get(3)?,
+                path: row.get(4)?,
+                headers_json: row.get(5)?,
+                body_preview: row.get(6)?,
+                remote_addr: row.get(7)?,
+                timestamp_ms: row.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn list_oast_callbacks(&self, limit: usize) -> Result<Vec<OastCallbackRecord>, StoreError> {
         let conn = self
             .conn

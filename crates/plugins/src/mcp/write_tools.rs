@@ -24,8 +24,8 @@ use domain::{
 };
 use policy::{
     ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, EffectAction, EffectRules,
-    Engagement, PolicyDecision, ScopePolicy, StreamedOutcome, ToolAction, evaluate_effect,
-    evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce,
+    EgressPacer, Engagement, PolicyDecision, ScopePolicy, StreamedOutcome, ToolAction,
+    evaluate_effect, evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce,
 };
 use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use proxy::suite::ToolSource;
@@ -39,6 +39,10 @@ use crate::runner::{
     DockerClient, ParamValue, RunDirs, RunLimits, build_tier2_run_argv, container_name_for,
     plan_host_action, render_and_gate_action_args, resolve_plugin_env, run_host_plan,
     run_tier2_job,
+};
+use crate::toolreg::{
+    ToolCx, ToolDescriptor, ToolError, ToolHost, ToolOutput, argument_lines, preflight,
+    rule_subject,
 };
 
 /// A boxed future of one tool call; `Err` is a refusal or failure the caller can read.
@@ -112,6 +116,8 @@ pub struct McpWriteContext<'a> {
     pub workspace: PathBuf,
     /// The recording proxy, handed to plugins that must send their traffic through it.
     pub proxy_url: Option<String>,
+    /// SPKI hash of the proxy's CA, for tools that start a browser behind it.
+    pub proxy_ca_spki: Option<String>,
     pub verifier: Option<&'a dyn PocVerifier>,
     /// The workspace's engagement record, read on every call like the scope. The tools that act
     /// on a target refuse to run without one in force, and its effect rules decide which
@@ -119,6 +125,14 @@ pub struct McpWriteContext<'a> {
     pub engagement: Box<dyn Fn() -> Result<Option<Engagement>, String> + 'a>,
     /// The docker client for tier 2 plugins; `None` prepares the user's `docker` on demand.
     pub docker: Option<DockerClient>,
+    /// The native engines and installed plugin actions, one tool each.
+    pub tools: Option<&'a dyn ToolHost>,
+    /// Offer the tools that reach a target or write to the workspace. Without it only the
+    /// passive tools that touch neither are listed and callable.
+    pub allow_active: bool,
+    /// The one pacer every call of this server shares, so the per-host budget holds across
+    /// calls. Built from the workspace's noise profile.
+    pub pacer: EgressPacer,
 }
 
 impl std::fmt::Debug for McpWriteContext<'_> {
@@ -127,6 +141,8 @@ impl std::fmt::Debug for McpWriteContext<'_> {
             .field("workspace", &self.workspace)
             .field("has_repo", &self.repo.is_some())
             .field("has_verifier", &self.verifier.is_some())
+            .field("has_tools", &self.tools.is_some())
+            .field("allow_active", &self.allow_active)
             .finish_non_exhaustive()
     }
 }
@@ -273,6 +289,18 @@ fn offered<'t>(ctx: &McpWriteContext<'_>, tool: &'t WriteTool) -> Option<&'t Wri
 /// The `tools/list` entries of the tools this server offers.
 #[must_use]
 pub fn write_tool_descriptors(ctx: &McpWriteContext<'_>) -> Vec<Value> {
+    let mut tools = built_in_descriptors(ctx);
+    tools.extend(exposed_registry_tools(ctx).into_iter().map(|d| {
+        json!({
+            "name": d.name,
+            "description": d.description,
+            "inputSchema": d.input_schema,
+        })
+    }));
+    tools
+}
+
+fn built_in_descriptors(ctx: &McpWriteContext<'_>) -> Vec<Value> {
     WRITE_TOOLS
         .iter()
         .filter_map(|t| offered(ctx, t))
@@ -328,15 +356,161 @@ pub async fn call_write_tool(
     name: &str,
     arguments: Option<&Value>,
 ) -> Option<Value> {
-    let tool = WRITE_TOOLS
-        .iter()
-        .find(|t| t.name == name)
-        .and_then(|t| offered(ctx, t))?;
     let empty = json!({});
     let args = arguments.unwrap_or(&empty);
+    let Some(tool) = WRITE_TOOLS
+        .iter()
+        .find(|t| t.name == name)
+        .and_then(|t| offered(ctx, t))
+    else {
+        return call_registry_tool(ctx, name, args).await;
+    };
     let outcome = run(ctx, tool, args).await;
     Some(match outcome {
         Ok(value) => text_result(&value, false),
+        Err(reason) => text_result(&Value::String(scrub_sensitive_text(&reason)), true),
+    })
+}
+
+/// The registry tools this server lists: sorted by name, and without `allow_active` only the
+/// passive ones that touch neither a target nor the workspace.
+fn exposed_registry_tools(ctx: &McpWriteContext<'_>) -> Vec<ToolDescriptor> {
+    let Some(host) = ctx.tools else {
+        return Vec::new();
+    };
+    let mut tools: Vec<ToolDescriptor> = host
+        .descriptors()
+        .into_iter()
+        .filter(|d| {
+            ctx.allow_active || (d.effect.risk == ActionRisk::Passive && d.effect.reads_only())
+        })
+        .filter(|d| !WRITE_TOOLS.iter().any(|w| w.name == d.name))
+        .collect();
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+    tools
+}
+
+/// The authorize step of a registry tool. Stored approval rules are read first and a Deny
+/// rule refuses the call whatever else would allow it. A tool that only reads then runs; any
+/// other needs an engagement in force, passes its effect class through the engagement's rules,
+/// and needs an Allow rule when those ask (no operator is attached). Returns the scope the call
+/// runs under and whether a rule approved it.
+fn authorize_registry(
+    ctx: &McpWriteContext<'_>,
+    descriptor: &ToolDescriptor,
+    args: &Value,
+) -> Result<(ScopePolicy, bool), String> {
+    let name = &descriptor.name;
+    let policy =
+        (ctx.scope)().map_err(|e| format!("{name}: scope policy unavailable ({e}); refused"))?;
+    let rules = load_rules(ctx.store)?;
+    // Rules match the whole subject; only the audit row cuts it.
+    let subject = rule_subject(descriptor, args);
+    let rule = evaluate_tool_call_rules(name, &subject, &rules);
+    let audit = |decision: &str| -> Result<(), String> {
+        let cut: String = subject.chars().take(AUDIT_SUMMARY_CHARS).collect();
+        ctx.store
+            .record_approval(
+                now_ms(),
+                &scrub_sensitive_text(&format!("mcp {cut}")),
+                risk_label(descriptor.effect.risk),
+                decision,
+                AUDIT_ACTOR,
+            )
+            .map(|_| ())
+            .map_err(|e| format!("{name}: audit trail write failed ({e}); refused"))
+    };
+    if let Some(m) = rule
+        .as_ref()
+        .filter(|m| m.action == ApprovalRuleAction::Deny)
+    {
+        audit("deny")?;
+        return Err(format!("refused: {}", m.reason));
+    }
+    let refusal = preflight(descriptor, args, &policy, false).err();
+    if let Some(ToolError::PolicyDenied(reason)) = &refusal {
+        if !descriptor.effect.reads_only() {
+            audit("deny")?;
+        }
+        return Err(format!("refused: {reason}"));
+    }
+    if descriptor.effect.reads_only() {
+        return Ok((policy, false));
+    }
+    let engagement = (ctx.engagement)()
+        .map_err(|e| format!("the engagement record could not be read ({e}); refused"))?
+        .ok_or_else(|| format!("no engagement record: {ENGAGEMENT_HINT}"))?;
+    engagement
+        .check_active(now_ms())
+        .map_err(|e| format!("the engagement does not allow this now ({e}). {ENGAGEMENT_HINT}"))?;
+    let lines = argument_lines(args);
+    let effect = evaluate_effect(
+        &ToolAction::Native {
+            tool: name,
+            class: descriptor.effect.class,
+            lines: &lines,
+        },
+        &engagement.rules.effects,
+        &policy,
+    );
+    if effect.action == EffectAction::Block {
+        audit("deny")?;
+        return Err(format!("refused: {}", effect.reason));
+    }
+    let mut reason = effect.reason.clone();
+    let mut ask = effect.action == EffectAction::Ask;
+    if let Some(ToolError::ApprovalRequired(why)) = &refusal {
+        ask = true;
+        reason.clone_from(why);
+    }
+    let allowed = rule
+        .as_ref()
+        .is_some_and(|m| m.action == ApprovalRuleAction::Allow);
+    if ask && !allowed {
+        audit("ask")?;
+        return Err(format!(
+            "refused: {reason}; no approval rule allows it and no operator is attached to this server"
+        ));
+    }
+    audit("allow")?;
+    Ok((policy, ask && allowed))
+}
+
+/// Run a registry tool the server exposes. `None` when it is unknown or not exposed, so the
+/// caller answers "unknown tool".
+async fn call_registry_tool(ctx: &McpWriteContext<'_>, name: &str, args: &Value) -> Option<Value> {
+    let host = ctx.tools?;
+    let descriptor = exposed_registry_tools(ctx)
+        .into_iter()
+        .find(|d| d.name == name)?;
+    let result = async {
+        let (policy, approved) = authorize_registry(ctx, &descriptor, args)?;
+        let effects = engagement_effects(ctx);
+        let tool_cx = ToolCx {
+            policy: &policy,
+            store: ctx.store,
+            blobs: ctx.blobs,
+            bus: None,
+            pacer: &ctx.pacer,
+            workspace: Some(&ctx.workspace),
+            repo_root: ctx.repo.as_ref().map(ConfinedRepo::root_path),
+            proxy_url: ctx.proxy_url.as_deref(),
+            proxy_ca_spki: ctx.proxy_ca_spki.as_deref(),
+            effects: &effects,
+            approved,
+            cancel: None,
+            job_egress: None,
+        };
+        host.call(name, args, &tool_cx)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    Some(match result {
+        Ok(ToolOutput { text, is_error, .. }) => {
+            let framed = framed_excerpt(name, &text).0;
+            text_result(&Value::String(framed), is_error)
+        }
         Err(reason) => text_result(&Value::String(scrub_sensitive_text(&reason)), true),
     })
 }

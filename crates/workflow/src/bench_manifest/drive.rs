@@ -806,6 +806,7 @@ async fn run_attempt(
                     t.line("Tool result", &result, MAX_RESULT_BYTES);
                 }
                 AgentRunEvent::Tainted { .. } | AgentRunEvent::Compacted(_) => {}
+                AgentRunEvent::Notice { message } => t.line("Notice", &message, 400),
             }
         })),
         engagement: Some(Arc::new(bench_engagement())),

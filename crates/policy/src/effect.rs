@@ -132,6 +132,14 @@ pub enum ToolAction<'a> {
         tool: &'a str,
         declared: Option<EffectClass>,
     },
+    /// A tool Penta itself provides (a native engine or one action of an installed plugin).
+    /// `class` is what the tool's descriptor declares and `lines` what the operator is shown:
+    /// the argument values, with secrets already left out.
+    Native {
+        tool: &'a str,
+        class: EffectClass,
+        lines: &'a [String],
+    },
 }
 
 /// What an operator is shown before approving: exactly what will be sent.
@@ -367,6 +375,9 @@ pub fn classify(action: &ToolAction<'_>) -> (EffectClass, String) {
             },
         ),
         ToolAction::Shell { command } => classify_shell(command),
+        ToolAction::Native { tool, class, .. } => {
+            (*class, format!("tool '{tool}' declares {}", class.as_str()))
+        }
         ToolAction::Mcp { tool, declared } => declared.map_or_else(
             || {
                 (
@@ -441,6 +452,17 @@ fn preview(action: &ToolAction<'_>, reason: &str) -> ActionPreview {
             "Shell command".to_string()
         }
         ToolAction::Mcp { tool, .. } => format!("Remote tool {tool}"),
+        ToolAction::Native {
+            tool, lines: shown, ..
+        } => {
+            for line in shown.iter().take(MAX_PREVIEW_HEADERS) {
+                let (line, was_cut) = cut(line, MAX_PREVIEW_TEXT_BYTES);
+                truncated |= was_cut;
+                lines.push(line);
+            }
+            truncated |= shown.len() > MAX_PREVIEW_HEADERS;
+            format!("Tool {tool}")
+        }
     };
     lines.push(format!("why: {reason}"));
     ActionPreview {
@@ -457,7 +479,9 @@ fn scope_decision(action: &ToolAction<'_>, scope: &ScopePolicy) -> PolicyDecisio
             scope.evaluate_url(url, ActionRisk::from_http_method(method))
         }
         ToolAction::Shell { command } => evaluate_shell_command_with_policy(command, scope),
-        ToolAction::Plugin { .. } | ToolAction::Mcp { .. } => PolicyDecision::Allow,
+        ToolAction::Plugin { .. } | ToolAction::Mcp { .. } | ToolAction::Native { .. } => {
+            PolicyDecision::Allow
+        }
     }
 }
 

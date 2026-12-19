@@ -308,6 +308,14 @@ pub struct Engagement {
 }
 
 impl Engagement {
+    /// The `owner/name` of each source repository the engagement covers.
+    pub fn source_repos(&self) -> impl Iterator<Item = &str> {
+        self.targets.iter().filter_map(|t| match t {
+            Target::Repo(name) => Some(name.strip_prefix("repo:").unwrap_or(name)),
+            Target::Host(_) | Target::Cidr(_) => None,
+        })
+    }
+
     /// A record with the default rules, no signature and the window `not_before_ms` to
     /// `not_after_ms` (Unix ms).
     #[must_use]
@@ -641,6 +649,15 @@ mod tests {
             not_after_ms: T0 + MS_PER_DAY,
             signature: None,
         }
+    }
+
+    #[test]
+    fn source_repos_lists_only_the_repo_targets() {
+        let mut e = record();
+        assert_eq!(e.source_repos().count(), 0);
+        e.targets
+            .push(Target::parse("repo:acme/app").expect("repo"));
+        assert_eq!(e.source_repos().collect::<Vec<_>>(), ["acme/app"]);
     }
 
     #[test]

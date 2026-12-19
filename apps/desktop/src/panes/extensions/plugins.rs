@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+use agent::tools::{IngestCounts, ingest_outputs};
 use domain::WorkspaceStore;
 use plugins::installer::{self, IncomingInstall};
 use plugins::{
-    CollectedOutput, DockerClient, HostPlan, IngestTarget, LicenseClass, OutputFormat, ParamKind,
-    ParamValue, PluginManifest, RequirementCheck, RunDirs, RunLimits, RunnerError, asset_kind_for,
-    build_tier2_run_argv, check_proxy_enforceable, collect_outputs, container_mounts_workspace,
-    container_name_for, finding_candidates_to_sarif, parse_asset_records, plan_host_action,
-    probe_requirements, quote_command, read_output_file, render_and_gate_action_args,
+    CollectedOutput, DockerClient, HostPlan, LicenseClass, OutputFormat, ParamKind, ParamValue,
+    PluginManifest, RequirementCheck, RunDirs, RunLimits, RunnerError, build_tier2_run_argv,
+    check_proxy_enforceable, collect_outputs, container_mounts_workspace, container_name_for,
+    plan_host_action, probe_requirements, quote_command, render_and_gate_action_args,
     resolve_plugin_env, run_host_plan, run_tier2_job, sandbox_read_rules, workspace_readable,
 };
 use policy::{
@@ -202,16 +202,6 @@ pub(super) enum JobStatus {
     TimedOut,
     Cancelled,
     Failed(String),
-}
-
-/// What a finished run's outputs added.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct IngestCounts {
-    pub findings: usize,
-    pub deduplicated: usize,
-    pub assets: usize,
-    pub artifacts: usize,
-    pub errors: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1777,80 +1767,6 @@ fn cancel_job(app: &mut App, id: u64) {
     {
         let _ = tx.send(true);
     }
-}
-
-/// Route a finished run's output files: SARIF and `finding_candidate` records to Findings
-/// (through the SARIF ingest, so they are deduplicated and cleaned like any scanner's),
-/// `asset_<kind>` records to the asset graph, `scan:<format>` output through the native parser
-/// of that format, and everything else stays a run artifact.
-pub(crate) fn ingest_outputs(
-    store: &WorkspaceStore,
-    plugin_id: &str,
-    run_dir: &Path,
-    files: &[CollectedOutput],
-) -> IngestCounts {
-    let mut counts = IngestCounts::default();
-    for file in files {
-        let target = plugins::ActionOutputFile {
-            path_glob: file.rel_path.clone(),
-            format: file.format,
-            ingest_as: file.ingest_as.clone(),
-        }
-        .target();
-        if target == IngestTarget::Artifact {
-            counts.artifacts += 1;
-            continue;
-        }
-        // One no-follow, regular-file-only, size-capped read: a process still alive cannot
-        // swap the file for a symlink to a host file or make it grow without bound.
-        let text = match read_output_file(run_dir, &file.rel_path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(e) => {
-                counts.errors.push(format!("{}: {e}", file.rel_path));
-                continue;
-            }
-        };
-        let jsonl = file.format == OutputFormat::Jsonl;
-        let res = match target {
-            IngestTarget::Findings => {
-                let sarif = if file.format == OutputFormat::Sarif {
-                    Ok(text)
-                } else {
-                    finding_candidates_to_sarif(&text, jsonl, plugin_id)
-                };
-                sarif
-                    .and_then(|s| agent::ingest_scan_output(agent::ScanFormat::Sarif, &s, store))
-                    .map(|r| {
-                        counts.findings += r.findings_added;
-                        counts.deduplicated += r.findings_deduplicated;
-                    })
-            }
-            IngestTarget::Assets(kind) => asset_kind_for(&kind)
-                .ok_or_else(|| format!("unknown asset kind {kind}"))
-                .and_then(|k| parse_asset_records(&text, jsonl, k, plugin_id))
-                .and_then(|nodes| {
-                    let ts = now_ms();
-                    for node in &nodes {
-                        store.upsert_asset(node, ts).map_err(|e| e.to_string())?;
-                    }
-                    counts.assets += nodes.len();
-                    Ok(())
-                }),
-            IngestTarget::Scan(name) => agent::ScanFormat::parse(&name)
-                .ok_or_else(|| format!("unknown scan format '{name}'"))
-                .and_then(|format| agent::ingest_scan_output(format, &text, store))
-                .map(|r| {
-                    counts.findings += r.findings_added;
-                    counts.deduplicated += r.findings_deduplicated;
-                    counts.assets += r.assets_added;
-                }),
-            IngestTarget::Artifact => Ok(()),
-        };
-        if let Err(e) = res {
-            counts.errors.push(format!("{}: {e}", file.rel_path));
-        }
-    }
-    counts
 }
 
 // ---- Views --------------------------------------------------------------------------------
