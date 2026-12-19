@@ -5,14 +5,19 @@
 
 pub mod block;
 pub mod capability;
+pub mod jobs;
 pub mod ui;
 
 pub use block::{BlockCategory, BlockDescriptor, HostCommand, HostEvent, LensFrame, RequestOrigin};
 pub use capability::{PluginCapability, capability_diff};
+pub use jobs::{
+    ApprovalInfo, BaselineWire, DecisionWire, JobInfo, JobSpecWire, LimitsWire, PriceWire,
+    ScheduleWire, SpentWire, StreamMeta, WatchInfo, WatchSpecWire,
+};
 pub use ui::{
     DEFAULT_FRAME_CREDITS, MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_STATE_BYTES, UiAction, UiEvent,
     UiKind, UiLimits, UiNode, UiSpan, UiTone, UiValidationError,
 };
 
 /// Decoupled plugin & host wire-protocol version (independent of Penta's application release).
-pub const PROTOCOL_API_VERSION: u32 = 1;
+pub const PROTOCOL_API_VERSION: u32 = 2;

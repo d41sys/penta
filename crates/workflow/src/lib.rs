@@ -60,7 +60,7 @@ pub use detection_runner::{
 };
 pub use diff::{
     HostObservation, JsBundleChange, ReconDeltaReport, ReconSnapshot, StatusFlip, TechChange,
-    compute_recon_delta, hash_js_bundle,
+    compute_recon_delta, hash_js_bundle, snapshot_from_store,
 };
 pub use distiller::{
     DEFAULT_MAX_EXCERPT_CHARS, DEFAULT_MAX_HIGHLIGHTS, DistilledToolDelta, distill_tool_output,

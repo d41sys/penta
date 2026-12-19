@@ -217,6 +217,10 @@ pub use store::{
     TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord,
     WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
 };
+pub use store::{
+    ApprovalError, ApprovalRefusal, ApprovalRow, ApprovalState, CallEffect, CallStatus, JobCallRow,
+    JobCheckpoint, JobEventRow, JobRow, JobState, WatchRow, retry_backoff_ms,
+};
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
     MAX_CWE_IDS_PER_ITEM, MAX_FIELD_CHARS, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES,

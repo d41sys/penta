@@ -301,6 +301,74 @@ pub fn compute_recon_delta(
     report
 }
 
+/// Most distinct request paths kept per host in a snapshot.
+const MAX_SNAPSHOT_ENDPOINTS_PER_HOST: usize = 500;
+/// Most recent exchanges a snapshot is built from.
+const MAX_SNAPSHOT_EXCHANGES: usize = 10_000;
+
+/// A recon snapshot of what the workspace recorded: per host, the latest response status, the
+/// distinct request paths, the script bundles (a `.js` path with its response body hash) and the
+/// technologies the responses named (`Server`, `X-Powered-By`).
+///
+/// # Errors
+/// Returns the store error when the traffic cannot be read.
+pub fn snapshot_from_store(
+    store: &domain::WorkspaceStore,
+    label: &str,
+    captured_at_ms: u64,
+) -> Result<ReconSnapshot, domain::StoreError> {
+    let mut exchanges = store.list_traffic(MAX_SNAPSHOT_EXCHANGES)?;
+    // `list_traffic` is newest first; walk oldest first so the last status wins.
+    exchanges.reverse();
+    let mut hosts: BTreeMap<String, HostObservation> = BTreeMap::new();
+    for ex in exchanges {
+        if ex.host.is_empty() {
+            continue;
+        }
+        let obs = hosts
+            .entry(ex.host.clone())
+            .or_insert_with(|| HostObservation {
+                host: ex.host.clone(),
+                status_code: 0,
+                open_ports: Vec::new(),
+                tech: Vec::new(),
+                js_bundle_hashes: BTreeMap::new(),
+                endpoints: Vec::new(),
+            });
+        if ex.status_code != 0 {
+            obs.status_code = ex.status_code;
+        }
+        let path = ex.path.split('?').next().unwrap_or(&ex.path).to_string();
+        if obs.endpoints.len() < MAX_SNAPSHOT_ENDPOINTS_PER_HOST && !obs.endpoints.contains(&path) {
+            obs.endpoints.push(path.clone());
+        }
+        if path.ends_with(".js")
+            && let Some(hash) = &ex.response_blob_hash
+        {
+            obs.js_bundle_hashes.insert(path, hash.clone());
+        }
+        if let Ok(headers) = serde_json::from_str::<domain::HeaderList>(&ex.response_headers_json) {
+            for name in ["server", "x-powered-by"] {
+                if let Some(value) = headers.get(name) {
+                    let value = value.trim().to_string();
+                    if !value.is_empty() && !obs.tech.contains(&value) {
+                        obs.tech.push(value);
+                    }
+                }
+            }
+        }
+    }
+    for obs in hosts.values_mut() {
+        obs.endpoints.sort();
+        obs.tech.sort();
+    }
+    Ok(ReconSnapshot {
+        label: label.to_string(),
+        captured_at_ms,
+        hosts,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

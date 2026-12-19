@@ -2679,16 +2679,22 @@ dependencies = [
 name = "host"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "agent",
+ "blake3",
  "domain",
+ "hex",
  "os",
  "policy",
  "protocol",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "settings",
  "subtle",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "workflow",
 ]
 
 [[package]]

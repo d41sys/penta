@@ -1,0 +1,213 @@
+//! The per-call ledger and checkpoint of a job run, and the state a resumed run starts from.
+//!
+//! Before a tool runs, a `started` row and the conversation are saved in one transaction; after
+//! it returns, the result and the conversation with it are saved in one. A crash therefore
+//! leaves a row `started` only for a call whose outcome is unknown. A resumed run never runs
+//! such a call again unless it only reads; the model is told it may have happened.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use domain::{CallStatus, JobCallRow, JobCheckpoint, WorkspaceStore};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub use domain::CallEffect as Effect;
+
+use crate::autonomous::{AgentLoopError, AgentMessage, ToolCall, now_ms};
+
+/// The conversation at a point of the run.
+#[derive(Debug, Clone, Copy)]
+pub struct Snapshot<'a> {
+    pub turn: usize,
+    pub nonce: &'a str,
+    pub objective_idx: usize,
+    /// Every message including the system prompt.
+    pub messages: &'a [AgentMessage],
+}
+
+/// How a call ended.
+#[derive(Debug, Clone, Copy)]
+pub enum CallOutcome<'a> {
+    Done(&'a str),
+    /// Refused before it ran (rules, the operator, a cancel).
+    Rejected(&'a str),
+    /// Parked behind an operator decision; the text is the placeholder the model got.
+    Deferred(&'a str),
+}
+
+/// Written by the loop around every tool call.
+pub trait CallLedger: Send + Sync {
+    /// Save the conversation at a turn boundary, with no call (a run that pauses).
+    fn checkpoint(&self, snapshot: &Snapshot<'_>) -> Result<(), AgentLoopError>;
+
+    /// The call is about to run. Must be durable before it returns.
+    fn begin(
+        &self,
+        call: &ToolCall,
+        effect: Effect,
+        snapshot: &Snapshot<'_>,
+    ) -> Result<(), AgentLoopError>;
+
+    /// The call ended; `snapshot` holds the message that carries its result.
+    fn finish(
+        &self,
+        call: &ToolCall,
+        effect: Effect,
+        outcome: CallOutcome<'_>,
+        snapshot: &Snapshot<'_>,
+    ) -> Result<(), AgentLoopError>;
+}
+
+/// What a resumed run starts from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumeState {
+    pub messages: Vec<AgentMessage>,
+    /// Turn the snapshot belongs to; the run continues in it.
+    pub turn: usize,
+    pub nonce: String,
+    pub objective_idx: usize,
+    /// Calls whose outcome (a result or a refusal) is already in the saved conversation or was
+    /// delivered to it.
+    pub settled: BTreeSet<String>,
+    /// Calls that started and have no result, with their effect.
+    pub interrupted: BTreeMap<String, Effect>,
+}
+
+/// Hash of a call's arguments, for the ledger and for spotting a repeated request.
+#[must_use]
+pub fn args_hash(arguments: &Value) -> String {
+    let text = serde_json::to_string(arguments).unwrap_or_default();
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+/// A ledger over a job's rows in the workspace store.
+#[derive(Debug)]
+pub struct StoreLedger {
+    store: WorkspaceStore,
+    job_id: String,
+}
+
+impl StoreLedger {
+    #[must_use]
+    pub fn new(store: WorkspaceStore, job_id: impl Into<String>) -> Self {
+        Self {
+            store,
+            job_id: job_id.into(),
+        }
+    }
+
+    fn checkpoint(&self, snapshot: &Snapshot<'_>) -> Result<JobCheckpoint, AgentLoopError> {
+        Ok(JobCheckpoint {
+            job_id: self.job_id.clone(),
+            turn: i64::try_from(snapshot.turn).unwrap_or(i64::MAX),
+            messages_json: serde_json::to_string(snapshot.messages)
+                .map_err(|e| AgentLoopError::Store(format!("cannot save the conversation: {e}")))?,
+            nonce: snapshot.nonce.to_string(),
+            objective_idx: i64::try_from(snapshot.objective_idx).unwrap_or(i64::MAX),
+            written_ms: now_ms(),
+        })
+    }
+
+    fn row(
+        &self,
+        call: &ToolCall,
+        effect: Effect,
+        snapshot: &Snapshot<'_>,
+        status: CallStatus,
+        result: Option<&str>,
+    ) -> JobCallRow {
+        let now = now_ms();
+        JobCallRow {
+            job_id: self.job_id.clone(),
+            call_id: call.id.clone(),
+            turn: i64::try_from(snapshot.turn).unwrap_or(i64::MAX),
+            name: call.name.clone(),
+            args_hash: args_hash(&call.arguments),
+            effect,
+            status,
+            result: result.map(str::to_string),
+            started_ms: now,
+            finished_ms: (status != CallStatus::Started).then_some(now),
+        }
+    }
+
+    /// The state to resume job `job_id` from; `None` when it never wrote a checkpoint.
+    pub fn resume_state(
+        store: &WorkspaceStore,
+        job_id: &str,
+    ) -> Result<Option<ResumeState>, AgentLoopError> {
+        let fail = |what: &str, e: &dyn std::fmt::Display| {
+            AgentLoopError::Store(format!("cannot read the job's {what}: {e}"))
+        };
+        let Some(cp) = store
+            .load_job_checkpoint(job_id)
+            .map_err(|e| fail("checkpoint", &e))?
+        else {
+            return Ok(None);
+        };
+        let messages: Vec<AgentMessage> =
+            serde_json::from_str(&cp.messages_json).map_err(|e| fail("checkpoint", &e))?;
+        let mut settled = BTreeSet::new();
+        let mut interrupted = BTreeMap::new();
+        for row in store
+            .job_calls(job_id)
+            .map_err(|e| fail("call ledger", &e))?
+        {
+            match row.status {
+                CallStatus::Done | CallStatus::Rejected => {
+                    settled.insert(row.call_id);
+                }
+                CallStatus::Started => {
+                    interrupted.insert(row.call_id, row.effect);
+                }
+                CallStatus::Deferred => {}
+            }
+        }
+        Ok(Some(ResumeState {
+            messages,
+            turn: usize::try_from(cp.turn).unwrap_or(0),
+            nonce: cp.nonce,
+            objective_idx: usize::try_from(cp.objective_idx).unwrap_or(0),
+            settled,
+            interrupted,
+        }))
+    }
+}
+
+impl CallLedger for StoreLedger {
+    fn checkpoint(&self, snapshot: &Snapshot<'_>) -> Result<(), AgentLoopError> {
+        self.store
+            .save_job_checkpoint(&self.checkpoint(snapshot)?)
+            .map_err(|e| AgentLoopError::Store(format!("cannot save the conversation: {e}")))
+    }
+
+    fn begin(
+        &self,
+        call: &ToolCall,
+        effect: Effect,
+        snapshot: &Snapshot<'_>,
+    ) -> Result<(), AgentLoopError> {
+        let row = self.row(call, effect, snapshot, CallStatus::Started, None);
+        self.store
+            .begin_job_call(&row, &self.checkpoint(snapshot)?)
+            .map_err(|e| AgentLoopError::Store(format!("cannot record the call: {e}")))
+    }
+
+    fn finish(
+        &self,
+        call: &ToolCall,
+        effect: Effect,
+        outcome: CallOutcome<'_>,
+        snapshot: &Snapshot<'_>,
+    ) -> Result<(), AgentLoopError> {
+        let (status, text) = match outcome {
+            CallOutcome::Done(t) => (CallStatus::Done, t),
+            CallOutcome::Rejected(t) => (CallStatus::Rejected, t),
+            CallOutcome::Deferred(t) => (CallStatus::Deferred, t),
+        };
+        let row = self.row(call, effect, snapshot, status, Some(text));
+        self.store
+            .finish_job_call(&row, &self.checkpoint(snapshot)?)
+            .map_err(|e| AgentLoopError::Store(format!("cannot record the call result: {e}")))
+    }
+}

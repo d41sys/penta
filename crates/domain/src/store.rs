@@ -36,12 +36,15 @@ pub use organizer::{
     NewOrganizerItem, ORGANIZER_DEFAULT_COLLECTION_ID, OrganizerCollection, OrganizerFilter,
     OrganizerItem, OrganizerStatus,
 };
+mod approvals;
 mod code_review;
 mod egress;
 mod finding_priority;
 mod issues;
+mod jobs;
 mod refutation;
 mod review;
+pub use approvals::{ApprovalError, ApprovalRefusal, ApprovalRow, ApprovalState};
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
 };
@@ -52,6 +55,10 @@ pub use finding_priority::{
 pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
     finding_is_open, finding_is_resolved,
+};
+pub use jobs::{
+    CallEffect, CallStatus, JobCallRow, JobCheckpoint, JobEventRow, JobRow, JobState, WatchRow,
+    retry_backoff_ms,
 };
 pub use refutation::{AgentNodeRecord, FindingRefutationRecord, RefuteVerdict};
 
@@ -707,6 +714,11 @@ const MIGRATIONS: &[(&str, &str)] = &[
         finding_priority::MIGRATION_0029_SQL,
     ),
     (egress::MIGRATION_0030_NAME, egress::MIGRATION_0030_SQL),
+    (jobs::MIGRATION_0031_NAME, jobs::MIGRATION_0031_SQL),
+    (
+        approvals::MIGRATION_0032_NAME,
+        approvals::MIGRATION_0032_SQL,
+    ),
     (
         refutation::MIGRATION_0033_NAME,
         refutation::MIGRATION_0033_SQL,

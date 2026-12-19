@@ -792,6 +792,9 @@ impl SwarmRuntime {
             StopReason::GoalImpossible => Some("The agent reported the goal as impossible."),
             StopReason::TurnLimit => Some("The agent ran out of turns before it finished."),
             StopReason::BudgetStopped => Some("The shared budget ran out before it finished."),
+            StopReason::BudgetPaused(_) | StopReason::BudgetExhausted(_) => {
+                Some("The agent used its own budget before it finished.")
+            }
             StopReason::Cancelled => Some("The agent was stopped before it finished."),
             StopReason::CutOff | StopReason::VerdictSubmitted => {
                 Some("The agent's last reply was cut off.")
@@ -817,7 +820,9 @@ impl SwarmRuntime {
             Ok(summary) => {
                 let status = match summary.stop_reason {
                     StopReason::Cancelled => AgentStatus::Cancelled,
-                    StopReason::BudgetStopped => AgentStatus::BudgetStopped,
+                    StopReason::BudgetStopped
+                    | StopReason::BudgetPaused(_)
+                    | StopReason::BudgetExhausted(_) => AgentStatus::BudgetStopped,
                     StopReason::TurnLimit | StopReason::CutOff | StopReason::VerdictSubmitted => {
                         AgentStatus::Failed
                     }
@@ -831,19 +836,6 @@ impl SwarmRuntime {
                 let report = self.report_of(&summary);
                 self.finish(id, status, report, tokens, Some(model.to_string()));
             }
-            Err(AgentLoopError::TokenBudgetExceeded { used, limit }) => self.finish(
-                id,
-                AgentStatus::BudgetStopped,
-                AgentReport {
-                    summary: String::new(),
-                    confirmed: Vec::new(),
-                    open_items: vec![format!(
-                        "The agent used its own token limit ({used} / {limit})."
-                    )],
-                },
-                used,
-                Some(model.to_string()),
-            ),
             Err(e) => self.finish(
                 id,
                 AgentStatus::Failed,
@@ -908,12 +900,6 @@ impl SwarmRuntime {
         self.settle_below(id).await;
         let result = match &outcome {
             Ok(summary) => Ok(summary.clone()),
-            Err(AgentLoopError::TokenBudgetExceeded { used, limit }) => {
-                Err(AgentLoopError::TokenBudgetExceeded {
-                    used: *used,
-                    limit: *limit,
-                })
-            }
             Err(e) => Err(AgentLoopError::Store(e.to_string())),
         };
         self.finish_from(id, outcome, &model);
