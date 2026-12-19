@@ -1,0 +1,83 @@
+apiVersion: penta/v1
+id: prowler
+name: prowler
+version: 5.0.0
+summary: Cloud security posture checks for AWS, Azure and GCP with compliance mappings; failed checks become findings.
+suite: infra-ad-cloud
+license: Apache-2.0
+
+capabilities:
+  - cloud-posture
+  - compliance-audit
+
+suggest_when:
+  tech:
+    - aws
+    - azure
+    - gcp
+  asset_types:
+    - cloud_resource
+
+risk: passive
+
+runtime:
+  tier: 3
+  ephemeral_supported: false
+  network: direct
+  filesystem: none
+  host:
+    command: ["prowler"]
+    requires: ["python>=3.9"]
+    cwd: run
+
+env:
+  AWS_ACCESS_KEY_ID:
+    from: vault
+    description: Access key of a read-only audit user (AWS).
+  AWS_SECRET_ACCESS_KEY:
+    from: vault
+    description: Secret of the audit user (AWS).
+  AWS_SESSION_TOKEN:
+    from: vault
+    description: Session token, when the audit role is assumed (AWS).
+  AZURE_CLIENT_ID:
+    from: vault
+    description: Application id of the audit service principal (Azure).
+  AZURE_TENANT_ID:
+    from: vault
+    description: Tenant id (Azure).
+  AZURE_CLIENT_SECRET:
+    from: vault
+    description: Secret of the audit service principal (Azure).
+
+actions:
+  - name: scan
+    description: Run the read-only posture checks of one cloud provider. Credentials come from the vault; the calls go to the provider API, not to a scoped host.
+    risk: passive
+    long_running: true
+    args_template:
+      - "{{provider}}"
+      - "{{sp_env_auth}}"
+      - "--no-banner"
+      - "--output-formats"
+      - "json-ocsf"
+      - "--output-directory"
+      - "prowler-out"
+      - "--output-filename"
+      - "prowler"
+    params:
+      provider:
+        type: enum
+        values: [aws, azure, gcp]
+        required: true
+        description: Cloud provider to audit.
+      sp_env_auth:
+        type: bool
+        flag: "--sp-env-auth"
+        description: Azure only. Sign in with the service principal variables above.
+    outputs:
+      - path_glob: prowler-out/*.ocsf.json
+        format: json
+        ingest_as: "scan:prowler_ocsf"
+
+guide: GUIDE.md

@@ -1752,7 +1752,8 @@ fn cancel_job(app: &mut App, id: u64) {
 
 /// Route a finished run's output files: SARIF and `finding_candidate` records to Findings
 /// (through the SARIF ingest, so they are deduplicated and cleaned like any scanner's),
-/// `asset_<kind>` records to the asset graph, and everything else stays a run artifact.
+/// `asset_<kind>` records to the asset graph, `scan:<format>` output through the native parser
+/// of that format, and everything else stays a run artifact.
 pub(crate) fn ingest_outputs(
     store: &WorkspaceStore,
     plugin_id: &str,
@@ -1805,6 +1806,14 @@ pub(crate) fn ingest_outputs(
                     }
                     counts.assets += nodes.len();
                     Ok(())
+                }),
+            IngestTarget::Scan(name) => agent::ScanFormat::parse(&name)
+                .ok_or_else(|| format!("unknown scan format '{name}'"))
+                .and_then(|format| agent::ingest_scan_output(format, &text, store))
+                .map(|r| {
+                    counts.findings += r.findings_added;
+                    counts.deduplicated += r.findings_deduplicated;
+                    counts.assets += r.assets_added;
                 }),
             IngestTarget::Artifact => Ok(()),
         };
@@ -2889,6 +2898,7 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
         let routed = match out.ingest_as.as_str() {
             "sarif" | "finding_candidate" => "Findings",
             a if a.starts_with("asset_") => "Asset graph",
+            a if a.starts_with("scan:") => "Findings and assets",
             _ => "Artifact",
         };
         let open = ui::button(
@@ -2903,6 +2913,7 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
                 | OutputFormat::Json
                 | OutputFormat::Jsonl
                 | OutputFormat::Csv
+                | OutputFormat::Txt
                 | OutputFormat::Sarif
         ))
         .on_press(move |app: &mut App, act| crate::panes::files::open_file(app, act, &rel))

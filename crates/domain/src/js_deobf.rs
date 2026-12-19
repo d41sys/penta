@@ -2508,6 +2508,16 @@ fn extract_dom_sinks(src: &str) -> Vec<JsSinkHit> {
             continue;
         }
 
+        // A quoted string is data: its `//` (as in a URL) starts no comment and a sink name
+        // inside it is no sink.
+        if matches!(bytes[i], b'"' | b'\'')
+            && let Some((_, _, after)) = scan_js_string_literal(bytes, i)
+        {
+            line += count_newlines(bytes, i, after);
+            i = after;
+            continue;
+        }
+
         if let Some(comment_end) = scan_js_comment(bytes, i) {
             line += count_newlines(bytes, i, comment_end);
             i = comment_end;

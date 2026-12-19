@@ -1,0 +1,60 @@
+apiVersion: penta/v1
+id: subfinder
+name: subfinder
+version: 2.17.0
+summary: Passive subdomain discovery from public sources; names land in the asset graph, never in scope.
+suite: app-web
+license: MIT
+
+capabilities:
+  - subdomain-discovery
+  - passive-recon
+
+suggest_when:
+  tech: []
+  asset_types:
+    - host
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: none
+  binary:
+    entrypoint: subfinder
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/projectdiscovery/subfinder/releases/download/v2.17.0/subfinder_2.17.0_macOS_arm64.zip
+        sha256: "012d6ff91ef932ac6d1a321fb5735cf1412168d163e6adbc6cbe5fc42fe03c3b"
+      linux-amd64:
+        url: https://github.com/projectdiscovery/subfinder/releases/download/v2.17.0/subfinder_2.17.0_linux_amd64.zip
+        sha256: "a39c3e5c7a26ef3c430915c4d6cbf7716a00f26769a75e9405aba796142eba37"
+
+actions:
+  - name: enumerate
+    description: List subdomains of one domain from public sources. Results are unreviewed assets; add a name to scope yourself.
+    risk: passive
+    long_running: true
+    args_template:
+      - "-d"
+      - "{{domain}}"
+      - "-silent"
+      - "-json"
+      - "-timeout"
+      - "30"
+      - "-o"
+      - "subfinder.jsonl"
+    params:
+      domain:
+        type: host
+        required: true
+        scope_checked: true
+        description: Registered domain to enumerate, for example example.com.
+    outputs:
+      - path_glob: subfinder.jsonl
+        format: jsonl
+        ingest_as: asset_host
+
+guide: GUIDE.md

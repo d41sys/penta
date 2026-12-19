@@ -3,7 +3,6 @@
 
 pub mod acp;
 pub mod acp_client;
-pub mod attack_chain;
 pub mod autonomous;
 pub mod compaction;
 pub mod cti_refresh;
@@ -11,6 +10,9 @@ pub mod evidence;
 pub mod fingerprint;
 pub mod guardrails;
 pub mod ingest;
+mod ingest_inventory;
+mod ingest_posture;
+mod ingest_sink;
 pub mod knowledge;
 pub mod lesson_gate;
 pub mod llm;
@@ -35,11 +37,6 @@ pub use acp_client::{
     AcpClient, AcpError, AcpEvent, AcpLaunch, AcpMcpServer, AcpModel, AcpPermissionOption,
     AcpPermissionRequest, AcpSessionInfo, evaluate_acp_tool_call, penta_mcp_server, penta_mcp_tool,
     supports_stdio_mcp, tool_call_command,
-};
-pub use attack_chain::{
-    AttackChainConfig, AttackChainReport, AttackPathChain, AttackPathStep, MAX_CHAIN_DEPTH,
-    MAX_CHAIN_RESULTS, MAX_CHAIN_SIGNALS, MAX_PIVOTS_PER_SIGNAL, PlaneSignal, SignalPlane,
-    SignalSeverity, build_attack_path_chains, sanitize_evidence_text,
 };
 pub use autonomous::{
     AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
@@ -71,6 +68,8 @@ pub use guardrails::{
 pub use ingest::{
     MAX_INGEST_BYTES, MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, ingest_scan_output,
 };
+pub use ingest_inventory::ingest_apk_manifest;
+pub use ingest_posture::ingest_aws_iam_policy;
 pub use knowledge::{
     CveIntel, Epss, ExploitHit, IntelClient, IntelError, KbSet, KevEntry, KnowledgeEntry,
     OWASP_TOP10_UNMAPPED_CWES, OwaspTop10, Relation, RelationKind, SetVersion, cve_intel,

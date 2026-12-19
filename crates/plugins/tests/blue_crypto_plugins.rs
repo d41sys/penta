@@ -169,7 +169,7 @@ fn track4_and_track5_plugins_pass_conformance_digests_sandbox_and_passive_lock()
 
     let registry = PluginRegistry::load(&registry_path)?;
     validate_registry_digests(&registry)?;
-    assert_eq!(registry.plugins.len(), 36);
+    assert_eq!(registry.plugins.len(), 43);
     assert_eq!(registry.plugins_in_suite("dfir-purple").len(), 7);
     assert_eq!(registry.plugins_in_suite("client-binary").len(), 10);
 
@@ -377,7 +377,7 @@ fn track4_and_track5_plugins_pass_conformance_digests_sandbox_and_passive_lock()
         "plugin collection conformance failed: registry_issues={:?}",
         collection.registry_issues
     );
-    assert_eq!(collection.plugin_reports.len(), 36);
+    assert_eq!(collection.plugin_reports.len(), 43);
     assert!(collection.duplicate_ids.is_empty());
     assert!(collection.registry_issues.is_empty());
 

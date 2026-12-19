@@ -1,0 +1,960 @@
+{
+  "SchemaVersion": 2,
+  "Trivy": {
+    "Version": "0.77.0"
+  },
+  "ReportID": "01a28bfa-da34-7626-8cec-6148909141a4",
+  "CreatedAt": "2026-12-19T02:46:42.612404+01:00",
+  "ArtifactID": "sha256:eed0e0a52e94898245a6373e7ccfb372938d22512b3acbfa2deb142c9e5c0932",
+  "ArtifactName": "alpine_3.19.0.tar",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "OS": {
+      "Family": "alpine",
+      "Name": "3.19.0",
+      "EOSL": true
+    }
+  },
+  "Results": [
+    {
+      "Target": "alpine_3.19.0.tar (alpine 3.19.0)",
+      "Class": "os-pkgs",
+      "Type": "alpine",
+      "Packages": [
+        {
+          "ID": "alpine-baselayout@3.4.3-r2",
+          "Name": "alpine-baselayout",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/alpine-baselayout@3.4.3-r2?arch=aarch64&distro=3.19.0",
+            "UID": "558c4f1d6f027b69"
+          },
+          "Version": "3.4.3-r2",
+          "Arch": "aarch64",
+          "SrcName": "alpine-baselayout",
+          "SrcVersion": "3.4.3-r2",
+          "Licenses": [
+            "GPL-2.0-only"
+          ],
+          "Maintainer": "Natanael Copa <ncopa@alpinelinux.org>",
+          "DependsOn": [
+            "alpine-baselayout-data@3.4.3-r2",
+            "busybox-binsh@1.36.1-r15"
+          ],
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:724ba587c83f428f790432ec960cbbb6761f4a2a",
+          "Digests": [
+            {
+              "Digest": "sha1:724ba587c83f428f790432ec960cbbb6761f4a2a",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "etc/motd",
+            "etc/crontabs/root",
+            "etc/modprobe.d/aliases.conf",
+            "etc/modprobe.d/blacklist.conf",
+            "etc/modprobe.d/i386.conf",
+            "etc/modprobe.d/kms.conf",
+            "etc/profile.d/20locale.sh",
+            "etc/profile.d/README",
+            "etc/profile.d/color_prompt.sh.disabled",
+            "lib/sysctl.d/00-alpine.conf",
+            "var/run",
+            "var/spool/mail",
+            "var/spool/cron/crontabs"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "alpine-baselayout-data@3.4.3-r2",
+          "Name": "alpine-baselayout-data",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/alpine-baselayout-data@3.4.3-r2?arch=aarch64&distro=3.19.0",
+            "UID": "c24138fbe2942798"
+          },
+          "Version": "3.4.3-r2",
+          "Arch": "aarch64",
+          "SrcName": "alpine-baselayout",
+          "SrcVersion": "3.4.3-r2",
+          "Licenses": [
+            "GPL-2.0-only"
+          ],
+          "Maintainer": "Natanael Copa <ncopa@alpinelinux.org>",
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:de49a9b789961920a9269e485e22063391fb8cc8",
+          "Digests": [
+            {
+              "Digest": "sha1:de49a9b789961920a9269e485e22063391fb8cc8",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "etc/fstab",
+            "etc/group",
+            "etc/hostname",
+            "etc/hosts",
+            "etc/inittab",
+            "etc/modules",
+            "etc/mtab",
+            "etc/nsswitch.conf",
+            "etc/passwd",
+            "etc/profile",
+            "etc/protocols",
+            "etc/services",
+            "etc/shadow",
+            "etc/shells",
+            "etc/sysctl.conf"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "alpine-keys@2.4-r1",
+          "Name": "alpine-keys",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/alpine-keys@2.4-r1?arch=aarch64&distro=3.19.0",
+            "UID": "39db7203832dc655"
+          },
+          "Version": "2.4-r1",
+          "Arch": "aarch64",
+          "SrcName": "alpine-keys",
+          "SrcVersion": "2.4-r1",
+          "Licenses": [
+            "MIT"
+          ],
+          "Maintainer": "Natanael Copa <ncopa@alpinelinux.org>",
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:c7d918010b042012fe5d6e86c22b60818c06eb38",
+          "Digests": [
+            {
+              "Digest": "sha1:c7d918010b042012fe5d6e86c22b60818c06eb38",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "etc/apk/keys/alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub",
+            "etc/apk/keys/alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub",
+            "etc/apk/keys/alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub",
+            "etc/apk/keys/alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub",
+            "etc/apk/keys/alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-5243ef4b.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-58cbb476.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-58e4f17d.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-5e69ca50.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-60ac2099.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-61666e3f.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616abc23.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616ac3bc.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub",
+            "usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616db30d.rsa.pub",
+            "usr/share/apk/keys/aarch64/alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub",
+            "usr/share/apk/keys/aarch64/alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub",
+            "usr/share/apk/keys/armhf/alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub",
+            "usr/share/apk/keys/armhf/alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub",
+            "usr/share/apk/keys/armv7/alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub",
+            "usr/share/apk/keys/armv7/alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub",
+            "usr/share/apk/keys/mips64/alpine-devel@lists.alpinelinux.org-5e69ca50.rsa.pub",
+            "usr/share/apk/keys/ppc64le/alpine-devel@lists.alpinelinux.org-58cbb476.rsa.pub",
+            "usr/share/apk/keys/ppc64le/alpine-devel@lists.alpinelinux.org-616abc23.rsa.pub",
+            "usr/share/apk/keys/riscv64/alpine-devel@lists.alpinelinux.org-60ac2099.rsa.pub",
+            "usr/share/apk/keys/riscv64/alpine-devel@lists.alpinelinux.org-616db30d.rsa.pub",
+            "usr/share/apk/keys/s390x/alpine-devel@lists.alpinelinux.org-58e4f17d.rsa.pub",
+            "usr/share/apk/keys/s390x/alpine-devel@lists.alpinelinux.org-616ac3bc.rsa.pub",
+            "usr/share/apk/keys/x86/alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub",
+            "usr/share/apk/keys/x86/alpine-devel@lists.alpinelinux.org-5243ef4b.rsa.pub",
+            "usr/share/apk/keys/x86/alpine-devel@lists.alpinelinux.org-61666e3f.rsa.pub",
+            "usr/share/apk/keys/x86_64/alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub",
+            "usr/share/apk/keys/x86_64/alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub",
+            "usr/share/apk/keys/x86_64/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "apk-tools@2.14.0-r5",
+          "Name": "apk-tools",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/apk-tools@2.14.0-r5?arch=aarch64&distro=3.19.0",
+            "UID": "1f63b2513ef9ad52"
+          },
+          "Version": "2.14.0-r5",
+          "Arch": "aarch64",
+          "SrcName": "apk-tools",
+          "SrcVersion": "2.14.0-r5",
+          "Licenses": [
+            "GPL-2.0-only"
+          ],
+          "Maintainer": "Natanael Copa <ncopa@alpinelinux.org>",
+          "DependsOn": [
+            "ca-certificates-bundle@20230506-r0",
+            "libcrypto3@3.1.4-r2",
+            "libssl3@3.1.4-r2",
+            "musl@1.2.4_git20230717-r4",
+            "zlib@1.3-r2"
+          ],
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:26588185566c4b85b7ad185600e7ce6dfdf3e346",
+          "Digests": [
+            {
+              "Digest": "sha1:26588185566c4b85b7ad185600e7ce6dfdf3e346",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "lib/libapk.so.2.14.0",
+            "sbin/apk"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "busybox@1.36.1-r15",
+          "Name": "busybox",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/busybox@1.36.1-r15?arch=aarch64&distro=3.19.0",
+            "UID": "9c0d6dbf98bcd2d4"
+          },
+          "Version": "1.36.1-r15",
+          "Arch": "aarch64",
+          "SrcName": "busybox",
+          "SrcVersion": "1.36.1-r15",
+          "Licenses": [
+            "GPL-2.0-only"
+          ],
+          "Maintainer": "S\u00f6ren Tempel <soeren+alpine@soeren-tempel.net>",
+          "DependsOn": [
+            "musl@1.2.4_git20230717-r4"
+          ],
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:45eb517e687df4f29385a994fe81e7d093e48673",
+          "Digests": [
+            {
+              "Digest": "sha1:45eb517e687df4f29385a994fe81e7d093e48673",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "bin/busybox",
+            "etc/securetty",
+            "etc/udhcpd.conf",
+            "etc/busybox-paths.d/busybox",
+            "etc/logrotate.d/acpid",
+            "etc/network/if-up.d/dad",
+            "etc/udhcpc/udhcpc.conf",
+            "usr/share/udhcpc/default.script"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "busybox-binsh@1.36.1-r15",
+          "Name": "busybox-binsh",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/busybox-binsh@1.36.1-r15?arch=aarch64&distro=3.19.0",
+            "UID": "c2491431d48b3954"
+          },
+          "Version": "1.36.1-r15",
+          "Arch": "aarch64",
+          "SrcName": "busybox",
+          "SrcVersion": "1.36.1-r15",
+          "Licenses": [
+            "GPL-2.0-only"
+          ],
+          "Maintainer": "S\u00f6ren Tempel <soeren+alpine@soeren-tempel.net>",
+          "DependsOn": [
+            "busybox@1.36.1-r15"
+          ],
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:a74a9bb5e15134a2a3a6086816ed0950b7a8e328",
+          "Digests": [
+            {
+              "Digest": "sha1:a74a9bb5e15134a2a3a6086816ed0950b7a8e328",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "bin/sh"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "ca-certificates-bundle@20230506-r0",
+          "Name": "ca-certificates-bundle",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/ca-certificates-bundle@20230506-r0?arch=aarch64&distro=3.19.0",
+            "UID": "fcce2e3afd59650e"
+          },
+          "Version": "20230506-r0",
+          "Arch": "aarch64",
+          "SrcName": "ca-certificates",
+          "SrcVersion": "20230506-r0",
+          "Licenses": [
+            "MPL-2.0",
+            "MIT"
+          ],
+          "Maintainer": "Natanael Copa <ncopa@alpinelinux.org>",
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:4b05784794bef3b27ba1a72963aecfaa187201e1",
+          "Digests": [
+            {
+              "Digest": "sha1:4b05784794bef3b27ba1a72963aecfaa187201e1",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "etc/ssl/cert.pem",
+            "etc/ssl/certs/ca-certificates.crt",
+            "etc/ssl1.1/cert.pem",
+            "etc/ssl1.1/certs"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "libc-utils@0.7.2-r5",
+          "Name": "libc-utils",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/libc-utils@0.7.2-r5?arch=aarch64&distro=3.19.0",
+            "UID": "9c1b3e48d2089120"
+          },
+          "Version": "0.7.2-r5",
+          "Arch": "aarch64",
+          "SrcName": "libc-dev",
+          "SrcVersion": "0.7.2-r5",
+          "Licenses": [
+            "BSD-2-Clause",
+            "BSD-3-Clause"
+          ],
+          "Maintainer": "Natanael Copa <ncopa@alpinelinux.org>",
+          "DependsOn": [
+            "musl-utils@1.2.4_git20230717-r4"
+          ],
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:5b360fe0a0c38849adbd7a18faf5359a67680af7",
+          "Digests": [
+            {
+              "Digest": "sha1:5b360fe0a0c38849adbd7a18faf5359a67680af7",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "libcrypto3@3.1.4-r2",
+          "Name": "libcrypto3",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/libcrypto3@3.1.4-r2?arch=aarch64&distro=3.19.0",
+            "UID": "dedf2ad3cd78750e"
+          },
+          "Version": "3.1.4-r2",
+          "Arch": "aarch64",
+          "SrcName": "openssl",
+          "SrcVersion": "3.1.4-r2",
+          "Licenses": [
+            "Apache-2.0"
+          ],
+          "Maintainer": "Ariadne Conill <ariadne@dereferenced.org>",
+          "DependsOn": [
+            "musl@1.2.4_git20230717-r4"
+          ],
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:f8822cac76de9fa48a55f45f2666fe17122a1dee",
+          "Digests": [
+            {
+              "Digest": "sha1:f8822cac76de9fa48a55f45f2666fe17122a1dee",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "etc/ssl/ct_log_list.cnf",
+            "etc/ssl/ct_log_list.cnf.dist",
+            "etc/ssl/openssl.cnf",
+            "etc/ssl/openssl.cnf.dist",
+            "etc/ssl/misc/CA.pl",
+            "etc/ssl/misc/tsget",
+            "etc/ssl/misc/tsget.pl",
+            "lib/libcrypto.so.3",
+            "usr/lib/libcrypto.so.3",
+            "usr/lib/engines-3/afalg.so",
+            "usr/lib/engines-3/capi.so",
+            "usr/lib/engines-3/loader_attic.so",
+            "usr/lib/engines-3/padlock.so",
+            "usr/lib/ossl-modules/legacy.so"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "libssl3@3.1.4-r2",
+          "Name": "libssl3",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/libssl3@3.1.4-r2?arch=aarch64&distro=3.19.0",
+            "UID": "ae6a0fe4f1064011"
+          },
+          "Version": "3.1.4-r2",
+          "Arch": "aarch64",
+          "SrcName": "openssl",
+          "SrcVersion": "3.1.4-r2",
+          "Licenses": [
+            "Apache-2.0"
+          ],
+          "Maintainer": "Ariadne Conill <ariadne@dereferenced.org>",
+          "DependsOn": [
+            "libcrypto3@3.1.4-r2",
+            "musl@1.2.4_git20230717-r4"
+          ],
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:a734b9afabd620c1394536056efb7b4cfafb93c9",
+          "Digests": [
+            {
+              "Digest": "sha1:a734b9afabd620c1394536056efb7b4cfafb93c9",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "lib/libssl.so.3",
+            "usr/lib/libssl.so.3"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "musl@1.2.4_git20230717-r4",
+          "Name": "musl",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/musl@1.2.4_git20230717-r4?arch=aarch64&distro=3.19.0",
+            "UID": "b3acbebbcb2ffc8c"
+          },
+          "Version": "1.2.4_git20230717-r4",
+          "Arch": "aarch64",
+          "SrcName": "musl",
+          "SrcVersion": "1.2.4_git20230717-r4",
+          "Licenses": [
+            "MIT"
+          ],
+          "Maintainer": "Timo Ter\u00e4s <timo.teras@iki.fi>",
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:fd8a53c20e6629b39b7cc20ff3ea0f52eeb5f8f3",
+          "Digests": [
+            {
+              "Digest": "sha1:fd8a53c20e6629b39b7cc20ff3ea0f52eeb5f8f3",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "lib/ld-musl-aarch64.so.1",
+            "lib/libc.musl-aarch64.so.1"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "musl-utils@1.2.4_git20230717-r4",
+          "Name": "musl-utils",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/musl-utils@1.2.4_git20230717-r4?arch=aarch64&distro=3.19.0",
+            "UID": "c337059bc3e6c9c4"
+          },
+          "Version": "1.2.4_git20230717-r4",
+          "Arch": "aarch64",
+          "SrcName": "musl",
+          "SrcVersion": "1.2.4_git20230717-r4",
+          "Licenses": [
+            "MIT",
+            "BSD-2-Clause",
+            "GPL-2.0-or-later"
+          ],
+          "Maintainer": "Timo Ter\u00e4s <timo.teras@iki.fi>",
+          "DependsOn": [
+            "musl@1.2.4_git20230717-r4",
+            "scanelf@1.3.7-r2"
+          ],
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:7eac8b76e941b97a2ade12bb031e5fc1e51be7fb",
+          "Digests": [
+            {
+              "Digest": "sha1:7eac8b76e941b97a2ade12bb031e5fc1e51be7fb",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "sbin/ldconfig",
+            "usr/bin/getconf",
+            "usr/bin/getent",
+            "usr/bin/iconv",
+            "usr/bin/ldd"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "scanelf@1.3.7-r2",
+          "Name": "scanelf",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/scanelf@1.3.7-r2?arch=aarch64&distro=3.19.0",
+            "UID": "713b57ad58468f86"
+          },
+          "Version": "1.3.7-r2",
+          "Arch": "aarch64",
+          "SrcName": "pax-utils",
+          "SrcVersion": "1.3.7-r2",
+          "Licenses": [
+            "GPL-2.0-only"
+          ],
+          "Maintainer": "Natanael Copa <ncopa@alpinelinux.org>",
+          "DependsOn": [
+            "musl@1.2.4_git20230717-r4"
+          ],
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:6df824d2f3e3a1e776b116c962bd35d6fcb160d9",
+          "Digests": [
+            {
+              "Digest": "sha1:6df824d2f3e3a1e776b116c962bd35d6fcb160d9",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "usr/bin/scanelf"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "ssl_client@1.36.1-r15",
+          "Name": "ssl_client",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/ssl_client@1.36.1-r15?arch=aarch64&distro=3.19.0",
+            "UID": "5cb48764c27e3f2e"
+          },
+          "Version": "1.36.1-r15",
+          "Arch": "aarch64",
+          "SrcName": "busybox",
+          "SrcVersion": "1.36.1-r15",
+          "Licenses": [
+            "GPL-2.0-only"
+          ],
+          "Maintainer": "S\u00f6ren Tempel <soeren+alpine@soeren-tempel.net>",
+          "DependsOn": [
+            "libcrypto3@3.1.4-r2",
+            "libssl3@3.1.4-r2",
+            "musl@1.2.4_git20230717-r4"
+          ],
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:b474873497ffe7db96a2175e0d3b8debe5171d9c",
+          "Digests": [
+            {
+              "Digest": "sha1:b474873497ffe7db96a2175e0d3b8debe5171d9c",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "usr/bin/ssl_client"
+          ],
+          "AnalyzedBy": "apk"
+        },
+        {
+          "ID": "zlib@1.3-r2",
+          "Name": "zlib",
+          "Identifier": {
+            "PURL": "pkg:apk/alpine/zlib@1.3-r2?arch=aarch64&distro=3.19.0",
+            "UID": "4d66b17e9e3b43d1"
+          },
+          "Version": "1.3-r2",
+          "Arch": "aarch64",
+          "SrcName": "zlib",
+          "SrcVersion": "1.3-r2",
+          "Licenses": [
+            "Zlib"
+          ],
+          "Maintainer": "Natanael Copa <ncopa@alpinelinux.org>",
+          "DependsOn": [
+            "musl@1.2.4_git20230717-r4"
+          ],
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "Digest": "sha1:3ca720638138a63b2b0c92a2e1a28bfd2457c5b4",
+          "Digests": [
+            {
+              "Digest": "sha1:3ca720638138a63b2b0c92a2e1a28bfd2457c5b4",
+              "Source": "apk-installed-db"
+            }
+          ],
+          "InstalledFiles": [
+            "lib/libz.so.1",
+            "lib/libz.so.1.3"
+          ],
+          "AnalyzedBy": "apk"
+        }
+      ],
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2023-42363",
+          "PkgID": "busybox@1.36.1-r15",
+          "PkgName": "busybox",
+          "PkgIdentifier": {
+            "PURL": "pkg:apk/alpine/busybox@1.36.1-r15?arch=aarch64&distro=3.19.0",
+            "UID": "9c0d6dbf98bcd2d4"
+          },
+          "InstalledVersion": "1.36.1-r15",
+          "FixedVersion": "1.36.1-r17",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2023-42363",
+          "DataSource": {
+            "ID": "alpine",
+            "Name": "Alpine Secdb",
+            "URL": "https://secdb.alpinelinux.org/"
+          },
+          "Fingerprint": "sha256:371c38ba6d6d8e5878f67203418f680e08a547497f2f637ac2b40bcd9f3c332e",
+          "Title": "busybox: use-after-free in awk",
+          "Description": "A use-after-free vulnerability was discovered in xasprintf function in xfuncs_printf.c:344 in BusyBox v.1.36.1.",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-416"
+          ],
+          "VendorSeverity": {
+            "azure": 2,
+            "cbl-mariner": 2,
+            "nvd": 2,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H",
+              "V3Score": 5.5
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
+              "V3Score": 7.8
+            }
+          },
+          "References": [
+            "http://lists.busybox.net/pipermail/busybox/2024-May/090760.html",
+            "https://access.redhat.com/security/cve/CVE-2023-42363",
+            "https://bugs.busybox.net/show_bug.cgi?id=15865",
+            "https://nvd.nist.gov/vuln/detail/CVE-2023-42363",
+            "https://ubuntu.com/security/notices/USN-6961-1",
+            "https://www.cve.org/CVERecord?id=CVE-2023-42363"
+          ],
+          "PublishedDate": "2023-11-27T22:15:07.94Z",
+          "LastModifiedDate": "2026-06-17T06:23:46.477Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2023-42364",
+          "PkgID": "busybox@1.36.1-r15",
+          "PkgName": "busybox",
+          "PkgIdentifier": {
+            "PURL": "pkg:apk/alpine/busybox@1.36.1-r15?arch=aarch64&distro=3.19.0",
+            "UID": "9c0d6dbf98bcd2d4"
+          },
+          "InstalledVersion": "1.36.1-r15",
+          "FixedVersion": "1.36.1-r19",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2023-42364",
+          "DataSource": {
+            "ID": "alpine",
+            "Name": "Alpine Secdb",
+            "URL": "https://secdb.alpinelinux.org/"
+          },
+          "Fingerprint": "sha256:059cf5ba5e72b96ebe24bc59a020e7130992e7e653d234189403b1e2532253e3",
+          "Title": "busybox: use-after-free",
+          "Description": "A use-after-free vulnerability in BusyBox v.1.36.1 allows attackers to cause a denial of service via a crafted awk pattern in the awk.c evaluate function.",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-416"
+          ],
+          "VendorSeverity": {
+            "azure": 2,
+            "cbl-mariner": 2,
+            "nvd": 2,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H",
+              "V3Score": 5.5
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
+              "V3Score": 7.8
+            }
+          },
+          "References": [
+            "http://lists.busybox.net/pipermail/busybox/2024-May/090762.html",
+            "https://access.redhat.com/security/cve/CVE-2023-42364",
+            "https://bugs.busybox.net/show_bug.cgi?id=15868",
+            "https://gitlab.alpinelinux.org/alpine/aports/-/blob/master/main/busybox/CVE-2023-42364-CVE-2023-42365.patch",
+            "https://lists.debian.org/debian-lts-announce/2025/01/msg00012.html",
+            "https://nvd.nist.gov/vuln/detail/CVE-2023-42364",
+            "https://ubuntu.com/security/notices/USN-6961-1",
+            "https://www.cve.org/CVERecord?id=CVE-2023-42364"
+          ],
+          "PublishedDate": "2023-11-27T23:15:07.313Z",
+          "LastModifiedDate": "2026-06-17T06:23:46.627Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2023-42365",
+          "PkgID": "busybox@1.36.1-r15",
+          "PkgName": "busybox",
+          "PkgIdentifier": {
+            "PURL": "pkg:apk/alpine/busybox@1.36.1-r15?arch=aarch64&distro=3.19.0",
+            "UID": "9c0d6dbf98bcd2d4"
+          },
+          "InstalledVersion": "1.36.1-r15",
+          "FixedVersion": "1.36.1-r19",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2023-42365",
+          "DataSource": {
+            "ID": "alpine",
+            "Name": "Alpine Secdb",
+            "URL": "https://secdb.alpinelinux.org/"
+          },
+          "Fingerprint": "sha256:05a0be3ec354066b0aad2adbe619a886bbc7c0f0928817d0c8173bc85f99c9a7",
+          "Title": "busybox: use-after-free",
+          "Description": "A use-after-free vulnerability was discovered in BusyBox v.1.36.1 via a crafted awk pattern in the awk.c copyvar function.",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-416"
+          ],
+          "VendorSeverity": {
+            "azure": 2,
+            "cbl-mariner": 2,
+            "nvd": 2,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H",
+              "V3Score": 5.5
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
+              "V3Score": 7.8
+            }
+          },
+          "References": [
+            "http://lists.busybox.net/pipermail/busybox/2024-May/090762.html",
+            "https://access.redhat.com/security/cve/CVE-2023-42365",
+            "https://bugs.busybox.net/show_bug.cgi?id=15871",
+            "https://gitlab.alpinelinux.org/alpine/aports/-/blob/master/main/busybox/CVE-2023-42364-CVE-2023-42365.patch",
+            "https://lists.debian.org/debian-lts-announce/2025/01/msg00012.html",
+            "https://nvd.nist.gov/vuln/detail/CVE-2023-42365",
+            "https://ubuntu.com/security/notices/USN-6961-1",
+            "https://www.cve.org/CVERecord?id=CVE-2023-42365"
+          ],
+          "PublishedDate": "2023-11-27T23:15:07.373Z",
+          "LastModifiedDate": "2026-06-17T06:23:46.837Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2023-42366",
+          "PkgID": "busybox@1.36.1-r15",
+          "PkgName": "busybox",
+          "PkgIdentifier": {
+            "PURL": "pkg:apk/alpine/busybox@1.36.1-r15?arch=aarch64&distro=3.19.0",
+            "UID": "9c0d6dbf98bcd2d4"
+          },
+          "InstalledVersion": "1.36.1-r15",
+          "FixedVersion": "1.36.1-r16",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2023-42366",
+          "DataSource": {
+            "ID": "alpine",
+            "Name": "Alpine Secdb",
+            "URL": "https://secdb.alpinelinux.org/"
+          },
+          "Fingerprint": "sha256:39124e993bb47e7b0a49840316c47349089c005071bb86f5c25d9b9910e10d66",
+          "Title": "busybox: A heap-buffer-overflow",
+          "Description": "A heap-buffer-overflow was discovered in BusyBox v.1.36.1 in the next_token function at awk.c:1159.",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-787"
+          ],
+          "VendorSeverity": {
+            "azure": 2,
+            "cbl-mariner": 2,
+            "nvd": 2,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H",
+              "V3Score": 5.5
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:N/A:H",
+              "V3Score": 7.1
+            }
+          },
+          "References": [
+            "https://access.redhat.com/security/cve/CVE-2023-42366",
+            "https://bugs.busybox.net/show_bug.cgi?id=15874",
+            "https://nvd.nist.gov/vuln/detail/CVE-2023-42366",
+            "https://security.netapp.com/advisory/ntap-20241206-0007/",
+            "https://www.cve.org/CVERecord?id=CVE-2023-42366"
+          ],
+          "PublishedDate": "2023-11-27T23:15:07.42Z",
+          "LastModifiedDate": "2026-10-08T22:17:24.96Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2024-58251",
+          "PkgID": "busybox@1.36.1-r15",
+          "PkgName": "busybox",
+          "PkgIdentifier": {
+            "PURL": "pkg:apk/alpine/busybox@1.36.1-r15?arch=aarch64&distro=3.19.0",
+            "UID": "9c0d6dbf98bcd2d4"
+          },
+          "InstalledVersion": "1.36.1-r15",
+          "FixedVersion": "1.36.1-r21",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2024-58251",
+          "DataSource": {
+            "ID": "alpine",
+            "Name": "Alpine Secdb",
+            "URL": "https://secdb.alpinelinux.org/"
+          },
+          "Fingerprint": "sha256:fba5a6c2046da5369ef4b94586d183d5d7728781b8bd2d97b0e3bc1617ad970d",
+          "Title": "In netstat in BusyBox through 1.37.0, local users can launch of networ ...",
+          "Description": "In netstat in BusyBox through 1.37.0, local users can launch of network application with an argv[0] containing an ANSI terminal escape sequence, leading to a denial of service (terminal locked up) when netstat is used by a victim.",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-150"
+          ],
+          "VendorSeverity": {
+            "ubuntu": 2
+          },
+          "References": [
+            "http://www.openwall.com/lists/oss-security/2025/04/23/6",
+            "https://bugs.busybox.net/show_bug.cgi?id=15922",
+            "https://www.busybox.net",
+            "https://www.busybox.net/downloads/",
+            "https://www.cve.org/CVERecord?id=CVE-2024-58251"
+          ],
+          "PublishedDate": "2025-04-23T18:16:03.057Z",
+          "LastModifiedDate": "2026-06-17T08:14:42.853Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2025-46394",
+          "PkgID": "busybox@1.36.1-r15",
+          "PkgName": "busybox",
+          "PkgIdentifier": {
+            "PURL": "pkg:apk/alpine/busybox@1.36.1-r15?arch=aarch64&distro=3.19.0",
+            "UID": "9c0d6dbf98bcd2d4"
+          },
+          "InstalledVersion": "1.36.1-r15",
+          "FixedVersion": "1.36.1-r21",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:c303524923177661067f7eb378c3dd5277088c2676ebd1cd78e68397bb80fdbf",
+            "DiffID": "sha256:3ce819cc49704a39ce4614b73a325ad6efff50e1754005a2a8f17834071027dc"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2025-46394",
+          "DataSource": {
+            "ID": "alpine",
+            "Name": "Alpine Secdb",
+            "URL": "https://secdb.alpinelinux.org/"
+          },
+          "Fingerprint": "sha256:53fe04e96978da7c9ba9cd5980861a746fdb0ebb7a30f824746203d5f8d9be4b",
+          "Title": "In tar in BusyBox through 1.37.0, a TAR archive can have filenames hid ...",
+          "Description": "In tar in BusyBox through 1.37.0, a TAR archive can have filenames hidden from a listing through the use of terminal escape sequences.",
+          "Severity": "LOW",
+          "CweIDs": [
+            "CWE-451"
+          ],
+          "VendorSeverity": {
+            "nvd": 1,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N",
+              "V3Score": 3.3
+            }
+          },
+          "References": [
+            "http://www.openwall.com/lists/oss-security/2025/04/23/5",
+            "http://www.openwall.com/lists/oss-security/2025/04/24/3",
+            "https://bugs.busybox.net/show_bug.cgi?id=16018",
+            "https://cert-portal.siemens.com/productcert/html/ssa-253495.html",
+            "https://lists.busybox.net/pipermail/busybox/2024-July/090806.html",
+            "https://lists.busybox.net/pipermail/busybox/2024-July/090814.html",
+            "https://www.busybox.net",
+            "https://www.busybox.net/downloads/",
+            "https://www.cve.org/CVERecord?id=CVE-2025-46394",
+            "https://www.openwall.com/lists/oss-security/2025/04/23/1"
+          ],
+          "PublishedDate": "2025-04-23T16:15:48.713Z",
+          "LastModifiedDate": "2026-06-17T09:26:20.32Z"
+        }
+      ]
+    }
+  ]
+}

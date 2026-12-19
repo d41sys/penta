@@ -306,28 +306,6 @@ impl PolicySspmReport {
 // Public Entrypoints
 // ============================================================================
 
-/// Audit a bounded batch of Cloud Policy-as-Code artifacts (OPA/Rego, Kyverno/K8s YAML,
-/// and Terraform/HCL & IAM) in deterministic `O(N)` linear time.
-pub fn audit_policy_as_code(
-    artifacts: &[PolicyArtifact],
-) -> Result<PolicySspmReport, PolicySspmError> {
-    audit_policy_and_sspm_with_policy(artifacts, &[], &SspmBaselinePolicy::default())
-}
-
-/// Audit a bounded batch of SaaS / Identity SSPM and Device-Trust snapshots using the
-/// default baseline thresholds ([`SspmBaselinePolicy::default`]).
-pub fn audit_sspm_posture(snapshots: &[SspmSnapshot]) -> Result<PolicySspmReport, PolicySspmError> {
-    audit_policy_and_sspm_with_policy(&[], snapshots, &SspmBaselinePolicy::default())
-}
-
-/// Audit a bounded batch of SSPM snapshots with custom baseline thresholds.
-pub fn audit_sspm_posture_with_policy(
-    snapshots: &[SspmSnapshot],
-    policy: &SspmBaselinePolicy,
-) -> Result<PolicySspmReport, PolicySspmError> {
-    audit_policy_and_sspm_with_policy(&[], snapshots, policy)
-}
-
 /// Run both Cloud Policy-as-Code and SSPM / Device-Trust auditors into a single unified
 /// [`PolicySspmReport`] with one posture score and BLAKE3 receipt.
 pub fn audit_policy_and_sspm(
@@ -2379,7 +2357,7 @@ allow if {
             .to_string(),
         };
 
-        let report = audit_policy_as_code(&[insecure_default_allow, missing_default_deny])?;
+        let report = audit_policy_and_sspm(&[insecure_default_allow, missing_default_deny], &[])?;
         assert_eq!(report.artifacts_audited, 2);
         assert!(report.verify_receipt());
         assert!(report.posture_score < 50);
@@ -2429,7 +2407,7 @@ allow if {
             .to_string(),
         };
 
-        let report = audit_policy_as_code(&[hardened])?;
+        let report = audit_policy_and_sspm(&[hardened], &[])?;
         assert!(
             report.findings.is_empty(),
             "findings: {:?}",
@@ -2491,7 +2469,7 @@ rules:
             .to_string(),
         };
 
-        let bad_report = audit_policy_as_code(&[insecure_yaml])?;
+        let bad_report = audit_policy_and_sspm(&[insecure_yaml], &[])?;
         assert!(bad_report.verify_receipt());
         let bad_ids: BTreeSet<&str> = bad_report
             .findings
@@ -2557,7 +2535,7 @@ rules:
             .to_string(),
         };
 
-        let good_report = audit_policy_as_code(&[hardened_yaml])?;
+        let good_report = audit_policy_and_sspm(&[hardened_yaml], &[])?;
         assert!(
             good_report.findings.is_empty(),
             "unexpected findings on hardened YAML: {:?}",
@@ -2627,7 +2605,7 @@ resource "aws_cloudtrail" "audit" {
             .to_string(),
         };
 
-        let bad = audit_policy_as_code(&[insecure_tf])?;
+        let bad = audit_policy_and_sspm(&[insecure_tf], &[])?;
         assert!(bad.verify_receipt());
         let ids: BTreeSet<&str> = bad.findings.iter().map(|f| f.control_id.as_str()).collect();
         for expected in TF_CONTROLS {
@@ -2692,7 +2670,7 @@ resource "aws_cloudtrail" "audit" {
             .to_string(),
         };
 
-        let good = audit_policy_as_code(&[hardened_tf])?;
+        let good = audit_policy_and_sspm(&[hardened_tf], &[])?;
         assert!(
             good.findings.is_empty(),
             "unexpected findings on hardened TF: {:?}",
@@ -2747,7 +2725,7 @@ resource "aws_cloudtrail" "audit" {
             }),
         };
 
-        let weak_report = audit_sspm_posture(std::slice::from_ref(&weak_github))?;
+        let weak_report = audit_policy_and_sspm(&[], std::slice::from_ref(&weak_github))?;
         assert_eq!(weak_report.snapshots_audited, 1);
         assert_eq!(weak_report.controls_evaluated, 12);
         assert_eq!(weak_report.controls_failed, 12);
@@ -2762,7 +2740,7 @@ resource "aws_cloudtrail" "audit" {
         );
 
         // Deterministic receipt check: repeated audit produces identical BLAKE3 receipt.
-        let repeat = audit_sspm_posture(&[weak_github])?;
+        let repeat = audit_policy_and_sspm(&[], &[weak_github])?;
         assert_eq!(weak_report.receipt_blake3, repeat.receipt_blake3);
 
         // Tampering with the report invalidates the BLAKE3 receipt.
@@ -2770,7 +2748,7 @@ resource "aws_cloudtrail" "audit" {
         tampered.posture_score = 99;
         assert!(!tampered.verify_receipt());
 
-        let good_report = audit_sspm_posture(&[hardened_okta])?;
+        let good_report = audit_policy_and_sspm(&[], &[hardened_okta])?;
         assert_eq!(good_report.controls_evaluated, 10);
         assert_eq!(good_report.controls_passed, 10);
         assert_eq!(good_report.controls_failed, 0);
@@ -2789,7 +2767,7 @@ resource "aws_cloudtrail" "audit" {
             content: "a".repeat(MAX_POLICY_BYTES + 1),
         };
         assert!(matches!(
-            audit_policy_as_code(&[oversized]),
+            audit_policy_and_sspm(&[oversized], &[]),
             Err(PolicySspmError::ArtifactTooLarge { .. })
         ));
 
@@ -2801,7 +2779,7 @@ resource "aws_cloudtrail" "audit" {
             })
             .collect();
         assert!(matches!(
-            audit_policy_as_code(&too_many),
+            audit_policy_and_sspm(&too_many, &[]),
             Err(PolicySspmError::TooManyArtifacts { .. })
         ));
 
@@ -2825,7 +2803,7 @@ resource "aws_cloudtrail" "audit" {
             }),
         };
         assert!(matches!(
-            audit_sspm_posture(&[bad_pct]),
+            audit_policy_and_sspm(&[], &[bad_pct]),
             Err(PolicySspmError::InvalidPercentage {
                 field: "device_trust.mdm_enrollment_pct",
                 value: 105
@@ -2839,7 +2817,7 @@ resource "aws_cloudtrail" "audit" {
             kind: PolicyArtifactKind::KyvernoYaml,
             content: many_priv_lines,
         };
-        let capped = audit_policy_as_code(&[cap_artifact])?;
+        let capped = audit_policy_and_sspm(&[cap_artifact], &[])?;
         assert_eq!(capped.findings.len(), MAX_POLICY_FINDINGS);
         assert!(capped.findings_truncated);
         assert!(capped.verify_receipt());
@@ -2965,11 +2943,14 @@ resource "aws_lb" "edge" {
         hcl.push_str("  cidr_blocks = [\"0.0.0.0/0\"]\n}\n");
 
         let start = std::time::Instant::now();
-        let report = audit_policy_as_code(&[PolicyArtifact {
-            path: "nested.tf".to_string(),
-            kind: PolicyArtifactKind::TerraformHcl,
-            content: hcl,
-        }])?;
+        let report = audit_policy_and_sspm(
+            &[PolicyArtifact {
+                path: "nested.tf".to_string(),
+                kind: PolicyArtifactKind::TerraformHcl,
+                content: hcl,
+            }],
+            &[],
+        )?;
         assert!(
             start.elapsed() < std::time::Duration::from_secs(2),
             "nested firewall HCL audit must stay linear"
@@ -2986,7 +2967,7 @@ resource "aws_lb" "edge" {
             kind: PolicyArtifactKind::OpaRego,
             content: "package authz\ndefault allow := true\n".to_string(),
         };
-        let mut report = audit_policy_as_code(&[artifact])?;
+        let mut report = audit_policy_and_sspm(&[artifact], &[])?;
         assert!(!report.findings.is_empty());
         assert!(report.verify_receipt());
 
