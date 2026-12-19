@@ -502,8 +502,34 @@ impl RunPlan {
             context_documents: docs,
             mode: self.setup.mode.run_mode(),
             engagement: crate::host::workspace_engagement(&host.workspace_dir),
+            // Two plugin actions that end in one tool name leave the plugin tools out of the
+            // run; the native engines stay.
+            tools: Some(Arc::new(
+                workflow::tools::workspace_tools(&host.workspace_dir)
+                    .unwrap_or_else(|_| workflow::tools::native_tools()),
+            )),
             ..AutonomousRunOptions::default()
         }
+    }
+}
+
+/// Routes a plugin job an agent run starts through the running proxy, tagged with the job.
+struct HostJobEgress(Arc<Host>);
+
+impl plugins::JobEgress for HostJobEgress {
+    fn route<'a>(
+        &'a self,
+        job_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<plugins::JobRoute>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let egress = self.0.job_egress(job_id, &[]).await?;
+            Some(plugins::JobRoute {
+                proxy_url: egress.proxy_url,
+                confinement: egress.confinement,
+                guard: Box::new(egress.socket),
+            })
+        })
     }
 }
 
@@ -971,6 +997,7 @@ async fn run_autonomous_task(req: RunRequest) {
             }
             notify_ui(&event_ui, chat_id, Refresh::Chat);
         })),
+        job_egress: Some(Arc::new(HostJobEgress(Arc::clone(&host)))),
         ..plan.options(&host)
     };
 

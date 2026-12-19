@@ -113,6 +113,8 @@ impl Harness {
             verifier,
             engagement: Box::new(|| Ok(Some(active_engagement()))),
             docker: None,
+            tools: None,
+            allow_active: false,
         })
     }
 
@@ -1041,5 +1043,156 @@ async fn each_followed_redirect_hop_is_checked_and_audited() -> TestResult {
     let sent = requests(&seen);
     assert!(sent > 2);
     assert_eq!(h2.store.list_approval_history(50)?.len(), sent);
+    Ok(())
+}
+
+/// Two registry tools: one passive that touches nothing, one active that reaches a URL. It
+/// counts the calls that got past the server's authorize step.
+struct StubTools {
+    ran: AtomicUsize,
+}
+
+impl plugins::ToolHost for StubTools {
+    fn descriptors(&self) -> Vec<plugins::ToolDescriptor> {
+        let tool = |name: &str, risk, class, reaches, targets| plugins::ToolDescriptor {
+            name: name.to_string(),
+            description: format!("{name} for tests"),
+            input_schema: json!({ "type": "object", "properties": { "url": { "type": "string" } } }),
+            effect: plugins::ToolEffect {
+                risk,
+                class,
+                reaches_target: reaches,
+                writes_workspace: false,
+            },
+            origin: plugins::ToolOrigin::Native,
+            targets,
+        };
+        vec![
+            tool(
+                "probe_active",
+                policy::ActionRisk::Active,
+                policy::EffectClass::Mutate,
+                true,
+                vec![plugins::TargetParam {
+                    name: "url".to_string(),
+                    kind: plugins::TargetKind::Url,
+                }],
+            ),
+            tool(
+                "probe_passive",
+                policy::ActionRisk::Passive,
+                policy::EffectClass::Read,
+                false,
+                Vec::new(),
+            ),
+        ]
+    }
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        _args: &'a Value,
+        _cx: &'a plugins::ToolCx<'a>,
+    ) -> plugins::ToolFuture<'a> {
+        Box::pin(async move {
+            self.ran.fetch_add(1, Ordering::SeqCst);
+            Ok(plugins::ToolOutput::text(format!("ran {name}")))
+        })
+    }
+}
+
+fn listed(resp: &Value) -> Vec<String> {
+    resp["result"]["tools"]
+        .as_array()
+        .map(|t| {
+            t.iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn registry_tools_are_passive_only_until_active_is_allowed() -> TestResult {
+    let h = Harness::new("registry")?;
+    let host = StubTools {
+        ran: AtomicUsize::new(0),
+    };
+    let mut ctx = h.ctx(lab_scope(), None)?;
+    ctx.tools = Some(&host);
+
+    let names = listed(&rpc(&ctx, "tools/list", json!({})).await);
+    assert!(names.contains(&"probe_passive".to_string()), "{names:?}");
+    assert!(!names.contains(&"probe_active".to_string()), "{names:?}");
+    let (err, out) = call(&ctx, "probe_passive", json!({})).await;
+    assert!(
+        !err && out
+            .as_str()
+            .is_some_and(|t| t.contains("ran probe_passive")),
+        "{out}"
+    );
+
+    let resp = rpc(
+        &ctx,
+        "tools/call",
+        json!({ "name": "probe_active", "arguments": { "url": "http://127.0.0.1:9/" } }),
+    )
+    .await;
+    assert_eq!(resp["error"]["code"], -32601, "{resp}");
+    assert_eq!(host.ran.load(Ordering::SeqCst), 1);
+
+    ctx.allow_active = true;
+    let names = listed(&rpc(&ctx, "tools/list", json!({})).await);
+    let tail: Vec<&String> = names.iter().rev().take(2).collect();
+    assert_eq!(
+        tail,
+        ["probe_passive", "probe_active"],
+        "registry tools are sorted: {names:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_active_registry_tool_needs_scope_an_engagement_and_an_approval_rule() -> TestResult {
+    let h = Harness::new("registry-gate")?;
+    let host = StubTools {
+        ran: AtomicUsize::new(0),
+    };
+    let mut ctx = h.ctx(lab_scope(), None)?;
+    ctx.tools = Some(&host);
+    ctx.allow_active = true;
+    let args = json!({ "url": "http://127.0.0.1:9/" });
+
+    // No operator is attached, so a call that needs approval is refused without a rule.
+    let (err, out) = call(&ctx, "probe_active", args.clone()).await;
+    assert!(err && reason(&out).contains("approval"), "{out}");
+    h.rule("probe_active", "allow")?;
+    let (err, out) = call(&ctx, "probe_active", args).await;
+    assert!(!err && reason(&out).contains("ran probe_active"), "{out}");
+    assert_eq!(host.ran.load(Ordering::SeqCst), 1);
+
+    // Out of scope: refused even with the rule.
+    let (err, out) = call(
+        &ctx,
+        "probe_active",
+        json!({ "url": "http://bank.example/" }),
+    )
+    .await;
+    assert!(err, "{out}");
+    assert_eq!(host.ran.load(Ordering::SeqCst), 1);
+
+    // No engagement in force: refused.
+    let mut bare = h.ctx(lab_scope(), None)?;
+    bare.tools = Some(&host);
+    bare.allow_active = true;
+    bare.engagement = Box::new(|| Ok(None));
+    let (err, out) = call(
+        &bare,
+        "probe_active",
+        json!({ "url": "http://127.0.0.1:9/" }),
+    )
+    .await;
+    assert!(err && reason(&out).contains("engagement"), "{out}");
+    assert_eq!(host.ran.load(Ordering::SeqCst), 1);
     Ok(())
 }

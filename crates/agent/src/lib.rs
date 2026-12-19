@@ -29,6 +29,7 @@ pub mod taint;
 #[cfg(test)]
 mod test_support;
 mod tool_args;
+pub mod tools;
 pub mod vault;
 pub mod verifier;
 pub mod workbench_settings;

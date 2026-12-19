@@ -14,6 +14,7 @@ pub mod mcp_http;
 pub mod mobile_wizard;
 pub mod registry;
 pub mod runner;
+pub mod toolreg;
 
 pub use conformance::{
     CollectionConformanceReport, ConformanceIssue, ConformanceSeverity, MAX_BUNDLE_DEPTH,
@@ -76,6 +77,12 @@ pub use runner::{
     quote_command, read_output_file, remove_leftover_containers, render_action_argv,
     render_and_gate_action_args, resolve_plugin_env, run_host_plan, run_tier0_http_probe,
     run_tier2_job, sandbox_read_rules, workspace_readable,
+};
+pub use toolreg::{
+    CompositeHost, JobEgress, JobRoute, MAX_TOOL_NAME_LEN, TargetKind, TargetParam, ToolCx,
+    ToolDescriptor, ToolEffect, ToolError, ToolFuture, ToolHost, ToolOrigin, ToolOutput,
+    ToolRegError, action_effect_class, action_schema, argument_lines, plugin_tool_descriptors,
+    preflight, tool_name,
 };
 
 #[cfg(test)]

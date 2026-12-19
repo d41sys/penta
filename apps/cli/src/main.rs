@@ -592,6 +592,11 @@ enum McpCommands {
         /// Source folder served by `source_list`, `source_read` and `source_grep`.
         #[arg(long)]
         source: Option<PathBuf>,
+        /// Also offer the tools that send traffic to a target or write to the workspace (active
+        /// scan, Intruder, race, desync, TLS grade, OAST, browser check, plugin actions). Each
+        /// call still needs an engagement in force and obeys the scope and approval rules.
+        #[arg(long)]
+        allow_active: bool,
     },
 }
 
@@ -3021,7 +3026,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 workspace,
                 proxy_url,
                 source,
-            } => serve_mcp_stdio(&workspace, proxy_url, source.as_deref()).await,
+                allow_active,
+            } => serve_mcp_stdio(&workspace, proxy_url, source.as_deref(), allow_active).await,
         },
         Commands::Export {
             workspace,
@@ -3256,10 +3262,14 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     vault_broker: None,
                     proxy_url: None,
                 };
+                let tools =
+                    workflow::tools::workspace_tools(&layout.root).map_err(|e| e.to_string())?;
                 let mut options = AutonomousRunOptions {
                     engagement: manifest.engagement.clone().map(std::sync::Arc::new),
+                    workspace_dir: Some(layout.root.clone()),
                     ..AutonomousRunOptions::default()
-                };
+                }
+                .with_tools(std::sync::Arc::new(tools));
                 if !offline_intel {
                     options = options
                         .with_intel(std::sync::Arc::new(intel_client(intel_proxy.as_deref())?));
@@ -4047,6 +4057,7 @@ async fn serve_mcp_stdio(
     workspace: &Path,
     proxy_url: Option<String>,
     source: Option<&Path>,
+    allow_active: bool,
 ) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
@@ -4074,6 +4085,7 @@ async fn serve_mcp_stdio(
         .transpose()
         .map_err(|e| format!("cannot open source folder: {e}"))?;
     let verifier = proof_verifier::ProofGateVerifier;
+    let tools = workflow::tools::workspace_tools(&layout.root).map_err(|e| e.to_string())?;
     // The scope is read again on every call, so a change made in the desktop app applies at once.
     let scope_layout = layout.clone();
     let engagement_layout = layout.clone();
@@ -4095,6 +4107,8 @@ async fn serve_mcp_stdio(
                 .map_err(|e| e.to_string())
         }),
         docker: None,
+        tools: Some(&tools),
+        allow_active,
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -4502,6 +4516,8 @@ mod tests {
             verifier: None,
             engagement: Box::new(|| Ok(None)),
             docker: None,
+            tools: None,
+            allow_active: false,
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)
             .await

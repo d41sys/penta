@@ -1,0 +1,652 @@
+//! Typed tool descriptors shared by the built-in agent and `penta mcp serve`.
+//!
+//! A [`ToolDescriptor`] names a tool, gives its JSON Schema, and declares its effect: the risk
+//! tier, the effect class the engagement rules judge, and whether it reaches a target or writes
+//! the workspace. Two sources fill a registry. Each action of an installed plugin becomes one
+//! tool through [`plugin_tool_descriptors`], so the schema, the effect and the name all come
+//! from the manifest. The native engines (scanner, Intruder, OAST catcher, ...) describe
+//! themselves in the `agent` crate, which holds their handles.
+//!
+//! Every call passes [`preflight`] first: the risk tier against the scope policy (the
+//! passive-only lock, approval for an intrusive tier), then every target-typed argument against
+//! the scope. The registries and the two front ends (agent loop and MCP server) share this one
+//! gate, so the same call gets the same decision on both.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use domain::{BlobStore, EventBus, FindingRecord, WorkspaceStore};
+use policy::{
+    ActionRisk, EffectClass, EffectRules, EgressConfinement, EgressPacer, PolicyDecision,
+    ScopePolicy,
+};
+use serde_json::{Map, Value, json};
+use thiserror::Error;
+
+use crate::manifest::{ParamKind, PluginAction, PluginManifest};
+
+/// Longest tool name an LLM provider accepts.
+pub const MAX_TOOL_NAME_LEN: usize = 64;
+
+/// What a tool does, as far as the gate is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolEffect {
+    /// Judged by the scope policy: the passive-only lock refuses anything above `Passive`,
+    /// `Intrusive` needs approval.
+    pub risk: ActionRisk,
+    /// Judged by the engagement's effect rules.
+    pub class: EffectClass,
+    /// Sends traffic to a target.
+    pub reaches_target: bool,
+    /// Changes the workspace (findings, assets, run folders).
+    pub writes_workspace: bool,
+}
+
+impl ToolEffect {
+    /// The tool neither reaches a target nor changes the workspace, so a mode that only reads
+    /// the workspace (`Ask`, `Plan`) may offer it.
+    #[must_use]
+    pub const fn reads_only(&self) -> bool {
+        !self.reaches_target && !self.writes_workspace
+    }
+}
+
+/// What kind of target a parameter names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Url,
+    Host,
+}
+
+/// An argument that names a target, checked against the scope before the tool runs. The
+/// argument may be a string or a list of strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetParam {
+    pub name: String,
+    pub kind: TargetKind,
+}
+
+/// Where a tool comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolOrigin {
+    Plugin { plugin: String, action: String },
+    Native,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDescriptor {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub effect: ToolEffect,
+    pub origin: ToolOrigin,
+    pub targets: Vec<TargetParam>,
+}
+
+#[derive(Debug, Error)]
+pub enum ToolRegError {
+    #[error("tools '{first}' and '{second}' both become the tool name '{name}'")]
+    DuplicateName {
+        name: String,
+        first: String,
+        second: String,
+    },
+}
+
+/// A call that did not run, or failed.
+#[derive(Debug, Error)]
+pub enum ToolError {
+    #[error("no tool named '{0}'")]
+    Unknown(String),
+    #[error("invalid arguments: {0}")]
+    InvalidArguments(String),
+    #[error("refused: {0}")]
+    PolicyDenied(String),
+    #[error("needs the operator's approval: {0}")]
+    ApprovalRequired(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// What a finished call hands back. `text` goes to the model (or the MCP client) after the
+/// front end frames it as untrusted. `finding` is a finding the call proved, for the agent's
+/// run summary; findings and assets found along the way are already in the store.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolOutput {
+    pub text: String,
+    pub finding: Option<FindingRecord>,
+    pub is_error: bool,
+}
+
+impl ToolOutput {
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// A route for a sandboxed job to the proxy that tags its traffic with the job. Dropping
+/// `guard` closes the route, so keep it for the life of the job.
+pub struct JobRoute {
+    pub proxy_url: String,
+    pub confinement: Option<EgressConfinement>,
+    pub guard: Box<dyn Send + Sync>,
+}
+
+impl std::fmt::Debug for JobRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobRoute")
+            .field("proxy_url", &self.proxy_url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Opens a per-job route to the running proxy. `None` while no proxy runs.
+pub trait JobEgress: Send + Sync {
+    fn route<'a>(
+        &'a self,
+        job_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<JobRoute>> + Send + 'a>>;
+}
+
+/// Everything one call may use. It mirrors the engines' own attack context and adds the
+/// pieces a plugin run needs.
+pub struct ToolCx<'a> {
+    pub policy: &'a ScopePolicy,
+    pub store: &'a WorkspaceStore,
+    pub blobs: Option<&'a BlobStore>,
+    pub bus: Option<&'a EventBus>,
+    pub pacer: &'a EgressPacer,
+    /// The workspace folder: installed plugins and their run folders live under it.
+    pub workspace: Option<&'a Path>,
+    /// The workspace's source folder, for the tools that read code.
+    pub repo_root: Option<&'a Path>,
+    pub proxy_url: Option<&'a str>,
+    /// What the engagement says about each effect class (plugin runs are planned under it).
+    pub effects: &'a EffectRules,
+    /// The operator (or a stored approval rule) approved this call.
+    pub approved: bool,
+    pub cancel: Option<&'a AtomicBool>,
+    /// Routes a sandboxed plugin job through the proxy with its own tag; without it the job
+    /// uses `proxy_url` untagged.
+    pub job_egress: Option<Arc<dyn JobEgress>>,
+}
+
+impl std::fmt::Debug for ToolCx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolCx")
+            .field("approved", &self.approved)
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ToolCx<'_> {
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + 'a>>;
+
+/// A set of tools a front end can list and call.
+pub trait ToolHost: Send + Sync {
+    /// Every tool, sorted by name.
+    fn descriptors(&self) -> Vec<ToolDescriptor>;
+
+    /// Run `name` with `args`. The host runs [`preflight`] before the tool starts.
+    fn call<'a>(&'a self, name: &'a str, args: &'a Value, cx: &'a ToolCx<'a>) -> ToolFuture<'a>;
+}
+
+/// Several hosts presented as one; a name is served by the first host that lists it.
+pub struct CompositeHost {
+    hosts: Vec<Box<dyn ToolHost>>,
+}
+
+impl std::fmt::Debug for CompositeHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompositeHost")
+            .field("hosts", &self.hosts.len())
+            .finish()
+    }
+}
+
+impl CompositeHost {
+    #[must_use]
+    pub fn new(hosts: Vec<Box<dyn ToolHost>>) -> Self {
+        Self { hosts }
+    }
+}
+
+impl ToolHost for CompositeHost {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let mut seen = BTreeSet::new();
+        let mut all: Vec<ToolDescriptor> = self
+            .hosts
+            .iter()
+            .flat_map(|h| h.descriptors())
+            .filter(|d| seen.insert(d.name.clone()))
+            .collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all
+    }
+
+    fn call<'a>(&'a self, name: &'a str, args: &'a Value, cx: &'a ToolCx<'a>) -> ToolFuture<'a> {
+        Box::pin(async move {
+            for host in &self.hosts {
+                if host.descriptors().iter().any(|d| d.name == name) {
+                    return host.call(name, args, cx).await;
+                }
+            }
+            Err(ToolError::Unknown(name.to_string()))
+        })
+    }
+}
+
+/// The schema type of a manifest parameter.
+fn param_schema(kind: ParamKind, values: &[String], description: Option<&str>) -> Value {
+    let mut schema = match kind {
+        ParamKind::Integer => json!({ "type": "integer" }),
+        ParamKind::Bool => json!({ "type": "boolean" }),
+        ParamKind::Enum => json!({ "type": "string", "enum": values }),
+        ParamKind::List => json!({ "type": "array", "items": { "type": "string" } }),
+        ParamKind::Url => json!({ "type": "string", "format": "uri" }),
+        ParamKind::Host | ParamKind::Path | ParamKind::String => json!({ "type": "string" }),
+    };
+    if let (Some(text), Some(map)) = (description, schema.as_object_mut()) {
+        map.insert("description".to_string(), Value::String(text.to_string()));
+    }
+    schema
+}
+
+/// The input schema of a plugin action, from its declared parameters. Properties come in the
+/// manifest's (sorted) order, so two builds give the same schema.
+#[must_use]
+pub fn action_schema(action: &PluginAction) -> Value {
+    let mut properties = Map::new();
+    let mut required = Vec::new();
+    for (name, param) in &action.params {
+        let mut schema = param_schema(param.kind(), &param.values, param.description.as_deref());
+        if param.scope_checked
+            && let Some(map) = schema.as_object_mut()
+        {
+            map.insert("x-penta-scope-checked".to_string(), Value::Bool(true));
+        }
+        properties.insert(name.clone(), schema);
+        if param.required {
+            required.push(Value::String(name.clone()));
+        }
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+/// A tool name a provider accepts: letters, digits, `_` and `-`, at most
+/// [`MAX_TOOL_NAME_LEN`] long. A longer name keeps its start and ends in a short hash of the
+/// whole name, so two long names do not collapse into one.
+#[must_use]
+pub fn tool_name(plugin: &str, action: &str) -> String {
+    let clean: String = format!("{plugin}__{action}")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.len() <= MAX_TOOL_NAME_LEN {
+        return clean;
+    }
+    let digest = blake3::hash(clean.as_bytes()).to_hex();
+    format!("{}_{}", &clean[..MAX_TOOL_NAME_LEN - 9], &digest[..8])
+}
+
+/// The effect class an action declares: its own `effect`, else `read` for a passive action
+/// and `mutate` for any other.
+#[must_use]
+pub fn action_effect_class(action: &PluginAction) -> EffectClass {
+    action.effect.unwrap_or(match action.risk {
+        ActionRisk::Passive => EffectClass::Read,
+        ActionRisk::Active | ActionRisk::Intrusive => EffectClass::Mutate,
+    })
+}
+
+const fn risk_label(risk: ActionRisk) -> &'static str {
+    match risk {
+        ActionRisk::Passive => "passive",
+        ActionRisk::Active => "active",
+        ActionRisk::Intrusive => "intrusive",
+    }
+}
+
+fn plugin_descriptor(manifest: &PluginManifest, action: &PluginAction) -> ToolDescriptor {
+    let risk = action.risk.max(manifest.risk);
+    let targets: Vec<TargetParam> = action
+        .params
+        .iter()
+        .filter_map(|(name, param)| {
+            match param.kind() {
+                ParamKind::Url => Some(TargetKind::Url),
+                ParamKind::Host => Some(TargetKind::Host),
+                _ if param.scope_checked => Some(TargetKind::Host),
+                _ => None,
+            }
+            .map(|kind| TargetParam {
+                name: name.clone(),
+                kind,
+            })
+        })
+        .collect();
+    let effect = ToolEffect {
+        risk,
+        class: action_effect_class(action),
+        reaches_target: risk >= ActionRisk::Active || !targets.is_empty(),
+        // A plugin that starts a process or container leaves a run folder in the workspace.
+        writes_workspace: !action.outputs.is_empty()
+            || action.output.is_some()
+            || manifest.runtime.tier != 0,
+    };
+    ToolDescriptor {
+        name: tool_name(&manifest.id, &action.name),
+        description: format!(
+            "[tier {} | {}] {} - {}",
+            manifest.runtime.tier,
+            risk_label(risk),
+            manifest.name,
+            action.description
+        ),
+        input_schema: action_schema(action),
+        effect,
+        origin: ToolOrigin::Plugin {
+            plugin: manifest.id.clone(),
+            action: action.name.clone(),
+        },
+        targets,
+    }
+}
+
+/// One tool per action of every manifest, sorted by name. Two actions that end in the same
+/// tool name are an error: the registry would answer one of them with the other's tool.
+pub fn plugin_tool_descriptors(
+    manifests: &[PluginManifest],
+) -> Result<Vec<ToolDescriptor>, ToolRegError> {
+    let mut out: Vec<ToolDescriptor> = Vec::new();
+    for manifest in manifests {
+        for action in &manifest.actions {
+            let descriptor = plugin_descriptor(manifest, action);
+            if let Some(earlier) = out.iter().find(|d| d.name == descriptor.name) {
+                return Err(ToolRegError::DuplicateName {
+                    name: descriptor.name,
+                    first: describe(&earlier.origin),
+                    second: format!("{}::{}", manifest.id, action.name),
+                });
+            }
+            out.push(descriptor);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+fn describe(origin: &ToolOrigin) -> String {
+    match origin {
+        ToolOrigin::Plugin { plugin, action } => format!("{plugin}::{action}"),
+        ToolOrigin::Native => "native tool".to_string(),
+    }
+}
+
+/// The target values an argument holds: one string or a list of strings.
+fn target_values<'v>(args: &'v Value, name: &str) -> Result<Vec<&'v str>, ToolError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(vec![s.as_str()]),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|i| {
+                i.as_str().ok_or_else(|| {
+                    ToolError::InvalidArguments(format!("'{name}' must hold only text"))
+                })
+            })
+            .collect(),
+        Some(_) => Err(ToolError::InvalidArguments(format!(
+            "'{name}' must be text or a list of text"
+        ))),
+    }
+}
+
+/// Decide a call before it starts: the risk tier against the scope policy, then each target
+/// argument against the scope. A refusal names the reason. `approved` lets a call that only
+/// needs approval (an intrusive tier, a target that asks) through; it never relaxes a denial.
+pub fn preflight(
+    descriptor: &ToolDescriptor,
+    args: &Value,
+    policy: &ScopePolicy,
+    approved: bool,
+) -> Result<(), ToolError> {
+    if !args.is_object() {
+        return Err(ToolError::InvalidArguments(
+            "arguments must be an object".to_string(),
+        ));
+    }
+    let settle = |decision: PolicyDecision| match decision {
+        PolicyDecision::Allow => Ok(()),
+        PolicyDecision::Deny { reason } => Err(ToolError::PolicyDenied(reason)),
+        PolicyDecision::RequireApproval { .. } if approved => Ok(()),
+        PolicyDecision::RequireApproval { reason } => Err(ToolError::ApprovalRequired(reason)),
+    };
+    let risk = descriptor.effect.risk;
+    settle(policy.evaluate_action_risk(risk, &descriptor.name))?;
+    for target in &descriptor.targets {
+        for value in target_values(args, &target.name)? {
+            settle(match target.kind {
+                TargetKind::Url => policy.evaluate_url(value, risk),
+                TargetKind::Host => policy.evaluate_host(value, risk),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// The lines an operator is shown for a call: each argument, text cut short. Secrets are not
+/// part of a tool's arguments (credentials go through the vault), but a long value is cut.
+#[must_use]
+pub fn argument_lines(args: &Value) -> Vec<String> {
+    const MAX_VALUE_CHARS: usize = 300;
+    let Some(map) = args.as_object() else {
+        return Vec::new();
+    };
+    map.iter()
+        .map(|(key, value)| {
+            let text = match value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let shown: String = text.chars().take(MAX_VALUE_CHARS).collect();
+            let cut = if text.chars().count() > MAX_VALUE_CHARS {
+                "..."
+            } else {
+                ""
+            };
+            format!("{key}: {shown}{cut}")
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn manifest(yaml: &str) -> PluginManifest {
+        serde_yaml_ng::from_str(yaml).expect("manifest parses")
+    }
+
+    const SAMPLE: &str = r"
+apiVersion: penta/v1
+id: sample
+name: Sample
+version: 1.0.0
+summary: s
+license: MIT
+risk: active
+runtime:
+  tier: 1
+guide: GUIDE.md
+actions:
+  - name: scan
+    description: Scan a target.
+    risk: active
+    params:
+      target:
+        type: url
+        required: true
+        scope_checked: true
+      depth:
+        type: integer
+      mode:
+        type: enum
+        values: [fast, deep]
+      verbose:
+        type: bool
+        flag: -v
+      ports:
+        type: list
+      out:
+        type: path
+      note:
+        type: string
+        description: free text
+";
+
+    #[test]
+    fn every_param_kind_has_its_schema() {
+        let m = manifest(SAMPLE);
+        let schema = action_schema(&m.actions[0]);
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "depth": { "type": "integer" },
+                    "mode": { "type": "string", "enum": ["fast", "deep"] },
+                    "note": { "type": "string", "description": "free text" },
+                    "out": { "type": "string" },
+                    "ports": { "type": "array", "items": { "type": "string" } },
+                    "target": {
+                        "type": "string",
+                        "format": "uri",
+                        "x-penta-scope-checked": true
+                    },
+                    "verbose": { "type": "boolean" },
+                },
+                "required": ["target"],
+                "additionalProperties": false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_plugin_action_becomes_one_tool_with_its_effect() {
+        let m = manifest(SAMPLE);
+        let tools = plugin_tool_descriptors(&[m]).unwrap();
+        assert_eq!(tools.len(), 1);
+        let t = &tools[0];
+        assert_eq!(t.name, "sample__scan");
+        assert!(t.description.starts_with("[tier 1 | active]"));
+        assert_eq!(t.effect.risk, ActionRisk::Active);
+        assert_eq!(t.effect.class, EffectClass::Mutate);
+        assert!(t.effect.reaches_target);
+        assert!(!t.effect.reads_only());
+        assert_eq!(
+            t.targets,
+            vec![TargetParam {
+                name: "target".into(),
+                kind: TargetKind::Url
+            }]
+        );
+    }
+
+    #[test]
+    fn names_are_clean_bounded_and_distinct() {
+        assert_eq!(tool_name("a.b", "c d"), "a_b__c_d");
+        let long_a = tool_name(&"p".repeat(40), &format!("{}a", "x".repeat(40)));
+        let long_b = tool_name(&"p".repeat(40), &format!("{}b", "x".repeat(40)));
+        assert!(long_a.len() <= MAX_TOOL_NAME_LEN);
+        assert_ne!(long_a, long_b);
+    }
+
+    #[test]
+    fn a_name_clash_is_refused() {
+        let mut dotted = manifest(SAMPLE);
+        dotted.id = "a.b".into();
+        let mut underscored = dotted.clone();
+        underscored.id = "a_b".into();
+        let mut dashed = dotted.clone();
+        dashed.id = "a-b".into();
+        // `a.b__scan` is sanitised to `a_b__scan`, the name of the second.
+        assert!(plugin_tool_descriptors(&[dotted, underscored.clone()]).is_err());
+        assert!(plugin_tool_descriptors(&[dashed, underscored]).is_ok());
+    }
+
+    #[test]
+    fn preflight_checks_risk_and_every_target() {
+        let m = manifest(SAMPLE);
+        let tool = plugin_tool_descriptors(&[m]).unwrap().remove(0);
+        let scope = ScopePolicy::new(vec!["app.example".into()], vec![], false);
+        let ok = json!({ "target": "https://app.example/x" });
+        assert!(preflight(&tool, &ok, &scope, false).is_ok());
+        let out = json!({ "target": "https://other.example/x" });
+        assert!(matches!(
+            preflight(&tool, &out, &scope, true),
+            Err(ToolError::PolicyDenied(_))
+        ));
+        let locked = scope.clone().with_passive_only_lock(true);
+        assert!(matches!(
+            preflight(&tool, &ok, &locked, true),
+            Err(ToolError::PolicyDenied(_))
+        ));
+        assert!(matches!(
+            preflight(&tool, &json!([]), &scope, false),
+            Err(ToolError::InvalidArguments(_))
+        ));
+    }
+
+    #[test]
+    fn an_intrusive_tool_needs_approval() {
+        let mut m = manifest(SAMPLE);
+        m.actions[0].risk = ActionRisk::Intrusive;
+        let tool = plugin_tool_descriptors(&[m]).unwrap().remove(0);
+        assert_eq!(tool.effect.risk, ActionRisk::Intrusive);
+        let scope = ScopePolicy::new(vec!["app.example".into()], vec![], false);
+        let args = json!({ "target": "https://app.example/x" });
+        assert!(matches!(
+            preflight(&tool, &args, &scope, false),
+            Err(ToolError::ApprovalRequired(_))
+        ));
+        assert!(preflight(&tool, &args, &scope, true).is_ok());
+    }
+}

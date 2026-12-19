@@ -20,6 +20,7 @@ use domain::{
     HypothesisRecord, LlmTurnRecord, WorkspaceStore,
 };
 use plugins::mcp_http::RemoteMcpServerConfig;
+use plugins::{JobEgress, ToolCx, ToolDescriptor, ToolError, ToolHost, preflight};
 use policy::{
     ActionRisk, ApprovalRuleAction, EffectAction, EffectClass, EffectVerdict, EgressPacer,
     Engagement, EngagementError, InjectionHit, NoiseProfile, PinnedResolver, PolicyDecision,
@@ -595,6 +596,11 @@ pub struct AutonomousRunOptions {
     /// The operator's saved approval rules, looked up per call. A rule can relax a call that
     /// would ask; it never relaxes one the engagement refuses.
     pub approval_rule: Option<ApprovalRuleLookup>,
+    /// The native engines and installed plugin actions offered as tools next to the built-in
+    /// ones. Each call goes through the same engagement gate as a built-in tool.
+    pub tools: Option<Arc<dyn ToolHost>>,
+    /// Routes a sandboxed plugin job through the running proxy with its own tag.
+    pub job_egress: Option<Arc<dyn JobEgress>>,
 }
 
 /// Looks up the saved approval rule that matches a tool call.
@@ -758,12 +764,33 @@ enum GateAction {
         /// `Read` for a tool its server pin marks read-only; `None` otherwise.
         declared: Option<EffectClass>,
     },
+    /// A native engine or a plugin action: its descriptor's class, the arguments shown to
+    /// the operator, and what the scope policy said about its risk tier and targets.
+    Registry {
+        tool: String,
+        class: EffectClass,
+        lines: Vec<String>,
+        scope: Option<ToolError>,
+    },
 }
 
 impl GateAction {
     /// The requests a call sends. `verify_poc` sends its attack and its control (and replays the
     /// attack); every other target-reaching call sends one.
-    fn all(call: &ToolCall, remote_mcp: Option<&RemoteMcpRegistry>) -> Vec<Self> {
+    fn all(
+        call: &ToolCall,
+        remote_mcp: Option<&RemoteMcpRegistry>,
+        registry: &[ToolDescriptor],
+        scope: &ScopePolicy,
+    ) -> Vec<Self> {
+        if let Some(descriptor) = registry.iter().find(|d| d.name == call.name) {
+            return vec![Self::Registry {
+                tool: descriptor.name.clone(),
+                class: descriptor.effect.class,
+                lines: plugins::argument_lines(&call.arguments),
+                scope: preflight(descriptor, &call.arguments, scope, false).err(),
+            }];
+        }
         if call.name == "verify_poc" {
             return ["attack", "control"]
                 .into_iter()
@@ -804,6 +831,7 @@ impl GateAction {
     }
 
     fn evaluate(&self, engagement: &Engagement, scope: &ScopePolicy) -> EffectVerdict {
+        let rules = &engagement.rules.effects;
         let action = match self {
             Self::Http {
                 method,
@@ -820,8 +848,39 @@ impl GateAction {
                 tool,
                 declared: *declared,
             },
+            Self::Registry {
+                tool,
+                class,
+                lines,
+                scope: refusal,
+            } => {
+                let mut verdict = evaluate_effect(
+                    &ToolAction::Native {
+                        tool,
+                        class: *class,
+                        lines,
+                    },
+                    rules,
+                    scope,
+                );
+                match refusal {
+                    Some(ToolError::PolicyDenied(reason)) => {
+                        verdict.action = EffectAction::Block;
+                        verdict.reason = format!("{}: {reason}", class.as_str());
+                        verdict.preview = None;
+                    }
+                    Some(ToolError::ApprovalRequired(reason))
+                        if verdict.action == EffectAction::Allow =>
+                    {
+                        verdict.action = EffectAction::Ask;
+                        verdict.reason = format!("{}; {reason}", verdict.reason);
+                    }
+                    _ => {}
+                }
+                return verdict;
+            }
         };
-        evaluate_effect(&action, &engagement.rules.effects, scope)
+        evaluate_effect(&action, rules, scope)
     }
 }
 
@@ -850,6 +909,8 @@ impl fmt::Debug for AutonomousRunOptions {
                 "approval_rule",
                 &self.approval_rule.as_ref().map(|_| "<lookup>"),
             )
+            .field("tools", &self.tools.is_some())
+            .field("job_egress", &self.job_egress.is_some())
             .finish()
     }
 }
@@ -900,6 +961,50 @@ impl AutonomousRunOptions {
     pub fn with_intel(mut self, client: Arc<IntelClient>) -> Self {
         self.intel = Some(client);
         self
+    }
+
+    #[must_use]
+    pub fn with_tools(mut self, tools: Arc<dyn ToolHost>) -> Self {
+        self.tools = Some(tools);
+        self
+    }
+}
+
+/// Most registry tools one run offers; providers cap the tools of a request. Native tools come
+/// first, then plugin actions by name.
+const MAX_REGISTRY_TOOLS: usize = 100;
+
+/// The registry tools of a run, minus any whose name a built-in or pinned remote tool owns.
+fn registry_descriptors(options: &AutonomousRunOptions) -> Vec<ToolDescriptor> {
+    let Some(host) = options.tools.as_deref() else {
+        return Vec::new();
+    };
+    let taken: HashSet<String> = agent_tool_schemas()
+        .into_iter()
+        .map(|t| t.name)
+        .chain([FINISH_GOAL_TOOL.to_string(), "exploit_search".to_string()])
+        .collect();
+    let mut tools: Vec<ToolDescriptor> = host
+        .descriptors()
+        .into_iter()
+        .filter(|d| !taken.contains(&d.name))
+        .filter(|d| {
+            !options
+                .remote_mcp
+                .as_deref()
+                .is_some_and(|r| r.contains_tool(&d.name))
+        })
+        .collect();
+    tools.sort_by_key(|d| (d.origin != plugins::ToolOrigin::Native, d.name.clone()));
+    tools.truncate(MAX_REGISTRY_TOOLS);
+    tools
+}
+
+fn descriptor_schema(descriptor: &ToolDescriptor) -> ToolSchema {
+    ToolSchema {
+        name: descriptor.name.clone(),
+        description: descriptor.description.clone(),
+        parameters: descriptor.input_schema.clone(),
     }
 }
 
@@ -1305,6 +1410,17 @@ fn prepare_request(
             .collect(),
         RunMode::Mentor => Vec::new(),
     };
+    // `Ask` and `Plan` keep the registry tools that neither reach a target nor write.
+    tools.extend(
+        registry_descriptors(options)
+            .iter()
+            .filter(|d| match options.mode {
+                RunMode::Act => true,
+                RunMode::Ask | RunMode::Plan => d.effect.reads_only(),
+                RunMode::Mentor => false,
+            })
+            .map(descriptor_schema),
+    );
     if options.mode == RunMode::Act
         && let Some(remote_mcp) = options.remote_mcp.as_deref()
     {
@@ -1698,6 +1814,7 @@ pub async fn run_autonomous_loop_with_options(
 
         let mut finished_goal = None;
         let reply_cut_off = response.finish == FinishReason::Length;
+        let registry = registry_descriptors(options);
         for call in &response.tool_calls {
             let skip = |messages: &mut Vec<AgentMessage>, result: String| {
                 emit(AgentRunEvent::ToolResult {
@@ -1720,7 +1837,7 @@ pub async fn run_autonomous_loop_with_options(
             }
             // The strictest verdict of the requests the call sends decides.
             let verdict = engagement.and_then(|engagement| {
-                GateAction::all(call, options.remote_mcp.as_deref())
+                GateAction::all(call, options.remote_mcp.as_deref(), &registry, ctx.policy)
                     .iter()
                     .map(|action| action.evaluate(engagement, ctx.policy))
                     .max_by_key(|v| v.action)
@@ -1854,6 +1971,15 @@ pub async fn run_autonomous_loop_with_options(
                     continue;
                 }
             }
+            // A call the operator was asked about, and let through, may take the actions the
+            // rules would otherwise hold for approval.
+            let approved = verdict.as_ref().is_some_and(|v| {
+                let rule = options
+                    .approval_rule
+                    .as_ref()
+                    .and_then(|lookup| lookup(call));
+                v.with_approval_rule(rule) == EffectAction::Ask
+            });
             tool_calls_executed += 1;
             ctx.bus.publish_with_payload(
                 Actor::Agent,
@@ -1871,6 +1997,7 @@ pub async fn run_autonomous_loop_with_options(
                     pacer.as_ref(),
                     ctx,
                     options,
+                    approved,
                     &mut store_fault,
                     &mut scanned,
                 ) => Some(outcome),
@@ -1977,6 +2104,7 @@ async fn execute_agent_tool(
     pacer: &EgressPacer,
     ctx: &AutonomousContext<'_>,
     options: &AutonomousRunOptions,
+    approved: bool,
     store_fault: &mut Option<String>,
     scanned: &mut Option<Vec<InjectionHit>>,
 ) -> (String, Option<FindingRecord>) {
@@ -2353,6 +2481,41 @@ async fn execute_agent_tool(
             }
         }
         other => {
+            if let Some(host) = options.tools.as_deref()
+                && host.descriptors().iter().any(|d| d.name == other)
+            {
+                let effects = options
+                    .engagement
+                    .as_ref()
+                    .map(|e| e.rules.effects.clone())
+                    .unwrap_or_default();
+                let tool_cx = ToolCx {
+                    policy,
+                    store,
+                    blobs,
+                    bus: Some(bus),
+                    pacer,
+                    workspace: options.workspace_dir.as_deref(),
+                    repo_root,
+                    proxy_url,
+                    effects: &effects,
+                    approved,
+                    cancel: options.cancel.as_deref(),
+                    job_egress: options.job_egress.clone(),
+                };
+                return match host.call(other, &call.arguments, &tool_cx).await {
+                    Ok(output) => {
+                        let framed = frame_untrusted_output(run_nonce, other, &output.text);
+                        let text = if output.is_error {
+                            format!("{other} reported a failure:\n{framed}")
+                        } else {
+                            framed
+                        };
+                        (text, output.finding)
+                    }
+                    Err(e) => (format!("{other} did not run: {e}"), None),
+                };
+            }
             if let Some(registry) = remote_mcp
                 && registry.contains_tool(other)
             {
@@ -3793,6 +3956,11 @@ impl AutonomousAgent {
     #[must_use]
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
         let mut schemas = agent_tool_schemas();
+        schemas.extend(
+            registry_descriptors(&self.options)
+                .iter()
+                .map(descriptor_schema),
+        );
         schemas.extend(self.remote_mcp.tool_schemas());
         schemas
     }
@@ -4351,6 +4519,7 @@ mod tests {
             &pacer,
             &ctx,
             &AutonomousRunOptions::default(),
+            false,
             &mut None,
             &mut None,
         )
@@ -4369,6 +4538,7 @@ mod tests {
             &pacer,
             &ctx,
             &AutonomousRunOptions::default(),
+            false,
             &mut None,
             &mut None,
         )
@@ -4392,6 +4562,7 @@ mod tests {
                 &pacer,
                 &ctx,
                 &AutonomousRunOptions::default(),
+                false,
                 &mut None,
                 &mut None,
             )
@@ -4414,6 +4585,7 @@ mod tests {
             &pacer,
             &ctx,
             &AutonomousRunOptions::default(),
+            false,
             &mut None,
             &mut None,
         )
