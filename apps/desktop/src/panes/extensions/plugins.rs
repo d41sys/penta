@@ -100,7 +100,7 @@ impl std::fmt::Debug for Secrets {
 /// How an approved action starts.
 enum Start {
     Host {
-        plan: HostPlan,
+        plan: Box<HostPlan>,
         proxy: Option<String>,
     },
     Container {
@@ -1233,7 +1233,14 @@ async fn plan_in(
                 let proxy = (plan.network == "proxy_required")
                     .then(|| proxy.clone())
                     .flatten();
-                Ok((Start::Host { plan, proxy }, command, sandbox))
+                Ok((
+                    Start::Host {
+                        plan: Box::new(plan),
+                        proxy,
+                    },
+                    command,
+                    sandbox,
+                ))
             }
             2 => {
                 let params = text_values(values);
