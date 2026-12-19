@@ -17,7 +17,7 @@ use domain::{
 };
 use host::jobs::{BackendFactory, JobManager, ManagerConfig, StreamItem, now_ms};
 use host::runtime::WorkspaceRuntime;
-use policy::{Authorizer, Engagement, Target};
+use policy::{Authorizer, EffectAction, EffectClass, Engagement, Target};
 use protocol::{
     BaselineWire, DecisionWire, JobInfo, JobSpecWire, LimitsWire, PriceWire, ScheduleWire,
     WatchSpecWire,
@@ -794,5 +794,73 @@ async fn a_watch_whose_last_run_is_still_going_skips_the_tick() -> TestResult {
     assert_eq!(mgr.list_jobs(None, &[], 50)?.len(), 1);
     hold.notify_one();
     wait_for(&mgr, &job, "done", |j| j.state == "done").await?;
+    Ok(())
+}
+
+fn active_scan(addr: SocketAddr, id: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: "active_scan".into(),
+        arguments: json!({ "urls": [format!("http://{addr}/probe?q=1")], "max_requests": 3 }),
+    }
+}
+
+#[tokio::test]
+async fn a_job_offers_the_native_tools_and_the_engagement_decides_whether_one_asks() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let dir = workspace(tmp.path())?;
+    let (addr, seen) = target().await?;
+    let factory = Arc::new(Scripted::default());
+    factory.push(Script::new(vec![
+        reply("scanning", vec![active_scan(addr, "s1")], 10),
+        reply("waiting", vec![], 10),
+        reply("done", vec![], 10),
+    ]));
+    let mgr = manager(tmp.path(), &factory);
+    let job = mgr.submit(spec(&dir, "scan the shop"))?;
+
+    // A noisy tool asks under the default engagement rules, whatever the job's approval mode.
+    wait_for(&mgr, &job.id, "waiting_approval", |j| {
+        j.state == "waiting_approval"
+    })
+    .await?;
+    let pending = mgr.list_approvals(None, Some("pending"), None)?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].tool, "active_scan");
+    assert!(pending[0].reason.contains("noisy"), "{}", pending[0].reason);
+    assert!(
+        seen.lock().map(|h| h.is_empty()).unwrap_or(false),
+        "it waits"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_runs_a_native_tool_the_engagement_allows() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let dir = workspace(tmp.path())?;
+    let layout = WorkspaceLayout::from_root(&dir);
+    let mut manifest = load_manifest(&layout)?;
+    if let Some(e) = manifest.engagement.as_mut() {
+        e.rules.effects = e
+            .rules
+            .effects
+            .clone()
+            .with(EffectClass::Noisy, EffectAction::Allow);
+    }
+    save_manifest(&layout, &manifest)?;
+    let (addr, seen) = target().await?;
+    let factory = Arc::new(Scripted::default());
+    factory.push(Script::new(vec![
+        reply("scanning", vec![active_scan(addr, "s1")], 10),
+        reply("done", vec![], 10),
+    ]));
+    let mgr = manager(tmp.path(), &factory);
+    let job = mgr.submit(spec(&dir, "scan the shop"))?;
+    wait_for(&mgr, &job.id, "done", |j| j.state == "done").await?;
+    assert!(
+        seen.lock().map(|h| !h.is_empty()).unwrap_or(false),
+        "the native engine sent its probes"
+    );
     Ok(())
 }

@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 pub use domain::CallEffect as Effect;
 
 use crate::autonomous::{AgentLoopError, AgentMessage, ToolCall, now_ms};
+use crate::taint::TaintHit;
 
 /// The conversation at a point of the run.
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +40,9 @@ pub enum CallOutcome<'a> {
 pub trait CallLedger: Send + Sync {
     /// Save the conversation at a turn boundary, with no call (a run that pauses).
     fn checkpoint(&self, snapshot: &Snapshot<'_>) -> Result<(), AgentLoopError>;
+
+    /// The run's taint changed; the next snapshot saves it, so a resumed run stays tainted.
+    fn set_taint(&self, _hits: &[TaintHit]) {}
 
     /// How the call stands in the durable record, `None` when it has no row. Read right before
     /// a parked call runs, so a call that already ran is not run twice.
@@ -77,6 +81,8 @@ pub struct ResumeState {
     pub settled: BTreeSet<String>,
     /// Calls that started and have no result, with their effect.
     pub interrupted: BTreeMap<String, Effect>,
+    /// The hits that tainted the run when it was last saved.
+    pub taint: Vec<TaintHit>,
 }
 
 /// Hash of a call's arguments, for the ledger and for spotting a repeated request.
@@ -91,6 +97,8 @@ pub struct StoreLedger {
     store: WorkspaceStore,
     job_id: String,
     spend: Option<SpendReader>,
+    /// The run's taint as last reported, saved with every snapshot.
+    taint: std::sync::Mutex<String>,
 }
 
 /// Reads what the job has spent so far.
@@ -111,6 +119,7 @@ impl StoreLedger {
             store,
             job_id: job_id.into(),
             spend: None,
+            taint: std::sync::Mutex::new("[]".to_string()),
         }
     }
 
@@ -131,6 +140,12 @@ impl StoreLedger {
             nonce: snapshot.nonce.to_string(),
             objective_idx: i64::try_from(snapshot.objective_idx).unwrap_or(i64::MAX),
             written_ms: now_ms(),
+            taint_json: Some(
+                self.taint
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            ),
             spent: self.spend.as_ref().map(|read| {
                 let spent = read();
                 (
@@ -203,11 +218,27 @@ impl StoreLedger {
             objective_idx: usize::try_from(cp.objective_idx).unwrap_or(0),
             settled,
             interrupted,
+            taint: cp
+                .taint_json
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| fail("taint", &e))?
+                .unwrap_or_default(),
         }))
     }
 }
 
 impl CallLedger for StoreLedger {
+    fn set_taint(&self, hits: &[TaintHit]) {
+        if let Ok(json) = serde_json::to_string(hits) {
+            *self
+                .taint
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = json;
+        }
+    }
+
     fn status(&self, call_id: &str) -> Result<Option<CallStatus>, AgentLoopError> {
         let rows = self
             .store

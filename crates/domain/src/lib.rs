@@ -334,6 +334,7 @@ mod tests {
                 "0031_agent_jobs",
                 "0032_agent_approvals",
                 "0033_finding_review_and_agent_tree",
+                "0034_job_taint",
             ]
         );
 

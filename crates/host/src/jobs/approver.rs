@@ -30,6 +30,8 @@ pub(crate) struct JobApprover {
     pub ttl: Option<Duration>,
     pub engagement: Option<Arc<Engagement>>,
     pub scope: ScopePolicy,
+    /// The registry tools the job offers; the effect gate classes them by their descriptors.
+    pub tools: Option<Arc<dyn plugins::ToolHost>>,
 }
 
 impl JobApprover {
@@ -80,11 +82,16 @@ impl JobApprover {
                 None => self.park(call, self.mode.hint(), "mode"),
             },
             // Even a run that asks for nothing asks when the engagement says to.
-            ToolGateOutcome::Allow => match self
-                .engagement
-                .as_deref()
-                .and_then(|e| effect_ask_reason(call, e, &self.scope, rule_action))
-            {
+            ToolGateOutcome::Allow => match self.engagement.as_deref().and_then(|e| {
+                let registry = self.tools.as_deref().map(|t| t.descriptors());
+                effect_ask_reason(
+                    call,
+                    e,
+                    &self.scope,
+                    registry.as_deref().unwrap_or_default(),
+                    rule_action,
+                )
+            }) {
                 Some(reason) => self.park(call, &reason, "effect"),
                 None => ToolDecision::Allow,
             },
@@ -177,6 +184,7 @@ mod tests {
             ttl: None,
             engagement: Some(Arc::new(engagement)),
             scope,
+            tools: None,
         };
         (root, approver)
     }

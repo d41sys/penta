@@ -245,6 +245,11 @@ impl JobManager {
                 }
             })
         };
+        // The same native engines and plugin actions a CLI agent run offers.
+        let tools: Arc<dyn plugins::ToolHost> = Arc::new(
+            workflow::tools::workspace_tools(&rt.dir)
+                .unwrap_or_else(|_| workflow::tools::native_tools()),
+        );
         let stream_tx = tx.clone();
         let rules_store = rt.store.clone();
         let options = AutonomousRunOptions {
@@ -267,9 +272,11 @@ impl JobManager {
                     },
                     engagement: engagement.clone(),
                     scope: scope.clone(),
+                    tools: Some(Arc::clone(&tools)),
                 }
                 .into_approver(),
             ),
+            tools: Some(tools),
             cancel: Some(Arc::clone(&run.cancel)),
             goal: spec.goal.clone(),
             on_event: Some(on_event),

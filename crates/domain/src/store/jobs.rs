@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{StoreError, WorkspaceStore};
 
+pub(super) const MIGRATION_0034_NAME: &str = "0034_job_taint";
+pub(super) const MIGRATION_0034_SQL: &str =
+    "ALTER TABLE agent_job_checkpoints ADD COLUMN taint_json TEXT;";
+
 pub(super) const MIGRATION_0031_NAME: &str = "0031_agent_jobs";
 pub(super) const MIGRATION_0031_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS agent_jobs (
@@ -230,6 +234,8 @@ pub struct JobCheckpoint {
     /// What the job has spent as of this snapshot, stored with it in the same transaction so a
     /// kill cannot lose spend the conversation already contains. `None` leaves it as it was.
     pub spent: Option<(String, i64)>,
+    /// The hits that tainted the run, as JSON; `None` for a checkpoint from before they were saved.
+    pub taint_json: Option<String>,
 }
 
 /// What a tool call can do to the world, which decides whether a restart may run it again.
@@ -707,7 +713,7 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn
             .query_row(
-                "SELECT job_id, turn, messages_json, nonce, objective_idx, written_ms
+                "SELECT job_id, turn, messages_json, nonce, objective_idx, written_ms, taint_json
                  FROM agent_job_checkpoints WHERE job_id = ?1",
                 params![job_id],
                 |r| {
@@ -718,6 +724,7 @@ impl WorkspaceStore {
                         nonce: r.get(3)?,
                         objective_idx: r.get(4)?,
                         written_ms: r.get(5)?,
+                        taint_json: r.get(6)?,
                         spent: None,
                     })
                 },
@@ -928,18 +935,20 @@ fn write_checkpoint(
 ) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO agent_job_checkpoints
-            (job_id, turn, messages_json, nonce, objective_idx, written_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            (job_id, turn, messages_json, nonce, objective_idx, written_ms, taint_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(job_id) DO UPDATE SET turn = excluded.turn,
             messages_json = excluded.messages_json, nonce = excluded.nonce,
-            objective_idx = excluded.objective_idx, written_ms = excluded.written_ms",
+            objective_idx = excluded.objective_idx, written_ms = excluded.written_ms,
+            taint_json = excluded.taint_json",
         params![
             checkpoint.job_id,
             checkpoint.turn,
             checkpoint.messages_json,
             checkpoint.nonce,
             checkpoint.objective_idx,
-            checkpoint.written_ms
+            checkpoint.written_ms,
+            checkpoint.taint_json
         ],
     )?;
     if let Some((spent_json, active_ms)) = &checkpoint.spent {
@@ -1067,6 +1076,7 @@ mod tests {
             nonce: "n".into(),
             objective_idx: 1,
             written_ms: 7,
+            taint_json: None,
             spent: None,
         };
         store.begin_job_call(&call, &cp("[1]")).unwrap();
