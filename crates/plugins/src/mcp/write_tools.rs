@@ -1036,13 +1036,21 @@ async fn run_plugin_action(
         3 => {
             let run_name = format!("mcp-{}", now_ms());
             let dirs = RunDirs::prepare(&ctx.workspace, &manifest, &run_name).map_err(refuse)?;
-            let plan = plan_host_action(&manifest, action, &values, &dirs, policy, false)
-                .map_err(refuse)?;
+            let plan = plan_host_action(
+                &manifest,
+                action,
+                &values,
+                &dirs,
+                policy,
+                &policy::EffectRules::default(),
+                false,
+            )
+            .map_err(refuse)?;
             let env = resolve_plugin_env(&manifest, &BTreeMap::new()).map_err(refuse)?;
             let proxy = (plan.network == "proxy_required")
                 .then(|| ctx.proxy_url.clone())
                 .flatten();
-            let outcome = run_host_plan(&plan, env, proxy.as_deref(), limits, noop, cancel)
+            let outcome = run_host_plan(&plan, env, proxy.as_deref(), None, limits, noop, cancel)
                 .await
                 .map_err(refuse)?;
             outcome_json(&plan.command_line(), outcome)

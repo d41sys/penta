@@ -33,9 +33,9 @@ use domain::{
     AssetGraph, BlobStore, ConfinedRepo, EventBus, ExportRedactionGate, ExportRedactor,
     FindingRecord, FindingRetestInput, HeaderList, WorkspaceLayout, WorkspaceManifest,
     WorkspaceStore, embed_engagement_csv, embed_engagement_html, embed_engagement_json,
-    embed_engagement_sarif, engagement_markdown_section,
-    enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_sarif, export_traffic_har,
+    embed_engagement_sarif, engagement_markdown_section, enrich_findings_with_retests,
+    export_executive_report_html, export_findings_csv, export_findings_json,
+    export_findings_markdown, export_findings_sarif, export_traffic_har,
     export_traffic_har_redacted, export_workspace_archive, import_traffic_har, load_manifest,
     redact_enriched_findings, restore_workspace_archive, save_manifest, sha256_hex,
 };
@@ -3256,8 +3256,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     vault_broker: None,
                     proxy_url: None,
                 };
-                let mut options = AutonomousRunOptions::default();
-                options.engagement = manifest.engagement.clone().map(std::sync::Arc::new);
+                let mut options = AutonomousRunOptions {
+                    engagement: manifest.engagement.clone().map(std::sync::Arc::new),
+                    ..AutonomousRunOptions::default()
+                };
                 if !offline_intel {
                     options = options
                         .with_intel(std::sync::Arc::new(intel_client(intel_proxy.as_deref())?));

@@ -742,29 +742,20 @@ enum GateAction {
 }
 
 impl GateAction {
-    fn of(call: &ToolCall, remote_mcp: Option<&RemoteMcpRegistry>) -> Option<Self> {
-        if !tool_reaches_target(&call.name) {
-            return None;
+    /// The requests a call sends. `verify_poc` sends its attack and its control (and replays the
+    /// attack); every other target-reaching call sends one.
+    fn all(call: &ToolCall, remote_mcp: Option<&RemoteMcpRegistry>) -> Vec<Self> {
+        if call.name == "verify_poc" {
+            return ["attack", "control"]
+                .into_iter()
+                .map(|key| Self::http(&call.arguments[key]))
+                .collect();
         }
-        Some(match call.name.as_str() {
-            "http_request" | "diff_auth_roles" | "verify_poc" => {
-                let args = &call.arguments;
-                let headers = args
-                    .get("headers")
-                    .and_then(|h| serde_json::from_value::<HeaderList>(h.clone()).ok())
-                    .map(|h| {
-                        h.iter()
-                            .map(|(n, v)| (n.to_string(), v.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Self::Http {
-                    method: args["method"].as_str().unwrap_or("GET").to_string(),
-                    url: args["url"].as_str().unwrap_or_default().to_string(),
-                    headers,
-                    body: args["body"].as_str().map(|b| b.as_bytes().to_vec()),
-                }
-            }
+        if !tool_reaches_target(&call.name) {
+            return Vec::new();
+        }
+        vec![match call.name.as_str() {
+            "http_request" | "diff_auth_roles" => Self::http(&call.arguments),
             tool => Self::Mcp {
                 tool: tool.to_string(),
                 declared: remote_mcp
@@ -772,7 +763,25 @@ impl GateAction {
                     .filter(|pin| pin.read_only)
                     .map(|_| EffectClass::Read),
             },
-        })
+        }]
+    }
+
+    fn http(args: &Value) -> Self {
+        let headers = args
+            .get("headers")
+            .and_then(|h| serde_json::from_value::<HeaderList>(h.clone()).ok())
+            .map(|h| {
+                h.iter()
+                    .map(|(n, v)| (n.to_string(), v.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self::Http {
+            method: args["method"].as_str().unwrap_or("GET").to_string(),
+            url: args["url"].as_str().unwrap_or_default().to_string(),
+            headers,
+            body: args["body"].as_str().map(|b| b.as_bytes().to_vec()),
+        }
     }
 
     fn evaluate(&self, engagement: &Engagement, scope: &ScopePolicy) -> EffectVerdict {
@@ -1689,9 +1698,13 @@ pub async fn run_autonomous_loop_with_options(
             if let Some(engagement) = engagement {
                 engagement.check_active(now_ms())?;
             }
-            let verdict = engagement
-                .zip(GateAction::of(call, options.remote_mcp.as_deref()))
-                .map(|(engagement, action)| action.evaluate(engagement, ctx.policy));
+            // The strictest verdict of the requests the call sends decides.
+            let verdict = engagement.and_then(|engagement| {
+                GateAction::all(call, options.remote_mcp.as_deref())
+                    .iter()
+                    .map(|action| action.evaluate(engagement, ctx.policy))
+                    .max_by_key(|v| v.action)
+            });
             emit(AgentRunEvent::ToolCall {
                 call: call.clone(),
                 effect: verdict.clone(),

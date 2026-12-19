@@ -493,7 +493,7 @@ impl RunPlan {
             goal: self.goal.clone().filter(|_| self.setup.mode.acts()),
             context_documents: docs,
             mode: self.setup.mode.run_mode(),
-            engagement: crate::host::workspace_engagement(workspace_dir),
+            engagement: crate::host::workspace_engagement(&host.workspace_dir),
             ..AutonomousRunOptions::default()
         }
     }

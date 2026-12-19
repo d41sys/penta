@@ -346,7 +346,7 @@ fn the_agent_is_scored_per_case_and_nothing_leaves_the_case_scope() {
     assert!(
         looping.attempts[0]
             .transcript
-            .contains("outside this case's scope")
+            .contains("is outside workspace scope")
     );
 
     // The first request of every case holds no expected outcome.

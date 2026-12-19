@@ -37,17 +37,17 @@ pub use organizer::{
     OrganizerItem, OrganizerStatus,
 };
 mod code_review;
-mod finding_priority;
 mod egress;
+mod finding_priority;
 mod issues;
 mod review;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
 };
+pub use egress::EgressLogRow;
 pub use finding_priority::{
     CatalogStatus, EPSS_CATALOG, FindingCvss4Record, KEV_CATALOG, ProvenFinding,
 };
-pub use egress::EgressLogRow;
 pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
     finding_is_open, finding_is_resolved,

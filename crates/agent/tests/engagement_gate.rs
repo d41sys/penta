@@ -76,6 +76,7 @@ fn turn(calls: Vec<ToolCall>) -> LlmTurnResponse {
         content: String::new(),
         tool_calls: calls,
         usage: TokenUsage::default(),
+        finish: Default::default(),
     }
 }
 

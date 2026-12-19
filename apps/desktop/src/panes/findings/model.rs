@@ -16,12 +16,11 @@ use agent::{
 use domain::{
     AttestationInput, CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane,
     FindingRecord, FindingRetestRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord,
-    SlaPolicy, WorkspaceStore, embed_engagement_csv, embed_engagement_html,
-    embed_engagement_json, embed_engagement_sarif, engagement_markdown_section, enrich_findings,
-    enrich_findings_with_retests,
-    export_attestation_markdown, export_executive_report_html, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_pdf, export_findings_sarif,
-    finding_is_open, redact_enriched_findings,
+    SlaPolicy, WorkspaceStore, embed_engagement_csv, embed_engagement_html, embed_engagement_json,
+    embed_engagement_sarif, engagement_markdown_section, enrich_findings,
+    enrich_findings_with_retests, export_attestation_markdown, export_executive_report_html,
+    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_pdf,
+    export_findings_sarif, finding_is_open, redact_enriched_findings,
 };
 use protect::SecretScanner;
 use proxy::ReplayResponse;
