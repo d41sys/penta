@@ -172,6 +172,28 @@ impl PolicyComposeRunner {
     }
 }
 
+impl PolicyComposeRunner {
+    /// A runner that passes on the variables the container CLI needs to find its daemon and its
+    /// `compose` plugin (`PATH`, `HOME`, `DOCKER_HOST`, `DOCKER_CONFIG`, `DOCKER_CONTEXT`),
+    /// plus `extra` names, from this process's environment.
+    #[must_use]
+    pub fn from_environment(extra: &[String]) -> Self {
+        let env = [
+            "PATH",
+            "HOME",
+            "DOCKER_HOST",
+            "DOCKER_CONFIG",
+            "DOCKER_CONTEXT",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .chain(extra.iter().cloned())
+        .filter_map(|k| std::env::var(&k).ok().map(|v| (k, v)))
+        .collect();
+        Self::new(env)
+    }
+}
+
 impl ComposeRunner for PolicyComposeRunner {
     fn run<'a>(
         &'a self,

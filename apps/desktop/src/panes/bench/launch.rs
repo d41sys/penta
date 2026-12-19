@@ -233,6 +233,7 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
         }
         return;
     }
+    let start_targets = app.bench.dialog.as_ref().is_some_and(|d| d.start_targets);
     let total = ids.len() * limits.repetitions;
     let stop = Arc::new(AtomicBool::new(false));
     let started = now_ms();
@@ -312,7 +313,12 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
             config: config.clone(),
             scope,
             noise,
-            lifecycle: None,
+            lifecycle: start_targets.then(|| workflow::TargetLifecycle {
+                runner: Arc::new(workflow::PolicyComposeRunner::from_environment(&[])),
+                probe: Arc::new(workflow::LoopbackProbe),
+                options: workflow::UpOptions::default(),
+                run_tag: format!("{started:x}"),
+            }),
         };
         let outcome = run_job(job, Arc::new(backend), stop, on_attempt).await;
         Ok::<_, String>((manifest, config, outcome))

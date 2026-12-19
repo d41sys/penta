@@ -29,6 +29,12 @@ pub use bench::{
     evaluate_preregistered_verdict, grade_sample_attempt, run_regression_benchmark,
     run_regression_checks, summarize_sample_outcome, try_compute_pass_at_k,
 };
+pub use bench_manifest::TargetLifecycle;
+pub use bench_manifest::lifecycle::{LoopbackProbe, UpOptions};
+pub use bench_manifest::whitebox::{
+    AcpWhiteboxAgent, AgentRun, Leaderboard, WhiteboxAgent, WhiteboxApp, WhiteboxOptions,
+    WhiteboxRun, parse_leaderboard, penta_mcp_server, render_table, run_whitebox, score_saved,
+};
 pub use bench_manifest::{
     Attempt, AttemptStop, BenchCase, BenchManifest, BenchRun, CaseDelta, CaseLimits, CaseResult,
     CaseScorer, CaseSide, CaseTarget, ComposeRef, ComposeRunner, EnvKind, EnvVar, ImportFormat,
