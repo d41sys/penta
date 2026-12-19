@@ -3,6 +3,7 @@
 pub mod bench_cmd;
 pub mod describe_cmd;
 pub mod doctor;
+pub mod jobs_cmd;
 pub mod openapi_cmd;
 pub mod proof_verifier;
 pub mod review_cmd;
@@ -489,6 +490,21 @@ enum Commands {
     Ctl {
         #[command(subcommand)]
         action: CtlCommands,
+    },
+    /// Agent jobs that run in the daemon: queue them, follow them, resume them.
+    Jobs {
+        #[command(subcommand)]
+        action: jobs_cmd::JobsCommands,
+    },
+    /// Jobs on a schedule that report what changed since the last run.
+    Watch {
+        #[command(subcommand)]
+        action: jobs_cmd::WatchCommands,
+    },
+    /// Tool calls a background job is waiting to be allowed to make.
+    Approvals {
+        #[command(subcommand)]
+        action: jobs_cmd::ApprovalsCommands,
     },
     /// Search Penta's built-in manual and architecture reference.
     Docs {
@@ -3966,6 +3982,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
         },
+        Commands::Jobs { action } => jobs_cmd::jobs(action).await,
+        Commands::Watch { action } => jobs_cmd::watch(action).await,
+        Commands::Approvals { action } => jobs_cmd::approvals(action).await,
         Commands::Docs { query } => {
             let topics: &[(&str, &str)] = &[
                 (
@@ -3991,6 +4010,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 (
                     "daemon",
                     "Run `daemon <workspace>` with `PENTA_DAEMON_TOKEN` to host persistent `host` sessions across window restarts.",
+                ),
+                (
+                    "jobs",
+                    "Run `penta jobs submit --workspace <dir> \"<objective>\" --budget-usd 5` to queue an agent job in the daemon; it keeps running with the desktop closed and pauses at its limits. Follow it with `penta jobs attach <id>`; a call that needs your approval waits in `penta approvals list` while the job goes on.",
                 ),
                 (
                     "search-files",

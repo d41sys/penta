@@ -855,7 +855,7 @@ impl JobManager {
             active_job_id: existing.and_then(|w| w.active_job_id),
         };
         rt.store.upsert_watch(&row)?;
-        Ok(watch_info(&row)?)
+        watch_info(&row)
     }
 
     /// # Errors

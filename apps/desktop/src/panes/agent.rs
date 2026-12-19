@@ -41,6 +41,8 @@ pub struct State {
     /// The linked providers and ACP agents the model picker lists.
     pub(crate) linked: backend::Linked,
     pub autonomous: autonomous::AutonomousState,
+    /// Tool calls the daemon's background jobs wait to be allowed to make.
+    pub inbox: crate::backend::job_inbox::Inbox,
     pub acp: acp::AcpState,
     pub mentor: mentor::MentorState,
     pub side: side::SideState,

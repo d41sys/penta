@@ -230,10 +230,12 @@ fn parking_approver(inbox: &Arc<ApprovalInbox>, job: &str) -> ToolApprover {
     })
 }
 
-fn events_sink() -> (
+type EventSink = (
     Arc<Mutex<Vec<AgentRunEvent>>>,
     Arc<dyn Fn(AgentRunEvent) + Send + Sync>,
-) {
+);
+
+fn events_sink() -> EventSink {
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&events);
     (

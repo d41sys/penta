@@ -21,7 +21,7 @@ use domain::{
     WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
 };
 use lab::RunningLab;
-use policy::{EgressPacer, ScopePolicy, ScopeRule};
+use policy::{EgressPacer, ScopePolicy};
 use proxy::oast_dns::RunningDnsCatcher;
 use proxy::oast_smtp::RunningSmtpCatcher;
 use proxy::replay::{
@@ -38,9 +38,7 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
-const DESKTOP_SCOPE_KV: &str = "desktop_scope";
 const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
-const LISTENER_KV: &str = "proxy_listener_json";
 const INTERCEPT_RULES_FILE: &str = "intercept-rules.json";
 const CA_NAME: &str = "penta-desktop";
 const MAX_REDIRECT_HOPS: usize = 10;
@@ -164,7 +162,7 @@ impl Host {
             .thread_name("penta-weft")
             .build()
             .map_err(|e| format!("Cannot start the async runtime: {e}"))?;
-        let scope = load_desktop_scope(&data_dir, &store);
+        let scope = load_workspace_scope(&data_dir, &store);
         let session_jar =
             SessionJarStore::with_cookies(store.list_session_cookies().unwrap_or_default());
         if let Ok(listener) = load_listener(&store) {
@@ -656,16 +654,6 @@ fn workspace_name(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn yaml_requests_passive_only_lock(raw_yaml: &str) -> bool {
-    raw_yaml.lines().any(|line| {
-        let no_comment = line.split('#').next().unwrap_or("");
-        let Some((key, val)) = no_comment.split_once(':') else {
-            return false;
-        };
-        key.trim() == "passive_only_lock" && val.trim().eq_ignore_ascii_case("true")
-    })
-}
-
 impl Host {
     /// A loopback port of the running proxy that belongs to one job: what connects through it
     /// is logged with `job_id`. `None` while the proxy is not running. Keep the socket alive for
@@ -726,70 +714,15 @@ fn job_socket_dir() -> PathBuf {
         .join("run")
 }
 
-/// The engagement record in the workspace's `penta.yaml`, if any. Agent runs need an active one.
-pub(crate) fn workspace_engagement(workspace_dir: &Path) -> Option<Arc<policy::Engagement>> {
-    load_manifest(&WorkspaceLayout::from_root(workspace_dir))
-        .ok()?
-        .engagement
-        .map(Arc::new)
-}
+use host::runtime::{
+    LISTENER_KV, SCOPE_KV, StoredScope, load_workspace_scope, rebuild_scope_preserving_safety,
+};
+pub(crate) use host::runtime::{unapplied_routing, workspace_engagement};
 
-fn load_startup_scope_policy(workspace_dir: &Path) -> ScopePolicy {
-    let layout = WorkspaceLayout::from_root(workspace_dir);
-    if !layout.config_file.is_file() {
-        return ScopePolicy::default();
-    }
-    let Ok(manifest) = load_manifest(&layout) else {
-        return ScopePolicy::default();
-    };
-    if manifest.engagement.is_some() {
-        // The engagement record decides the scope.
-        return manifest.scope_policy();
-    }
-    let passive_lock = std::fs::read_to_string(&layout.config_file)
-        .map(|raw| yaml_requests_passive_only_lock(&raw))
-        .unwrap_or(false);
-    ScopePolicy::new(
-        manifest.scope.allow,
-        manifest.scope.deny,
-        manifest.scope.allow_loopback_lab,
-    )
-    .with_passive_only_lock(passive_lock)
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredScope {
-    allow: Vec<String>,
-    deny: Vec<String>,
-    allow_loopback_lab: bool,
-    #[serde(default)]
-    rules: Vec<ScopeRule>,
-}
-
-/// Scope saved from Settings wins over `penta.yaml`; the yaml's passive-only lock is kept.
-fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePolicy {
-    let base = load_startup_scope_policy(workspace_dir);
-    match store
-        .get_kv(DESKTOP_SCOPE_KV)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<StoredScope>(&raw).ok())
-    {
-        // With an engagement record its targets are the scope; only the saved rules carry over.
-        Some(saved) if workspace_engagement(workspace_dir).is_some() => {
-            base.with_rules(saved.rules)
-        }
-        Some(saved) => rebuild_scope_preserving_safety(
-            &base.with_rules(saved.rules),
-            saved.allow,
-            saved.deny,
-            saved.allow_loopback_lab,
-        ),
-        None => base,
-    }
-}
-
-fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(), String> {
+pub(crate) fn save_desktop_scope(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+) -> Result<(), String> {
     let saved = StoredScope {
         allow: scope.allow_hosts().to_vec(),
         deny: scope.deny_hosts().to_vec(),
@@ -798,31 +731,8 @@ fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(),
     };
     let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
     store
-        .set_kv(DESKTOP_SCOPE_KV, &raw, now_ms())
+        .set_kv(SCOPE_KV, &raw, now_ms())
         .map_err(|e| e.to_string())
-}
-
-/// Replace the host lists; the passive-only lock and rules of `current` are kept.
-fn rebuild_scope_preserving_safety(
-    current: &ScopePolicy,
-    allow: Vec<String>,
-    deny: Vec<String>,
-    allow_loopback_lab: bool,
-) -> ScopePolicy {
-    let clean = |hosts: Vec<String>| -> Vec<String> {
-        hosts
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    };
-    let rebuilt = ScopePolicy::new(clean(allow), clean(deny), allow_loopback_lab)
-        .with_passive_only_lock(current.passive_only_lock())
-        .with_rules(current.rules().to_vec());
-    match current.expires_at_ms() {
-        Some(end) => rebuilt.with_expiry(end),
-        None => rebuilt,
-    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1211,31 +1121,6 @@ pub(crate) fn apply_request_luau_hooks(
         }
     }
     Ok(())
-}
-
-/// Saved upstream routing, which the Tauri host applies to the proxy and to Repeater sends and
-/// this host does not. Going ahead without it would dial the target directly, so a non-empty
-/// answer refuses the proxy start and the send.
-pub(crate) fn unapplied_routing(store: &WorkspaceStore) -> Result<Vec<&'static str>, String> {
-    let mut found = Vec::new();
-    match saved_listener(store)? {
-        Some(saved) => {
-            let enabled =
-                |v: &serde_json::Value| v.get("enabled").and_then(|e| e.as_bool()) == Some(true);
-            let rules = saved.get("upstream_rules").and_then(|v| v.as_array());
-            if rules.is_some_and(|rules| rules.iter().any(enabled)) {
-                found.push("upstream proxy rules");
-            }
-        }
-        // Before the first save the Tauri host routes through the legacy pool's enabled entries.
-        None => {
-            let pool = store.list_proxy_pool().map_err(|e| e.to_string())?;
-            if pool.iter().any(|entry| entry.enabled) {
-                found.push("upstream proxy pool");
-            }
-        }
-    }
-    Ok(found)
 }
 
 /// Everything saved that the Tauri host applies to the proxy and [`Host::start_proxy`] does not

@@ -58,18 +58,24 @@ pub enum ToolGateOutcome {
 /// Saved approval rules can only tighten: `Deny` rejects immediately and `RequireApproval`
 /// always asks. An `Allow` rule does not skip the approval mode because arguments are generated
 /// by the model and may be steered by target responses.
+///
+/// `tainted` is set for a call that can change state in a run where a tool result held
+/// instruction-like content. It asks whatever the approval mode or an earlier "always allow"
+/// says; a saved `Deny` still wins.
 #[must_use]
 pub fn evaluate_tool_gate(
     ruled: Option<PolicyDecision>,
     approval_mode: ApprovalMode,
     always_allowed: &BTreeSet<String>,
     tool_name: &str,
+    tainted: bool,
 ) -> ToolGateOutcome {
     match ruled {
         Some(PolicyDecision::Deny { reason }) => ToolGateOutcome::Deny(format!(
             "Blocked by the operator's approval rules: {reason}"
         )),
         Some(PolicyDecision::RequireApproval { .. }) => ToolGateOutcome::Ask,
+        Some(PolicyDecision::Allow) | None if tainted => ToolGateOutcome::Ask,
         Some(PolicyDecision::Allow) | None => {
             let needs_prompt = match approval_mode {
                 ApprovalMode::Auto => false,
@@ -138,7 +144,7 @@ mod tests {
         always: &BTreeSet<String>,
         tool: &str,
     ) -> ToolGateOutcome {
-        evaluate_tool_gate(ruled, mode, always, tool)
+        evaluate_tool_gate(ruled, mode, always, tool, false)
     }
 
     #[test]

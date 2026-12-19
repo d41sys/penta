@@ -17,49 +17,21 @@ use weft::{Act, Align, Builtin, Cx, El, col, row};
 
 use crate::App;
 use crate::host::Host;
+use crate::host::save_desktop_scope;
 use crate::panes::Pane;
 use crate::panes::filter_form::{Form, check, line};
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space};
 
-const DESKTOP_SCOPE_KV: &str = "desktop_scope";
 const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
 /// The rule panel's width.
 const PANEL_W: f32 = 560.0;
 const PORT_W: f32 = 96.0;
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
 // ---- Stored scope ------------------------------------------------------------------------
-
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredScope {
-    allow: Vec<String>,
-    deny: Vec<String>,
-    allow_loopback_lab: bool,
-    #[serde(default)]
-    rules: Vec<ScopeRule>,
-}
 
 #[derive(Default, Serialize, Deserialize)]
 struct CapturePrefs {
     record_out_of_scope: Option<bool>,
-}
-
-fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(), String> {
-    let saved = StoredScope {
-        allow: scope.allow_hosts().to_vec(),
-        deny: scope.deny_hosts().to_vec(),
-        allow_loopback_lab: scope.allow_loopback_lab(),
-        rules: scope.rules().to_vec(),
-    };
-    let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
-    store
-        .set_kv(DESKTOP_SCOPE_KV, &raw, now_ms())
-        .map_err(|e| e.to_string())
 }
 
 /// Whether the operator chose to record out-of-scope traffic (`desktop_capture`).
@@ -1246,8 +1218,8 @@ mod tests {
         assert!(next.passive_only_lock());
         assert_eq!(next.allow_hosts(), ["new.example"]);
         save_desktop_scope(&store, &next).unwrap();
-        let raw = store.get_kv(DESKTOP_SCOPE_KV).unwrap().unwrap();
-        let restored: StoredScope = serde_json::from_str(&raw).unwrap();
+        let raw = store.get_kv(host::runtime::SCOPE_KV).unwrap().unwrap();
+        let restored: host::runtime::StoredScope = serde_json::from_str(&raw).unwrap();
         assert_eq!(restored.deny, vec!["ads.example"]);
         assert_eq!(restored.rules[0].spec().host, "shop.example");
         // No hosts given: the current ones stay.

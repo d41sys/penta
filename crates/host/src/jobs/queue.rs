@@ -33,16 +33,13 @@ impl JobManager {
                 if total >= self.cfg.max_concurrent || in_workspace >= self.cfg.per_workspace {
                     continue;
                 }
-                match rt
-                    .store
-                    .claim_next_job(now, &self.cfg.owner, now.saturating_add(lease_ms))
+                if let Ok(Some(job)) =
+                    rt.store
+                        .claim_next_job(now, &self.cfg.owner, now.saturating_add(lease_ms))
                 {
-                    Ok(Some(job)) => {
-                        self.start(Arc::clone(&rt), job);
-                        started += 1;
-                        progressed = true;
-                    }
-                    Ok(None) | Err(_) => {}
+                    self.start(Arc::clone(&rt), job);
+                    started += 1;
+                    progressed = true;
                 }
             }
             if !progressed {

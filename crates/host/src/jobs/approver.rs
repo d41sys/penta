@@ -63,14 +63,14 @@ impl JobApprover {
                 t.excerpt
             )
         });
-        let outcome = match (
-            evaluate_tool_gate(ruled, self.mode, &BTreeSet::new(), &call.name),
-            &tainted,
-        ) {
-            (ToolGateOutcome::Allow, Some(_)) => ToolGateOutcome::Ask,
-            (outcome, _) => outcome,
-        };
-        let rule_reason = rule_reason.or(tainted.clone());
+        let rule_reason = rule_reason.or(tainted);
+        let outcome = evaluate_tool_gate(
+            ruled,
+            self.mode,
+            &BTreeSet::new(),
+            &call.name,
+            approval.taint.is_some(),
+        );
         match outcome {
             ToolGateOutcome::Deny(message) => ToolDecision::Reject {
                 message: Some(message),

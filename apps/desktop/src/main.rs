@@ -601,6 +601,7 @@ impl App {
         if let Some(ui) = self.ui.as_ref() {
             start_bus_bridge(&new_host, ui, self.workspace_epoch);
             if !self.inline {
+                backend::job_inbox::watch(&new_host, ui, self.workspace_epoch);
                 shell::footer::watch(&new_host, ui, self.workspace_epoch);
             }
         }
@@ -1087,6 +1088,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     if let Some(host) = rt.state().host.clone() {
         start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
         if !headless {
+            backend::job_inbox::watch(&host, &ui, rt.state().workspace_epoch);
             shell::footer::watch(&host, &ui, rt.state().workspace_epoch);
             let ui_hb = ui.clone();
             let hb_epoch = rt.state().workspace_epoch;

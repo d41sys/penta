@@ -331,6 +331,8 @@ mod tests {
                 "0027_review_findings",
                 "0029_finding_priority",
                 "0030_egress_log",
+                "0031_agent_jobs",
+                "0032_agent_approvals",
                 "0033_finding_review_and_agent_tree",
             ]
         );

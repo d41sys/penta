@@ -150,6 +150,80 @@ fn chat_row(app: &App, cx: &Cx, row_data: &ChatRow, now: i64, compact: bool) -> 
         .child(menu)
 }
 
+/// What a background job waits to be allowed to do: one card per request with its answer buttons.
+fn inbox_cards(app: &App, cx: &Cx) -> Option<El<App>> {
+    let waiting = &app.agent.inbox.pending;
+    if waiting.is_empty() {
+        return None;
+    }
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mut cards = col()
+        .key("agent-inbox")
+        .w_full()
+        .pad_xy(tk.inset, tk.gap)
+        .gap(space::SM)
+        .child(text::caption(
+            t,
+            format!("Waiting for you \u{b7} {}", waiting.len()),
+        ));
+    for request in waiting {
+        let (approve_id, reject_id) = (request.id.clone(), request.id.clone());
+        let can_run = !request.truncated;
+        let id = request.id.clone();
+        cards = cards.child(
+            col()
+                .key(format!("agent-inbox-{id}"))
+                .w_full()
+                .pad(tk.inset)
+                .gap(space::XS)
+                .radius(tk.radius.control)
+                .fill(color::hover(t))
+                .child(text::body_strong(t, request.tool.clone()).max_lines(1))
+                .child(
+                    text::caption(t, request.summary.clone())
+                        .max_lines(3)
+                        .tooltip(request.summary.clone()),
+                )
+                .child(text::caption(t, request.reason.clone()).color(t.colors.warning))
+                .child(
+                    ui::button_row(&format!("agent-inbox-act-{id}"))
+                        .button(
+                            &format!("agent-inbox-no-{id}"),
+                            "Reject",
+                            ui::Kind::Quiet,
+                            move |b| {
+                                b.on_press(move |app: &mut App, _| {
+                                    crate::backend::job_inbox::resolve(
+                                        app,
+                                        reject_id.clone(),
+                                        false,
+                                    );
+                                })
+                            },
+                        )
+                        .button(
+                            &format!("agent-inbox-yes-{id}"),
+                            "Approve",
+                            ui::Kind::Primary,
+                            move |b| {
+                                b.disabled(!can_run).on_press(move |app: &mut App, _| {
+                                    crate::backend::job_inbox::resolve(
+                                        app,
+                                        approve_id.clone(),
+                                        true,
+                                    );
+                                })
+                            },
+                        )
+                        .at_end()
+                        .build(cx),
+                ),
+        );
+    }
+    Some(cards)
+}
+
 /// The list as a part: a search field over the groups.
 pub fn list_part(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
@@ -213,7 +287,11 @@ pub fn list_part(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .on_press(|app: &mut App, _| new_chat(app))
                 .build(cx),
         ])
-        .body([col().w_full().pad_xy(tk.inset, tk.gap).child(search), body])
+        .body(
+            inbox_cards(app, cx)
+                .into_iter()
+                .chain([col().w_full().pad_xy(tk.inset, tk.gap).child(search), body]),
+        )
         .build(t)
 }
 

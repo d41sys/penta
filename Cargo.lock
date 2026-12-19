@@ -1308,6 +1308,7 @@ dependencies = [
  "flate2",
  "host",
  "lab",
+ "os",
  "plugins",
  "policy",
  "protect",
@@ -1653,10 +1654,13 @@ dependencies = [
 name = "daemon"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "domain",
  "host",
  "os",
+ "policy",
  "protocol",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
