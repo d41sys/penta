@@ -39,8 +39,8 @@ use crate::guardrails::{
 };
 use crate::knowledge::search_knowledge;
 use crate::llm::{
-    LlmError, LlmProviderKind, MAX_LLM_JSON_RESPONSE_BYTES, MIN_OUTPUT_TOKENS, ModelLimits,
-    ModelProfile, ReasoningEffort, build_llm_http_client, read_bounded_json_response,
+    LlmError, LlmProviderKind, MAX_LLM_JSON_RESPONSE_BYTES, ModelLimits, ModelProfile,
+    ReasoningEffort, build_llm_http_client, read_bounded_json_response,
 };
 use crate::pool::{AgentStreamChunk, PoolTurnTelemetry, StreamCallback, stream_http_completion};
 use crate::skills::list_playbook_skills;
@@ -243,6 +243,12 @@ pub trait LlmBackend: Send + Sync {
     fn limits(&self) -> ModelLimits {
         ModelLimits::DEFAULT
     }
+
+    /// Whether `complete` may be asked for a compaction summary. A backend that replays
+    /// recorded turns cannot: the extra request would take a recorded turn of the run.
+    fn supports_summary(&self) -> bool {
+        true
+    }
 }
 
 /// Live HTTP LLM backend supporting Anthropic Messages API and OpenAI/Ollama Chat Completions API.
@@ -278,7 +284,7 @@ impl HttpLlmBackend {
         let client =
             build_llm_http_client(std::time::Duration::from_secs(60)).map_err(|e| e.to_string());
         Self {
-            max_tokens: profile.limits().max_output_tokens.max(MIN_OUTPUT_TOKENS),
+            max_tokens: profile.limits().max_output_tokens,
             profile,
             api_key,
             reasoning_effort: None,
@@ -293,7 +299,7 @@ impl HttpLlmBackend {
         client: reqwest::Client,
     ) -> Self {
         Self {
-            max_tokens: profile.limits().max_output_tokens.max(MIN_OUTPUT_TOKENS),
+            max_tokens: profile.limits().max_output_tokens,
             profile,
             api_key,
             reasoning_effort: None,
@@ -407,6 +413,7 @@ pub struct ReplayLlmBackend {
     provider: String,
     model: String,
     turns: Mutex<VecDeque<LlmTurnResponse>>,
+    limits: ModelLimits,
 }
 
 impl ReplayLlmBackend {
@@ -431,7 +438,15 @@ impl ReplayLlmBackend {
             provider,
             model,
             turns: Mutex::new(queue),
+            limits: ModelLimits::DEFAULT,
         })
+    }
+
+    /// The limits of the recorded model, so the replay compacts where the recording did.
+    #[must_use]
+    pub fn with_limits(mut self, limits: ModelLimits) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
@@ -442,6 +457,14 @@ impl LlmBackend for ReplayLlmBackend {
 
     fn model_label(&self) -> String {
         self.model.clone()
+    }
+
+    fn supports_summary(&self) -> bool {
+        false
+    }
+
+    fn limits(&self) -> ModelLimits {
+        self.limits
     }
 
     fn complete<'a>(
@@ -1165,6 +1188,7 @@ pub fn preview_request(
 pub fn request_body(
     provider: LlmProviderKind,
     model: &str,
+    limits: ModelLimits,
     effort: Option<ReasoningEffort>,
     messages: &[AgentMessage],
     tools: &[ToolSchema],
@@ -1172,9 +1196,7 @@ pub fn request_body(
     provider_request_body(
         provider,
         model,
-        ModelLimits::for_model(provider, model)
-            .max_output_tokens
-            .max(MIN_OUTPUT_TOKENS),
+        limits.max_output_tokens,
         effort,
         messages,
         tools,
@@ -1225,8 +1247,9 @@ pub async fn run_autonomous_loop_with_options(
     };
 
     let limits = backend.limits();
-    let keep_tail = (config.max_history_messages / 3).max(6);
+    let keep_tail = (config.max_history_messages / 3).clamp(6, 16);
     let secrets = ctx.vault.secret_values();
+    let mut next_summary_at = 0_usize;
     let mut total_prompt = 0_u64;
     let mut total_completion = 0_u64;
     let mut tool_calls_executed = 0_usize;
@@ -1241,11 +1264,13 @@ pub async fn run_autonomous_loop_with_options(
             &mut objective_idx,
             config.max_history_messages,
         );
-        let used_so_far = total_prompt.saturating_add(total_completion);
-        if compaction::needs_compaction(&messages, &tools, &limits)
-            || messages.len() > config.max_history_messages.max(6)
+        // The model writes a summary only when the request nears the window; the message
+        // count alone drops old turns for free (`compact_history` below). A failed summary is
+        // not retried until the history has grown by a tail's worth.
+        if messages.len() >= next_summary_at
+            && compaction::needs_compaction(&messages, &tools, &limits)
         {
-            let usage = shrink_history(
+            let (usage, summarized) = shrink_history(
                 &CompactionJob {
                     backend,
                     limits,
@@ -1253,13 +1278,18 @@ pub async fn run_autonomous_loop_with_options(
                     objective_idx,
                     keep_tail,
                     secrets: &secrets,
-                    token_room: config.max_total_tokens.saturating_sub(used_so_far),
+                    token_room: config
+                        .max_total_tokens
+                        .saturating_sub(total_prompt.saturating_add(total_completion)),
                 },
                 &mut messages,
                 cancel,
                 &emit,
             )
             .await;
+            if !summarized {
+                next_summary_at = messages.len() + keep_tail;
+            }
             total_prompt = total_prompt.saturating_add(usage.prompt_tokens);
             total_completion = total_completion.saturating_add(usage.completion_tokens);
         }
@@ -1284,7 +1314,7 @@ pub async fn run_autonomous_loop_with_options(
                     if overflow_retries == 1 {
                         compaction::cut_tool_results(&mut messages, compaction::CUT_RESULT_BYTES);
                     } else {
-                        let usage = shrink_history(
+                        let (usage, _) = shrink_history(
                             &CompactionJob {
                                 backend,
                                 limits,
@@ -2110,22 +2140,22 @@ async fn complete_turn(
 }
 
 /// Shrinks the history: a checkpoint written by the model, or, when that fails, dropping the
-/// oldest turns. Reports it to the caller of the run. Returns what the summary call cost.
+/// oldest turns. Reports it to the caller of the run. Returns what the summary call cost and whether the model wrote a checkpoint.
 async fn shrink_history(
     job: &CompactionJob<'_>,
     messages: &mut Vec<AgentMessage>,
     cancel: Option<&AtomicBool>,
     emit: &(dyn Fn(AgentRunEvent) + Sync),
-) -> TokenUsage {
+) -> (TokenUsage, bool) {
     let before = messages.len();
     let tokens_before = compaction::estimate_tokens(messages, job.tools);
     match job.run(messages, cancel).await {
         Ok(report) => {
             let usage = report.usage.clone();
             emit(AgentRunEvent::Compacted(report));
-            usage
+            (usage, true)
         }
-        Err(CompactionError::Cancelled) => TokenUsage::default(),
+        Err(CompactionError::Cancelled) => (TokenUsage::default(), false),
         Err(reason) => {
             compact_history(messages, job.keep_tail);
             emit(AgentRunEvent::Compacted(CompactionReport {
@@ -2136,7 +2166,7 @@ async fn shrink_history(
                 usage: TokenUsage::default(),
                 fallback_reason: Some(reason.describe()),
             }));
-            TokenUsage::default()
+            (TokenUsage::default(), false)
         }
     }
 }

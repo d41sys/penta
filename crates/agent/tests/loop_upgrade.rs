@@ -31,6 +31,7 @@ struct Scripted {
     script: Box<Script>,
     calls: Mutex<usize>,
     requests: Mutex<Vec<(Vec<AgentMessage>, usize)>>,
+    limits: ModelLimits,
 }
 
 impl Scripted {
@@ -41,7 +42,14 @@ impl Scripted {
             script: Box::new(script),
             calls: Mutex::new(0),
             requests: Mutex::new(Vec::new()),
+            limits: ModelLimits::DEFAULT,
         }
+    }
+
+    /// A model with this context window, in tokens.
+    fn with_context(mut self, context_tokens: u64) -> Self {
+        self.limits.context_tokens = context_tokens;
+        self
     }
 
     /// Every request sent, with the number of tools it offered.
@@ -57,6 +65,10 @@ impl LlmBackend for Scripted {
 
     fn model_label(&self) -> String {
         "scripted".into()
+    }
+
+    fn limits(&self) -> ModelLimits {
+        self.limits
     }
 
     fn complete<'a>(
@@ -274,7 +286,8 @@ async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResu
             ),
             _ => reply("done", vec![]),
         }
-    });
+    })
+    .with_context(40_000);
 
     let events: Arc<Mutex<Vec<AgentRunEvent>>> = Arc::default();
     let sink = Arc::clone(&events);
@@ -289,6 +302,7 @@ async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResu
     let mut config = AutonomousConfig::new("long-run");
     config.max_turns = 210;
     config.max_total_tokens = u64::MAX;
+    config.max_history_messages = 100_000;
     let summary =
         run_autonomous_loop_with_options(&backend, &config, "Assess the lab", &env.ctx(), &options)
             .await?;
@@ -670,6 +684,7 @@ fn reply_cap_is_at_least_8192_and_a_profile_can_raise_it() {
     let body = request_body(
         LlmProviderKind::Anthropic,
         "claude-sonnet-4-5",
+        ModelLimits::for_model(LlmProviderKind::Anthropic, "claude-sonnet-4-5"),
         None,
         &[AgentMessage::User {
             content: "hi".into(),
@@ -719,6 +734,7 @@ fn pool_entry(id: &str, addr: SocketAddr, priority: u32) -> LlmPoolEntry {
         api_key: None,
         enabled: true,
         priority,
+        limits_override: None,
     }
 }
 
@@ -782,4 +798,216 @@ async fn a_rate_limit_that_mentions_tokens_is_not_an_overflow() -> TestResult {
         .await;
     assert!(matches!(outcome, Err(LlmError::Http(_))), "{outcome:?}");
     Ok(())
+}
+
+fn summary_requests(backend: &Scripted) -> usize {
+    backend
+        .requests()
+        .iter()
+        .filter(|(_, tools)| *tools == 0)
+        .count()
+}
+
+fn lookup_turns(turns: usize) -> impl Fn(usize, &[AgentMessage], &[ToolSchema]) -> Reply {
+    let main_turns = AtomicUsize::new(0);
+    move |_, _, tools| {
+        if is_summary_request(tools) {
+            return Err(LlmError::InvalidResponse("summary unavailable".into()));
+        }
+        let n = main_turns.fetch_add(1, Ordering::Relaxed);
+        if n < turns {
+            reply(
+                "",
+                vec![call(
+                    &format!("t{n}"),
+                    "knowledge_lookup",
+                    json!({ "query": "injection", "limit": 20 }),
+                )],
+            )
+        } else {
+            reply("done", vec![])
+        }
+    }
+}
+
+#[tokio::test]
+async fn message_count_alone_never_asks_the_model_for_a_summary() -> TestResult {
+    let env = Env::new("127.0.0.1:9")?;
+    let backend = Scripted::new(lookup_turns(30));
+    let mut config = AutonomousConfig::new("count-only");
+    config.max_turns = 40;
+    config.max_history_messages = 8;
+    let summary = run_autonomous_loop_with_options(
+        &backend,
+        &config,
+        "Probe",
+        &env.ctx(),
+        &AutonomousRunOptions::default(),
+    )
+    .await?;
+    assert_eq!(summary.stop_reason, StopReason::Answered);
+    assert_eq!(summary_requests(&backend), 0);
+    assert!(backend.requests().iter().all(|(m, _)| m.len() <= 12));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_summary_is_not_retried_every_turn() -> TestResult {
+    let env = Env::new("127.0.0.1:9")?;
+    // The window is so small that every request is over 80% of it.
+    let backend = Scripted::new(lookup_turns(40)).with_context(4_000);
+    let mut config = AutonomousConfig::new("summary-fails");
+    config.max_turns = 50;
+    config.max_history_messages = 100_000;
+    let summary = run_autonomous_loop_with_options(
+        &backend,
+        &config,
+        "Probe",
+        &env.ctx(),
+        &AutonomousRunOptions::default(),
+    )
+    .await?;
+    assert_eq!(summary.stop_reason, StopReason::Answered);
+    let attempts = summary_requests(&backend);
+    assert!(
+        attempts >= 1,
+        "the first overflow of the threshold must try"
+    );
+    assert!(attempts <= 12, "{attempts} summary requests in 41 turns");
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_of_a_long_session_stays_in_sync_with_the_recording() -> TestResult {
+    let path = temp_db("replay");
+    let store = WorkspaceStore::open(&path)?;
+    let env = Env::with_store("127.0.0.1:9", store)?;
+    let recorder = Scripted::new(|n, _, tools| {
+        if is_summary_request(tools) {
+            return reply("## Targets and scope\nlab", vec![]);
+        }
+        if n < 90 {
+            reply(
+                "",
+                vec![call(
+                    &format!("t{n}"),
+                    "knowledge_lookup",
+                    json!({ "query": "injection", "limit": 20 }),
+                )],
+            )
+        } else {
+            reply("recorded answer", vec![])
+        }
+    })
+    .with_context(12_000);
+    let mut config = AutonomousConfig::new("long-replay");
+    config.max_turns = 100;
+    config.max_history_messages = 100_000;
+    let recorded = run_autonomous_loop_with_options(
+        &recorder,
+        &config,
+        "Probe",
+        &env.ctx(),
+        &AutonomousRunOptions::default(),
+    )
+    .await?;
+    assert_eq!(recorded.final_answer, "recorded answer");
+
+    let replay =
+        agent::ReplayLlmBackend::from_store(&env.store, "long-replay")?.with_limits(ModelLimits {
+            context_tokens: 12_000,
+            max_output_tokens: 8192,
+        });
+    let events: Arc<Mutex<Vec<AgentRunEvent>>> = Arc::default();
+    let sink = Arc::clone(&events);
+    let mut replay_config = config.clone();
+    replay_config.session_id = "long-replay-again".into();
+    let replayed = run_autonomous_loop_with_options(
+        &replay,
+        &replay_config,
+        "Probe",
+        &env.ctx(),
+        &AutonomousRunOptions {
+            on_event: Some(Arc::new(move |e| {
+                if let Ok(mut events) = sink.lock() {
+                    events.push(e);
+                }
+            })),
+            ..AutonomousRunOptions::default()
+        },
+    )
+    .await?;
+    assert_eq!(replayed.final_answer, "recorded answer");
+    assert_eq!(replayed.turns_executed, recorded.turns_executed);
+    assert_eq!(replayed.tool_calls_executed, recorded.tool_calls_executed);
+    let events = events.lock().map_err(|_| "poisoned")?;
+    assert!(
+        events.iter().any(|e| matches!(e, AgentRunEvent::Compacted(r)
+            if !r.summarized && r.fallback_reason.as_deref().is_some_and(|w| w.contains("replays")))),
+        "the replay never compacted, so it proves nothing"
+    );
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn listed_models_carry_their_real_reply_cap() {
+    let cap = |provider, model| ModelLimits::for_model(provider, model).max_output_tokens;
+    assert_eq!(
+        cap(LlmProviderKind::Anthropic, "claude-3-haiku-20240307"),
+        4096
+    );
+    assert_eq!(
+        cap(LlmProviderKind::Anthropic, "claude-3-opus-20240229"),
+        4096
+    );
+    assert_eq!(cap(LlmProviderKind::OpenAiCompatible, "gpt-4-turbo"), 4096);
+    assert_eq!(cap(LlmProviderKind::OpenAiCompatible, "gpt-4"), 4096);
+    assert_eq!(cap(LlmProviderKind::OpenAiCompatible, "unlisted"), 8192);
+}
+
+#[test]
+fn an_override_below_the_default_floor_is_sent_as_given() {
+    let limits = ModelLimits {
+        context_tokens: 8192,
+        max_output_tokens: 2048,
+    };
+    let backend = HttpLlmBackend::new(
+        ModelProfile {
+            id: "p".into(),
+            provider: LlmProviderKind::OpenAiCompatible,
+            base_url: "http://127.0.0.1:1/v1/chat/completions".into(),
+            model: "gpt-4o".into(),
+            limits_override: Some(limits),
+        },
+        None,
+    );
+    assert_eq!(backend.max_tokens, 2048);
+    let body = request_body(
+        LlmProviderKind::OpenAiCompatible,
+        "gpt-4o",
+        limits,
+        None,
+        &[AgentMessage::User {
+            content: "hi".into(),
+        }],
+        &[],
+    );
+    assert_eq!(body["max_tokens"], 2048);
+    let entry = LlmPoolEntry {
+        id: "a".into(),
+        name: "a".into(),
+        provider: LlmProviderKind::OpenAiCompatible,
+        base_url: "http://127.0.0.1:1/v1/chat/completions".into(),
+        model: "gpt-4o".into(),
+        api_key: None,
+        enabled: true,
+        priority: 0,
+        limits_override: Some(limits),
+    };
+    assert_eq!(entry.limits(), limits);
+    assert_eq!(
+        LlmPool::new(vec![entry], BreakerRegistry::new()).limits(),
+        limits
+    );
 }

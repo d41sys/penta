@@ -17,8 +17,8 @@ use crate::autonomous::{
     ToolSchema, parse_provider_response, provider_request_body,
 };
 use crate::llm::{
-    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelLimits, ModelProfile, ReasoningEffort,
-    build_llm_http_client, context_overflow_in,
+    LlmError, LlmProviderKind, ModelLimits, ModelProfile, ReasoningEffort, build_llm_http_client,
+    context_overflow_in,
 };
 
 const COOLDOWN_LADDER_MS: &[i64] = &[60_000, 300_000, 1_800_000];
@@ -68,6 +68,18 @@ pub struct LlmPoolEntry {
     pub enabled: bool,
     #[serde(default)]
     pub priority: u32,
+    /// Replaces the built-in limits of `model`.
+    #[serde(default)]
+    pub limits_override: Option<ModelLimits>,
+}
+
+impl LlmPoolEntry {
+    /// The limits of this entry's model: the override, else the built-in table.
+    #[must_use]
+    pub fn limits(&self) -> ModelLimits {
+        self.limits_override
+            .unwrap_or_else(|| ModelLimits::for_model(self.provider, &self.model))
+    }
 }
 
 impl std::fmt::Debug for LlmPoolEntry {
@@ -81,6 +93,7 @@ impl std::fmt::Debug for LlmPoolEntry {
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("enabled", &self.enabled)
             .field("priority", &self.priority)
+            .field("limits_override", &self.limits_override)
             .finish()
     }
 }
@@ -1112,7 +1125,7 @@ impl LlmPool {
                     provider: entry.provider,
                     base_url: entry.base_url.clone(),
                     model: entry.model.clone(),
-                    limits_override: None,
+                    limits_override: entry.limits_override,
                 },
                 entry.api_key.clone(),
                 client.clone(),
@@ -1224,7 +1237,7 @@ impl LlmPool {
                 provider: entry.provider,
                 base_url: entry.base_url.clone(),
                 model: entry.model.clone(),
-                limits_override: None,
+                limits_override: entry.limits_override,
             };
 
             match stream_http_completion(
@@ -1232,7 +1245,7 @@ impl LlmPool {
                 &profile,
                 &provider_name,
                 entry.api_key.as_deref(),
-                profile.limits().max_output_tokens.max(MIN_OUTPUT_TOKENS),
+                profile.limits().max_output_tokens,
                 self.reasoning_effort,
                 &self.effort_dropped,
                 messages,
@@ -1357,7 +1370,7 @@ impl LlmBackend for LlmPool {
         self.profiles
             .iter()
             .filter(|p| p.enabled)
-            .map(|p| ModelLimits::for_model(p.provider, &p.model))
+            .map(LlmPoolEntry::limits)
             .min_by_key(|l| l.context_tokens)
             .unwrap_or(ModelLimits::DEFAULT)
     }
@@ -1587,6 +1600,7 @@ mod tests {
                     api_key: Some("bad-key".to_string()),
                     enabled: true,
                     priority: 1,
+                    limits_override: None,
                 },
                 LlmPoolEntry {
                     id: "backup".to_string(),
@@ -1597,6 +1611,7 @@ mod tests {
                     api_key: Some("ok-key".to_string()),
                     enabled: true,
                     priority: 2,
+                    limits_override: None,
                 },
             ],
             breakers.clone(),
@@ -1634,6 +1649,7 @@ mod tests {
             api_key: Some("sk-ant-secret-9999".to_string()),
             enabled: true,
             priority: 1,
+            limits_override: None,
         };
         let dbg = format!("{entry:?}");
         assert!(!dbg.contains("sk-ant-secret-9999"));
@@ -1694,6 +1710,7 @@ mod tests {
                     api_key: Some("k1".to_string()),
                     enabled: true,
                     priority: 1,
+                    limits_override: None,
                 },
                 LlmPoolEntry {
                     id: "healthy-backup".to_string(),
@@ -1704,6 +1721,7 @@ mod tests {
                     api_key: Some("k2".to_string()),
                     enabled: true,
                     priority: 2,
+                    limits_override: None,
                 },
             ],
             breakers.clone(),
@@ -1769,6 +1787,7 @@ mod tests {
                 api_key: Some("sk-pool-secret".to_string()),
                 enabled: true,
                 priority: 1,
+                limits_override: None,
             }],
             BreakerRegistry::new(),
         );

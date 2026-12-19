@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use agent::{
     AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
-    CredentialVault, LlmBackend, LlmError, LlmProviderKind, LlmTurnResponse, RunMode, TokenUsage,
-    ToolCall, ToolSchema, estimate_request_tokens, preview_request, request_body,
+    CredentialVault, LlmBackend, LlmError, LlmProviderKind, LlmTurnResponse, ModelLimits, RunMode,
+    TokenUsage, ToolCall, ToolSchema, estimate_request_tokens, preview_request, request_body,
     run_autonomous_loop_with_options,
 };
 use domain::{EventBus, WorkspaceStore};
@@ -172,6 +172,7 @@ async fn the_request_a_run_sends_is_the_one_the_preview_counted() -> TestResult 
         let counted = estimate_request_tokens(&request_body(
             LlmProviderKind::OpenAiCompatible,
             "m",
+            ModelLimits::DEFAULT,
             None,
             &preview.messages,
             &preview.tools,
@@ -183,6 +184,7 @@ async fn the_request_a_run_sends_is_the_one_the_preview_counted() -> TestResult 
         let sent = estimate_request_tokens(&request_body(
             LlmProviderKind::OpenAiCompatible,
             "m",
+            ModelLimits::DEFAULT,
             None,
             &seen[0].0,
             &seen[0].1,

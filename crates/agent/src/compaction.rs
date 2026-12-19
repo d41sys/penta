@@ -61,6 +61,8 @@ pub(crate) enum CompactionError {
     NothingToCompact,
     /// The token budget of the run cannot pay for the summary.
     OutOfBudget,
+    /// The backend replays recorded turns and cannot write a summary.
+    Unsupported,
     Cancelled,
     Llm(LlmError),
 }
@@ -70,6 +72,7 @@ impl CompactionError {
         match self {
             Self::NothingToCompact => "no turn boundary leaves anything to summarize".to_string(),
             Self::OutOfBudget => "the token budget cannot pay for a summary".to_string(),
+            Self::Unsupported => "the backend replays recorded turns".to_string(),
             Self::Cancelled => "cancelled".to_string(),
             Self::Llm(e) => format!("the summary request failed: {e}"),
         }
@@ -264,6 +267,9 @@ impl CompactionJob<'_> {
         messages: &mut Vec<AgentMessage>,
         cancel: Option<&AtomicBool>,
     ) -> Result<CompactionReport, CompactionError> {
+        if !self.backend.supports_summary() {
+            return Err(CompactionError::Unsupported);
+        }
         let split = split_point(messages, self.keep_tail, self.objective_idx)
             .ok_or(CompactionError::NothingToCompact)?;
         let objective_idx = self.objective_idx;

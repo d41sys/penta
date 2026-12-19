@@ -87,7 +87,7 @@ pub(crate) fn classify_http_error(status: reqwest::StatusCode, body: &str) -> Op
     if NOT_OVERFLOW.iter().any(|m| lower.contains(m)) {
         return None;
     }
-    const OVERFLOW: [&str; 10] = [
+    const OVERFLOW: [&str; 9] = [
         "context_length_exceeded",
         "context length",
         "context window",
@@ -97,9 +97,12 @@ pub(crate) fn classify_http_error(status: reqwest::StatusCode, body: &str) -> Op
         "too many tokens",
         "request_too_large",
         "reduce the length of the messages",
-        "exceeds the maximum",
     ];
-    (status.as_u16() == 413 || OVERFLOW.iter().any(|m| lower.contains(m))).then(|| {
+    // "exceeds the maximum" alone also names string- and array-length limits.
+    let overflow = status.as_u16() == 413
+        || OVERFLOW.iter().any(|m| lower.contains(m))
+        || (lower.contains("exceeds the maximum") && lower.contains("token"));
+    overflow.then(|| {
         LlmError::ContextOverflow(format!("HTTP {status}: {}", truncate_preview(body.trim())))
     })
 }
@@ -129,7 +132,8 @@ pub struct ModelLimits {
     pub max_output_tokens: u32,
 }
 
-/// A reply cap below this cuts off long PoCs and reports.
+/// The reply cap of a model that is not in the table: a lower one cuts off long PoCs and
+/// reports.
 pub const MIN_OUTPUT_TOKENS: u32 = 8192;
 
 impl ModelLimits {
@@ -144,9 +148,16 @@ impl ModelLimits {
     #[must_use]
     pub fn for_model(provider: LlmProviderKind, model: &str) -> Self {
         let m = model.to_ascii_lowercase();
+        // Context window and the provider's real output cap. A reply cap above what a model
+        // takes is a hard HTTP 400, so listed models carry their exact cap; only unlisted
+        // models get the `MIN_OUTPUT_TOKENS` default.
         let (context_tokens, max_output_tokens) = if m.contains("claude") {
-            if m.contains("haiku") && (m.contains("3-5") || m.contains("-3-")) {
+            if m.contains("claude-3-5") {
                 (200_000, 8192)
+            } else if m.contains("claude-3-7") {
+                (200_000, 64_000)
+            } else if m.contains("claude-3") {
+                (200_000, 4096)
             } else {
                 (200_000, 16_384)
             }
@@ -156,6 +167,13 @@ impl ModelLimits {
             (400_000, 32_768)
         } else if m.contains("gpt-4o") {
             (128_000, 16_384)
+        } else if m.contains("gpt-4-32k") {
+            (32_768, 4096)
+        } else if m.contains("gpt-4-turbo") || m.contains("gpt-4-1106") || m.contains("gpt-4-0125")
+        {
+            (128_000, 4096)
+        } else if m.starts_with("gpt-4") {
+            (8192, 4096)
         } else if ["o1", "o3", "o4"].iter().any(|p| m.starts_with(p)) {
             (200_000, 32_768)
         } else if m.contains("gemini") {
@@ -167,7 +185,7 @@ impl ModelLimits {
         };
         Self {
             context_tokens,
-            max_output_tokens: max_output_tokens.max(MIN_OUTPUT_TOKENS),
+            max_output_tokens,
         }
     }
 }
@@ -716,5 +734,17 @@ mod tests {
             "expected oversized JSON rejection, got {err:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn only_token_limits_count_as_context_overflow() {
+        let bad = reqwest::StatusCode::BAD_REQUEST;
+        assert!(
+            classify_http_error(bad, "messages exceeds the maximum length of 100 characters")
+                .is_none()
+        );
+        assert!(classify_http_error(bad, "input exceeds the maximum number of tokens").is_some());
+        assert!(classify_http_error(bad, "context_length_exceeded").is_some());
+        assert!(classify_http_error(bad, "Rate limit: too many tokens per min").is_none());
     }
 }

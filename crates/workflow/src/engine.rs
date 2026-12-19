@@ -765,9 +765,7 @@ pub async fn run_workflow_with_hooks(
                     .filter(|f| f.status.eq_ignore_ascii_case("verified"))
                     .count();
                 guard.state.verified_findings_count = verified;
-                Ok(format!(
-                    "PoC oracle confirmed {verified} verified finding(s) in ledger"
-                ))
+                Ok(format!("{verified} verified finding(s) in ledger"))
             }
             WorkflowNodeKind::ExportReport => {
                 let findings = runtime
