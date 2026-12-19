@@ -661,6 +661,58 @@ fn yaml_requests_passive_only_lock(raw_yaml: &str) -> bool {
     })
 }
 
+impl Host {
+    /// A loopback port of the running proxy that belongs to one job: what connects through it
+    /// is logged with `job_id`. `None` while the proxy is not running. Keep the socket alive for
+    /// the life of the job.
+    pub(crate) async fn job_port(&self, job_id: &str) -> Option<proxy::JobSocket> {
+        let guard = self.proxy.lock().await;
+        let running = guard.as_ref()?;
+        running
+            .bind_job_port(
+                policy::EgressTag {
+                    job_id: job_id.to_string(),
+                    tool_call_id: None,
+                },
+                false,
+            )
+            .await
+            .ok()
+    }
+
+    /// The route a sandboxed tool job takes to the proxy: a socket and relay on Linux, a
+    /// loopback port of its own elsewhere. `None` while the proxy is not running or the route
+    /// cannot be made.
+    pub(crate) async fn job_egress(&self, job_id: &str) -> Option<proxy::JobEgress> {
+        let guard = self.proxy.lock().await;
+        let running = guard.as_ref()?;
+        let helper = std::env::current_exe().ok()?;
+        running
+            .confine_job(
+                policy::EgressTag {
+                    job_id: job_id.to_string(),
+                    tool_call_id: None,
+                },
+                false,
+                &job_socket_dir(),
+                &helper,
+            )
+            .await
+            .ok()
+    }
+}
+
+/// Where per-job proxy sockets live: short, owner-only, and away from the workspace so the
+/// path stays under the platform's socket path limit.
+fn job_socket_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".penta")
+        .join("run")
+}
+
 /// The engagement record in the workspace's `penta.yaml`, if any. Agent runs need an active one.
 pub(crate) fn workspace_engagement(workspace_dir: &Path) -> Option<Arc<policy::Engagement>> {
     load_manifest(&WorkspaceLayout::from_root(workspace_dir))
@@ -710,6 +762,10 @@ fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePoli
         .flatten()
         .and_then(|raw| serde_json::from_str::<StoredScope>(&raw).ok())
     {
+        // With an engagement record its targets are the scope; only the saved rules carry over.
+        Some(saved) if workspace_engagement(workspace_dir).is_some() => {
+            base.with_rules(saved.rules)
+        }
         Some(saved) => rebuild_scope_preserving_safety(
             &base.with_rules(saved.rules),
             saved.allow,
@@ -770,7 +826,7 @@ fn records_out_of_scope(store: &WorkspaceStore) -> bool {
 
 /// Scope handed to the proxy: out-of-scope traffic passes through unrecorded, unless the
 /// operator chose to record it, which opens the scope (denylist and passive lock still hold).
-fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
+pub(crate) fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
     if records_out_of_scope(store) {
         ScopePolicy::new(
             Vec::new(),

@@ -181,7 +181,10 @@ impl RunningProxy {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
-        let path = dir.join(format!("job-{}.sock", safe_name(&tag.job_id)));
+        // Short and unique: unix socket paths are limited to about 100 bytes.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("j{}-{n}.sock", std::process::id()));
         if path.exists() {
             std::fs::remove_file(&path)?;
         }
@@ -308,17 +311,4 @@ impl RunningProxy {
             })
         }
     }
-}
-
-fn safe_name(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect()
 }

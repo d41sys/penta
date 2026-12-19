@@ -32,7 +32,8 @@ use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
 use domain::{
     AssetGraph, BlobStore, ConfinedRepo, EventBus, ExportRedactionGate, ExportRedactor,
     FindingRecord, FindingRetestInput, HeaderList, WorkspaceLayout, WorkspaceManifest,
-    WorkspaceStore, embed_engagement_html, embed_engagement_json, engagement_markdown_section,
+    WorkspaceStore, embed_engagement_csv, embed_engagement_html, embed_engagement_json,
+    embed_engagement_sarif, engagement_markdown_section,
     enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
     export_findings_json, export_findings_markdown, export_findings_sarif, export_traffic_har,
     export_traffic_har_redacted, export_workspace_archive, import_traffic_har, load_manifest,
@@ -2818,7 +2819,12 @@ fn render_workspace_export(
                         |e| format!("{}{body}", engagement_markdown_section(e)),
                     )
                 }
-                ExportFormat::Sarif => export_findings_sarif(&items),
+                ExportFormat::Sarif => {
+                    let body = export_findings_sarif(&items);
+                    engagement
+                        .as_ref()
+                        .map_or_else(|| body.clone(), |e| embed_engagement_sarif(&body, e))
+                }
                 ExportFormat::Html => {
                     let coverage = store.list_coverage_entries().map_err(|e| e.to_string())?;
                     let passive = store.list_passive_alerts(1000).map_err(|e| e.to_string())?;
@@ -2834,7 +2840,12 @@ fn render_workspace_export(
                         .as_ref()
                         .map_or_else(|| body.clone(), |e| embed_engagement_json(&body, e))
                 }
-                ExportFormat::Csv => export_findings_csv(&items),
+                ExportFormat::Csv => {
+                    let body = export_findings_csv(&items);
+                    engagement
+                        .as_ref()
+                        .map_or_else(|| body.clone(), |e| embed_engagement_csv(&body, e))
+                }
                 ExportFormat::Har => String::new(),
             };
 

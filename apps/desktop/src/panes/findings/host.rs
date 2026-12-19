@@ -369,10 +369,12 @@ impl Host {
         let store = self.store.clone();
         let workspace_name = self.name.clone();
         let scope = Arc::clone(&self.scope);
+        let engagement =
+            crate::host::workspace_engagement(&self.workspace_dir).map(|e| e.report_summary());
         async move {
             let hosts = scope.lock().await.allow_hosts().to_vec();
             tokio::task::spawn_blocking(move || {
-                render_redacted_export(&store, &workspace_name, &hosts, format)
+                render_redacted_export(&store, &workspace_name, &hosts, engagement.as_ref(), format)
             })
             .await
             .map_err(|e| e.to_string())?

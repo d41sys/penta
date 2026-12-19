@@ -156,6 +156,22 @@ fn workspace(name: &str, settings: AgentSettings) -> PathBuf {
     }
     let dir = folder.join(".penta/workspace");
     let layout = init_workspace(&dir, "lab", &[]).unwrap();
+    // Agent runs need an engagement in force.
+    let mut manifest = domain::load_manifest(&layout).unwrap();
+    let now = crate::host::now_ms();
+    manifest.engagement = Some(policy::Engagement::new(
+        "LIVE",
+        policy::Authorizer {
+            name: "Test operator".to_string(),
+            organization: "local lab".to_string(),
+            contact: String::new(),
+            reference: None,
+        },
+        vec![policy::Target::Host("127.0.0.1".to_string())],
+        now,
+        now + 3_600_000,
+    ));
+    domain::save_manifest(&layout, &manifest).unwrap();
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     save_settings_in(&dir, &store, settings, BTreeMap::new()).unwrap();
     folder

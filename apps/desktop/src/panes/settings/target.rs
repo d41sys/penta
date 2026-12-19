@@ -6,7 +6,7 @@ use weft::kit::Tone;
 use weft::{Act, Align, Cx, El, col, el, icon, row};
 
 use crate::App;
-use crate::panes::{Pane, scope};
+use crate::panes::{Pane, engagement, scope};
 use crate::shell::icons;
 use settings_ui::page::{self, Group, Row};
 use ui::{self, Kind, Size, Tokens, space, text};
@@ -129,16 +129,19 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         scope::RULES_HELP,
         rules_control,
     )];
-    vec![
+    let mut groups = vec![
         Group::new("Hosts", hosts),
         Group::new("Requests", behaviour),
         Group::new("Rules", rules)
             .notes(["Saving here keeps the rules. Edit them in the Scope pane."]),
-    ]
+    ];
+    groups.extend(engagement::groups(app, cx, size));
+    groups
 }
 
 pub(super) fn load(app: &mut App) {
     scope::ensure_loaded(app);
+    engagement::ensure_loaded(app);
 }
 
 pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {

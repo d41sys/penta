@@ -16,7 +16,9 @@ use agent::{
 use domain::{
     AttestationInput, CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane,
     FindingRecord, FindingRetestRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord,
-    SlaPolicy, WorkspaceStore, enrich_findings, enrich_findings_with_retests,
+    SlaPolicy, WorkspaceStore, embed_engagement_csv, embed_engagement_html,
+    embed_engagement_json, embed_engagement_sarif, engagement_markdown_section, enrich_findings,
+    enrich_findings_with_retests,
     export_attestation_markdown, export_executive_report_html, export_findings_csv,
     export_findings_json, export_findings_markdown, export_findings_pdf, export_findings_sarif,
     finding_is_open, redact_enriched_findings,
@@ -1156,6 +1158,7 @@ pub fn render_redacted_export(
     store: &WorkspaceStore,
     workspace_name: &str,
     scope: &[String],
+    engagement: Option<&serde_json::Value>,
     format: ExportFormat,
 ) -> Result<RedactedExport, String> {
     let findings = store.list_findings().map_err(|e| e.to_string())?;
@@ -1175,19 +1178,35 @@ pub fn render_redacted_export(
             let passive = store
                 .list_passive_alerts(500)
                 .map_err(|e| format!("list passive alerts: {e}"))?;
-            export_executive_report_html(workspace_name, &enriched, &coverage, &passive)
+            let html = export_executive_report_html(workspace_name, &enriched, &coverage, &passive);
+            engagement.map_or_else(|| html.clone(), |e| embed_engagement_html(&html, e))
         }
-        ExportFormat::Markdown => export_findings_markdown(&enriched),
-        ExportFormat::Json => export_findings_json(&enriched),
-        ExportFormat::Csv => export_findings_csv(&enriched),
-        ExportFormat::Sarif => export_findings_sarif(&enriched),
+        ExportFormat::Markdown => {
+            let md = export_findings_markdown(&enriched);
+            engagement.map_or_else(
+                || md.clone(),
+                |e| format!("{}{md}", engagement_markdown_section(e)),
+            )
+        }
+        ExportFormat::Json => {
+            let json = export_findings_json(&enriched);
+            engagement.map_or_else(|| json.clone(), |e| embed_engagement_json(&json, e))
+        }
+        ExportFormat::Csv => {
+            let csv = export_findings_csv(&enriched);
+            engagement.map_or_else(|| csv.clone(), |e| embed_engagement_csv(&csv, e))
+        }
+        ExportFormat::Sarif => {
+            let sarif = export_findings_sarif(&enriched);
+            engagement.map_or_else(|| sarif.clone(), |e| embed_engagement_sarif(&sarif, e))
+        }
         ExportFormat::Pdf | ExportFormat::Attestation => {
             let retests = store
                 .list_finding_retests(None)
                 .map_err(|e| e.to_string())?;
             let enriched =
                 enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4);
-            return render_laid_out(store, workspace_name, scope, format, &enriched);
+            return render_laid_out(store, workspace_name, scope, engagement, format, &enriched);
         }
     };
     let (redacted, secrets_redacted) = SecretScanner::new().redact_text_for_export(&rendered);
@@ -1204,6 +1223,7 @@ fn render_laid_out(
     store: &WorkspaceStore,
     workspace_name: &str,
     scope: &[String],
+    engagement: Option<&serde_json::Value>,
     format: ExportFormat,
     enriched: &[domain::EnrichedFinding],
 ) -> Result<RedactedExport, String> {
@@ -1216,7 +1236,7 @@ fn render_laid_out(
     let (redacted, secrets_redacted) =
         redact_enriched_findings(enriched, &ScannerRedactor(SecretScanner::new()));
     let content = if format == ExportFormat::Pdf {
-        export_findings_pdf(workspace_name, &redacted, &lanes, now_ms())
+        export_findings_pdf(workspace_name, &redacted, &lanes, now_ms(), engagement)
     } else {
         let systems = store.tested_systems().map_err(|e| e.to_string())?;
         let coverage = store
@@ -1231,6 +1251,10 @@ fn render_laid_out(
             lanes: &lanes,
             generated_at_ms: now_ms(),
         });
+        let markdown = engagement.map_or_else(
+            || markdown.clone(),
+            |e| format!("{}{markdown}", engagement_markdown_section(e)),
+        );
         // Hosts and coverage notes are not finding fields; the whole text is redacted too.
         SecretScanner::new().redact_text_for_export(&markdown).0
     };

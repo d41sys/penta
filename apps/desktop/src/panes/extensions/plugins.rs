@@ -1463,6 +1463,7 @@ fn start_job(app: &mut App, p: Pending) {
         max_output_bytes: JOB_OUTPUT_CAP,
     };
     let store = host.store.clone();
+    let job_host = Arc::clone(&host);
     let started = std::time::SystemTime::now();
     let Pending {
         manifest,
@@ -1476,11 +1477,19 @@ fn start_job(app: &mut App, p: Pending) {
             let (outcome, search_dir) = match start {
                 Start::Host { plan, proxy } => {
                     let cwd = plan.cwd.clone();
+                    // A tool that must use the proxy gets its own route to it, so what it sends
+                    // is logged with the job (and, on Linux, it has no other way out).
+                    let route = match proxy {
+                        Some(_) => job_host.job_egress(&format!("plugin-job-{id}")).await,
+                        None => None,
+                    };
+                    let proxy = route.as_ref().map(|r| r.proxy_url.clone()).or(proxy);
+                    let confinement = route.as_ref().and_then(|r| r.confinement.clone());
                     let out = run_host_plan(
                         &plan,
                         env,
                         proxy.as_deref(),
-                        None,
+                        confinement,
                         limits,
                         on_output,
                         cancel_rx,
@@ -1525,7 +1534,13 @@ fn start_job(app: &mut App, p: Pending) {
                     (out, dirs.run_dir.clone())
                 }
                 Start::Binary { exe, args, proxy } => {
-                    let profile = tier1_profile(&manifest, &dirs, proxy, env, limits);
+                    let route = match proxy {
+                        Some(_) => job_host.job_egress(&format!("plugin-job-{id}")).await,
+                        None => None,
+                    };
+                    let proxy = route.as_ref().map(|r| r.proxy_url.clone()).or(proxy);
+                    let mut profile = tier1_profile(&manifest, &dirs, proxy, env, limits);
+                    profile.egress = route.as_ref().and_then(|r| r.confinement.clone());
                     let out = run_sandboxed_command_streaming(
                         &exe.display().to_string(),
                         &args,

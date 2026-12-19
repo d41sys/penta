@@ -30,9 +30,10 @@ use crate::backend::workspace_catalog::{WorkspaceCatalog, desktop_config_path};
 use crate::host::Host;
 use crate::panes::{
     Pane, agent, authz, bench, blue_crypto, code_review, collaborator, comparer, dashboard,
-    decoder, dynamic_re, extensions, files, findings, graph, history, intercept, intruder, issues,
-    match_replace, note, notes, organizer, poc, policy_grc, privacy, protect, repeater, reverse,
-    scans, scope, sequencer, sessions, settings, sitemap, terminal, tools, websockets, workflows,
+    decoder, dynamic_re, engagement, extensions, files, findings, graph, history, intercept,
+    intruder, issues, match_replace, note, notes, organizer, poc, policy_grc, privacy, protect,
+    repeater, reverse, scans, scope, sequencer, sessions, settings, sitemap, terminal, tools,
+    websockets, workflows,
 };
 
 pub struct App {
@@ -58,6 +59,7 @@ pub struct App {
     pub websockets: websockets::State,
     pub match_replace: match_replace::State,
     pub target_scope: scope::State,
+    pub engagement: engagement::State,
     pub issues: issues::State,
     pub reverse: reverse::State,
     pub intruder: intruder::State,
@@ -152,6 +154,7 @@ impl App {
             websockets: websockets::State::default(),
             match_replace: match_replace::State::default(),
             target_scope: scope::State::default(),
+            engagement: engagement::State::default(),
             issues: issues::State::default(),
             reverse: reverse::State::default(),
             intruder: intruder::State::default(),
@@ -622,6 +625,7 @@ impl App {
         self.websockets = websockets::State::default();
         self.match_replace = match_replace::State::default();
         self.target_scope = scope::State::default();
+        self.engagement = engagement::State::default();
         self.issues = issues::State::default();
         self.reverse = reverse::State::default();
         self.intruder = intruder::State::default();

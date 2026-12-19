@@ -1583,6 +1583,81 @@ pub fn embed_engagement_json(report_json: &str, summary: &Value) -> String {
     serde_json::to_string_pretty(&Value::Object(doc)).unwrap_or_else(|_| report_json.to_string())
 }
 
+/// The engagement record as plain sentences, for layouts that have no Markdown or HTML (PDF).
+#[must_use]
+pub fn engagement_plain_text(summary: &Value) -> String {
+    format!(
+        "Engagement {}, authorized by {} ({}). Targets: {}. Signed scope: {}.",
+        summary_text(summary, &["id"]),
+        summary_text(summary, &["authorizer", "name"]),
+        summary_text(summary, &["authorizer", "organization"]),
+        summary_targets(summary).join(", "),
+        if summary
+            .get("signed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "yes"
+        } else {
+            "no"
+        },
+    )
+}
+
+/// `sarif` with the engagement record under the first run's `properties.engagement` (SARIF 2.1.0
+/// property bag). A document that is not a SARIF log with a run is returned unchanged.
+#[must_use]
+pub fn embed_engagement_sarif(sarif: &str, summary: &Value) -> String {
+    let Ok(mut doc) = serde_json::from_str::<Value>(sarif) else {
+        return sarif.to_string();
+    };
+    let Some(run) = doc.pointer_mut("/runs/0").and_then(Value::as_object_mut) else {
+        return sarif.to_string();
+    };
+    let props = run
+        .entry("properties")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(props) = props.as_object_mut() else {
+        return sarif.to_string();
+    };
+    props.insert("engagement".to_string(), summary.clone());
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| sarif.to_string())
+}
+
+/// `csv` (as [`export_findings_csv`] writes it) with two more columns, `engagement_id` and
+/// `authorizer`, on every row. RFC 4180 has no comment lines, so the record travels as data
+/// that survives a merge of several exports.
+#[must_use]
+pub fn embed_engagement_csv(csv: &str, summary: &Value) -> String {
+    let tail = format!(
+        ",{},{}",
+        csv_escape(summary_text(summary, &["id"])),
+        csv_escape(summary_text(summary, &["authorizer", "name"]))
+    );
+    let mut out = String::with_capacity(csv.len() + 64);
+    let mut in_quotes = false;
+    let mut first = true;
+    for ch in csv.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                out.push(ch);
+            }
+            '\n' if !in_quotes => {
+                if first {
+                    out.push_str(",engagement_id,authorizer");
+                    first = false;
+                } else {
+                    out.push_str(&tail);
+                }
+                out.push('\n');
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// `report_html` with the engagement record as a section right after the opening `<body>`.
 #[must_use]
 pub fn embed_engagement_html(report_html: &str, summary: &Value) -> String {
@@ -4069,6 +4144,15 @@ mod engagement_section_tests {
             &summary(),
         );
         assert!(html.contains("<body class=\"x\"><section class=\"engagement\">"));
+        let sarif = embed_engagement_sarif(r#"{"runs":[{"tool":{}}]}"#, &summary());
+        let parsed: Value = serde_json::from_str(&sarif)?;
+        assert_eq!(parsed["runs"][0]["properties"]["engagement"]["id"], "ENG-9");
+        assert_eq!(embed_engagement_sarif("{}", &summary()), "{}");
+        let csv = embed_engagement_csv("id,summary\nF-1,\"two\nlines\"\nF-2,x\n", &summary());
+        assert_eq!(
+            csv,
+            "id,summary,engagement_id,authorizer\nF-1,\"two\nlines\",ENG-9,Ada <script>\nF-2,x,ENG-9,Ada <script>\n"
+        );
         assert!(
             html.contains("Ada &lt;script&gt;"),
             "the authorizer text is escaped"
