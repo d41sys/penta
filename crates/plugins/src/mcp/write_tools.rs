@@ -26,10 +26,7 @@ use policy::{
     ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, PolicyDecision, ScopePolicy,
     StreamedOutcome, evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce,
 };
-use proxy::replay::{
-    RedirectMode, RedirectStop, ReplayInput, ReplayOptions, ReplayRequest, ReplayResponse,
-    replay_following_redirects, replay_with_options,
-};
+use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use proxy::suite::ToolSource;
 use regex::RegexBuilder;
 use serde_json::{Value, json};
@@ -654,42 +651,67 @@ async fn send_recorded(
     // Only a passive request follows redirects. A 307 or 308 resends the method and body to a
     // URL nobody authorized, so a request that needed approval stops at its 3xx.
     let follow = follow && ActionRisk::from_http_method(&req.method) == ActionRisk::Passive;
-    let options = ReplayOptions {
+    let options = || ReplayOptions {
         blobs: ctx.blobs,
         actor_label: AUDIT_ACTOR,
         tool_source: ToolSource::Agent,
         ..ReplayOptions::default()
     };
-    if !follow {
-        let resp = replay_with_options(req, policy, ctx.store, options)
+    let mut current = req.clone();
+    let mut last = replay_with_options(&current, policy, ctx.store, options())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut ids = vec![last.traffic_id];
+    let send_tool = WRITE_TOOLS.iter().find(|t| t.name == "send_http");
+    while follow && ids.len() <= MAX_REDIRECT_FOLLOW {
+        let (Some(tool), Some(next)) = (send_tool, redirect_hop(&current, &last)) else {
+            break;
+        };
+        // Each hop is its own call: scope, deny rules and the audit trail see its URL. A hop
+        // that is refused ends the chain at the 3xx that pointed to it.
+        let intent = Intent {
+            risk: ActionRisk::from_http_method(&next.method),
+            subject: http_subject(&next.method, &next.url),
+            url: Some(next.url.clone()),
+        };
+        if authorize(ctx, tool, &intent).is_err() {
+            break;
+        }
+        last = replay_with_options(&next, policy, ctx.store, options())
             .await
             .map_err(|e| e.to_string())?;
-        let id = resp.traffic_id;
-        return Ok((resp, vec![id]));
+        ids.push(last.traffic_id);
+        current = next;
     }
-    let chain = replay_following_redirects(
-        ReplayInput::Framed(req),
-        policy,
-        ctx.store,
-        options,
-        RedirectMode::InScope,
-        MAX_REDIRECT_FOLLOW,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    if chain.stop == RedirectStop::Failed {
-        return Err(chain
-            .error
-            .unwrap_or_else(|| "a redirect hop failed".to_string()));
-    }
-    let ids = chain.hops.iter().map(|h| h.response.traffic_id).collect();
-    let last = chain
-        .hops
-        .into_iter()
-        .last()
-        .map(|h| h.response)
-        .ok_or_else(|| "the request produced no response".to_string())?;
     Ok((last, ids))
+}
+
+/// The request a passive request's redirect asks for: the `Location` resolved against the
+/// current URL and normalized, with no body. A `303` becomes a GET. Headers are carried only
+/// to the same origin, so credentials never follow a redirect to another host.
+fn redirect_hop(current: &ReplayRequest, response: &ReplayResponse) -> Option<ReplayRequest> {
+    if !matches!(response.status_code, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = response.headers.get("location")?;
+    let base = url::Url::parse(&current.url).ok()?;
+    let target = base.join(location.trim()).ok()?;
+    let method = if response.status_code == 303 && !current.method.eq_ignore_ascii_case("HEAD") {
+        "GET".to_string()
+    } else {
+        current.method.clone()
+    };
+    let headers = if target.origin() == base.origin() {
+        current.headers.clone()
+    } else {
+        HeaderList::default()
+    };
+    Some(ReplayRequest {
+        method,
+        url: canonical_url(target.as_str()).ok()?,
+        headers,
+        body: Vec::new(),
+    })
 }
 
 fn headers_object(headers: &HeaderList) -> Value {

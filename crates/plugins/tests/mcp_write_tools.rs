@@ -891,3 +891,56 @@ async fn record_finding_never_rewrites_a_finding_it_matches() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn each_followed_redirect_hop_is_checked_and_audited() -> TestResult {
+    let h = Harness::new("hops")?;
+    let (port, seen) = scripted_target(
+        "HTTP/1.1 302 Found\r\nlocation: /admin\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    )
+    .await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    h.rule(&format!("http://127.0.0.1:{port}/%61dmin"), "deny")?;
+    h.rule(&format!("http://127.0.0.1:{port}/admin"), "deny")?;
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/a"), "follow_redirects": true }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert_eq!(out["status_code"], 302, "the denied hop returns the 3xx");
+    assert_eq!(requests(&seen), 1, "the denied hop was never sent");
+    let audit = h.store.list_approval_history(50)?;
+    assert!(
+        audit
+            .iter()
+            .any(|a| a.decision == "deny" && a.action_summary.contains("/admin")),
+        "{audit:?}"
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|a| a.decision == "allow" && a.action_summary.contains("/a")),
+        "{audit:?}"
+    );
+
+    // Without the deny rule the hop is followed, and each hop leaves its own audit row.
+    let h2 = Harness::new("hops-open")?;
+    let (port, seen) = scripted_target(
+        "HTTP/1.1 302 Found\r\nlocation: /admin\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    )
+    .await?;
+    let ctx2 = h2.ctx(lab_scope(), None)?;
+    let (err, _) = call(
+        &ctx2,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/a"), "follow_redirects": true }),
+    )
+    .await;
+    assert!(!err);
+    let sent = requests(&seen);
+    assert!(sent > 2);
+    assert_eq!(h2.store.list_approval_history(50)?.len(), sent);
+    Ok(())
+}
