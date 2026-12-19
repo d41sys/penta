@@ -427,8 +427,11 @@ fn row_of(app: &App, cx: &Cx, width: f32, listing: &Listing, row: usize) -> El<A
 fn table(app: &App, cx: &Cx, width: f32) -> El<App> {
     let list = listing(app);
     let held = Rc::clone(&list);
-    let head =
-        Rc::new(move |_: &App, cx: &Cx| Table::new(&Ink::of(cx.theme()), &COLS).fit(width).head());
+    let head = Rc::new(move |_: &App, cx: &Cx| {
+        Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
+            .fit(width)
+            .head()
+    });
     let body = grid(
         cx,
         Grid {

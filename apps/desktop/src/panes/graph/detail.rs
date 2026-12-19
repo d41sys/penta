@@ -357,7 +357,7 @@ fn list(app: &App, cx: &Cx) -> El<App> {
         &EXPLORATION_GROUPS
     };
     let shown = scene.layout.nodes.len().min(NODE_LIST_MAX);
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let cols = [
         grid::Col::text("Kind", 124.0),
         grid::Col::fill("Name", 160.0),

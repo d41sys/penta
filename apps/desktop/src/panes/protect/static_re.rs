@@ -285,7 +285,7 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect;
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let split = ui::split(
         "protect-re-split",
         "Drag to resize",

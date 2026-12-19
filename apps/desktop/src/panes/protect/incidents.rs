@@ -242,7 +242,7 @@ pub(super) fn create_incident(s: &mut App) {
 pub(super) fn view_blue_incidents(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.protect;
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
 
     let search_w = if size == Size::Compact { 150.0 } else { 220.0 };
     let mut bar = ui::toolbar("protect-blue-toolbar", pane_w).start(Item::new(

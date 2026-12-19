@@ -198,7 +198,7 @@ pub(super) fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect;
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let summary = compute_posture_score(&st.posture_checks);
 
     let chip = |key: &str, words: String, filter: PostureFilter, priority: u8| {

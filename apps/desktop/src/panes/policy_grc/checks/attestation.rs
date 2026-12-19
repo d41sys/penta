@@ -217,7 +217,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             ))
             .child(
                 grid::Table::new(
-                    &grid::Ink::of(cx.theme()),
+                    &grid::Ink::under_strip(cx.theme(), ui::Surface::Island),
                     &[
                         grid::Col::text("Finding", 112.0).drops(2),
                         grid::Col::text("Severity", 88.0),

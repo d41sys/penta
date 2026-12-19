@@ -299,7 +299,7 @@ pub(super) fn view_hotspots(app: &App, cx: &Cx, size: Size) -> El<App> {
 }
 
 pub(super) fn hotspot_list(app: &App, cx: &Cx) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let st = &app.code_review;
     if st.hotspot_scanning {
         return ui::loading_state(

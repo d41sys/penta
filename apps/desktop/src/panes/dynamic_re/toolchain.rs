@@ -187,7 +187,7 @@ fn plugins_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 fn workflow_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let open = ui::icon_button(
         cx,
         "dynamic-re-open-workflows",

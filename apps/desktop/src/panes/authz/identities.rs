@@ -117,7 +117,7 @@ pub(super) fn tab(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
 /// The identities part: a row each, its colour, name and how it authenticates.
 fn list(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let s = &app.authz;
     let selected = s.selected_identity.filter(|&i| i < s.form.identities.len());
     let add = ui::icon_button(cx, "authz-add-identity", "Add identity", Builtin::Plus)

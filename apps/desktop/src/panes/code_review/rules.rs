@@ -122,7 +122,7 @@ pub(super) const ROUTE_COLS: [grid::Col<'static>; 5] = [
 ];
 
 pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let t = cx.theme();
     let st = &app.code_review;
     if st.routes_busy {
@@ -474,6 +474,9 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
     }
 }
 
+/// The widest a rule's explanation runs: a line a person reads in one sweep.
+const RULE_WORDS_W: f32 = 720.0;
+
 const RULE_COLS: [grid::Col<'static>; 4] = [
     grid::Col::fill("Rule", 140.0),
     grid::Col::text("Severity", 88.0),
@@ -484,7 +487,7 @@ const RULE_COLS: [grid::Col<'static>; 4] = [
 /// The rules the scan runs, each with what it covers and its limits.
 fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let st = &app.code_review;
     let rows = domain::review::RULES
         .iter()
@@ -530,13 +533,48 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
         ),
     );
     let detail = match domain::review::RULES.get(st.selected_rule) {
-        Some(r) => ui::strip(cx, "code-review-rule-detail")
-            .child(ui::text::data(t, r.id.to_string()))
-            .child(ui::text::label(t, format!("Languages: {}", r.languages)))
-            .child(ui::text::label(t, "What it finds"))
-            .child(ui::text::body(t, r.what.to_string()))
-            .child(ui::text::label(t, "What it does not see"))
-            .child(ui::text::body(t, r.limits.to_string())),
+        // The rule's name and level lead, its id and languages under them; then the two
+        // answers, each a named block of a readable width.
+        Some(r) => {
+            let block = |name: &str, words: &str| {
+                col()
+                    .w_full()
+                    .max_w(RULE_WORDS_W)
+                    .gap(space::XXS)
+                    .child(ui::text::body_strong(t, name.to_string()))
+                    .child(ui::text::body(t, words.to_string()))
+            };
+            ui::strip(cx, "code-review-rule-detail")
+                .gap(space::MD)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(space::XS)
+                        .child(ui::strip_head(
+                            cx,
+                            vec![
+                                ui::text::title(t, r.title.to_string()).min_w(0.0),
+                                ui::tag(
+                                    cx,
+                                    viewer::level_word(r.level),
+                                    viewer::level_tone(r.level),
+                                ),
+                            ],
+                            Vec::new(),
+                        ))
+                        .child(
+                            weft::row()
+                                .w_full()
+                                .gap(space::SM)
+                                .align(weft::Align::Center)
+                                .child(ui::text::data_muted(t, r.id.to_string()))
+                                .child(ui::text::data_muted(t, r.cwe.to_string()))
+                                .child(ui::text::label(t, r.languages.to_string())),
+                        ),
+                )
+                .child(block("What it finds", r.what))
+                .child(block("What it does not see", r.limits))
+        }
         None => ui::strip(cx, "code-review-rule-detail"),
     };
     let detail = ui::region(

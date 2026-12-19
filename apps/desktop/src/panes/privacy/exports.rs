@@ -333,7 +333,7 @@ pub(super) fn overwrite_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
 
 fn controls_table(cx: &Cx, width: f32, controls: &[RegulatoryControlMapping]) -> El<App> {
     let t = cx.theme();
-    let ink = Ink::of(t);
+    let ink = Ink::under_strip(t, ui::Surface::Island);
     let lines = controls
         .iter()
         .enumerate()

@@ -292,7 +292,7 @@ pub(super) fn view_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
 }
 
 pub(super) fn triage_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let t = cx.theme();
     let st = &app.code_review;
     if let Some(err) = &st.triage_error {

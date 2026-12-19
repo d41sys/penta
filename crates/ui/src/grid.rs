@@ -57,6 +57,17 @@ impl Ink {
             head: color::head_solid(t),
         }
     }
+
+    /// The ink of a table that stands directly under a title strip: the strip is the part's
+    /// one grey bar, so the header row is the colour of the rows (`on`, what the table lies
+    /// on: the island, or the well of a part that has one) and only its hairline sets it off.
+    /// Two grey bars are never one on the other.
+    pub fn under_strip(t: &Theme, on: Surface) -> Ink {
+        Ink {
+            head: on.color(t),
+            ..Ink::of(t)
+        }
+    }
 }
 
 fn frame<S>(ink: &Ink, column: usize, width: f32) -> El<S> {

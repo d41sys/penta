@@ -300,7 +300,7 @@ fn secrets_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect.vault;
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let table = grid::Table::new(&ink, &COLS).fit(width);
     let hint = st
         .shown

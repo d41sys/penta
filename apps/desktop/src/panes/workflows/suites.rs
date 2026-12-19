@@ -4,7 +4,7 @@ pub(super) fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.workflows;
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
 
     let selected_suite = st
         .selected_suite_id

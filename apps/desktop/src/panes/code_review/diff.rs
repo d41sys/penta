@@ -153,7 +153,7 @@ pub(super) const DIFF_COLS: [grid::Col<'static>; 5] = [
 ];
 
 pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let t = cx.theme();
     let st = &app.code_review;
     let caption = st

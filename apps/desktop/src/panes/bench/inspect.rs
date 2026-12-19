@@ -406,7 +406,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
 }
 
 fn plugins_table(app: &App, cx: &Cx) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let rows = app
         .bench
         .inspect
@@ -451,7 +451,7 @@ fn plugins_table(app: &App, cx: &Cx) -> El<App> {
 }
 
 fn workflow_table(app: &App, cx: &Cx) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let Some(wf) = &app.bench.inspect.w20 else {
         return ui::empty_state(
             cx,

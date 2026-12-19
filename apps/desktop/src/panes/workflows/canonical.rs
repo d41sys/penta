@@ -59,7 +59,7 @@ pub(super) fn view_canonical(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<
         grid::Col::num("Steps", 64.0),
         grid::Col::text("Last run", 112.0).drops(1),
     ];
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let table = grid::Table::new(&ink, &cols).fit(list_w);
     let list_body = if shown.is_empty() {
         ui::empty_state(

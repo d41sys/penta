@@ -324,7 +324,7 @@ fn listing_view(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
             None,
         );
     }
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, Surface::Island);
     let table = grid::Table::new(&ink, &LISTING_COLS).fit(width);
     let total = f.lines.len();
     let first = (s.listing_page * LISTING_PAGE).min(total);

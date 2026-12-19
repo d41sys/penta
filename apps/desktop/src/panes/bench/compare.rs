@@ -349,7 +349,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
 
 fn metrics_part(cx: &Cx, a: &BenchRun, b: &BenchRun) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let table = grid::Table::new(&ink, &METRICS);
     let score = |r: &BenchRun| r.score().map_or("None".to_string(), pct);
     let solved = |r: &BenchRun| {
@@ -545,6 +545,7 @@ fn cases_part(app: &App, cx: &Cx, cache: &Cache, width: f32) -> El<App> {
             chosen: app.bench.compare.chosen,
             cells,
             choose: choose_row,
+            under_strip: Some(ui::Surface::Island),
         },
     )])
     .build(t)

@@ -259,7 +259,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
 /// The payload sets, one row each: its number, its type and how many payloads it holds.
 fn sets_table(app: &App, cx: &Cx, width: f32, set_count: usize, active: usize) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let s = &app.intruder;
     const COLS: [grid::Col; 3] = [
         grid::Col::num("Set", 48.0),

@@ -533,7 +533,7 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
 pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let s = &app.intruder;
 
     let visible = s

@@ -410,9 +410,8 @@ fn targets_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .position(|a| a.target() == c)
     });
     let head = Rc::new(move |_: &App, cx: &Cx| {
-        Table::new(&Ink::of(cx.theme()), &TARGET_COLS)
-            .fit(width)
-            .head()
+        let ink = Ink::under_strip(cx.theme(), ui::Surface::Island);
+        Table::new(&ink, &TARGET_COLS).fit(width).head()
     });
     let body = grid(
         cx,

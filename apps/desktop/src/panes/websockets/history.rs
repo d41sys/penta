@@ -813,7 +813,7 @@ fn table_list(
 }
 
 fn connections(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let s = &app.websockets.history;
     if let Some(e) = &s.conns_error {
         return empty(
@@ -881,7 +881,7 @@ fn connections(app: &App, cx: &Cx, width: f32) -> El<App> {
 }
 
 fn frames(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let s = &app.websockets.history;
     if s.selected_connection.is_none() && !s.no_connection {
         return empty(

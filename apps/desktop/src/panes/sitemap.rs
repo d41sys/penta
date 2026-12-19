@@ -1756,7 +1756,7 @@ fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let total = requests.len();
     let chosen_id = s.chosen_exchange();
     let room = width.max(240.0);
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let head = grid::Table::new(&ink, &REQUEST_COLS).fit(room).head();
 
     let req_list = list(

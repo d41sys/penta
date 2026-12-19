@@ -782,7 +782,7 @@ fn definitions_view(app: &App, cx: &Cx) -> El<App> {
             ),
         );
     }
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let split = place(app, cx, DEFS_SPLIT).list_detail(320.0, 320.0);
     let layout = split.layout();
     let table = grid::Table::new(&ink, &DEF_COLS).fit(layout.first.0);

@@ -216,6 +216,18 @@ fn tree_row(app: &App, cx: &Cx, i: usize, tr: &TreeRow) -> El<App> {
         .align(Align::Center)
         .child(el().w(f32::from(tr.depth) * INDENT).shrink(0.0))
         .child(chevron.shrink(0.0))
+        // A folder and a file are told apart by a glyph as well as by the weight of the name.
+        .child(
+            weft::icon(if tr.dir {
+                Builtin::Folder
+            } else {
+                Builtin::File
+            })
+            .size(14.0)
+            .color(t.colors.text_muted)
+            .el()
+            .shrink(0.0),
+        )
         .child(
             grid::mono(
                 &ink,

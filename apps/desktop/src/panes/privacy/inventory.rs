@@ -139,8 +139,11 @@ fn row_of(app: &App, cx: &Cx, width: f32, rows: &[InvRow], at: usize) -> El<App>
 fn table(app: &App, cx: &Cx, width: f32, held: &Rc<Held<Vec<InvRow>>>) -> El<App> {
     let list = listing(app, held);
     let (rows_for_row, chosen) = (Rc::clone(held), chosen_at(app, held));
-    let head =
-        Rc::new(move |_: &App, cx: &Cx| Table::new(&Ink::of(cx.theme()), &COLS).fit(width).head());
+    let head = Rc::new(move |_: &App, cx: &Cx| {
+        Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
+            .fit(width)
+            .head()
+    });
     let body = grid(
         cx,
         Grid {

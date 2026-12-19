@@ -77,7 +77,7 @@ fn list(app: &App, cx: &Cx, width: f32) -> El<App> {
             None,
         )
     } else {
-        let ink = grid::Ink::of(t);
+        let ink = grid::Ink::under_strip(t, ui::Surface::Island);
         let table = grid::Table::new(&ink, &COLS).fit(width);
         let rows = g
             .hypotheses

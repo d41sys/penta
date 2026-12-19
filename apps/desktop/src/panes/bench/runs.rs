@@ -262,7 +262,7 @@ const RUN_COLS: [grid::Col<'static>; 4] = [
 
 fn list_part(app: &App, cx: &Cx, _size: Size) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let st = &app.bench;
     let width = app.pane_width(cx, crate::panes::Pane::Bench) * 0.4;
     let table = grid::Table::new(&ink, &RUN_COLS).fit(width.max(300.0));
@@ -467,6 +467,7 @@ fn cases_part(app: &App, cx: &Cx) -> El<App> {
             chosen,
             cells,
             choose: choose_case_row,
+            under_strip: None,
         },
     ));
     part.body(body).build(t)

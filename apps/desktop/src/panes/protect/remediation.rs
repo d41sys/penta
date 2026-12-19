@@ -83,7 +83,7 @@ pub(super) fn view_remediation(app: &App, cx: &Cx, size: Size, pane_w: f32) -> E
     let tk = Tokens::of(t);
     let st = &app.protect;
     let rem = &st.rem_result;
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let (lang, code) = remediation_code_guidance(&rem.vuln_class);
 
     let search_w = if size == Size::Compact { 180.0 } else { 300.0 };

@@ -311,7 +311,7 @@ fn rule_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
 /// The rules table, filtered by `query`.
 pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let s = &app.match_replace.ws;
     let mut region = col().key("websockets-rules").w_full().h_full();
     if let Some(err) = &s.save_error {

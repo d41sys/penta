@@ -405,7 +405,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 ))
                 .child(
                     grid::Table::new(
-                        &grid::Ink::of(cx.theme()),
+                        &grid::Ink::under_strip(cx.theme(), ui::Surface::Island),
                         &[
                             grid::Col::text("Priority", 80.0),
                             grid::Col::text("Framework", 96.0).drops(2),

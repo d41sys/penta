@@ -17,6 +17,8 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
         col()
             .w_full()
             .gap(tk.gap)
+            // The button hugs its words: a column would stretch it across the side.
+            .align(Align::Start)
             .child(role::body(t, "No passive check is on.").color(t.colors.text_muted))
             .child(
                 ui::button(cx, "extensions-runs-new-check", "New check", Kind::Quiet)
@@ -26,7 +28,7 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
     } else {
         let ids: Vec<String> = passive.iter().map(|t| t.id.clone()).collect();
         let ids_all = ids.clone();
-        let mut list = ui::option_list("extensions-run-tpls", "Passive checks");
+        let mut list = ui::option_list("extensions-run-tpls", "Chosen");
         for tpl in &passive {
             list = list.option(
                 format!("extensions-run-tpl-{}", tpl.id),
@@ -62,7 +64,7 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
         )
         .color(t.colors.text_muted)
     } else {
-        let mut list = ui::option_list("extensions-run-hosts", "Hosts");
+        let mut list = ui::option_list("extensions-run-hosts", "Chosen");
         for host in &st.hosts {
             list = list.option(
                 format!("extensions-run-host-{host}"),

@@ -414,7 +414,7 @@ fn lineage_result(app: &App, cx: &Cx, rw: f32) -> El<App> {
 }
 
 fn findings_table(t: &Theme, r: &PrivacyLineageReport, sel: usize, rw: f32) -> El<App> {
-    let ink = Ink::of(t);
+    let ink = Ink::under_strip(t, ui::Surface::Island);
     let lines = r
         .findings
         .iter()
@@ -454,7 +454,7 @@ fn findings_table(t: &Theme, r: &PrivacyLineageReport, sel: usize, rw: f32) -> E
 }
 
 fn flows_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
-    let ink = Ink::of(t);
+    let ink = Ink::under_strip(t, ui::Surface::Island);
     let lines = r
         .flows
         .iter()
@@ -518,7 +518,7 @@ fn flows_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
 }
 
 fn linddun_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
-    let ink = Ink::of(t);
+    let ink = Ink::under_strip(t, ui::Surface::Island);
     let lines = r
         .linddun_matrix
         .iter()
@@ -550,7 +550,7 @@ fn linddun_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
 }
 
 fn ai_alerts_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
-    let ink = Ink::of(t);
+    let ink = Ink::under_strip(t, ui::Surface::Island);
     let lines = ai_governance_alerts(r)
         .iter()
         .enumerate()

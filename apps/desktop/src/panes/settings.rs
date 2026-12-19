@@ -626,7 +626,7 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .min_h(0.0)
-        .fade_scroll_y(cx, "settings-scroll", ui::Surface::Island)
+        .fade_scroll_y(cx, "settings-scroll", ui::Surface::Well)
         .align(Align::Center)
         .pad_edges(Edges {
             top: 0.0,
@@ -641,8 +641,11 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .w(0.0)
         .min_w(0.0)
         .h_full()
-        // The page is a column of a readable width in the middle of the pane's room.
+        // The page is a column of a readable width in the middle of the pane's room, in a
+        // well: the nav stands on the panel and the page is the dark step under it.
         .align(Align::Center)
+        .radius(tk.radius.control)
+        .fill(ui::color::well(t))
         .child(head)
         .children(file_problem(app, cx))
         .child(scroll);
@@ -741,8 +744,6 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
         .shrink(0.0)
         .pad_xy(space::SM, tk.inset)
         .gap(space::XXS)
-        .radius(tk.radius.control)
-        .fill(ui::color::well(t))
         .child(el().w_full().pad_xy(space::SM, 0.0).child(search))
         .child(el().h(tk.block - space::XXS));
     if !s.searching() {

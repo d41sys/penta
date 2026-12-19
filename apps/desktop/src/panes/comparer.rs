@@ -1250,7 +1250,7 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
 fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Well);
     let c = &app.comparer;
     // The first mark column holds the region's inset before its glyph.
     let cols = [

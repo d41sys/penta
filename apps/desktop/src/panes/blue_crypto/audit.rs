@@ -613,7 +613,7 @@ fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             ))
             .child(
                 grid::Table::new(
-                    &grid::Ink::of(cx.theme()),
+                    &grid::Ink::under_strip(cx.theme(), ui::Surface::Island),
                     &[
                         grid::Col::fill("Series", 160.0),
                         grid::Col::num("Readings", 96.0),
@@ -713,7 +713,7 @@ fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .collect();
             scroll = scroll.child(
                 grid::Table::new(
-                    &grid::Ink::of(cx.theme()),
+                    &grid::Ink::under_strip(cx.theme(), ui::Surface::Island),
                     &[
                         grid::Col::text("Result", 80.0),
                         grid::Col::text("Algorithm", 120.0),

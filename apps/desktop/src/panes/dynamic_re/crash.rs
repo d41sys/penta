@@ -278,7 +278,7 @@ fn trace_part(app: &App, cx: &Cx) -> El<App> {
 fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.dynamic_re.crash;
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let count = ui::count_label(st.crashes.len(), "crash", "crashes");
     let bar = ui::part::title_strip(
         t,

@@ -452,7 +452,7 @@ fn results_part(
     chosen: Option<&MatrixRow>,
 ) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
 
     // The request (method, URL, owner) stays; the identity columns scroll sideways beside it,
     // so every identity stays reachable however many there are.

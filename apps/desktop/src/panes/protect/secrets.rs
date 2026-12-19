@@ -230,7 +230,7 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
 
 fn view_scan_hits(cx: &Cx, size: Size, hits: &[SecretScanHit], width: f32) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let preview_w = if size == Size::Wide { 200.0 } else { 140.0 };
     let cols = [
         Col::fill("Finding", 120.0),

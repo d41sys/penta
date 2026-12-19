@@ -321,6 +321,7 @@ fn list_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
                 chosen: app.bench.chosen_manifest_case,
                 cells,
                 choose: choose_case,
+                under_strip: None,
             },
         ),
     ])

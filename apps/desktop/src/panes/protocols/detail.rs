@@ -55,7 +55,7 @@ const FIELD_COLS: [grid::Col<'static>; 6] = [
 
 /// The field tree of the chosen message.
 pub(super) fn fields_view(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: (f32, f32)) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let st = &app.dynamic_re.protocols;
     let table = grid::Table::new(&ink, &FIELD_COLS).fit(room.0);
     let rows: Vec<El<App>> = view

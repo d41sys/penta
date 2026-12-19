@@ -473,7 +473,7 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
             )])
             .build(t);
     }
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let cols = [
         grid::Col::fill("Scan", 160.0),
         grid::Col::fill("Target", 180.0).drops(2),

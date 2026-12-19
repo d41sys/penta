@@ -2883,7 +2883,7 @@ fn payloads_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
             )])
             .build(t);
     }
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     // Mail addresses exist only while the SMTP listener runs.
     let mail = ids.iter().any(|r| r.mail.is_some());
     let mut cols = vec![

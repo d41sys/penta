@@ -191,7 +191,7 @@ fn run_bar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
 
 fn suites_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let st = &app.workflows.regression;
     let table = grid::Table::new(&ink, &SUITES).fit(width);
     let (last, tone) = match st.runs.last() {
@@ -226,7 +226,7 @@ fn suites_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 fn history_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let st = &app.workflows.regression;
     let part = ui::part("workflows-bench-history").title("Run history");
     if st.loading {
