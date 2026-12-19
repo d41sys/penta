@@ -328,7 +328,7 @@ pub fn check_proxy_target(policy: &ScopePolicy, host: &str, method: &str) -> Pol
     policy.evaluate_host(host, risk)
 }
 
-pub use job_egress::{JobEgress, JobSocket};
+pub use job_egress::{JobEgress, JobSocket, StoreSink as EgressStoreSink};
 pub use upstream_tls::{
     TLS_UNVERIFIED_TAG, UpstreamTls, connect_upstream_tls, connect_upstream_tls_alpn,
     connect_upstream_tls_with_config, connect_upstream_tls_with_config_alpn, note_unverified_tls,

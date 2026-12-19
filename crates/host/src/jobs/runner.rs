@@ -32,11 +32,20 @@ const EVENT_PREVIEW_BYTES: usize = 8 * 1024;
 struct RunGuard {
     manager: Arc<JobManager>,
     job_id: String,
+    run: Arc<RunningJob>,
 }
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        lock(&self.manager.running).remove(&self.job_id);
+        // Only this run's own entry: a newer run of the same job may have taken the slot.
+        let mut running = lock(&self.manager.running);
+        if running
+            .get(&self.job_id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.run))
+        {
+            running.remove(&self.job_id);
+        }
+        drop(running);
         self.manager.wake.notify_one();
     }
 }
@@ -129,6 +138,7 @@ impl JobManager {
             let _guard = RunGuard {
                 manager: Arc::clone(&manager),
                 job_id: job.id.clone(),
+                run: Arc::clone(&run),
             };
             manager.run_job(&rt, &job, &spec, &run).await;
         });
@@ -277,8 +287,24 @@ impl JobManager {
                     Some(PolicyDecision::RequireApproval { .. }) | None => None,
                 }
             })),
+            // The job's in-process requests are logged with its id and the call's, and held to
+            // the DNS answers the job saw first.
+            egress: Some(policy::JobEgress {
+                sink: Arc::new(proxy::EgressStoreSink {
+                    store: rt.store.clone(),
+                    bus: rt.bus.clone(),
+                }),
+                pins: Arc::new(policy::JobPins::default()),
+                job_id: id.to_string(),
+                tool_call_id: None,
+            }),
             gate: Some(Arc::clone(&run.budget) as Arc<dyn agent::CallGate>),
-            ledger: Some(Arc::new(StoreLedger::new(rt.store.clone(), id))),
+            ledger: Some(Arc::new(StoreLedger::new(rt.store.clone(), id).with_spend(
+                {
+                    let budget = Arc::clone(&run.budget);
+                    Arc::new(move || budget.spent())
+                },
+            ))),
             resume,
             approvals: Some(rt.inbox.feed(id)),
             ..AutonomousRunOptions::default()
@@ -368,16 +394,25 @@ impl JobManager {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(lease / 3);
             tick.tick().await;
+            let mut last_renewed = std::time::Instant::now();
             loop {
                 tick.tick().await;
                 let until = now_ms().saturating_add(i64::try_from(lease.as_millis()).unwrap_or(0));
                 match rt.store.extend_job_lease(&id, &owner, until) {
-                    Ok(true) => {}
-                    _ => {
+                    Ok(true) => last_renewed = std::time::Instant::now(),
+                    // Another runner holds the job now, or the lease really ran out because the
+                    // store kept failing; a single failed write is tried again.
+                    Ok(false) => {
                         run.lease_lost.store(true, Ordering::SeqCst);
                         run.cancel.store(true, Ordering::SeqCst);
                         return;
                     }
+                    Err(_) if last_renewed.elapsed() >= lease => {
+                        run.lease_lost.store(true, Ordering::SeqCst);
+                        run.cancel.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    Err(_) => continue,
                 }
                 let spent = run.budget.spent();
                 let _ = rt.store.update_job_spent(

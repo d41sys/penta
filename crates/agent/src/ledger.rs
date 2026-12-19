@@ -40,6 +40,12 @@ pub trait CallLedger: Send + Sync {
     /// Save the conversation at a turn boundary, with no call (a run that pauses).
     fn checkpoint(&self, snapshot: &Snapshot<'_>) -> Result<(), AgentLoopError>;
 
+    /// How the call stands in the durable record, `None` when it has no row. Read right before
+    /// a parked call runs, so a call that already ran is not run twice.
+    fn status(&self, _call_id: &str) -> Result<Option<CallStatus>, AgentLoopError> {
+        Ok(None)
+    }
+
     /// The call is about to run. Must be durable before it returns.
     fn begin(
         &self,
@@ -81,10 +87,21 @@ pub fn args_hash(arguments: &Value) -> String {
 }
 
 /// A ledger over a job's rows in the workspace store.
-#[derive(Debug)]
 pub struct StoreLedger {
     store: WorkspaceStore,
     job_id: String,
+    spend: Option<SpendReader>,
+}
+
+/// Reads what the job has spent so far.
+pub type SpendReader = std::sync::Arc<dyn Fn() -> crate::budget::Spent + Send + Sync>;
+
+impl std::fmt::Debug for StoreLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreLedger")
+            .field("job_id", &self.job_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StoreLedger {
@@ -93,7 +110,16 @@ impl StoreLedger {
         Self {
             store,
             job_id: job_id.into(),
+            spend: None,
         }
+    }
+
+    /// Stores the job's spend with every snapshot, in the same transaction, so a kill cannot
+    /// give a job back money it already spent.
+    #[must_use]
+    pub fn with_spend(mut self, spend: SpendReader) -> Self {
+        self.spend = Some(spend);
+        self
     }
 
     fn checkpoint(&self, snapshot: &Snapshot<'_>) -> Result<JobCheckpoint, AgentLoopError> {
@@ -105,6 +131,13 @@ impl StoreLedger {
             nonce: snapshot.nonce.to_string(),
             objective_idx: i64::try_from(snapshot.objective_idx).unwrap_or(i64::MAX),
             written_ms: now_ms(),
+            spent: self.spend.as_ref().map(|read| {
+                let spent = read();
+                (
+                    serde_json::to_string(&spent).unwrap_or_else(|_| "{}".into()),
+                    i64::try_from(spent.active_ms).unwrap_or(i64::MAX),
+                )
+            }),
         })
     }
 
@@ -175,6 +208,17 @@ impl StoreLedger {
 }
 
 impl CallLedger for StoreLedger {
+    fn status(&self, call_id: &str) -> Result<Option<CallStatus>, AgentLoopError> {
+        let rows = self
+            .store
+            .job_calls(&self.job_id)
+            .map_err(|e| AgentLoopError::Store(format!("cannot read the call ledger: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .find(|r| r.call_id == call_id)
+            .map(|r| r.status))
+    }
+
     fn checkpoint(&self, snapshot: &Snapshot<'_>) -> Result<(), AgentLoopError> {
         self.store
             .save_job_checkpoint(&self.checkpoint(snapshot)?)

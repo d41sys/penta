@@ -639,6 +639,9 @@ pub struct AutonomousRunOptions {
     /// Checked before every model call and told what each call used. Without one the run is
     /// held to `AutonomousConfig::max_total_tokens` and ends when it is spent.
     pub gate: Option<Arc<dyn CallGate>>,
+    /// Where the network calls of a background job are logged and pinned: each tool call runs
+    /// with this job's egress tagged with the call.
+    pub egress: Option<policy::JobEgress>,
     /// Written before and after every tool call, so a run can resume after a crash.
     pub ledger: Option<Arc<dyn CallLedger>>,
     /// Continue a run that was checkpointed instead of starting from the objective.
@@ -2684,6 +2687,21 @@ async fn execute_agent_tool(
     approved: bool,
     side: &mut ToolSideChannel,
 ) -> (String, Option<FindingRecord>) {
+    let work = execute_agent_tool_in_scope(call, run_nonce, pacer, ctx, options, store_fault);
+    match &options.egress {
+        Some(egress) => egress.for_call(&call.id).scope(work).await,
+        None => work.await,
+    }
+}
+
+async fn execute_agent_tool_in_scope(
+    call: &ToolCall,
+    run_nonce: &str,
+    pacer: &EgressPacer,
+    ctx: &AutonomousContext<'_>,
+    options: &AutonomousRunOptions,
+    store_fault: &mut Option<String>,
+) -> (String, Option<FindingRecord>) {
     let remote_mcp = options.remote_mcp.as_deref();
     let repo_root = options.repo_root.as_deref();
     let intel = options.intel.as_deref();
@@ -3577,11 +3595,23 @@ async fn settle_parked_call(
                         )
                     })
                 });
+            // The record is read again here: a restart between the call and its delivery must
+            // not run it a second time.
+            let recorded = match &env.options.ledger {
+                Some(ledger) => ledger.status(&call.id)?,
+                None => None,
+            };
+            if matches!(
+                recorded,
+                Some(domain::CallStatus::Done | domain::CallStatus::Rejected)
+            ) {
+                return Ok(true);
+            }
+            let started_before = recorded == Some(domain::CallStatus::Started)
+                || saved.is_some_and(|r| r.interrupted.contains_key(&call.id));
             if let Some(reason) = refused {
                 (false, reason)
-            } else if effect == Effect::Mutating
-                && saved.is_some_and(|r| r.interrupted.contains_key(&call.id))
-            {
+            } else if effect == Effect::Mutating && started_before {
                 (true, INTERRUPTED_OUTCOME_UNKNOWN.to_string())
             } else {
                 *executed += 1;

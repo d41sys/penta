@@ -6,6 +6,9 @@ use protocol::ScheduleWire;
 
 const DAY_MS: i64 = 86_400_000;
 const MINUTE_MS: i64 = 60_000;
+/// A run is never delayed by more than a day, whatever the schedule says.
+const MAX_JITTER_SECS: u64 = 86_400;
+
 /// Shortest interval a watch may use.
 pub const MIN_INTERVAL_SECS: u64 = 60;
 
@@ -169,14 +172,15 @@ impl Schedule {
         match self {
             Self::Interval { secs, jitter_secs } => {
                 let base = i64::try_from(*secs).unwrap_or(i64::MAX / 2_000);
-                let jitter = if *jitter_secs == 0 {
+                let jitter_secs = (*jitter_secs).min(MAX_JITTER_SECS);
+                let jitter = if jitter_secs == 0 {
                     0
                 } else {
                     let h = blake3::hash(format!("{seed}:{now_ms}").as_bytes());
                     let n = u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or([0; 8]));
-                    i64::try_from(n % (*jitter_secs + 1)).unwrap_or(0)
+                    i64::try_from(n % (jitter_secs + 1)).unwrap_or(0)
                 };
-                now_ms.saturating_add((base + jitter).saturating_mul(1_000))
+                now_ms.saturating_add(base.saturating_add(jitter).saturating_mul(1_000))
             }
             Self::Cron(cron) => cron
                 .next_after(now_ms)
@@ -247,5 +251,25 @@ mod tests {
         let next = s.next_after(1_000_000, "w1");
         assert!((1_000_000 + 3_600_000..=1_000_000 + 3_660_000).contains(&next));
         assert_eq!(next, s.next_after(1_000_000, "w1"));
+    }
+
+    #[test]
+    fn an_enormous_interval_or_jitter_cannot_overflow() {
+        let s = Schedule::from_wire(&ScheduleWire::Interval {
+            secs: u64::MAX,
+            jitter_secs: u64::MAX,
+        })
+        .unwrap();
+        assert_eq!(s.next_after(i64::MAX - 5, "w"), i64::MAX);
+        let s = Schedule::from_wire(&ScheduleWire::Interval {
+            secs: 3600,
+            jitter_secs: u64::MAX,
+        })
+        .unwrap();
+        let next = s.next_after(0, "w");
+        assert!(
+            next <= (3600 + 86_400) * 1_000,
+            "jitter is capped at a day: {next}"
+        );
     }
 }

@@ -136,7 +136,7 @@ pub fn route(manager: &Arc<JobManager>, id: u64, command: HostCommand) -> Routed
         } => reply(
             id,
             manager
-                .resolve_approval(&approval_id, &decision, by.as_deref().unwrap_or("client"))
+                .resolve_approval(&approval_id, &decision, &claimed_by(by.as_deref()))
                 .map(|approval| HostEvent::ApprovalResolved {
                     approval: Box::new(approval),
                 }),
@@ -192,5 +192,29 @@ pub fn stream_item_frame(id: u64, job_id: &str, item: super::StreamItem) -> Daem
             job_id.to_string(),
             0,
         ),
+    }
+}
+
+/// Who answered, as recorded with the decision. The daemon authenticates a connection with its
+/// token, not a person, so the name a client gives is only what it claims.
+fn claimed_by(by: Option<&str>) -> String {
+    let name: String = by
+        .unwrap_or("unnamed")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    format!("client-claimed:{name}")
+}
+
+#[cfg(test)]
+mod claimed_tests {
+    use super::claimed_by;
+
+    #[test]
+    fn a_name_from_the_wire_is_labelled_as_a_claim() {
+        assert_eq!(claimed_by(Some("cli")), "client-claimed:cli");
+        assert_eq!(claimed_by(None), "client-claimed:unnamed");
+        assert_eq!(claimed_by(Some("a\nb")), "client-claimed:ab");
     }
 }

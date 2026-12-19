@@ -227,6 +227,9 @@ pub struct JobCheckpoint {
     pub nonce: String,
     pub objective_idx: i64,
     pub written_ms: i64,
+    /// What the job has spent as of this snapshot, stored with it in the same transaction so a
+    /// kill cannot lose spend the conversation already contains. `None` leaves it as it was.
+    pub spent: Option<(String, i64)>,
 }
 
 /// What a tool call can do to the world, which decides whether a restart may run it again.
@@ -715,6 +718,7 @@ impl WorkspaceStore {
                         nonce: r.get(3)?,
                         objective_idx: r.get(4)?,
                         written_ms: r.get(5)?,
+                        spent: None,
                     })
                 },
             )
@@ -938,6 +942,12 @@ fn write_checkpoint(
             checkpoint.written_ms
         ],
     )?;
+    if let Some((spent_json, active_ms)) = &checkpoint.spent {
+        tx.execute(
+            "UPDATE agent_jobs SET spent_json = ?2, active_ms = ?3 WHERE id = ?1",
+            params![checkpoint.job_id, spent_json, active_ms],
+        )?;
+    }
     Ok(())
 }
 
@@ -1057,6 +1067,7 @@ mod tests {
             nonce: "n".into(),
             objective_idx: 1,
             written_ms: 7,
+            spent: None,
         };
         store.begin_job_call(&call, &cp("[1]")).unwrap();
         assert_eq!(store.job_calls("a").unwrap()[0].status, CallStatus::Started);

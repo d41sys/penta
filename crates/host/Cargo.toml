@@ -11,6 +11,7 @@ agent = { path = "../agent" }
 domain = { path = "../domain" }
 os = { path = "../os" }
 policy = { path = "../policy" }
+proxy = { path = "../proxy" }
 protocol = { path = "../protocol" }
 settings = { path = "../settings" }
 workflow = { path = "../workflow" }

@@ -56,6 +56,15 @@ impl Conn {
     }
 }
 
+impl Conn {
+    /// Queue a line of an attached job's stream, waiting for room: a replay of a long job is
+    /// bigger than the queue and a reader that keeps up must get all of it. A reader that stops
+    /// reading holds only this task, which ends with the connection.
+    async fn push_wait(&self, line: String) -> bool {
+        self.out.send(line).await.is_ok()
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workspace = std::env::args()
@@ -358,7 +367,7 @@ async fn serve(
                                 let Ok(line) = encode_stream_frame(&frame) else {
                                     break;
                                 };
-                                if !forward.push(line) || ended {
+                                if !forward.push_wait(line).await || ended {
                                     break;
                                 }
                             }
@@ -387,4 +396,51 @@ async fn serve(
     // Let what is queued go out, then close.
     drop(conn);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_replay_longer_than_the_queue_reaches_a_reader_that_keeps_up() {
+        let (out, mut rx) = mpsc::channel(256);
+        let (close, closed) = watch::channel(false);
+        let conn = Arc::new(Conn {
+            out,
+            close,
+            attached: AtomicUsize::new(0),
+            subscribed: AtomicBool::new(false),
+        });
+        let sender = Arc::clone(&conn);
+        let task = tokio::spawn(async move {
+            for n in 0..2_500 {
+                assert!(sender.push_wait(format!("line {n}")).await);
+            }
+        });
+        let mut got = 0;
+        while got < 2_500 {
+            tokio::time::sleep(Duration::from_micros(50)).await;
+            rx.recv().await.unwrap();
+            got += 1;
+        }
+        task.await.unwrap();
+        assert!(!*closed.borrow(), "the connection stayed open");
+    }
+
+    #[test]
+    fn a_full_queue_closes_a_connection_that_is_only_pushed_to() {
+        let (out, _rx) = mpsc::channel(2);
+        let (close, closed) = watch::channel(false);
+        let conn = Conn {
+            out,
+            close,
+            attached: AtomicUsize::new(0),
+            subscribed: AtomicBool::new(false),
+        };
+        assert!(conn.push("a".into()) && conn.push("b".into()));
+        assert!(!conn.push("c".into()));
+        assert!(*closed.borrow());
+    }
 }

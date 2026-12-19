@@ -307,6 +307,12 @@ async fn a_submitted_job_runs_without_a_client_and_its_events_replay_without_gap
     let done = wait_for(&mgr, &job.id, "done", |j| j.state == "done").await?;
     assert_eq!(hits(&seen, "/health"), 1);
     assert_eq!(done.stop_reason.as_deref(), Some("answered"));
+    // The request left a row in the egress log, tagged with the job and the tool call.
+    let egress = mgr.runtime(&dir)?.store.egress_for_job(&job.id)?;
+    assert_eq!(egress.len(), 1, "{egress:?}");
+    assert_eq!(egress[0].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(egress[0].path.as_deref(), Some("/health"));
+    assert_eq!(egress[0].decision, "allowed");
 
     let all = collect_events(&mgr, &job.id, None).await;
     let seqs: Vec<u64> = all.iter().map(|(s, _)| *s).collect();

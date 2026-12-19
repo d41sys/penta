@@ -114,8 +114,16 @@ impl JobApprover {
                 approval_id: requested.row.id,
                 already_pending: requested.duplicate,
             },
-            // The same call was asked before (a restart replayed it) and answered.
-            ApprovalState::Approved => ToolDecision::Allow,
+            // The same call was asked before (a restart replayed it) and answered. An answer
+            // is never a license to run here: the loop delivers it, checks the call ledger and
+            // runs the call at most once. Delivered means the call was settled already.
+            ApprovalState::Approved if requested.row.delivered => ToolDecision::Reject {
+                message: Some("this call was already settled earlier; it was not run again".into()),
+            },
+            ApprovalState::Approved => ToolDecision::Deferred {
+                approval_id: requested.row.id,
+                already_pending: true,
+            },
             ApprovalState::Rejected | ApprovalState::Expired | ApprovalState::Cancelled => {
                 ToolDecision::Reject {
                     message: Some(requested.row.message.unwrap_or_else(|| {
@@ -124,5 +132,110 @@ impl JobApprover {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use domain::{init_workspace, load_manifest, save_manifest};
+    use policy::{Authorizer, Target};
+    use serde_json::json;
+
+    fn engagement() -> Engagement {
+        let mut e = Engagement::new(
+            "ENG-APPROVER",
+            Authorizer {
+                name: "Test Authorizer".into(),
+                organization: "Test Org".into(),
+                contact: "test@example.test".into(),
+                reference: None,
+            },
+            vec![Target::Host("127.0.0.1".into())],
+            0,
+            i64::MAX / 2,
+        );
+        e.rules.allow_loopback_lab = true;
+        e
+    }
+
+    fn approver(mode: ApprovalMode) -> (tempfile::TempDir, JobApprover) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ws");
+        let layout = init_workspace(&dir, "approver", &["127.0.0.1".to_string()]).unwrap();
+        let mut manifest = load_manifest(&layout).unwrap();
+        let engagement = engagement();
+        manifest.engagement = Some(engagement.clone());
+        save_manifest(&layout, &manifest).unwrap();
+        let runtime = WorkspaceRuntime::open(&dir).unwrap();
+        let scope = runtime.scope();
+        let approver = JobApprover {
+            runtime,
+            job_id: "j1".into(),
+            mode,
+            ttl: None,
+            engagement: Some(Arc::new(engagement)),
+            scope,
+        };
+        (root, approver)
+    }
+
+    fn post(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: "http_request".into(),
+            arguments: json!({ "method": "POST", "url": "http://127.0.0.1:9/order" }),
+        }
+    }
+
+    #[test]
+    fn an_engagement_that_asks_parks_the_call_even_when_the_job_asks_for_nothing() {
+        let (_root, approver) = approver(ApprovalMode::Auto);
+        let decision = approver.decide(&post("c1"));
+        assert!(
+            matches!(decision, ToolDecision::Deferred { .. }),
+            "{decision:?}"
+        );
+        let rows = approver
+            .runtime
+            .store
+            .list_approvals(None, Some("j1"), 10)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].origin, "effect");
+        assert_eq!(rows[0].state, ApprovalState::Pending);
+    }
+
+    #[test]
+    fn a_replayed_call_whose_request_was_approved_is_delivered_not_allowed() {
+        let (_root, approver) = approver(ApprovalMode::Auto);
+        let ToolDecision::Deferred { approval_id, .. } = approver.decide(&post("c1")) else {
+            panic!("the call should park");
+        };
+        approver
+            .runtime
+            .inbox
+            .resolve(
+                &approval_id,
+                &agent::Decision::Approve,
+                "test",
+                crate::jobs::now_ms(),
+            )
+            .unwrap();
+        // The job crashed after the call ran and before the answer was delivered.
+        let replay = approver.decide(&post("c1"));
+        assert!(
+            matches!(replay, ToolDecision::Deferred { .. }),
+            "an answered request is handed to the loop to settle, never allowed here: {replay:?}"
+        );
+        // Once delivered, the call was settled; asking again does not run it.
+        approver
+            .runtime
+            .store
+            .mark_approval_delivered(&approval_id)
+            .unwrap();
+        let again = approver.decide(&post("c1"));
+        assert!(matches!(again, ToolDecision::Reject { .. }), "{again:?}");
     }
 }

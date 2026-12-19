@@ -32,7 +32,10 @@ pub use effect::{
     ActionPreview, EffectAction, EffectClass, EffectRules, EffectVerdict, ToolAction, classify,
     evaluate_effect,
 };
-pub use egress_log::{EgressDecision, EgressRecord, EgressSink, EgressTag, MemoryEgressSink};
+pub use egress_log::{
+    EgressDecision, EgressRecord, EgressSink, EgressTag, EgressTarget, JobEgress, MemoryEgressSink,
+    current_job_egress, note_refused_for_current_job, resolve_for_current_job,
+};
 pub use engagement::{
     Authorizer, Engagement, EngagementError, HoursWindow, Rules, Target, TimeWindow,
     require_active_engagement,

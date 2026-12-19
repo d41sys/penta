@@ -2690,6 +2690,7 @@ dependencies = [
  "os",
  "policy",
  "protocol",
+ "proxy",
  "rand 0.9.5",
  "serde",
  "serde_json",

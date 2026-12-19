@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS agent_approvals (
     args_json TEXT NOT NULL,
     summary TEXT NOT NULL,
     reason TEXT NOT NULL,
-    origin TEXT NOT NULL CHECK (origin IN ('mode', 'rule')),
+    origin TEXT NOT NULL CHECK (origin IN ('mode', 'rule', 'effect')),
     effect TEXT NOT NULL DEFAULT 'mutating',
     truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
     state TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'rejected', 'expired', 'cancelled')),

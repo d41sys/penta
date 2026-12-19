@@ -567,6 +567,10 @@ struct CrashAt {
 }
 
 impl CallLedger for CrashAt {
+    fn status(&self, call_id: &str) -> Result<Option<domain::CallStatus>, AgentLoopError> {
+        self.inner.status(call_id)
+    }
+
     fn checkpoint(&self, snapshot: &Snapshot<'_>) -> Result<(), AgentLoopError> {
         self.inner.checkpoint(snapshot)
     }
@@ -778,5 +782,55 @@ async fn call_ids_a_provider_reuses_are_made_unique() -> TestResult {
         .collect();
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_kill_cannot_give_back_spend_the_snapshot_already_holds() -> TestResult {
+    let (addr, _) = target().await?;
+    let rig = Rig::new(addr)?;
+    rig.store.insert_job(&domain::JobRow::queued(
+        "j1",
+        "{}".into(),
+        "{}".into(),
+        "s".into(),
+        "o".into(),
+        0,
+        1,
+    ))?;
+    let budget = JobBudget::new(
+        BudgetLimits::default(),
+        Spent::default(),
+        None,
+        OnLimit::Pause,
+        Arc::new(SystemClock::new()),
+    );
+    let reader = {
+        let budget = budget.clone();
+        Arc::new(move || budget.spent())
+    };
+    let backend = Script::new(vec![reply("", vec![http(addr, "c1", "GET", "/a")], 14_000)]);
+    let crashed = rig
+        .run(
+            backend.as_ref(),
+            AutonomousRunOptions {
+                approver: Some(allow_all()),
+                gate: Some(budget.clone()),
+                // The process dies right after the call, before any timer could save the spend.
+                ledger: Some(Arc::new(CrashAt {
+                    inner: StoreLedger::new(rig.store.clone(), "j1").with_spend(reader),
+                    call_id: "c1",
+                })),
+                ..AutonomousRunOptions::default()
+            },
+        )
+        .await;
+    assert!(crashed.is_err());
+    let stored: Spent =
+        serde_json::from_str(&rig.store.get_job("j1")?.ok_or("no job")?.spent_json)?;
+    assert!(
+        stored.tokens >= 14_000,
+        "the spend of the turn that made the call is stored: {stored:?}"
+    );
     Ok(())
 }
