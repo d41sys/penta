@@ -374,6 +374,18 @@ mod tests {
         let blobs = domain::blobs::BlobStore::open(blob_dir.join("live"))?;
         let replay_blobs = domain::blobs::BlobStore::open(blob_dir.join("replay"))?;
         let cfg = AutonomousConfig::new("sess-idor-live");
+        let engagement = policy::Engagement::new(
+            "ENG-TEST",
+            policy::Authorizer {
+                name: "Test Authorizer".to_string(),
+                organization: String::new(),
+                contact: String::new(),
+                reference: None,
+            },
+            vec![policy::Target::Host("127.0.0.1".to_string())],
+            0,
+            i64::MAX / 2,
+        );
         let summary = run_autonomous_loop(
             &backend,
             &cfg,
@@ -384,6 +396,7 @@ mod tests {
             &bus,
             &vault,
             None,
+            Some(&engagement),
         )
         .await?;
 
@@ -420,6 +433,7 @@ mod tests {
             &bus,
             &vault,
             None,
+            Some(&engagement),
         )
         .await?;
         std::fs::remove_dir_all(&blob_dir)?;

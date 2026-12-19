@@ -2,6 +2,8 @@
 //! running tool, store failures that end a run, context-overflow retries, cut-off replies and
 //! tool arguments that do not match the schema.
 
+mod common;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -90,6 +92,14 @@ impl LlmBackend for Scripted {
             }
             (self.script)(index, messages, tools)
         })
+    }
+}
+
+/// Default options with an engagement in force, which an `Act` run needs to start.
+fn act_options() -> AutonomousRunOptions {
+    AutonomousRunOptions {
+        engagement: Some(common::active_engagement()),
+        ..AutonomousRunOptions::default()
     }
 }
 
@@ -297,7 +307,7 @@ async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResu
                 events.push(e);
             }
         })),
-        ..AutonomousRunOptions::default()
+        ..act_options()
     };
     let mut config = AutonomousConfig::new("long-run");
     config.max_turns = 210;
@@ -407,7 +417,7 @@ async fn abort_stops_a_running_tool_within_a_second() -> TestResult {
         &env.ctx(),
         &AutonomousRunOptions {
             cancel: Some(cancel),
-            ..AutonomousRunOptions::default()
+            ..act_options()
         },
     )
     .await?;
@@ -470,7 +480,7 @@ async fn a_failed_turn_record_ends_the_run_and_shows_in_the_log() -> TestResult 
         &AutonomousConfig::new("store-fail"),
         "Hi",
         &env.ctx(),
-        &AutonomousRunOptions::default(),
+        &act_options(),
     )
     .await;
     assert!(matches!(outcome, Err(AgentLoopError::Store(ref m)) if m.contains("LLM turn")));
@@ -499,7 +509,7 @@ async fn a_failed_tool_write_ends_the_run() -> TestResult {
         &AutonomousConfig::new("tool-store-fail"),
         "Cover it",
         &env.ctx(),
-        &AutonomousRunOptions::default(),
+        &act_options(),
     )
     .await;
     assert!(matches!(outcome, Err(AgentLoopError::Store(ref m)) if m.contains("coverage entry")));
@@ -530,7 +540,7 @@ async fn context_overflow_retries_with_tool_results_cut_to_2_kib() -> TestResult
         &AutonomousConfig::new("overflow"),
         "Probe",
         &env.ctx(),
-        &AutonomousRunOptions::default(),
+        &act_options(),
     )
     .await?;
     assert_eq!(summary.stop_reason, StopReason::Answered);
@@ -553,7 +563,7 @@ async fn context_overflow_that_never_clears_fails_the_run() -> TestResult {
         &AutonomousConfig::new("overflow-fail"),
         "Probe",
         &env.ctx(),
-        &AutonomousRunOptions::default(),
+        &act_options(),
     )
     .await;
     assert!(matches!(
@@ -579,7 +589,7 @@ async fn a_reply_cut_at_the_cap_is_not_an_answer() -> TestResult {
         &AutonomousConfig::new("cut-off"),
         "Write the report",
         &env.ctx(),
-        &AutonomousRunOptions::default(),
+        &act_options(),
     )
     .await?;
     assert_eq!(summary.stop_reason, StopReason::CutOff);
@@ -611,7 +621,7 @@ async fn a_tool_call_cut_at_the_cap_does_not_run() -> TestResult {
         &AutonomousConfig::new("cut-call"),
         "Cover it",
         &env.ctx(),
-        &AutonomousRunOptions::default(),
+        &act_options(),
     )
     .await?;
     assert_eq!(summary.tool_calls_executed, 0);
@@ -647,7 +657,7 @@ async fn arguments_that_miss_the_schema_go_back_to_the_model() -> TestResult {
         &AutonomousConfig::new("bad-args"),
         "Probe",
         &env.ctx(),
-        &AutonomousRunOptions::default(),
+        &act_options(),
     )
     .await?;
     assert_eq!(summary.tool_calls_executed, 0);
@@ -837,14 +847,9 @@ async fn message_count_alone_never_asks_the_model_for_a_summary() -> TestResult 
     let mut config = AutonomousConfig::new("count-only");
     config.max_turns = 40;
     config.max_history_messages = 8;
-    let summary = run_autonomous_loop_with_options(
-        &backend,
-        &config,
-        "Probe",
-        &env.ctx(),
-        &AutonomousRunOptions::default(),
-    )
-    .await?;
+    let summary =
+        run_autonomous_loop_with_options(&backend, &config, "Probe", &env.ctx(), &act_options())
+            .await?;
     assert_eq!(summary.stop_reason, StopReason::Answered);
     assert_eq!(summary_requests(&backend), 0);
     assert!(backend.requests().iter().all(|(m, _)| m.len() <= 8 * 4 + 2));
@@ -859,14 +864,9 @@ async fn a_failed_summary_is_not_retried_every_turn() -> TestResult {
     let mut config = AutonomousConfig::new("summary-fails");
     config.max_turns = 50;
     config.max_history_messages = 100_000;
-    let summary = run_autonomous_loop_with_options(
-        &backend,
-        &config,
-        "Probe",
-        &env.ctx(),
-        &AutonomousRunOptions::default(),
-    )
-    .await?;
+    let summary =
+        run_autonomous_loop_with_options(&backend, &config, "Probe", &env.ctx(), &act_options())
+            .await?;
     assert_eq!(summary.stop_reason, StopReason::Answered);
     let attempts = summary_requests(&backend);
     assert!(
@@ -903,14 +903,9 @@ async fn replay_of_a_long_session_stays_in_sync_with_the_recording() -> TestResu
     let mut config = AutonomousConfig::new("long-replay");
     config.max_turns = 100;
     config.max_history_messages = 100_000;
-    let recorded = run_autonomous_loop_with_options(
-        &recorder,
-        &config,
-        "Probe",
-        &env.ctx(),
-        &AutonomousRunOptions::default(),
-    )
-    .await?;
+    let recorded =
+        run_autonomous_loop_with_options(&recorder, &config, "Probe", &env.ctx(), &act_options())
+            .await?;
     assert_eq!(recorded.final_answer, "recorded answer");
 
     let replay =
@@ -933,7 +928,7 @@ async fn replay_of_a_long_session_stays_in_sync_with_the_recording() -> TestResu
                     events.push(e);
                 }
             })),
-            ..AutonomousRunOptions::default()
+            ..act_options()
         },
     )
     .await?;
@@ -1052,7 +1047,7 @@ async fn a_summarizing_backend_reaches_the_summary_with_the_default_config() -> 
                     events.push(e);
                 }
             })),
-            ..AutonomousRunOptions::default()
+            ..act_options()
         },
     )
     .await?;

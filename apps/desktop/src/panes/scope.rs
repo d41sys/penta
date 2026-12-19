@@ -73,22 +73,6 @@ pub(crate) fn records_out_of_scope(store: &WorkspaceStore) -> bool {
         == Some(true)
 }
 
-/// The scope handed to the proxy: out-of-scope traffic passes through unrecorded, unless the
-/// operator chose to record it, which opens the scope (denylist and passive lock still hold).
-fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
-    if records_out_of_scope(store) {
-        ScopePolicy::new(
-            Vec::new(),
-            scope.deny_hosts().to_vec(),
-            scope.allow_loopback_lab(),
-        )
-        .with_passive_only_lock(scope.passive_only_lock())
-        .for_operator()
-    } else {
-        scope.for_operator()
-    }
-}
-
 /// The host lists a save replaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hosts {
@@ -171,7 +155,7 @@ impl Host {
                 save_desktop_scope(&store, &candidate)?;
                 *guard = candidate;
                 if let Some(running) = proxy.lock().await.as_ref() {
-                    running.update_scope(proxy_scope(&store, &guard));
+                    crate::host::push_scope(running, &store, &guard);
                 }
             }
             bus.publish(

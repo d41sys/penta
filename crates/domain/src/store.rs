@@ -37,12 +37,14 @@ pub use organizer::{
     OrganizerItem, OrganizerStatus,
 };
 mod code_review;
+mod egress;
 mod finding_priority;
 mod issues;
 mod review;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
 };
+pub use egress::EgressLogRow;
 pub use finding_priority::{
     CatalogStatus, EPSS_CATALOG, FindingCvss4Record, KEV_CATALOG, ProvenFinding,
 };
@@ -702,6 +704,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         finding_priority::MIGRATION_0029_NAME,
         finding_priority::MIGRATION_0029_SQL,
     ),
+    (egress::MIGRATION_0030_NAME, egress::MIGRATION_0030_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

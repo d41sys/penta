@@ -26,7 +26,7 @@ use super::model::{AgentEntry, ApprovalMode, Backend, ChatId, FinishReason, Setu
 use super::settings::{self, LlmKind};
 use super::{acp, chat, composer, list, mentor, meter, side};
 use crate::App;
-use crate::backend::approval_gate::gate_tool_call;
+use crate::backend::approval_gate::{decide_tool_call, gate_tool_call};
 use crate::host::{Host, now_ms};
 
 /// The model a send falls back to when no provider is linked: a local Ollama's.
@@ -493,6 +493,7 @@ impl RunPlan {
             goal: self.goal.clone().filter(|_| self.setup.mode.acts()),
             context_documents: docs,
             mode: self.setup.mode.run_mode(),
+            engagement: crate::host::workspace_engagement(&host.workspace_dir),
             ..AutonomousRunOptions::default()
         }
     }
@@ -692,6 +693,21 @@ fn build_approver(
     })
 }
 
+/// Why an agent that acts on the target cannot start, in words that say where to fix it; `None`
+/// when the workspace has an engagement in force.
+pub(crate) fn engagement_refusal(host: &Host) -> Option<String> {
+    const WHERE: &str = "Open Settings > Target > Engagement, name who authorized the testing and what it covers, and save.";
+    match crate::host::workspace_engagement(&host.workspace_dir) {
+        None => Some(format!(
+            "The agent needs an engagement record before it can act on a target: who authorized the testing, what it covers, and until when. {WHERE}"
+        )),
+        Some(record) => record
+            .check_active(now_ms())
+            .err()
+            .map(|e| format!("The engagement does not allow agent runs now ({e}). {WHERE}")),
+    }
+}
+
 /// The config of a run: the noise profile, and Settings > Agents > Run limits (unreadable ones
 /// run with the defaults). A request is counted with the same config it is sent with.
 pub(super) fn run_config(host: &Host, name: String, goal_mode: bool) -> AutonomousConfig {
@@ -786,15 +802,31 @@ async fn run_autonomous_task(req: RunRequest) {
         plan,
         cancel,
     } = req;
-    let policy = host.scope.lock().await.for_operator();
+    if plan.setup.mode.acts()
+        && let Some(why) = engagement_refusal(&host)
+    {
+        finish_with_error(&registry, &ui, chat_id, why);
+        persist_now(&host, &registry, chat_id).await;
+        return;
+    }
+    // The agent is held to the fail-closed policy: an empty allowlist reaches nothing, and what
+    // a name resolves to is checked against private ranges and the engagement's forbidden list.
+    let policy = host.scope.lock().await.clone();
     let vault = host.vault.lock().await.clone();
     let pacer = Arc::new(host.pacer.lock().await.clone());
-    let proxy_url = host
-        .proxy
-        .lock()
-        .await
-        .as_ref()
-        .map(|p| format!("http://{}", client_proxy_addr(p.addr)));
+    // The run's own port on the proxy: what the agent sends is logged with the run.
+    let job = host
+        .job_port(&format!("agent-{chat_id}-{}", now_ms()), &[])
+        .await;
+    let proxy_url = match &job {
+        Some(job) => job.addr().map(|a| format!("http://{a}")),
+        None => host
+            .proxy
+            .lock()
+            .await
+            .as_ref()
+            .map(|p| format!("http://{}", client_proxy_addr(p.addr))),
+    };
 
     let resolved = tokio::task::spawn_blocking({
         let host = Arc::clone(&host);
@@ -836,6 +868,7 @@ async fn run_autonomous_task(req: RunRequest) {
     let event_reg = Arc::clone(&registry);
     let event_ui = ui.clone();
 
+    let rules_store = host.store.clone();
     let options = AutonomousRunOptions {
         pacer: Some(pacer),
         cancel: Some(cancel),
@@ -845,6 +878,15 @@ async fn run_autonomous_task(req: RunRequest) {
             ui.clone(),
             chat_id,
         )),
+        // The operator's saved approval rules: a Deny rule refuses a call outright. An Allow
+        // rule does not skip the approval prompt; the approver above still asks.
+        approval_rule: Some(Arc::new(move |call: &ToolCall| {
+            match decide_tool_call(&rules_store, &call.name, &call.arguments.to_string()) {
+                Some(PolicyDecision::Allow) => Some(policy::ApprovalRuleAction::Allow),
+                Some(PolicyDecision::Deny { .. }) => Some(policy::ApprovalRuleAction::Deny),
+                Some(PolicyDecision::RequireApproval { .. }) | None => None,
+            }
+        })),
         stream_callback: Some(Arc::new(move |chunk: AgentStreamChunk| {
             if chunk.delta_text.is_empty() {
                 return;
@@ -872,7 +914,7 @@ async fn run_autonomous_task(req: RunRequest) {
                             text: content,
                         });
                     }
-                    AgentRunEvent::ToolCall { call } => {
+                    AgentRunEvent::ToolCall { call, .. } => {
                         task.stream_text.clear();
                         task.push(AgentEntry::Tool {
                             at_ms: now_ms(),
@@ -977,6 +1019,9 @@ fn error_words(name: &str, kind: LlmKind, base_url: &str, err: &AgentLoopError) 
     match err {
         AgentLoopError::TokenBudgetExceeded { used, limit } => format!(
             "This turn used {used} of the {limit} tokens a run may spend. Raise the limit in Settings > Agents > Run limits, or start a new chat."
+        ),
+        AgentLoopError::Engagement(e) => format!(
+            "The engagement does not allow this run ({e}). Open Settings > Target > Engagement to set it."
         ),
         other => provider_error_words(name, kind, base_url, &other.to_string()),
     }

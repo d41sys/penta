@@ -1,7 +1,8 @@
 //! Dial-time DNS resolution & IP pinning via `hickory-resolver` to block DNS rebinding & SSRF.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
 
 use hickory_resolver::TokioResolver;
 use thiserror::Error;
@@ -28,6 +29,8 @@ pub enum DnsPinError {
     ForbiddenIp { host: String, ip: IpAddr },
     #[error("no addresses resolved for '{host}'")]
     NoAddresses { host: String },
+    #[error("DNS answer for '{host}' changed address class during the job: {detail}")]
+    Rebound { host: String, detail: String },
 }
 
 /// Resolves hostnames at dial time and pins connections strictly to verified IP addresses.
@@ -102,6 +105,23 @@ impl PinnedResolver {
         Ok(addrs)
     }
 
+    /// [`Self::resolve_and_pin`], then hold the answer to what this job saw first for `host`
+    /// (see [`JobPins`]). A name allowed only through a `*.` rule must resolve to public
+    /// addresses.
+    pub async fn resolve_and_pin_for_job(
+        &self,
+        pins: &JobPins,
+        policy: &ScopePolicy,
+        host: &str,
+        port: u16,
+        risk: ActionRisk,
+    ) -> Result<Vec<SocketAddr>, DnsPinError> {
+        let addrs = self.resolve_and_pin(policy, host, port, risk).await?;
+        let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+        pins.check(host, &ips, policy.matched_only_by_wildcard(host))?;
+        Ok(addrs)
+    }
+
     /// Re-validate an HTTP redirect destination URL at hop time.
     /// Strictly requires `http` or `https` scheme before scope + dial-time IP validation.
     pub async fn validate_redirect(
@@ -153,6 +173,82 @@ impl PinnedResolver {
     }
 }
 
+/// What one job saw when it first resolved a name.
+#[derive(Debug)]
+struct PinEntry {
+    internal_class: bool,
+    addrs: BTreeSet<IpAddr>,
+}
+
+/// Private, loopback, link-local or unspecified: an address inside the host or its network.
+fn is_internal_class(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// The DNS answers a job has seen, per name. The first answer fixes whether the name is
+/// public or internal; a later answer that changes that class (a public name turning private
+/// is the rebinding attack) is refused, as is any internal address for a wildcard-allowed
+/// name. Addresses within the same class may rotate (CDNs do) and are added to the pin.
+#[derive(Debug, Default)]
+pub struct JobPins {
+    by_name: Mutex<HashMap<String, PinEntry>>,
+}
+
+impl JobPins {
+    /// Check `ips`, the answer for `host`, against the pin, and record it.
+    pub fn check(&self, host: &str, ips: &[IpAddr], public_only: bool) -> Result<(), DnsPinError> {
+        let rebound = |detail: &str| DnsPinError::Rebound {
+            host: host.to_string(),
+            detail: detail.to_string(),
+        };
+        let any_internal = ips.iter().any(|ip| is_internal_class(*ip));
+        let all_internal = !ips.is_empty() && ips.iter().all(|ip| is_internal_class(*ip));
+        if public_only && any_internal {
+            return Err(rebound(
+                "a name allowed by a wildcard rule resolved to an internal address",
+            ));
+        }
+        if any_internal && !all_internal {
+            return Err(rebound("the answer mixes public and internal addresses"));
+        }
+        let mut by_name = self
+            .by_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        match by_name.get_mut(&key) {
+            None => {
+                by_name.insert(
+                    key,
+                    PinEntry {
+                        internal_class: all_internal,
+                        addrs: ips.iter().copied().collect(),
+                    },
+                );
+            }
+            Some(entry) if entry.internal_class != all_internal => {
+                return Err(rebound(if all_internal {
+                    "a public name now resolves to an internal address"
+                } else {
+                    "an internal name now resolves to a public address"
+                }));
+            }
+            Some(entry) => entry.addrs.extend(ips.iter().copied()),
+        }
+        Ok(())
+    }
+}
+
 fn format_host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -176,8 +272,68 @@ fn parse_http_redirect_url(location_url: &str) -> Result<Url, DnsPinError> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().expect("ip literal")
+    }
+
+    #[test]
+    fn job_pins_refuse_a_public_name_turning_internal() {
+        let pins = JobPins::default();
+        assert!(
+            pins.check("api.example", &[ip("93.184.216.34")], false)
+                .is_ok()
+        );
+        for bad in ["127.0.0.1", "10.0.0.7", "169.254.169.254", "::1", "fd00::1"] {
+            assert!(
+                matches!(
+                    pins.check("API.example", &[ip(bad)], false),
+                    Err(DnsPinError::Rebound { .. })
+                ),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            pins.check("api.example", &[ip("93.184.216.34"), ip("10.0.0.7")], false),
+            Err(DnsPinError::Rebound { .. })
+        ));
+    }
+
+    #[test]
+    fn job_pins_allow_rotation_within_a_class_and_keep_names_apart() {
+        let pins = JobPins::default();
+        assert!(
+            pins.check("cdn.example", &[ip("93.184.216.34")], false)
+                .is_ok()
+        );
+        assert!(
+            pins.check("cdn.example", &[ip("93.184.216.99")], false)
+                .is_ok()
+        );
+        // A lab name that is internal from the start stays internal.
+        assert!(pins.check("lab.example", &[ip("127.0.0.1")], false).is_ok());
+        assert!(pins.check("lab.example", &[ip("127.0.0.1")], false).is_ok());
+        assert!(matches!(
+            pins.check("lab.example", &[ip("93.184.216.34")], false),
+            Err(DnsPinError::Rebound { .. })
+        ));
+    }
+
+    #[test]
+    fn wildcard_allowed_names_must_be_public() {
+        let pins = JobPins::default();
+        assert!(matches!(
+            pins.check("x.corp.example", &[ip("127.0.0.1")], true),
+            Err(DnsPinError::Rebound { .. })
+        ));
+        assert!(
+            pins.check("x.corp.example", &[ip("93.184.216.34")], true)
+                .is_ok()
+        );
+    }
 
     #[test]
     fn format_host_port_brackets_bare_ipv6_literals() {

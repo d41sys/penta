@@ -21,8 +21,10 @@ use domain::{
 };
 use plugins::mcp_http::RemoteMcpServerConfig;
 use policy::{
-    ActionRisk, EgressPacer, NoiseProfile, PinnedResolver, PolicyDecision, ScopePolicy,
-    frame_untrusted_output, generate_run_nonce,
+    ActionRisk, ApprovalRuleAction, EffectAction, EffectClass, EffectVerdict, EgressPacer,
+    Engagement, EngagementError, NoiseProfile, PinnedResolver, PolicyDecision, ScopePolicy,
+    ToolAction, evaluate_effect, frame_untrusted_output, generate_run_nonce,
+    require_active_engagement,
 };
 use protect::AgentVaultBroker;
 use proxy::{ReplayOptions, ReplayRequest, ToolSource, diff_role_replay, replay_with_options};
@@ -114,6 +116,9 @@ pub enum AgentLoopError {
     ReplayExhausted,
     #[error("workspace store error: {0}")]
     Store(String),
+    /// The run has no engagement record to act under, or the engagement is over.
+    #[error("no active engagement: {0}")]
+    Engagement(#[from] EngagementError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,7 +585,17 @@ pub struct AutonomousRunOptions {
     /// run offline: `knowledge_lookup` answers from the bundled index and `exploit_search` is
     /// not offered.
     pub intel: Option<Arc<IntelClient>>,
+    /// The authorization an `Act` run works under. Without an active one the run does not
+    /// start, and it stops at the first tool call after the engagement ends. Its effect rules
+    /// decide which tool calls run, ask the operator, or are refused.
+    pub engagement: Option<Arc<Engagement>>,
+    /// The operator's saved approval rules, looked up per call. A rule can relax a call that
+    /// would ask; it never relaxes one the engagement refuses.
+    pub approval_rule: Option<ApprovalRuleLookup>,
 }
+
+/// Looks up the saved approval rule that matches a tool call.
+pub type ApprovalRuleLookup = Arc<dyn Fn(&ToolCall) -> Option<ApprovalRuleAction> + Send + Sync>;
 
 /// What a run may do. `Act` is the autonomous agent. `Ask` answers a question and `Plan` writes a
 /// plan, both with only the tools that read the workspace. `Mentor` explains and coaches with no
@@ -645,8 +660,14 @@ pub type ToolApprover =
 pub enum AgentRunEvent {
     /// Text of a model reply (sent before its tool calls run).
     Assistant { content: String },
-    /// The model asked for this call; approval (if any) comes next.
-    ToolCall { call: ToolCall },
+    /// The model asked for this call; approval (if any) comes next. `effect` is the effect
+    /// gate's verdict for a call that reaches the target, with a preview of exactly what would
+    /// be sent.
+    ToolCall {
+        call: ToolCall,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effect: Option<EffectVerdict>,
+    },
     ToolResult {
         call_id: String,
         result: String,
@@ -705,6 +726,86 @@ pub fn tool_reaches_target(tool: &str) -> bool {
     !WORKSPACE_ONLY_TOOLS.contains(&tool)
 }
 
+/// What the effect gate looks at in a tool call that reaches the target.
+enum GateAction {
+    Http {
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    },
+    Mcp {
+        tool: String,
+        /// `Read` for a tool its server pin marks read-only; `None` otherwise.
+        declared: Option<EffectClass>,
+    },
+}
+
+impl GateAction {
+    /// The requests a call sends. `verify_poc` sends its attack and its control (and replays the
+    /// attack); every other target-reaching call sends one.
+    fn all(call: &ToolCall, remote_mcp: Option<&RemoteMcpRegistry>) -> Vec<Self> {
+        if call.name == "verify_poc" {
+            return ["attack", "control"]
+                .into_iter()
+                .map(|key| Self::http(&call.arguments[key]))
+                .collect();
+        }
+        if !tool_reaches_target(&call.name) {
+            return Vec::new();
+        }
+        vec![match call.name.as_str() {
+            "http_request" | "diff_auth_roles" => Self::http(&call.arguments),
+            tool => Self::Mcp {
+                tool: tool.to_string(),
+                declared: remote_mcp
+                    .and_then(|r| r.get_pin(tool))
+                    .filter(|pin| pin.read_only)
+                    .map(|_| EffectClass::Read),
+            },
+        }]
+    }
+
+    fn http(args: &Value) -> Self {
+        let headers = args
+            .get("headers")
+            .and_then(|h| serde_json::from_value::<HeaderList>(h.clone()).ok())
+            .map(|h| {
+                h.iter()
+                    .map(|(n, v)| (n.to_string(), v.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self::Http {
+            method: args["method"].as_str().unwrap_or("GET").to_string(),
+            url: args["url"].as_str().unwrap_or_default().to_string(),
+            headers,
+            body: args["body"].as_str().map(|b| b.as_bytes().to_vec()),
+        }
+    }
+
+    fn evaluate(&self, engagement: &Engagement, scope: &ScopePolicy) -> EffectVerdict {
+        let action = match self {
+            Self::Http {
+                method,
+                url,
+                headers,
+                body,
+            } => ToolAction::Http {
+                method,
+                url,
+                headers,
+                body: body.as_deref(),
+            },
+            Self::Mcp { tool, declared } => ToolAction::Mcp {
+                tool,
+                declared: *declared,
+            },
+        };
+        evaluate_effect(&action, &engagement.rules.effects, scope)
+    }
+}
+
 impl fmt::Debug for AutonomousRunOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AutonomousRunOptions")
@@ -725,6 +826,11 @@ impl fmt::Debug for AutonomousRunOptions {
             .field("on_event", &self.on_event.as_ref().map(|_| "<callback>"))
             .field("mode", &self.mode)
             .field("intel", &self.intel.is_some())
+            .field("engagement", &self.engagement.as_ref().map(|e| &e.id))
+            .field(
+                "approval_rule",
+                &self.approval_rule.as_ref().map(|_| "<lookup>"),
+            )
             .finish()
     }
 }
@@ -733,6 +839,12 @@ impl AutonomousRunOptions {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_engagement(mut self, engagement: Arc<Engagement>) -> Self {
+        self.engagement = Some(engagement);
+        self
     }
 
     #[must_use]
@@ -1086,9 +1198,10 @@ pub async fn run_autonomous_loop(
     bus: &EventBus,
     vault: &CredentialVault,
     proxy_url: Option<&str>,
+    engagement: Option<&Engagement>,
 ) -> Result<AutonomousRunSummary, AgentLoopError> {
     run_autonomous_loop_with_vault(
-        backend, config, objective, policy, store, blobs, bus, vault, None, proxy_url,
+        backend, config, objective, policy, store, blobs, bus, vault, None, proxy_url, engagement,
     )
     .await
 }
@@ -1107,6 +1220,7 @@ pub async fn run_autonomous_loop_with_vault(
     vault: &CredentialVault,
     vault_broker: Option<&AgentVaultBroker>,
     proxy_url: Option<&str>,
+    engagement: Option<&Engagement>,
 ) -> Result<AutonomousRunSummary, AgentLoopError> {
     let ctx = AutonomousContext {
         policy,
@@ -1117,7 +1231,10 @@ pub async fn run_autonomous_loop_with_vault(
         vault_broker,
         proxy_url,
     };
-    let options = AutonomousRunOptions::default();
+    let options = AutonomousRunOptions {
+        engagement: engagement.map(|e| Arc::new(e.clone())),
+        ..AutonomousRunOptions::default()
+    };
     run_autonomous_loop_with_options(backend, config, objective, &ctx, &options).await
 }
 
@@ -1339,6 +1456,15 @@ pub async fn run_autonomous_loop_with_options(
     ctx: &AutonomousContext<'_>,
     options: &AutonomousRunOptions,
 ) -> Result<AutonomousRunSummary, AgentLoopError> {
+    // An agent that can act on the target needs an engagement that is in force right now.
+    let engagement = if options.mode == RunMode::Act {
+        Some(require_active_engagement(
+            options.engagement.as_deref(),
+            now_ms(),
+        )?)
+    } else {
+        None
+    };
     let run_nonce = generate_run_nonce();
     let pacer = options
         .pacer
@@ -1569,7 +1695,20 @@ pub async fn run_autonomous_loop_with_options(
                 skip(&mut messages, CANCELLED_NOT_RUN.into());
                 continue;
             }
-            emit(AgentRunEvent::ToolCall { call: call.clone() });
+            if let Some(engagement) = engagement {
+                engagement.check_active(now_ms())?;
+            }
+            // The strictest verdict of the requests the call sends decides.
+            let verdict = engagement.and_then(|engagement| {
+                GateAction::all(call, options.remote_mcp.as_deref())
+                    .iter()
+                    .map(|action| action.evaluate(engagement, ctx.policy))
+                    .max_by_key(|v| v.action)
+            });
+            emit(AgentRunEvent::ToolCall {
+                call: call.clone(),
+                effect: verdict.clone(),
+            });
             if reply_cut_off {
                 skip(
                     &mut messages,
@@ -1621,6 +1760,37 @@ pub async fn run_autonomous_loop_with_options(
                     content: "Recorded.".into(),
                 });
                 continue;
+            }
+            if let Some(verdict) = &verdict {
+                let rule = options
+                    .approval_rule
+                    .as_ref()
+                    .and_then(|lookup| lookup(call));
+                match verdict.with_approval_rule(rule) {
+                    EffectAction::Block => {
+                        skip(
+                            &mut messages,
+                            format!(
+                                "Refused by the engagement rules ({}): {}. The tool did not run.",
+                                verdict.class.as_str(),
+                                verdict.reason
+                            ),
+                        );
+                        continue;
+                    }
+                    EffectAction::Ask if options.approver.is_none() => {
+                        skip(
+                            &mut messages,
+                            format!(
+                                "This {} call needs the operator's approval and no operator is available ({}). The tool did not run.",
+                                verdict.class.as_str(),
+                                verdict.reason
+                            ),
+                        );
+                        continue;
+                    }
+                    EffectAction::Ask | EffectAction::Allow => {}
+                }
             }
             if let Some(approver) = &options.approver {
                 let decision = tokio::select! {

@@ -36,6 +36,8 @@ impl AcpWhiteboxAgent {
             search_path: self.search_path.clone(),
             proxy_url: None,
             ca_cert_path: None,
+            sandbox: None,
+            egress: None,
         }
     }
 }

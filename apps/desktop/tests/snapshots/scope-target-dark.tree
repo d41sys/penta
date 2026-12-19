@@ -342,7 +342,7 @@ generic #shell @0,0,900,600
        generic @404.2,126.75,388.8,0
        button #settings-file @801,112.75,28,28 lb="Show settings.json, your settings as a file" tab tip="Show settings.json, your settings as a file"
         image @808,119.75,14,14 deco
-      generic #settings-scroll @277,156.75,568,322.5 sc=0,0,0,483.5
+      generic #settings-scroll @277,156.75,568,322.5 sc=0,0,0,2062.5
        generic #settings-scroll-fades @277,156.75,0,0
         generic #settings-scroll-fade-bottom @277,457.75,0,0
          image @277,458.25,568,0 deco trim_end=1 trim_start=0
@@ -367,7 +367,7 @@ generic #shell @0,0,900,600
          image @277,477.25,568,0 deco trim_end=1 trim_start=0
          image @277,478.25,568,0 deco trim_end=1 trim_start=0
          image @277,479.25,568,0 deco trim_end=1 trim_start=0
-       generic #settings-scope @293,156.75,536,790
+       generic #settings-scope @293,156.75,536,2369
         generic #settings-scope-0 @293,156.75,536,347
          generic @293,156.75,536,20
           text @293,156.75,536,20 t="Hosts"
@@ -456,6 +456,204 @@ generic #shell @0,0,900,600
                 text @504.68,886.75,112.64,16 t="Edit rules in Scope"
          generic #settings-scope-2-notes @293,930.75,536,16
           text @309,930.75,504,16 t="Saving here keeps the rules. Edit them in the Scope pane."
+        generic #settings-scope-3 @293,970.75,536,541
+         generic @293,970.75,536,20
+          text @293,970.75,536,20 t="Engagement"
+         generic @293,998.75,536,513
+          generic @293,998.75,536,1
+          generic #settings-scope-3-group @293,999.75,536,512
+           generic #settings-scope-3-rows @309,999.75,504,512
+            generic #settings-eng-status @309,999.75,504,92
+             generic @309,1011.75,504,36
+              text @309,1011.75,40.98,18 t="Status"
+              text @309,1031.75,345.06,16 t="Agent runs that act on a target need an engagement in force."
+             generic @309,1059.75,504,20
+              generic @309,1059.75,101.33,20
+               text @318,1063.25,83.33,13 t="No engagement"
+            generic @309,1091.75,504,1
+            generic #settings-row-eng-name @309,1092.75,504,104
+             generic @309,1104.75,504,36
+              text @309,1104.75,87.84,18 t="Authorized by"
+              text @309,1124.75,214.69,16 t="The person who approved the testing."
+             generic @309,1152.75,504,32
+              generic #settings-eng-name @309,1152.75,504,32
+               textbox #settings-eng-name:input @319,1153.75,484,30 lb="Authorized by" v="" ph="Ada Lovelace" tab sc=0,0,0,0 end
+            generic @309,1196.75,504,1
+            generic #settings-row-eng-org @309,1197.75,504,104
+             generic @309,1209.75,504,36
+              text @309,1209.75,80.9,18 t="Organization"
+              text @309,1229.75,148.39,16 t="Whose systems these are."
+             generic @309,1257.75,504,32
+              generic #settings-eng-org @309,1257.75,504,32
+               textbox #settings-eng-org:input @319,1258.75,484,30 lb="Organization" v="" ph="Acme Corp" tab sc=0,0,0,0 end
+            generic @309,1301.75,504,1
+            generic #settings-row-eng-contact @309,1302.75,504,104
+             generic @309,1314.75,504,36
+              text @309,1314.75,50.18,18 t="Contact"
+              text @309,1334.75,303.59,16 t="How to reach the authorizer if something goes wrong."
+             generic @309,1362.75,504,32
+              generic #settings-eng-contact @309,1362.75,504,32
+               textbox #settings-eng-contact:input @319,1363.75,484,30 lb="Contact" v="" ph="security@acme.example" tab sc=0,0,0,0 end
+            generic @309,1406.75,504,1
+            generic #settings-row-eng-ref @309,1407.75,504,104
+             generic @309,1419.75,504,36
+              text @309,1419.75,64.12,18 t="Reference"
+              text @309,1439.75,313.86,16 t="The contract, ticket or rules-of-engagement document."
+             generic @309,1467.75,504,32
+              generic #settings-eng-ref @309,1467.75,504,32
+               textbox #settings-eng-ref:input @319,1468.75,484,30 lb="Reference" v="" ph="SOW-2026-114" tab sc=0,0,0,0 end
+        generic #settings-scope-4 @293,1535.75,536,436
+         generic @293,1535.75,536,20
+          text @293,1535.75,536,20 t="Coverage"
+         generic @293,1563.75,536,408
+          generic @293,1563.75,536,1
+          generic #settings-scope-4-group @293,1564.75,536,407
+           generic #settings-scope-4-rows @309,1564.75,504,407
+            generic #settings-row-eng-targets @309,1564.75,504,120
+             generic @309,1576.75,504,52
+              text @309,1576.75,47.47,18 t="Targets"
+              text @309,1596.75,478.58,32 t="Hosts, CIDR ranges or repositories the engagement covers, separated by commas. A bare * is refused. These become the scope."
+             generic @309,1640.75,504,32
+              generic #settings-eng-targets @309,1640.75,504,32
+               textbox #settings-eng-targets:input @319,1641.75,484,30 lb="Targets" v="" ph="app.acme.example, 10.20.0.0/24" tab sc=0,0,0,0 end
+            generic @309,1684.75,504,1
+            generic #settings-row-eng-days @309,1685.75,504,120
+             generic @309,1697.75,504,52
+              text @309,1697.75,95.86,18 t="Valid for (days)"
+              text @309,1717.75,492.78,32 t="The engagement ends this many days after you save. Leave it alone to keep the current end date."
+             generic @309,1761.75,504,32
+              generic #settings-eng-days @309,1761.75,504,32
+               textbox #settings-eng-days:input @319,1762.75,484,30 lb="Valid for (days)" v="30" ph="30" sel=[2,2] caret=2 tab sc=0,0,0,0 end
+            generic @309,1805.75,504,1
+            generic #settings-row-eng-rps @309,1806.75,504,104
+             generic @309,1818.75,504,36
+              text @309,1818.75,132.73,18 t="Requests per second"
+              text @309,1838.75,326.43,16 t="A ceiling for everything Penta sends. Empty for no ceiling."
+             generic @309,1866.75,504,32
+              generic #settings-eng-rps @309,1866.75,504,32
+               textbox #settings-eng-rps:input @319,1867.75,484,30 lb="Requests per second" v="" ph="10" tab sc=0,0,0,0 end
+            generic @309,1910.75,504,1
+            generic #settings-row-eng-passive @309,1911.75,504,60
+             generic @309,1923.75,452,36
+              text @309,1923.75,77.86,18 t="Passive only"
+              text @309,1943.75,240.33,16 t="Only reads run. Everything else is blocked."
+             generic @777,1931.75,36,20
+              switch #settings-eng-passive @777,1931.75,36,20 lb="Passive only" ck=false tab
+               generic @777,1931.75,36,20
+                generic #settings-eng-passive:pre @780,1941.75,0,0
+                generic #settings-eng-passive:knob @780,1934.75,14,14
+                generic #settings-eng-passive:post @794,1941.75,16,0
+        generic #settings-scope-5 @293,1995.75,536,373
+         generic @293,1995.75,536,20
+          text @293,1995.75,536,20 t="What the agent may do"
+         generic @293,2023.75,536,305
+          generic @293,2023.75,536,1
+          generic #settings-scope-5-group @293,2024.75,536,304
+           generic #settings-scope-5-rows @309,2024.75,504,304
+            generic #settings-row-eng-effect-read @309,2024.75,504,60
+             generic @309,2036.75,403.21,36
+              text @309,2036.75,38.84,18 t="Reads"
+              text @309,2056.75,225.3,16 t="Requests that do not change the target."
+             generic @728.21,2038.75,84.79,32
+              generic @728.21,2038.75,84.79,32
+               combobox #settings-eng-effect-read @728.21,2038.75,84.79,32 lb="Allow" tab
+                generic #settings-eng-effect-read:body @742.21,2039.75,34.79,30
+                 text @742.21,2047.25,34.79,15 t="Allow"
+                generic #settings-eng-effect-read:chevron @781,2040.75,28,28
+                 image @788,2047.75,14,14 deco
+               generic @728.21,2070.75,84.79,0
+                text @742.21,2070.75,34.79,16 t="Reads"
+                text @742.21,2086.75,34.79,16 t="Allow"
+                text @742.21,2102.75,34.79,16 t="Ask"
+                text @742.21,2118.75,34.79,16 t="Block"
+            generic @309,2084.75,504,1
+            generic #settings-row-eng-effect-mutate @309,2085.75,504,60
+             generic @309,2097.75,388.28,36
+              text @309,2097.75,55.47,18 t="Changes"
+              text @309,2117.75,289.56,16 t="Writes, logins and anything not known to be a read."
+             generic @713.28,2099.75,99.72,32
+              generic @713.28,2099.75,99.72,32
+               combobox #settings-eng-effect-mutate @713.28,2099.75,99.72,32 lb="Ask" tab
+                generic #settings-eng-effect-mutate:body @727.28,2100.75,49.72,30
+                 text @727.28,2108.25,49.72,15 t="Ask"
+                generic #settings-eng-effect-mutate:chevron @781,2101.75,28,28
+                 image @788,2108.75,14,14 deco
+               generic @713.28,2131.75,99.72,0
+                text @727.28,2131.75,49.72,16 t="Changes"
+                text @727.28,2147.75,49.72,16 t="Allow"
+                text @727.28,2163.75,49.72,16 t="Ask"
+                text @727.28,2179.75,49.72,16 t="Block"
+            generic @309,2145.75,504,1
+            generic #settings-row-eng-effect-noisy @309,2146.75,504,60
+             generic @309,2158.75,363.73,36
+              text @309,2158.75,82.84,18 t="Noisy probes"
+              text @309,2178.75,240.35,16 t="Scans and brute force that load the target."
+             generic @688.73,2160.75,124.27,32
+              generic @688.73,2160.75,124.27,32
+               combobox #settings-eng-effect-noisy @688.73,2160.75,124.27,32 lb="Ask" tab
+                generic #settings-eng-effect-noisy:body @702.73,2161.75,74.27,30
+                 text @702.73,2169.25,74.27,15 t="Ask"
+                generic #settings-eng-effect-noisy:chevron @781,2162.75,28,28
+                 image @788,2169.75,14,14 deco
+               generic @688.73,2192.75,124.27,0
+                text @702.73,2192.75,74.27,16 t="Noisy probes"
+                text @702.73,2208.75,74.27,16 t="Allow"
+                text @702.73,2224.75,74.27,16 t="Ask"
+                text @702.73,2240.75,74.27,16 t="Block"
+            generic @309,2206.75,504,1
+            generic #settings-row-eng-effect-destructive @309,2207.75,504,60
+             generic @309,2219.75,372.99,36
+              text @309,2219.75,73.07,18 t="Destructive"
+              text @309,2239.75,160.44,16 t="Deleting or overwriting data."
+             generic @697.99,2221.75,115.01,32
+              generic @697.99,2221.75,115.01,32
+               combobox #settings-eng-effect-destructive @697.99,2221.75,115.01,32 lb="Block" tab
+                generic #settings-eng-effect-destructive:body @711.99,2222.75,65.01,30
+                 text @711.99,2230.25,65.01,15 t="Block"
+                generic #settings-eng-effect-destructive:chevron @781,2223.75,28,28
+                 image @788,2230.75,14,14 deco
+               generic @697.99,2253.75,115.01,0
+                text @711.99,2253.75,65.01,16 t="Destructive"
+                text @711.99,2269.75,65.01,16 t="Allow"
+                text @711.99,2285.75,65.01,16 t="Ask"
+                text @711.99,2301.75,65.01,16 t="Block"
+            generic @309,2267.75,504,1
+            generic #settings-row-eng-effect-irreversible @309,2268.75,504,60
+             generic @309,2280.75,374.88,36
+              text @309,2280.75,71.52,18 t="Irreversible"
+              text @309,2300.75,177.06,16 t="Actions that cannot be undone."
+             generic @699.88,2282.75,113.12,32
+              generic @699.88,2282.75,113.12,32
+               combobox #settings-eng-effect-irreversible @699.88,2282.75,113.12,32 lb="Block" tab
+                generic #settings-eng-effect-irreversible:body @713.88,2283.75,63.12,30
+                 text @713.88,2291.25,63.12,15 t="Block"
+                generic #settings-eng-effect-irreversible:chevron @781,2284.75,28,28
+                 image @788,2291.75,14,14 deco
+               generic @699.88,2314.75,113.12,0
+                text @713.88,2314.75,63.12,16 t="Irreversible"
+                text @713.88,2330.75,63.12,16 t="Allow"
+                text @713.88,2346.75,63.12,16 t="Ask"
+                text @713.88,2362.75,63.12,16 t="Block"
+         generic #settings-scope-5-notes @293,2336.75,536,32
+          text @309,2336.75,504,32 t="Each kind of action is allowed, asked about, or blocked. Destructive and irreversible actions are blocked unless you change them here."
+        generic #settings-scope-6 @293,2392.75,536,133
+         generic @293,2392.75,536,20
+          text @293,2392.75,536,20 t="Save"
+         generic @293,2420.75,536,105
+          generic @293,2420.75,536,1
+          generic #settings-scope-6-group @293,2421.75,536,104
+           generic #settings-scope-6-rows @309,2421.75,504,104
+            generic #settings-row-eng-actions @309,2421.75,504,104
+             generic @309,2433.75,504,36
+              text @309,2433.75,30.28,18 t="Save"
+              text @309,2453.75,269.67,16 t="Saving applies the targets to the scope at once."
+             generic @309,2481.75,504,32
+              generic @309,2481.75,504,32
+               group #settings-eng-actions @309,2481.75,504,32 lb="Actions"
+                button #settings-eng-revert @309,2481.75,65.17,32 lb="Revert" dis
+                 text @322,2489.75,39.17,16 t="Revert" dis
+                button #settings-eng-save @382.17,2481.75,132.44,32 lb="Save engagement" tab
+                 text @394.17,2489.75,108.44,16 t="Save engagement"
       generic #settings-actions @277,479.25,568,64
        generic @293,503.25,164.94,16
         image @293,503.25,16,16 deco

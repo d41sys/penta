@@ -111,6 +111,7 @@ impl Harness {
             workspace: self.workspace.clone(),
             proxy_url: None,
             verifier,
+            engagement: Box::new(|| Ok(Some(active_engagement()))),
             docker: None,
         })
     }
@@ -131,6 +132,21 @@ impl Harness {
         })?;
         Ok(())
     }
+}
+
+fn active_engagement() -> policy::Engagement {
+    policy::Engagement::new(
+        "ENG-TEST",
+        policy::Authorizer {
+            name: "Test Authorizer".to_string(),
+            organization: String::new(),
+            contact: String::new(),
+            reference: None,
+        },
+        vec![policy::Target::Host("127.0.0.1".to_string())],
+        0,
+        i64::MAX / 2,
+    )
 }
 
 fn lab_scope() -> ScopePolicy {

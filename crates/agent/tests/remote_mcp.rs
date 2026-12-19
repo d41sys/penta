@@ -1,3 +1,5 @@
+mod common;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -348,6 +350,7 @@ async fn remote_mcp_discovery_pinning_guarded_execution_and_nonce_framing()
 
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
     let mut agent = AutonomousAgent::new(AutonomousConfig::new("sess-remote-mcp"));
+    agent.options.engagement = Some(common::active_engagement());
     let pins = agent
         .discover_and_pin_remote_mcp_tools(cfg, &policy)
         .await?;

@@ -429,6 +429,7 @@ pub fn export_findings_pdf(
     items: &[EnrichedFinding],
     lanes: &HashMap<String, FindingLane>,
     generated_at_ms: i64,
+    engagement: Option<&serde_json::Value>,
 ) -> String {
     let deduped = deduplicate_enriched_findings(items);
     let mut blocks = vec![
@@ -440,6 +441,11 @@ pub fn export_findings_pdf(
             if deduped.len() == 1 { "" } else { "s" }
         )),
     ];
+
+    if let Some(record) = engagement {
+        blocks.push(PdfBlock::Heading("Engagement".to_string()));
+        blocks.push(PdfBlock::Paragraph(super::engagement_plain_text(record)));
+    }
 
     const SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "info"];
     let bucket = |sev: &str| -> usize {
@@ -686,7 +692,7 @@ mod tests {
             .collect();
         let mut lanes = HashMap::new();
         lanes.insert("f00x".to_string(), FindingLane::Exploited);
-        let pdf = export_findings_pdf("demo", &items, &lanes, 1_700_000_000_000);
+        let pdf = export_findings_pdf("demo", &items, &lanes, 1_700_000_000_000, None);
         assert!(pdf.is_ascii());
         let pages = parse_pdf(&pdf)?;
         assert!(pages > 1, "fourteen long findings span pages, got {pages}");
@@ -759,7 +765,7 @@ mod tests {
             fixed,
         ];
         let lanes = HashMap::from([("rf".to_string(), FindingLane::Refuted)]);
-        let pdf = export_findings_pdf("demo", &items, &lanes, 0);
+        let pdf = export_findings_pdf("demo", &items, &lanes, 0, None);
         // The summary's High row reads 3 findings, 0 exploited, 1 open: the cells after the
         // column head "Findings" and the row's "High" label.
         let summary = pdf.split("(Findings)").nth(1).unwrap_or("");
@@ -784,9 +790,21 @@ mod tests {
 
     #[test]
     fn findings_pdf_of_an_empty_workspace_is_one_valid_page() -> Result<(), String> {
-        let pdf = export_findings_pdf("empty", &[], &HashMap::new(), 0);
+        let pdf = export_findings_pdf(
+            "empty",
+            &[],
+            &HashMap::new(),
+            0,
+            Some(
+                &serde_json::json!({"id": "ENG-7", "authorizer": {"name": "Ada"}, "targets": ["a.example"]}),
+            ),
+        );
         assert_eq!(parse_pdf(&pdf)?, 1);
         assert!(pdf.contains("No findings are recorded"));
+        assert!(
+            pdf.contains("ENG-7"),
+            "the engagement record is on the report"
+        );
         Ok(())
     }
 

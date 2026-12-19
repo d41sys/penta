@@ -28,6 +28,7 @@ mod in_flight;
 pub mod intercept;
 pub mod intruder;
 pub mod issue_defs;
+mod job_egress;
 pub mod jwt_attack;
 pub mod linkfinder;
 pub mod oast;
@@ -75,7 +76,10 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
+use policy::{
+    ActionRisk, DnsPinError, EgressDecision, EgressSink, PinnedResolver, PolicyDecision,
+    ScopePolicy,
+};
 use protect::AgentVaultBroker;
 use serde_json::json;
 use thiserror::Error;
@@ -324,6 +328,7 @@ pub fn check_proxy_target(policy: &ScopePolicy, host: &str, method: &str) -> Pol
     policy.evaluate_host(host, risk)
 }
 
+pub use job_egress::{JobEgress, JobSocket};
 pub use upstream_tls::{
     TLS_UNVERIFIED_TAG, UpstreamTls, connect_upstream_tls, connect_upstream_tls_alpn,
     connect_upstream_tls_with_config, connect_upstream_tls_with_config_alpn, note_unverified_tls,
@@ -345,9 +350,17 @@ pub struct ProxyStartOptions {
     pub routing: ListenerRouting,
     /// Optional upstream TLS client certificate (mTLS) and extra trusted root CAs.
     pub upstream_tls: UpstreamTlsConfig,
+    /// Also told of every egress decision, besides the workspace store that always keeps them.
+    pub egress_sink: Option<Arc<dyn EgressSink>>,
 }
 
 impl ProxyStartOptions {
+    #[must_use]
+    pub fn with_egress_sink(mut self, sink: Arc<dyn EgressSink>) -> Self {
+        self.egress_sink = Some(sink);
+        self
+    }
+
     #[must_use]
     pub fn with_vault(mut self, broker: AgentVaultBroker) -> Self {
         self.vault_broker = Some(broker);
@@ -389,6 +402,9 @@ impl ProxyStartOptions {
 struct ProxyState {
     config: ProxyConfig,
     policy: Arc<RwLock<Arc<ScopePolicy>>>,
+    /// What connections through a job socket are held to: the engagement's scope, not the
+    /// operator's browsing scope.
+    job_policy: Arc<RwLock<Arc<ScopePolicy>>>,
     resolver: PinnedResolver,
     store: WorkspaceStore,
     blobs: BlobStore,
@@ -404,6 +420,8 @@ struct ProxyState {
     upstream_tls: UpstreamTlsConfig,
     /// The port the listener is bound to, recorded with each exchange.
     listen_port: u16,
+    egress_store: job_egress::StoreSink,
+    egress_extra: Option<Arc<dyn EgressSink>>,
 }
 
 impl ProxyState {
@@ -414,6 +432,26 @@ impl ProxyState {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// The scope a connection is judged by: a job's own, or the operator's for the proxy port.
+    fn scope_for(&self, conn: &job_egress::Conn) -> Arc<ScopePolicy> {
+        if conn.is_some() {
+            Arc::clone(
+                &self
+                    .job_policy
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        } else {
+            self.scope_snapshot()
+        }
+    }
+
+    /// Out-of-scope traffic passes through only for the operator's own browsing; a job's
+    /// out-of-scope request is refused.
+    fn passthrough_for(&self, conn: &job_egress::Conn) -> bool {
+        self.passthrough_out_of_scope && conn.is_none()
     }
 
     fn routing_snapshot(&self) -> Arc<ListenerRouting> {
@@ -448,7 +486,9 @@ pub struct RunningProxy {
     pub ws: WsInterceptController,
     pipeline: Arc<RwLock<Arc<ProxyPipelineControls>>>,
     policy: Arc<RwLock<Arc<ScopePolicy>>>,
+    job_policy: Arc<RwLock<Arc<ScopePolicy>>>,
     routing: Arc<RwLock<Arc<ListenerRouting>>>,
+    state: Arc<ProxyState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -461,6 +501,16 @@ impl RunningProxy {
             .policy
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Replace the scope that connections through job sockets are held to. It should be a
+    /// fail-closed (non-operator) policy built from the engagement; it keeps the engagement's
+    /// expiry. Until this is called jobs use the scope the proxy started with.
+    pub fn update_job_scope(&self, policy: ScopePolicy) {
+        *self
+            .job_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(policy);
     }
 
     /// Replace TLS pass-through hosts and upstream rules for new connections.
@@ -597,11 +647,20 @@ pub async fn start_proxy_with_options(
     let _ = ws.set_rules(load_ws_rewrite_rules(&store));
     let pipeline = Arc::new(RwLock::new(Arc::new(options.pipeline)));
     let policy = Arc::new(RwLock::new(Arc::new(policy)));
+    let job_policy = Arc::new(RwLock::new(
+        policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    ));
     let routing = Arc::new(RwLock::new(Arc::new(options.routing)));
 
+    let store_for_log = store.clone();
+    let bus_for_log = bus.clone();
     let state = Arc::new(ProxyState {
         config,
         policy: Arc::clone(&policy),
+        job_policy: Arc::clone(&job_policy),
         resolver,
         store,
         blobs,
@@ -616,7 +675,13 @@ pub async fn start_proxy_with_options(
         routing: Arc::clone(&routing),
         upstream_tls: options.upstream_tls,
         listen_port: addr.port(),
+        egress_store: job_egress::StoreSink {
+            store: store_for_log,
+            bus: bus_for_log,
+        },
+        egress_extra: options.egress_sink,
     });
+    let running_state = Arc::clone(&state);
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     tokio::spawn(async move {
@@ -625,7 +690,7 @@ pub async fn start_proxy_with_options(
                 _ = &mut shutdown_rx => break,
                 accepted = listener.accept() => {
                     let Ok((stream, peer)) = accepted else { continue; };
-                    tokio::spawn(serve_listener_connection(stream, peer, Arc::clone(&state)));
+                    tokio::spawn(serve_listener_connection(stream, peer.to_string(), Arc::clone(&state), None));
                 }
             }
         }
@@ -640,7 +705,9 @@ pub async fn start_proxy_with_options(
         ws,
         pipeline,
         policy,
+        job_policy,
         routing,
+        state: running_state,
         shutdown_tx: Some(shutdown_tx),
     })
 }
@@ -649,22 +716,36 @@ pub async fn start_proxy_with_options(
 const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 const CLIENT_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// One accepted listener connection. A client that opens with a TLS ClientHello (no CONNECT)
-/// is proxied invisibly; anything else is HTTP/1 proxy traffic (absolute-form, CONNECT, or
-/// origin-form with a `Host` header).
-async fn serve_listener_connection(stream: TcpStream, peer: SocketAddr, state: Arc<ProxyState>) {
+/// One accepted listener connection, on the TCP port or a job's Unix socket (`conn` is then
+/// the job). A client that opens with a TLS ClientHello (no CONNECT) is proxied invisibly;
+/// anything else is HTTP/1 proxy traffic (absolute-form, CONNECT, or origin-form with a `Host`
+/// header).
+async fn serve_listener_connection<S>(
+    mut stream: S,
+    peer: String,
+    state: Arc<ProxyState>,
+    conn: job_egress::Conn,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut first = [0_u8; 1];
-    match stream.peek(&mut first).await {
+    match stream.read(&mut first).await {
         Ok(0) | Err(_) => return,
-        Ok(_) if first[0] == TLS_HANDSHAKE_RECORD => {
-            serve_invisible_tls(stream, peer, state).await;
-            return;
-        }
         Ok(_) => {}
+    }
+    let first_byte = first[0];
+    let stream = PrefixedStream {
+        prefix: Bytes::copy_from_slice(&first),
+        inner: stream,
+    };
+    if first_byte == TLS_HANDSHAKE_RECORD {
+        serve_invisible_tls(stream, peer, state, conn).await;
+        return;
     }
     let svc = service_fn(move |req| {
         let state = Arc::clone(&state);
-        async move { handle_proxy_request(req, state).await }
+        let conn = conn.clone();
+        async move { handle_proxy_request(req, state, conn).await }
     });
     let _ = http1::Builder::new()
         .preserve_header_case(true)
@@ -676,26 +757,34 @@ async fn serve_listener_connection(stream: TcpStream, peer: SocketAddr, state: A
 async fn handle_proxy_request(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
+    conn: job_egress::Conn,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     if req.method() == Method::CONNECT {
-        return Ok(handle_connect(req, state).await);
+        return Ok(handle_connect(req, state, conn).await);
     }
-    Ok(forward_http_request(req, state, None, false).await)
+    Ok(forward_http_request(req, state, None, false, conn).await)
 }
 
 /// A TLS client that connected straight to the listener: the target host is the ClientHello's
 /// SNI and the port the listener's invisible TLS port. Scope, pass-through, upstream routing and
 /// DNS pinning then apply exactly as for a CONNECT to that host. Refusals are logged on the bus
 /// (there is no HTTP exchange to answer yet) and the connection is closed.
-async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<ProxyState>) {
+async fn serve_invisible_tls<S>(
+    mut stream: S,
+    peer: String,
+    state: Arc<ProxyState>,
+    conn: job_egress::Conn,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let hello = tokio::time::timeout(CLIENT_HELLO_TIMEOUT, read_client_hello(&mut stream)).await;
     let (hello, sni) = match hello {
         Ok(Ok(read)) => read,
-        Ok(Err(reason)) => return log_invisible_tls_refusal(&state, peer, None, &reason),
+        Ok(Err(reason)) => return log_invisible_tls_refusal(&state, &peer, None, &reason),
         Err(_) => {
             return log_invisible_tls_refusal(
                 &state,
-                peer,
+                &peer,
                 None,
                 "no complete ClientHello within 10 seconds",
             );
@@ -704,15 +793,19 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
     let Some(host) = sni else {
         return log_invisible_tls_refusal(
             &state,
-            peer,
+            &peer,
             None,
             "the ClientHello has no SNI host name, so the target is unknown",
         );
     };
     let port = state.routing_snapshot().invisible_tls_port;
-    match plan_tls_target(&state, &host, port).await {
-        Ok(TlsPlan::Tunnel(mut upstream)) => {
-            if upstream.write_all(&hello).await.is_ok() {
+    match plan_tls_target(&state, &host, port, &conn).await {
+        Ok(plan @ (TlsPlan::Tunnel(_) | TlsPlan::SystemTunnel(_))) => {
+            let system = matches!(plan, TlsPlan::SystemTunnel(_));
+            record_tunnel(&state, &conn, &host, port, system);
+            if let TlsPlan::Tunnel(mut upstream) | TlsPlan::SystemTunnel(mut upstream) = plan
+                && upstream.write_all(&hello).await.is_ok()
+            {
                 let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
             }
         }
@@ -721,12 +814,13 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
                 prefix: Bytes::from(hello),
                 inner: stream,
             };
-            serve_mitm(client, server_cfg, state, host, port).await;
+            serve_mitm(client, server_cfg, state, host, port, conn).await;
         }
         Err(refusal) => {
+            record_refusal(&state, &conn, &host, port, &refusal);
             log_invisible_tls_refusal(
                 &state,
-                peer,
+                &peer,
                 Some(&format!("{host}:{port}")),
                 refusal.reason(),
             );
@@ -734,12 +828,54 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
     }
 }
 
-fn log_invisible_tls_refusal(
+/// One egress record for a TLS tunnel the proxy opened (CONNECT or invisible TLS).
+fn record_tunnel(state: &ProxyState, conn: &job_egress::Conn, host: &str, port: u16, system: bool) {
+    state.record_egress(
+        conn,
+        job_egress::Seen {
+            method: Some("CONNECT"),
+            host,
+            port,
+            path: None,
+            decision: EgressDecision::Allowed,
+            reason: None,
+            addrs: Vec::new(),
+            system,
+            traffic_id: None,
+        },
+    );
+}
+
+/// One egress record for a TLS connection the proxy refused.
+fn record_refusal(
     state: &ProxyState,
-    peer: SocketAddr,
-    target: Option<&str>,
-    reason: &str,
+    conn: &job_egress::Conn,
+    host: &str,
+    port: u16,
+    refusal: &Refusal,
 ) {
+    let decision = match refusal {
+        Refusal::Denied(_) => EgressDecision::BlockedScope,
+        Refusal::Engagement(_) => EgressDecision::BlockedEngagement,
+        Refusal::Failed(..) => EgressDecision::UpstreamError,
+    };
+    state.record_egress(
+        conn,
+        job_egress::Seen {
+            method: Some("CONNECT"),
+            host,
+            port,
+            path: None,
+            decision,
+            reason: Some(refusal.reason().to_string()),
+            addrs: Vec::new(),
+            system: false,
+            traffic_id: None,
+        },
+    );
+}
+
+fn log_invisible_tls_refusal(state: &ProxyState, peer: &str, target: Option<&str>, reason: &str) {
     state.bus.publish_with_payload(
         Actor::System,
         EventKind::AssetUpdated,
@@ -749,7 +885,7 @@ fn log_invisible_tls_refusal(
         ),
         json!({
             "invisible_tls_refused": true,
-            "peer": peer.to_string(),
+            "peer": peer,
             "target": target,
             "reason": reason,
         }),
@@ -758,7 +894,9 @@ fn log_invisible_tls_refusal(
 
 /// Read from `stream` until a whole ClientHello is buffered; returns the bytes read (to replay
 /// into the TLS acceptor or a pass-through tunnel) and the SNI host name, if any.
-async fn read_client_hello(stream: &mut TcpStream) -> Result<(Vec<u8>, Option<String>), String> {
+async fn read_client_hello<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(Vec<u8>, Option<String>), String> {
     let mut acceptor = rustls::server::Acceptor::default();
     let mut buffered = Vec::new();
     let mut chunk = [0_u8; 4096];
@@ -843,15 +981,118 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 
 /// Forward one proxied request. Its History row is written pending once the request is ready to
 /// go upstream; a row the exchange leaves pending fails with the proxy's own answer as reason.
+/// Exactly one egress record is written for it: allowed, or refused/failed as the response says.
 async fn forward_http_request(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
+    conn: job_egress::Conn,
 ) -> Response<Full<Bytes>> {
-    let mut in_flight = InFlightSlot::default();
-    let resp = forward_http_exchange(req, state, mitm_host, upstream_tls, &mut in_flight).await;
-    in_flight.fail_with_response(resp).await
+    let method = req.method().as_str().to_string();
+    let target = extract_target(req.uri(), req.headers(), mitm_host.as_ref())
+        .ok()
+        .filter(|(host, ..)| {
+            !host.eq_ignore_ascii_case(ca::CA_DOWNLOAD_HOST)
+                && !host.eq_ignore_ascii_case(show::SHOW_HOST)
+        });
+    // If the client goes away mid-exchange this future is dropped; the guard still writes the
+    // record, so a connection that reached upstream is never missing from the egress log.
+    let mut guard = EgressGuard {
+        state: Arc::clone(&state),
+        conn: conn.clone(),
+        method: method.clone(),
+        target: target.clone(),
+        in_flight: InFlightSlot::default(),
+        done: false,
+    };
+    let resp = forward_http_exchange(
+        req,
+        Arc::clone(&state),
+        mitm_host,
+        upstream_tls,
+        &mut guard.in_flight,
+        &conn,
+    )
+    .await;
+    guard.done = true;
+    let traffic_id = guard.in_flight.traffic_id();
+    let addrs = guard.in_flight.pinned();
+    let resp = guard.in_flight.fail_with_response(resp).await;
+    if let Some((host, port, path)) = target {
+        let outcome = resp.extensions().get::<job_egress::Outcome>().cloned();
+        let (decision, reason) = match outcome {
+            Some(job_egress::Outcome::NoConnection) => return resp,
+            Some(job_egress::Outcome::Denied(decision, reason)) => (decision, Some(reason)),
+            Some(job_egress::Outcome::Failed(reason)) => {
+                (EgressDecision::UpstreamError, Some(reason))
+            }
+            None => (EgressDecision::Allowed, None),
+        };
+        state.record_egress(
+            &conn,
+            job_egress::Seen {
+                method: Some(&method),
+                host: &host,
+                port,
+                path: Some(path.split(['?', '#']).next().unwrap_or(&path)),
+                decision,
+                reason,
+                addrs,
+                system: false,
+                traffic_id,
+            },
+        );
+    }
+    resp
+}
+
+/// Writes the egress record of an exchange that was abandoned before it finished.
+struct EgressGuard {
+    state: Arc<ProxyState>,
+    conn: job_egress::Conn,
+    method: String,
+    target: Option<(String, u16, String)>,
+    in_flight: InFlightSlot,
+    done: bool,
+}
+
+impl Drop for EgressGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let Some((host, port, path)) = &self.target else {
+            return;
+        };
+        // Once the name was resolved the dial had started; before that nothing left the proxy.
+        let addrs = self.in_flight.pinned();
+        let (decision, reason) = if addrs.is_empty() {
+            (
+                EgressDecision::ClientAbortedBeforeConnect,
+                "the client closed the connection before the proxy connected upstream",
+            )
+        } else {
+            (
+                EgressDecision::UpstreamError,
+                "the client closed the connection before the exchange finished",
+            )
+        };
+        self.state.record_egress(
+            &self.conn,
+            job_egress::Seen {
+                method: Some(&self.method),
+                host,
+                port: *port,
+                path: Some(path.split(['?', '#']).next().unwrap_or(path)),
+                decision,
+                reason: Some(reason.to_string()),
+                addrs,
+                system: false,
+                traffic_id: self.in_flight.traffic_id(),
+            },
+        );
+    }
 }
 
 async fn forward_http_exchange(
@@ -860,6 +1101,7 @@ async fn forward_http_exchange(
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
     in_flight: &mut InFlightSlot,
+    conn: &job_egress::Conn,
 ) -> Response<Full<Bytes>> {
     let mut method_str = req.method().as_str().to_string();
     let (host, port, mut path_and_query) =
@@ -877,11 +1119,13 @@ async fn forward_http_exchange(
     }
 
     let host_port = format!("{host}:{port}");
-    let initial_policy = state.scope_snapshot();
+    let initial_policy = state.scope_for(conn);
+    if let Some(reason) = engagement_over(&initial_policy) {
+        return denied_response_as(EgressDecision::BlockedEngagement, &reason);
+    }
     let pipeline = state.pipeline_snapshot();
     // A CONNECT already chose MITM for this host; only plain HTTP is routed here.
-    if state.passthrough_out_of_scope && mitm_host.is_none() && !initial_policy.in_scope(&host_port)
-    {
+    if state.passthrough_for(conn) && mitm_host.is_none() && !initial_policy.in_scope(&host_port) {
         let upstream =
             match connect_passthrough(&state, &initial_policy, &host, port, &host_port).await {
                 Ok(stream) => stream,
@@ -905,14 +1149,25 @@ async fn forward_http_exchange(
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
         _ => ActionRisk::Active,
     };
-    let pinned_addrs = match state
-        .resolver
-        .resolve_and_pin(&initial_policy, &host, port, risk)
-        .await
-    {
-        Ok(addrs) => addrs,
-        Err(err) => return denied_response(&err.to_string()),
+    let pinned = match conn {
+        Some(job) => {
+            state
+                .resolver
+                .resolve_and_pin_for_job(&job.pins, &initial_policy, &host, port, risk)
+                .await
+        }
+        None => {
+            state
+                .resolver
+                .resolve_and_pin(&initial_policy, &host, port, risk)
+                .await
+        }
     };
+    let pinned_addrs = match pinned {
+        Ok(addrs) => addrs,
+        Err(err) => return denied_response_as(EgressDecision::BlockedDnsPin, &err.to_string()),
+    };
+    in_flight.note_pinned(pinned_addrs.iter().map(std::net::SocketAddr::ip).collect());
 
     let Some(&target_addr) = pinned_addrs.first() else {
         return error_response(StatusCode::BAD_GATEWAY, "no pinned target address");
@@ -1020,7 +1275,7 @@ async fn forward_http_exchange(
     // The exchange is in History from here on: pending while held at Intercept and in flight.
     // Host-level scope already let this request through; path/protocol rules decide whether
     // it is recorded when out-of-scope traffic is passed through unrecorded.
-    let record_this = !state.passthrough_out_of_scope
+    let record_this = !state.passthrough_for(conn)
         || initial_policy.url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"));
     let traffic_tool = if from_crawler {
         TrafficTool::Crawler
@@ -1124,7 +1379,7 @@ async fn forward_http_exchange(
     let full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
 
     // Interception may outlast a scope change, and rewrite/hooks/intercept can change method or path.
-    let policy = state.scope_snapshot();
+    let policy = state.scope_for(conn);
     match policy.evaluate_http_request(&host_port, &path_and_query, &method_str) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
@@ -1136,7 +1391,8 @@ async fn forward_http_exchange(
             .iter()
             .find(|addr| !policy.is_dial_ip_allowed(addr.ip()))
     {
-        return denied_response(
+        return denied_response_as(
+            EgressDecision::BlockedDnsPin,
             &DnsPinError::ForbiddenIp {
                 host,
                 ip: addr.ip(),
@@ -1949,16 +2205,32 @@ where
         .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "ws upgrade response failed"))
 }
 
-async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Full<Bytes>> {
+async fn handle_connect(
+    req: Request<Incoming>,
+    state: Arc<ProxyState>,
+    conn: job_egress::Conn,
+) -> Response<Full<Bytes>> {
     let Some(authority) = req.uri().authority() else {
         return error_response(StatusCode::BAD_REQUEST, "CONNECT missing authority");
     };
     let host = authority.host().to_string();
     let port = authority.port_u16().unwrap_or(443);
-    let plan = match plan_tls_target(&state, &host, port).await {
+    let plan = match plan_tls_target(&state, &host, port, &conn).await {
         Ok(plan) => plan,
-        Err(refusal) => return refusal.into_response(),
+        Err(refusal) => {
+            record_refusal(&state, &conn, &host, port, &refusal);
+            return refusal.into_response();
+        }
     };
+    if let TlsPlan::Tunnel(_) | TlsPlan::SystemTunnel(_) = &plan {
+        record_tunnel(
+            &state,
+            &conn,
+            &host,
+            port,
+            matches!(plan, TlsPlan::SystemTunnel(_)),
+        );
+    }
 
     tokio::spawn(async move {
         let Ok(upgraded) = hyper::upgrade::on(req).await else {
@@ -1966,10 +2238,12 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
         };
         let mut client = TokioIo::new(upgraded);
         match plan {
-            TlsPlan::Tunnel(mut upstream) => {
+            TlsPlan::Tunnel(mut upstream) | TlsPlan::SystemTunnel(mut upstream) => {
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             }
-            TlsPlan::Mitm(server_cfg) => serve_mitm(client, server_cfg, state, host, port).await,
+            TlsPlan::Mitm(server_cfg) => {
+                serve_mitm(client, server_cfg, state, host, port, conn).await;
+            }
         }
     });
 
@@ -1985,6 +2259,8 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
 enum TlsPlan {
     /// Blind tunnel to this upstream connection: TLS stays end to end and nothing is recorded.
     Tunnel(TcpStream),
+    /// A blind tunnel to a host of the system allowlist, for a job allowed to use it.
+    SystemTunnel(TcpStream),
     /// Decrypt with this leaf config and serve the requests inside.
     Mitm(Arc<rustls::ServerConfig>),
 }
@@ -1992,19 +2268,24 @@ enum TlsPlan {
 /// Why a connection was refused: a CONNECT answers with it, invisible TLS logs it.
 enum Refusal {
     Denied(String),
+    /// The engagement is over (expired) or not yet running.
+    Engagement(String),
     Failed(StatusCode, String),
 }
 
 impl Refusal {
     fn reason(&self) -> &str {
         match self {
-            Self::Denied(reason) | Self::Failed(_, reason) => reason,
+            Self::Denied(reason) | Self::Engagement(reason) | Self::Failed(_, reason) => reason,
         }
     }
 
     fn into_response(self) -> Response<Full<Bytes>> {
         match self {
             Self::Denied(reason) => denied_response(&reason),
+            Self::Engagement(reason) => {
+                denied_response_as(EgressDecision::BlockedEngagement, &reason)
+            }
             Self::Failed(status, reason) => error_response(status, &reason),
         }
     }
@@ -2012,17 +2293,40 @@ impl Refusal {
 
 /// Pass-through hosts and out-of-scope targets (with passthrough on) are tunneled; other targets
 /// must be allowed by scope and asset-intercept rules and are decrypted with a CA-signed leaf.
-async fn plan_tls_target(state: &ProxyState, host: &str, port: u16) -> Result<TlsPlan, Refusal> {
+async fn plan_tls_target(
+    state: &ProxyState,
+    host: &str,
+    port: u16,
+    conn: &job_egress::Conn,
+) -> Result<TlsPlan, Refusal> {
     let pipeline = state.pipeline_snapshot();
     let host_port = format!("{host}:{port}");
-    let policy = state.scope_snapshot();
-    let tls_passthrough = state.routing_snapshot().is_tls_passthrough(host, port)
-        && (state.passthrough_out_of_scope
+    let policy = state.scope_for(conn);
+    // The engagement ending ends everything a job can reach, its model API included.
+    if let Some(reason) = engagement_over(&policy) {
+        return Err(Refusal::Engagement(reason));
+    }
+    if let Some(job) = conn
+        && port == 443
+        && job
+            .system_allow
+            .as_ref()
+            .is_some_and(|hosts| hosts.in_scope(&host_port))
+    {
+        return connect_system(state, host, port)
+            .await
+            .map(TlsPlan::SystemTunnel);
+    }
+    // A job's connection is never tunneled unpinned: it is decrypted like any in-scope one, so
+    // its address is pinned and checked.
+    let tls_passthrough = conn.is_none()
+        && state.routing_snapshot().is_tls_passthrough(host, port)
+        && (state.passthrough_for(conn)
             || matches!(
                 policy.evaluate_host(&host_port, ActionRisk::Active),
                 PolicyDecision::Allow
             ));
-    if tls_passthrough || (state.passthrough_out_of_scope && !policy.in_scope(&host_port)) {
+    if tls_passthrough || (state.passthrough_for(conn) && !policy.in_scope(&host_port)) {
         return connect_passthrough(state, &policy, host, port, &host_port)
             .await
             .map(TlsPlan::Tunnel);
@@ -2057,6 +2361,7 @@ async fn serve_mitm<S>(
     state: Arc<ProxyState>,
     host: String,
     port: u16,
+    conn: job_egress::Conn,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -2067,12 +2372,38 @@ async fn serve_mitm<S>(
     let svc = service_fn(move |req| {
         let state = Arc::clone(&state);
         let target = target.clone();
-        async move { Ok::<_, hyper::Error>(forward_http_request(req, state, Some(target), true).await) }
+        let conn = conn.clone();
+        async move {
+            Ok::<_, hyper::Error>(forward_http_request(req, state, Some(target), true, conn).await)
+        }
     });
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     let _ = builder
         .serve_connection_with_upgrades(TokioIo::new(tls), svc)
         .await;
+}
+
+/// The reason, when the engagement `policy` was derived from is over.
+fn engagement_over(policy: &ScopePolicy) -> Option<String> {
+    let end = policy.expires_at_ms()?;
+    (now_ms() > end).then(|| format!("the engagement ended at {end} (Unix ms)"))
+}
+
+/// Dial a system-allowlist host (a model API). Only the SSRF checks apply: the name must
+/// resolve to public addresses.
+async fn connect_system(state: &ProxyState, host: &str, port: u16) -> Result<TcpStream, Refusal> {
+    let only_this_host = ScopePolicy::new(vec![host.to_string()], Vec::new(), false);
+    let addrs = state
+        .resolver
+        .resolve_and_pin(&only_this_host, host, port, ActionRisk::Passive)
+        .await
+        .map_err(|err| Refusal::Denied(err.to_string()))?;
+    TcpStream::connect(addrs.as_slice()).await.map_err(|err| {
+        Refusal::Failed(
+            StatusCode::BAD_GATEWAY,
+            format!("upstream connect failed: {err}"),
+        )
+    })
 }
 
 /// Dial an out-of-scope target for passthrough. Out of scope is not a licence to bypass the
@@ -2467,20 +2798,40 @@ where
 }
 
 fn denied_response(reason: &str) -> Response<Full<Bytes>> {
-    Response::builder()
+    denied_response_as(EgressDecision::BlockedScope, reason)
+}
+
+/// A refusal the egress log records as `decision`.
+fn denied_response_as(decision: EgressDecision, reason: &str) -> Response<Full<Bytes>> {
+    let resp = Response::builder()
         .status(StatusCode::FORBIDDEN)
         .header("X-Penta-Policy", "denied")
         .body(Full::new(Bytes::from(format!(
             "Penta Policy Denied: {reason}"
         ))))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Forbidden"))))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Forbidden"))));
+    job_egress::mark(
+        resp,
+        job_egress::Outcome::Denied(decision, reason.to_string()),
+    )
 }
 
+/// An answer the proxy makes itself. A gateway error is an upstream failure for the egress
+/// log; any other status means no connection was made.
 fn error_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
-    Response::builder()
+    let resp = Response::builder()
         .status(status)
         .body(Full::new(Bytes::from(msg.to_string())))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Error"))))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Error"))));
+    let outcome = if matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        job_egress::Outcome::Failed(msg.to_string())
+    } else {
+        job_egress::Outcome::NoConnection
+    };
+    job_egress::mark(resp, outcome)
 }
 
 /// What the client gets for a message the operator dropped at Intercept.
@@ -2499,13 +2850,15 @@ fn intercept_dropped_response(reason: &str) -> Response<Full<Bytes>> {
     let body = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Dropped by Penta Intercept</title></head><body><h1>Dropped by Penta Intercept</h1><p>The operator dropped this message in the Penta Intercept queue.</p>{detail}</body></html>"
     );
-    Response::builder()
+    let resp = Response::builder()
         .status(StatusCode::BAD_GATEWAY)
         .header(hyper::header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(hyper::header::CONTENT_LENGTH, body.len())
         .header(hyper::header::CACHE_CONTROL, "no-store")
         .body(Full::new(Bytes::from(body)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Dropped"))))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Dropped"))));
+    // Dropped by the operator before anything was sent.
+    job_egress::mark(resp, job_egress::Outcome::NoConnection)
 }
 
 /// Answer a request to [`CA_DOWNLOAD_HOST`] from the proxy itself.

@@ -1215,10 +1215,15 @@ async fn plan_in(
     } else {
         None
     };
+    // What the engagement says about each kind of action applies to plugins as it does to the agent.
+    let effects = crate::host::workspace_engagement(ws)
+        .map(|e| e.rules.effects.clone())
+        .unwrap_or_default();
     let gated = |approved: bool| -> Result<(Start, String, String), RunnerError> {
         match manifest.runtime.tier {
             3 => {
-                let plan = plan_host_action(manifest, action, values, dirs, scope, approved)?;
+                let plan =
+                    plan_host_action(manifest, action, values, dirs, scope, &effects, approved)?;
                 let command = plan.command_line();
                 let sandbox = if plan.os_sandbox {
                     sandbox_words(plan.sandbox, "its working folder", manifest)
@@ -1290,7 +1295,8 @@ async fn plan_in(
     };
     if manifest.runtime.network == "proxy_required" {
         let enforced = match &start {
-            Start::Host { plan, .. } => Some(plan.proxy_enforced),
+            // A plan exists only where the sandbox holds the tool to the proxy.
+            Start::Host { .. } => Some(true),
             Start::Binary { .. } => Some(proxy_only_enforced(detect_sandbox_backend(true))),
             Start::Container { .. } => None,
         };
@@ -1462,6 +1468,7 @@ fn start_job(app: &mut App, p: Pending) {
         max_output_bytes: JOB_OUTPUT_CAP,
     };
     let store = host.store.clone();
+    let job_host = Arc::clone(&host);
     let started = std::time::SystemTime::now();
     let Pending {
         manifest,
@@ -1475,9 +1482,24 @@ fn start_job(app: &mut App, p: Pending) {
             let (outcome, search_dir) = match start {
                 Start::Host { plan, proxy } => {
                     let cwd = plan.cwd.clone();
-                    let out =
-                        run_host_plan(&plan, env, proxy.as_deref(), limits, on_output, cancel_rx)
-                            .await;
+                    // A tool that must use the proxy gets its own route to it, so what it sends
+                    // is logged with the job (and, on Linux, it has no other way out).
+                    let route = match proxy {
+                        Some(_) => job_host.job_egress(&format!("plugin-job-{id}"), &[]).await,
+                        None => None,
+                    };
+                    let proxy = route.as_ref().map(|r| r.proxy_url.clone()).or(proxy);
+                    let confinement = route.as_ref().and_then(|r| r.confinement.clone());
+                    let out = run_host_plan(
+                        &plan,
+                        env,
+                        proxy.as_deref(),
+                        confinement,
+                        limits,
+                        on_output,
+                        cancel_rx,
+                    )
+                    .await;
                     (out, cwd)
                 }
                 Start::Container { argv, name } => {
@@ -1517,7 +1539,13 @@ fn start_job(app: &mut App, p: Pending) {
                     (out, dirs.run_dir.clone())
                 }
                 Start::Binary { exe, args, proxy } => {
-                    let profile = tier1_profile(&manifest, &dirs, proxy, env, limits);
+                    let route = match proxy {
+                        Some(_) => job_host.job_egress(&format!("plugin-job-{id}"), &[]).await,
+                        None => None,
+                    };
+                    let proxy = route.as_ref().map(|r| r.proxy_url.clone()).or(proxy);
+                    let mut profile = tier1_profile(&manifest, &dirs, proxy, env, limits);
+                    profile.egress = route.as_ref().and_then(|r| r.confinement.clone());
                     let out = run_sandboxed_command_streaming(
                         &exe.display().to_string(),
                         &args,
@@ -1638,6 +1666,7 @@ fn tier1_profile(
         timeout_secs: limits.timeout_secs,
         max_output_bytes: limits.max_output_bytes,
         env_allowlist: env,
+        egress: None,
     }
 }
 
@@ -3052,7 +3081,16 @@ printf '# Report\n' > out/report.md
             ParamValue::Text("app.test".to_string()),
         );
         values.insert("verbose".to_string(), ParamValue::Bool(true));
-        let plan = plan_host_action(&manifest, "scan", &values, &dirs, &scope, false).unwrap();
+        let plan = plan_host_action(
+            &manifest,
+            "scan",
+            &values,
+            &dirs,
+            &scope,
+            &policy::EffectRules::default(),
+            true,
+        )
+        .unwrap();
         let mut secrets = BTreeMap::new();
         secrets.insert("FAKE_TOKEN".to_string(), "abc".to_string());
         let env = resolve_plugin_env(&manifest, &secrets).unwrap();
@@ -3069,6 +3107,7 @@ printf '# Report\n' > out/report.md
             .block_on(run_host_plan(
                 &plan,
                 env,
+                None,
                 None,
                 RunLimits {
                     timeout_secs: 30,
